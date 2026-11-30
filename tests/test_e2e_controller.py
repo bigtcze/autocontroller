@@ -68,7 +68,7 @@ class E2EBase(unittest.TestCase):
         """A scripted session whose native oracle reviewed the PR head (issue #48 evidence, explicit)."""
         return {'output': output,
                 'oracle_review': {'kind': 'renovate', 'number': pr, 'repo': repo, 'pr': pr,
-                                  'session': f'ses_oracle_{pr}'}}
+                                  'session': f'ses_oracle_{pr}', 'outcome': 'approve'}}
 
     def step_until(self, phase: str, name: str = 'alpha', limit: int = 6):
         """Fresh worker per iteration (a restart each time) until the checkpoint reaches `phase`."""
@@ -217,12 +217,12 @@ class SchedulerHappyPathTests(E2EBase):
             # The Renovate head was reviewed by a native oracle before the controller reaches CI.
             {'output': 'Orchestrator: renovate verified',
              'oracle_review': {'kind': 'renovate', 'number': renovate, 'repo': R, 'pr': renovate,
-                               'session': 'ses_oracle_renovate'}},  # renovate code session
+                               'session': 'ses_oracle_renovate', 'outcome': 'approve'}},  # renovate code session
             {'output': 'AUTOCONTROLLER_SELECT_ISSUE #%d' % issue},  # OMO selection
             {'actions': [{'gh': ['gh', 'pr', 'create', '--repo', R, '--title', 'Feature A',
                                  '--body', f'Closes #{issue}', '--head-sha', SHA_ISSUE]}],
              'oracle_review': {'kind': 'issue', 'number': issue, 'repo': R, 'pr': None,
-                               'session': 'ses_oracle_issue'},
+                               'session': 'ses_oracle_issue', 'outcome': 'approve'},
              'output': 'Orchestrator: fixer completed; oracle reviewed'},
         ])
         drive = self.drive
@@ -386,18 +386,18 @@ class ReviewAndCiGateTests(E2EBase):
             {'output': 'session 1: left PR as draft'},
             {'actions': [{'gh': ['gh', 'pr', 'ready', str(renovate), '--repo', R]}],
              'oracle_review': {'kind': 'renovate', 'number': renovate, 'repo': R, 'pr': renovate,
-                               'session': 'ses_oracle_ready'},
+                               'session': 'ses_oracle_ready', 'outcome': 'approve'},
              'output': 'session 2: oracle approved; marked ready'},
             # The corrective session pushes SHA_FIX; a fresh oracle review of that head is required too.
             {'actions': [{'gh': ['gh', 'pr', 'sync', str(renovate), '--repo', R, '--head-sha', SHA_FIX]}],
              'oracle_review': {'kind': 'renovate', 'number': renovate, 'repo': R, 'pr': renovate,
-                               'session': 'ses_oracle_fix'},
+                               'session': 'ses_oracle_fix', 'outcome': 'approve'},
              'output': 'session 3: fixer pushed correction'},
             {'actions': [{'gh': ['gh', 'pr', 'create', '--repo', R, '--title', 'Repair main',
                                  '--body', f'Autocontroller-Repair-For: #{renovate}\nfix main',
                                  '--head-sha', REPAIR_SHA]}],
              'oracle_review': {'kind': 'renovate', 'number': renovate, 'repo': R, 'pr': None,
-                               'session': 'ses_oracle_repair'},
+                               'session': 'ses_oracle_repair', 'outcome': 'approve'},
              'output': 'repair session: repair PR opened'},
         ])
 

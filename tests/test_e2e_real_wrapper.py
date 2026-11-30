@@ -42,7 +42,8 @@ class RealWrapperHappyPathTests(RealWrapperBase):
             {'actions': [{'gh': ['gh', 'pr', 'create', '--repo', R, '--title', 'Feature A',
                                  '--body', f'Closes #{issue}', '--head-sha', SHA_ISSUE]}],
              'descendants': [{'title': 'review', 'agent': 'oracle', 'outcome': 'succeeded',
-                              'snapshot_tree': 'head'}],
+                              'snapshot_tree': 'head',
+                              'final_text': 'Reviewed.\nORACLE_REVIEW_OUTCOME: approve tree={tree}'}],
              'output': 'fixer completed; oracle reviewed'},
         ])
         self.drive('alpha', 1)  # selection -> In Progress

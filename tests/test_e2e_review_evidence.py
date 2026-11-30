@@ -50,7 +50,7 @@ class ScriptedReviewEvidenceTests(E2EBase):
         self.world.script('alpha', [
             {'output': 'oracle reviewed the head; no further change',
              'oracle_review': {'kind': 'renovate', 'number': pr, 'repo': R, 'pr': pr,
-                               'session': 'ses_oracle_late'}}])
+                               'session': 'ses_oracle_late', 'outcome': 'approve'}}])
         self.step_until('postmerge')
         merges = self.merges()
         self.assertEqual(len(merges), 1)
@@ -88,7 +88,8 @@ class ScriptedReviewEvidenceTests(E2EBase):
     def _reviewed_head(self, output: str, pr: int) -> dict:
         return {'output': output,
                 'oracle_review': {'kind': 'renovate', 'number': pr, 'repo': R, 'pr': pr,
-                                  'session': f'ses_oracle_{pr}_{self.gh.pr(R, pr)["head"]["sha"][:6]}'}}
+                                  'session': f'ses_oracle_{pr}_{self.gh.pr(R, pr)["head"]["sha"][:6]}',
+                                  'outcome': 'approve'}}
 
 
 class RealWrapperReviewEvidenceTests(RealWrapperBase):
@@ -119,7 +120,8 @@ class RealWrapperReviewEvidenceTests(RealWrapperBase):
 
     def test_real_wrapper_oracle_descendant_on_the_head_tree_allows_exact_sha_merge(self):
         self._script_with_oracle({'title': 'review', 'agent': 'oracle', 'outcome': 'succeeded',
-                                  'snapshot_tree': 'head'})
+                                  'snapshot_tree': 'head',
+                                  'final_text': 'ORACLE_REVIEW_OUTCOME: approve tree={tree}'})
         number = self._run_to_ci_then_green()
         self.drive('alpha', 3)
         merges = self.merges()
@@ -127,6 +129,20 @@ class RealWrapperReviewEvidenceTests(RealWrapperBase):
         self.assertEqual(merges[0][-1], SHA_ISSUE)
         self.assertIn('--match-head-commit', merges[0])
         self.assertEqual(self.gh.pr(R, number)['state'], 'closed')
+
+    def test_real_wrapper_changes_outcome_from_the_oracle_never_allows_merge(self):
+        # The oracle's own final line says changes on the head tree: the real wrapper reads it, the gate routes
+        # back to code with the negative feedback, and nothing merges.
+        self._script_with_oracle({'title': 'review', 'agent': 'oracle', 'outcome': 'succeeded',
+                                  'snapshot_tree': 'head',
+                                  'final_text': 'Blocking issue found.\nORACLE_REVIEW_OUTCOME: changes tree={tree}'})
+        number = self._run_to_ci_then_green()
+        self.drive('alpha', 3)
+        self.assertEqual(self.merges(), [], 'a completed negative oracle review never allows merge')
+        self.assertEqual(self.gh.pr(R, number)['state'], 'open')
+        cp = self.checkpoint()
+        self.assertEqual(cp['phase'], 'code')
+        self.assertIn('requested changes', cp['review_feedback'])
 
     def test_real_wrapper_interrupted_oracle_descendant_never_allows_merge(self):
         self._script_with_oracle({'title': 'review', 'agent': 'oracle', 'outcome': 'interrupted',

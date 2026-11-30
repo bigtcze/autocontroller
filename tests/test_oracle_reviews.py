@@ -108,6 +108,43 @@ class OracleReviewsTests(unittest.TestCase):
         self.assertEqual(candidate['trees'], ['T1'])
         self.assertTrue(candidate['snapshot_complete'])
 
+    def _oracle_api(self, msgs):
+        sessions = self.base_sessions(ses_o=child('ses_o'))
+        sessions['ses_o'] = dict(sessions['ses_o'], location={'directory': self.tmp})
+        return FakeApi(self.tmp, sessions,
+                       messages={'ses_o': [{'data': msgs}]},
+                       pages={'parentID=null': [{'data': [root('ses_root', directory=self.tmp)], 'cursor': {'next': None}}],
+                              'parentID=ses_root': [{'data': [child('ses_o')], 'cursor': {'next': None}}]})
+
+    def test_outcome_lines_and_finish_are_read_from_the_newest_assistant_text_only(self):
+        newest = dict(assistant('T1', 'T1'), finish='stop', content=[
+            {'type': 'text', 'text': 'Reviewed.\n  ORACLE_REVIEW_OUTCOME: approve tree=' + 'a' * 40 + '  \nthanks'},
+            {'type': 'tool', 'text': 'ORACLE_REVIEW_OUTCOME: changes tree=' + 'b' * 40},
+        ])
+        older = dict(assistant('T1', 'T1'), finish='stop', content=[
+            {'type': 'text', 'text': 'ORACLE_REVIEW_OUTCOME: changes tree=' + 'a' * 40}])
+        cand = self.run_listing(self._oracle_api([newest, older]))['candidates'][0]
+        # Only the newest message counts; text is stripped and verbatim; non-text parts are ignored.
+        self.assertEqual(cand['outcome_lines'], ['ORACLE_REVIEW_OUTCOME: approve tree=' + 'a' * 40])
+        self.assertEqual(cand['final_finish'], 'stop')
+
+    def test_no_outcome_line_and_non_stop_finish_are_reported_not_interpreted(self):
+        msg = dict(assistant('T1', 'T1'), finish='length', content=[{'type': 'text', 'text': 'no line here'}])
+        cand = self.run_listing(self._oracle_api([msg]))['candidates'][0]
+        self.assertEqual(cand['outcome_lines'], [])
+        self.assertEqual(cand['final_finish'], 'length')
+
+    def test_orchestrator_written_outcome_line_in_a_non_oracle_child_is_not_listed(self):
+        # Only oracle children are listed; a line the orchestrator wrote elsewhere never becomes evidence.
+        sessions = self.base_sessions(ses_f=child('ses_f', agent='fixer'))
+        sessions['ses_f'] = dict(sessions['ses_f'], location={'directory': self.tmp})
+        msg = dict(assistant('T1', 'T1'), agent='fixer', finish='stop', content=[
+            {'type': 'text', 'text': 'ORACLE_REVIEW_OUTCOME: approve tree=' + 'T1' * 20}])
+        api = FakeApi(self.tmp, sessions, messages={'ses_f': [{'data': [msg]}]},
+                      pages={'parentID=null': [{'data': [root('ses_root', directory=self.tmp)], 'cursor': {'next': None}}],
+                             'parentID=ses_root': [{'data': [child('ses_f', agent='fixer')], 'cursor': {'next': None}}]})
+        self.assertEqual(self.run_listing(api)['candidates'], [])
+
     def test_issued_api_paths_encode_search_directory_and_parent_and_request_assistant_messages(self):
         sessions = self.base_sessions(ses_o=child('ses_o'))
         api = FakeApi(self.tmp, sessions,

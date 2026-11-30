@@ -131,7 +131,7 @@ class DescendantSettleTests(ActiveSessionBase):
         self.world.script_resume('alpha', 'code', [
             {'actions': [pr_action(issue)], 'descendants': [{'title': 'late', 'active_polls': 2},
                                                             {'title': 'review', 'agent': 'oracle',
-                                                             'outcome': 'succeeded', 'snapshot_tree': 'head'}]},
+                                                             'outcome': 'succeeded', 'snapshot_tree': 'head', 'final_text': 'ORACLE_REVIEW_OUTCOME: approve tree={tree}'}]},
             {},
         ])
         self.drive('alpha', 1)  # selection
@@ -183,7 +183,7 @@ class InterruptionRestartTests(ActiveSessionBase):
         ])
         self.world.script_resume('alpha', 'code', [
             {'actions': [pr_action(first)],
-             'descendants': [{'title': 'review', 'agent': 'oracle', 'outcome': 'succeeded', 'snapshot_tree': 'head'}]}])
+             'descendants': [{'title': 'review', 'agent': 'oracle', 'outcome': 'succeeded', 'snapshot_tree': 'head', 'final_text': 'ORACLE_REVIEW_OUTCOME: approve tree={tree}'}]}])
         self.world.cycle_timeout_seconds = 4
 
         self.drive('alpha', 1)  # selection -> In Progress

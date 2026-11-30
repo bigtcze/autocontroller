@@ -166,13 +166,23 @@ def _locked_store(folder: Path, change):
     return result
 
 
-def record_oracle_review(folder: Path, project: str, kind: str, number: str, *, tree: str, session: str) -> None:
-    """Record a completed, succeeded, idle, inactive oracle candidate for the task (scripted only)."""
+def record_oracle_review(folder: Path, project: str, kind: str, number: str, *, tree: str, session: str,
+                        outcome: str) -> None:
+    """Record a completed, succeeded, idle, inactive oracle candidate for the task (scripted only).
+
+    `outcome` is explicit and required: 'approve' or 'changes' (the oracle's own ORACLE_REVIEW_OUTCOME line).
+    There is no default-positive outcome.
+    """
+    if outcome not in ('approve', 'changes'):
+        raise AssertionError(f"oracle_review outcome must be 'approve' or 'changes', got {outcome!r}")
+    line = f'ORACLE_REVIEW_OUTCOME: {outcome} tree={tree}'
+
     def change(doc):
         bucket = doc.setdefault('oracle_reviews', {}).setdefault(project, {}).setdefault(f'{kind}:{number}', [])
         bucket.append({'root': f'ses_root_{session}', 'session': session, 'created': len(bucket) + 1,
                        'idle': len(bucket) + 2, 'outcome': 'succeeded', 'active': False,
-                       'trees': [tree], 'snapshot_complete': True})
+                       'trees': [tree], 'snapshot_complete': True, 'final_finish': 'stop',
+                       'outcome_lines': [line]})
     _locked_store(folder, change)
 
 
@@ -187,7 +197,9 @@ def perform_step(folder: Path, pdir: Path, project: str, step: dict, title: str,
         if step.get('oracle_review'):
             # Explicit per step: the oracle reviewed the PR head this step's actions left in place.
             # The task and PR are read from the store; no default-positive evidence is ever recorded.
-            target = step['oracle_review']  # {'kind','number','repo','session'[, 'pr']}
+            target = step['oracle_review']  # {'kind','number','repo','session','outcome'[, 'pr']}
+            if target.get('outcome') not in ('approve', 'changes'):
+                raise AssertionError("oracle_review needs an explicit outcome: 'approve' or 'changes'")
             if target.get('pr') is not None:
                 head_sha = store.pr(target['repo'], int(target['pr']))['head']['sha']
             else:
@@ -199,7 +211,8 @@ def perform_step(folder: Path, pdir: Path, project: str, step: dict, title: str,
                     raise AssertionError(f'oracle_review without pr needs exactly one --head-sha, got {len(pushed)}')
                 head_sha = pushed[0]
             record_oracle_review(folder, project, target['kind'], str(target['number']),
-                                 tree=tree_of(head_sha), session=target['session'])
+                                 tree=tree_of(head_sha), session=target['session'],
+                                 outcome=target['outcome'])
         if step.get('outage_after'):
             store.set_outage(True)  # GitHub goes down right after this session
     if step.get('memory'):

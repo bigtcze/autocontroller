@@ -22,7 +22,7 @@ def trusted_review_stub(kind, number, head_sha):
     It replaces the wrapper listing and git-tree lookup. The review gate's own behaviour, including
     absence and mismatch, is tested in tests/test_review_evidence_gate.py, not here.
     """
-    return {'sha':head_sha,'tree':'t'*40,'session':'ses_oracle','root':'ses_root'},''
+    return {'sha':head_sha,'tree':'t'*40,'session':'ses_oracle','root':'ses_root','outcome':'approve'},''
 
 
 class Gates(unittest.TestCase):
@@ -49,7 +49,7 @@ class Gates(unittest.TestCase):
         # A checkpoint that carries a ready_sha past CI holds the review evidence the gate stored for it.
         ready=cp.get('ready_sha')
         if ready and 'review_evidence' not in cp and phase in ('merge','postmerge'):
-            cp['review_evidence']={'sha':ready,'tree':'t'*40,'session':'ses_oracle','root':'ses_root'}
+            cp['review_evidence']={'sha':ready,'tree':'t'*40,'session':'ses_oracle','root':'ses_root','outcome':'approve'}
         self.w.save_checkpoint(cp)
 
     def patches(self,ci='passed',main='passed',real_related=False):

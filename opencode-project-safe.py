@@ -1167,6 +1167,16 @@ def oracle_reviews(kind, number):
                     complete = False
                     continue
                 trees.update({str(start), str(end)})
+            # Messages arrive newest first. The oracle's own final text is read here, never interpreted.
+            newest = next((m for m in messages if isinstance(m, dict) and m.get("type") == "assistant"), None)
+            outcome_lines = []
+            if newest is not None:
+                for part in newest.get("content") or []:
+                    if not isinstance(part, dict) or part.get("type") != "text" or not isinstance(part.get("text"), str):
+                        continue
+                    for line in part["text"].splitlines():
+                        if line.strip().startswith("ORACLE_REVIEW_OUTCOME:"):
+                            outcome_lines.append(line.strip())
             candidates.append({
                 "root": root_id,
                 "session": child["id"],
@@ -1176,6 +1186,8 @@ def oracle_reviews(kind, number):
                 "active": child["id"] in active,
                 "trees": sorted(trees),
                 "snapshot_complete": complete and bool(messages),
+                "final_finish": newest.get("finish") if newest is not None else None,
+                "outcome_lines": outcome_lines,
             })
     return {"kind": kind, "number": int(number), "candidates": candidates}
 

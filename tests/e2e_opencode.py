@@ -212,7 +212,10 @@ def _new_session(folder: Path, sid: str, title: str, parent: str | None, directo
 
 
 def _spawn(folder: Path, directory: str, parent: str, specs: list[dict]) -> None:
-    """Descendant specs: {'title', 'active_polls', 'children', 'agent', 'outcome', 'snapshot_tree'}.
+    """Descendant specs: {'title', 'active_polls', 'children', 'agent', 'outcome', 'snapshot_tree', 'final_text', 'finish'}.
+
+    `final_text` is the text of the newest assistant message (the oracle's own final message); `finish` defaults
+    to 'stop'.
 
     `agent`/`outcome` are recorded on the session (outcome is absent while it runs, as in OpenCode).
     `snapshot_tree` = 'head' gives the spawned session one assistant message whose snapshot is the git
@@ -232,9 +235,15 @@ def _spawn(folder: Path, directory: str, parent: str, specs: list[dict]) -> None
             session['time'] = {'created': time.time(), 'idle': time.time() if not spec.get('active_polls') else None}
             if spec.get('snapshot_tree') is not None:
                 tree = _resolve_snapshot_tree(folder, spec['snapshot_tree'])
-                doc.setdefault('messages', {})[sid] = [
-                    {'type': 'assistant', 'agent': spec.get('agent'), 'finish': 'stop',
-                     'snapshot': {'start': tree, 'end': tree, 'files': []}}]
+                message = {'type': 'assistant', 'agent': spec.get('agent'), 'finish': spec.get('finish', 'stop'),
+                           'snapshot': {'start': tree, 'end': tree, 'files': []}, 'content': []}
+                # final_text is the oracle's own final message text (the outcome line lives here). Absent means
+                # no outcome line: no default-positive outcome.
+                if spec.get('final_text') is not None:
+                    # '{tree}' is replaced by the snapshot's own tree, so a line names the tree it really reviewed.
+                    text = spec['final_text'].replace('{tree}', tree)
+                    message['content'] = [{'type': 'text', 'text': text}]
+                doc.setdefault('messages', {})[sid] = [message]
         _locked(folder, change)
         _spawn(folder, directory, sid, spec.get('children', []))
 
