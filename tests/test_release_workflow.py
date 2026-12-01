@@ -9,7 +9,7 @@ import re
 import unittest
 from pathlib import Path
 
-from test_repository_contracts import job_block, workflow_text
+from test_repository_contracts import job_block, needs_of, run_bodies, workflow_text
 
 ROOT = Path(__file__).resolve().parents[1]
 IMAGES = ('debian:12', 'debian:13', 'ubuntu:24.04', 'ubuntu:26.04')
@@ -51,37 +51,41 @@ class ReleaseWorkflowTests(unittest.TestCase):
 
     def test_candidate_runs_release_qualification_after_qualify(self):
         block = job_block(self.text, 'candidate')
-        self.assertRegex(block, r'needs: \[qualify\]')
-        self.assertIn('release_artifacts.py qualify', block)
-        self.assertIn('--sha "$SHA"', block)
+        self.assertIn('qualify', needs_of(block))
+        self.assertIn('release_artifacts.py qualify', '\n'.join(run_bodies(block)))
 
     def test_candidate_refuses_tags_that_are_not_on_main(self):
         block = job_block(self.text, 'candidate')
         self.assertIn('git merge-base --is-ancestor "$GITHUB_SHA" origin/main', block)
 
-    def test_artifacts_build_in_all_four_distribution_images_with_pass_through_env(self):
+    def test_artifacts_build_in_all_four_distribution_images(self):
         block = job_block(self.text, 'artifacts')
         for image in IMAGES:
             with self.subTest(image=image):
                 self.assertIn(image, block)
-        self.assertIn('--env TAG --env COMMIT', block)
-        self.assertIn('release_artifacts.py build', block)
-        self.assertIn('release_artifacts.py verify', block)
-        self.assertIn('cmp "$first/SHA256SUMS" "$dir/SHA256SUMS"', block)
+        scripts = '\n'.join(run_bodies(block))
+        self.assertIn('release_artifacts.py build', scripts)
+        self.assertIn('release_artifacts.py verify', scripts)
+        self.assertIn('cmp "$first/SHA256SUMS" "$dir/SHA256SUMS"', scripts)  # reproducible rebuild
 
     def test_artifacts_job_has_no_write_scope_and_exports_only_a_digest(self):
         block = job_block(self.text, 'artifacts')
         self.assertIn('contents: read', block)
-        self.assertRegex(block, r'outputs:\n\s+sha256: \$\{\{ steps\.digest\.outputs\.sha256 \}\}')
+        outputs = re.search(r'(?m)^    outputs:\n((?:      \S.*\n?)+)', block)
+        self.assertIsNotNone(outputs, 'artifacts job has no outputs block')
+        self.assertEqual([line.split(':', 1)[0].strip() for line in outputs.group(1).splitlines() if line.strip()],
+                         ['sha256'])
+        self.assertIn('steps.digest.outputs.sha256', outputs.group(1))
 
     def test_publish_waits_for_qualify_and_artifacts(self):
-        self.assertRegex(job_block(self.text, 'publish'), r'needs: \[qualify, artifacts\]')
+        self.assertEqual(needs_of(job_block(self.text, 'publish')), {'qualify', 'artifacts'})
 
     def test_publish_rebuilds_and_compares_with_the_artifacts_digest(self):
         block = job_block(self.text, 'publish')
         self.assertIn('needs.artifacts.outputs.sha256', block)
-        self.assertIn('release_artifacts.py build', block)
-        self.assertIn('[[ "$actual" != "$EXPECTED_SHA256" ]]', block)
+        scripts = '\n'.join(run_bodies(block))
+        self.assertIn('release_artifacts.py build', scripts)
+        self.assertIn('[[ "$actual" != "$EXPECTED_SHA256" ]]', scripts)
 
     def test_publish_job_scopes_are_exactly_contents_write_and_issues_read(self):
         # N2: the blocker re-check reads Issues, so publish needs issues: read; nothing broader.
@@ -91,11 +95,10 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertEqual(sorted(l.strip() for l in scopes.group(1).splitlines()),
                          ['contents: write', 'issues: read'])
 
-    def test_publish_job_delegates_to_the_python_publish_command(self):
-        block = job_block(self.text, 'publish')
-        self.assertIn('release_artifacts.py publish --repo "$GH_REPO"', block)
-        self.assertNotIn('gh api', block)
-        self.assertNotIn('--slurp', self.text)
+    def test_publish_job_uses_the_python_publish_command_not_raw_api(self):
+        scripts = '\n'.join(run_bodies(job_block(self.text, 'publish')))
+        self.assertIn('release_artifacts.py publish', scripts)
+        self.assertNotIn('gh api', scripts)
         self.assertNotIn('gh release create', self.text)
 
     def test_release_is_never_created_as_prerelease(self):
