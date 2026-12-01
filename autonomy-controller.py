@@ -1626,6 +1626,7 @@ class ProjectWorker:
             checkpoint.pop("review_negative_tree", None)
             checkpoint.pop("review_negative_session", None)
             checkpoint.pop("review_negative_body", None)
+            checkpoint.pop("review_negative_seen_body", None)
             self.save_checkpoint(checkpoint)
             return False
         if evidence and evidence.get("outcome") == "changes":
@@ -1642,13 +1643,20 @@ class ProjectWorker:
         stored, so a re-approval of the same tree is refused unless the description changed (B4).
         """
         tree, session = str(evidence.get("tree") or ""), str(evidence.get("session") or "")
-        same = checkpoint.get("review_negative_tree") == tree and checkpoint.get("review_negative_session") == session
-        # B5: the binding is set by the first observation of this negative, and a later sighting of the same
-        # session never moves it. A description correction made after the negative therefore stays a change.
+        same_tree = checkpoint.get("review_negative_tree") == tree
+        same = same_tree and checkpoint.get("review_negative_session") == session
+        # The binding (B4 approve refusal) is set by the first observation of a negative on this tree, and a later
+        # sighting never moves it. A description correction made after the negative stays a change.
         if not same or "review_negative_body" not in checkpoint:
             checkpoint["review_negative_body"] = body_hash
-        repeated = same and checkpoint.get("review_negative_body") == body_hash
-        described_changed = same and not repeated
+        # Three-way state, from the body as of the PREVIOUS sighting of any negative on this tree (B6):
+        #   unchanged:       same tree and same description as last seen, whatever the session. Nothing changed,
+        #                    so this is a repeated negative over unchanged evidence (#48 forbids the paid pass).
+        #   described_changed: same tree and session, description edited since last seen; a NEW oracle is needed.
+        #   new:             a new tree or a first observation (the binding above is set).
+        unchanged = same_tree and checkpoint.get("review_negative_seen_body") == body_hash
+        described_changed = same and not unchanged and checkpoint.get("review_negative_seen_body") not in (None, body_hash)
+        checkpoint["review_negative_seen_body"] = body_hash
         feedback = (
             f"The latest independent oracle review of tree {tree[:12]} (session {session}) requested changes. "
             "Route the findings to `fixer`. After a code fix, run a NEW `oracle` session on the new head. "
@@ -1669,11 +1677,12 @@ class ProjectWorker:
         else:
             checkpoint.update(phase="code", review_feedback=feedback)
         self.save_checkpoint(checkpoint)
-        if repeated:
+        if unchanged:
             self.notice(f"review-negative:{key}",
-                        f"BLOCKER: {key} oracle session {session} requested changes for tree {tree[:12]} and nothing "
-                        "changed since; retrying in one hour. Actionable: fixer addresses the findings, or a new "
-                        "oracle review is run on the changed head or description.", warning=True)
+                        f"BLOCKER: {key} oracle session {session} requested changes for tree {tree[:12]} and neither the "
+                        "tree nor the description changed since the previous negative review; retrying in one hour. "
+                        "Actionable: fixer addresses the findings, or the head or description changes before a new "
+                        "oracle review.", warning=True)
             self.retry(key, f"Oracle session {session} requested changes for tree {tree[:12]}; unchanged", min_seconds=3600)
         elif repair:
             self.notice(f"review-negative:{key}",

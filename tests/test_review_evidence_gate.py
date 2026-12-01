@@ -312,6 +312,90 @@ class ReviewGate(unittest.TestCase):
         self.assertEqual(len(self.merges), 1)
         self.assertEqual(self.merges[0][-1], SHA, 'no commit: the same head SHA merges after the description change')
 
+    def test_b6_repeat_of_negative_after_description_change_becomes_hourly_blocker_not_flat_600s(self):
+        # B6: negative with body A, the body changes to B (described_changed, 600 s). Then the same negative
+        # comes back again with nothing changed since that sighting: it must be the hourly BLOCKER, not a flat
+        # 600 s paid pass forever. A later new approve on the same tree still merges (binding A != B).
+        self.candidates = [cand('changes', session='ses_neg', idle=2)]
+        self.checkpoint('ci')
+        self.cycle()  # first sighting, body A
+        self.pr['body'] = 'corrected description B'
+        cp = self.cp()
+        cp['phase'] = 'ci'
+        self.w.save_checkpoint(cp)
+        self.w.clear_retry('issue:68')
+        self.cycle()  # described_changed: body B seen, no BLOCKER
+        self.assertNotIn('review-negative:issue:68', json.loads(self.w.notices_file.read_text())
+                         if self.w.notices_file.exists() else {})
+        cp = self.cp()
+        cp['phase'] = 'ci'
+        self.w.save_checkpoint(cp)  # the agent did nothing; the code→ci transition cleared the retry
+        self.w.clear_retry('issue:68')
+        self.cycle()  # same negative, body still B: nothing changed since the last sighting
+        notices = json.loads(self.w.notices_file.read_text())
+        self.assertIn('BLOCKER', notices['review-negative:issue:68']['message'])
+        self.assertGreater(self.w.retry_map()['issue:68']['until'] - m.time.time(), 3000,
+                           'the repeat must wait an hour, not the flat 600 s')
+        self.assertEqual(self.cp()['review_negative_body'], m.hashlib.sha256(b'original').hexdigest(),
+                         'the binding stays at the first observed body A')
+        # A new approve on the same tree now merges, because the description changed since the negative (A != B).
+        self.w.clear_retry('issue:68')
+        self.candidates = [cand('changes', session='ses_neg', idle=2),
+                           cand('approve', session='ses_new_approve', idle=9)]
+        self.finish()
+        self.assertEqual(self.merges[-1][-1], SHA)
+
+    def test_b6_fresh_changes_session_on_unchanged_tree_and_description_is_hourly_blocker(self):
+        # A fresh oracle session re-reviews unchanged evidence and says changes again: #48 forbids a paid pass
+        # on unchanged evidence, so this is the hourly BLOCKER, even though the session id is new.
+        self.candidates = [cand('changes', session='ses_first', idle=2)]
+        self.checkpoint('ci')
+        self.cycle()
+        self.assertEqual(self.cp()['phase'], 'code')
+        cp = self.cp()
+        cp['phase'] = 'ci'
+        self.w.save_checkpoint(cp)
+        self.w.clear_retry('issue:68')
+        self.candidates = [cand('changes', session='ses_first', idle=2),
+                           cand('changes', session='ses_fresh', idle=9)]
+        self.cycle()
+        notices = json.loads(self.w.notices_file.read_text())
+        self.assertIn('BLOCKER', notices['review-negative:issue:68']['message'])
+        self.assertGreater(self.w.retry_map()['issue:68']['until'] - m.time.time(), 3000)
+        self.assertEqual(self.cp()['review_negative_session'], 'ses_fresh')
+        self.assertEqual(self.merges, [])
+
+    def test_b6_negative_then_description_change_then_new_session_is_routed_not_blocked_then_repeat_blocks(self):
+        # Negative (ses_neg, body A) -> description changed to B -> a NEW oracle session says changes again on the
+        # same tree: that is a real new review of the changed description, so it routes normally (not a BLOCKER).
+        # The next sighting of that same new session with nothing changed is the hourly BLOCKER.
+        self.candidates = [cand('changes', session='ses_neg', idle=2)]
+        self.checkpoint('ci')
+        self.cycle()
+        self.pr['body'] = 'corrected description B'
+        self.candidates = [cand('changes', session='ses_neg', idle=2),
+                           cand('changes', session='ses_after_edit', idle=9)]
+        cp = self.cp()
+        cp['phase'] = 'ci'
+        self.w.save_checkpoint(cp)
+        self.w.clear_retry('issue:68')
+        self.cycle()
+        cp = self.cp()
+        self.assertEqual(cp['review_negative_session'], 'ses_after_edit')
+        self.assertEqual(cp['phase'], 'code')
+        self.assertNotIn('review-negative:issue:68', json.loads(self.w.notices_file.read_text())
+                         if self.w.notices_file.exists() else {}, 'a new session after a change is not a BLOCKER')
+        self.assertLess(self.w.retry_map()['issue:68']['until'] - m.time.time(), 3000,
+                        'a real change routes with the normal short retry')
+        cp['phase'] = 'ci'
+        self.w.save_checkpoint(cp)
+        self.w.clear_retry('issue:68')
+        self.cycle()  # the same new session again, nothing changed since: BLOCKER
+        notices = json.loads(self.w.notices_file.read_text())
+        self.assertIn('BLOCKER', notices['review-negative:issue:68']['message'])
+        self.assertGreater(self.w.retry_map()['issue:68']['until'] - m.time.time(), 3000)
+        self.assertEqual(self.merges, [])
+
     def test_n_reapproval_of_same_tree_with_unchanged_description_is_not_accepted(self):
         # B4: negative review of TREE1, the description is NOT changed, and a newer approve covers TREE1.
         # That approve is refused: nothing changed since the negative review.
