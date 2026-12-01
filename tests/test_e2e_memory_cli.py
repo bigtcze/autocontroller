@@ -129,6 +129,8 @@ class EngramBackendIdentityTests(E2EBase):
 
     def test_backend_is_the_stand_in_or_the_real_binary_the_environment_selected(self):
         source = os.environ.get(ew.ENGRAM_BINARY_ENV, '')
+        self.assertEqual(self.world.engram_backend['service'], 'engram')
+        self.assertEqual(self.world.engram_backend['status'], 'ok')
         version = self.world.engram_backend['version']
         if not source:
             self.assertEqual(self.world.engram_backend['backend'], 'stand-in')

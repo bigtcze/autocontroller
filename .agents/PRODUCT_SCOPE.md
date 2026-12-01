@@ -45,8 +45,9 @@ is explicit; see `.agents/SECURITY.md`), bypassing protections.
 
 ## Explicit unknowns / not yet available
 
-- Fresh VMs and real GitHub/OpenCode services are not verified by automated checks
-  (`docs/VALIDATION.md`). This is not a release gate.
+- Fresh-VM onboarding with real GitHub authentication and real OpenCode services is
+  not verified by automated checks (`docs/VALIDATION.md`). The disposable-VM suite
+  performs fresh-VM installs, but live GitHub and OpenCode behaviour is not a release gate.
 - Managed `update` and `rollback` have not run against a real release, because no
   public release exists yet. Their GitHub download and digest checks are simulated.
 - The controller never updates itself; this is by design, not a gap.

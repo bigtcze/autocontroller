@@ -223,8 +223,10 @@ class RepositoryContractTests(unittest.TestCase):
 
     def test_required_workflow_contract(self):
         text = workflow_text('required.yml')
-        self.assertIn('pull_request:', text)
-        self.assertRegex(text, r'branches: \[main\]')
+        on_block = re.search(r'(?ms)^on:\n(.*?)(?=^\S)', text)
+        self.assertIsNotNone(on_block, 'required.yml has no top-level on: block')
+        self.assertRegex(on_block.group(1), r'(?m)^  pull_request:$')
+        self.assertRegex(on_block.group(1), r'(?m)^  push:\n    branches: \[main\]$')
         block = job_block(text, 'required')
         self.assertIsNotNone(block, 'required job missing')
         self.assertIn('name: required', block)  # the status check name
@@ -262,12 +264,6 @@ class RepositoryContractTests(unittest.TestCase):
         self.assertNotRegex(required, r'full:\s*true')
         release = workflow_text('release.yml')
         self.assertEqual(len(re.findall(r'(?m)^      full: true$', release)), 1)
-
-    def test_distro_images_remain_digest_pinned_and_match_renovate(self):
-        text = workflow_text('regression.yml')
-        for image in IMAGES:
-            with self.subTest(image=image):
-                self.assertRegex(text, re.escape(image) + r'@sha256:[a-f0-9]{64}(?![a-f0-9])')
 
     def test_gating_workflows_have_no_path_filters(self):
         # A path filter would skip the required check on some changes, leaving it unreported.

@@ -75,10 +75,9 @@ echo "== config.example.json through the controller's validate_config (pure func
 # The shipped example has no projects, and validate_config fails closed on that by design, so it is
 # validated here as a template: one placeholder project (example-owner fixtures) is added to a copy in
 # the temporary HOME. The shipped file is not modified.
-python3 -B - "$TMP/config.json" <<'PY'
+python3 -B - <<'PY'
 import importlib.util
 import json
-import sys
 from pathlib import Path
 
 ROOT = Path.cwd()
@@ -90,12 +89,24 @@ config['projects'] = [{
     'name': 'example-project', 'repo': 'example-owner/example-project', 'directory': '/home/example/repositories/example-project',
     'project_owner': 'example-owner', 'project_number': 1,
 }]
-Path(sys.argv[1]).write_text(json.dumps(config, indent=2) + '\n', encoding='utf-8')
 try:
     controller.validate_config(config)
 except controller.ControllerError as exc:
     raise SystemExit(f'config.example.json rejected as a template: {exc}')
 print('config ok: config.example.json (with one placeholder project)')
+PY
+
+echo "== compile every top-level runtime module in memory (no __pycache__, no import)"
+# opencode-project-safe.py reads AUTONOMY_* variables at import time, so it is compiled, not imported.
+python3 -B - <<'PY'
+from pathlib import Path
+
+ROOT = Path.cwd()
+for path in sorted(ROOT.glob('*.py')):
+    if path.name.startswith('test'):
+        continue
+    compile(path.read_text(encoding='utf-8'), str(path), 'exec')
+    print('compile ok:', path.name)
 PY
 
 echo "compat smoke passed"

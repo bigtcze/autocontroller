@@ -4,8 +4,7 @@ This document describes how the offline suite exercises `onboarding.py` and the
 controller's selection and admission rules, what the simulation assumes, and what it does not verify live.
 
 Everything in the offline part runs with no network, no GitHub or OpenCode
-credentials and no systemd. The live path is a documented procedure that has not
-been run.
+credentials and no systemd. The live path is not verified and is not a release gate.
 
 ## 1. Simulation contract
 
@@ -134,7 +133,8 @@ Each fix has a regression test that fails on the unfixed code.
 ## 6. Fake semantics: assumptions to confirm live
 
 The fake encodes assumptions about GitHub and the `gh` CLI. None of them has been
-checked against live GitHub. A live run must confirm or correct each one.
+checked against live GitHub. They are unverified assumptions, not requirements; any
+future live check would confirm or correct each one.
 
 1. `gh auth status --hostname github.com` exit codes and the `auth login --web --scopes` argv.
 2. `gh api -i user` returns an `X-OAuth-Scopes` header, and `gh auth refresh --scopes` adds scopes.

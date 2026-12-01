@@ -1361,28 +1361,26 @@ class MaintenanceDueTests(E2EBase):
         self.drive('alpha', 1)
         self.assertEqual(len(self.sessions()), 1, 'the only AI call is the release-preparation session')
 
-    # Each negative is a state where maintenance is not due: no AI session and no checkpoint.
-    # A non-technical merged PR would be published under a patch version, so it also blocks.
-    NOT_DUE = {
-        'fewer than three merged Renovate PRs': dict(release_days_ago=20, renovate=2),
-        'release younger than 14 days': dict(release_days_ago=5, renovate=3),
-        'non-technical merged PR': dict(release_days_ago=20, renovate=3, human=1),
-    }
-
-    def _assert_not_due(self, **kwargs):
-        self._project_with_release(**kwargs)
+    # Not-due negatives: no AI session and no checkpoint. Each case needs its own world (E2EBase
+    # builds one per test), so each is a separate test rather than a subTest loop.
+    def test_not_due_with_too_few_renovate_prs_makes_no_ai_call(self):
+        self._project_with_release(release_days_ago=20, renovate=2)
         self.drive('alpha', 2)
         self.assertEqual(self.sessions(), [], 'no AI session while maintenance is not due')
         self.assertIsNone(self.checkpoint())
 
-    def test_not_due_with_too_few_renovate_prs_makes_no_ai_call(self):
-        self._assert_not_due(**self.NOT_DUE['fewer than three merged Renovate PRs'])
-
     def test_not_due_with_release_younger_than_fourteen_days_makes_no_ai_call(self):
-        self._assert_not_due(**self.NOT_DUE['release younger than 14 days'])
+        self._project_with_release(release_days_ago=5, renovate=3)
+        self.drive('alpha', 2)
+        self.assertEqual(self.sessions(), [], 'no AI session while maintenance is not due')
+        self.assertIsNone(self.checkpoint())
 
     def test_non_technical_merged_pr_blocks_maintenance_even_with_three_renovate_prs(self):
-        self._assert_not_due(**self.NOT_DUE['non-technical merged PR'])
+        # A non-technical merged PR would be published under a patch version, so it also blocks.
+        self._project_with_release(release_days_ago=20, renovate=3, human=1)
+        self.drive('alpha', 2)
+        self.assertEqual(self.sessions(), [], 'no AI session while maintenance is not due')
+        self.assertIsNone(self.checkpoint())
 
 
 if __name__ == '__main__':

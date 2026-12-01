@@ -8,9 +8,11 @@
 # full offline suite instead, as an unprivileged user.
 #
 # Clean distribution containers prove OS/Python compatibility only. They do NOT
-# prove systemd, lingering, APT installation of the controller, reboot survival
-# or live GitHub/OpenCode behaviour. CI does not verify those, and they are not a release
-# gate (see docs/VALIDATION.md).
+# prove systemd, lingering, APT installation of the controller or reboot survival.
+# Those are release-gated through the scheduled VM lifecycle evidence (a successful
+# VM-suite run on the exact candidate, see .agents/RELEASE_QUALITY.md).
+# Live GitHub and OpenCode behaviour is not verified and is not a release gate
+# (see docs/VALIDATION.md).
 name: regression
 on:
   workflow_call:
