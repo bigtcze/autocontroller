@@ -12,10 +12,10 @@ Status: unreleased; under development. No public release has been published.
   one-time import of existing open Issues authored by the owner, members or
   collaborators, mandatory bootstrap Issue, config write, service enablement;
   `status`, `logs`, `doctor`, `memory`, `start`, `stop`, `add`.
-- **Controller** (`autonomy-controller.py`; objective external blockers park the task without paid retries, see README): one worker per repository, one
+- **Controller** (`autonomy-controller.py`): one worker per repository, one
   active task per repository; checkpoint recovery; mandatory bootstrap gate;
   verified Renovate PRs first; OMO-driven backlog selection from Project
-  members only; persistent retry/quota backoff; exact-SHA PR and merged-commit
+  members only; persistent retry/quota backoff; objective-blocker parking without paid retries; exact-SHA PR and merged-commit
   CI verification; repair PRs; Project status sync.
 - **Safe wrapper** (`opencode-project-safe.py`): runs one OpenCode session per
   task, durable pending markers, crash/restart recovery of the owned session.

@@ -183,7 +183,7 @@ class ChangedConditions(BlockedTaskBase):
         with patch.object(m.time, 'time', return_value=time.time() + w.interval + 5):
             w.recheck_blockers()
         self.assertEqual(w.retry_map()['issue:11']['until'], 0)
-        self.assertNotIn('blocked', w.retry_map()['issue:11'])
+        self.assertEqual(w.retry_map()['issue:11']['blocked']['reason'], 'missing deploy credential')
 
         # Re-entering selection: OMO picks #11 again, then the parked checkpoint is restored and one coding run starts.
         calls = []
@@ -220,6 +220,12 @@ class ChangedConditions(BlockedTaskBase):
                          ('issue', 11, self.board[0]['url']))
         self.assertEqual(restored['phase'], 'code')
         self.assertIn('conditions changed', restored['review_feedback'])
+        # The recorded reason survives the change-driven wake and reaches the resume prompt.
+        self.assertIn('missing deploy credential', restored['review_feedback'])
+        self.assertNotIn('re-evaluate the recorded blocker ;', restored['review_feedback'])
+        # Woken entries keep their reason but are never judged as still blocked again.
+        self.assertEqual(w.retry_map()['issue:11']['until'], 0)
+        self.assertEqual(w.retry_map()['issue:11']['blocked']['reason'], 'missing deploy credential')
         # Pure read: nothing is saved or dropped until the caller does it.
         self.assertIn('parked', w.retry_map()['issue:11'])
         self.assertFalse(w.cycle_state.exists())
@@ -326,7 +332,7 @@ class ReleaseGateUnchanged(BlockedTaskBase):
         m.json_atomic(w.retries_file, {'issue:12': {'failures': 1, 'until': time.time() + 86400,
                                                     'reason': 'blocked: x',
                                                     'blocked': {'signature': 's', 'reason': 'x',
-                                                                'since': 0, 'checked_at': 0}}})
+                                                                'checked_at': 0}}})
         m.json_atomic(w.cycle_state, {'kind': 'issue', 'number': 11, 'url': self.board[0]['url'],
                                       'phase': 'release-approval', 'release_tag': 'v2.0.0',
                                       'release_sha': SHA, 'started': time.time()})
@@ -371,6 +377,28 @@ class RecheckFailureIsolated(BlockedTaskBase):
             w.recheck_blockers()  # must not raise
             self.assertIn('blocked', w.retry_map()['issue:11'])
             self.assertNotEqual(w.retry_map()['issue:11']['until'], 0)
+            w._cycle('issue', 12, issue(12)['url'], None)
+        ci.assert_called_once()
+
+    def test_non_controller_error_in_recheck_keeps_wait_and_unrelated_work_runs(self):
+        # A malformed GitHub blocker list raises TypeError/KeyError, not ControllerError.
+        w = self.worker
+        self.park()
+        w.save_checkpoint({'kind': 'issue', 'number': 12, 'url': issue(12)['url'], 'phase': 'ci',
+                           'pr_number': 33, 'started': time.time()})
+        self.pr = None
+        with patch.object(m, 'blockers_of', return_value=[{'number': None, 'state': 'open'}, {'number': 3, 'state': 'open'}]), \
+             patch.object(m.time, 'time', return_value=time.time() + w.interval + 5), \
+             patch.object(w, 'related_pr', side_effect=lambda kind, n, cp: draft_pr(33, draft=False) if n == 12 else None), \
+             patch.object(m, 'pr_ci_state', return_value='pending') as ci, \
+             patch.object(w, 'review_gate', return_value=False), \
+             patch.object(w, 'checkout_state', return_value=('main', False)), \
+             patch.object(w, 'notice') as notice:
+            w.recheck_blockers()  # must not raise
+            entry = w.retry_map()['issue:11']
+            self.assertNotEqual(entry['until'], 0)
+            self.assertIn('blocked', entry)
+            self.assertTrue(any(c.args[0] == 'blocked-recheck:issue:11' for c in notice.call_args_list))
             w._cycle('issue', 12, issue(12)['url'], None)
         ci.assert_called_once()
 
@@ -457,7 +485,7 @@ class RestoreCrashAndMaintenance(BlockedTaskBase):
         w = self.worker
         m.json_atomic(w.retries_file, {'maintenance:0': {'failures': 1, 'until': 0, 'reason': 'blocked: x',
                                                           'blocked': {'signature': 's', 'reason': 'x',
-                                                                      'since': 0, 'checked_at': 0},
+                                                                      'checked_at': 0},
                                                           'parked': {'kind': 'maintenance', 'number': 0,
                                                                      'url': 'v1.0.0', 'release_tag': 'v1.0.0',
                                                                      'phase': 'code', 'started': 0}}})

@@ -897,7 +897,7 @@ class ProjectWorker:
         # The wait is recorded BEFORE any GitHub read: a failed read cannot cause a paid rerun.
         # signature None means "no baseline yet"; recheck_blockers stores the first snapshot without waking.
         entry={"failures":failures,"until":now+BLOCKED_RECHECK_SECONDS,"reason":"blocked: "+reason,
-               "blocked":{"signature":None,"reason":reason,"since":now,"checked_at":now}}
+               "blocked":{"signature":None,"reason":reason,"checked_at":now}}
         parkable=(kind in ("issue","renovate","maintenance") and checkpoint.get("phase")=="code"
                   and not checkpoint.get("repairing") and not self.is_bootstrap(kind,number)
                   and not self.pending.exists() and self.checkout_neutral())
@@ -915,7 +915,7 @@ class ProjectWorker:
         self.notice(f"blocked:{key}",f"{key} blocked by an objective prerequisite, {state}: {reason[:160]}",warning=True)
         try:
             entry["blocked"]["signature"]=self.blocker_conditions(kind,number,snapshot_checkpoint)
-        except ControllerError as exc:
+        except Exception as exc:
             self.notice(f"blocked-baseline:{key}",f"{key}: blocker baseline unavailable, will record it on recheck ({str(exc)[:160]})")
             return
         val=self.retry_map()
@@ -1816,7 +1816,7 @@ class ProjectWorker:
                 if base is None:
                     base=self.base_head()
                 current=self.blocker_conditions(kind,number,checkpoint,base=base)
-            except ControllerError as exc:
+            except Exception as exc:
                 # Fail closed for THIS task only: the wait stays, unrelated work keeps running.
                 self.notice(f"blocked-recheck:{key}",f"{key}: blocker recheck failed, keeping the wait ({str(exc)[:160]})")
                 continue
@@ -1829,8 +1829,9 @@ class ProjectWorker:
                 blocked["checked_at"]=now
                 changed=True
                 continue
+            # Woken: until=0 removes the wait. `blocked` stays for the restore prompt; the loop above
+            # skips entries whose until has passed, so a woken entry is never re-judged as still blocked.
             entry["until"]=0
-            entry.pop("blocked",None)
             changed=True
             self.notice(f"blocked-changed:{key}",f"{key}: blocker conditions changed; resuming re-evaluation of: {str(blocked.get('reason',''))[:160]}",warning=False)
         if changed:
