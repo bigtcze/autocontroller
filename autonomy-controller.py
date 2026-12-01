@@ -1467,10 +1467,12 @@ class ProjectWorker:
     def review_evidence(self, kind: str, number: int, head_sha: str) -> tuple[dict | None, str]:
         """Return (evidence, reason). Evidence proves a completed native oracle reviewed the head TREE.
 
-        Structure only: the wrapper lists oracle candidates from OpenCode session metadata; this accepts
-        the latest one that succeeded, is idle, is not active, has a complete snapshot, and whose every
-        snapshot equals the PR head's git tree. Review outcome and content are never inspected.
-        Infrastructure failures raise (backoff, checkpoint kept); only absence/mismatch returns None.
+        The newest oracle session covering the head tree decides, whatever its status (B3). It must be
+        completed, idle, inactive, with a complete snapshot, and its single ORACLE_REVIEW_OUTCOME line (the
+        last non-empty line, finish stop) must name the head tree. `changes` returns negative evidence even
+        from a continued session; `approve` is accepted only from a session whose snapshots are all the head
+        tree. Anything else returns None with a reason. Infrastructure failures raise (backoff, checkpoint
+        kept); only absence or mismatch returns None.
         """
         if not re.fullmatch(r"[a-fA-F0-9]{40}", head_sha or ""):
             raise ControllerError("Cannot verify review evidence for an invalid PR head SHA")
@@ -1497,48 +1499,62 @@ class ProjectWorker:
         def number_of(value) -> float:
             return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else 0.0
 
-        accepted = [c for c in candidates if isinstance(c, dict)
-                    and c.get("outcome") == "succeeded" and number_of(c.get("idle")) > 0
-                    and c.get("active") is False and c.get("snapshot_complete") is True
-                    and c.get("trees") == [tree]
+        # B3: the newest oracle session that covers the head tree decides, whatever its status. A newer session
+        # that does not qualify (failed, still active, continued across trees) must not lose to an older approve.
+        # Active or not-idle sessions rank as newest; otherwise order by idle, then created.
+        covering = [c for c in candidates if isinstance(c, dict) and isinstance(c.get("trees"), list)
+                    and tree in c.get("trees")
                     and isinstance(c.get("session"), str) and isinstance(c.get("root"), str)]
-        if not accepted:
-            # A continued oracle session that also saw an earlier tree is never accepted (the final review
-            # must be a fresh session on the head tree). Name that case so the agent starts a new session.
-            continued = [c for c in candidates if isinstance(c, dict)
-                         and c.get("outcome") == "succeeded" and number_of(c.get("idle")) > 0
-                         and c.get("active") is False and c.get("snapshot_complete") is True
-                         and isinstance(c.get("trees"), list) and tree in c.get("trees") and len(c["trees"]) > 1]
-            if continued:
-                session = str(continued[0].get("session") or "unknown")
-                others = len([t for t in continued[0]["trees"] if t != tree])
-                return None, (f"oracle session {session} was continued across trees (it also saw {others} "
-                              f"other tree(s)); start a new oracle session on head tree {tree[:12]}")
-            return None, (f"no completed, idle, inactive oracle session with a complete snapshot "
-                          f"where every snapshot equals tree {tree[:12]} ({len(candidates)} candidate(s) inspected)")
-        # The latest structurally qualifying oracle session decides. An older approve is superseded by a newer
-        # changes; a newer approve supersedes an older changes (description-only correction, same tree).
-        latest = max(accepted, key=lambda c: (number_of(c.get("idle")), number_of(c.get("created"))))
+        if not covering:
+            return None, (f"no oracle session covers head tree {tree[:12]} "
+                          f"({len(candidates)} candidate(s) inspected)")
+
+        def rank(c: dict) -> tuple:
+            still_running = c.get("active") is not False or number_of(c.get("idle")) <= 0
+            return (1 if still_running else 0, number_of(c.get("idle")), number_of(c.get("created")))
+
+        latest = max(covering, key=rank)
         session, root = latest["session"], latest["root"]
-        lines = latest.get("outcome_lines")
-        if not isinstance(lines, list):
-            return None, f"oracle session {session} has no readable outcome lines"
-        if len(lines) != 1:
-            return None, (f"oracle session {session} has {len(lines)} ORACLE_REVIEW_OUTCOME lines; "
-                          "exactly one is required")
-        match = OUTCOME_LINE.fullmatch(lines[0]) if isinstance(lines[0], str) else None
-        if not match:
-            return None, f"oracle session {session} has a malformed ORACLE_REVIEW_OUTCOME line"
-        if match.group(2) != tree:
-            return None, (f"oracle session {session} reviewed tree {match.group(2)[:12]}, "
-                          f"not head tree {tree[:12]}")
-        if latest.get("final_finish") != "stop":
-            return None, f"oracle session {session} did not finish with stop; its outcome is not final"
-        # The outcome line must be the last non-empty line of the final message (the contract says "ends with").
-        if latest.get("last_line") != lines[0]:
-            return None, f"oracle session {session} has an ORACLE_REVIEW_OUTCOME line that is not its last line"
-        if match.group(1) == "changes":
+        if latest.get("active") is not False or number_of(latest.get("idle")) <= 0:
+            return None, f"newer oracle session {session} on head tree {tree[:12]} is still running; not a final review"
+        if latest.get("outcome") != "succeeded":
+            return None, (f"newer oracle session {session} on head tree {tree[:12]} has outcome "
+                          f"{latest.get('outcome') or 'none'}; not a qualifying review")
+        if latest.get("snapshot_complete") is not True:
+            return None, f"newer oracle session {session} has an incomplete snapshot; not a qualifying review"
+        def outcome_of(c: dict) -> tuple[str | None, str | None]:
+            """(problem, verdict). verdict is 'approve' or 'changes' only when the final line is valid."""
+            lines = c.get("outcome_lines")
+            if not isinstance(lines, list):
+                return f"oracle session {c['session']} has no readable outcome lines", None
+            if len(lines) != 1:
+                return (f"oracle session {c['session']} has {len(lines)} ORACLE_REVIEW_OUTCOME lines; "
+                        "exactly one is required"), None
+            match = OUTCOME_LINE.fullmatch(lines[0]) if isinstance(lines[0], str) else None
+            if not match:
+                return f"oracle session {c['session']} has a malformed ORACLE_REVIEW_OUTCOME line", None
+            if match.group(2) != tree:
+                return (f"oracle session {c['session']} reviewed tree {match.group(2)[:12]}, "
+                        f"not head tree {tree[:12]}"), None
+            if c.get("final_finish") != "stop":
+                return f"oracle session {c['session']} did not finish with stop; its outcome is not final", None
+            # The outcome line must be the last non-empty line of the final message (the contract says "ends with").
+            if c.get("last_line") != lines[0]:
+                return (f"oracle session {c['session']} has an ORACLE_REVIEW_OUTCOME line that is not its "
+                        "last line"), None
+            return None, match.group(1)
+
+        problem, verdict = outcome_of(latest)
+        if problem is None and verdict == "changes":
+            # A negative result stands even when the session also saw other trees (findings still route to fixer).
             return {"sha": head_sha, "tree": tree, "session": session, "root": root, "outcome": "changes"}, ""
+        # An approve is accepted only from a fresh session whose every snapshot is the head tree.
+        if latest.get("trees") != [tree]:
+            others = len([t for t in latest.get("trees") if t != tree])
+            return None, (f"oracle session {session} was continued across trees (it also saw {others} "
+                          f"other tree(s)); start a new oracle session on head tree {tree[:12]}")
+        if problem is not None:
+            return None, problem
         return {"sha": head_sha, "tree": tree, "session": session, "root": root, "outcome": "approve"}, ""
 
     def route_missing_review(self, checkpoint: dict, key: str, head: str, reason: str):
@@ -1589,28 +1605,41 @@ class ProjectWorker:
         Returns True when the task was routed back to the agent (caller must return).
         """
         head = str((pr.get("head") or {}).get("sha") or "")
+        # B4: the description is bound to a negative review by its hash. Only the PR body text is hashed.
+        body_hash = hashlib.sha256(str(pr.get("body") or "").encode("utf-8")).hexdigest()
         stored = checkpoint.get("review_evidence") or {}
         if head and stored.get("sha") == head and stored.get("outcome") == "approve":
             return False
         evidence, reason = self.review_evidence(kind, number, head)
         if evidence and evidence.get("outcome") == "approve":
+            # B4: an approve on the same tree as a negative review is refused while the description is unchanged.
+            # A changed tree or a changed body hash clears the binding. A checkpoint without a stored body hash is
+            # treated as bound (fail closed); the next negative route stores the hash.
+            if (checkpoint.get("review_negative_tree") == evidence.get("tree")
+                    and checkpoint.get("review_negative_body", body_hash) == body_hash):
+                self.route_missing_review(checkpoint, key, head,
+                                          "approve after a negative review of the same tree with no code or "
+                                          "description change")
+                return True
             checkpoint["review_evidence"] = evidence
             checkpoint.pop("review_missing_head", None)
             checkpoint.pop("review_negative_tree", None)
             checkpoint.pop("review_negative_session", None)
+            checkpoint.pop("review_negative_body", None)
             self.save_checkpoint(checkpoint)
             return False
         if evidence and evidence.get("outcome") == "changes":
-            self.route_negative_review(checkpoint, key, head, evidence)
+            self.route_negative_review(checkpoint, key, head, evidence, body_hash)
             return True
         self.route_missing_review(checkpoint, key, head, reason)
         return True
 
-    def route_negative_review(self, checkpoint: dict, key: str, head: str, evidence: dict):
+    def route_negative_review(self, checkpoint: dict, key: str, head: str, evidence: dict, body_hash: str):
         """The latest independent oracle review of this tree requested changes (a negative result, not missing).
 
         Returns to the agent (fixer). A repeat of the same negative session on an unchanged tree is a BLOCKER with a
-        one-hour retry. A repairing Renovate checkpoint stays in `ci` (no agent runs there).
+        one-hour retry. A repairing Renovate checkpoint stays in `ci` (no agent runs there). The PR body hash is
+        stored, so a re-approval of the same tree is refused unless the description changed (B4).
         """
         tree, session = str(evidence.get("tree") or ""), str(evidence.get("session") or "")
         repeated = checkpoint.get("review_negative_tree") == tree and checkpoint.get("review_negative_session") == session
@@ -1621,7 +1650,7 @@ class ProjectWorker:
             "of the same tree, with no artificial commit. Do not request another review of an unchanged tree whose "
             "findings were not addressed.")
         repair = bool(checkpoint.get("repairing")) and checkpoint.get("kind") == "renovate"
-        checkpoint.update(review_negative_tree=tree, review_negative_session=session)
+        checkpoint.update(review_negative_tree=tree, review_negative_session=session, review_negative_body=body_hash)
         checkpoint.pop("review_evidence", None)
         checkpoint.pop("ready_sha", None)
         if repair:

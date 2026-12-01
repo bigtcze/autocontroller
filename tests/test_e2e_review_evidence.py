@@ -4,8 +4,9 @@
 explicit scripted step option). (iii) runs through the REAL safe wrapper and the fake OpenCode V2
 store: the coding session's own `oracle` descendant carries the snapshot that the controller reads.
 
-Review outcome and content are never inspected by the controller; these tests check identity,
-freshness and independence only.
+The controller reads only the session structure and the single final ORACLE_REVIEW_OUTCOME line; it
+does not inspect review depth or content. These tests check identity, freshness, independence and the
+outcome line.
 """
 from test_e2e_controller import E2EBase, R, SHA_ISSUE
 from test_e2e_real_wrapper import RealWrapperBase
