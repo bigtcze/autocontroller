@@ -4,7 +4,7 @@
 Safety invariants (logical guards, not a sandbox):
 - Controller-spawned agent sessions carry AUTONOMY_* markers. Refuse lifecycle
   changes while any is present so an agent cannot upgrade or remove its controller.
-- Only names in a verified program set (the release's PROGRAM.json, a snapshot record, or the
+- Only names in a validated program set (the release's PROGRAM.json, a snapshot record, or the
   installed tree's own lists) are ever written or removed.
 - Writes are staged next to the destination and atomically replaced.
 """
@@ -98,7 +98,8 @@ def _remove(path: Path):
 
 
 # ---- program sets ------------------------------------------------------------------
-# A tree's program set is the lists in ITS OWN release_artifacts.py, never the running code's.
+# A tree's program set comes from its OWN PROGRAM.json (or, for a source install without one, its own
+# release_artifacts.py lists), and a snapshot's from its SNAPSHOT.json; never the running code's.
 # An update installs exactly what the verified release declares; a rollback restores exactly
 # the set its snapshot held (names a newer release added are removed, dropped ones restored).
 PROTECTED_NAMES = frozenset({'config.json', 'state', 'updates', 'rollback', 'VERSION', 'MANIFEST.sha256',
