@@ -268,12 +268,7 @@ class Gates(unittest.TestCase):
             self.assertEqual(m.pr_ci_state('org/demo',21),'failed')
         with patch.object(m.subprocess,'run',return_value=run([{'name':'required','bucket':'pass'},{'name':'lint','bucket':'pass'}])):
             self.assertEqual(m.pr_ci_state('org/demo',21),'passed')
-
-    def test_cancelled_checks_are_never_green(self):
-        class Result:
-            returncode=0;stderr='';stdout=''
-        def run(rows):
-            p=Result();p.stdout=json.dumps(rows);return p
+        # A cancelled check is never green, whether it is the aggregate itself or any other check.
         with patch.object(m.subprocess,'run',return_value=run([{'name':'required','bucket':'pass'},{'name':'lint','bucket':'cancel'}])):
             self.assertEqual(m.pr_ci_state('org/demo',21),'failed')
         with patch.object(m.subprocess,'run',return_value=run([{'name':'required','bucket':'cancel'},{'name':'lint','bucket':'pass'}])):

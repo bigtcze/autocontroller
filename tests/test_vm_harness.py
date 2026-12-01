@@ -7,18 +7,23 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import importlib
+import inspect
 import io
 import json
 import os
+import pkgutil
 import re
 import subprocess
 import sys
 import tarfile
 import tempfile
 import unittest
+from collections import Counter
 from pathlib import Path
 from unittest import mock
 
+import vmtest
 from vmtest import cloudinit, fetch, harness, manifest, qemu, runner, source
 from vmtest.runner import ScenarioAbort
 
@@ -385,10 +390,10 @@ class RunnerSemanticsTests(TempDirTest):
 
 class HarnessWiringTests(unittest.TestCase):
     def test_every_scenario_step_function_is_wired_exactly_once(self):
-        import inspect
-        from collections import Counter
-        from vmtest import scenario, scenario_engram, scenario_persist
-        modules = (scenario, scenario_persist, scenario_engram)
+        discovered = sorted(name for _, name, _ in pkgutil.iter_modules(vmtest.__path__) if name.startswith('scenario'))
+        self.assertTrue(discovered, 'no vmtest.scenario* modules discovered')
+        self.assertIn('scenario', discovered)
+        modules = [importlib.import_module('vmtest.' + name) for name in discovered]
         module_names = {mod.__name__ for mod in modules}
         defined = {}  # id(func) -> 'module.name', public step_* functions defined in the scenario modules
         for mod in modules:
