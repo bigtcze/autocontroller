@@ -1,0 +1,753 @@
+"""Independent oracle review evidence gate (issue #48) over the real ProjectWorker.
+
+Only the GitHub and OpenCode seams are replaced: the git-tree lookup, the wrapper listing call
+(`--oracle-reviews`) and the gh/CI reads. The controller's own gate, routing and merge code run
+unmodified. The gate reads only the session structure and the single final ORACLE_REVIEW_OUTCOME line;
+the review's depth and content are not inspected. The listing candidates below are native OpenCode
+metadata only.
+"""
+import importlib.util
+import json
+import subprocess
+import tempfile
+import threading
+import unittest
+from contextlib import ExitStack
+from pathlib import Path
+from unittest.mock import patch
+
+spec = importlib.util.spec_from_file_location('review_gate_controller', str(Path(__file__).resolve().parents[1] / 'autonomy-controller.py'))
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+
+SHA = 'a' * 40          # reviewed PR head
+NEW = 'b' * 40          # later head (fixer correction)
+TREE1 = '1' * 40
+TREE2 = '2' * 40
+URL = 'https://github.com/org/demo/issues/68'
+REAL_RUN = subprocess.run
+
+
+def outcome_line(verdict, tree):
+    return f'ORACLE_REVIEW_OUTCOME: {verdict} tree={tree}'
+
+
+def cand(verdict=None, tree=TREE1, **overrides):
+    """A listing candidate. `verdict` must be explicit ('approve' or 'changes') when the oracle emitted a line;
+    None models a session that emitted no outcome line. No default-positive outcome."""
+    lines = [outcome_line(verdict, tree)] if verdict else []
+    base = {'root': 'ses_root', 'session': 'ses_oracle', 'created': 1, 'idle': 2, 'outcome': 'succeeded',
+            'active': False, 'trees': [TREE1], 'snapshot_complete': True,
+            'final_finish': 'stop', 'outcome_lines': lines, 'last_line': lines[-1] if lines else None}
+    base.update(overrides)
+    return base
+
+
+class ReviewGate(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.w = m.ProjectWorker({'name': 'demo', 'repo': 'org/demo', 'directory': str(root / 'repo'),
+                                  'project_owner': 'org', 'project_number': 2},
+                                 {'state_dir': str(root / 'state'), 'opencode': 'oc', 'wrapper': 'wrapper'},
+                                 threading.Event(), threading.Lock())
+        self.w.pdir.mkdir(parents=True)
+        self.pr = {'number': 94, 'state': 'open', 'base': {'ref': 'main'}, 'head': {'sha': SHA},
+                   'body': 'original', 'draft': False}
+        self.trees = {SHA: TREE1, NEW: TREE2}
+        self.candidates = []
+        self.merges = []
+        self.lookups = []
+        self.prompts = []
+        self.on_agent = lambda: None
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.related_pr_stub = patch.object(self.w, 'related_pr', side_effect=lambda *a: dict(self.pr))
+        self.related_pr_stub.start()
+        self.related_pr_active = True
+        self.addCleanup(self.stop_related_pr_stub)
+        stack.enter_context(patch.object(m, 'pr_data', side_effect=lambda *a: dict(self.pr)))
+        stack.enter_context(patch.object(self.w, 'checkout_state', return_value=('main', False)))
+        stack.enter_context(patch.object(m, 'command', side_effect=self._command))
+        stack.enter_context(patch.object(m, 'pr_ci_state', return_value='passed'))
+        stack.enter_context(patch.object(m, 'issue_state', return_value='closed'))
+        stack.enter_context(patch.object(m, 'main_ci_state', return_value='passed'))
+        stack.enter_context(patch.object(self.w.project, 'items', return_value=[]))
+        stack.enter_context(patch.object(m, 'gh_json', side_effect=self._gh_json))
+        stack.enter_context(patch.object(m.subprocess, 'run', side_effect=self._run))
+        stack.enter_context(patch.object(self.w, 'run_wrapper', side_effect=self._agent))
+
+    # ----- seams ---------------------------------------------------------------
+    def _command(self, argv, **kwargs):
+        if argv[:3] == ['gh', 'pr', 'merge']:
+            self.merges.append(argv)
+            self.pr.update(state='closed', merged_at='2026-11-26T12:00:00Z', merge_commit_sha='m' * 40)
+            stored = getattr(self, 'pr_store', {}).get(int(argv[3]))
+            if stored is not None:
+                stored.update(state='closed', merged_at='2026-11-26T12:00:00Z', merge_commit_sha='m' * 40)
+        return ''
+
+    def _gh_json(self, *args, timeout=180):
+        path = args[1]
+        head = path.rsplit('/', 1)[-1]
+        if path.startswith('repos/org/demo/git/commits/') and head in self.trees:
+            return {'tree': {'sha': self.trees[head]}}
+        raise AssertionError(f'unmodelled gh_json call: {args}')
+
+    def _run(self, argv, *args, **kwargs):
+        if '--oracle-reviews' in argv:
+            self.lookups.append(list(argv[2:]))
+            payload = {'kind': 'issue', 'number': 68, 'candidates': list(self.candidates)}
+            return subprocess.CompletedProcess(argv, 0, json.dumps(payload), '')
+        return REAL_RUN(argv, *args, **kwargs)
+
+    def _agent(self, prompt, *args, **kwargs):
+        self.prompts.append(prompt)
+        self.on_agent()
+        return 0, 'agent pass'
+
+    # ----- helpers -------------------------------------------------------------
+    def checkpoint(self, phase, **extra):
+        cp = {'kind': 'issue', 'number': 68, 'url': URL, 'phase': phase, 'pr_number': 94,
+              'retry_same_task': True, **extra}
+        self.w.save_checkpoint(cp)
+        return cp
+
+    def cp(self):
+        return m.json_read(self.w.cycle_state, None)
+
+    def cycle(self):
+        self.w._cycle('issue', 68, URL, None)
+
+    def finish(self):
+        for _ in range(8):
+            if not self.w.cycle_state.exists():
+                return
+            self.cycle()
+        self.fail('checkpoint did not complete')
+
+    def stored(self, sha=SHA, tree=TREE1, outcome='approve'):
+        return {'sha': sha, 'tree': tree, 'session': 'ses_oracle', 'root': 'ses_root', 'outcome': outcome}
+
+    # ----- (a) green CI without evidence ----------------------------------------
+    def test_a_green_ci_without_review_evidence_never_reaches_ready_or_merge(self):
+        self.candidates = []
+        self.checkpoint('ci')
+        self.cycle()
+        cp = self.cp()
+        self.assertEqual(cp['phase'], 'code')
+        self.assertNotIn('ready_sha', cp)
+        self.assertNotIn('review_evidence', cp)
+        self.assertEqual(self.merges, [])
+        self.assertIn('oracle', cp['review_feedback'])
+        self.assertIn('evidence', cp['review_feedback'])
+        self.assertIn('issue:68', self.w.retry_map())
+        self.assertEqual(len(self.lookups), 1)
+
+    # ----- (b) stale evidence for an old head ------------------------------------
+    def test_b_evidence_for_old_head_is_not_reused_after_head_change(self):
+        self.candidates = [cand('approve')]  # oracle reviewed TREE1 only
+        self.checkpoint('ci', review_evidence=self.stored(SHA, TREE1))
+        self.pr['head']['sha'] = NEW  # tree TREE2
+        self.cycle()
+        cp = self.cp()
+        self.assertEqual(cp['phase'], 'code')
+        self.assertEqual(len(self.lookups), 1, 'a new head requires a fresh lookup')
+        self.assertNotIn('review_evidence', cp)
+        self.assertEqual(self.merges, [])
+
+    # ----- (c) rejected candidates ------------------------------------------------
+    def test_c_non_successful_incomplete_or_foreign_tree_candidates_are_rejected(self):
+        variants = {
+            'interrupted': dict(outcome='interrupted'),
+            'failed': dict(outcome='failed'),
+            'no_outcome_while_running': dict(outcome=None),
+            'other_tree': dict(trees=[TREE2]),
+            'mixed_trees': dict(trees=sorted([TREE1, TREE2])),
+            'incomplete_snapshot': dict(snapshot_complete=False),
+            'still_active': dict(active=True),
+            'not_idle': dict(idle=None),
+        }
+        for name, override in variants.items():
+            with self.subTest(variant=name):
+                self.pr['head']['sha'] = SHA
+                self.candidates = [cand(**override)]
+                self.checkpoint('ci')
+                self.cycle()
+                self.assertEqual(self.cp()['phase'], 'code')
+                self.assertNotIn('review_evidence', self.cp())
+                self.assertEqual(self.merges, [])
+
+    def test_continued_oracle_session_across_trees_is_refused_and_asks_for_a_new_session(self):
+        # Live (N1): a continued oracle session accumulates snapshots [old tree, head tree]. It must never
+        # count as review of the head tree; the reason and feedback must say to start a NEW oracle session.
+        self.pr['head']['sha'] = SHA  # head tree is TREE1
+        self.candidates = [cand(session='ses_continued', trees=[TREE2, TREE1])]
+        self.checkpoint('ci')
+        self.cycle()
+        cp = self.cp()
+        self.assertNotIn('review_evidence', cp, 'a mixed-tree continued session is never accepted')
+        self.assertEqual(cp['phase'], 'code')
+        self.assertEqual(self.merges, [])
+        reason = self.w.retry_map()['issue:68']['reason']
+        self.assertIn('ses_continued', reason)
+        self.assertIn('continued across trees', reason)
+        self.assertIn('start a new oracle session', reason)
+        self.assertIn('a NEW `oracle` session', cp['review_feedback'])
+        self.assertIn('continued or resumed session', cp['review_feedback'])
+
+    def test_c_wrapper_listing_failure_keeps_checkpoint_and_does_not_route_to_code(self):
+        self.checkpoint('ci')
+        with patch.object(m.subprocess, 'run', return_value=subprocess.CompletedProcess([], 2, '', 'api down')):
+            with self.assertRaises(m.ControllerError):
+                self.cycle()
+        self.assertEqual(self.cp()['phase'], 'ci')
+        self.assertEqual(self.merges, [])
+
+    # ----- (d) successful reviewed candidate ---------------------------------------
+    def test_d_successful_reviewed_candidate_reaches_merge_with_exact_head(self):
+        self.candidates = [cand('approve', session='ses_old', idle=2), cand('approve', session='ses_new', idle=9)]
+        self.checkpoint('ci')
+        self.cycle()
+        cp = self.cp()
+        self.assertEqual(cp['phase'], 'merge')
+        self.assertEqual(cp['ready_sha'], SHA)
+        self.assertEqual(cp['review_evidence']['session'], 'ses_new', 'latest completed candidate wins')
+        self.assertEqual(cp['review_evidence']['sha'], SHA)
+        self.finish()
+        self.assertEqual(len(self.merges), 1)
+        self.assertIn('--match-head-commit', self.merges[0])
+        self.assertEqual(self.merges[0][self.merges[0].index('--match-head-commit') + 1], SHA)
+        self.assertEqual(self.lookups, [['--oracle-reviews', 'issue', '68']])
+
+    # ----- (e) description-only and identical-tree commits -------------------------
+    def test_e_description_only_edit_at_same_head_needs_no_new_lookup(self):
+        self.candidates = []  # no oracle at all: the stored evidence alone must suffice
+        self.checkpoint('ci', review_evidence=self.stored(SHA, TREE1))
+        self.pr['body'] = 'corrected wording only'
+        self.finish()
+        self.assertEqual(self.lookups, [])
+        self.assertEqual(len(self.merges), 1)
+
+    def test_e_new_commit_with_identical_tree_is_accepted_by_existing_review(self):
+        self.trees[NEW] = TREE1  # same git tree, new commit
+        self.pr['head']['sha'] = NEW
+        self.candidates = [cand('approve')]
+        self.checkpoint('ci', review_evidence=self.stored(SHA, TREE1))
+        self.finish()
+        self.assertEqual(len(self.lookups), 1)
+        self.assertEqual(self.merges[0][-1], NEW)
+
+    # ----- (n) outcome contract (issue #48 / #53) -------------------------------------
+    def test_n_negative_review_blocks_merge_then_fixer_commit_and_new_approve_merges_exact_sha(self):
+        # Completed negative review on the head tree: no merge, back to code with the negative feedback.
+        self.candidates = [cand('changes', session='ses_negative')]
+        self.checkpoint('ci')
+        self.cycle()
+        cp = self.cp()
+        self.assertEqual(cp['phase'], 'code')
+        self.assertEqual(self.merges, [])
+        self.assertEqual(cp['review_negative_tree'], TREE1)
+        self.assertEqual(cp['review_negative_session'], 'ses_negative')
+        self.assertIn('requested changes', cp['review_feedback'])
+        self.assertIn('Route the findings to `fixer`', cp['review_feedback'])
+        self.assertIn('ses_negative', cp['review_feedback'])
+        # Fixer commit: new head tree, then a NEW oracle session approves that tree.
+        self.trees[NEW] = TREE2
+        self.pr['head']['sha'] = NEW
+        self.candidates = [cand('changes', session='ses_negative'),
+                           cand('approve', tree=TREE2, session='ses_new_approve', trees=[TREE2], idle=9)]
+        self.checkpoint('code', review_negative_tree=TREE1, review_negative_session='ses_negative')
+        self.finish()
+        self.assertEqual(len(self.merges), 1)
+        self.assertEqual(self.merges[0][-1], NEW)
+
+    def test_n_description_only_correction_on_same_tree_merges_on_newer_approve_without_commit(self):
+        # B4: negative review of TREE1 through the real route (its PR body hash is stored), then the description
+        # is corrected at the same head and the oracle re-reviews the same tree. The changed body is accepted.
+        self.candidates = [cand('changes', session='ses_negative', idle=2)]
+        self.checkpoint('ci')
+        self.cycle()
+        self.assertEqual(self.cp()['phase'], 'code')
+        self.assertEqual(self.merges, [])
+        self.pr['body'] = 'corrected wording only'
+        self.candidates = [cand('changes', session='ses_negative', idle=2),
+                           cand('approve', session='ses_correction_approve', idle=9)]
+        self.finish()
+        self.assertEqual(len(self.merges), 1)
+        self.assertEqual(self.merges[0][-1], SHA, 'no artificial commit: the same head SHA merges')
+
+    def test_b5_description_edit_seen_on_a_repeat_of_the_same_negative_does_not_move_the_binding(self):
+        # B5: negative ses_neg observed with body A. The description is corrected to B, but no new oracle runs,
+        # so ses_neg is still the newest session on the same tree. That repeat must not raise the false
+        # "nothing changed" BLOCKER and must not move the binding to B. A new approve must then merge.
+        self.candidates = [cand('changes', session='ses_neg', idle=2)]
+        self.checkpoint('ci')
+        self.cycle()  # negative observed with body A
+        self.assertEqual(self.cp()['review_negative_body'], m.hashlib.sha256(b'original').hexdigest())
+        self.pr['body'] = 'corrected description B'
+        self.w.clear_retry('issue:68')
+        # Back at ci with the negative bookkeeping intact (only the phase moves, as the real loop does).
+        cp = self.cp()
+        cp['phase'] = 'ci'
+        self.w.save_checkpoint(cp)
+        self.cycle()  # ses_neg is still the newest session on the same tree
+        cp = self.cp()
+        self.assertEqual(cp['review_negative_body'], m.hashlib.sha256(b'original').hexdigest(),
+                         'the binding stays at the first observed body, not the corrected one')
+        self.assertEqual(cp['phase'], 'code')
+        self.assertIn('NEW `oracle` review', cp['review_feedback'])
+        self.assertIn('PR description changed', cp['review_feedback'])
+        self.assertEqual(self.merges, [])
+        notices = json.loads(self.w.notices_file.read_text()) if self.w.notices_file.exists() else {}
+        self.assertNotIn('review-negative:issue:68', notices, 'a changed description must not raise the BLOCKER')
+        self.assertLess(self.w.retry_map()['issue:68']['until'] - m.time.time(), 3000,
+                        'a changed description uses the normal short retry, not the hourly one')
+        # A new approve session on the same tree, same head SHA, must merge: the description did change.
+        self.w.clear_retry('issue:68')
+        self.candidates = [cand('changes', session='ses_neg', idle=2),
+                           cand('approve', session='ses_new_approve', idle=9)]
+        self.finish()
+        self.assertEqual(len(self.merges), 1)
+        self.assertEqual(self.merges[0][-1], SHA, 'no commit: the same head SHA merges after the description change')
+
+    def test_b6_repeat_of_negative_after_description_change_becomes_hourly_blocker_not_flat_600s(self):
+        # B6: negative with body A, the body changes to B (described_changed, 600 s). Then the same negative
+        # comes back again with nothing changed since that sighting: it must be the hourly BLOCKER, not a flat
+        # 600 s paid pass forever. A later new approve on the same tree still merges (binding A != B).
+        self.candidates = [cand('changes', session='ses_neg', idle=2)]
+        self.checkpoint('ci')
+        self.cycle()  # first sighting, body A
+        self.pr['body'] = 'corrected description B'
+        cp = self.cp()
+        cp['phase'] = 'ci'
+        self.w.save_checkpoint(cp)
+        self.w.clear_retry('issue:68')
+        self.cycle()  # described_changed: body B seen, no BLOCKER
+        self.assertNotIn('review-negative:issue:68', json.loads(self.w.notices_file.read_text())
+                         if self.w.notices_file.exists() else {})
+        cp = self.cp()
+        cp['phase'] = 'ci'
+        self.w.save_checkpoint(cp)  # the agent did nothing; the code→ci transition cleared the retry
+        self.w.clear_retry('issue:68')
+        self.cycle()  # same negative, body still B: nothing changed since the last sighting
+        notices = json.loads(self.w.notices_file.read_text())
+        self.assertIn('BLOCKER', notices['review-negative:issue:68']['message'])
+        self.assertGreater(self.w.retry_map()['issue:68']['until'] - m.time.time(), 3000,
+                           'the repeat must wait an hour, not the flat 600 s')
+        self.assertEqual(self.cp()['review_negative_body'], m.hashlib.sha256(b'original').hexdigest(),
+                         'the binding stays at the first observed body A')
+        # A new approve on the same tree now merges, because the description changed since the negative (A != B).
+        self.w.clear_retry('issue:68')
+        self.candidates = [cand('changes', session='ses_neg', idle=2),
+                           cand('approve', session='ses_new_approve', idle=9)]
+        self.finish()
+        self.assertEqual(self.merges[-1][-1], SHA)
+
+    def test_b7_new_session_negative_on_a_corrected_description_is_routed_then_a_fresh_repeat_blocks(self):
+        # B7 two-pass: ses1 negative on A; description becomes B (described_changed, no BLOCKER); a NEW ses2 says
+        # changes on (T, B): that is a real review of the correction, so it routes at 600 s with no BLOCKER and binds
+        # B. A fresh ses3 on the unchanged (T, B) is then the repeat over unchanged evidence: the hourly BLOCKER.
+        self.candidates = [cand('changes', session='ses1', idle=2)]
+        self.checkpoint('ci')
+        self.cycle()  # ses1 negative on A, 600 s
+        self.assertLess(self.w.retry_map()['issue:68']['until'] - m.time.time(), 3000)
+        self.pr['body'] = 'corrected description B'
+        cp = self.cp()
+        cp['phase'] = 'ci'
+        self.w.save_checkpoint(cp)
+        self.w.clear_retry('issue:68')
+        self.cycle()  # ses1 still newest, body B observed: described_changed, no BLOCKER
+        self.assertNotIn('review-negative:issue:68', json.loads(self.w.notices_file.read_text())
+                         if self.w.notices_file.exists() else {})
+        self.candidates = [cand('changes', session='ses2', idle=9)]  # a NEW oracle reviews (T, B) and says changes
+        cp = self.cp()
+        cp['phase'] = 'ci'
+        self.w.save_checkpoint(cp)
+        self.w.clear_retry('issue:68')
+        self.cycle()
+        self.assertNotIn('review-negative:issue:68', json.loads(self.w.notices_file.read_text())
+                         if self.w.notices_file.exists() else {}, 'a new session reviewing the correction is not a repeat')
+        self.assertLess(self.w.retry_map()['issue:68']['until'] - m.time.time(), 3000, 'routes at the short retry')
+        self.assertEqual(self.cp()['review_negative_session'], 'ses2')
+        self.assertEqual(self.cp()['review_negative_body'], m.hashlib.sha256(b'corrected description B').hexdigest(),
+                         'a new session binds the body it reviewed')
+        self.candidates = [cand('changes', session='ses2', idle=9), cand('changes', session='ses3', idle=12)]
+        cp = self.cp()
+        cp['phase'] = 'ci'
+        self.w.save_checkpoint(cp)
+        self.w.clear_retry('issue:68')
+        self.cycle()  # ses3 is a fresh session on the unchanged (T, B): the repeat over unchanged evidence
+        notices = json.loads(self.w.notices_file.read_text())
+        self.assertIn('BLOCKER', notices['review-negative:issue:68']['message'])
+        self.assertGreater(self.w.retry_map()['issue:68']['until'] - m.time.time(), 3000)
+        self.assertEqual(self.merges, [])
+
+    def test_b6_fresh_changes_session_on_unchanged_tree_and_description_is_hourly_blocker(self):
+        # A fresh oracle session re-reviews unchanged evidence and says changes again: #48 forbids a paid pass
+        # on unchanged evidence, so this is the hourly BLOCKER, even though the session id is new.
+        self.candidates = [cand('changes', session='ses_first', idle=2)]
+        self.checkpoint('ci')
+        self.cycle()
+        self.assertEqual(self.cp()['phase'], 'code')
+        cp = self.cp()
+        cp['phase'] = 'ci'
+        self.w.save_checkpoint(cp)
+        self.w.clear_retry('issue:68')
+        self.candidates = [cand('changes', session='ses_first', idle=2),
+                           cand('changes', session='ses_fresh', idle=9)]
+        self.cycle()
+        notices = json.loads(self.w.notices_file.read_text())
+        self.assertIn('BLOCKER', notices['review-negative:issue:68']['message'])
+        self.assertGreater(self.w.retry_map()['issue:68']['until'] - m.time.time(), 3000)
+        self.assertEqual(self.cp()['review_negative_session'], 'ses_fresh')
+        self.assertEqual(self.merges, [])
+
+    def test_b6_negative_then_description_change_then_new_session_is_routed_not_blocked_then_repeat_blocks(self):
+        # Negative (ses_neg, body A) -> description changed to B -> a NEW oracle session says changes again on the
+        # same tree: that is a real new review of the changed description, so it routes normally (not a BLOCKER).
+        # The next sighting of that same new session with nothing changed is the hourly BLOCKER.
+        self.candidates = [cand('changes', session='ses_neg', idle=2)]
+        self.checkpoint('ci')
+        self.cycle()
+        self.pr['body'] = 'corrected description B'
+        self.candidates = [cand('changes', session='ses_neg', idle=2),
+                           cand('changes', session='ses_after_edit', idle=9)]
+        cp = self.cp()
+        cp['phase'] = 'ci'
+        self.w.save_checkpoint(cp)
+        self.w.clear_retry('issue:68')
+        self.cycle()
+        cp = self.cp()
+        self.assertEqual(cp['review_negative_session'], 'ses_after_edit')
+        self.assertEqual(cp['phase'], 'code')
+        self.assertNotIn('review-negative:issue:68', json.loads(self.w.notices_file.read_text())
+                         if self.w.notices_file.exists() else {}, 'a new session after a change is not a BLOCKER')
+        self.assertLess(self.w.retry_map()['issue:68']['until'] - m.time.time(), 3000,
+                        'a real change routes with the normal short retry')
+        cp['phase'] = 'ci'
+        self.w.save_checkpoint(cp)
+        self.w.clear_retry('issue:68')
+        self.cycle()  # the same new session again, nothing changed since: BLOCKER
+        notices = json.loads(self.w.notices_file.read_text())
+        self.assertIn('BLOCKER', notices['review-negative:issue:68']['message'])
+        self.assertGreater(self.w.retry_map()['issue:68']['until'] - m.time.time(), 3000)
+        self.assertEqual(self.merges, [])
+
+    def test_n_reapproval_of_same_tree_with_unchanged_description_is_not_accepted(self):
+        # B4: negative review of TREE1, the description is NOT changed, and a newer approve covers TREE1.
+        # That approve is refused: nothing changed since the negative review.
+        self.candidates = [cand('changes', session='ses_negative', idle=2)]
+        self.checkpoint('ci')
+        self.cycle()
+        self.assertEqual(self.cp()['phase'], 'code')
+        self.candidates = [cand('changes', session='ses_negative', idle=2),
+                           cand('approve', session='ses_unchanged_approve', idle=9)]
+        self.cycle()  # code: agent pass makes no change -> ci
+        self.cycle()  # ci: review_gate refuses the approve -> code with the BLOCKER-style retry
+        self.assertEqual(self.merges, [], 'an approve on an unchanged tree and description must not merge')
+        cp = self.cp()
+        self.assertEqual(cp['phase'], 'code')
+        self.assertNotIn('review_evidence', cp)
+        self.assertIn('approve after a negative review of the same tree with no code or description change',
+                      self.w.retry_map()['issue:68']['reason'])
+
+    def test_n_repeated_same_negative_session_on_unchanged_tree_is_blocker_with_hourly_retry(self):
+        self.candidates = [cand('changes', session='ses_negative')]
+        self.checkpoint('ci')
+        self.cycle()
+        self.assertEqual(self.cp()['phase'], 'code')
+        # The agent pass made no change: the head tree is still TREE1 and the latest result is the same session.
+        cp = self.cp()
+        cp['phase'] = 'ci'
+        self.w.save_checkpoint(cp)
+        self.cycle()
+        retry = self.w.retry_map()['issue:68']
+        self.assertGreater(retry['until'] - m.time.time(), 3000, 'a repeat of the same negative session waits an hour')
+        notices = json.loads(self.w.notices_file.read_text())
+        self.assertIn('BLOCKER', notices['review-negative:issue:68']['message'])
+        self.assertEqual(self.merges, [])
+
+    def test_n_missing_duplicate_malformed_wrong_tree_or_non_stop_outcome_never_merges(self):
+        variants = {
+            'missing_line': dict(outcome_lines=[]),
+            'duplicate_lines': dict(outcome_lines=[outcome_line('approve', TREE1), outcome_line('approve', TREE1)]),
+            'malformed_line': dict(outcome_lines=['ORACLE_REVIEW_OUTCOME: approve tree=' + TREE1 + ' extra']),
+            'uppercase_hex': dict(outcome_lines=['ORACLE_REVIEW_OUTCOME: approve tree=' + 'A' * 40]),
+            'wrong_tree': dict(outcome_lines=[outcome_line('approve', TREE2)]),
+            'non_stop_finish': dict(final_finish='length'),
+            'no_finish': dict(final_finish=None),
+        }
+        for name, override in variants.items():
+            with self.subTest(variant=name):
+                self.w.cycle_state.unlink(missing_ok=True)
+                self.candidates = [cand('approve', **override)]
+                self.checkpoint('ci')
+                self.cycle()
+                cp = self.cp()
+                self.assertNotIn('review_evidence', cp)
+                self.assertNotEqual(cp['phase'], 'merge')
+                self.assertEqual(self.merges, [])
+
+    def test_n_outcome_line_followed_by_other_text_is_not_the_last_line_and_never_merges(self):
+        # The contract says the line ENDS the final message. A valid line followed by more text is refused.
+        self.candidates = [cand('approve', last_line='thanks, done')]
+        self.checkpoint('ci')
+        self.cycle()
+        cp = self.cp()
+        self.assertNotIn('review_evidence', cp)
+        self.assertEqual(self.merges, [])
+        self.assertIn('not its last line', self.w.retry_map()['issue:68']['reason'])
+
+    def test_n_stored_approve_does_not_survive_an_agent_pass_that_adds_a_newer_changes_on_the_same_tree(self):
+        # B1: stored approve (ses_ok) on TREE1; PR CI fails, so the task goes to code; the agent pass adds a newer
+        # oracle `changes` session on the same tree. The stored approve must not carry the merge.
+        self.candidates = [cand('approve', session='ses_ok', idle=2)]
+        self.checkpoint('ci', review_evidence=self.stored(SHA, TREE1, 'approve'))
+        self.checkpoint_ci_state = 'failed'
+        ci_patch = patch.object(m, 'pr_ci_state', side_effect=lambda *a, **k: self.checkpoint_ci_state)
+        ci_patch.start()
+        self.addCleanup(ci_patch.stop)
+
+        def agent_adds_changes():
+            self.candidates = [cand('approve', session='ses_ok', idle=2),
+                               cand('changes', session='ses_newer_changes', idle=9)]
+            self.checkpoint_ci_state = 'passed'
+        self.on_agent = agent_adds_changes
+        # ci (CI failed) -> code -> agent pass adds changes -> the gate routes the negative review back to code.
+        for _ in range(3):
+            self.cycle()
+            if (self.cp() or {}).get('review_negative_session'):
+                break
+        self.assertEqual(self.merges, [], 'a newer changes on the same tree must block merge')
+        cp = self.cp()
+        self.assertEqual(cp['phase'], 'code')
+        self.assertEqual(cp.get('review_negative_session'), 'ses_newer_changes')
+        self.assertNotIn('review_evidence', cp)
+
+    # ----- (B3) the newest oracle session covering the head tree decides ----------------
+    def test_b3_older_fresh_approve_loses_to_newer_continued_changes_on_the_head_tree(self):
+        # (a) an older fresh approve, then a newer CONTINUED session (trees [T2, T1]) that ends in changes for T1.
+        self.candidates = [cand('approve', session='ses_fresh', idle=2),
+                           cand('changes', session='ses_continued', idle=9, trees=[TREE2, TREE1])]
+        self.checkpoint('ci')
+        self.cycle()
+        self.assertEqual(self.merges, [], 'a newer negative on the head tree must block the older approve')
+        cp = self.cp()
+        self.assertEqual(cp['phase'], 'code')
+        self.assertEqual(cp.get('review_negative_session'), 'ses_continued')
+        self.assertNotIn('review_evidence', cp)
+
+    def test_b3_older_fresh_approve_loses_to_newer_failed_session_on_the_head_tree(self):
+        # (b) an older fresh approve, then a newer session on the head tree whose outcome is failed.
+        self.candidates = [cand('approve', session='ses_fresh', idle=2),
+                           cand('approve', session='ses_failed', idle=9, outcome='failed')]
+        self.checkpoint('ci')
+        self.cycle()
+        self.assertEqual(self.merges, [])
+        cp = self.cp()
+        self.assertNotIn('review_evidence', cp)
+        self.assertEqual(cp['phase'], 'code')
+        reason = self.w.retry_map()['issue:68']['reason']
+        self.assertIn('ses_failed', reason)
+        self.assertIn('outcome failed', reason)
+
+    def test_b3_older_continued_changes_loses_to_newer_fresh_approve_and_merges(self):
+        # (c) an older continued changes, then a newer fresh approve on the head tree: the approve decides.
+        self.candidates = [cand('changes', session='ses_continued_old', idle=2, trees=[TREE2, TREE1]),
+                           cand('approve', session='ses_fresh_new', idle=9)]
+        self.checkpoint('ci')
+        self.finish()
+        self.assertEqual(len(self.merges), 1)
+        self.assertEqual(self.merges[0][-1], SHA)
+
+    def test_b3_newer_session_still_running_on_the_head_tree_blocks_merge(self):
+        # (d) an older fresh approve, then a newer oracle on the head tree that is still active or not idle.
+        variants = {
+            'active': dict(active=True, idle=9),
+            'not_idle': dict(idle=None),
+            'inactive_without_idle_time': dict(active=False, idle=0),
+        }
+        for name, override in variants.items():
+            with self.subTest(variant=name):
+                self.w.cycle_state.unlink(missing_ok=True)
+                self.w.clear_retry('issue:68')
+                self.candidates = [cand('approve', session='ses_fresh', idle=2),
+                                   cand('approve', session='ses_running', **override)]
+                self.checkpoint('ci')
+                self.cycle()
+                self.assertEqual(self.merges, [])
+                self.assertNotIn('review_evidence', self.cp())
+                self.assertIn('ses_running', self.w.retry_map()['issue:68']['reason'])
+
+    # ----- (f) restart and legacy checkpoints -------------------------------------
+    def test_f_restart_with_stored_evidence_for_current_head_skips_lookup(self):
+        self.candidates = []  # sessions cleaned up: stored evidence is the only proof
+        self.checkpoint('ci', review_evidence=self.stored(SHA, TREE1))
+        self.finish()
+        self.assertEqual(self.lookups, [])
+        self.assertEqual(len(self.merges), 1)
+
+    def test_f_legacy_merge_checkpoint_without_evidence_fails_closed_without_ai_or_lookup(self):
+        self.candidates = [cand('approve')]  # an accepted candidate exists but is not consulted at merge
+        self.checkpoint('merge', ready_sha=SHA)
+        self.cycle()
+        cp = self.cp()
+        self.assertEqual(cp['phase'], 'code')
+        self.assertNotIn('ready_sha', cp)
+        self.assertEqual(self.merges, [])
+        self.assertEqual(self.lookups, [])
+        self.assertIn('evidence', cp['review_feedback'])
+
+    # ----- (g) repeated missing evidence -----------------------------------------
+    def test_g_repeated_missing_evidence_at_same_head_is_blocker_with_hourly_retry(self):
+        self.candidates = []
+        self.checkpoint('ci')
+        self.cycle()
+        self.assertEqual(self.cp().get('review_missing_head'), SHA)
+        first = self.w.retry_map()['issue:68']['until'] - m.time.time()
+        self.assertLess(first, 3000, 'first miss uses the short retry')
+        cp = self.cp()
+        cp['phase'] = 'ci'
+        self.w.save_checkpoint(cp)
+        self.cycle()
+        retry = self.w.retry_map()['issue:68']
+        self.assertGreater(retry['until'] - m.time.time(), 3000, 'repeat at the same head waits an hour')
+        notices = json.loads(self.w.notices_file.read_text())
+        self.assertIn('BLOCKER', notices['review-missing:issue:68']['message'])
+        self.assertEqual(self.merges, [])
+        self.assertEqual(len(self.lookups), 2)
+
+    # ----- (B2) red-main repair PR without evidence must not deadlock ---------------
+    def repair_setup(self):
+        """Renovate repair checkpoint at ci (issue #48 review B2).
+
+        The repair PR (pr_number, open, head SHA) is what `related_pr` pins in ci. The original Renovate
+        PR (number 68 here, merged) is what the `code` branch would fall back to: the bug path.
+        """
+        # The original Renovate PR is a genuine verified bot PR (so the code-branch identity guard passes
+        # and the reaching of the "already merged" raise is the only thing that could fail).
+        renovate_repo = {'full_name': 'org/demo'}
+        original = {'number': 68, 'state': 'closed', 'merged_at': '2026-11-26T11:00:00Z',
+                    'base': {'ref': 'main', 'repo': renovate_repo}, 'draft': False,
+                    'user': {'login': 'renovate[bot]', 'type': 'Bot', 'id': 29139614},
+                    'head': {'sha': 'c' * 40, 'repo': renovate_repo}}
+        self.pr_store = {68: original, 94: dict(self.pr, number=94)}
+        # setUp stubs related_pr with a fixed PR; this test needs the real rule (repair pin in ci).
+        # patch.object on an instance sets an attribute; stopping it restores the class method.
+        self.stop_related_pr_stub()
+        pr_stub = patch.object(m, 'pr_data', side_effect=lambda repo, n: dict(self.pr_store[int(n)]))
+        pr_stub.start()
+        self.addCleanup(pr_stub.stop)
+        cp = {'kind': 'renovate', 'number': 68, 'url': 'https://github.com/org/demo/pull/68',
+              'phase': 'ci', 'pr_number': 94, 'repairing': True, 'retry_same_task': True,
+              'started': m.time.time()}
+        self.w.save_checkpoint(cp)
+
+    def stop_related_pr_stub(self):
+        if self.related_pr_active:
+            self.related_pr_stub.stop()
+            self.related_pr_active = False
+
+    def cycle_renovate(self):
+        self.w._cycle('renovate', 68, 'https://github.com/org/demo/pull/68', None)
+
+    def test_b2_repair_checkpoint_without_evidence_stays_in_ci_and_does_not_deadlock(self):
+        self.candidates = []
+        self.repair_setup()
+        self.cycle_renovate()  # must not raise "already merged before controller's CI/merge gate"
+        self.cycle_renovate()  # the repeat cycle must also not raise
+        cp = self.cp()
+        self.assertEqual(cp['phase'], 'ci', 'a repair checkpoint never routes to code on missing evidence')
+        self.assertEqual(cp['pr_number'], 94)
+        self.assertNotIn('ready_sha', cp)
+        self.assertEqual(self.prompts, [], 'no AI call for missing evidence on a repair checkpoint')
+        self.assertEqual(self.merges, [])
+        notices = json.loads(self.w.notices_file.read_text())
+        self.assertIn('BLOCKER', notices['review-missing:renovate:68']['message'])
+        self.assertGreater(self.w.retry_map()['renovate:68']['until'] - m.time.time(), 3000,
+                           'the hourly retry applies to a missing repair review')
+
+    def test_b2_repair_checkpoint_proceeds_once_evidence_appears(self):
+        self.candidates = []
+        self.repair_setup()
+        self.cycle_renovate()  # missing evidence: stays in ci with the BLOCKER retry
+        self.assertEqual(self.cp()['phase'], 'ci')
+        # A completed oracle review of the repair PR head now exists; the retry window is cleared.
+        self.candidates = [cand('approve')]
+        self.w.clear_retry('renovate:68')
+        self.cycle_renovate()
+        cp = self.cp()
+        self.assertEqual(cp['review_evidence']['sha'], SHA, 'the next cycle stores evidence for the head')
+        self.assertEqual(cp['phase'], 'merge', 'with evidence and green CI the repair proceeds to merge')
+        self.assertEqual(cp['ready_sha'], SHA)
+        self.cycle_renovate()  # merge phase: the exact pinned head is merged
+        # The post-merge read in the controller sees the repair PR merged in the store.
+        self.assertEqual(len(self.merges), 1)
+        self.assertEqual(self.merges[0][3], '94', 'the repair PR is the one merged')
+        self.assertEqual(self.merges[0][-2:], ['--match-head-commit', SHA], 'merge pins the exact reviewed head')
+        self.assertEqual(self.prompts, [], 'no AI call on the way to merge')
+
+    # ----- (h) negative completed review, fixer correction, new tree ---------------
+    def test_h_review_of_old_tree_is_invalid_after_fixer_changes_the_tree(self):
+        # The old review is recorded for TREE1 (its outcome is never judged here).
+        self.candidates = [cand('approve', session='ses_on_tree1', trees=[TREE1])]
+        self.checkpoint('ci')
+        self.cycle()
+        self.assertEqual(self.cp()['phase'], 'merge')
+        # The fixer pushes a correction: the head moves to TREE2 while the merge is pending.
+        self.pr['head']['sha'] = NEW
+        self.cycle()
+        cp = self.cp()
+        self.assertEqual(cp['phase'], 'code')
+        self.assertNotIn('review_evidence', cp)
+        self.assertEqual(self.merges, [])
+        # Agent pass for the correction; then the ci gate finds no review of TREE2 and returns to code.
+        self.cycle()
+        self.assertEqual(self.cp()['phase'], 'ci')
+        self.cycle()
+        self.assertEqual(self.cp()['phase'], 'code')
+        self.assertEqual(self.merges, [])
+        self.assertEqual(self.lookups[-1], ['--oracle-reviews', 'issue', '68'])
+        # Only a review of the new tree satisfies the gate.
+        self.candidates = [cand('approve', tree=TREE2, session='ses_on_tree2', trees=[TREE2])]
+        self.finish()
+        self.assertEqual(len(self.merges), 1)
+        self.assertEqual(self.merges[0][-1], NEW)
+
+    # ----- invalidation points -----------------------------------------------------
+    def test_divergence_routing_drops_stored_evidence(self):
+        self.candidates = []
+        self.checkpoint('ci', review_evidence=self.stored(SHA, TREE1))
+        self.pr['mergeable_state'] = 'behind'
+        self.cycle()
+        cp = self.cp()
+        self.assertEqual(cp['phase'], 'code')
+        self.assertNotIn('review_evidence', cp)
+        self.assertEqual(self.lookups, [])
+
+    def test_head_change_at_merge_drops_evidence_and_ready_sha(self):
+        self.checkpoint('merge', ready_sha=SHA, review_evidence=self.stored(SHA, TREE1))
+        self.pr['head']['sha'] = NEW
+        self.cycle()
+        cp = self.cp()
+        self.assertEqual(cp['phase'], 'code')
+        self.assertNotIn('review_evidence', cp)
+        self.assertNotIn('ready_sha', cp)
+        self.assertEqual(self.merges, [])
+
+    def test_coding_prompt_asks_for_final_oracle_review_on_the_exact_head_tree(self):
+        self.candidates = []
+        self.checkpoint('code')
+        self.cycle()
+        self.assertTrue(self.prompts)
+        self.assertIn('exact final PR head', self.prompts[0].replace('\n', ' '))
+        self.assertIn('`oracle`', self.prompts[0])
+        flat = ' '.join(self.prompts[0].split())
+        self.assertIn('must be a NEW `oracle` subagent session started after the last commit', flat)
+        self.assertIn('a continued or resumed `oracle` session that also saw an earlier tree does not count', flat)
+
+
+if __name__ == '__main__':
+    unittest.main()
