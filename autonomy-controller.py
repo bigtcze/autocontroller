@@ -1766,10 +1766,16 @@ class ProjectWorker:
             else:
                 verified=bool(pr and is_renovate(pr,self.repo))
             if not verified:
-                self.notice(f"unverified-renovate:{number}",
-                            f"Renovate PR #{number} is not a verified same-repository Renovate bot PR; refusing to run an agent on it; if a checkpoint remains, manual checkpoint reconciliation is required",
-                            warning=True)
-                self.retry(key,"Renovate PR failed bot identity / same-repository verification",min_seconds=3600)
+                if checkpoint.get("repairing"):
+                    message=(f"Renovate repair for PR #{number}: repair PR #{checkpoint.get('pr_number')} or the original "
+                             "Renovate PR failed identity / same-repository verification; refusing to run an agent; repair checkpoint kept")
+                    reason="Renovate repair failed identity / same-repository verification"
+                else:
+                    message=(f"Renovate PR #{number} is not a verified same-repository Renovate bot PR; refusing to run an agent on it; "
+                             "if a checkpoint remains, manual checkpoint reconciliation is required")
+                    reason="Renovate PR failed bot identity / same-repository verification"
+                self.notice(f"unverified-renovate:{number}",message,warning=True)
+                self.retry(key,reason,min_seconds=3600)
                 # A repair checkpoint carries the main-is-red obligation: never discard it.
                 # A code checkpoint is cleared only when no work is pending in the checkout.
                 if phase=="code" and not checkpoint.get("repairing") and not self.pending.exists() and self.checkout_neutral():

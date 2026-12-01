@@ -361,6 +361,7 @@ class Gates(unittest.TestCase):
         cp=m.json_read(self.w.cycle_state)
         self.assertEqual((cp['phase'],cp['pr_number']),('ci',22))
         self.assertEqual(len(self.agent_calls),1)
+        self.assertIn('Continue the existing repair PR #22 for the red main',' '.join(self.agent_calls[0][0].split()))
         self.assertFalse(self.merge_calls)
 
     def test_closed_unmerged_repair_pr_keeps_main_is_red_checkpoint(self):
@@ -464,6 +465,7 @@ class Gates(unittest.TestCase):
         cp=m.json_read(self.w.cycle_state)
         self.assertEqual((cp['phase'],cp['pr_number'],cp['repairing']),('code',22,True))
         self.assertIn('renovate:68',self.w.retry_map())
+        self.assertIn('repair checkpoint kept',json.loads(self.w.notices_file.read_text())['unverified-renovate:68']['message'])
         self.assertEqual(self.merge_calls,[])
 
     def test_red_main_renovate_repair_from_fork_is_refused_and_kept(self):
@@ -475,6 +477,26 @@ class Gates(unittest.TestCase):
         self.renovate_repair('code');self.original['user']={'login':'renovate[bot]','type':'User','id':29139614}
         self.renovate_cycle()
         self.assert_refused_and_obligation_kept()
+
+    def test_second_red_main_after_merged_renovate_repair_runs_repair_agent_and_repins_new_repair(self):
+        # The repair PR (22) itself merged, and its post-merge main CI failed again: phase repair, pr_number 22.
+        self.renovate_repair('repair')
+        merged_repair=dict(self.pr,number=22,state='closed',merged_at='2026-11-27T09:00:00Z',merge_commit_sha=MERGE)
+        # The agent opens a new repair PR (33) for the red main; it is the only open PR carrying the marker.
+        new_repair=dict(self.pr,number=33,state='open',merged_at=None,merge_commit_sha=None,
+                        head={'sha':'f'*40,'repo':self.REPO},body='Autocontroller-Repair-For: #22')
+        repair_store={68:self.original,22:merged_repair,33:new_repair}
+        by_number=patch.object(m,'pr_data',side_effect=lambda repo,n:dict(repair_store[int(n)]))
+        by_number.start();self.addCleanup(by_number.stop)
+        repair_lookup=patch.object(m,'repair_pr',return_value=new_repair)
+        repair_lookup.start();self.addCleanup(repair_lookup.stop)
+        self.renovate_cycle()  # identity guard passes on merged repair 22 + merged bot original 68; agent runs
+        self.assertEqual(len(self.agent_calls),1)
+        self.assertIn('Autocontroller-Repair-For: #22',self.agent_calls[0][0])
+        self.assertNotIn('already merged',' '.join(self.agent_calls[0][0].split()))
+        cp=m.json_read(self.w.cycle_state)
+        self.assertEqual((cp['phase'],cp['pr_number'],cp['repairing']),('ci',33,True))
+        self.assertEqual(self.merge_calls,[])
 
     def test_red_main_renovate_repair_closed_unmerged_is_reopened_not_dismissed(self):
         self.renovate_repair('ci');self.pr.update(state='closed')
