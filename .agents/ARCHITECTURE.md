@@ -7,7 +7,7 @@
 | `install.sh` | OS/systemd preflight, APT prerequisites, copies program files to the install root, links the user unit and CLI |
 | `autocontroller.service` | systemd user unit (`NoNewPrivileges`, `UMask=0077`, private `RuntimeDirectory`) |
 | `onboarding.py` | Interactive/resumable enrollment; CLI entry point |
-| `autonomy-controller.py` | Main loop, `ProjectWorker` per repository, GitHub/CI/merge/release orchestration |
+| `autonomy-controller.py` | Main loop, `ProjectWorker` per repository, GitHub/CI/merge/release orchestration, objective-blocker parking |
 | `opencode-project-safe.py` | Wrapper around the OpenCode V2 CLI/API owning exactly one root session per task |
 | `release_policy.py` | Pure release decisions (SemVer, approvals, maintenance eligibility, Renovate identity, release-blocker and evidence validation) |
 | `release_artifacts.py` | Reproducible `autocontroller-<tag>.tar.gz` and `SHA256SUMS` from a git commit; validated extraction and verification; `qualify` CLI for the release workflow |

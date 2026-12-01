@@ -141,6 +141,17 @@ SELECT_ISSUE = re.compile(r"^AUTOCONTROLLER_SELECT_ISSUE\s+#?(\d+)\s*$", re.M)
 SELECT_NONE = re.compile(r"^AUTOCONTROLLER_NO_ACTION\s*$", re.M)
 # Emitted by the independent oracle itself as the last line of its final message (issue #48 outcome contract).
 OUTCOME_LINE = re.compile(r"^ORACLE_REVIEW_OUTCOME: (approve|changes) tree=([0-9a-f]{40})$")
+# Objective external prerequisite reported by the agent. It only reduces AI spend (the task is parked
+# until GitHub conditions change); it never advances CI, review or merge.
+BLOCKED_LINE = re.compile(r"^AUTOCONTROLLER_BLOCKED: (\S.{0,299})$", re.M)
+# Daily low-frequency safety recheck for prerequisites GitHub cannot show (mirrors selector review_after).
+BLOCKED_RECHECK_SECONDS = 86400
+
+
+def blocked_reason(output: str) -> str | None:
+    """Reason of the LAST AUTOCONTROLLER_BLOCKED line in the wrapper output tail, or None."""
+    found = BLOCKED_LINE.findall(output or "")
+    return found[-1].strip() if found else None
 
 
 def selection_verdict(output: str) -> int | None:
@@ -613,6 +624,8 @@ Rules:
 - The controller verifies from OpenCode session metadata that a completed native `oracle` subagent review's snapshot equals the exact final PR head tree; so run the final `oracle` review on a clean checkout of the final pushed head, after the last commit (PR description edits are fine). The final review must be a NEW `oracle` subagent session started after the last commit; a continued or resumed `oracle` session that also saw an earlier tree does not count. The oracle must end its own final message with exactly one line `ORACLE_REVIEW_OUTCOME: approve tree=<T>` or `ORACLE_REVIEW_OUTCOME: changes tree=<T>`, where T is `git rev-parse HEAD^{{tree}}` of its checkout. Put that requirement in the oracle brief; never write that line yourself.
 - Controller owns exact-SHA CI verification, merge, Issue closure and release publication. Do NOT merge or close the Issue; never bypass branch protection, required checks or approvals; NEVER run gh release create, push release tags, or skip a requested feature release approval.
 - Red main after a merge: fix through a new PR, never a direct push to main.
+- Autonomy: you own reasonable technical/product decisions within the authorized requirements and existing contracts; consult `oracle` when needed, choose the simplest safe interpretation, record material decisions in the PR/Issue. Never ask a human for clarification, approval or decisions, and never wait for owner comments as a workflow step (the feature-release approval gate is unchanged and owned by the controller).
+- Failures: fix actionable implementation/review/CI failures via `fixer`/`oracle`. Only when an objective external prerequisite outside this task's authority (e.g. missing credential/permission, unavailable external service, unmerged prerequisite Issue/PR) prevents safely completing authorized scope: push all work, keep the PR draft, record concise evidence on the PR or Issue, leave the checkout clean on the base branch if nothing is unpushed, and end your final message with exactly one line `AUTOCONTROLLER_BLOCKED: <concise objective prerequisite>`. Never use it for actionable work, review findings, scope questions or approval requests. The controller waits without paid retries until GitHub conditions change and may meanwhile run independent work.
 Follow-up Issues (only for this authorized task; you own them, including needs found by subagents or oracle review):
 - Configured GitHub Project for {repo}: owner `{project_owner}`, number {project_number}. Use only this repository's Project.
 - Create a native Issue in {repo} only when genuinely necessary for this authorized task (including needs found by subagents or oracle review); include the source ({url}) and the reason. Add native dependency links only when actually required.
@@ -839,6 +852,83 @@ class ProjectWorker:
         val=self.retry_map()
         if key in val:
             del val[key];json_atomic(self.retries_file,val)
+
+    def base_head(self) -> str:
+        branch=gh_json("api",f"repos/{self.repo}/branches/{self.base_branch}")
+        head=branch.get("commit",{}).get("sha") if isinstance(branch,dict) else None
+        if not re.fullmatch(r"[a-fA-F0-9]{40}",str(head or "")):
+            raise ControllerError(f"Cannot read base branch head of {self.repo}")
+        return head
+
+    def blocker_conditions(self, kind: str, number: int, checkpoint: dict, base: str | None = None) -> str:
+        """GitHub-only snapshot of the objective conditions of a blocked task. No AI, no comments.
+
+        Comments are deliberately excluded: outsider comments must never wake paid work.
+        Malformed responses raise, so the worker backs off (fail closed). `base` lets a recheck
+        pass fetch the base head once for all blocked tasks.
+        """
+        head=base if base is not None else self.base_head()
+        pr=self.related_pr(kind,number,checkpoint)
+        facts={"base":head,
+               "pr":None if pr is None else [pr.get("number"),(pr.get("head") or {}).get("sha"),
+                                             pr.get("state"),bool(pr.get("draft"))]}
+        if kind=="issue":
+            issue=gh_json("api",f"repos/{self.repo}/issues/{number}")
+            if not isinstance(issue,dict) or issue.get("number")!=number:
+                raise ControllerError(f"Invalid Issue response for {self.repo}#{number}")
+            facts["issue"]=issue_content_digest(issue)
+            blockers=blockers_of(self.repo,number)
+            if not all(isinstance(b,dict) for b in blockers):
+                raise ControllerError(f"Malformed blocker list for {self.repo}#{number}")
+            facts["blockers"]=sorted((b.get("number"),str(b.get("state") or "")) for b in blockers)
+        return sha256_json(facts)
+
+    def record_blocker(self, kind: str, number: int, checkpoint: dict, reason: str):
+        """Persist an objective external blocker. Park the task only when the checkout can be parked safely.
+
+        The retries entry gates the task for a daily safety recheck; recheck_blockers re-evaluates the
+        GitHub conditions sooner. A parked checkpoint is restored when the task is selected again.
+        """
+        key=f"{kind}:{number}"
+        reason=reason[:400]
+        now=time.time()
+        val=self.retry_map()
+        failures=min(8,int((val.get(key) or {}).get("failures",0))+1)
+        # The wait is recorded BEFORE any GitHub read: a failed read cannot cause a paid rerun.
+        # signature None means "no baseline yet"; recheck_blockers stores the first snapshot without waking.
+        entry={"failures":failures,"until":now+BLOCKED_RECHECK_SECONDS,"reason":"blocked: "+reason,
+               "blocked":{"signature":None,"reason":reason,"checked_at":now}}
+        parkable=(kind in ("issue","renovate","maintenance") and checkpoint.get("phase")=="code"
+                  and not checkpoint.get("repairing") and not self.is_bootstrap(kind,number)
+                  and not self.pending.exists() and self.checkout_neutral())
+        snapshot_checkpoint=checkpoint
+        if parkable:
+            parked={k:v for k,v in checkpoint.items() if k not in ("ready_sha","review_evidence","retry_same_task")}
+            parked["phase"]="code"
+            entry["parked"]=parked
+            snapshot_checkpoint=parked
+        val[key]=entry
+        json_atomic(self.retries_file,val)
+        if parkable:
+            self.cycle_state.unlink(missing_ok=True)
+        state="parked (checkout neutral; independent work may run)" if parkable else "retained (checkpoint kept)"
+        self.notice(f"blocked:{key}",f"{key} blocked by an objective prerequisite, {state}: {reason[:160]}",warning=True)
+        try:
+            entry["blocked"]["signature"]=self.blocker_conditions(kind,number,snapshot_checkpoint)
+        except Exception as exc:
+            self.notice(f"blocked-baseline:{key}",f"{key}: blocker baseline unavailable, will record it on recheck ({str(exc)[:160]})")
+            return
+        val=self.retry_map()
+        if key in val:
+            val[key]["blocked"]=entry["blocked"]
+            json_atomic(self.retries_file,val)
+
+    def drop_parked(self, key: str):
+        """Remove the parked copy AFTER its checkpoint was persisted (a crash in between re-restores it)."""
+        val=self.retry_map()
+        if isinstance(val.get(key),dict) and "parked" in val[key]:
+            val[key].pop("parked")
+            json_atomic(self.retries_file,val)
 
     def quota_until(self)->float:
         with self.quota_lock:
@@ -1112,7 +1202,7 @@ class ProjectWorker:
         self.selector_skip.unlink(missing_ok=True)
         self.clear_retry(key)
         # Persist the ownership transition BEFORE starting any new coding call.
-        issue_checkpoint={"kind":"issue","number":chosen,"url":selected["url"],
+        issue_checkpoint=self.restore_parked("issue",chosen,selected["url"]) or {"kind":"issue","number":chosen,"url":selected["url"],
                           "phase":"code","started":time.time()}
         tag=releases.release_issue_tag(selected.get("title",""))
         if tag:
@@ -1124,6 +1214,7 @@ class ProjectWorker:
         if selected["status"].lower() not in ("in progress","review"):
             self.project.set_status(selected,"In Progress")
         self.save_checkpoint(issue_checkpoint)
+        self.drop_parked(f"issue:{chosen}")
         self.notice("triage-selected",f"OMO selected Issue #{chosen}: {selected.get('title','')[:110]}",warning=False)
 
     def clear_verified_unstarted_marker(self) -> bool:
@@ -1702,12 +1793,83 @@ class ProjectWorker:
         else:
             self.retry(key, f"Oracle session {session} requested changes for tree {tree[:12]}", min_seconds=600)
 
+    def recheck_blockers(self):
+        """Re-evaluate parked/blocked tasks with GitHub only. Changed conditions clear the wait now."""
+        retries=self.retry_map()
+        cycle=json_read(self.cycle_state,None) or {}
+        now=time.time()
+        changed=False
+        base=None
+        for key,entry in list(retries.items()):
+            blocked=entry.get("blocked") if isinstance(entry,dict) else None
+            if not isinstance(blocked,dict) or float(entry.get("until",0))<=now:
+                continue
+            kind,_,raw=key.partition(":")
+            if kind=="selection" or not raw.isdigit():
+                continue
+            if now-float(blocked.get("checked_at",0))<self.interval:
+                continue
+            number=int(raw)
+            checkpoint=entry.get("parked") or (cycle if (cycle.get("kind"),cycle.get("number"))==(kind,number) else {})
+            try:
+                # One base-head read per recheck pass, shared by every blocked task.
+                if base is None:
+                    base=self.base_head()
+                current=self.blocker_conditions(kind,number,checkpoint,base=base)
+            except Exception as exc:
+                # Fail closed for THIS task only: the wait stays, unrelated work keeps running.
+                self.notice(f"blocked-recheck:{key}",f"{key}: blocker recheck failed, keeping the wait ({str(exc)[:160]})")
+                continue
+            if blocked.get("signature") is None:
+                # Baseline never recorded: store it, do not treat it as a change.
+                blocked.update(signature=current,checked_at=now)
+                changed=True
+                continue
+            if current==blocked.get("signature"):
+                blocked["checked_at"]=now
+                changed=True
+                continue
+            # Woken: until=0 removes the wait. `blocked` stays for the restore prompt; the loop above
+            # skips entries whose until has passed, so a woken entry is never re-judged as still blocked.
+            entry["until"]=0
+            changed=True
+            self.notice(f"blocked-changed:{key}",f"{key}: blocker conditions changed; resuming re-evaluation of: {str(blocked.get('reason',''))[:160]}",warning=False)
+        if changed:
+            json_atomic(self.retries_file,retries)
+
+    def restore_parked(self, kind: str, number: int, url: str) -> dict | None:
+        """The parked checkpoint to resume with its exact linkage, or None for a fresh task.
+
+        Pure read: the caller saves the returned checkpoint and then calls drop_parked, so a crash
+        in between keeps the parked copy for another restore (no duplicate work).
+        """
+        key=f"{kind}:{number}"
+        entry=self.retry_map().get(key)
+        if not isinstance(entry,dict) or not isinstance(entry.get("parked"),dict):
+            return None
+        parked=entry["parked"]
+        # A maintenance task's tag is its URL slot; a stale tag must never be resumed.
+        if kind=="maintenance" and parked.get("release_tag")!=url:
+            return None
+        restored=dict(parked)
+        restored.update(phase="code",review_feedback=(
+            "Objective blocker conditions changed (or daily recheck): re-evaluate the recorded blocker "
+            f"{str((entry.get('blocked') or {}).get('reason',''))[:300]}; resume the same PR; if still blocked, "
+            "report it again with the final AUTOCONTROLLER_BLOCKED: <reason> line."))
+        return restored
+
     def _cycle(self, kind: str, number: int, url: str, item: dict | None):
         self.memory_gate()
         key=f"{kind}:{number}"
         checkpoint=self.migrate_legacy_review(json_read(self.cycle_state,None))
         if checkpoint and (checkpoint.get("kind"),checkpoint.get("number")) != (kind,number):
             raise ControllerError(f"{self.name}: cannot start unrelated task with checkpoint present")
+        if not checkpoint:
+            restored=self.restore_parked(kind,number,url)
+            if restored:
+                self.save_checkpoint(restored)
+                self.drop_parked(key)
+                checkpoint=restored
         if not checkpoint:
             checkpoint={"kind":kind,"number":number,"url":url,"phase":"code",
                         "started":time.time()}
@@ -1833,6 +1995,12 @@ class ProjectWorker:
                             warning=False)
                 return
             pr=self.related_pr(kind,number,checkpoint)
+            # Objective external prerequisite: park (or keep) instead of a paid retry. A non-draft
+            # open PR still proceeds to CI; the marker never advances the gate.
+            reason=blocked_reason(tail)
+            if reason and (not pr or pr.get("state") != "open" or pr.get("draft")):
+                self.record_blocker(kind,number,checkpoint,reason)
+                return
             if not pr or pr.get("state") != "open":
                 self.retry(key,"No open linked PR ready for verification (closing an Issue alone is insufficient)",min_seconds=600)
                 # A repair checkpoint carries the main-is-red obligation: never discard it.
@@ -2082,6 +2250,11 @@ class ProjectWorker:
             # including when the original Issue has already auto-closed.
             candidate=repair_pr(self.repo,int(checkpoint["pr_number"]))
             if not candidate or candidate.get("state")!="open" or candidate.get("number")==checkpoint.get("pr_number"):
+                reason=blocked_reason(tail)
+                if reason:
+                    # A red-main repair is never parked: record and keep the checkpoint.
+                    self.record_blocker(kind,number,checkpoint,reason)
+                    return
                 self.retry(key,"No new linked repair PR was found",min_seconds=900)
                 return
             checkpoint.update(phase="ci",pr_number=candidate["number"],repairing=True)
@@ -2122,6 +2295,7 @@ class ProjectWorker:
         if self.quota_until()>time.time() and not (checkpoint and checkpoint.get("phase") in
               ("release-approval","release-publish","release-verify")):
             return max(5,min(300,self.quota_until()-time.time()))
+        self.recheck_blockers()
         if checkpoint and checkpoint.get("kind")=="selection":
             key="selection:0"
             until=float(self.retry_map().get(key,{}).get("until",0))
