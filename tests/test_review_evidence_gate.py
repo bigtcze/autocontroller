@@ -278,6 +278,40 @@ class ReviewGate(unittest.TestCase):
         self.assertEqual(len(self.merges), 1)
         self.assertEqual(self.merges[0][-1], SHA, 'no artificial commit: the same head SHA merges')
 
+    def test_b5_description_edit_seen_on_a_repeat_of_the_same_negative_does_not_move_the_binding(self):
+        # B5: negative ses_neg observed with body A. The description is corrected to B, but no new oracle runs,
+        # so ses_neg is still the newest session on the same tree. That repeat must not raise the false
+        # "nothing changed" BLOCKER and must not move the binding to B. A new approve must then merge.
+        self.candidates = [cand('changes', session='ses_neg', idle=2)]
+        self.checkpoint('ci')
+        self.cycle()  # negative observed with body A
+        self.assertEqual(self.cp()['review_negative_body'], m.hashlib.sha256(b'original').hexdigest())
+        self.pr['body'] = 'corrected description B'
+        self.w.clear_retry('issue:68')
+        # Back at ci with the negative bookkeeping intact (only the phase moves, as the real loop does).
+        cp = self.cp()
+        cp['phase'] = 'ci'
+        self.w.save_checkpoint(cp)
+        self.cycle()  # ses_neg is still the newest session on the same tree
+        cp = self.cp()
+        self.assertEqual(cp['review_negative_body'], m.hashlib.sha256(b'original').hexdigest(),
+                         'the binding stays at the first observed body, not the corrected one')
+        self.assertEqual(cp['phase'], 'code')
+        self.assertIn('NEW `oracle` review', cp['review_feedback'])
+        self.assertIn('PR description changed', cp['review_feedback'])
+        self.assertEqual(self.merges, [])
+        notices = json.loads(self.w.notices_file.read_text()) if self.w.notices_file.exists() else {}
+        self.assertNotIn('review-negative:issue:68', notices, 'a changed description must not raise the BLOCKER')
+        self.assertLess(self.w.retry_map()['issue:68']['until'] - m.time.time(), 3000,
+                        'a changed description uses the normal short retry, not the hourly one')
+        # A new approve session on the same tree, same head SHA, must merge: the description did change.
+        self.w.clear_retry('issue:68')
+        self.candidates = [cand('changes', session='ses_neg', idle=2),
+                           cand('approve', session='ses_new_approve', idle=9)]
+        self.finish()
+        self.assertEqual(len(self.merges), 1)
+        self.assertEqual(self.merges[0][-1], SHA, 'no commit: the same head SHA merges after the description change')
+
     def test_n_reapproval_of_same_tree_with_unchanged_description_is_not_accepted(self):
         # B4: negative review of TREE1, the description is NOT changed, and a newer approve covers TREE1.
         # That approve is refused: nothing changed since the negative review.
@@ -410,6 +444,7 @@ class ReviewGate(unittest.TestCase):
         variants = {
             'active': dict(active=True, idle=9),
             'not_idle': dict(idle=None),
+            'inactive_without_idle_time': dict(active=False, idle=0),
         }
         for name, override in variants.items():
             with self.subTest(variant=name):

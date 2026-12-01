@@ -1642,15 +1642,26 @@ class ProjectWorker:
         stored, so a re-approval of the same tree is refused unless the description changed (B4).
         """
         tree, session = str(evidence.get("tree") or ""), str(evidence.get("session") or "")
-        repeated = checkpoint.get("review_negative_tree") == tree and checkpoint.get("review_negative_session") == session
+        same = checkpoint.get("review_negative_tree") == tree and checkpoint.get("review_negative_session") == session
+        # B5: the binding is set by the first observation of this negative, and a later sighting of the same
+        # session never moves it. A description correction made after the negative therefore stays a change.
+        if not same or "review_negative_body" not in checkpoint:
+            checkpoint["review_negative_body"] = body_hash
+        repeated = same and checkpoint.get("review_negative_body") == body_hash
+        described_changed = same and not repeated
         feedback = (
             f"The latest independent oracle review of tree {tree[:12]} (session {session}) requested changes. "
             "Route the findings to `fixer`. After a code fix, run a NEW `oracle` session on the new head. "
-            "If the findings concerned only the PR description, correct the description and run a new oracle review "
+            "If the findings concerned only the PR description, correct the description and run a NEW oracle review "
             "of the same tree, with no artificial commit. Do not request another review of an unchanged tree whose "
             "findings were not addressed.")
+        if described_changed:
+            feedback = (
+                f"The PR description changed after the oracle review of tree {tree[:12]} (session {session}) requested "
+                "changes. A NEW `oracle` review of the same tree is now needed; the old session does not cover the "
+                "corrected description. Start a new `oracle` session on the same head.")
         repair = bool(checkpoint.get("repairing")) and checkpoint.get("kind") == "renovate"
-        checkpoint.update(review_negative_tree=tree, review_negative_session=session, review_negative_body=body_hash)
+        checkpoint.update(review_negative_tree=tree, review_negative_session=session)
         checkpoint.pop("review_evidence", None)
         checkpoint.pop("ready_sha", None)
         if repair:
