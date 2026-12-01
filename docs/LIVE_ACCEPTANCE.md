@@ -60,7 +60,11 @@ plain-shell rule is their only guard.
 - Never run in CI, in pull-request jobs, or with privileged or repository secrets.
 - Create repositories and Projects only under the sandbox owner, named
   `ac-accept-<RUN>-*`, where `<RUN>` is a unique run id written to the record before the
-  first creation.
+  first creation. At most 3 sandbox repositories: `init`, `empty` and `second`. The
+  additional checks reuse them: `empty` has a non-main default branch, and `init` has
+  several merge methods enabled. A sandbox organization, if used, replaces one of these
+  three rather than adding a fourth. If the organization check cannot be done without a
+  fourth repository, record it `blocked`.
 - Bound the spend:
   - the provider spend cap, set in the provider account;
   - `cycle_timeout_seconds` 3600 and `selection_timeout_seconds` 600 (the defaults are
@@ -71,7 +75,10 @@ plain-shell rule is their only guard.
        `~/scripts/autocontroller/config.json`). It then runs `onboarding.py add`: complete the
        OpenCode preflight and the sandbox device authorization, enter the repository URL, and
        answer `N` at `Enable autonomous development? [y/N]`. Onboarding stops with
-       `Setup cancelled; no repository mutation performed.` and the service is not started.
+       `AutoController: Setup cancelled; no repository mutation performed.` on stderr and
+       exit status 1 (`onboarding.py` `__main__`, reached through `exec`). That nonzero exit
+       is expected here, not an install failure. The service is not started. If
+       `autocontroller` is not on PATH, use `~/.local/bin/autocontroller` (README).
        Do not use `--install-only` on a clean VM: it skips the APT, `gh`, `mise` and lingering
        setup.
     2. Set both keys in `~/scripts/autocontroller/config.json`. The file must contain
@@ -174,15 +181,25 @@ Each step gives its actions and the observation that passes. Use normal tools:
 - Actions: install the Renovate GitHub App on `ac-accept-<RUN>-init` only. Wait for a
   `renovate[bot]` PR from the repository's Renovate run.
 - Pass: the PR is processed as a Renovate PR (its prompt is the Renovate one, visible in
-  the OpenCode session), merged after exact-head CI, and its Project item is `Done`.
-  The code decides this in `is_renovate()` (`autonomy-controller.py`): the PR author must
-  be the verified `renovate[bot]` identity and its head must be in the same repository.
+  the OpenCode session), and it is merged only after the oracle review gate and exact-head
+  CI. Renovate PRs get no Project item: `complete_checkpoint` sets `Done` only for
+  `kind == "issue"` (`autonomy-controller.py`), and Renovate work is picked from
+  `renovate_prs`, not the Project board. After the merge, `autocontroller status` shows
+  `project <config name>: phase idle` (the line `lifecycle.py` prints when `cycle.json` is
+  absent, with `(cycle.pending present)` added only while that file exists), and the
+  Project has no item for the Renovate PR. The code decides this in `is_renovate()`:
+  the PR author must be the verified `renovate[bot]` identity and its head must be in the
+  same repository.
 - Actions: open a PR from a fork, and a human PR whose branch is named `renovate/...`.
   A fork PR needs a second account or organization, because an account cannot fork its
   own repository. If none is authorized, record `blocked (missing: second sandbox account
   or organization for a fork PR)` for that part.
-- Pass: neither is processed as Renovate. Check the OpenCode session prompt for each, and
-  confirm that no merge happens for either without the normal review and CI gate.
+- Pass for the fork PR: it is not processed as Renovate. Check the OpenCode session prompt
+  for it, and confirm no merge happens without the normal review and CI gate.
+- Pass for a human PR on a `renovate/...` branch that is not linked to an admitted Issue:
+  no OpenCode session starts for it and it is never merged. Only a verified Renovate PR
+  (`renovate_prs`) or the linked PR of an admitted Issue (`linked_issue_pr`) starts a session,
+  so this PR is ignored.
 
 ### E. Recovery
 
@@ -200,10 +217,16 @@ Each step gives its actions and the observation that passes. Use normal tools:
 
 ### F. Multi-project isolation
 
-- Actions: create `ac-accept-<RUN>-second` with one Issue (counted under F in the spend
-  bound). Its acceptance line asks the agent to search for the G1 lesson and give
-  `scope: shared` feedback, which G2b uses. Enroll it with `autocontroller add` while
-  `ac-accept-<RUN>-init` has in-flight work.
+- Actions:
+  1. Create the initialized repository `ac-accept-<RUN>-second` with no open Issue yet, and enroll it
+     with `autocontroller add` while `ac-accept-<RUN>-init` has in-flight work. The first
+     `add` imports every open trusted Issue it finds, so the F Issue must not exist yet.
+  2. Wait for G1 to pass (the shared `candidate` check in G1 below).
+  3. Create the F Issue in `second` (counted under F in the spend bound). Its acceptance
+     line asks the agent to search for the G1 lesson and give `scope: shared` feedback,
+     which G2b uses. Add it to `second`'s Project by hand with `gh project item-add`.
+     `add` does not add it, and a second `add` on a configured repository returns before
+     importing.
 - Pass: each repository has its own Project and checkpoints. `autocontroller memory
   inspect example-sandbox/<repo> --query <text>` returns entries only for that repository's
   scope, and the entries from `init` do not appear for `second`.
@@ -213,9 +236,11 @@ Each step gives its actions and the observation that passes. Use normal tools:
 - G1 Issue `ac-accept-<RUN>-g1` in `init`, with an acceptance line that asks the agent to
   record one reusable, transferable lesson (`transferable: true`, with no project-specific
   details). Pass: `autocontroller memory inspect example-sandbox/ac-accept-<RUN>-init --shared
-  --query <text>` shows the lesson with `status=candidate`, and its content has no proof and
-  no source repository name. The local scope (`--query` without `--shared`) also shows it
-  with `status=candidate`.
+  --query <text>` shows the lesson with `status=candidate`, and its title does not name the
+  repository `ac-accept-<RUN>-init`. (`inspect` prints only the title, `topic_key` and status.
+  Proof removal is enforced in code, `memory.py` line 343, and covered by
+  `tests/test_memory.py`.) The local scope (`--query` without `--shared`) also shows it with
+  `status=candidate`. This gate must pass before the F Issue is added (see F).
 - G2 Issue `ac-accept-<RUN>-g2` in `init`, a different task from G1 (`memory.py` refuses
   feedback from the origin task). The agent searches for the lesson and gives feedback with
   `scope: local`, `result: confirmed`. Pass: `autocontroller memory inspect
@@ -225,13 +250,18 @@ Each step gives its actions and the observation that passes. Use normal tools:
   scenario H7.
 - G2b Shared promotion: a shared entry becomes `shared` only after shared-scope `confirmed`
   feedback from an independent task in a different repository than its origin (`memory.py`
-  line 358). Use the F repository `ac-accept-<RUN>-second`, which already has one Issue in the
-  spend bound. The agent there searches, then gives `scope: shared`, `result: confirmed`.
+  line 358). Order: G1 must pass first (shared `candidate` visible). Only then is the F Issue
+  in `ac-accept-<RUN>-second` added to that Project (see F). The agent there searches, then
+  gives `scope: shared`, `result: confirmed`.
   Pass: `autocontroller memory inspect example-sandbox/ac-accept-<RUN>-init --shared --query
   <text>` shows the entry with `status=shared`.
 - G3 Pass: the local lesson stays in its repository scope. Only sanitized, transferable
   behaviour reaches the shared scope.
-- G4 Outage (fail-closed, then automatic recovery). Kill the Engram process on the VM.
+- G4 Outage (fail-closed, then automatic recovery). Kill the Engram process on the VM with
+  `pkill -u "$(id -un)" -x engram`. The code starts it as `state/memory/<generation>/engram
+  serve` (`memory.py` `start_process`, lines 145 and 165), so the process name is `engram`. The `-u` filter limits the
+  kill to the controller's own user. Check first with `pgrep -u "$(id -un)" -x engram` that
+  exactly one process matches; record the PID.
   - Code basis: a memory check failure in the controller writes `state/memory/failure`
     and exits 70 (`autonomy-controller.py`, `main`). The unit has `Restart=on-failure` and
     `RestartSec=120`. `memory.py` `Runtime.startup()` removes the marker after a successful
@@ -278,7 +308,7 @@ still needs its live observation.
   - Pass: a PR without valid review evidence is not merged, even when CI is green.
   - Induce: after an approve, the agent pushes a small commit to the PR branch. Pass:
     the merge is refused while the approval is stale. A new approve on the new tree,
-    then exact-SHA CI, then the merge, then `Done`.
+    then exact-SHA CI, then the merge, then the Issue's Project item is `Done`.
   - Offline: `tests/test_e2e_review_evidence.py`.
 - H5 Blockers and ambiguity.
   - Two Issues: `ac-accept-<RUN>-h5-ambiguous` and `ac-accept-<RUN>-h5-blocker`.
@@ -353,11 +383,12 @@ values in `docs/releases/<tag>.evidence.json`. Only the owner writes that file (
 [docs/releases/README.md](releases/README.md)). Agents must not create, edit or fabricate
 it. Map the rows to the files as follows:
 
-- `github`: rows A, B, C, D, F, H4 and H6;
+- `github`: rows A, B, C, D, F, H4, H6, and Additional required checks;
 - `opencode_omo`: rows C, E1–E4, and H1, H2, H3, H5;
-- `engram`: rows G1–G5 (G4 and G2b included).
+- `engram`: rows G1–G5, and the Engram boot-update item in Additional required checks.
 
-Row C appears in both files, and every other row is in one.
+Row C is in `github` and `opencode_omo`. The Additional required checks row is in `github`,
+except its Engram boot-update item, which is in `engram`. Every other row is in exactly one file.
 
 ### Additional required checks
 
@@ -366,8 +397,12 @@ These are required for live acceptance. Each one is either passed in the record,
 
 - Organization ownership: onboard one repository owned by the sandbox organization
   (if one is authorized).
-- Non-main default branch: one repository whose default branch is not `main`.
-- Multiple merge methods: a repository with more than one merge method enabled.
+- Non-main default branch: `ac-accept-<RUN>-empty` uses a default branch that is not `main`.
+  Onboarding reads `default_branch` and uses it as `base_branch` (`repo_details`).
+- Multiple merge methods: `ac-accept-<RUN>-init` has more than one merge method enabled.
+  Onboarding picks the first enabled method in the order squash, merge, rebase and stores it
+  as `merge_method`. Pass: the record shows every enabled method, the stored
+  `merge_method` in `config.json`, and that the merged PR used that method.
 - Manually closed bootstrap: close the bootstrap Issue by hand. Pass: work still does not
   start from that Issue, and no ordinary work is unblocked.
 - Engram boot update with rollback: a failed Engram upgrade keeps the previous generation
