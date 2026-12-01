@@ -2,11 +2,11 @@
 
 This document describes how the offline suite exercises `onboarding.py` and the
 controller's selection and admission rules, what the simulation assumes, and a
-**designed but unimplemented** sandbox path for live onboarding (Issue #4).
+live sandbox path, which has not been executed (see [LIVE_ACCEPTANCE.md](LIVE_ACCEPTANCE.md)).
 
 Everything in the offline part runs with no network, no GitHub or OpenCode
-credentials and no systemd. The live path is not implemented and has not been
-run.
+credentials and no systemd. The live path is a documented procedure that has not
+been run.
 
 ## 1. Simulation contract
 
@@ -169,57 +169,16 @@ checked against live GitHub. A live run must confirm or correct each one.
 
 **Selector window limitation.** Only the 100 most recently updated issues are read. An Issue outside that window when NO_ACTION was recorded is merged silently when it reappears, so its label, state, milestone or dependency changes wake triage only at the daily `review_after` recheck. Board-row changes are still caught through the board digest.
 
-## 7. Live sandbox onboarding path: DESIGN ONLY
+## 7. Live sandbox onboarding
 
-**Status: live onboarding is NOT implemented and NOT executed.** `scripts/live-smoke.py`
-has an implemented, opt-in live smoke body for one disposable sandbox repository
-(one private repo, one Issue, at most one OpenCode session, teardown). It is
-exercised only offline through fake `gh`/`git`/`opencode` shims. It has NEVER been
-executed against GitHub or OpenCode, and it does not perform onboarding (no
-`onboarding.py`, systemd or installed-controller path). Nothing in this section
-describes an onboarding run that has happened. See [E2E_TESTING.md](E2E_TESTING.md)
-for invocation, scope and the cost bound.
-
-Purpose: confirm the assumptions in section 6 against real GitHub without
-touching production repositories or the owner's account.
-
-Design constraints:
-
-- **Owner-invoked manually.** A person starts it from a shell. Nothing starts it automatically.
-- **Dedicated sandbox identity.** A GitHub account and an organization created for
-  testing, with no access to production repositories, Projects, secrets or
-  billing. Its credentials are supplied interactively at run time.
-- **Disposable everything.** Repositories, Projects and the test VM are created for
-  one run and deleted afterwards. The test uses a fresh HOME and install root on
-  a disposable VM (see `vmtest/`), never the operator's host.
-- **Allowlist and opt-in.** The runner refuses unless an explicit sandbox owner
-  allowlist names the target owner, and an explicit opt-in variable is set for that
-  invocation. Any other owner or repository is refused before the first call.
-- **Never in automation.** It is not run by `required.yml`, `regression.yml`, any
-  `pull_request` or `push` workflow, `scripts/offline-tests.sh`, or
-  `scripts/check-syntax.sh`.
-- **No secrets in the repository.** No token, device-flow state, sandbox owner
-  name beyond a documented placeholder, or config is committed. Credentials stay in
-  the operator's keyring or the VM.
-- **Bounded spend.** A hard cap on runtime, on the number of created repositories
-  and Projects, and on AI calls. This constraint applies to the planned live
-  onboarding path only: that path must make no OMO or model session. It does NOT
-  apply to `scripts/live-smoke.py`, which by design makes exactly one OpenCode
-  session (`--max-ai-sessions 1`) against one disposable repository. The cap is
-  enforced before any paid action.
-- **Cleanup.** A teardown step deletes or archives every resource it created, keyed by
-  a run identifier recorded before creation. Teardown runs even after a failure.
-  The result is reported with exact counts.
-- **Evidence.** The run records command exit statuses, GitHub state before and after,
-  and the list of created and deleted resources. It is pasted into the release
-  Issue, not stored in the repository.
-
-Open design questions for Issue #4: how the allowlist is supplied; whether the
-sandbox organization is shared or per-run; and the exact cost ceiling.
+Live onboarding is part of the runbook in [LIVE_ACCEPTANCE.md](LIVE_ACCEPTANCE.md),
+section A. It has not been executed, and no live onboarding evidence exists. The runbook
+keeps the owner-authorization, sandbox and teardown constraints. Section 6 above lists
+the GitHub responses this simulation assumes; live runs must confirm or correct them.
 
 ## 8. Limits
 
 - The suite does not prove GitHub's real responses. Section 6 lists what it assumes.
 - No test runs `install.sh`, the real `autonomy-controller.py` service, or a real OpenCode session.
 - Pagination beyond one page, rate limits, SSO and proxies are not simulated. Branch protection and rulesets are simulated only as the fixed summaries and rows described in section 1 and assumptions 19 to 22; they have not been checked against live GitHub.
-- Live onboarding, the sandbox path in section 7 and the VM lifecycle suite are separate; see [VALIDATION.md](VALIDATION.md).
+- Live onboarding (section 7, [LIVE_ACCEPTANCE.md](LIVE_ACCEPTANCE.md) section A) and the VM lifecycle suite are separate; see [VALIDATION.md](VALIDATION.md).
