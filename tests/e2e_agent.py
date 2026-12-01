@@ -218,6 +218,14 @@ def perform_step(folder: Path, pdir: Path, project: str, step: dict, title: str,
     if step.get('memory'):
         results = run_memory_ops(pdir, step['memory'])
         log_invocation(folder, {'kind': 'memory', 'project': project, 'results': results})
+    if step.get('dirty_file'):
+        # Test-only (issue #49): leave an untracked file in the session's checkout.
+        (Path.cwd() / str(step['dirty_file'])).write_text('left behind\n', encoding='utf-8')
+    if step.get('local_commit'):
+        # Test-only (issue #49, B1): a commit made in the session's checkout after its actions, not pushed.
+        subprocess.run(['git', '-c', 'user.email=e2e@example.invalid', '-c', 'user.name=e2e',
+                        'commit', '-q', '--allow-empty', '-m', str(step['local_commit'])],
+                       cwd=Path.cwd(), check=True, timeout=60)
     if step.get('marker') == 'starting':
         if marker is None:
             print('scripted marker is not available in real-wrapper mode', file=sys.stderr)

@@ -9,6 +9,7 @@ OpenCode V2 completion semantics are not verified here (issue #22).
 """
 import json
 
+import e2e_world as ew
 from test_e2e_active_sessions import ActiveSessionBase, WRAPPER_RC_BLOCKED, pr_action
 from test_e2e_controller import R, SHA_ISSUE
 
@@ -233,6 +234,181 @@ class ReleaseRefusalTests(SettledBase):
         rc, out = self.release_direct()
         self.assertEqual(rc, 0, out)
         self.assertFalse(self.pending_marker().exists())
+
+
+class UnpushedWorkTests(SettledBase):
+    """B1: a local commit ahead of the approved, pushed head must never be released by the fast path."""
+
+    def test_local_commit_after_the_approved_head_is_not_released_and_reconciles_once(self):
+        issue = self.add_backlog('Feature U1')
+        step = self.finish_pr_code(issue)
+        step['local_commit'] = 'agent committed after the approved head, not pushed'
+        self.selection_then_code(issue, step, resume_plans=[{}])
+        self.drive('alpha', 2)  # selection; coding (settled, evidence incomplete: unpushed commit) keeps the marker
+        self.assertTrue(self.pending_marker().exists(), 'the settled marker is kept')
+        self.assertEqual(self.marker_doc()['status'], 'settled')
+        code = self.sessions('code')
+        self.assertEqual(len(code), 1, 'no second code session')
+        self.drive('alpha', 1)  # next pass: exactly one reconciliation into the same root
+        self.assertEqual(len(self.resumes_into(code[0]['session_id'])), 1)
+        self.assertEqual(len(self.sessions('code')), 1)
+
+
+class RepairFastPathTests(SettledBase):
+    """B2: the repair phase's fast path (gate at the repair call site)."""
+
+    def seed_repair_checkpoint(self, original_pr: int) -> None:
+        self.world.worker('alpha').save_checkpoint({
+            'kind': 'issue', 'number': 1, 'url': 'https://github.com/example-owner/alpha/issues/1',
+            'phase': 'repair', 'pr_number': original_pr, 'repairing': True,
+            'review_feedback': 'Fix failing main CI', 'retry_same_task': True})
+
+    def test_approved_repair_pr_is_released_without_a_reconciliation_turn(self):
+        original = self.gh.add_pr(R, title='Bump dep', body='', head_sha=SHA_ISSUE, head_ref='renovate/dep',
+                                  user={'login': 'renovate[bot]', 'type': 'Bot', 'id': 1}, draft=False)
+        # A repair runs after the original PR merged red main, so the repair PR is the single open head.
+        self.gh.set_pr_merged(R, original)
+        self.seed_repair_checkpoint(original)
+        repair_sha = 'a3' * 20
+        self.world.script('alpha', [{
+            'actions': [{'gh': ['gh', 'pr', 'create', '--repo', R, '--title', 'Repair main',
+                                 '--body', f'Autocontroller-Repair-For: #{original}\nfix main',
+                                 '--head-sha', repair_sha]}],
+            'root_final': {'outcome': 'succeeded', 'finish': 'stop'},
+            'descendants': [ORACLE_APPROVE],
+            'output': 'repair opened'}])
+        self.drive('alpha', 1)
+        repair_pr = next(p for p in self.gh.read()['repos'][R]['prs'].values() if p['head']['sha'] == repair_sha)
+        self.assertEqual(self.resumes_into_any(), [], 'no reconciliation turn for an approved repair')
+        self.assertFalse(self.pending_marker().exists(), 'the settled marker is released')
+        cp = self.checkpoint()
+        self.assertEqual((cp['phase'], cp['pr_number'], cp['repairing']), ('ci', repair_pr['number'], True))
+
+    def test_repair_objective_blocker_without_a_repair_pr_is_released_and_recorded(self):
+        original = self.gh.add_pr(R, title='Bump dep', body='', head_sha=SHA_ISSUE, head_ref='renovate/dep',
+                                  user={'login': 'renovate[bot]', 'type': 'Bot', 'id': 1}, draft=False)
+        self.seed_repair_checkpoint(original)
+        self.world.script('alpha', [{
+            'root_final': {'outcome': 'succeeded', 'finish': 'stop'},
+            'output': 'AUTOCONTROLLER_BLOCKED: repair needs a deploy credential'}])
+        self.drive('alpha', 1)
+        self.assertEqual(self.resumes_into_any(), [], 'no paid reconciliation for a repair blocker')
+        self.assertFalse(self.pending_marker().exists(), 'the settled marker is released')
+        cp = self.checkpoint()
+        self.assertIsNotNone(cp, 'the repair checkpoint is kept')
+        self.assertEqual(cp['pr_number'], original)
+        self.assertIn('issue:1', json.loads(self.world.worker('alpha').retries_file.read_text()))
+
+    def resumes_into_any(self) -> list[dict]:
+        return [r for r in self.log_rows() if r.get('kind') == 'resume']
+
+
+class SelectionChangesTests(SettledBase):
+    """B2: a selection that moves HEAD or dirties the checkout must not release the marker."""
+
+    def test_selection_that_commits_keeps_the_marker_and_reconciles_the_same_root_once(self):
+        issue = self.add_backlog('Feature SC1')
+        self.world.script('alpha', [{'root_final': {'outcome': 'succeeded', 'finish': 'stop'},
+                                     'output': 'AUTOCONTROLLER_SELECT_ISSUE #%d' % issue,
+                                     'local_commit': 'selection committed something'}])
+        self.world.script_resume('alpha', 'selection', [{}])
+        self.drive('alpha', 2)
+        selection = self.sessions('selection')
+        self.assertEqual(len(selection), 1, 'no second selection session')
+        self.assertEqual(len(self.resumes_into(selection[0]['session_id'])), 1, 'one reconciliation, same root')
+
+    def test_selection_that_dirties_the_checkout_keeps_the_marker_and_reconciles_once(self):
+        issue = self.add_backlog('Feature SC2')
+        self.world.script('alpha', [{'root_final': {'outcome': 'succeeded', 'finish': 'stop'},
+                                     'output': 'AUTOCONTROLLER_SELECT_ISSUE #%d' % issue,
+                                     'dirty_file': 'stray.txt'}])
+        self.world.script_resume('alpha', 'selection', [{}])
+        self.drive('alpha', 1)  # selection: the settled marker is kept (evidence incomplete: dirty checkout)
+        # The same-root reconciliation cannot run on the dirty checkout (the pre-selection guard refuses it),
+        # so this test proves only that the marker is kept and no second selection starts.
+        self.assertEqual(self.marker_doc()['status'], 'settled', 'the settled marker is kept')
+        self.assertEqual(len(self.sessions('selection')), 1, 'no second selection session')
+
+
+class DirtyCheckoutTests(SettledBase):
+    def test_dirty_checkout_with_complete_evidence_is_not_released(self):
+        issue = self.add_backlog('Feature DC1')
+        step = self.finish_pr_code(issue)
+        step['dirty_file'] = 'stray.txt'
+        self.selection_then_code(issue, step, resume_plans=[{}])
+        self.drive('alpha', 3)  # selection; coding (settled, dirty checkout); same-root reconciliation
+        code = self.sessions('code')
+        self.assertEqual(len(code), 1)
+        self.assertEqual(len(self.resumes_into(code[0]['session_id'])), 1)
+
+
+class ReleaseDetachedTests(SettledBase):
+    def test_release_on_a_detached_checkout_is_refused_and_the_marker_is_kept(self):
+        self.seed_marker('ses_det', status='settled')
+        marker = self.marker_doc()
+        marker['settled_message'] = 'msg_final_ses_det'
+        self.pending_marker().write_text(json.dumps(marker), encoding='utf-8')
+        self.seed_root('ses_det', active_polls=0)
+        self.world.opencode_store(lambda doc: doc['sessions']['ses_det'].update(
+            {'outcome': 'succeeded', 'time': {'created': 1, 'busy': 1, 'idle': 2}}))
+        self.world.opencode_store(lambda doc: doc.setdefault('messages', {}).__setitem__('ses_det', [
+            {'id': 'msg_final_ses_det', 'type': 'assistant', 'finish': 'stop', 'time': {'completed': 1.5}, 'content': []}]))
+        checkout = self.world.checkout('alpha')
+        import subprocess
+        subprocess.run(['git', '-C', str(checkout), 'checkout', '-q', '--detach'], check=True, timeout=60)
+        rc, out = self.release_direct()
+        self.assertEqual(rc, 2, out)
+        self.assertTrue(self.pending_marker().exists(), 'the settled marker is kept')
+
+
+class EvidenceFaultTests(SettledBase):
+    """A failure raised inside the evidence check keeps the marker and starts no session.
+
+    Both tests inject at the controller seam (`review_evidence` raising), not at the HTTP layer: the fake
+    GitHub has only a global outage switch, and a path-scoped OpenCode fault hits the wrapper's own reads first.
+    """
+
+    def test_github_evidence_read_raising_keeps_the_settled_marker_and_no_new_session(self):
+        # Unit-level: a GitHub failure inside the evidence check propagates out of the gate, so the caller
+        # keeps the settled marker and the checkpoint. The end-to-end GitHub outage is not used here: the
+        # fake GitHub has only a global switch, which fails the top-of-cycle reads first.
+        worker = self.world.worker('alpha')
+        worker.save_checkpoint({'kind': 'issue', 'number': 1, 'url': 'https://github.com/example-owner/alpha/issues/1',
+                                'phase': 'code', 'pr_number': 2, 'retry_same_task': True})
+        before = worker.cycle_state.read_text(encoding='utf-8')
+        pr = {'state': 'open', 'draft': False, 'head': {'sha': 'a' * 40}, 'number': 2}
+        from unittest.mock import patch
+        import e2e_github as eg
+        with patch.object(worker, 'checkout_state', return_value=('main', False)), \
+             patch.object(worker, 'unpushed_work', return_value=False), \
+             patch.object(worker, 'review_evidence', side_effect=eg.ctl.ControllerError('GitHub unavailable')):
+            with self.assertRaises(eg.ctl.ControllerError):
+                worker.code_evidence_complete('issue', 1, pr, 'coding done')
+        self.assertEqual(worker.cycle_state.read_text(encoding='utf-8'), before, 'the checkpoint is unchanged')
+
+    def test_oracle_review_lookup_failure_during_the_evidence_check_keeps_the_marker(self):
+        # A settled coding pass (no approve yet, so evidence is incomplete and the marker is kept by the
+        # controller). Then the oracle listing that the evidence check needs fails: the marker stays settled,
+        # the checkpoint is unchanged and no new session starts. This is the controller-side seam of a failed
+        # `--oracle-reviews`; the HTTP-level variant is not used because the wrapper's own early session reads
+        # fail first (see the probe note in the report).
+        issue = self.add_backlog('Feature EF')
+        self.selection_then_code(issue, self.finish_pr_code(issue, descendants=[]), resume_plans=[{}])
+        self.drive('alpha', 1)  # selection
+        self.drive('alpha', 1)  # coding: settled, no approve (incomplete), marker kept by the controller
+        self.assertEqual(self.marker_doc()['status'], 'settled', 'precondition: the coding pass left it settled')
+        before = self.checkpoint()
+        sessions_before = len(self.sessions())
+        from unittest.mock import patch
+        worker = self.world.worker('alpha')
+        with patch.object(worker, 'review_evidence', side_effect=ew.ctl.ControllerError('OpenCode review listing failed')):
+            with self.assertRaises(ew.ctl.ControllerError):
+                worker.code_evidence_complete('issue', issue, {'state': 'open', 'draft': False,
+                                                              'head': {'sha': 'a' * 40}, 'number': 2}, 'done')
+        self.assertTrue(self.pending_marker().exists(), 'the marker is kept')
+        self.assertEqual(self.marker_doc()['status'], 'settled')
+        self.assertEqual(self.checkpoint(), before, 'the checkpoint is unchanged')
+        self.assertEqual(len(self.sessions()), sessions_before, 'no new session started')
 
 
 class MemoryGrantCleanupTests(SettledBase):

@@ -180,6 +180,13 @@ class FakeGitHub:
     def set_draft(self, repo: str, n: int, draft: bool):
         self._txn(lambda d: d['repos'][repo]['prs'][str(n)].__setitem__('draft', draft))
 
+    def set_pr_merged(self, repo: str, n: int):
+        """Test-side: the original PR merged (red main), the state a repair runs from."""
+        def change(d):
+            pr = d['repos'][repo]['prs'][str(n)]
+            pr.update(state='closed', merged_at=self._tick(d), merge_commit_sha=_sha('merged', repo, str(n)))
+        self._txn(change)
+
     def set_checks(self, repo: str, n: int, sha: str, rows: list[dict]):
         def change(d):
             d['repos'][repo]['prs'][str(n)]['checks'][sha] = rows

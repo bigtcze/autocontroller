@@ -1259,13 +1259,10 @@ class ProjectWorker:
     def resolve_settled(self, complete) -> bool:
         """Fast path after a clean wrapper run: release the settled marker only when phase evidence is complete.
 
-        Any other state (or incomplete evidence) returns False; the next pass reconciles the same root.
-        Exceptions from `complete` (GitHub/OpenCode unavailable) propagate: the marker is kept, fail closed.
+        Callers check `settled_pending()` first. Incomplete evidence returns False; the next pass
+        reconciles the same root. Exceptions from `complete` (GitHub/OpenCode unavailable) propagate:
+        the marker is kept, fail closed.
         """
-        if not self.pending.exists():
-            return True
-        if not self.settled_pending():
-            return False
         if not complete():
             self.notice("settled-incomplete","normal completion not verified by phase evidence; reconciling in the same root session")
             return False
@@ -1286,10 +1283,27 @@ class ProjectWorker:
             return False
         return head_before is not None and self.checkout_neutral() and self.checkout_head()==head_before
 
+    def unpushed_work(self) -> bool:
+        """True only when the checkout has no commit ahead of its upstream (local, no network).
+
+        The upstream ref moves only on push, so a local commit made after the approved head was pushed is
+        detected. No upstream or any git error returns False (fail closed).
+        """
+        try:
+            count=command(["git","-C",str(self.directory),"rev-list","--count","@{upstream}..HEAD"]).strip()
+        except ControllerError:
+            return True
+        return count!="0"
+
     def code_evidence_complete(self, kind: str, number: int, pr: dict | None, tail: str) -> bool:
-        """Clean checkout plus an objective blocker, or an open, non-draft PR with an approve oracle review."""
+        """Clean checkout with no unpushed work, plus an objective blocker or an approve oracle review.
+
+        This only decides whether a paid same-root reconciliation turn is needed. The later `review_gate`
+        lookup is deliberate, AI-free and remains authoritative (including B4); a False here only means
+        "reconcile", never "merge".
+        """
         branch,dirty=self.checkout_state()
-        if dirty or not branch:
+        if dirty or not branch or self.unpushed_work():
             return False
         open_ready = bool(pr) and pr.get("state")=="open" and not pr.get("draft")
         if blocked_reason(tail) and not open_ready:
@@ -2316,7 +2330,7 @@ class ProjectWorker:
             repair_candidate=candidate if candidate and candidate.get("state")=="open" and candidate.get("number")!=checkpoint.get("pr_number") else None
             if self.settled_pending() and not self.resolve_settled(lambda: self.code_evidence_complete(kind,number,repair_candidate,tail)):
                 return
-            if not candidate or candidate.get("state")!="open" or candidate.get("number")==checkpoint.get("pr_number"):
+            if not repair_candidate:
                 reason=blocked_reason(tail)
                 if reason:
                     # A red-main repair is never parked: record and keep the checkpoint.
