@@ -57,11 +57,14 @@ bash scripts/offline-tests.sh
 `scripts/offline-tests.sh` runs `python3 -m unittest discover -s tests -v`
 with an isolated temporary `HOME`, no GitHub/provider tokens and blocking shims
 for `gh`, `opencode`, `systemctl`, `loginctl`, `sudo`, `curl` and `engram`.
-CI (`.github/workflows/required.yml` → `regression.yml`) runs the syntax checks
-and `mise run ci` on the hosted runner and the offline suite in clean Debian
-12/13 and Ubuntu 24.04/26.04 containers; the containers are pinned to image
-digests that Renovate maintains. The aggregate check `required` must be green.
-The Ruff lint runs as part of `mise run ci`; its config is `ruff.toml`.
+CI (`.github/workflows/required.yml` → `regression.yml`) runs the syntax checks,
+`mise run ci` on the hosted runner (the one full hermetic suite on every PR and
+`main` push) and a lightweight compatibility smoke (`scripts/compat-smoke.sh`) in
+clean Debian 12/13 and Ubuntu 24.04/26.04 containers. The containers are pinned
+to image digests that Renovate maintains. The aggregate check `required` must be
+green. Release qualification (`release.yml` → `regression.yml` with `full: true`)
+runs the full offline suite in all four containers. The Ruff lint runs as part of
+`mise run ci`; its config is `ruff.toml`.
 
 ## Coding guidance
 

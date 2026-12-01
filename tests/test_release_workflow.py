@@ -36,6 +36,12 @@ class ReleaseWorkflowTests(unittest.TestCase):
                     continue
                 self.assertRegex(job_block(self.text, job), r'timeout-minutes: \d+')
 
+    def test_qualify_runs_the_full_regression_suite(self):
+        # Release qualification must run the full offline suite in all four distro containers, not the smoke.
+        block = job_block(self.text, 'qualify')
+        self.assertIn('uses: ./.github/workflows/regression.yml', block)
+        self.assertRegex(block, r'(?m)^    with:\n      full: true$')
+
     def test_only_publish_can_write_contents(self):
         self.assertIn('publish', self.jobs)
         for job in self.jobs:

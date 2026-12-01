@@ -30,11 +30,13 @@ Git config, removes GitHub/provider tokens, and puts failing shims for `gh`,
   `config.example.json` globals matching the controller's defaults, CI/release
   images digest-pinned with a Renovate docker manager, and `mise.toml` pinning
   ruff with `ci` running lint, and absence of personal paths/tokens.
-- **CI matrix**: `.github/workflows/regression.yml` runs syntax checks, the
-  suite as an unprivileged user in clean `debian:12`, `debian:13`,
-  `ubuntu:24.04`, `ubuntu:26.04` containers (digest-pinned; Renovate maintains
-  the digests), and `mise run ci`. Containers
-  prove OS/Python compatibility of the code and tests only; they are **not** a
+- **CI matrix**: `.github/workflows/regression.yml` runs syntax checks and
+  `mise run ci` (the one full hermetic suite on every PR and `main` push). Each
+  of `debian:12`, `debian:13`, `ubuntu:24.04`, `ubuntu:26.04` containers
+  (digest-pinned; Renovate maintains the digests) runs the lightweight
+  compatibility smoke `scripts/compat-smoke.sh` as an unprivileged user. Release
+  qualification sets `full: true` and runs the full suite in all four containers.
+  Containers prove OS/Python compatibility only; they are **not** a
   systemd/VM installation test.
 
 ## Rules

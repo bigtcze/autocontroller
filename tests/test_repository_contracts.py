@@ -234,6 +234,41 @@ class RepositoryContractTests(unittest.TestCase):
         scripts = '\n'.join(run_bodies(block))
         self.assertRegex(scripts, r'= success', 'the aggregate must require success, not merely completion')
 
+    def test_regression_full_input_defaults_false_and_gates_each_distro_step(self):
+        text = workflow_text('regression.yml')
+        full = re.search(r'(?m)^      full:\n(?:        .*\n)+', text)
+        self.assertIsNotNone(full, 'regression.yml has no full input')
+        self.assertIn('type: boolean', full.group(0))
+        self.assertIn('default: false', full.group(0))
+        # The full suite runs only when full is set; the smoke runs only when it is not.
+        steps = {}
+        for name in ('Full offline regression suite', 'Compatibility smoke'):
+            match = re.search(r'(?ms)^      - name: ' + re.escape(name) + r'.*?(?=^      - name: |\Z)', text)
+            self.assertIsNotNone(match, f'distro step missing: {name}')
+            steps[name] = match.group(0)
+        self.assertRegex(steps['Full offline regression suite'], r'(?m)^        if: inputs\.full$')
+        self.assertRegex(steps['Compatibility smoke'], r'(?m)^        if: \$\{\{ !inputs\.full \}\}$')
+        self.assertIn('scripts/offline-tests.sh', '\n'.join(run_bodies(steps['Full offline regression suite'])))
+        self.assertIn('scripts/compat-smoke.sh', '\n'.join(run_bodies(steps['Compatibility smoke'])))
+        # `mise ci` and syntax stay unconditional: the single full hermetic run on every PR and push.
+        for job in ('syntax', 'mise'):
+            with self.subTest(job=job):
+                self.assertNotIn('if:', job_block(text, job))
+
+    def test_pr_and_main_run_the_full_suite_once_and_release_is_the_only_full_caller(self):
+        required = workflow_text('required.yml')
+        self.assertIsNone(re.search(r'(?m)^    with:', job_block(required, 'regression')),
+                          'required.yml must not pass inputs: PRs get the default (smoke) distro run')
+        self.assertNotRegex(required, r'full:\s*true')
+        release = workflow_text('release.yml')
+        self.assertEqual(len(re.findall(r'(?m)^      full: true$', release)), 1)
+
+    def test_distro_images_remain_digest_pinned_and_match_renovate(self):
+        text = workflow_text('regression.yml')
+        for image in IMAGES:
+            with self.subTest(image=image):
+                self.assertRegex(text, re.escape(image) + r'@sha256:[a-f0-9]{64}(?![a-f0-9])')
+
     def test_gating_workflows_have_no_path_filters(self):
         # A path filter would skip the required check on some changes, leaving it unreported.
         for name in ('required.yml', 'regression.yml'):
