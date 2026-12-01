@@ -364,51 +364,77 @@ class ReleaseDetachedTests(SettledBase):
 class EvidenceFaultTests(SettledBase):
     """A failure raised inside the evidence check keeps the marker and starts no session.
 
-    Both tests inject at the controller seam (`review_evidence` raising), not at the HTTP layer: the fake
-    GitHub has only a global outage switch, and a path-scoped OpenCode fault hits the wrapper's own reads first.
+    Both run a real settled coding pass through `drive` -> `_cycle` -> `code_evidence_complete` ->
+    `review_evidence`. The fault is injected at that evidence seam (the GitHub commit read, or the
+    `--oracle-reviews` subprocess), not at the fake HTTP layer: the fake GitHub has only a global outage
+    switch, and a path-scoped OpenCode fault hits the wrapper's own early reads first.
     """
 
-    def test_github_evidence_read_raising_keeps_the_settled_marker_and_no_new_session(self):
-        # Unit-level: a GitHub failure inside the evidence check propagates out of the gate, so the caller
-        # keeps the settled marker and the checkpoint. The end-to-end GitHub outage is not used here: the
-        # fake GitHub has only a global switch, which fails the top-of-cycle reads first.
-        worker = self.world.worker('alpha')
-        worker.save_checkpoint({'kind': 'issue', 'number': 1, 'url': 'https://github.com/example-owner/alpha/issues/1',
-                                'phase': 'code', 'pr_number': 2, 'retry_same_task': True})
-        before = worker.cycle_state.read_text(encoding='utf-8')
-        pr = {'state': 'open', 'draft': False, 'head': {'sha': 'a' * 40}, 'number': 2}
-        from unittest.mock import patch
-        import e2e_github as eg
-        with patch.object(worker, 'checkout_state', return_value=('main', False)), \
-             patch.object(worker, 'unpushed_work', return_value=False), \
-             patch.object(worker, 'review_evidence', side_effect=eg.ctl.ControllerError('GitHub unavailable')):
-            with self.assertRaises(eg.ctl.ControllerError):
-                worker.code_evidence_complete('issue', 1, pr, 'coding done')
-        self.assertEqual(worker.cycle_state.read_text(encoding='utf-8'), before, 'the checkpoint is unchanged')
+    def _evidence_fault_pass(self, *, patch_target):
+        """A selection, then one coding pass whose evidence check raises through the real `_cycle`.
 
-    def test_oracle_review_lookup_failure_during_the_evidence_check_keeps_the_marker(self):
-        # A settled coding pass (no approve yet, so evidence is incomplete and the marker is kept by the
-        # controller). Then the oracle listing that the evidence check needs fails: the marker stays settled,
-        # the checkpoint is unchanged and no new session starts. This is the controller-side seam of a failed
-        # `--oracle-reviews`; the HTTP-level variant is not used because the wrapper's own early session reads
-        # fail first (see the probe note in the report).
+        Returns (raised, marker_status, checkpoint_before, checkpoint_after, new_sessions, new_resumes).
+        The coding pass itself is the settled pass: the wrapper verifies normal completion and defers the
+        release to the controller, so the fault lands in `review_evidence` on that same pass.
+        """
         issue = self.add_backlog('Feature EF')
         self.selection_then_code(issue, self.finish_pr_code(issue, descendants=[]), resume_plans=[{}])
         self.drive('alpha', 1)  # selection
-        self.drive('alpha', 1)  # coding: settled, no approve (incomplete), marker kept by the controller
-        self.assertEqual(self.marker_doc()['status'], 'settled', 'precondition: the coding pass left it settled')
         before = self.checkpoint()
         sessions_before = len(self.sessions())
+        resumes_before = len([r for r in self.log_rows() if r.get('kind') == 'resume'])
+        rows_before = len(self.log_rows())
+        raised = None
+        with patch_target():
+            try:
+                self.drive('alpha', 1)  # coding pass: settled, evidence check raises
+            except ew.ctl.ControllerError as exc:
+                raised = exc
+        self.assertIsNotNone(raised, 'the evidence-check failure surfaces out of the pass')
+        new_rows = self.log_rows()[rows_before:]
+        return {
+            'marker': self.marker_doc().get('status') if self.pending_marker().exists() else None,
+            'cp_before': before, 'cp_after': self.checkpoint(),
+            'new_sessions': len(self.sessions()) - sessions_before,
+            'new_resumes': len([r for r in new_rows if r.get('kind') == 'resume']),
+            'resumes_total_before': resumes_before,
+        }
+
+    def test_github_evidence_read_raising_keeps_the_settled_marker_and_no_resume(self):
+        # End to end: the real pass runs `_cycle` -> `code_evidence_complete` -> `review_evidence`, which raises.
+        # The GitHub read in `review_evidence` is the fault seam (the fake GitHub's global outage would fail the
+        # top-of-cycle reads first, so it is not used here).
         from unittest.mock import patch
-        worker = self.world.worker('alpha')
-        with patch.object(worker, 'review_evidence', side_effect=ew.ctl.ControllerError('OpenCode review listing failed')):
-            with self.assertRaises(ew.ctl.ControllerError):
-                worker.code_evidence_complete('issue', issue, {'state': 'open', 'draft': False,
-                                                              'head': {'sha': 'a' * 40}, 'number': 2}, 'done')
-        self.assertTrue(self.pending_marker().exists(), 'the marker is kept')
-        self.assertEqual(self.marker_doc()['status'], 'settled')
-        self.assertEqual(self.checkpoint(), before, 'the checkpoint is unchanged')
-        self.assertEqual(len(self.sessions()), sessions_before, 'no new session started')
+
+        def fault():
+            return patch.object(ew.ctl.ProjectWorker, 'review_evidence',
+                                side_effect=ew.ctl.ControllerError('GitHub commit read failed'))
+        r = self._evidence_fault_pass(patch_target=fault)
+        self.assertEqual(r['marker'], 'settled', 'the settled marker is kept')
+        self.assertEqual(r['cp_after'], r['cp_before'], 'the checkpoint is unchanged')
+        self.assertEqual(r['new_resumes'], 0, 'no resume or reconciliation turn started in that pass')
+        self.assertEqual(r['new_sessions'], 1, 'only the scripted coding session ran; no extra session')
+
+    def test_oracle_review_listing_failure_keeps_the_settled_marker_and_no_resume(self):
+        # End to end: the `--oracle-reviews` subprocess fails (the OpenCode listing seam), with the real `_cycle`
+        # and the real `review_evidence` raising on the non-zero exit.
+        from unittest.mock import patch
+        import subprocess as real_subprocess
+
+        real_run = real_subprocess.run
+
+        def fake_run(argv, *args, **kwargs):
+            if isinstance(argv, (list, tuple)) and '--oracle-reviews' in argv:
+                return real_subprocess.CompletedProcess(argv, 1, stdout='', stderr='OpenCode review listing down')
+            return real_run(argv, *args, **kwargs)
+
+        def fault():
+            return patch.object(ew.ctl.subprocess, 'run', side_effect=fake_run)
+        r = self._evidence_fault_pass(patch_target=fault)
+        self.assertEqual(r['marker'], 'settled', 'the settled marker is kept')
+        self.assertEqual(r['cp_after'], r['cp_before'], 'the checkpoint is unchanged')
+        self.assertEqual(r['new_resumes'], 0, 'no resume or reconciliation turn started in that pass')
+        self.assertEqual(r['new_sessions'], 1, 'only the scripted coding session ran; no extra session')
 
 
 class MemoryGrantCleanupTests(SettledBase):
