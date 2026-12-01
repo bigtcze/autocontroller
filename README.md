@@ -1,6 +1,6 @@
 # AutoController
 
-AutoController turns one GitHub repository URL into an autonomous, evergreen development workflow by driving existing OpenCode V2 and Oh My OpenCode Slim agents through native GitHub Issues, Projects and pull requests.
+AutoController drives existing OpenCode V2 and Oh My OpenCode Slim agents through native GitHub Issues, Projects and pull requests, starting from one repository URL.
 
 > **Unreleased development version.** No public release has been published yet. The required evidence is the deterministic regression suite and the four-distro amd64 VM lifecycle tests. Live GitHub and AI-provider behaviour is not verified by automated checks. Try it first on a disposable, trusted repository.
 
@@ -30,6 +30,7 @@ It does **not**:
 ```mermaid
 flowchart LR
     A["Maintainer adds Issue to Project"] --> B["Controller selects next task"]
+    R["Renovate PR (verified identity, same repo)"] --> B
     B --> C["Orchestrator and fixer implement in Draft PR"]
     C --> D["Oracle reviews exact head tree"]
     D -->|"changes"| C
@@ -91,7 +92,7 @@ autocontroller status
 autocontroller logs
 autocontroller doctor
 autocontroller add                   # enroll another repository
-autocontroller update --yes          # managed update to the latest stable release
+autocontroller update --yes          # managed update to the latest stable release (applies once a release exists)
 ```
 
 The full command reference is in [docs/USAGE.md](docs/USAGE.md). Lifecycle commands (`update`, `rollback`, `remove`, `uninstall`) must run from a normal terminal, not from inside an OpenCode session.

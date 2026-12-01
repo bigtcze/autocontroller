@@ -70,7 +70,7 @@ Onboarding is interactive. It proceeds in these steps:
 
 The installer does not run a paid smoke prompt. Model, provider and real delegation are verified by the first actual work.
 
-After onboarding, open the displayed GitHub Project and add **real repository Issues**, not draft Project cards. No manual Ready transition is required. Routine work is blocked until the bootstrap task's exact PR passes the required CI and the exact merged commit passes push CI.
+After onboarding, open the displayed GitHub Project and add **real repository Issues**, not draft Project cards. No manual Ready transition is required. Do not enable the Project's built-in Auto-add workflow: it would admit outsider Issues and bypass the membership gate. See [SECURITY.md](SECURITY.md#github-and-project-authorization). Routine work is blocked until the bootstrap task's exact PR passes the required CI and the exact merged commit passes push CI.
 
 ### Rerunning onboarding
 

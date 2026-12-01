@@ -61,18 +61,15 @@ Repositories that cannot use branch protection or rulesets cannot be onboarded u
 ## Update or rollback fails
 
 - **Failed health check.** The command names the failed check and restores the previous release. Read the reason in its output and in `updates/history.json`.
-- **Readiness timeout.** The controller did not publish `state/ready.json` in time. A rollback to a release that predates readiness always times out. Reinstall that release instead.
+- **Readiness timeout.** The controller did not publish `state/ready.json` in time. A rollback to a pre-readiness release always times out; reinstall that release instead. See [OPERATIONS.md](OPERATIONS.md#health-checks).
 - **Drain timeout.** Workers did not park in time, so nothing was replaced. Wait for the cycle to finish, or retry with a longer `--drain-timeout`.
 - **Digest or downgrade refusal.** The archive or checksum did not match, or the requested tag is older than the installed one. Check the release and do not force it.
 
 ## `doctor` reports a leftover operation
 
-- `rollback/swap` left over: run `autocontroller rollback --recover`.
-- `rollback/previous.old` with no swap: the same recovery command deletes it.
-- `rollback/incoming` left over: no command restores it. Inspect it before you retry an update.
-- A stale `state/drain.request` with no update running: confirm no update is running, then remove the file with the `rm` command that `doctor` prints.
-
-See [OPERATIONS.md](OPERATIONS.md#interrupted-operations-and---recover).
+- Leftover `rollback/swap`, or `rollback/previous.old`: run `autocontroller rollback --recover` ([details](OPERATIONS.md#interrupted-operations-and---recover)).
+- Leftover `rollback/incoming`: no command restores it; inspect it before retrying ([details](OPERATIONS.md#interrupted-operations-and---recover)).
+- Stale `state/drain.request` with no update running: remove the file with the `rm` command `doctor` prints ([details](OPERATIONS.md#interrupted-operations-and---recover)).
 
 ## Memory is blocked
 

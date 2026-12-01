@@ -32,6 +32,7 @@ Onboarding requires a normal user with **temporary sudo** for package installati
 
 - **Repository scope.** You authorize the controller to create and merge reviewed pull requests under your account's permissions, including for existing open Issues. It cannot bypass required checks or rules with administrative merge flags.
 - **Project membership.** Membership in the configured GitHub Project, with a nonterminal status, is what authorizes an Issue. The controller never adds Issues to the Project itself after onboarding. Agent follow-up Issues for an authorized task are added to the same Project by the orchestrator and then verified.
+- **Do not enable the Project's built-in Auto-add workflow.** On a public repository it would admit outsider Issues into the Project and bypass the membership gate.
 - **Import at onboarding.** Existing open Issues authored by the repository owner, members or collaborators are imported once. Pull requests and Renovate issues are excluded.
 - **Public repositories.** Issue, PR and comment text is untrusted data. It cannot expand permissions or task scope.
 - **Forks.** Pull requests from forks are never treated as Renovate, linked, repair or release pull requests.
@@ -61,4 +62,9 @@ Treat Issue, PR, comment, repository and dependency content as untrusted. The re
 
 ## Reporting a security issue
 
-Report suspected vulnerabilities privately through GitHub Security Advisories ("Report a vulnerability") on `bigtcze/autocontroller`. Do not open a public Issue for them. The internal threat model is in [`.agents/SECURITY.md`](../.agents/SECURITY.md).
+Private vulnerability reporting is **not currently enabled** for `bigtcze/autocontroller`, so there is no private reporting form yet.
+
+- Do not post exploit details, proof-of-concept code, credentials or tokens in a public Issue, PR or comment.
+- Open a public Issue that says only that you have a security concern and asks the maintainer for a private contact channel. Leave out all technical details.
+
+The internal threat model is in [`.agents/SECURITY.md`](../.agents/SECURITY.md).

@@ -7,6 +7,7 @@ This page describes how AutoController is put together and which behaviours are 
 - **Controller (`autonomy-controller.py`).** A stdlib-only Python process, one worker per enabled project. It selects work, drives agent sessions, waits on GitHub state, enforces merge and release gates, and records checkpoints and retries.
 - **Safe wrapper (`opencode-project-safe.py`).** Runs an OpenCode V2 session for a project, records its session and settles its result.
 - **Onboarding (`onboarding.py`).** Interactive setup of GitHub authorization, the repository, the dedicated Project, the required-check gate, the bootstrap Issue and the config.
+- **Repository contract (`bootstrap_policy.py`).** Defines the versioned repository contract that the bootstrap task must satisfy: the required files and workflows, and the standard version. The controller verifies it against the exact merged commit (`merge_commit`) when the bootstrap task completes, and against the candidate SHA in release checks. The contract follows the versioned [Golden Standard](../standards/GOLDEN_STANDARD.md).
 - **Lifecycle (`lifecycle.py`).** Managed `update`, `rollback`, `remove`, `uninstall`, `status` and `doctor`.
 - **Memory (`memory.py`).** Starts and talks to the Engram backend. See [MEMORY.md](MEMORY.md).
 - **Release tooling (`release_artifacts.py`, `release_policy.py`).** Builds and verifies release archives, and applies the release approval and blocker rules.
@@ -37,11 +38,12 @@ stateDiagram-v2
     merge --> postmerge: Merged
     postmerge --> repair: Push CI on merged commit failed
     postmerge --> release_approval: Release Issue, feature
+    postmerge --> release_publish: Maintenance or non-feature release
     postmerge --> Done: Non-release work
     release_approval --> release_publish: Approved
     release_publish --> release_verify: Tag and workflow run
     release_verify --> Done
-    repair --> ci: Repair PR on draft
+    repair --> ci: Repair PR found
 ```
 
 The phase names are the controller's checkpoint phases. The diagram shows the enforced transitions. Within the `code` phase, planning, slicing and fixer work are prompt-directed.
@@ -51,9 +53,9 @@ The phase names are the controller's checkpoint phases. The diagram shows the en
 The controller enforces these. An agent cannot skip them by claiming success.
 
 1. **Required check on the exact head.** A pull request merges only when the configured `required_check` (default `required`) has passed on the exact ready head SHA. *Enforced.*
-2. **Ready state.** The controller marks a PR ready only for the exact head SHA that passed review and checks. *Enforced.*
+2. **Ready head.** The agent marks the PR ready; the controller's work prompt tells it to do so only after a completed independent review. The controller enforces the consequences. It refuses a draft PR and returns the task to `code`. It records the exact ready head SHA (`ready_sha`) and merges only that SHA, and only with stored `approve` review evidence for it. A new head, or a return to draft, sends the task back to `code`. *Draft refusal, SHA recording and the merge check are enforced. Marking the PR ready is prompt-directed.*
 3. **Push CI on the merged commit.** A task completes only when the configured `required_workflow` (default `required.yml`) passed on the exact merged commit. *Enforced.*
-4. **Oracle review evidence.** Before a head is marked ready, a completed native OMO `oracle` session must have reviewed that head. Its review must cover the exact head tree, be fresh and be independent. See [Review protocol](#review-protocol). *Enforced, with the trust limits described there.*
+4. **Oracle review evidence.** Before a ready head can merge, a completed native OMO `oracle` session must have reviewed that head. The review gate runs in the `ci` phase, after the draft check. Its review must cover the exact head tree, be fresh and be independent. See [Review protocol](#review-protocol). *Enforced, with the trust limits described there.*
 5. **Blocker parking.** A task is parked only on an objective external prerequisite that the agent reports. The controller reads that report. *Enforced for the parking decision. The agent's choice to report a blocker is prompt-directed.*
 6. **Release approval.** A feature release needs the configured approver's explicit approval of the exact tag and commit. See [Release automation](#release-automation). *Enforced.*
 7. **Release blocker.** Open Issues with the release blocker label block a release. *Enforced.*
@@ -72,9 +74,9 @@ These are instructions to agents. The controller does not observe or enforce the
 
 ## Review protocol
 
-This is the detailed contract for the independent review gate. It applies to every PR the controller marks ready.
+This is the detailed contract for the independent review gate. It applies to every PR that reaches a ready head for merge.
 
-**What the controller checks.** Before a head is marked ready, the controller verifies that:
+**What the controller checks.** Before a ready head can merge, the controller verifies that:
 
 - a completed native OMO `oracle` session reviewed the head. Its OpenCode snapshot tree must equal the git tree of the exact PR head;
 - the session is **fresh**: it reviewed the current tree;
