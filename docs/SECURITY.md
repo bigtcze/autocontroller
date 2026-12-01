@@ -30,8 +30,10 @@ Onboarding requires a normal user with **temporary sudo** for package installati
 
 ## GitHub and Project authorization
 
+- **GitHub CLI scopes.** Onboarding requests the `project` and `workflow` scopes at login, and `repo`, `project` and `workflow` when they are missing. Agents act with these scopes through `gh`, so they can change any repository the account can reach.
+- **Renovate identity.** Renovate PRs get priority only when the author is the verified GitHub.com `renovate[bot]` identity (login, type and bot ID) and the head is a branch of the same repository. Branch names, labels and logins alone do not qualify.
 - **Repository scope.** You authorize the controller to create and merge reviewed pull requests under your account's permissions, including for existing open Issues. It cannot bypass required checks or rules with administrative merge flags.
-- **Project membership.** Membership in the configured GitHub Project, with a nonterminal status, is what authorizes an Issue. The controller never adds Issues to the Project itself after onboarding. Agent follow-up Issues for an authorized task are added to the same Project by the orchestrator and then verified.
+- **Project membership.** Membership in the configured GitHub Project, with a nonterminal status, is what authorizes an Issue. The controller never adds Issues to the Project itself after onboarding. Agent follow-up Issues for an authorized task are added to the same Project by the orchestrator. The prompt directs it to verify membership afterwards. The controller does not enforce that verification.
 - **Do not enable the Project's built-in Auto-add workflow.** On a public repository it would admit outsider Issues into the Project and bypass the membership gate.
 - **Import at onboarding.** Existing open Issues authored by the repository owner, members or collaborators are imported once. Pull requests and Renovate issues are excluded.
 - **Public repositories.** Issue, PR and comment text is untrusted data. It cannot expand permissions or task scope.
@@ -66,5 +68,3 @@ Private vulnerability reporting is **not currently enabled** for `bigtcze/autoco
 
 - Do not post exploit details, proof-of-concept code, credentials or tokens in a public Issue, PR or comment.
 - Open a public Issue that says only that you have a security concern and asks the maintainer for a private contact channel. Leave out all technical details.
-
-The internal threat model is in [`.agents/SECURITY.md`](../.agents/SECURITY.md).

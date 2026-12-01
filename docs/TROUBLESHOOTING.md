@@ -28,7 +28,8 @@ These messages come from onboarding. Each one fails closed, so fix the cause and
 
 | Message (abridged) | Cause and fix |
 | --- | --- |
-| `A running OpenCode V2 service is required by the current safe wrapper.` | Start OpenCode V2 and rerun onboarding. |
+| `A running OpenCode V2 service is required by the current safe wrapper.` | The OpenCode V2 API did not answer with a 2.x version. Start OpenCode V2 and rerun onboarding. See [INSTALLATION.md](INSTALLATION.md#onboarding). |
+| `OMO Slim role <role> is unavailable in the OpenCode V2 service.` | The `orchestrator`, `fixer` or `oracle` agent is not registered in OpenCode V2. Install or fix Oh My OpenCode Slim, then rerun onboarding. Onboarding makes no model request, so a successful check does not prove the provider works. |
 | `Unset temporary GH_TOKEN/GITHUB_TOKEN` | Unset `GH_TOKEN` and `GITHUB_TOKEN`. The background service needs the persistent `gh` login. |
 | `Checkout origin does not match repository` | The existing checkout's `origin` is a different repository. Use the right URL or fix the checkout. |
 | `Existing checkout has local work; refusing to overwrite it` | Commit, stash or clean up local changes in the checkout. Onboarding does not discard work. |
@@ -54,7 +55,7 @@ Repositories that cannot use branch protection or rulesets cannot be onboarded u
 
 ## Service does not start or stops after a change
 
-- The controller reads `config.json` once at startup. After any config change, run `autocontroller stop`, then `autocontroller start`.
+- After a config change, restart the service ([USAGE.md](USAGE.md#configuration-changes)).
 - A config that has no enabled project is refused by validation for a running controller.
 - Check `autocontroller logs` for the validation message.
 

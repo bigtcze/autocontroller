@@ -13,7 +13,7 @@ Run every command on this page from a normal terminal, not from inside an OpenCo
 3. **Refuse downgrades.** An older release is refused.
 4. **Drain workers.** It asks the workers to park at a safe point. The drain timeout is 3600 seconds by default (`--drain-timeout`). If they do not park in time, the service is left running and nothing is replaced.
 5. **Stop and swap.** It stops the service and swaps in the new program files. The config, `state/` and checkouts are not touched.
-6. **Start and check.** It runs the new code's `--check`, then starts the service and checks health (below).
+6. **Start and check.** It starts the service, then runs the new code's `--check`, then checks health (below). Only an active service is started; an inactive one is only checked.
 7. **Restore on failure.** If any check fails, the controller stops the new code, restores the previous release, and starts it again. The command exits with an error that names the failed check.
 
 A successful update keeps exactly one previous release in `rollback/previous/`.
@@ -84,19 +84,11 @@ To reinstall: run `bash install.sh` from a checkout, then `autocontroller add`.
 
 ## Self-update and agent refusal
 
-The controller never updates itself. `update`, `rollback`, `remove` and `uninstall` refuse to run inside an agent session. The guard checks for `OPENCODE_SESSION_ID`, any `AUTONOMY_*` variable, or `AUTOCONTROLLER_LEARNING_INSTRUCTIONS`. This is a logical guard, not a sandbox. See [SECURITY.md](SECURITY.md).
+The controller never updates itself, and lifecycle commands refuse to run inside an agent session. See [SECURITY.md](SECURITY.md#what-the-controller-guards-logical-guards).
 
-## Installs from source
+## Source installs
 
-`--install-only` is for source installs. It copies program files from a checkout without changing configuration or starting work. Stop the controller first, then start it again:
-
-```sh
-autocontroller stop
-bash install.sh --install-only
-autocontroller start
-```
-
-Release archives are never updated this way. Use `autocontroller update`. Existing in-flight projects are not re-bootstrapped automatically.
+For `--install-only` from a source checkout, see [INSTALLATION.md](INSTALLATION.md#install-updates-from-a-source-checkout).
 
 ## Logs and retention
 
@@ -111,8 +103,8 @@ Release archives are never updated this way. Use `autocontroller update`. Existi
 
 ## Memory and the daily startup
 
-Engram installs on the first service start, and its stable release is checked again at each boot. Memory is mandatory. If it becomes unusable, development stops, and the recovery mechanism preserves checkpoints. No separate backup job is installed. The updater stages a transient copy of the database to test migrations before it activates a new binary. That copy is not a retained backup. See [MEMORY.md](MEMORY.md).
+Memory is mandatory. If Engram becomes unusable, development stops and checkpoints are preserved. No separate backup job is installed, and the updater's staged database copy is not a backup. See [MEMORY.md](MEMORY.md).
 
 ## Startup config changes
 
-The controller reads `config.json` once at startup. After a config change, run `autocontroller stop`, then `autocontroller start`. `add` and `remove` restart the service on their own.
+After a config change, restart the service as described in [USAGE.md](USAGE.md#configuration-changes).

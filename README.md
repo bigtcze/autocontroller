@@ -13,7 +13,7 @@ It does **not**:
 - act as an AI provider, agent framework or second issue tracker;
 - install, configure or upgrade OpenCode or Oh My OpenCode Slim;
 - require Docker, a web UI, a database service or an additional model;
-- update itself, or add Issues to its Project after onboarding;
+- update itself, or add Issues to its Project after onboarding (agents may add follow-ups for an authorized task; see [SECURITY.md](docs/SECURITY.md));
 - provide a sandbox. Agents run as your user. See [Security boundary](#security-boundary).
 
 ## Key capabilities
@@ -48,7 +48,7 @@ Routine work is gated by the controller's own checks, not by the agent's claims.
 - **Supported:** amd64 only, on Debian 12 or 13, or Ubuntu 24.04 LTS or 26.04 LTS, with systemd. These are the supported and tested targets.
 - **Unsupported:** arm64 and other CPU architectures, other distributions, and desktop operating systems. The installer checks the OS and systemd but not the CPU architecture.
 - A normal, sudo-capable user account on a dedicated VM or host.
-- OpenCode V2 on `PATH`, with Oh My OpenCode Slim providing the agents `orchestrator`, `fixer` and `oracle`, and a working, persistent provider configuration.
+- A running OpenCode V2 service, with Oh My OpenCode Slim providing the agents `orchestrator`, `fixer` and `oracle`, and a working, persistent provider configuration. Onboarding checks the service without making a model request.
 - A GitHub account that can authorize GitHub CLI, create a Project, and merge in the target repository.
 - A repository you control whose default branch can require the `required` status check.
 
@@ -58,7 +58,7 @@ Full details: [docs/INSTALLATION.md](docs/INSTALLATION.md).
 
 ### From a published release (not yet available)
 
-No release has been published, so these steps cannot be run today. Once one exists, `release.yml` will build `autocontroller-vX.Y.Z.tar.gz` and `SHA256SUMS`:
+Once a release exists, `release.yml` will build `autocontroller-vX.Y.Z.tar.gz` and `SHA256SUMS`:
 
 ```sh
 sha256sum -c SHA256SUMS
@@ -77,11 +77,12 @@ bash install.sh
 
 The installer provisions missing system tools, enables user lingering, installs the user service and starts guided onboarding. You then:
 
-1. **Authorize GitHub** through the official CLI device flow. Follow the browser instruction it prints.
-2. **Enter the URL** of a repository you control, and confirm that the controller may make autonomous changes. You authorize it to create and merge reviewed pull requests under your account's permissions. It cannot bypass required checks or rules.
-3. **Satisfy the branch-protection prerequisite.** Onboarding checks that the default branch requires the `required` status check. If it does not, a repository admin must add that protection, or consent to one new ruleset. Existing protection is never removed or weakened.
-4. **Admit Issues to the Project.** Onboarding creates a dedicated GitHub Project and shows its URL. Add real repository Issues to it. The controller never adds Issues itself after onboarding.
-5. **Authorize Renovate.** Install the [Renovate GitHub App](https://github.com/apps/renovate) for the repository after the bootstrap has prepared its configuration. The owner must do this.
+1. **Check the OpenCode V2 service.** Onboarding first confirms that the OpenCode V2 service answers and that the three agent roles exist. It makes no model request.
+2. **Authorize GitHub** through the official CLI device flow. Follow the browser instruction it prints.
+3. **Enter the URL** of a repository you control, and confirm that the controller may make autonomous changes. You authorize it to create and merge reviewed pull requests under your account's permissions. It cannot bypass required checks or rules.
+4. **Satisfy the branch-protection prerequisite.** Onboarding checks that the default branch requires the `required` status check. If it does not, a repository admin must add that protection, or consent to one new ruleset. Existing protection is never removed or weakened.
+5. **Admit Issues to the Project.** Onboarding creates a dedicated GitHub Project and shows its URL. Add real repository Issues to it. The controller never adds Issues itself after onboarding; agents may add follow-ups for an authorized task (see [SECURITY.md](docs/SECURITY.md#github-and-project-authorization)). The bootstrap Issue runs first: your Issues start only after its PR merges and push CI passes.
+6. **Authorize Renovate.** After the bootstrap PR has added the Renovate configuration, install the [Renovate GitHub App](https://github.com/apps/renovate) for the repository. Only same-repository PRs from the verified `renovate[bot]` identity get priority.
 
 Onboarding details, the rerun behaviour and the plan limits are in [docs/INSTALLATION.md](docs/INSTALLATION.md).
 
@@ -92,7 +93,7 @@ autocontroller status
 autocontroller logs
 autocontroller doctor
 autocontroller add                   # enroll another repository
-autocontroller update --yes          # managed update to the latest stable release (applies once a release exists)
+autocontroller update --yes          # managed update to the latest stable release
 ```
 
 The full command reference is in [docs/USAGE.md](docs/USAGE.md). Lifecycle commands (`update`, `rollback`, `remove`, `uninstall`) must run from a normal terminal, not from inside an OpenCode session.

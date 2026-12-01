@@ -6,7 +6,7 @@ This page is the authoritative reference for AutoController configuration keys. 
 - `config.example.json` in this repository is the template. It lists every global key with its default, and a repository test checks it against the controller's defaults.
 - The controller validates the keys it checks at startup (for example `update_repository`, project identifiers and release settings) and refuses invalid values.
 - Durations are in seconds.
-- The controller reads `config.json` once at startup. After a change, restart with `autocontroller stop` and `autocontroller start`.
+- The controller reads `config.json` once at startup. For the restart steps, see [USAGE.md](USAGE.md#configuration-changes).
 
 ## Global keys
 

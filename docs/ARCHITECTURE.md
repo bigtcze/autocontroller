@@ -7,7 +7,7 @@ This page describes how AutoController is put together and which behaviours are 
 - **Controller (`autonomy-controller.py`).** A stdlib-only Python process, one worker per enabled project. It selects work, drives agent sessions, waits on GitHub state, enforces merge and release gates, and records checkpoints and retries.
 - **Safe wrapper (`opencode-project-safe.py`).** Runs an OpenCode V2 session for a project, records its session and settles its result.
 - **Onboarding (`onboarding.py`).** Interactive setup of GitHub authorization, the repository, the dedicated Project, the required-check gate, the bootstrap Issue and the config.
-- **Repository contract (`bootstrap_policy.py`).** Defines the versioned repository contract that the bootstrap task must satisfy: the required files and workflows, and the standard version. The controller verifies it against the exact merged commit (`merge_commit`) when the bootstrap task completes, and against the candidate SHA in release checks. The contract follows the versioned [Golden Standard](../standards/GOLDEN_STANDARD.md).
+- **Repository contract (`bootstrap_policy.py`).** Defines the versioned repository contract that the bootstrap task must satisfy. It requires the agent contract files under `.agents/` and `AGENTS.md`, the `required.yml` and `release.yml` workflows, a mise configuration, a Renovate configuration, and a `.agents/STANDARD_VERSION` marker that matches the controller's version. The controller checks this only for the bootstrap task: on the bootstrap PR's head SHA during the `ci` and `merge` phases, and on `merge_commit` when the bootstrap task completes. Release qualification does not run this check. The contract follows the versioned [Golden Standard](../standards/GOLDEN_STANDARD.md).
 - **Lifecycle (`lifecycle.py`).** Managed `update`, `rollback`, `remove`, `uninstall`, `status` and `doctor`.
 - **Memory (`memory.py`).** Starts and talks to the Engram backend. See [MEMORY.md](MEMORY.md).
 - **Release tooling (`release_artifacts.py`, `release_policy.py`).** Builds and verifies release archives, and applies the release approval and blocker rules.
@@ -22,7 +22,7 @@ Each repository has its own Project, checkout, checkpoint, retry state and local
 - **One active task per repository.** Unrelated repositories can work concurrently. *Enforced.*
 - **Recovery first.** Existing checkpoints are reconciled before new work. *Enforced.*
 - **Bootstrap first.** A new project finishes its mandatory bootstrap task before other work. *Enforced.*
-- **Selection order.** Renovate pull requests take priority. They must come from the verified `renovate[bot]` GitHub App identity and their branch must live in the same repository. Branch names and fork pull requests never qualify. After that, the native OMO orchestrator chooses the next actionable Issue from the dedicated Project. The selection is not a plain issue-number sort, and it does not require a human-managed Ready queue. *Renovate identity is enforced. The orchestrator's choice among Issues is prompt-directed.*
+- **Selection order.** Each pass checks, in order: (1) the bootstrap task, until it is complete; (2) Renovate pull requests, which must come from the verified `renovate[bot]` GitHub App identity with a head branch in the same repository (branch names and fork pull requests never qualify); (3) a due technical maintenance release, when the cadence and Renovate count are met and no feature release is active; (4) the native OMO orchestrator's choice of the next actionable Issue from the dedicated Project. The selection is not a plain issue-number sort, and it does not require a human-managed Ready queue. *Renovate identity is enforced. The orchestrator's choice among Issues is prompt-directed.*
 - **Quiet when idle.** An empty backlog produces no AI calls. An unchanged non-actionable backlog is polled with deterministic state and a low-frequency safety recheck. CI waits consume no AI tokens. *Enforced.*
 - **Persistent retries.** Rate limits and task or infrastructure retries persist across restarts. *Enforced.*
 
@@ -31,10 +31,12 @@ Each repository has its own Project, checkout, checkpoint, retry state and local
 ```mermaid
 stateDiagram-v2
     [*] --> selection
+    [*] --> code: Renovate PR or maintenance release
     selection --> code: Issue selected
     code --> ci: Draft PR, then ready
-    ci --> merge: Required check passed on exact head SHA
-    ci --> code: Required check failed, fixer repairs the PR
+    ci --> merge: Approve evidence and required check on exact head
+    ci --> code: Draft, divergence, missing or negative review, or check failed
+    merge --> code: New head, draft, or CI failed
     merge --> postmerge: Merged
     postmerge --> repair: Push CI on merged commit failed
     postmerge --> release_approval: Release Issue, feature
@@ -46,7 +48,7 @@ stateDiagram-v2
     repair --> ci: Repair PR found
 ```
 
-The phase names are the controller's checkpoint phases. The diagram shows the enforced transitions. Within the `code` phase, planning, slicing and fixer work are prompt-directed.
+The diagram shows the main enforced transitions. Its state ids use `_` where the controller's checkpoint phases use `-` (for example `release_approval` is the `release-approval` phase). Within the `code` phase, planning, slicing and fixer work are prompt-directed.
 
 ## Enforced gates
 
@@ -136,8 +138,8 @@ Releases use native, tag-triggered workflows. The controller and the owner publi
 
 - **Feature releases** need the configured approver's explicit approval of the version and the exact commit. The controller posts a request comment that starts with `AUTOCONTROLLER_FEATURE_RELEASE_REQUEST tag=<tag> sha=<sha>`. The approver must then post a **newer** comment whose body is exactly `APPROVE FEATURE RELEASE <tag> <sha>`.
 - **Technical maintenance releases** follow the configured cadence (`maintenance_days` and `maintenance_min_renovate_prs`). They are eligible without a feature approval, but still need a green main CI and no open release blockers.
-- **Release blocker.** A missing blocker label blocks release. The label is `release.blocker_label`, default `release-blocker`. Onboarding creates only the default label.
-- **Publication.** The release workflow runs on the tag. The controller waits for green main CI on the candidate commit, then verifies the published release.
+- **Release blocker.** Open Issues with the blocker label block a release. The label is `release.blocker_label`, default `release-blocker`. A missing label also blocks, because the controller cannot prove there are no blockers. Onboarding creates only the default label.
+- **Publication.** Before tagging, the controller waits for green main CI on the candidate commit and checks for open release blockers. It then pushes an annotated tag on the candidate SHA. The tag starts `release.yml`. The controller waits for the published GitHub Release and checks its `required_assets` before it finishes.
 - **Evidence.** Feature and initial releases need `docs/releases/<tag>.evidence.json` at the tag commit. See [releases/README.md](releases/README.md).
 
 Release policy is enforced by the controller. Whether the published assets are correct depends on the release workflow and its checks.

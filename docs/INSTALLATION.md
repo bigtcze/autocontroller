@@ -11,7 +11,7 @@ This page covers installing AutoController on a dedicated Linux host and complet
 ## Prerequisites
 
 - **A dedicated account or VM.** Use a normal, non-root, sudo-capable user. The installer refuses to run as root. Onboarding needs temporary sudo for package installation and user lingering. The controller itself does not need passwordless sudo. See [SECURITY.md](SECURITY.md).
-- **OpenCode V2 on `PATH`.** The installer requires an `opencode` binary. Oh My OpenCode Slim must provide the agents `orchestrator`, `fixer` and `oracle`. The binary location recorded in config defaults to `~/.opencode/bin/opencode`.
+- **A running OpenCode V2 service, with OpenCode on `PATH`.** The installer requires an `opencode` binary. Onboarding calls `opencode api GET /api/info` and needs a 2.x version, then `/api/agent/{orchestrator,fixer,oracle}`. It makes no model request. Oh My OpenCode Slim must provide those three agents. The binary location recorded in config defaults to `~/.opencode/bin/opencode`. The systemd unit starts after `opencode-v2.service`, which only orders startup and does not make the controller start or require it.
 - **A persistent provider configuration** for OpenCode. The controller does not configure providers.
 - **A GitHub account** that can authorize GitHub CLI, create a GitHub Project, and push to and merge in the target repository. Onboarding assumes repository-owner Project creation rights.
 - **A repository you control** whose default branch can enforce the `required` status check. Repositories that cannot use branch protection or rulesets cannot be onboarded until their plan allows requiring the check. Some private repositories on plans without these features are in this position.
@@ -59,7 +59,8 @@ Engram installs on the first service start. Its stable release is checked again 
 
 Onboarding is interactive. It proceeds in these steps:
 
-1. **GitHub authorization.** It uses the official GitHub CLI device flow. Follow the browser instruction it prints. A temporary `GH_TOKEN` or `GITHUB_TOKEN` is refused, because the background service needs the persistent `gh` login.
+0. **OpenCode runtime check.** Before anything else, it confirms the OpenCode V2 service and the three OMO Slim roles (see Prerequisites). If the service is not running, it stops with `A running OpenCode V2 service is required by the current safe wrapper.`, or with `OMO Slim role <role> is unavailable in the OpenCode V2 service.` for a missing role. Start OpenCode V2 and rerun onboarding.
+1. **GitHub authorization.** It uses the official GitHub CLI device flow. Follow the browser instruction it prints. It requests the `project` and `workflow` scopes at login, and adds `repo` if the account lacks it. A temporary `GH_TOKEN` or `GITHUB_TOKEN` is refused, because the background service needs the persistent `gh` login.
 2. **Repository URL.** Enter the URL of a repository you control. An existing checkout must have the same `origin`, and must have no local changes.
 3. **Confirmation.** Confirm that autonomous changes are allowed. You authorize the controller to create and merge reviewed pull requests under your account's permissions, including for existing open Issues. It cannot bypass required checks or rules using administrative merge flags. Existing branch protection is not removed. An empty repository gets a minimal initial commit to establish a base branch.
 4. **Required-check verification.** Before the config is written or the service restarted, onboarding confirms that the default branch requires the `required` status check for this account. It reads classic branch protection and the repository's active rulesets, read-only.
@@ -71,6 +72,10 @@ Onboarding is interactive. It proceeds in these steps:
 The installer does not run a paid smoke prompt. Model, provider and real delegation are verified by the first actual work.
 
 After onboarding, open the displayed GitHub Project and add **real repository Issues**, not draft Project cards. No manual Ready transition is required. Do not enable the Project's built-in Auto-add workflow: it would admit outsider Issues and bypass the membership gate. See [SECURITY.md](SECURITY.md#github-and-project-authorization). Routine work is blocked until the bootstrap task's exact PR passes the required CI and the exact merged commit passes push CI.
+
+### Authorize Renovate
+
+After the bootstrap PR has added the Renovate configuration, the owner installs the [Renovate GitHub App](https://github.com/apps/renovate) for the repository. Onboarding prints this URL at the end. Only same-repository PRs from the verified `renovate[bot]` identity get priority. The selection order is in [ARCHITECTURE.md](ARCHITECTURE.md#operating-model).
 
 ### Rerunning onboarding
 

@@ -42,7 +42,7 @@ The tests use a simulated GitHub, OpenCode and Engram backend. They spend no AI 
 | Onboarding simulation | Inside the regression suite | The real `onboarding.py` against fake `gh`, `opencode` and `systemctl`, including fault injection. See [ONBOARDING_TESTING.md](ONBOARDING_TESTING.md) |
 | Compatibility smoke (`scripts/compat-smoke.sh`) | Clean Debian 12/13 and Ubuntu 24.04/26.04 containers, on every PR | Python version, module imports, `--help` entry points and the example config. It is not a systemd test |
 | Full suite in containers | Release qualification only (`release.yml` with `full: true`) | The full offline suite in all four containers |
-| VM lifecycle (`vmtest/`) | Scheduled and manual, disposable VMs only | Install, systemd, lingering, Engram failure and recovery, reboot and rollback. See [VM_TESTING.md](VM_TESTING.md) |
+| VM lifecycle (`vmtest/`) | Scheduled and manual, disposable VMs only | Install, systemd, lingering, Engram failure and recovery, reboot and Engram rollback. See [VM_TESTING.md](VM_TESTING.md) |
 
 The VM lifecycle suite is not a required PR check. Repository contract tests in `tests/test_repository_contracts.py` check workflow safety, digest-pinned images, the example config against controller defaults, and the absence of personal paths and tokens.
 
