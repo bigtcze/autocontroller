@@ -269,6 +269,16 @@ class Gates(unittest.TestCase):
         with patch.object(m.subprocess,'run',return_value=run([{'name':'required','bucket':'pass'},{'name':'lint','bucket':'pass'}])):
             self.assertEqual(m.pr_ci_state('org/demo',21),'passed')
 
+    def test_cancelled_checks_are_never_green(self):
+        class Result:
+            returncode=0;stderr='';stdout=''
+        def run(rows):
+            p=Result();p.stdout=json.dumps(rows);return p
+        with patch.object(m.subprocess,'run',return_value=run([{'name':'required','bucket':'pass'},{'name':'lint','bucket':'cancel'}])):
+            self.assertEqual(m.pr_ci_state('org/demo',21),'failed')
+        with patch.object(m.subprocess,'run',return_value=run([{'name':'required','bucket':'cancel'},{'name':'lint','bucket':'pass'}])):
+            self.assertEqual(m.pr_ci_state('org/demo',21),'failed')
+
     def test_merge_behind_base_returns_to_omo_reconciliation_not_retry_loop(self):
         self.stage('merge',ready_sha=SHA);self.pr['mergeable_state']='behind';self.patches()
         self.w._cycle('issue',11,URL,None)

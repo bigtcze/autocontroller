@@ -106,6 +106,60 @@ def job_block(text, job):
     return '\n'.join(block)
 
 
+CHECKOUT_USE = re.compile(r'^\s*(?:-\s+)?uses:\s*[\'"]?actions/checkout@')
+STEP_ITEM = re.compile(r'^ *- ')
+USES_KEY = re.compile(r'^( *(?:- +)?)uses:')
+
+
+def _indent(line):
+    return len(line) - len(line.lstrip(' '))
+
+
+def checkout_steps(text):
+    """(line number, block) for every workflow step whose `uses:` references actions/checkout@.
+
+    A step block runs from its `- ` list item to the next non-blank line at the same or a
+    smaller indent. Both `- uses:` and `- name:` ... `uses:` forms are handled.
+    """
+    lines = text.splitlines()
+    steps = []
+    for i, line in enumerate(lines):
+        if not CHECKOUT_USE.match(line):
+            continue
+        start = i
+        if not STEP_ITEM.match(line):
+            # `- name:` form: the item dash is the nearest earlier list item with a smaller indent.
+            start = next((j for j in range(i - 1, -1, -1)
+                          if STEP_ITEM.match(lines[j]) and _indent(lines[j]) < _indent(line)), i)
+        dash = _indent(lines[start])
+        end = start + 1
+        while end < len(lines) and (not lines[end].strip() or _indent(lines[end]) > dash):
+            end += 1
+        steps.append((i + 1, '\n'.join(lines[start:end])))
+    return steps
+
+
+def disables_persisted_credentials(block):
+    """True only if the step's own `with:` mapping contains `persist-credentials: false`.
+
+    A key at step level (outside `with:`) is ignored by actions/checkout, so it does not count.
+    """
+    lines = block.splitlines()
+    match = next((USES_KEY.match(line) for line in lines if USES_KEY.match(line)), None)
+    if match is None:
+        return False
+    key = len(match.group(1))  # column of the step's `uses:` key
+    for i, line in enumerate(lines):
+        if _indent(line) != key or line.strip() != 'with:':
+            continue
+        for sub in lines[i + 1:]:
+            if sub.strip() and _indent(sub) <= key:
+                break
+            if re.fullmatch(r' +persist-credentials: +false\s*(#.*)?', sub):
+                return True
+    return False
+
+
 class RepositoryContractTests(unittest.TestCase):
     def test_bootstrap_contract_is_satisfied_by_this_repository(self):
         paths = {relative(p) for p in tracked_like_files()}
@@ -232,9 +286,39 @@ class RepositoryContractTests(unittest.TestCase):
         self.assertIn('"$DISTRO"', run_part)
         self.assertIn('python3 -m vmtest.harness run', run_part)
 
-    def test_vm_lifecycle_checkout_does_not_persist_credentials(self):
-        block = job_block(workflow_text('vm-lifecycle.yml'), 'vm')
-        self.assertIn('persist-credentials: false', block)
+    def test_every_checkout_step_disables_persisted_credentials(self):
+        found = 0
+        for path in sorted(WORKFLOWS.glob('*.yml')) + sorted(WORKFLOWS.glob('*.yaml')):
+            text = path.read_text(encoding='utf-8')
+            for line_no, block in checkout_steps(text):
+                found += 1
+                with self.subTest(workflow=path.name, line=line_no):
+                    self.assertTrue(disables_persisted_credentials(block),
+                                    'actions/checkout step must set `with: persist-credentials: false`')
+        self.assertGreater(found, 0, 'no actions/checkout steps found under .github/workflows (vacuous pass)')
+
+    def test_checkout_credential_parser_reports_a_step_missing_the_setting(self):
+        snippet = (
+            'jobs:\n'                                   # 1
+            '  a:\n'                                    # 2
+            '    steps:\n'                              # 3
+            '      - uses: actions/checkout@v7\n'       # 4  dash form, no with:
+            '      - name: b\n'                         # 5
+            '        uses: actions/checkout@v7\n'       # 6  name form, with: lacks the setting
+            '        with:\n'                           # 7
+            '          fetch-depth: 0\n'                # 8
+            '      - name: c\n'                         # 9
+            '        uses: actions/checkout@v7\n'       # 10 compliant; must not mask step 4
+            '        with:\n'                           # 11
+            '          persist-credentials: false\n'    # 12
+            '      - name: d\n'                         # 13
+            '        uses: actions/checkout@v7\n'       # 14 key outside with: is ignored by actions
+            '        persist-credentials: false\n'      # 15
+        )
+        steps = checkout_steps(snippet)
+        self.assertEqual([n for n, _ in steps], [4, 6, 10, 14])
+        self.assertEqual([n for n, block in steps if not disables_persisted_credentials(block)], [4, 6, 14])
+        self.assertEqual(checkout_steps('jobs: {}\n'), [])
 
     def test_vm_lifecycle_is_not_a_required_gate(self):
         for name in ('required.yml', 'regression.yml', 'release.yml'):
