@@ -13,11 +13,10 @@ against real GitHub credentials. The harness never reads or writes `~/scripts/au
 
 ## Status
 
-Results come from local runs. The scheduled and manual workflow
-(`.github/workflows/vm-lifecycle.yml`) has **not yet run on GitHub**. GitHub only offers
-`schedule` and `workflow_dispatch` for a workflow once that file is on the default branch, so
-its first green run is a post-merge follow-up, not part of this PR's checks. Until it has, treat
-the suite as a local, reproducible check, not as CI evidence.
+The scheduled and manual workflow (`.github/workflows/vm-lifecycle.yml`) runs on GitHub on a
+weekly schedule and by manual dispatch. It is not a required PR check. A release uses only a successful run on
+the exact candidate commit as evidence (see [releases/README.md](releases/README.md)); an
+older or partial run is not evidence for a later candidate.
 
 ## Prerequisites
 
@@ -190,4 +189,4 @@ The cache is keyed by digest, so a changed pin never reuses an old file.
   directly instead of running onboarding.
 - The stand-ins are deterministic and only answer the calls the scenario needs.
 - TCG timings are unmeasured (see above).
-- Results are local runs; the scheduled workflow has not yet run on GitHub.
+- A GitHub run is evidence only for the commit it ran on.

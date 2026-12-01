@@ -36,10 +36,12 @@ clean install, Engram failure and recovery, logout and reboot persistence, an En
 rollback, a crash and a repeated install. See [VM_TESTING.md](VM_TESTING.md) for the
 scenario, the real/stand-in split and the limits.
 
-- **Status:** the workflow has **not yet run on GitHub**. A `schedule` or `workflow_dispatch`
-  trigger only exists once the workflow file is on the default branch, so its first green run
-  is a post-merge follow-up, not part of this PR's checks. Local runs of the suite are
-  recorded under "Local VM evidence" below. The workflow is not a required check, and
+- **Status:** the workflow runs on GitHub on its weekly schedule and by manual dispatch. In
+  scheduled run 46429751685, `vm (ubuntu-26.04)` failed because the guest's unauthenticated
+  Engram release lookup hit a GitHub API rate limit (HTTP 403). The controller failed closed,
+  as designed. A targeted rerun (46725659388) passed. A release still needs one successful
+  four-distro run on its exact candidate. Local runs are recorded under "Local VM evidence"
+  below. The workflow is not a required check, and
   `required.yml` and `regression.yml` do not reference it.
 - **Local VM evidence:** on the final tree (`-final3`), all four distros passed 16/16 steps
   (KVM). Each result is recorded exactly as the harness reported it.

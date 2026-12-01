@@ -171,12 +171,6 @@ class FakeGitHub:
             return n
         return self._txn(change)
 
-    def push_pr_commit(self, repo: str, n: int, sha: str):
-        def change(d):
-            pr = d['repos'][repo]['prs'][str(n)]
-            pr['head']['sha'] = sha
-        self._txn(change)
-
     def set_draft(self, repo: str, n: int, draft: bool):
         self._txn(lambda d: d['repos'][repo]['prs'][str(n)].__setitem__('draft', draft))
 
