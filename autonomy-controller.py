@@ -1284,10 +1284,10 @@ class ProjectWorker:
         return head_before is not None and self.checkout_neutral() and self.checkout_head()==head_before
 
     def unpushed_work(self) -> bool:
-        """True only when the checkout has no commit ahead of its upstream (local, no network).
+        """True when the checkout has a commit ahead of its upstream (local, no network).
 
         The upstream ref moves only on push, so a local commit made after the approved head was pushed is
-        detected. No upstream or any git error returns False (fail closed).
+        detected. No upstream or any git error returns True (fail closed: treated as unpushed work).
         """
         try:
             count=command(["git","-C",str(self.directory),"rev-list","--count","@{upstream}..HEAD"]).strip()
