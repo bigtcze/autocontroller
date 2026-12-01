@@ -603,7 +603,7 @@ Controller phase: {os.environ.get("AUTONOMY_PHASE", "code")}.
 - Recover only the interrupted phase:
   - For phase 'code' or 'repair': finish and push the PR through the existing fixer/independent oracle workflow; DO NOT merge. The controller verifies CI and merges.
   - For phase 'selection': this was READ-ONLY OMO backlog triage, NOT an assigned coding Issue. Never modify code, git state, Issues, Project fields or PRs. Never start coding during selection. If AUTOCONTROLLER_SELECT_ISSUE or AUTOCONTROLLER_NO_ACTION was already emitted in this session, keep that decision unchanged; otherwise finish triage from the existing Project candidates and emit exactly one such marker before the recovery completion nonce.
-- Never claim merge/completion without checking live GitHub state. If externally blocked, report exact evidence; no blind retries, no branch-protection bypass, no controller changes.
+- Never claim merge/completion without checking live GitHub state. If externally blocked, report exact evidence and the final `AUTOCONTROLLER_BLOCKED: <reason>` line before the nonce line; never request human approval; no blind retries, no branch-protection bypass, no controller changes.
 
 {os.environ.get("AUTOCONTROLLER_LEARNING_INSTRUCTIONS", "")}
 

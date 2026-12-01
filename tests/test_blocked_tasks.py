@@ -1,0 +1,350 @@
+"""Objective external blockers (issue #50): park only when safe, recheck on GitHub facts only."""
+import importlib.util
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+SPEC = importlib.util.spec_from_file_location('blocked_controller', str(ROOT / 'autonomy-controller.py'))
+m = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(m)
+WSPEC = importlib.util.spec_from_file_location('blocked_wrapper', str(ROOT / 'opencode-project-safe.py'))
+wrapper = importlib.util.module_from_spec(WSPEC)
+with patch.dict('os.environ', {'AUTONOMY_PROJECT_ROOT': str(ROOT), 'AUTONOMY_PROJECT_NAME': 'demo',
+                                'AUTONOMY_PENDING_MARKER': '/tmp/blocked-test-marker.json',
+                                'AUTONOMY_OPENCODE': '/tmp/opencode'}):
+    WSPEC.loader.exec_module(wrapper)  # reads AUTONOMY_* at import, like tests/e2e_real_wrapper.py
+
+SHA = 'a' * 40
+NEW_SHA = 'c' * 40
+BLOCKED_OUT = 'work done\nAUTOCONTROLLER_BLOCKED: missing deploy credential'
+
+
+def issue(n, status='Backlog'):
+    return {'item_id': f'ITEM{n}', 'number': n, 'title': f'Task {n}',
+            'url': f'https://github.com/org/repo/issues/{n}', 'status': status, 'priority': 'P3'}
+
+
+def draft_pr(number=21, draft=True):
+    return {'number': number, 'state': 'open', 'draft': draft, 'merged_at': None,
+            'head': {'sha': SHA}, 'base': {'ref': 'main'}}
+
+
+class BlockedTaskBase(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.worker = m.ProjectWorker({'name': 'demo', 'repo': 'org/repo',
+                                       'directory': '/home/example/repositories/repo', 'project_owner': 'org',
+                                       'project_number': 2},
+                                      {'state_dir': temp.name, 'poll_seconds': 300,
+                                       'wrapper': '/tmp/guard', 'opencode': '/tmp/opencode'},
+                                      threading.Event(), threading.Lock())
+        w = self.worker
+        self.base = {'sha': SHA}
+        self.pr = None
+        for name in ('ensure_unsafe_group_gone',):
+            p = patch.object(w, name, return_value=True)
+            p.start()
+            self.addCleanup(p.stop)
+        for name, value in (('checkout_neutral', True), ('quota_until', 0)):
+            p = patch.object(w, name, return_value=value)
+            p.start()
+            self.addCleanup(p.stop)
+        # GitHub facts: base head, related PR and blockers come from the fake state below.
+        p = patch.object(m, 'gh_json', side_effect=self.fake_gh_json)
+        p.start()
+        self.addCleanup(p.stop)
+        p = patch.object(m, 'blockers_of', side_effect=lambda repo, n: list(self.blockers))
+        p.start()
+        self.addCleanup(p.stop)
+        self.blockers = []
+        p = patch.object(w, 'related_pr', side_effect=lambda *a: dict(self.pr) if self.pr else None)
+        p.start()
+        self.addCleanup(p.stop)
+        p = patch.object(m, 'renovate_prs', return_value=[])
+        p.start()
+        self.addCleanup(p.stop)
+        p = patch.object(w, 'check_maintenance', return_value=None)
+        p.start()
+        self.addCleanup(p.stop)
+        self.board = [issue(11)]
+
+    def fake_gh_json(self, *args, **kw):
+        if args[:2] == ('api', 'repos/org/repo/branches/main'):
+            return {'commit': {'sha': self.base['sha']}}
+        if args[:2] == ('api', 'repos/org/repo/issues/11'):
+            return {'number': 11, 'state': 'open', 'labels': [], 'milestone': None, 'assignees': [],
+                    'issue_dependencies_summary': None, 'sub_issues_summary': None}
+        if args[:2] == ('api', 'repos/org/repo/issues/12'):
+            return {'number': 12, 'state': 'open', 'labels': [], 'milestone': None, 'assignees': [],
+                    'issue_dependencies_summary': None, 'sub_issues_summary': None}
+        raise AssertionError(f'unexpected gh call {args}')
+
+    def iterate(self, board=None):
+        w = self.worker
+        with patch.object(w.project, 'items', return_value=board if board is not None else self.board):
+            return w.one_iteration()
+
+class BlockedReasonParsing(unittest.TestCase):
+    def test_last_marker_line_wins(self):
+        out = 'AUTOCONTROLLER_BLOCKED: first\nnoise\nAUTOCONTROLLER_BLOCKED: second reason'
+        self.assertEqual(m.blocked_reason(out), 'second reason')
+
+    def test_none_without_marker(self):
+        self.assertIsNone(m.blocked_reason('all good, ORACLE_REVIEW_OUTCOME: approve'))
+
+    def test_malformed_markers_are_ignored(self):
+        self.assertIsNone(m.blocked_reason('AUTOCONTROLLER_BLOCKED:\n'))
+        self.assertIsNone(m.blocked_reason('AUTOCONTROLLER_BLOCKED:   '))
+        self.assertIsNone(m.blocked_reason('  AUTOCONTROLLER_BLOCKED: indented is not the contract'))
+        self.assertIsNone(m.blocked_reason('quote: AUTOCONTROLLER_BLOCKED: mid-line'))
+
+
+class ParkingAndIndependence(BlockedTaskBase):
+    def test_draft_pr_with_marker_parks_and_independent_issue_runs(self):
+        w = self.worker
+        self.pr = draft_pr()
+        with patch.object(w, 'run_wrapper', return_value=(0, BLOCKED_OUT)) as run:
+            m.json_atomic(w.cycle_state, {'kind': 'issue', 'number': 11, 'url': self.board[0]['url'],
+                                          'phase': 'code', 'started': time.time()})
+            w._cycle('issue', 11, self.board[0]['url'], None)
+        self.assertFalse(w.cycle_state.exists())
+        entry = w.retry_map()['issue:11']
+        self.assertIn('blocked', entry)
+        self.assertIn('parked', entry)
+        self.assertAlmostEqual(entry['until'] - time.time(), m.BLOCKED_RECHECK_SECONDS, delta=60)
+        run.assert_called_once()
+
+        # Unchanged conditions: no agent for #11; an independent Issue is selected instead.
+        board = [issue(11), issue(12)]
+        with patch.object(w, 'run_wrapper', return_value=(0, 'AUTOCONTROLLER_SELECT_ISSUE #12')) as sel, \
+             patch.object(m, 'issue_state', return_value='open'), \
+             patch.object(w.project, 'set_status'):
+            self.iterate(board)
+        self.assertEqual(sel.call_count, 1)
+        self.assertIn('Task 12', sel.call_args.args[0])
+        self.assertEqual(m.json_read(w.cycle_state)['number'], 12)
+
+    def test_parked_issue_is_excluded_from_selection(self):
+        w = self.worker
+        self.pr = draft_pr()
+        with patch.object(w, 'run_wrapper', return_value=(0, BLOCKED_OUT)):
+            m.json_atomic(w.cycle_state, {'kind': 'issue', 'number': 11, 'url': self.board[0]['url'],
+                                          'phase': 'code', 'started': time.time()})
+            w._cycle('issue', 11, self.board[0]['url'], None)
+        with patch.object(w, 'run_wrapper') as run, patch.object(w, 'select_next_issue') as select:
+            self.iterate([issue(11)])
+        run.assert_not_called()
+        select.assert_not_called()
+
+
+class UnchangedConditions(BlockedTaskBase):
+    def test_unchanged_conditions_make_no_agent_calls_over_time(self):
+        w = self.worker
+        self.pr = draft_pr()
+        with patch.object(w, 'run_wrapper', return_value=(0, BLOCKED_OUT)):
+            m.json_atomic(w.cycle_state, {'kind': 'issue', 'number': 11, 'url': self.board[0]['url'],
+                                          'phase': 'code', 'started': time.time()})
+            w._cycle('issue', 11, self.board[0]['url'], None)
+        later = time.time() + w.interval + 5
+        with patch.object(w, 'run_wrapper') as run, patch.object(m.time, 'time', return_value=later):
+            for _ in range(3):
+                # Re-evaluate every interval, but the conditions are unchanged: no paid work.
+                later += w.interval + 5
+                with patch.object(m.time, 'time', return_value=later):
+                    self.iterate([issue(11)])
+        run.assert_not_called()
+        self.assertIn('blocked', w.retry_map()['issue:11'])
+
+
+class ChangedConditions(BlockedTaskBase):
+    def park(self):
+        w = self.worker
+        self.pr = draft_pr()
+        m.json_atomic(w.cycle_state, {'kind': 'issue', 'number': 11, 'url': self.board[0]['url'],
+                                      'phase': 'code', 'started': time.time()})
+        with patch.object(w, 'run_wrapper', return_value=(0, BLOCKED_OUT)):
+            w._cycle('issue', 11, self.board[0]['url'], None)
+
+    def test_changed_base_resumes_same_task_and_runs_agent_once(self):
+        w = self.worker
+        self.park()
+        self.base['sha'] = NEW_SHA
+        # Base moved: the recheck clears the wait immediately (no daily delay).
+        with patch.object(m.time, 'time', return_value=time.time() + w.interval + 5):
+            w.recheck_blockers()
+        self.assertEqual(w.retry_map()['issue:11']['until'], 0)
+        self.assertNotIn('blocked', w.retry_map()['issue:11'])
+
+        # Re-entering selection: OMO picks #11 again, then the parked checkpoint is restored and one coding run starts.
+        calls = []
+        def fake_run(prompt, kind, number, **kw):
+            calls.append((kind, number, prompt))
+            return (0, 'AUTOCONTROLLER_SELECT_ISSUE #11') if kind == 'selection' else (0, 'done, PR ready')
+        with patch.object(w, 'run_wrapper', side_effect=fake_run), \
+             patch.object(w.project, 'set_status'), \
+             patch.object(m, 'issue_state', return_value='open'):
+            self.pr = draft_pr(draft=False)
+            self.iterate([issue(11)])  # selection restores the parked checkpoint
+            self.iterate([issue(11)])  # the restored checkpoint runs its one coding pass
+        coding = [c for c in calls if c[0] == 'issue']
+        self.assertEqual(len(coding), 1)
+        self.assertIn('Objective blocker conditions changed', coding[0][2])
+        self.assertEqual(m.json_read(w.cycle_state)['phase'], 'ci')
+
+    def test_blocker_state_change_is_detected(self):
+        w = self.worker
+        self.park()
+        self.blockers = [{'number': 99, 'state': 'open'}]
+        with patch.object(m.time, 'time', return_value=time.time() + w.interval + 5):
+            w.recheck_blockers()
+        self.assertEqual(w.retry_map()['issue:11']['until'], 0)
+
+    def test_restored_checkpoint_keeps_exact_linkage(self):
+        w = self.worker
+        self.park()
+        self.base['sha'] = NEW_SHA
+        with patch.object(m.time, 'time', return_value=time.time() + w.interval + 5):
+            w.recheck_blockers()
+        restored = w.restore_parked('issue', 11)
+        self.assertEqual((restored['kind'], restored['number'], restored['url']),
+                         ('issue', 11, self.board[0]['url']))
+        self.assertEqual(restored['phase'], 'code')
+        self.assertIn('conditions changed', restored['review_feedback'])
+        self.assertNotIn('parked', w.retry_map()['issue:11'])
+
+
+class UnsafeCheckout(BlockedTaskBase):
+    def test_dirty_checkout_retains_checkpoint_and_makes_no_calls(self):
+        w = self.worker
+        self.pr = draft_pr()
+        m.json_atomic(w.cycle_state, {'kind': 'issue', 'number': 11, 'url': self.board[0]['url'],
+                                      'phase': 'code', 'started': time.time()})
+        with patch.object(w, 'checkout_neutral', return_value=False), \
+             patch.object(w, 'run_wrapper', return_value=(0, BLOCKED_OUT)):
+            w._cycle('issue', 11, self.board[0]['url'], None)
+        self.assertEqual(m.json_read(w.cycle_state)['number'], 11)
+        entry = w.retry_map()['issue:11']
+        self.assertIn('blocked', entry)
+        self.assertNotIn('parked', entry)
+
+        with patch.object(w, 'run_wrapper') as run, patch.object(w, 'select_next_issue') as select:
+            self.iterate([issue(11), issue(12)])
+        run.assert_not_called()
+        select.assert_not_called()
+
+    def test_pending_session_retains_checkpoint(self):
+        w = self.worker
+        self.pr = draft_pr()
+        m.json_atomic(w.cycle_state, {'kind': 'issue', 'number': 11, 'url': self.board[0]['url'],
+                                      'phase': 'code', 'started': time.time()})
+        m.json_atomic(w.pending, {'status': 'resuming', 'session_id': 'ses-demo'})
+        with patch.object(w, 'run_wrapper', return_value=(0, BLOCKED_OUT)):
+            w._cycle('issue', 11, self.board[0]['url'], None)
+        self.assertEqual(m.json_read(w.cycle_state)['number'], 11)
+        self.assertNotIn('parked', w.retry_map()['issue:11'])
+
+    def test_unsafe_task_resumes_agent_after_change(self):
+        w = self.worker
+        self.pr = draft_pr()
+        m.json_atomic(w.cycle_state, {'kind': 'issue', 'number': 11, 'url': self.board[0]['url'],
+                                      'phase': 'code', 'started': time.time()})
+        with patch.object(w, 'checkout_neutral', return_value=False), \
+             patch.object(w, 'run_wrapper', return_value=(0, BLOCKED_OUT)):
+            w._cycle('issue', 11, self.board[0]['url'], None)
+        self.base['sha'] = NEW_SHA
+        with patch.object(m.time, 'time', return_value=time.time() + w.interval + 5):
+            w.recheck_blockers()
+        with patch.object(w, 'run_wrapper', return_value=(0, 'ok')) as run:
+            w._cycle('issue', 11, self.board[0]['url'], None)
+        run.assert_called_once()
+
+
+class RedMainRepairNeverParked(BlockedTaskBase):
+    def test_repair_phase_with_marker_is_retained_not_parked(self):
+        w = self.worker
+        m.json_atomic(w.cycle_state, {'kind': 'issue', 'number': 11, 'url': self.board[0]['url'],
+                                      'phase': 'repair', 'pr_number': 30, 'started': time.time()})
+        self.pr = {'number': 30, 'state': 'merged', 'draft': False, 'merged_at': 'x',
+                   'head': {'sha': SHA}, 'base': {'ref': 'main'}}
+        with patch.object(w, 'run_wrapper', return_value=(0, BLOCKED_OUT)), \
+             patch.object(m, 'repair_pr', return_value=None):
+            w._cycle('issue', 11, self.board[0]['url'], None)
+        self.assertEqual(m.json_read(w.cycle_state)['phase'], 'repair')
+        self.assertNotIn('parked', w.retry_map()['issue:11'])
+
+    def test_repairing_checkpoint_with_marker_is_retained(self):
+        w = self.worker
+        m.json_atomic(w.cycle_state, {'kind': 'issue', 'number': 11, 'url': self.board[0]['url'],
+                                      'phase': 'code', 'repairing': True, 'pr_number': 30,
+                                      'started': time.time()})
+        self.pr = draft_pr(30)
+        with patch.object(w, 'run_wrapper', return_value=(0, BLOCKED_OUT)):
+            w._cycle('issue', 11, self.board[0]['url'], None)
+        self.assertTrue(w.cycle_state.exists())
+        self.assertNotIn('parked', w.retry_map()['issue:11'])
+
+
+class ActionablePathUnchanged(BlockedTaskBase):
+    def test_no_marker_on_draft_pr_uses_generic_retry(self):
+        w = self.worker
+        self.pr = draft_pr()
+        m.json_atomic(w.cycle_state, {'kind': 'issue', 'number': 11, 'url': self.board[0]['url'],
+                                      'phase': 'code', 'started': time.time()})
+        with patch.object(w, 'run_wrapper', return_value=(0, 'done, still draft')):
+            w._cycle('issue', 11, self.board[0]['url'], None)
+        entry = w.retry_map()['issue:11']
+        self.assertNotIn('blocked', entry)
+        self.assertEqual(entry['reason'], 'PR is draft / review not complete')
+
+    def test_marker_with_open_non_draft_pr_proceeds_to_ci(self):
+        w = self.worker
+        self.pr = draft_pr(draft=False)
+        m.json_atomic(w.cycle_state, {'kind': 'issue', 'number': 11, 'url': self.board[0]['url'],
+                                      'phase': 'code', 'started': time.time()})
+        with patch.object(w, 'run_wrapper', return_value=(0, BLOCKED_OUT)), \
+             patch.object(w, 'review_gate', return_value=True):
+            w._cycle('issue', 11, self.board[0]['url'], None)
+        self.assertEqual(m.json_read(w.cycle_state)['phase'], 'ci')
+        self.assertNotIn('blocked', w.retry_map().get('issue:11', {}))
+
+
+class ReleaseGateUnchanged(BlockedTaskBase):
+    def test_release_approval_polls_without_ai_despite_other_blocked_entry(self):
+        w = self.worker
+        m.json_atomic(w.retries_file, {'issue:12': {'failures': 1, 'until': time.time() + 86400,
+                                                    'reason': 'blocked: x',
+                                                    'blocked': {'signature': 's', 'reason': 'x',
+                                                                'since': 0, 'checked_at': 0}}})
+        m.json_atomic(w.cycle_state, {'kind': 'issue', 'number': 11, 'url': self.board[0]['url'],
+                                      'phase': 'release-approval', 'release_tag': 'v2.0.0',
+                                      'release_sha': SHA, 'started': time.time()})
+        with patch.object(w, 'publish_release_cycle') as publish, patch.object(w, 'run_wrapper') as run:
+            self.iterate([issue(11)])
+        publish.assert_called_once()
+        run.assert_not_called()
+
+    def test_work_prompt_keeps_release_approval_wording(self):
+        prompt = m.work_prompt('org/repo', 'issue', 11, 'https://github.com/org/repo/issues/11',
+                               project_owner='org', project_number=2)
+        self.assertIn('skip a requested feature release approval', prompt)
+
+
+class PromptContract(unittest.TestCase):
+    def test_work_prompt_carries_autonomy_and_blocker_contract(self):
+        prompt = m.work_prompt('org/repo', 'issue', 11, 'https://github.com/org/repo/issues/11',
+                               project_owner='org', project_number=2)
+        self.assertIn('AUTOCONTROLLER_BLOCKED: <concise objective prerequisite>', prompt)
+        self.assertIn('Never ask a human for clarification', prompt)
+        self.assertIn('never wait for owner comments', prompt)
+
+    def test_recovery_prompt_mentions_blocker_marker(self):
+        self.assertIn('AUTOCONTROLLER_BLOCKED: <reason>', wrapper.recovery_prompt('NONCE-X'))
+
+
+if __name__ == '__main__':
+    unittest.main()

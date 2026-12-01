@@ -12,7 +12,7 @@ Status: unreleased; under development. No public release has been published.
   one-time import of existing open Issues authored by the owner, members or
   collaborators, mandatory bootstrap Issue, config write, service enablement;
   `status`, `logs`, `doctor`, `memory`, `start`, `stop`, `add`.
-- **Controller** (`autonomy-controller.py`): one worker per repository, one
+- **Controller** (`autonomy-controller.py`; objective external blockers park the task without paid retries, see README): one worker per repository, one
   active task per repository; checkpoint recovery; mandatory bootstrap gate;
   verified Renovate PRs first; OMO-driven backlog selection from Project
   members only; persistent retry/quota backoff; exact-SHA PR and merged-commit
