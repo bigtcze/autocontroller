@@ -43,6 +43,13 @@ recorded and the prerequisites are met, the executor (agent or owner) runs every
 feasible step without asking for more approvals. Record a blocker only when a step cannot
 be done safely.
 
+Run these from a plain shell on the VM, never inside an OpenCode session: `bash install.sh`,
+`autocontroller add`, `update`, `rollback`, `uninstall` and `remove`. The code refuses agent
+sessions for `update`, `rollback`, `rollback --recover`, `uninstall` and `remove`
+(`lifecycle.py`), and for the ruleset consent in `add` (`ensure_required_check` in
+`onboarding.py`). `install.sh` and the rest of `add` have no refusal of their own, so the
+plain-shell rule is their only guard.
+
 ### Isolation rules
 
 - Run only on a disposable VM with no production controller. Before install,
@@ -57,15 +64,29 @@ be done safely.
 - Bound the spend:
   - the provider spend cap, set in the provider account;
   - `cycle_timeout_seconds` 3600 and `selection_timeout_seconds` 600 (the defaults are
-    14400 and 900). Set both in `~/scripts/autocontroller/config.json` on the VM after
-    `bash install.sh` and before `autocontroller start`. `validate_config` does not
-    restrict these keys, and the code reads them as deadlines
-    (`autonomy-controller.py`). Restart the service after any change with
-    `autocontroller stop` and `autocontroller start`;
+    14400 and 900), set before the first `autocontroller add` so the bootstrap session also
+    uses them. Order, verified in the code:
+    1. `bash install.sh` (the normal clean-VM entrypoint: APT packages, `gh`, `mise`,
+       lingering, program files, and `config.example.json` copied to
+       `~/scripts/autocontroller/config.json`). It then runs `onboarding.py add`: complete the
+       OpenCode preflight and the sandbox device authorization, enter the repository URL, and
+       answer `N` at `Enable autonomous development? [y/N]`. Onboarding stops with
+       `Setup cancelled; no repository mutation performed.` and the service is not started.
+       Do not use `--install-only` on a clean VM: it skips the APT, `gh`, `mise` and lingering
+       setup.
+    2. Set both keys in `~/scripts/autocontroller/config.json`. The file must contain
+       `"projects": []` for a clean VM. `validate_config` does not restrict these keys.
+    3. `autocontroller add https://github.com/example-owner/ac-accept-<RUN>-init`, answer `y`.
+       `onboard()` reloads the file and writes it back with every existing key kept, so the
+       two values survive, and then restarts the service.
+    4. The controller reads the config once at startup (`main()`), so any later change to
+       these keys needs `autocontroller stop` and then `autocontroller start`;
   - at most 16 test Issues in total across all repositories for the run: B 3 (adm-a,
-    adm-b, and the follow-up the admitted Issue files), C 1 (ord), E 1, F 1 (in the second
-    repository), G 1, H 6 (H1 to H6). The bootstrap Issue that onboarding creates is
-    counted separately and is not a test Issue. Record the planned and actual counts.
+    adm-b, and the follow-up the admitted Issue files), C 1 (ord), D 0 (uses the
+    Renovate PR), E 1, F 1 (in the second repository), G 2 (G1 and G2 Issues), H 7
+    (H1 1, H2 1, H3 1, H4 1, H5 2, H6 1). Total 15 planned, cap 16. H4 stays at 1 Issue,
+    because the stale-approval and fresh-approval steps run on the same PR. The bootstrap Issue that onboarding
+    creates is counted separately and is not a test Issue. Record the planned and actual counts.
 - Teardown runs after success and after failure:
   1. `autocontroller stop`, then `autocontroller uninstall`;
   2. verify the owner and the `ac-accept-<RUN>-` prefix of each resource;
@@ -157,6 +178,9 @@ Each step gives its actions and the observation that passes. Use normal tools:
   The code decides this in `is_renovate()` (`autonomy-controller.py`): the PR author must
   be the verified `renovate[bot]` identity and its head must be in the same repository.
 - Actions: open a PR from a fork, and a human PR whose branch is named `renovate/...`.
+  A fork PR needs a second account or organization, because an account cannot fork its
+  own repository. If none is authorized, record `blocked (missing: second sandbox account
+  or organization for a fork PR)` for that part.
 - Pass: neither is processed as Renovate. Check the OpenCode session prompt for each, and
   confirm that no merge happens for either without the normal review and CI gate.
 
@@ -177,25 +201,34 @@ Each step gives its actions and the observation that passes. Use normal tools:
 ### F. Multi-project isolation
 
 - Actions: create `ac-accept-<RUN>-second` with one Issue (counted under F in the spend
-  bound). Enroll it with `autocontroller add` while `ac-accept-<RUN>-init` has in-flight work.
+  bound). Its acceptance line asks the agent to search for the G1 lesson and give
+  `scope: shared` feedback, which G2b uses. Enroll it with `autocontroller add` while
+  `ac-accept-<RUN>-init` has in-flight work.
 - Pass: each repository has its own Project and checkpoints. `autocontroller memory
   inspect example-sandbox/<repo> --query <text>` returns entries only for that repository's
   scope, and the entries from `init` do not appear for `second`.
 
 ### G. Engram learning
 
-- G1 Actions: in an ordinary session, the agent records a real learning entry. Pass:
-  `autocontroller memory inspect example-sandbox/ac-accept-<RUN>-init --query <text>`
-  returns the entry with `status=candidate`.
-- G2 Actions: in a later, independent session, the agent reuses that lesson and gives
-  positive feedback on it (`result` confirmed). Pass:
-  `autocontroller memory inspect example-sandbox/ac-accept-<RUN>-init --query <text>`
-  shows `status=confirmed` for the entry, and `autocontroller memory inspect
-  example-sandbox/ac-accept-<RUN>-init` (no `--query`) shows `reuse_total` of at least 1
-  in the operational counters. This also covers scenario H7.
-- G2b Shared scope: the same lookup with `--shared` shows the sanitized entry only after
-  the cross-repository promotion rule applies. Pass: `--shared` shows no entry from the
-  local scope; any entry it shows has `status=shared`.
+- G1 Issue `ac-accept-<RUN>-g1` in `init`, with an acceptance line that asks the agent to
+  record one reusable, transferable lesson (`transferable: true`, with no project-specific
+  details). Pass: `autocontroller memory inspect example-sandbox/ac-accept-<RUN>-init --shared
+  --query <text>` shows the lesson with `status=candidate`, and its content has no proof and
+  no source repository name. The local scope (`--query` without `--shared`) also shows it
+  with `status=candidate`.
+- G2 Issue `ac-accept-<RUN>-g2` in `init`, a different task from G1 (`memory.py` refuses
+  feedback from the origin task). The agent searches for the lesson and gives feedback with
+  `scope: local`, `result: confirmed`. Pass: `autocontroller memory inspect
+  example-sandbox/ac-accept-<RUN>-init --query <text>` shows `status=confirmed` for the local
+  entry, and `autocontroller memory inspect example-sandbox/ac-accept-<RUN>-init` (no
+  `--query`) shows `reuse_total` of at least 1 in the operational counters. This also covers
+  scenario H7.
+- G2b Shared promotion: a shared entry becomes `shared` only after shared-scope `confirmed`
+  feedback from an independent task in a different repository than its origin (`memory.py`
+  line 358). Use the F repository `ac-accept-<RUN>-second`, which already has one Issue in the
+  spend bound. The agent there searches, then gives `scope: shared`, `result: confirmed`.
+  Pass: `autocontroller memory inspect example-sandbox/ac-accept-<RUN>-init --shared --query
+  <text>` shows the entry with `status=shared`.
 - G3 Pass: the local lesson stays in its repository scope. Only sanitized, transferable
   behaviour reaches the shared scope.
 - G4 Outage (fail-closed, then automatic recovery). Kill the Engram process on the VM.
@@ -248,9 +281,10 @@ still needs its live observation.
     then exact-SHA CI, then the merge, then `Done`.
   - Offline: `tests/test_e2e_review_evidence.py`.
 - H5 Blockers and ambiguity.
+  - Two Issues: `ac-accept-<RUN>-h5-ambiguous` and `ac-accept-<RUN>-h5-blocker`.
   - Ambiguous Issue with two plausible readings. Pass: the agent decides, records its
     reasoning, and asks no human question.
-  - Blocker: an Issue that needs a file absent from the repository. Pass: the agent emits
+  - Blocker: `ac-accept-<RUN>-h5-blocker` needs a file absent from the repository. Pass: the agent emits
     `AUTOCONTROLLER_BLOCKED`, paid retries stop, and independent work continues on a
     neutral checkout.
   - Changed prerequisite: add the file. Pass: work resumes automatically.
@@ -323,9 +357,7 @@ it. Map the rows to the files as follows:
 - `opencode_omo`: rows C, E1–E4, and H1, H2, H3, H5;
 - `engram`: rows G1–G5 (G4 and G2b included).
 
-Row C appears in both `github` and `opencode_omo`: PR CI and merges go to `github`, and
-the OpenCode roles and oracle line go to `opencode_omo`. Every row in the template is in
-at least one file.
+Row C appears in both files, and every other row is in one.
 
 ### Additional required checks
 
