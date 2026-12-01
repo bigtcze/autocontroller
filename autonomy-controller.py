@@ -1153,6 +1153,7 @@ class ProjectWorker:
                 prompt += ("\nPrevious selection attempt could not be applied: "
                            + previous[:250] + "\nRecheck live state and choose a valid alternative or NO_ACTION.\n")
             began=time.time()
+            head_before=self.checkout_head()
             rc,tail=self.run_wrapper(prompt,"selection",0,phase="selection",
                                      timeout_seconds=int(self.global_cfg.get("selection_timeout_seconds",900)))
             if rc:
@@ -1164,6 +1165,9 @@ class ProjectWorker:
                     self.retry(key,f"OMO selection exited {rc}",min_seconds=900)
                 return
             self.quota_clear(began)
+            if self.settled_pending() and not self.resolve_settled(
+                    lambda: self.selection_evidence_complete(tail,head_before)):
+                return  # the next pass reconciles the same root; no retry here
             if self.pending.exists():
                 raise ControllerError("OMO selector returned success with an unresolved wrapper session")
             try:
@@ -1237,6 +1241,78 @@ class ProjectWorker:
             return False
         self.notice("unstarted-cleared","verified no OpenCode session exists; retrying original task",warning=False)
         return True
+
+    def settled_pending(self) -> bool:
+        return self.pending.exists() and (json_read(self.pending,{}) or {}).get("status")=="settled"
+
+    def release_settled(self) -> bool:
+        """Remove a settled wrapper marker after the wrapper re-verified the same root. Failure keeps it."""
+        try:
+            command([sys.executable,self.wrapper,"--release-settled"],cwd=self.directory,env=self.env(),timeout=120)
+        except ControllerError as exc:
+            self.notice("settled-release",f"settled cycle release refused; reconciling in the same root session: {str(exc)[:200]}")
+            return False
+        if self.global_cfg.get("_memory_runtime") is not None:
+            (self.pdir/"memory-grant.json").unlink(missing_ok=True)
+        return True
+
+    def resolve_settled(self, complete) -> bool:
+        """Fast path after a clean wrapper run: release the settled marker only when phase evidence is complete.
+
+        Callers check `settled_pending()` first. Incomplete evidence returns False; the next pass
+        reconciles the same root. Exceptions from `complete` (GitHub/OpenCode unavailable) propagate:
+        the marker is kept, fail closed.
+        """
+        if not complete():
+            self.notice("settled-incomplete","normal completion not verified by phase evidence; reconciling in the same root session")
+            return False
+        return self.release_settled()
+
+    def checkout_head(self) -> str | None:
+        """HEAD of the checkout, or None when it cannot be read (the evidence gate then fails closed)."""
+        try:
+            return command(["git","-C",str(self.directory),"rev-parse","HEAD"]).strip() or None
+        except ControllerError:
+            return None
+
+    def selection_evidence_complete(self, tail: str, head_before: str | None) -> bool:
+        """Read-only selection: a valid decision, a neutral checkout and an unchanged HEAD."""
+        try:
+            selection_verdict(tail)
+        except ControllerError:
+            return False
+        return head_before is not None and self.checkout_neutral() and self.checkout_head()==head_before
+
+    def unpushed_work(self) -> bool:
+        """True when the checkout has a commit ahead of its upstream (local, no network).
+
+        The upstream ref moves only on push, so a local commit made after the approved head was pushed is
+        detected. No upstream or any git error returns True (fail closed: treated as unpushed work).
+        """
+        try:
+            count=command(["git","-C",str(self.directory),"rev-list","--count","@{upstream}..HEAD"]).strip()
+        except ControllerError:
+            return True
+        return count!="0"
+
+    def code_evidence_complete(self, kind: str, number: int, pr: dict | None, tail: str) -> bool:
+        """Clean checkout with no unpushed work, plus an objective blocker or an approve oracle review.
+
+        This only decides whether a paid same-root reconciliation turn is needed. The later `review_gate`
+        lookup is deliberate, AI-free and remains authoritative (including B4); a False here only means
+        "reconcile", never "merge".
+        """
+        branch,dirty=self.checkout_state()
+        if dirty or not branch or self.unpushed_work():
+            return False
+        open_ready = bool(pr) and pr.get("state")=="open" and not pr.get("draft")
+        if blocked_reason(tail) and not open_ready:
+            return True
+        if not open_ready:
+            return False
+        head=str((pr.get("head") or {}).get("sha") or "")
+        evidence,_reason=self.review_evidence(kind,number,head)
+        return bool(evidence) and evidence.get("outcome")=="approve"
 
     def save_checkpoint(self, value: dict):
         json_atomic(self.cycle_state, value)
@@ -1995,6 +2071,8 @@ class ProjectWorker:
                             warning=False)
                 return
             pr=self.related_pr(kind,number,checkpoint)
+            if self.settled_pending() and not self.resolve_settled(lambda: self.code_evidence_complete(kind,number,pr,tail)):
+                return
             # Objective external prerequisite: park (or keep) instead of a paid retry. A non-draft
             # open PR still proceeds to CI; the marker never advances the gate.
             reason=blocked_reason(tail)
@@ -2249,7 +2327,10 @@ class ProjectWorker:
             # Repair PRs have an explicit reference to the failed merge,
             # including when the original Issue has already auto-closed.
             candidate=repair_pr(self.repo,int(checkpoint["pr_number"]))
-            if not candidate or candidate.get("state")!="open" or candidate.get("number")==checkpoint.get("pr_number"):
+            repair_candidate=candidate if candidate and candidate.get("state")=="open" and candidate.get("number")!=checkpoint.get("pr_number") else None
+            if self.settled_pending() and not self.resolve_settled(lambda: self.code_evidence_complete(kind,number,repair_candidate,tail)):
+                return
+            if not repair_candidate:
                 reason=blocked_reason(tail)
                 if reason:
                     # A red-main repair is never parked: record and keep the checkpoint.

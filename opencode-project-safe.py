@@ -1196,6 +1196,102 @@ def oracle_reviews(kind, number):
     return {"kind": kind, "number": int(number), "candidates": candidates}
 
 
+def final_assistant(session_id):
+    """(message_id, completed) when the root finished cleanly and its last answer stopped, else None.
+
+    Malformed API responses raise, so the caller fails closed into same-root reconciliation.
+    """
+    session = get_session(session_id)
+    directory = session_directory(session)
+    if session.get("parentID") or not isinstance(directory, str) or str(Path(directory).resolve()) != str(ROOT):
+        return None
+    if session.get("outcome") != "succeeded":
+        return None
+    times = session.get("time")
+    if not isinstance(times, dict):
+        return None
+    idle = times.get("idle")
+    if not isinstance(idle, (int, float)) or isinstance(idle, bool) or idle <= 0:
+        return None
+    busy = times.get("busy")
+    if busy is not None:
+        if not isinstance(busy, (int, float)) or isinstance(busy, bool) or idle < busy:
+            return None
+    quoted = urllib.parse.quote(session_id, safe="")
+    page = opencode_api("GET", f"/api/session/{quoted}/message?limit=20", envelope=True)
+    if not isinstance(page, dict) or not isinstance(page.get("data"), list):
+        raise RuntimeError("Invalid message page for completion probe")
+    rows = page["data"]
+    if any(not isinstance(row, dict) for row in rows):
+        raise RuntimeError("Invalid message row for completion probe")
+    index = 0
+    while index < len(rows) and rows[index].get("type") == "idle":
+        index += 1
+    if index >= len(rows):
+        return None
+    last = rows[index]
+    message_id = last.get("id")
+    completed = (last.get("time") or {}).get("completed") if isinstance(last.get("time"), dict) else None
+    if last.get("type") != "assistant" or last.get("finish") != "stop":
+        return None
+    if not isinstance(message_id, str) or not message_id:
+        return None
+    if not isinstance(completed, (int, float)) or isinstance(completed, bool):
+        return None
+    return message_id, completed
+
+
+def normal_completion(session_id, saw_descendant):
+    """Final message id when completion is verified without a reconciliation turn, else None."""
+    if saw_descendant or active_sessions():
+        return None
+    final = final_assistant(session_id)
+    if final is None:
+        return None
+    message_id, completed = final
+    seen = {session_id}
+    pending = [session_id]
+    while pending:
+        parent = pending.pop()
+        for child in _paged_sessions(f"parentID={urllib.parse.quote(parent, safe='')}&limit=100"):
+            child_id = child.get("id")
+            if not isinstance(child_id, str) or not child_id:
+                raise RuntimeError("Invalid descendant session id")
+            if child_id in seen:
+                raise RuntimeError(f"Session parent cycle detected at {child_id}")
+            seen.add(child_id)
+            times = child.get("time")
+            idle = times.get("idle") if isinstance(times, dict) else None
+            if not isinstance(idle, (int, float)) or isinstance(idle, bool):
+                return None
+            # A subagent that finished after the root's final answer is unresolved work.
+            if idle > completed:
+                return None
+            pending.append(child_id)
+    return message_id
+
+
+def release_settled():
+    """Remove a settled marker only if the same root still ends with the settled message and nothing runs."""
+    verify_v2_service()
+    marker = load_marker()
+    if marker.get("status") != "settled":
+        raise RuntimeError("Marker is not settled; refusing release")
+    session_id = marker.get("session_id")
+    if not isinstance(session_id, str) or not session_id:
+        raise RuntimeError("Settled marker lacks its root session")
+    if active_sessions():
+        raise RuntimeError("Project sessions are active; refusing release")
+    final = final_assistant(session_id)
+    if final is None or final[0] != marker.get("settled_message"):
+        raise RuntimeError("Root session changed since settle; refusing release")
+    if not repo_ready():
+        raise RuntimeError("Checkout not safe to release")
+    STATE.unlink()
+    log("Settled cycle released; next cycle permitted")
+    return 0
+
+
 def main():
     if sys.argv[1:2] == ["--oracle-reviews"] and len(sys.argv) == 4:
         try:
@@ -1231,6 +1327,13 @@ def main():
         try: sys.exit(interrupt_owned())
         except Exception as exc:
             log("INTERRUPT NOT VERIFIED: " + str(exc))
+            sys.exit(2)
+
+    if sys.argv[1:] == ["--release-settled"]:
+        try:
+            sys.exit(release_settled())
+        except Exception as exc:
+            print("SETTLED MARKER PRESERVED:", exc)
             sys.exit(2)
 
     if sys.argv[1:] == ["--clear-unstarted-quota"]:
@@ -1456,7 +1559,19 @@ def main():
             "CLI returned; waiting for all "
             "project V2 sessions to settle"
         )
-        wait_for_sessions_to_settle(session_id)
+        saw_descendant = wait_for_sessions_to_settle(session_id)
+
+        message_id = normal_completion(session_id, saw_descendant)
+        if message_id:
+            marker["status"] = "settled"
+            marker["settled_message"] = message_id
+            marker["settled_at"] = time.time()
+            save_marker(marker)
+            log(
+                "Normal completion verified; skipping reconciliation turn; "
+                "controller verifies phase evidence before release"
+            )
+            return
 
         log(
             "Final reconciliation in existing root session"

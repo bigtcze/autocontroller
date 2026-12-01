@@ -15,7 +15,12 @@ talks to it exactly as it would talk to OpenCode V2:
 - `api POST /api/session/<id>/interrupt` -> {"data": {"ok": true}} and logs an `interrupt` row; the
   session becomes inactive unless flagged `ignore_interrupts`. Unknown id -> exit 1 with "404".
 - any `api` call may fail (exit 1, stderr "API unavailable") while the store's `faults.api` says so:
-  `{'path': P or null, 'skip': K, 'fail': N}` (N = -1: until cleared).
+  `{'path': P or null, 'path_contains': S, 'skip': K, 'fail': N}` (N = -1: until cleared); `path_contains`
+  matches every path containing S (used for the message pages of any session).
+- Optional step key `root_final` = {'outcome', 'finish'} (issue #49): applied after the step's actions and late
+  descendants. The root gets outcome, busy/idle times and two messages, newest first: an `idle` marker, then the
+  assistant final answer (finish, time.completed, text = the step output). Without it the root has no outcome,
+  time or messages, so the controller reconciles it in the same root as before.
 - `run --title T [--auto] [--agent A] [--model M] PROMPT` -> creates a root session titled T (the
   wrapper's unique `[guard:...]` title) and performs the project's next scripted step through the
   same `perform_step` engine as the scripted-wrapper mode. A step with `unstarted_quota` prints the
@@ -83,6 +88,13 @@ def emit(data) -> int:
     return 0
 
 
+def _fault_matches(fault: dict, path: str) -> bool:
+    """`path` exact, or `path_contains` a substring (used to fail every message page of any session)."""
+    if fault.get('path_contains') is not None:
+        return fault['path_contains'] in path
+    return fault.get('path') in (None, path)
+
+
 def _consume_api_fault(root: Path, path: str) -> bool:
     """`faults.api` = {'path': P or null, 'skip': K, 'fail': N}, persisted in the store.
 
@@ -92,7 +104,7 @@ def _consume_api_fault(root: Path, path: str) -> bool:
     """
     def change(doc):
         fault = doc.get('faults', {}).get('api')
-        if not fault or fault.get('path') not in (None, path):
+        if not fault or not _fault_matches(fault, path):
             return False
         if int(fault.get('skip', 0)) > 0:
             fault['skip'] = int(fault['skip']) - 1
@@ -215,7 +227,8 @@ def _spawn(folder: Path, directory: str, parent: str, specs: list[dict]) -> None
     """Descendant specs: {'title', 'active_polls', 'children', 'agent', 'outcome', 'snapshot_tree', 'final_text', 'finish'}.
 
     `final_text` is the text of the newest assistant message (the oracle's own final message); `finish` defaults
-    to 'stop'.
+    to 'stop'. `idle_after_root` = True makes the session idle one hour after spawn, i.e. after the root's final
+    answer of any test, so the controller must reconcile (issue #49).
 
     `agent`/`outcome` are recorded on the session (outcome is absent while it runs, as in OpenCode).
     `snapshot_tree` = 'head' gives the spawned session one assistant message whose snapshot is the git
@@ -232,7 +245,9 @@ def _spawn(folder: Path, directory: str, parent: str, specs: list[dict]) -> None
             session['agent'] = spec.get('agent')
             if spec.get('outcome'):
                 session['outcome'] = spec['outcome']
-            session['time'] = {'created': time.time(), 'idle': time.time() if not spec.get('active_polls') else None}
+            # idle_after_root: idle one hour in the future, so it is later than any root final answer of the test.
+            idle_at = time.time() + (3600 if spec.get('idle_after_root') else 0)
+            session['time'] = {'created': time.time(), 'idle': idle_at if not spec.get('active_polls') else None}
             if spec.get('snapshot_tree') is not None:
                 tree = _resolve_snapshot_tree(folder, spec['snapshot_tree'])
                 message = {'type': 'assistant', 'agent': spec.get('agent'), 'finish': spec.get('finish', 'stop'),
@@ -359,7 +374,29 @@ def run_new(folder: Path, opts: dict, prompt: str) -> int:
     })
     rc = agent.perform_step(folder, marker.parent, project, step, title, None)
     _spawn(folder, directory, sid, late)
+    if step.get('root_final'):
+        _finish_root(folder, sid, step)
     return rc
+
+
+def _finish_root(folder: Path, sid: str, step: dict) -> None:
+    """Record a clean root finish (`root_final`): outcome, busy/idle times, and the newest messages.
+
+    Newest first, as the API serves them: an `idle` marker, then the assistant final answer whose
+    text is the step output. `root_final` = {'outcome', 'finish'}; the message id is derived from the session.
+    """
+    final = step['root_final']
+    now = time.time()
+    message = {'id': 'msg_final_' + sid, 'type': 'assistant', 'finish': final.get('finish', 'stop'),
+               'time': {'completed': now}, 'content': [{'type': 'text', 'text': str(step.get('output', ''))}]}
+    idle = {'id': 'msg_idle_' + sid, 'type': 'idle', 'time': {'created': now + 0.001}}
+
+    def change(doc):
+        session = doc['sessions'][sid]
+        session['outcome'] = final.get('outcome', 'succeeded')
+        session['time'] = {'created': now, 'busy': now, 'idle': now + 0.002}
+        doc.setdefault('messages', {})[sid] = [message, idle]
+    _locked(folder, change)
 
 
 def _split_descendants(specs: list[dict]) -> tuple[list[dict], list[dict]]:
