@@ -1,0 +1,107 @@
+# Troubleshooting
+
+Find the symptom below, then follow the fix. For the commands mentioned, see [USAGE.md](USAGE.md). For managed update and recovery steps, see [OPERATIONS.md](OPERATIONS.md).
+
+## First checks
+
+```sh
+autocontroller status
+autocontroller doctor
+autocontroller logs
+```
+
+`doctor` reports problems and exits nonzero. It does not repair anything.
+
+## `autocontroller` is not found
+
+The CLI link is `~/.local/bin/autocontroller`. If `~/.local/bin` is not on your interactive `PATH`, run `~/.local/bin/autocontroller` with the full path, or add the directory to `PATH`.
+
+## Installer refuses to run
+
+- **`Run as your normal OpenCode user, not root.`**: run `install.sh` as your normal, sudo-capable user.
+- **`Stop the existing AutoController before upgrading`**: the service is active. Stop it with `autocontroller stop`, then run `bash install.sh --install-only` (source installs) or the installer again.
+- **`Install/configure OpenCode V2 and OMO Slim first.`**: install OpenCode V2 and make sure its `opencode` binary is on `PATH`. See [INSTALLATION.md](INSTALLATION.md).
+
+## Onboarding stops
+
+These messages come from onboarding. Each one fails closed, so fix the cause and rerun onboarding. A rerun is safe.
+
+| Message (abridged) | Cause and fix |
+| --- | --- |
+| `A running OpenCode V2 service is required by the current safe wrapper.` | Start OpenCode V2 and rerun onboarding. |
+| `Unset temporary GH_TOKEN/GITHUB_TOKEN` | Unset `GH_TOKEN` and `GITHUB_TOKEN`. The background service needs the persistent `gh` login. |
+| `Checkout origin does not match repository` | The existing checkout's `origin` is a different repository. Use the right URL or fix the checkout. |
+| `Existing checkout has local work; refusing to overwrite it` | Commit, stash or clean up local changes in the checkout. Onboarding does not discard work. |
+| `Project list truncated; refusing possible duplicate` | GitHub returned a partial list. Rerun onboarding. |
+| `Ambiguous or closed onboarding Project; resolve in GitHub` | More than one matching Project exists, or the matching one is closed. Resolve it in GitHub. |
+| `Project is already assigned to another repository` | The Project belongs to a different repository. Use another Project. |
+| `Existing Project contains issues from another repository` | The Project is contaminated. Use a dedicated Project. |
+| `Multiple or closed bootstrap issues found` | More than one bootstrap Issue, or a closed one. Resolve them in GitHub before rerunning. |
+| `Repository already configured but disabled` | Onboarding will not change a disabled repository's state. Enable it or remove it deliberately. |
+| `Default branch '…' does not enforce status check …` | The default branch does not require the `required` check. A repository admin must add the protection, or consent to the ruleset path. See [INSTALLATION.md](INSTALLATION.md). |
+| `Ruleset 'AutoController required check' exists but does not enforce …` | Onboarding will not modify an existing ruleset. Re-enable it with the required check and no bypass for this account. |
+| `Adding ruleset … did not complete` | The response was lost or ambiguous. If the ruleset now exists in GitHub, rerun onboarding. Otherwise check GitHub. |
+| `GitHub refused to add ruleset …` | GitHub rejected the request. The message names the detail. Resolve it in GitHub, then rerun. |
+| `Label 'release-blocker' is needed but a differently cased label exists` | Rename the existing label to `release-blocker`, then rerun. |
+
+If a repository was enrolled before onboarding created the `release-blocker` label, create it manually with `gh label create release-blocker --repo OWNER/REPO`. A rerun does not create it.
+
+Repositories that cannot use branch protection or rulesets cannot be onboarded until their plan allows requiring the check.
+
+## Lifecycle command refused
+
+`update`, `rollback`, `remove`, `uninstall`, and the ruleset consent step refuse to run inside an agent session. This happens when `OPENCODE_SESSION_ID`, any `AUTONOMY_*` variable, or `AUTOCONTROLLER_LEARNING_INSTRUCTIONS` is set. Run the command from a normal terminal. The refusal is a logical guard, not a sandbox. See [SECURITY.md](SECURITY.md).
+
+## Service does not start or stops after a change
+
+- The controller reads `config.json` once at startup. After any config change, run `autocontroller stop`, then `autocontroller start`.
+- A config that has no enabled project is refused by validation for a running controller.
+- Check `autocontroller logs` for the validation message.
+
+## Update or rollback fails
+
+- **Failed health check.** The command names the failed check and restores the previous release. Read the reason in its output and in `updates/history.json`.
+- **Readiness timeout.** The controller did not publish `state/ready.json` in time. A rollback to a release that predates readiness always times out. Reinstall that release instead.
+- **Drain timeout.** Workers did not park in time, so nothing was replaced. Wait for the cycle to finish, or retry with a longer `--drain-timeout`.
+- **Digest or downgrade refusal.** The archive or checksum did not match, or the requested tag is older than the installed one. Check the release and do not force it.
+
+## `doctor` reports a leftover operation
+
+- `rollback/swap` left over: run `autocontroller rollback --recover`.
+- `rollback/previous.old` with no swap: the same recovery command deletes it.
+- `rollback/incoming` left over: no command restores it. Inspect it before you retry an update.
+- A stale `state/drain.request` with no update running: confirm no update is running, then remove the file with the `rm` command that `doctor` prints.
+
+See [OPERATIONS.md](OPERATIONS.md#interrupted-operations-and---recover).
+
+## Memory is blocked
+
+- The controller stops memory-dependent work when Engram is unhealthy. `autocontroller memory` runs the health check.
+- `autocontroller status` shows a memory-failure marker when one is set.
+- If Engram reports that an existing process still owns the store, stop that process before a restart. Do not delete the store to get past the error.
+- The updater's staged copy is not a backup. See [MEMORY.md](MEMORY.md).
+
+## A task stays parked or waits
+
+- **Parked on a blocker.** The agent reported an external prerequisite with `AUTOCONTROLLER_BLOCKED: <reason>`. The task wakes when GitHub state changes, or at the daily safety recheck. Fix the prerequisite. See [ARCHITECTURE.md](ARCHITECTURE.md#blocked-tasks).
+- **Waiting on review evidence.** The controller needs a fresh oracle review of the exact head tree with an `ORACLE_REVIEW_OUTCOME` line. Repeated missing evidence gets an hourly retry. See [ARCHITECTURE.md](ARCHITECTURE.md#review-protocol).
+- **Waiting on CI.** CI waits consume no AI tokens. The required check must pass on the exact head SHA, and push CI must pass on the merged commit.
+- **Empty backlog.** An empty or unchanged backlog produces no AI calls. Add real repository Issues to the dedicated Project. Draft Project cards are not work.
+
+## Release is blocked
+
+- An open Issue with the `release-blocker` label blocks a release.
+- A feature release waits for the configured approver's comment `APPROVE FEATURE RELEASE <tag> <sha>`. The approval must be newer than the controller's `AUTOCONTROLLER_FEATURE_RELEASE_REQUEST` comment for the same tag and SHA.
+- Main CI must be green on the candidate commit before publication.
+- A feature or initial release needs `docs/releases/<tag>.evidence.json`. See [releases/README.md](releases/README.md).
+
+## Installed on an unsupported system
+
+The installer checks the OS and systemd, but not the CPU architecture. AutoController is supported only on amd64 with Debian 12 or 13, or Ubuntu 24.04 or 26.04, and systemd. Other systems, including arm64, are unsupported and may not work.
+
+## Where to get more detail
+
+- Full command reference: [USAGE.md](USAGE.md).
+- Configuration keys: [CONFIGURATION.md](CONFIGURATION.md).
+- Recovery and rollback mechanics: [OPERATIONS.md](OPERATIONS.md).
+- Known limitations and what is not verified: [VALIDATION.md](VALIDATION.md).

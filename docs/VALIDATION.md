@@ -1,6 +1,12 @@
-# Release readiness
+# Release readiness and validation
 
-Target: Debian 12, Debian 13, Ubuntu 24.04 LTS, Ubuntu 26.04 LTS, systemd, amd64/arm64. No other distribution or desktop OS is in scope. A fresh VM has only a working OpenCode V2 + OMO Slim runtime, provider authorization, a sudo-capable ordinary user and network access. The installer must take care of all other controller prerequisites.
+Target: Debian 12, Debian 13, Ubuntu 24.04 LTS and Ubuntu 26.04 LTS, amd64 only, with systemd. Other architectures (including arm64), distributions and desktop operating systems are unsupported. A fresh VM has only a working OpenCode V2 + OMO Slim runtime, provider authorization, a sudo-capable ordinary user and network access. The installer must take care of all other controller prerequisites. The installer does not check the CPU architecture; see [INSTALLATION.md](INSTALLATION.md).
+
+## Release evidence policy
+
+- **Required evidence:** the deterministic regression suite (`required` check) and the four-distro amd64 disposable-VM lifecycle tests on the exact candidate commit.
+- **Optional live smoke:** a live GitHub or OpenCode smoke test may be run, but it never blocks a release.
+- **Owner approval:** feature releases, including v1.0.0, still need the owner's explicit approval of the exact tag and commit (see [releases/README.md](releases/README.md)).
 
 ## Automated coverage (every PR and `main` push)
 
@@ -23,37 +29,22 @@ Simulated onboarding (`tests/test_onboarding_integration.py`) runs the real `onb
 
 The selector is covered for comment-only changes: an outsider comment or `updated_at` bump after a no-action decision does not start a new OMO session, while body, label and status changes do (`tests/test_agent_backlog_selection.py`, `tests/test_admission_and_authority.py`). Known limits: only the 100 most recently updated issues are read, so an Issue outside that window changes its label, state, milestone or dependencies without waking triage until the daily recheck; and the first iteration after the signature upgrade causes one deliberate re-selection per project.
 
-Reproducible release archives were checked locally, not in CI. The orchestrator built commit `1e2339006253abf3ab73ba7dc149990a82e850f6` (built as `v0.0.1`, using that commit's own `release_artifacts.py`) in `debian:12`, `debian:13`, `ubuntu:24.04` and `ubuntu:26.04` containers and on the host. All five archives verified and had identical SHA256 digests: `21cb554e1b3d4551c2fe0193608b7000332010250852b3cfdc4d2cda74b4a4ba`. This was a local run. No `release.yml` run has happened on GitHub.
+Reproducible release archives were checked locally, not in CI. A local check built commit `1e2339006253abf3ab73ba7dc149990a82e850f6` (built as `v0.0.1`, using that commit's own `release_artifacts.py`) in `debian:12`, `debian:13`, `ubuntu:24.04` and `ubuntu:26.04` containers and on the host. All five archives verified and had identical SHA256 digests: `21cb554e1b3d4551c2fe0193608b7000332010250852b3cfdc4d2cda74b4a4ba`. This was a local run. No `release.yml` run has happened on GitHub.
 
 These are simulated results. They do not show that real GitHub, `gh` or OpenCode behave as the stand-ins do. Live onboarding and live selector behaviour are not performed by any automated check. Containers prove OS/Python compatibility only. They do **not** prove systemd, lingering, APT installation, reboot survival, live GitHub/OpenCode behaviour or release publication. systemd, lingering and reboot are covered by the VM suite ([VM_TESTING.md](VM_TESTING.md)). Live GitHub/OpenCode behaviour is not verified by any automated check and is not a release gate (see the section below).
 
 ## Scheduled and manual VM lifecycle suite
 
-`.github/workflows/vm-lifecycle.yml` runs `vmtest/` weekly (cron) and on manual dispatch
-(optional single-distro input), one matrix job per distribution (debian-12, debian-13,
-ubuntu-24.04, ubuntu-26.04), using pinned official cloud images in QEMU. It covers a
-clean install, Engram failure and recovery, logout and reboot persistence, an Engram
-rollback, a crash and a repeated install. See [VM_TESTING.md](VM_TESTING.md) for the
-scenario, the real/stand-in split and the limits.
+`.github/workflows/vm-lifecycle.yml` runs `vmtest/` weekly (cron) and on manual dispatch (optional single-distro input). It has one matrix job per distribution (debian-12, debian-13, ubuntu-24.04, ubuntu-26.04), using pinned official cloud images in QEMU. It covers a clean install, Engram failure and recovery, logout and reboot persistence, an Engram rollback, a crash and a repeated install. See [VM_TESTING.md](VM_TESTING.md) for the scenario, the real/stand-in split and the limits.
 
-- **Status:** the workflow runs on GitHub on its weekly schedule and by manual dispatch. In
-  scheduled run 46429751685, `vm (ubuntu-26.04)` failed because the guest's unauthenticated
-  Engram release lookup hit a GitHub API rate limit (HTTP 403). The controller failed closed,
-  as designed. A targeted rerun (46725659388) passed. A release still needs one successful
-  four-distro run on its exact candidate. Local runs are recorded under "Local VM evidence"
-  below. The workflow is not a required check, and
-  `required.yml` and `regression.yml` do not reference it.
-- **Local VM evidence:** on the final tree (`-final3`), all four distros passed 16/16 steps
-  (KVM). Each result is recorded exactly as the harness reported it.
-- **Still not covered by this suite:** arm64, live GitHub authentication and onboarding,
-  real GitHub Project/PR/CI behaviour, live OpenCode/OMO sessions and provider behaviour,
-  release publication. The OpenCode and GitHub CLI used by the controller are stand-ins.
+- **Status:** the workflow runs on GitHub on its weekly schedule and by manual dispatch. In scheduled run 46429751685, `vm (ubuntu-26.04)` failed because the guest's unauthenticated Engram release lookup hit a GitHub API rate limit (HTTP 403). The controller failed closed, as designed. A targeted rerun (46725659388) passed. A release still needs one successful four-distro run on its exact candidate. Local runs are recorded under "Local VM evidence" below. The workflow is not a required check, and `required.yml` and `regression.yml` do not reference it.
+- **Local VM evidence:** on the final tree (`-final3`), all four distros passed 16/16 steps (KVM). Each result is recorded exactly as the harness reported it.
+- **Still not covered by this suite:** arm64 (unsupported), live GitHub authentication and onboarding, real GitHub Project/PR/CI behaviour, live OpenCode/OMO sessions and provider behaviour, release publication. The OpenCode and GitHub CLI used by the controller are stand-ins.
 - **TCG:** timings without `/dev/kvm` are unmeasured; see VM_TESTING.md.
 
 ### Local VM evidence
 
-Local runs on a KVM host (QEMU 10.0.13, docker recipe in VM_TESTING.md). Each row is the
-harness `report.json` overall result on the tree at that time.
+Local runs on a KVM host (QEMU 10.0.13, docker recipe in VM_TESTING.md). Each row is the harness `report.json` overall result on the tree at that time.
 
 | Distro | Run | Overall | Notes |
 | --- | --- | --- | --- |
@@ -63,14 +54,9 @@ harness `report.json` overall result on the tree at that time.
 | ubuntu-26.04 | final3 | passed (16/16 steps) | KVM, QEMU 10.0.13; POSIX dpkg-lock and apt-unit idle wait; artifacts `art-ubuntu-26.04-final3`. |
 
 Earlier `final2` runs (before the dpkg-lock probe fix) also passed 16/16 on all four distros.
-Earlier `final` runs (before the seed string change): debian-13, ubuntu-24.04 and ubuntu-26.04
-passed 16/16; debian-12 failed at boot because cloud-init 22.4.2 ignored the `ds=nocloud` seed
-and fell back to `DataSourceNone`. The `nocloud-net` name fixed it. Earlier history: ubuntu-24.04
-run 2 and debian-13 run 9 passed on an earlier tree; ubuntu-24.04 run 1 failed at step h on a
-readiness race, since fixed in the harness.
+Earlier `final` runs (before the seed string change): debian-13, ubuntu-24.04 and ubuntu-26.04 passed 16/16; debian-12 failed at boot because cloud-init 22.4.2 ignored the `ds=nocloud` seed and fell back to `DataSourceNone`. The `nocloud-net` name fixed it. Earlier history: ubuntu-24.04 run 2 and debian-13 run 9 passed on an earlier tree; ubuntu-24.04 run 1 failed at step h on a readiness race, since fixed in the harness.
 
-
-These are local runs. The scheduled workflow has not run on GitHub.
+These are local runs. The scheduled workflow has run on GitHub (see Status above), but a release needs its own successful run on the exact candidate.
 
 ## Release and lifecycle paths: simulated only
 
@@ -86,39 +72,27 @@ Release-specific qualification status and evidence are tracked in the GitHub rel
 
 ## Not verified against live services (not a release gate)
 
-Live GitHub and AI behaviour is not verified by automated checks, and no live
-run is required for a release. The release gate is the regression suite, the
-disposable VM suite (see [VM_TESTING.md](VM_TESTING.md)) and the rules in
-`.agents/RELEASE_QUALITY.md`. The items below stay honest limitations:
+Live GitHub and AI behaviour is not verified by automated checks, and no live run is required for a release. The release gate is the regression suite, the disposable VM suite (see [VM_TESTING.md](VM_TESTING.md)) and the rules in `.agents/RELEASE_QUALITY.md`. The items below stay honest limitations:
 
-- Onboarding against live GitHub: device authorization, Project creation, branch
-  protection and rulesets, merge methods, and the plan limits assumed in
-  [ONBOARDING_TESTING.md](ONBOARDING_TESTING.md) section 6.
+- Onboarding against live GitHub: device authorization, Project creation, branch protection and rulesets, merge methods, and the plan limits assumed in [ONBOARDING_TESTING.md](ONBOARDING_TESTING.md) section 6.
 - Live OpenCode/OMO sessions, the real Renovate App, provider quotas and model behaviour.
 - Real Engram releases beyond the VM suite's checksum-verified download.
-- Fresh-VM installation with the real onboarding flow (the VM suite covers systemd,
-  lingering and reboot, but not GitHub authentication).
+- Fresh-VM installation with the real onboarding flow (the VM suite covers systemd, lingering and reboot, but not GitHub authentication).
 
-Optional troubleshooting:
-
-- If `autocontroller` is not on PATH, use `~/.local/bin/autocontroller`.
-- Run `install.sh`, `add`, `update`, `rollback`, `uninstall` and `remove` from a
-  normal terminal. Lifecycle commands and the ruleset consent refuse agent sessions
-  (`OPENCODE_SESSION_ID` or any `AUTONOMY_*` variable). This is a logical guard, not a sandbox.
-- The controller reads `config.json` once at startup. After a config change, run
-  `autocontroller stop` and then `autocontroller start`.
+Operational guidance for the items above, such as the `PATH` location of the CLI and restarting after a config change, is in [TROUBLESHOOTING.md](TROUBLESHOOTING.md) and [USAGE.md](USAGE.md).
 
 ## Current known limitations
 
 - **Settled completion fallback (issue #49).** When the settled-completion evidence check raises (a GitHub or OpenCode outage) or the controller crashes between the wrapper's settle and the marker release, the settled marker gets one conservative same-root paid reconciliation turn on the next pass, never a new session. A branch without an upstream, or one tracking a ref other than its pushed branch (e.g. created from `origin/main` and pushed without `-u`), fails closed into that same one-turn reconciliation: cost only, no release. A selection that leaves the checkout dirty or detached is not reconciled automatically: the settled marker is kept and the pre-selection `checkout_neutral()` guard refuses further selection with a `worker-error` notice and backoff until an operator cleans the checkout. The fast path is verified only against the fake OpenCode store; live OpenCode completion semantics are not verified.
 
-- **Review-outcome contract (Issue #53, resolved inside #48 / PR #52).** The controller verifies that a completed native OMO `oracle` session reviewed the exact PR head tree, is fresh and is independent, and that the oracle's own final message ends with exactly one `ORACLE_REVIEW_OUTCOME: approve tree=<T>` or `ORACLE_REVIEW_OUTCOME: changes tree=<T>` line, where `<T>` is the head tree. The line is read from OpenCode; `changes` returns the task to `fixer`. Trust boundary: the line is emitted by the oracle session and read from OpenCode, so a same-user shell could still forge sessions or controller state. The oracle reads untrusted PR content, so prompt injection in that content could steer its outcome line; the controller does not detect this. The controller does not verify review depth or content. The PR description is bound only after a negative review: an approve of the same tree is refused while the description hash is unchanged (B4). Limitations: only negatives the controller observed are bound; a negative superseded within a single agent pass before the controller sees it is not detectable. If the agent corrects the description in the same pass that produced the negative, the first observed hash is already the corrected body, so one more description edit or a code change is needed before a re-approval merges. An oracle session that is not active but has no idle time ranks as still running and blocks approval (fail-closed); whether OpenCode can leave such sessions is unverified. The final review must be a fresh oracle session on the final head tree; continued sessions that saw other trees do not count. Cost bound: each negative or missing outcome that follows a real change (a new tree, or a changed description after a negative) gets a 10-minute retry per agent pass. A negative outcome is "unchanged" when there is no change in tree or description since the previous negative review (for the same session: since its last sighting), whether the same session again or a fresh oracle re-reviewing unchanged evidence; it gets the one-hour BLOCKER, so paid passes on unchanged evidence are bounded to one per hour. Repeated missing evidence at the same head also gets the one-hour BLOCKER. The offline suite checks the contract against the fake OpenCode store only. No live OpenCode session has been checked by these tests.
+- **Review-outcome contract (Issue #53, resolved inside #48 / PR #52).** The review gate and its outcome line are specified in [ARCHITECTURE.md](ARCHITECTURE.md#review-protocol), including its cost bounds and trust limits. Here it stays a limitation: the oracle's outcome line is read from OpenCode, so a same-user shell could forge it; prompt injection in PR content could steer the oracle; and the controller does not verify review depth or content. The offline suite checks the contract against the fake OpenCode store only. No live OpenCode session has been checked by these tests.
 
 - Startup readiness (issue #20), offline: `tests/test_controller_readiness.py` covers current vs stale `state/ready.json` markers, failed Engram or worker initialization, idle workers, readiness timeout, rollback without readiness, and the zero-enabled-projects update (validate_config refuses zero enabled projects for a running controller, so that case is an inactive service: the update succeeds, the service is never started, and no readiness is consulted). Live systemd verification of readiness on a real VM remains a gap. Readiness proves startup only, not continuous task progress.
 - Readiness compatibility: a `rollback` or `rollback --recover` to a release that predates `state/ready.json` cannot pass the readiness check. It times out, the current release is restored, and the reason is named; reinstall that release instead. An update started from a pre-readiness install is verified by that install's older lifecycle, which does not require readiness.
-- Health window (S8, deferred, not implemented): after an update or rollback the service must stay active for `--health-seconds`, and its controller process must publish startup readiness (`state/ready.json`). The window reads `systemctl show` once per second and requires `ActiveState=active`, `SubState=running`, a nonzero `MainPID` and the same `MainPID` and `NRestarts` as the first poll. An auto-restart, a PID change or an `activating` state fails it; unreadable output fails closed. That is process liveness plus startup readiness only, not a heartbeat: a controller that is running but stuck after startup still passes. Once readiness has been seen, `state/ready.json` must stay present for the rest of the health window: a withdrawn marker fails the check and triggers the automatic restore, and if the restore is unhealthy too, its reason is recorded as `restore_reason` in `updates/history.json`.
+- Health window: after an update or rollback the service must stay active for `--health-seconds`, and its controller process must publish startup readiness (`state/ready.json`). The window reads `systemctl show` once per second and requires `ActiveState=active`, `SubState=running`, a nonzero `MainPID` and the same `MainPID` and `NRestarts` as the first poll. An auto-restart, a PID change or an `activating` state fails it; unreadable output fails closed. That is process liveness plus startup readiness only, not a heartbeat: a controller that is running but stuck after startup still passes. Once readiness has been seen, `state/ready.json` must stay present for the rest of the health window: a withdrawn marker fails the check and triggers the automatic restore, and if the restore is unhealthy too, its reason is recorded as `restore_reason` in `updates/history.json`.
 - Role endpoint and GitHub APIs are documented but this onboarding implementation has not been exercised against live services. Agent quality and permissions are not sandboxed. A working API and role existence do not prove the provider can complete a task.
 - Existing issues are imported once; future issues must be real Issues that a maintainer adds to the Project. Issues are never enrolled automatically (by design). The controller never updates itself by design; `update` and `rollback` are user-invoked. `remove`, `uninstall` and `memory inspect` exist as offline-tested commands, but none has run against a live installation. OS certification is not done.
 - Installed git/gh/mise binaries are reused; Engram updates automatically per boot. OS package updates follow APT. `--install-only` preserves runtime configuration.
 - Onboarding currently assumes repository-owner Project creation rights. It refuses closed/ambiguous bootstrap or Project records. If interrupted with an unexpected dirty checkout, it stops for inspection rather than resetting or discarding user work.
 - New releases use the standard default cadence and empty asset allowlist; exact required artifact names must be established for products that publish assets before public release qualification.
+- The installer does not check the CPU architecture. amd64 support is documented and tested, but not enforced by install code.

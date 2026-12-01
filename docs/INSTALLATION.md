@@ -1,0 +1,108 @@
+# Installation
+
+This page covers installing AutoController on a dedicated Linux host and completing onboarding. Daily commands are in [USAGE.md](USAGE.md). Config keys are in [CONFIGURATION.md](CONFIGURATION.md).
+
+## Platform support
+
+- **Supported and tested:** amd64 only, on Debian 12 or 13, or Ubuntu 24.04 LTS or 26.04 LTS, with systemd.
+- **Unsupported:** arm64 and other CPU architectures, other distributions, and desktop operating systems.
+- The installer checks the operating system and systemd. It does **not** check the CPU architecture, so it will not refuse an unsupported architecture by itself.
+
+## Prerequisites
+
+- **A dedicated account or VM.** Use a normal, non-root, sudo-capable user. The installer refuses to run as root. Onboarding needs temporary sudo for package installation and user lingering. The controller itself does not need passwordless sudo. See [SECURITY.md](SECURITY.md).
+- **OpenCode V2 on `PATH`.** The installer requires an `opencode` binary. Oh My OpenCode Slim must provide the agents `orchestrator`, `fixer` and `oracle`. The binary location recorded in config defaults to `~/.opencode/bin/opencode`.
+- **A persistent provider configuration** for OpenCode. The controller does not configure providers.
+- **A GitHub account** that can authorize GitHub CLI, create a GitHub Project, and push to and merge in the target repository. Onboarding assumes repository-owner Project creation rights.
+- **A repository you control** whose default branch can enforce the `required` status check. Repositories that cannot use branch protection or rulesets cannot be onboarded until their plan allows requiring the check. Some private repositories on plans without these features are in this position.
+- **Network access** to GitHub.
+
+The controller does not install, modify or upgrade OpenCode or Oh My OpenCode Slim.
+
+## Install from a published release (not yet available)
+
+No public release has been published, so these steps cannot be run today. Once a release exists, `release.yml` builds `autocontroller-vX.Y.Z.tar.gz` and `SHA256SUMS`. The publish step (`release_artifacts.py publish`) creates a draft, verifies it, and only then publishes. It re-checks open release blockers before publishing.
+
+```sh
+sha256sum -c SHA256SUMS
+tar -xzf autocontroller-vX.Y.Z.tar.gz
+cd autocontroller-vX.Y.Z
+bash install.sh
+```
+
+Feature releases also need the owner's approval of the exact tag and commit before publication. See [releases/README.md](releases/README.md).
+
+## Install from source
+
+```sh
+git clone https://github.com/bigtcze/autocontroller
+cd autocontroller
+bash install.sh
+```
+
+The same `bash install.sh` applies to an extracted source package.
+
+What `install.sh` does:
+
+- refuses to run as root;
+- refuses to run while `autocontroller.service` is active, and tells you to stop it first;
+- checks the OS and systemd;
+- installs missing system packages (`ca-certificates curl git python3 tar gzip extrepo`), GitHub CLI from its official repository, and mise through `extrepo`;
+- requires `opencode` on `PATH`;
+- runs `loginctl enable-linger` for your user;
+- installs the program files to `~/scripts/autocontroller`, links the user unit into `~/.config/systemd/user`, and links the CLI at `~/.local/bin/autocontroller`;
+- starts guided onboarding.
+
+Engram installs on the first service start. Its stable release is checked again at each boot.
+
+## Onboarding
+
+Onboarding is interactive. It proceeds in these steps:
+
+1. **GitHub authorization.** It uses the official GitHub CLI device flow. Follow the browser instruction it prints. A temporary `GH_TOKEN` or `GITHUB_TOKEN` is refused, because the background service needs the persistent `gh` login.
+2. **Repository URL.** Enter the URL of a repository you control. An existing checkout must have the same `origin`, and must have no local changes.
+3. **Confirmation.** Confirm that autonomous changes are allowed. You authorize the controller to create and merge reviewed pull requests under your account's permissions, including for existing open Issues. It cannot bypass required checks or rules using administrative merge flags. Existing branch protection is not removed. An empty repository gets a minimal initial commit to establish a base branch.
+4. **Required-check verification.** Before the config is written or the service restarted, onboarding confirms that the default branch requires the `required` status check for this account. It reads classic branch protection and the repository's active rulesets, read-only.
+5. **Consent path, if needed.** If neither enforces the check, onboarding stops unless a repository admin is at the terminal. The admin can then consent, separately from the first confirmation, to adding one new repository ruleset named `AutoController required check`. The ruleset requires the `required` check from GitHub Actions on the default branch and has no bypass actors. Existing protection and rulesets are never edited or removed. After the add, onboarding re-reads GitHub and proceeds only if the branch now enforces the check.
+6. **Project and bootstrap.** Onboarding provisions a dedicated GitHub Project and imports existing open Issues authored by the repository owner, members or collaborators. It excludes pull requests and Renovate issues. It then creates the mandatory repository bootstrap Issue.
+7. **Release blocker label.** Onboarding creates the `release-blocker` label if it is absent. An existing label is never changed. A differently cased label stops onboarding until it is renamed.
+8. **Config and service.** Onboarding writes the local config and enables the background service. The bootstrap agent adapts the versioned [Golden Standard](../standards/GOLDEN_STANDARD.md) to the repository's actual requirements.
+
+The installer does not run a paid smoke prompt. Model, provider and real delegation are verified by the first actual work.
+
+After onboarding, open the displayed GitHub Project and add **real repository Issues**, not draft Project cards. No manual Ready transition is required. Routine work is blocked until the bootstrap task's exact PR passes the required CI and the exact merged commit passes push CI.
+
+### Rerunning onboarding
+
+- Rerunning onboarding is safe. An enforced branch is only read, and a ruleset from an earlier run is recognised rather than duplicated.
+- For an already enrolled repository, onboarding performs a read-only check. If the required check is no longer enforced, it prints a warning to stderr. It never prompts or adds protection there, and the resume itself is unchanged.
+- A non-admin, a declined prompt, or an ambiguous or truncated GitHub response fails closed with an owner action and no further mutation.
+
+### Repositories enrolled before these checks
+
+- Repositories enrolled before the required-check verification existed are **not** re-verified retroactively. The controller does not re-check branch protection continuously.
+- Repositories enrolled before onboarding created the `release-blocker` label must create it manually: `gh label create release-blocker --repo OWNER/REPO`. A rerun does not create it.
+
+## Install updates from a source checkout
+
+`--install-only` applies to source installs only. It copies the program files from a source checkout or extracted source package without changing configuration or starting work:
+
+```sh
+autocontroller stop
+bash install.sh --install-only
+autocontroller start
+```
+
+Release archives are updated with `autocontroller update`, not with `--install-only`. Existing in-flight projects are not automatically re-bootstrapped. See [OPERATIONS.md](OPERATIONS.md).
+
+## Adding repositories later
+
+Run `autocontroller add`, or `autocontroller add URL`, from a normal terminal. Each repository gets its own Project, checkout, checkpoint, retry state and local memory. Adding a repository restarts the service gracefully to load configuration. See [USAGE.md](USAGE.md).
+
+## Where things live
+
+- Program files: `~/scripts/autocontroller`.
+- Runtime data (`config.json`, `state/`, logs): inside the installed directory. These are private and must never be committed to the source repository.
+- Managed checkouts: `~/repositories`.
+- Unit link: `~/.config/systemd/user/autocontroller.service`.
+- CLI link: `~/.local/bin/autocontroller`. If `~/.local/bin` is not on your interactive `PATH`, use the full path.
