@@ -552,9 +552,13 @@ def main_ci_state(repo: str, sha: str, workflow_file: str = "required.yml", *, m
     return "passed" if latest.get("conclusion") == "success" else "failed"
 
 
-def work_prompt(repo: str, kind: str, number: int, url: str, feedback: str = "", repair_for: int | None = None, release_tag: str | None = None, *, project_owner: str, project_number: int, blocker_label: str = releases.RELEASE_BLOCKER_LABEL) -> str:
+def work_prompt(repo: str, kind: str, number: int, url: str, feedback: str = "", repair_for: int | None = None, release_tag: str | None = None, *, project_owner: str, project_number: int, blocker_label: str = releases.RELEASE_BLOCKER_LABEL, resume_repair: int | None = None) -> str:
     mode = "Renovate pull request" if kind == "renovate" else ("technical release preparation" if kind == "maintenance" else "GitHub Project backlog issue")
-    if repair_for:
+    if resume_repair:
+        link = (f"Main CI is red after a merge. Continue the existing repair PR #{resume_repair} for the red main; "
+                "never edit or reopen the merged original PR, and never create a replacement or duplicate PR. "
+                "Keep its `Autocontroller-Repair-For` marker line.")
+    elif repair_for:
         link = (f"Main CI failed after merging PR #{repair_for}. "
                 "Fix via a NEW PR; never edit or reopen the merged PR. "
                 "Put this marker on its own line in the PR body:\n"
@@ -1340,7 +1344,7 @@ class ProjectWorker:
             return pr_data(self.repo, int(checkpoint["pr_number"]))
         # A red-main repair must stay on its repair PR in every phase; the
         # original Issue linkage points at the already-merged, failing PR.
-        if checkpoint.get("repairing") and checkpoint.get("pr_number") and kind != "renovate":
+        if checkpoint.get("repairing") and checkpoint.get("pr_number"):
             return pr_data(self.repo, int(checkpoint["pr_number"]))
         if kind == "renovate":
             return pr_data(self.repo, number)
@@ -1350,6 +1354,20 @@ class ProjectWorker:
         # A repair PR may supersede an earlier one; always use live linkage.
         linked = linked_issue_pr(self.repo, number)
         return pr_data(self.repo, int(linked["number"])) if linked else None
+
+    def verified_repair_pr(self, number: int, checkpoint: dict, pr: dict | None) -> bool:
+        """Identity of a repairing Renovate checkpoint: `pr` is the agent-authored repair PR, not the bot PR.
+
+        The original Renovate PR must be a verified bot PR that is merged; the pinned repair PR must be a
+        distinct, same-repository PR with the checkpoint's number.
+        """
+        if not pr or not checkpoint.get("pr_number"):
+            return False
+        original = pr_data(self.repo, number)
+        if not (is_renovate(original, self.repo) and original.get("merged_at")):
+            return False
+        return (int(pr.get("number") or 0) == int(checkpoint["pr_number"]) and int(checkpoint["pr_number"]) != number
+                and releases.same_repository_pr(pr, self.repo))
 
     def cleanup_checkout(self):
         branch, dirty = self.checkout_state()
@@ -1558,10 +1576,10 @@ class ProjectWorker:
         return {"sha": head_sha, "tree": tree, "session": session, "root": root, "outcome": "approve"}, ""
 
     def route_missing_review(self, checkpoint: dict, key: str, head: str, reason: str):
-        """Hold the task until a completed oracle review of this exact tree exists. A repeat at the same head is a BLOCKER.
+        """Return the task to the agent until a completed oracle review of this exact tree exists.
 
-        A red-main repair checkpoint stays in `ci` (issue #48 review B2): its `code` phase would resolve the
-        original, already-merged Renovate PR and raise on every cycle. Other tasks return to the agent.
+        A repeat at the same head is a BLOCKER with an hourly retry. A red-main repair returns to the agent
+        on its exact repair PR (related_pr pins it), like any other task.
         """
         repeated = bool(head) and checkpoint.get("review_missing_head") == head
         feedback = (
@@ -1573,23 +1591,11 @@ class ProjectWorker:
             f"`ORACLE_REVIEW_OUTCOME: approve tree=<T>` or `ORACLE_REVIEW_OUTCOME: changes tree=<T>` (T = the head tree); "
             "do not write that line yourself. Route findings to `fixer`. "
             "Findings already handled on an unchanged tree do not need a new review.")
-        repair = bool(checkpoint.get("repairing")) and checkpoint.get("kind") == "renovate"
-        if repair:
-            checkpoint.update(phase="ci", review_missing_head=head)
-        else:
-            checkpoint.update(phase="code", review_missing_head=head, review_feedback=feedback)
+        checkpoint.update(phase="code", review_missing_head=head, review_feedback=feedback)
         checkpoint.pop("ready_sha", None)
         checkpoint.pop("review_evidence", None)
         self.save_checkpoint(checkpoint)
-        if repeated and repair:
-            # No agent runs for a repair hold (it stays in ci), so the action belongs to the owner or a manual run.
-            self.notice(f"review-missing:{key}",
-                        f"BLOCKER: {key} repair PR head {head[:12]} has no independent oracle review evidence "
-                        f"({reason}). Only children of the guarded task root are detected, so a manual oracle "
-                        "session is not picked up. Recovery needs Issue #54 or owner intervention; retrying in one hour",
-                        warning=True)
-            self.retry(key, f"No independent oracle review evidence for repair head {head[:12]}", min_seconds=3600)
-        elif repeated:
+        if repeated:
             self.notice(f"review-missing:{key}",
                         f"BLOCKER: {key} still has no independent oracle review evidence for head {head[:12]} "
                         f"after an agent pass ({reason}). Actionable: run a NEW oracle review session on the exact "
@@ -1638,8 +1644,8 @@ class ProjectWorker:
     def route_negative_review(self, checkpoint: dict, key: str, head: str, evidence: dict, body_hash: str):
         """The latest independent oracle review of this tree requested changes (a negative result, not missing).
 
-        Returns to the agent (fixer). A repeat of the same negative over unchanged evidence is a BLOCKER with a
-        one-hour retry. A repairing Renovate checkpoint stays in `ci` (no agent runs there).
+        Returns to the agent (fixer) on the task's exact PR (a repair PR for a red-main repair). A repeat of the
+        same negative over unchanged evidence is a BLOCKER with a one-hour retry.
 
         State (all four `review_negative_*` fields are per tree; the checkpoint is popped on approve):
           review_negative_tree         tree of the last negative observed.
@@ -1681,14 +1687,10 @@ class ProjectWorker:
                 f"The PR description changed after the oracle review of tree {tree[:12]} (session {session}) requested "
                 "changes. A NEW `oracle` review of the same tree is now needed; the old session does not cover the "
                 "corrected description. Start a new `oracle` session on the same head.")
-        repair = bool(checkpoint.get("repairing")) and checkpoint.get("kind") == "renovate"
         checkpoint.update(review_negative_tree=tree, review_negative_session=session)
         checkpoint.pop("review_evidence", None)
         checkpoint.pop("ready_sha", None)
-        if repair:
-            checkpoint.update(phase="ci")
-        else:
-            checkpoint.update(phase="code", review_feedback=feedback)
+        checkpoint.update(phase="code", review_feedback=feedback)
         self.save_checkpoint(checkpoint)
         if unchanged:
             self.notice(f"review-negative:{key}",
@@ -1697,11 +1699,6 @@ class ProjectWorker:
                         "Actionable: fixer addresses the findings, or the head or description changes before a new "
                         "oracle review.", warning=True)
             self.retry(key, f"Oracle session {session} requested changes for tree {tree[:12]}; unchanged", min_seconds=3600)
-        elif repair:
-            self.notice(f"review-negative:{key}",
-                        f"BLOCKER: {key} repair PR head {head[:12]} has an oracle review (session {session}) requesting "
-                        "changes. Recovery needs Issue #54 or owner intervention; retrying in one hour.", warning=True)
-            self.retry(key, f"Repair head {head[:12]} has a negative oracle review; held for #54 or owner", min_seconds=3600)
         else:
             self.retry(key, f"Oracle session {session} requested changes for tree {tree[:12]}", min_seconds=600)
 
@@ -1737,8 +1734,9 @@ class ProjectWorker:
         if pr and pr.get("base",{}).get("ref") != self.base_branch:
             raise ControllerError(f"{self.name} PR #{pr['number']} targets wrong base branch")
         if pr and pr.get("state") == "closed" and not pr.get("merged_at"):
-            # Superseded Renovate PR is not a successfully delivered update.
-            if kind == "renovate":
+            # Superseded Renovate PR is not a successfully delivered update. A repairing
+            # checkpoint's PR is the repair PR (main is still red), so it is never dismissed.
+            if kind == "renovate" and not checkpoint.get("repairing"):
                 self.notice(f"dismissed:{number}",f"Renovate PR #{number} closed WITHOUT merge; recorded as dismissed")
                 self.clear_retry(key)
                 self.cycle_state.unlink(missing_ok=True)
@@ -1759,18 +1757,24 @@ class ProjectWorker:
         # Defense in depth: the selector filters too, but checkpoint recovery
         # reaches here directly. Only phases that invoke an agent are gated here
         # (after the closed-unmerged dismissal above, which runs no agent). In
-        # code/repair, related_pr resolves the original Renovate PR; later
-        # ci/merge phases may legitimately follow a controller-authored repair PR.
-        if kind=="renovate" and phase in ("code","repair") and not (pr and is_renovate(pr,self.repo)):
-            self.notice(f"unverified-renovate:{number}",
-                        f"Renovate PR #{number} is not a verified same-repository Renovate bot PR; refusing to run an agent on it; if a checkpoint remains, manual checkpoint reconciliation is required",
-                        warning=True)
-            self.retry(key,"Renovate PR failed bot identity / same-repository verification",min_seconds=3600)
-            # A repair checkpoint carries the main-is-red obligation: never discard it.
-            # A code checkpoint is cleared only when no work is pending in the checkout.
-            if phase=="code" and not self.pending.exists() and self.checkout_neutral():
-                self.cycle_state.unlink(missing_ok=True)
-            return
+        # code/repair, a plain Renovate checkpoint resolves the original Renovate
+        # PR, which must be verified as a bot PR. A repairing checkpoint resolves
+        # the agent-authored repair PR, so it is verified against the original PR.
+        if kind=="renovate" and phase in ("code","repair"):
+            if checkpoint.get("repairing"):
+                verified=self.verified_repair_pr(number,checkpoint,pr)
+            else:
+                verified=bool(pr and is_renovate(pr,self.repo))
+            if not verified:
+                self.notice(f"unverified-renovate:{number}",
+                            f"Renovate PR #{number} is not a verified same-repository Renovate bot PR; refusing to run an agent on it; if a checkpoint remains, manual checkpoint reconciliation is required",
+                            warning=True)
+                self.retry(key,"Renovate PR failed bot identity / same-repository verification",min_seconds=3600)
+                # A repair checkpoint carries the main-is-red obligation: never discard it.
+                # A code checkpoint is cleared only when no work is pending in the checkout.
+                if phase=="code" and not checkpoint.get("repairing") and not self.pending.exists() and self.checkout_neutral():
+                    self.cycle_state.unlink(missing_ok=True)
+                return
 
         if phase == "code":
             if pr and pr.get("merged_at"):
@@ -1786,7 +1790,8 @@ class ProjectWorker:
             started=time.time()
             prompt=work_prompt(self.repo,kind,number,url,checkpoint.get("review_feedback",""),release_tag=checkpoint.get("release_tag"),
                                project_owner=self.project.owner,project_number=self.project.number,
-                               blocker_label=str(self.release_cfg.get("blocker_label",releases.RELEASE_BLOCKER_LABEL)))
+                               blocker_label=str(self.release_cfg.get("blocker_label",releases.RELEASE_BLOCKER_LABEL)),
+                               resume_repair=checkpoint.get("pr_number") if checkpoint.get("repairing") else None)
             if self.is_bootstrap(kind,number):
                 prompt+=bootstrap.prompt(self.base_branch,self.standard_version)
             # Stored evidence is trusted only across cycles in which no agent ran (restart, merge->ci pending).
