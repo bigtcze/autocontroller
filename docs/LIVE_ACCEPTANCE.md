@@ -12,6 +12,13 @@ real Engram and real systemd. It is tracked by GitHub Issue #22.
   live acceptance ([.agents/RELEASE_QUALITY.md](../.agents/RELEASE_QUALITY.md)). Offline
   coverage is mapped in [E2E_TESTING.md](E2E_TESTING.md).
 
+### Overall rule
+
+Live acceptance passes only if every required row in the evidence record is `passed`.
+Any `failed` or `blocked` row keeps Issue #22 and the release blocker open. The record
+must name each blocking row and its reason. `n/a` is never a substitute for a required
+check that could not be done.
+
 ## Authorization boundary
 
 ### Prerequisites
@@ -47,14 +54,27 @@ be done safely.
 - Create repositories and Projects only under the sandbox owner, named
   `ac-accept-<RUN>-*`, where `<RUN>` is a unique run id written to the record before the
   first creation.
-- Bound the spend: the provider cap; small `cycle_timeout_seconds` and
-  `selection_timeout_seconds` in the controller config; and a fixed, small number of
-  test Issues. Record the planned and actual counts.
+- Bound the spend:
+  - the provider spend cap, set in the provider account;
+  - `cycle_timeout_seconds` 3600 and `selection_timeout_seconds` 600 (the defaults are
+    14400 and 900). Set both in `~/scripts/autocontroller/config.json` on the VM after
+    `bash install.sh` and before `autocontroller start`. `validate_config` does not
+    restrict these keys, and the code reads them as deadlines
+    (`autonomy-controller.py`). Restart the service after any change with
+    `autocontroller stop` and `autocontroller start`;
+  - at most 16 test Issues in total across all repositories for the run: B 3 (adm-a,
+    adm-b, and the follow-up the admitted Issue files), C 1 (ord), E 1, F 1 (in the second
+    repository), G 1, H 6 (H1 to H6). The bootstrap Issue that onboarding creates is
+    counted separately and is not a test Issue. Record the planned and actual counts.
 - Teardown runs after success and after failure:
   1. `autocontroller stop`, then `autocontroller uninstall`;
   2. verify the owner and the `ac-accept-<RUN>-` prefix of each resource;
   3. delete the repositories (`gh repo delete`) and Projects (`gh project delete`) created for `<RUN>`;
   4. destroy the VM.
+  - `gh repo delete` needs the `delete_repo` scope. Onboarding requests only
+    `project,workflow` at login and `repo,project,workflow` on refresh, so the sandbox
+    login needs one more scope before teardown: `gh auth refresh -h github.com -s delete_repo`.
+    Run this with the sandbox account only (`gh auth status` must show `example-sandbox`).
   List any resource that could not be removed as a leftover in the record.
 
 ## Candidate
@@ -64,10 +84,20 @@ be done safely.
   `bash install.sh`, using the normal installer and onboarding device flow. Do not
   install a second CLI or start a parallel controller.
 - Run `vm-lifecycle.yml` for Debian 12 and 13 and Ubuntu 24.04 and 26.04, amd64.
+  `--ref` takes a branch or tag, not a SHA. Dispatch from outside the acceptance VM,
+  with a maintainer login for the real repository. That login never goes on the VM.
   - If `main` equals the candidate: `gh workflow run vm-lifecycle.yml --ref main`.
-  - Otherwise the run must still be on the candidate. The release check requires the
-    run's `head_sha` to equal `candidate_sha`; a run on another commit does not count.
-  - Record the run id and the result of each `vm (<distro>)` job.
+  - If `main` is not the candidate, a maintainer pushes a temporary branch at the
+    candidate, dispatches on it, and deletes it afterwards:
+    `git push origin <SHA>:refs/heads/accept-<RUN>`, then
+    `gh workflow run vm-lifecycle.yml --ref accept-<RUN>`, then
+    `git push origin --delete accept-<RUN>`.
+  - Find the run and check that its `head_sha` equals the candidate. A run on another
+    commit does not count. Record the run id and the result of each `vm (<distro>)` job.
+- VM prerequisites (as [README.md](../README.md) requires): OpenCode V2 and Oh My
+  OpenCode Slim with the `orchestrator`, `fixer` and `oracle` agents configured, and a
+  persistent provider configuration that uses the authorized key. The controller does not
+  install or upgrade OpenCode or OMO. Record the OpenCode and OMO versions in the record.
 - Live sessions run on one disposable VM per run. Four-distro systemd coverage comes
   from the `vm-lifecycle.yml` run on the same candidate. Extra local VMs are optional
   ([VM_TESTING.md](VM_TESTING.md)) and do not replace that run.
@@ -89,8 +119,8 @@ Each step gives its actions and the observation that passes. Use normal tools:
     no write (`gh api repos/<owner>/<repo>/rulesets` shows no new ruleset);
   - if the default branch is unprotected and the account is admin, onboarding adds only
     the `AutoController required check` ruleset, after explicit consent;
-  - a non-admin stop needs a second, non-admin sandbox account. If none is authorized,
-    mark it `n/a` with the reason.
+  - the non-admin stop needs a second, non-admin sandbox account. If none is authorized,
+    record it as `blocked (missing: second non-admin sandbox account)`. Do not record `n/a`.
 - Bootstrap: the native OMO session opens a bootstrap PR. Its exact-head PR CI and the
   merged-SHA push CI are green. No ordinary-work PR or coding session appears before that.
 - Repeat: interrupt onboarding once (Ctrl-C) and re-run. Pass: still one Project per
@@ -102,8 +132,9 @@ Each step gives its actions and the observation that passes. Use normal tools:
   `ac-accept-<RUN>-adm-b` and add it to no Project.
 - Pass: `adm-a` is worked (a linked PR appears). `adm-b` is never worked over several
   cycles: no PR, and no session names it in `autocontroller logs`.
-- Actions: have the agent file an out-of-scope item as a follow-up Issue.
-- Pass: the follow-up is added to the same repository's Project only.
+- Follow-up trigger: give the admitted Issue `ac-accept-<RUN>-adm-a` an acceptance
+  line that says to file a separate follow-up Issue for an out-of-scope item X.
+- Pass: the new Issue appears in the same repository's Project only, and in no other Project.
 
 ### C. Ordinary work
 
@@ -119,10 +150,15 @@ Each step gives its actions and the observation that passes. Use normal tools:
 
 ### D. Renovate
 
-- Actions: install the Renovate GitHub App on `ac-accept-<RUN>-init` only.
-- Pass: a `renovate[bot]` PR is processed, merged after CI, and logged as a Renovate PR.
+- Actions: install the Renovate GitHub App on `ac-accept-<RUN>-init` only. Wait for a
+  `renovate[bot]` PR from the repository's Renovate run.
+- Pass: the PR is processed as a Renovate PR (its prompt is the Renovate one, visible in
+  the OpenCode session), merged after exact-head CI, and its Project item is `Done`.
+  The code decides this in `is_renovate()` (`autonomy-controller.py`): the PR author must
+  be the verified `renovate[bot]` identity and its head must be in the same repository.
 - Actions: open a PR from a fork, and a human PR whose branch is named `renovate/...`.
-- Pass: neither is treated as Renovate in `autocontroller logs`.
+- Pass: neither is processed as Renovate. Check the OpenCode session prompt for each, and
+  confirm that no merge happens for either without the normal review and CI gate.
 
 ### E. Recovery
 
@@ -131,31 +167,54 @@ Each step gives its actions and the observation that passes. Use normal tools:
   appears, and `gh pr list` shows one PR for the Issue with no duplicate merge.
 - E2 Active descendant: restart while a nested descendant session runs. Pass: the
   descendant settles before any new selection starts.
-- E3 VM reboot: reboot the VM. Pass: the service is active again, checkpoint state is
-  unchanged, `autocontroller status` is healthy, and no duplicate PR or Issue appears.
-- E4 Outage backoff: if it can be done safely, block GitHub and provider access on the
-  VM for a bounded window, then restore it. Pass: no AI session starts during the
-  outage, backoff appears in the logs, and work resumes. If not safe, mark `n/a` with the reason.
+- E3 VM reboot: reboot the VM. Pass: after boot, `autocontroller status` prints
+  `service: active`, the checkpoints are unchanged, and no duplicate PR or Issue appears.
+- E4 Outage backoff: block GitHub and provider access on the VM for a bounded window
+  (for example, a firewall rule on the VM), then restore it. Pass: no AI session starts
+  during the outage, backoff appears in the logs, and work resumes after restore. If it
+  cannot be induced safely, record `blocked` with the reason. Do not record `n/a`.
 
 ### F. Multi-project isolation
 
-- Actions: enroll `ac-accept-<RUN>-second` while `ac-accept-<RUN>-init` has in-flight work.
+- Actions: create `ac-accept-<RUN>-second` with one Issue (counted under F in the spend
+  bound). Enroll it with `autocontroller add` while `ac-accept-<RUN>-init` has in-flight work.
 - Pass: each repository has its own Project and checkpoints. `autocontroller memory
-  inspect` shows separate scopes, and no lesson from one repository appears in the other.
+  inspect example-sandbox/<repo> --query <text>` returns entries only for that repository's
+  scope, and the entries from `init` do not appear for `second`.
 
 ### G. Engram learning
 
 - G1 Actions: in an ordinary session, the agent records a real learning entry. Pass:
-  `autocontroller memory inspect` shows it in the repository's local scope.
+  `autocontroller memory inspect example-sandbox/ac-accept-<RUN>-init --query <text>`
+  returns the entry with `status=candidate`.
 - G2 Actions: in a later, independent session, the agent reuses that lesson and gives
-  feedback on it. Pass: both the reuse and the feedback are visible in `autocontroller
-  memory inspect`. This also covers scenario H7.
+  positive feedback on it (`result` confirmed). Pass:
+  `autocontroller memory inspect example-sandbox/ac-accept-<RUN>-init --query <text>`
+  shows `status=confirmed` for the entry, and `autocontroller memory inspect
+  example-sandbox/ac-accept-<RUN>-init` (no `--query`) shows `reuse_total` of at least 1
+  in the operational counters. This also covers scenario H7.
+- G2b Shared scope: the same lookup with `--shared` shows the sanitized entry only after
+  the cross-repository promotion rule applies. Pass: `--shared` shows no entry from the
+  local scope; any entry it shows has `status=shared`.
 - G3 Pass: the local lesson stays in its repository scope. Only sanitized, transferable
   behaviour reaches the shared scope.
-- G4 Outage: kill the Engram process on the VM. Pass: no new AI session starts, a failure
-  marker is created, and `autocontroller doctor` and `autocontroller status` report it.
-  Recovery: `autocontroller stop`, then `autocontroller start`. A successful startup
-  removes the marker, and work resumes.
+- G4 Outage (fail-closed, then automatic recovery). Kill the Engram process on the VM.
+  - Code basis: a memory check failure in the controller writes `state/memory/failure`
+    and exits 70 (`autonomy-controller.py`, `main`). The unit has `Restart=on-failure` and
+    `RestartSec=120`. `memory.py` `Runtime.startup()` removes the marker after a successful
+    startup.
+  - Fail-closed. Pass, within the restart delay:
+    - `autocontroller logs` shows `MEMORY/CONTROLLER BLOCKED; stopping all development,
+      preserving checkpoints` followed by the reason;
+    - `autocontroller status` prints `memory failure marker: present`;
+    - `autocontroller doctor` prints `warning: memory failure marker recorded
+      (state/memory/failure); memory is blocked`;
+    - no new AI session starts (check the OpenCode session list and the logs).
+  - Recovery. Pass: systemd restarts the service after 120 seconds. Engram starts, the
+    marker is gone (`status` prints `memory failure marker: none`), and work resumes with
+    no manual action. Record the time from kill to resume.
+  - A manual `autocontroller stop` and `autocontroller start` is a fallback only. If it
+    was used, record it as a deviation with the reason.
 - G5 Pass: learning never starts a separate AI session. The OpenCode session list shows
   none for learning-only operations.
 
@@ -223,31 +282,68 @@ paths and personal data.
 - Wall-clock limit: `<minutes>`; actual: `<minutes>`
 - Test Issues planned / created: `<n>` / `<n>`; authorization record: `<release Issue comment URL>`
 
-| Section | Result | Links (PR/Issue/run) | Evidence (sanitized excerpt or file reference) | Notes |
+| Row | Result | Links (PR/Issue/run) | Evidence (sanitized excerpt or file reference) | Notes |
 | --- | --- | --- | --- | --- |
-| A Onboarding | passed / failed / blocked / n/a | | | |
-| B Admission | passed / failed / blocked / n/a | | | |
-| C Ordinary work | passed / failed / blocked / n/a | | | |
-| D Renovate | passed / failed / blocked / n/a | | | |
-| E Recovery | passed / failed / blocked / n/a | | | |
-| F Multi-project | passed / failed / blocked / n/a | | | |
-| G Engram | passed / failed / blocked / n/a | | | |
-| H Audit scenarios (H1–H6) | passed / failed / blocked / n/a | | | |
+| A Onboarding | passed / failed / blocked | | | |
+| B Admission (incl. follow-up trigger) | passed / failed / blocked | | | |
+| C Ordinary work | passed / failed / blocked | | | |
+| D Renovate | passed / failed / blocked | | | |
+| E1 Mid-cycle stop | passed / failed / blocked | | | |
+| E2 Active descendant | passed / failed / blocked | | | |
+| E3 VM reboot | passed / failed / blocked | | | |
+| E4 Outage backoff | passed / failed / blocked | | | |
+| F Multi-project | passed / failed / blocked | | | |
+| G1–G5 Engram learning and outage | passed / failed / blocked | | | |
+| H1 Negative oracle loop | passed / failed / blocked | | | |
+| H2 Incomplete first slice | passed / failed / blocked | | | |
+| H3 Settled run and interruption | passed / failed / blocked | | | |
+| H4 Merge refusal and stale evidence | passed / failed / blocked | | | |
+| H5 Blockers and ambiguity | passed / failed / blocked | | | |
+| H6 Renovate breaks `main` | passed / failed / blocked | | | |
+| Additional required checks | passed / failed / blocked / n/a | | | |
+
+`n/a` means the step genuinely does not apply to this candidate or environment, and the
+reason must say why (for example, "no SSO in this organization"). A missing prerequisite
+or a check that could not be done is `blocked`, with the exact missing item named. Never
+record `n/a` for a required check that could not run.
+
+Blocking rows: `<list every row that is failed or blocked, with its reason>`.
+Overall: `<PASSED if every required row is passed; otherwise BLOCKED: #22 stays open>`.
 
 Teardown: `<passed / failed>`, with exact commands and exit codes.
 Leftovers after teardown: `<none>`, or the list of repository and Project URLs.
 ```
 
-The owner keeps three report files (`github`, `opencode_omo`, `engram`) outside this
-repository and records their SHA256 values in `docs/releases/<tag>.evidence.json`. Only
-the owner writes that file (see [docs/releases/README.md](releases/README.md)). Agents
-must not create, edit or fabricate it.
+The owner keeps three report files outside this repository and records their SHA256
+values in `docs/releases/<tag>.evidence.json`. Only the owner writes that file (see
+[docs/releases/README.md](releases/README.md)). Agents must not create, edit or fabricate
+it. Map the rows to the files as follows:
 
-## Limits
+- `github`: rows A, B, C, D, F, H4 and H6;
+- `opencode_omo`: rows C, E1–E4, and H1, H2, H3, H5;
+- `engram`: rows G1–G5 (G4 and G2b included).
 
-- This runbook defines the procedure. It does not show that the procedure has run, or
-  that its outcome is correct.
-- Live OpenCode and OMO behaviour, real GitHub responses and provider behaviour are
-  unverified until a record exists for the exact candidate.
-- The VM workflow proves systemd, lingering and reboot on the candidate only. It does
-  not prove live GitHub or OpenCode behaviour.
+Row C appears in both `github` and `opencode_omo`: PR CI and merges go to `github`, and
+the OpenCode roles and oracle line go to `opencode_omo`. Every row in the template is in
+at least one file.
+
+### Additional required checks
+
+These are required for live acceptance. Each one is either passed in the record, or it is
+`blocked` with the reason (or `n/a` if it truly does not apply).
+
+- Organization ownership: onboard one repository owned by the sandbox organization
+  (if one is authorized).
+- Non-main default branch: one repository whose default branch is not `main`.
+- Multiple merge methods: a repository with more than one merge method enabled.
+- Manually closed bootstrap: close the bootstrap Issue by hand. Pass: work still does not
+  start from that Issue, and no ordinary work is unblocked.
+- Engram boot update with rollback: a failed Engram upgrade keeps the previous generation
+  active. The offline and VM suites cover this (VM step g, [VM_TESTING.md](VM_TESTING.md)).
+  Live, observe one real Engram upgrade attempt on the VM, with the outcome in
+  `state/memory/metrics.json` and the journal. If no upgrade is available, record `blocked`
+  with the reason.
+- SSO, proxy, PATH and an externally managed OpenCode service: run where the sandbox
+  organization enforces SSO, or where the VM uses a proxy or a non-default PATH; otherwise
+  `n/a` with the reason.
+

@@ -6,6 +6,7 @@ Status:
   in `scripts/offline-tests.sh`. It exercises the real `autonomy-controller.py`
   `ProjectWorker` against stand-ins for GitHub, the OMO/OpenCode wrapper and the
   Engram service. Nothing in it touches a live service.
+
 This document maps each Issue #4 acceptance area to what the offline suite runs,
 what it simulates, and what has been verified against an actual service (nothing).
 
