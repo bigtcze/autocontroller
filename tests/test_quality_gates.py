@@ -361,6 +361,7 @@ class Gates(unittest.TestCase):
         cp=m.json_read(self.w.cycle_state)
         self.assertEqual((cp['phase'],cp['pr_number']),('ci',22))
         self.assertEqual(len(self.agent_calls),1)
+        self.assertIn('Continue the existing repair PR #22 for the red main',' '.join(self.agent_calls[0][0].split()))
         self.assertFalse(self.merge_calls)
 
     def test_closed_unmerged_repair_pr_keeps_main_is_red_checkpoint(self):
@@ -403,6 +404,113 @@ class Gates(unittest.TestCase):
         self.assertEqual((cp['pr_number'],cp['repairing']),(22,True))
         self.assertIn('issue:11',self.w.retry_map())
         self.assertFalse(self.merge_calls)
+
+    # ----- red-main repair of a Renovate task (issue #54) ----------------------------
+    REPO={'full_name':'org/demo'}
+    BOT={'login':'renovate[bot]','type':'Bot','id':29139614}
+    RENOVATE_URL='https://github.com/org/demo/pull/68'
+
+    def renovate_repair(self,phase,ci='passed',**cp_extra):
+        """Renovate task 68 (merged, verified bot PR) with red-main repair PR 22 (open, agent-authored, same repo)."""
+        self.original={'number':68,'state':'closed','merged_at':'2026-11-26T11:00:00Z','merge_commit_sha':MERGE,
+                       'draft':False,'user':self.BOT,'head':{'ref':'renovate/pkg-68','sha':'c'*40,'repo':self.REPO},
+                       'base':{'ref':'main','repo':self.REPO}}
+        self.pr.update(number=22,user={'login':'example-owner','type':'User','id':7},head={'sha':SHA,'repo':self.REPO})
+        self.w.save_checkpoint({'kind':'renovate','number':68,'url':self.RENOVATE_URL,'phase':phase,
+                                'pr_number':22,'repairing':True,'retry_same_task':True,**cp_extra})
+        self.patches(ci=ci,real_related=True)
+        by_number=patch.object(m,'pr_data',side_effect=lambda repo,n:dict(self.original if int(n)==68 else self.pr))
+        by_number.start();self.addCleanup(by_number.stop)
+
+    def renovate_cycle(self):
+        self.w._cycle('renovate',68,self.RENOVATE_URL,None)
+
+    def assert_resumes_repair_pr(self,fix_up=lambda:None):
+        """Bounce to code (no raise, no merge); the agent then works the repair PR and the gate resumes on it."""
+        self.renovate_cycle()  # must not raise "already merged before controller's CI/merge gate"
+        self.assertEqual(m.json_read(self.w.cycle_state)['phase'],'code')
+        fix_up()  # the simulated agent fix happens on the repair PR
+        self.renovate_cycle()
+        self.assertEqual(len(self.agent_calls),1)
+        prompt=' '.join(self.agent_calls[0][0].split())
+        self.assertIn('Continue the existing repair PR #22 for the red main',prompt)
+        self.assertNotIn('Use the existing Renovate PR',prompt)
+        cp=m.json_read(self.w.cycle_state)
+        self.assertEqual((cp['phase'],cp['pr_number'],cp['repairing']),('ci',22,True))
+        self.assertEqual(self.merge_calls,[])
+
+    def test_red_main_renovate_repair_draft_bounce_resumes_on_repair_pr(self):
+        self.renovate_repair('ci');self.pr['draft']=True
+        self.assert_resumes_repair_pr(fix_up=lambda:self.pr.update(draft=False))
+
+    def test_red_main_renovate_repair_ci_failed_in_ci_resumes_on_repair_pr(self):
+        self.renovate_repair('ci',ci='failed')
+        self.assert_resumes_repair_pr()
+
+    def test_red_main_renovate_repair_ci_failed_in_merge_resumes_on_repair_pr(self):
+        self.renovate_repair('merge',ci='failed',ready_sha=SHA,
+                             review_evidence={'sha':SHA,'tree':'t'*40,'session':'ses_oracle','root':'ses_root','outcome':'approve'})
+        self.assert_resumes_repair_pr()
+
+    def test_red_main_renovate_repair_new_head_at_merge_resumes_on_repair_pr(self):
+        self.renovate_repair('merge',ready_sha='d'*40)  # the head moved after the ready SHA was recorded
+        self.assert_resumes_repair_pr()
+
+    def test_red_main_renovate_repair_divergence_in_ci_resumes_on_repair_pr(self):
+        self.renovate_repair('ci');self.pr['mergeable_state']='dirty'
+        self.assert_resumes_repair_pr()
+
+    def assert_refused_and_obligation_kept(self):
+        self.assertEqual(self.agent_calls,[],'an unverified repair PR never gets an agent')
+        cp=m.json_read(self.w.cycle_state)
+        self.assertEqual((cp['phase'],cp['pr_number'],cp['repairing']),('code',22,True))
+        self.assertIn('renovate:68',self.w.retry_map())
+        self.assertIn('repair checkpoint kept',json.loads(self.w.notices_file.read_text())['unverified-renovate:68']['message'])
+        self.assertEqual(self.merge_calls,[])
+
+    def test_red_main_renovate_repair_from_fork_is_refused_and_kept(self):
+        self.renovate_repair('code');self.pr['head']={'sha':SHA,'repo':{'full_name':'attacker/demo'}}
+        self.renovate_cycle()
+        self.assert_refused_and_obligation_kept()
+
+    def test_red_main_renovate_repair_with_unverified_original_is_refused_and_kept(self):
+        self.renovate_repair('code');self.original['user']={'login':'renovate[bot]','type':'User','id':29139614}
+        self.renovate_cycle()
+        self.assert_refused_and_obligation_kept()
+
+    def test_second_red_main_after_merged_renovate_repair_runs_repair_agent_and_repins_new_repair(self):
+        # The repair PR (22) itself merged, and its post-merge main CI failed again: phase repair, pr_number 22.
+        self.renovate_repair('repair')
+        merged_repair=dict(self.pr,number=22,state='closed',merged_at='2026-11-27T09:00:00Z',merge_commit_sha=MERGE)
+        # The agent opens a new repair PR (33) for the red main; it is the only open PR carrying the marker.
+        new_repair=dict(self.pr,number=33,state='open',merged_at=None,merge_commit_sha=None,
+                        head={'sha':'f'*40,'repo':self.REPO},body='Autocontroller-Repair-For: #22')
+        repair_store={68:self.original,22:merged_repair,33:new_repair}
+        by_number=patch.object(m,'pr_data',side_effect=lambda repo,n:dict(repair_store[int(n)]))
+        by_number.start();self.addCleanup(by_number.stop)
+        repair_lookup=patch.object(m,'repair_pr',return_value=new_repair)
+        repair_lookup.start();self.addCleanup(repair_lookup.stop)
+        self.renovate_cycle()  # identity guard passes on merged repair 22 + merged bot original 68; agent runs
+        self.assertEqual(len(self.agent_calls),1)
+        self.assertIn('Autocontroller-Repair-For: #22',self.agent_calls[0][0])
+        self.assertNotIn('already merged',' '.join(self.agent_calls[0][0].split()))
+        cp=m.json_read(self.w.cycle_state)
+        self.assertEqual((cp['phase'],cp['pr_number'],cp['repairing']),('ci',33,True))
+        self.assertEqual(self.merge_calls,[])
+
+    def test_red_main_renovate_repair_closed_unmerged_is_reopened_not_dismissed(self):
+        self.renovate_repair('ci');self.pr.update(state='closed')
+        self.renovate_cycle()  # closed repair PR: code with reopen feedback, never dismissed
+        cp=m.json_read(self.w.cycle_state)
+        self.assertEqual(cp['phase'],'code')
+        self.assertIn('Repair PR #22 was closed without merge; reopen it',cp['review_feedback'])
+        self.renovate_cycle()  # still closed: the agent runs on the same repair PR
+        self.assertEqual(len(self.agent_calls),1)
+        cp=m.json_read(self.w.cycle_state)
+        self.assertEqual((cp['pr_number'],cp['repairing']),(22,True))
+        self.assertNotIn('dismissed:68',m.json_read(self.w.notices_file,{}))
+        self.assertIn('renovate:68',self.w.retry_map())
+        self.assertEqual(self.merge_calls,[])
 
     def _linked_graph(self, nodes, reopened_at=None):
         """GraphQL linkage for Issue #11 with the real parser (only gh_json is faked)."""

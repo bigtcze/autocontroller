@@ -633,7 +633,8 @@ class ReviewGate(unittest.TestCase):
                     'base': {'ref': 'main', 'repo': renovate_repo}, 'draft': False,
                     'user': {'login': 'renovate[bot]', 'type': 'Bot', 'id': 29139614},
                     'head': {'sha': 'c' * 40, 'repo': renovate_repo}}
-        self.pr_store = {68: original, 94: dict(self.pr, number=94)}
+        # The repair PR is agent-authored and must live in this repository (not a fork) for the identity guard.
+        self.pr_store = {68: original, 94: dict(self.pr, number=94, head={'sha': SHA, 'repo': renovate_repo})}
         # setUp stubs related_pr with a fixed PR; this test needs the real rule (repair pin in ci).
         # patch.object on an instance sets an attribute; stopping it restores the class method.
         self.stop_related_pr_stub()
@@ -653,26 +654,55 @@ class ReviewGate(unittest.TestCase):
     def cycle_renovate(self):
         self.w._cycle('renovate', 68, 'https://github.com/org/demo/pull/68', None)
 
-    def test_b2_repair_checkpoint_without_evidence_stays_in_ci_and_does_not_deadlock(self):
+    def test_b2_repair_checkpoint_without_evidence_returns_to_agent_on_repair_pr(self):
         self.candidates = []
         self.repair_setup()
-        self.cycle_renovate()  # must not raise "already merged before controller's CI/merge gate"
-        self.cycle_renovate()  # the repeat cycle must also not raise
+        self.cycle_renovate()  # missing evidence: returns to code; must not raise "already merged"
         cp = self.cp()
-        self.assertEqual(cp['phase'], 'ci', 'a repair checkpoint never routes to code on missing evidence')
-        self.assertEqual(cp['pr_number'], 94)
-        self.assertNotIn('ready_sha', cp)
-        self.assertEqual(self.prompts, [], 'no AI call for missing evidence on a repair checkpoint')
+        self.assertEqual(cp['phase'], 'code', 'missing evidence on a repair checkpoint returns to the agent')
+        self.assertIn('evidence', cp['review_feedback'])
+        self.assertEqual(self.prompts, [], 'no AI call in the cycle that detects the missing review')
         self.assertEqual(self.merges, [])
+        self.cycle_renovate()  # code: the agent works the repair PR, not the merged original
+        self.assertEqual(len(self.prompts), 1)
+        self.assertIn('Continue the existing repair PR #94 for the red main', ' '.join(self.prompts[0].split()))
+        cp = self.cp()
+        self.assertEqual((cp['phase'], cp['pr_number'], cp['repairing']), ('ci', 94, True))
+        self.cycle_renovate()  # still no review of the same head: a repeat is a BLOCKER with the hourly retry
+        self.assertEqual(self.cp()['phase'], 'code')
         notices = json.loads(self.w.notices_file.read_text())
         self.assertIn('BLOCKER', notices['review-missing:renovate:68']['message'])
         self.assertGreater(self.w.retry_map()['renovate:68']['until'] - m.time.time(), 3000,
-                           'the hourly retry applies to a missing repair review')
+                           'the hourly retry applies to a repeated missing repair review')
+        self.assertEqual(self.merges, [])
+
+    def test_b2_repair_negative_review_returns_to_agent_then_merges_the_fixed_repair_head(self):
+        self.candidates = [cand('changes')]
+        self.repair_setup()
+        self.on_agent = lambda: self.pr_store[94]['head'].update(sha=NEW)  # the agent pushes a fix to the repair PR
+        self.cycle_renovate()  # negative review of the repair head: returns to code with findings
+        cp = self.cp()
+        self.assertEqual(cp['phase'], 'code')
+        self.assertIn('requested changes', cp['review_feedback'])
+        self.cycle_renovate()  # code: agent fixes the repair PR (head moves) and it returns to ci
+        self.assertEqual(len(self.prompts), 1)
+        self.assertIn('Continue the existing repair PR #94 for the red main', ' '.join(self.prompts[0].split()))
+        self.assertEqual(self.cp()['phase'], 'ci')
+        self.candidates = [cand('approve', tree=TREE2, session='ses_on_tree2', trees=[TREE2])]
+        self.cycle_renovate()  # a fresh approve of the fixed tree stores evidence and proceeds to merge
+        self.assertEqual((self.cp()['phase'], self.cp()['ready_sha']), ('merge', NEW))
+        self.cycle_renovate()
+        self.assertEqual(len(self.merges), 1)
+        self.assertEqual(self.merges[0][3], '94')
+        self.assertEqual(self.merges[0][-1], NEW, 'merge pins the exact fixed repair head')
+        self.assertEqual(len(self.prompts), 1, 'no AI call on the way to merge')
 
     def test_b2_repair_checkpoint_proceeds_once_evidence_appears(self):
         self.candidates = []
         self.repair_setup()
-        self.cycle_renovate()  # missing evidence: stays in ci with the BLOCKER retry
+        self.cycle_renovate()  # missing evidence: returns to code
+        self.assertEqual(self.cp()['phase'], 'code')
+        self.cycle_renovate()  # agent pass on the repair PR (no new commit here)
         self.assertEqual(self.cp()['phase'], 'ci')
         # A completed oracle review of the repair PR head now exists; the retry window is cleared.
         self.candidates = [cand('approve')]
@@ -687,7 +717,7 @@ class ReviewGate(unittest.TestCase):
         self.assertEqual(len(self.merges), 1)
         self.assertEqual(self.merges[0][3], '94', 'the repair PR is the one merged')
         self.assertEqual(self.merges[0][-2:], ['--match-head-commit', SHA], 'merge pins the exact reviewed head')
-        self.assertEqual(self.prompts, [], 'no AI call on the way to merge')
+        self.assertEqual(len(self.prompts), 1, 'only the repair agent pass; no AI call on the way to merge')
 
     # ----- (h) negative completed review, fixer correction, new tree ---------------
     def test_h_review_of_old_tree_is_invalid_after_fixer_changes_the_tree(self):
