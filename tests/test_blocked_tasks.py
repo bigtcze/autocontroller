@@ -94,6 +94,11 @@ class BlockedReasonParsing(unittest.TestCase):
         out = 'AUTOCONTROLLER_BLOCKED: first\nnoise\nAUTOCONTROLLER_BLOCKED: second reason'
         self.assertEqual(m.blocked_reason(out), 'second reason')
 
+    def test_marker_survives_wrapper_settlement_lines_after_agent_message(self):
+        # The wrapper prints [autonomy-guard] lines after the agent output; the marker still counts.
+        out = 'agent text\nAUTOCONTROLLER_BLOCKED: missing token\n[autonomy-guard] CLI returned; waiting'
+        self.assertEqual(m.blocked_reason(out), 'missing token')
+
     def test_none_without_marker(self):
         self.assertIsNone(m.blocked_reason('all good, ORACLE_REVIEW_OUTCOME: approve'))
 
@@ -150,8 +155,8 @@ class UnchangedConditions(BlockedTaskBase):
             m.json_atomic(w.cycle_state, {'kind': 'issue', 'number': 11, 'url': self.board[0]['url'],
                                           'phase': 'code', 'started': time.time()})
             w._cycle('issue', 11, self.board[0]['url'], None)
-        later = time.time() + w.interval + 5
-        with patch.object(w, 'run_wrapper') as run, patch.object(m.time, 'time', return_value=later):
+        later = time.time()
+        with patch.object(w, 'run_wrapper') as run:
             for _ in range(3):
                 # Re-evaluate every interval, but the conditions are unchanged: no paid work.
                 later += w.interval + 5
@@ -210,12 +215,14 @@ class ChangedConditions(BlockedTaskBase):
         self.base['sha'] = NEW_SHA
         with patch.object(m.time, 'time', return_value=time.time() + w.interval + 5):
             w.recheck_blockers()
-        restored = w.restore_parked('issue', 11)
+        restored = w.restore_parked('issue', 11, self.board[0]['url'])
         self.assertEqual((restored['kind'], restored['number'], restored['url']),
                          ('issue', 11, self.board[0]['url']))
         self.assertEqual(restored['phase'], 'code')
         self.assertIn('conditions changed', restored['review_feedback'])
-        self.assertNotIn('parked', w.retry_map()['issue:11'])
+        # Pure read: nothing is saved or dropped until the caller does it.
+        self.assertIn('parked', w.retry_map()['issue:11'])
+        self.assertFalse(w.cycle_state.exists())
 
 
 class UnsafeCheckout(BlockedTaskBase):
@@ -332,6 +339,174 @@ class ReleaseGateUnchanged(BlockedTaskBase):
         prompt = m.work_prompt('org/repo', 'issue', 11, 'https://github.com/org/repo/issues/11',
                                project_owner='org', project_number=2)
         self.assertIn('skip a requested feature release approval', prompt)
+
+
+class RecheckFailureIsolated(BlockedTaskBase):
+    """B1: one failing GitHub read must not stall unrelated active work."""
+
+    def park(self):
+        w = self.worker
+        self.pr = draft_pr()
+        m.json_atomic(w.cycle_state, {'kind': 'issue', 'number': 11, 'url': self.board[0]['url'],
+                                      'phase': 'code', 'started': time.time()})
+        with patch.object(w, 'run_wrapper', return_value=(0, BLOCKED_OUT)):
+            w._cycle('issue', 11, self.board[0]['url'], None)
+
+    def test_failing_github_read_keeps_wait_and_ci_task_still_runs(self):
+        w = self.worker
+        self.park()
+        # The parked Issue's blockers endpoint now fails (for example a deleted Issue).
+        def broken(repo, n):
+            raise m.ControllerError('blocked_by endpoint 404')
+        # An independent task in the ci phase on a non-parked Issue must still be reached.
+        w.save_checkpoint({'kind': 'issue', 'number': 12, 'url': issue(12)['url'], 'phase': 'ci',
+                           'pr_number': 33, 'started': time.time()})
+        self.pr = None
+        with patch.object(m, 'blockers_of', side_effect=broken), \
+             patch.object(m.time, 'time', return_value=time.time() + w.interval + 5), \
+             patch.object(w, 'related_pr', side_effect=lambda kind, n, cp: draft_pr(33, draft=False) if n == 12 else None), \
+             patch.object(m, 'pr_ci_state', return_value='pending') as ci, \
+             patch.object(w, 'review_gate', return_value=False), \
+             patch.object(w, 'checkout_state', return_value=('main', False)):
+            w.recheck_blockers()  # must not raise
+            self.assertIn('blocked', w.retry_map()['issue:11'])
+            self.assertNotEqual(w.retry_map()['issue:11']['until'], 0)
+            w._cycle('issue', 12, issue(12)['url'], None)
+        ci.assert_called_once()
+
+    def test_release_approval_still_reaches_publish_despite_failed_recheck(self):
+        w = self.worker
+        self.park()
+        m.json_atomic(w.cycle_state, {'kind': 'issue', 'number': 12, 'url': issue(12)['url'],
+                                      'phase': 'release-approval', 'release_tag': 'v2.0.0',
+                                      'release_sha': SHA, 'started': time.time()})
+        with patch.object(m, 'blockers_of', side_effect=m.ControllerError('boom')), \
+             patch.object(m.time, 'time', return_value=time.time() + w.interval + 5), \
+             patch.object(w, 'publish_release_cycle') as publish, patch.object(w, 'run_wrapper') as run:
+            w.recheck_blockers()
+            w.one_iteration()
+        publish.assert_called_once()
+        run.assert_not_called()
+
+
+class RecordFailureNoRerun(BlockedTaskBase):
+    """N1: a GitHub failure while recording the blocker must not cause an agent rerun."""
+
+    def test_github_error_during_record_produces_no_agent_rerun(self):
+        w = self.worker
+        self.pr = draft_pr()
+        m.json_atomic(w.cycle_state, {'kind': 'issue', 'number': 11, 'url': self.board[0]['url'],
+                                      'phase': 'code', 'started': time.time()})
+        with patch.object(w, 'run_wrapper', return_value=(0, BLOCKED_OUT)), \
+             patch.object(m, 'blockers_of', side_effect=m.ControllerError('network down')):
+            w._cycle('issue', 11, self.board[0]['url'], None)
+        entry = w.retry_map()['issue:11']
+        self.assertIn('blocked', entry)
+        self.assertIsNone(entry['blocked']['signature'])
+        self.assertGreater(entry['until'], time.time() + m.BLOCKED_RECHECK_SECONDS - 120)
+        with patch.object(w, 'run_wrapper') as run:
+            self.iterate([issue(11)])
+        run.assert_not_called()
+
+    def test_missing_baseline_is_stored_not_treated_as_change(self):
+        w = self.worker
+        self.pr = draft_pr()
+        m.json_atomic(w.cycle_state, {'kind': 'issue', 'number': 11, 'url': self.board[0]['url'],
+                                      'phase': 'code', 'started': time.time()})
+        with patch.object(w, 'run_wrapper', return_value=(0, BLOCKED_OUT)), \
+             patch.object(m, 'blockers_of', side_effect=m.ControllerError('network down')):
+            w._cycle('issue', 11, self.board[0]['url'], None)
+        with patch.object(m.time, 'time', return_value=time.time() + w.interval + 5):
+            w.recheck_blockers()
+        entry = w.retry_map()['issue:11']
+        self.assertIsNotNone(entry['blocked']['signature'])
+        self.assertIn('blocked', entry)
+        self.assertNotEqual(entry['until'], 0)
+
+
+class RestoreCrashAndMaintenance(BlockedTaskBase):
+    """N2/N3/N7: crash between save and drop, stale maintenance tag, bootstrap retention."""
+
+    def park(self):
+        w = self.worker
+        self.pr = draft_pr()
+        m.json_atomic(w.cycle_state, {'kind': 'issue', 'number': 11, 'url': self.board[0]['url'],
+                                      'phase': 'code', 'started': time.time()})
+        with patch.object(w, 'run_wrapper', return_value=(0, BLOCKED_OUT)):
+            w._cycle('issue', 11, self.board[0]['url'], None)
+
+    def test_crash_after_checkpoint_save_before_drop_does_not_duplicate_work(self):
+        w = self.worker
+        self.park()
+        self.base['sha'] = NEW_SHA
+        with patch.object(m.time, 'time', return_value=time.time() + w.interval + 5):
+            w.recheck_blockers()
+        # Simulate the crash: the checkpoint is persisted, the drop of `parked` fails.
+        with patch.object(w, 'drop_parked', side_effect=OSError('crash')):
+            with self.assertRaises(OSError):
+                w._cycle('issue', 11, self.board[0]['url'], None)
+        self.assertEqual(m.json_read(w.cycle_state)['number'], 11)
+        self.assertIn('parked', w.retry_map()['issue:11'])
+        # After restart the checkpoint is the single source of truth: one coding run, no duplicate.
+        with patch.object(w, 'run_wrapper', return_value=(0, 'done, PR ready')) as run:
+            self.pr = draft_pr(draft=False)
+            w._cycle('issue', 11, self.board[0]['url'], None)
+        run.assert_called_once()
+
+    def test_stale_maintenance_tag_is_not_resumed(self):
+        w = self.worker
+        m.json_atomic(w.retries_file, {'maintenance:0': {'failures': 1, 'until': 0, 'reason': 'blocked: x',
+                                                          'blocked': {'signature': 's', 'reason': 'x',
+                                                                      'since': 0, 'checked_at': 0},
+                                                          'parked': {'kind': 'maintenance', 'number': 0,
+                                                                     'url': 'v1.0.0', 'release_tag': 'v1.0.0',
+                                                                     'phase': 'code', 'started': 0}}})
+        self.assertIsNone(w.restore_parked('maintenance', 0, 'v1.1.0'))
+        restored = w.restore_parked('maintenance', 0, 'v1.0.0')
+        self.assertEqual(restored['release_tag'], 'v1.0.0')
+
+    def test_bootstrap_task_with_marker_is_retained_not_parked(self):
+        w = self.worker
+        w.bootstrap_issue = 11
+        self.pr = draft_pr()
+        m.json_atomic(w.cycle_state, {'kind': 'issue', 'number': 11, 'url': self.board[0]['url'],
+                                      'phase': 'code', 'started': time.time()})
+        with patch.object(w, 'bootstrap_is_complete', return_value=False), \
+             patch.object(w, 'run_wrapper', return_value=(0, BLOCKED_OUT)):
+            w._cycle('issue', 11, self.board[0]['url'], None)
+        self.assertTrue(w.cycle_state.exists())
+        self.assertNotIn('parked', w.retry_map()['issue:11'])
+
+    def test_renovate_park_and_restore_through_one_iteration(self):
+        w = self.worker
+        pr = {'number': 40, 'html_url': 'https://github.com/org/repo/pull/40', 'state': 'open',
+              'draft': True, 'merged_at': None, 'head': {'sha': SHA}, 'base': {'ref': 'main'},
+              'user': {'login': 'renovate[bot]'}}
+        renovate = {'number': 40, 'state': 'open', 'draft': True, 'merged_at': None,
+                    'head': {'sha': SHA}, 'base': {'ref': 'main'}}
+        m.json_atomic(w.cycle_state, {'kind': 'renovate', 'number': 40, 'url': pr['html_url'],
+                                      'phase': 'code', 'started': time.time()})
+        with patch.object(m, 'renovate_prs', return_value=[pr]), \
+             patch.object(w, 'related_pr', side_effect=lambda *a: dict(renovate)), \
+             patch.object(m, 'is_renovate', return_value=True), \
+             patch.object(w, 'run_wrapper', return_value=(0, BLOCKED_OUT)):
+            w._cycle('renovate', 40, pr['html_url'], None)
+        self.assertFalse(w.cycle_state.exists())
+        self.assertIn('parked', w.retry_map()['renovate:40'])
+        # Changed base: the next iteration restores the parked Renovate checkpoint and runs the agent once.
+        self.base['sha'] = NEW_SHA
+        calls = []
+        def fake_run(prompt, kind, number, **kw):
+            calls.append((kind, number))
+            return (0, 'done, ready')
+        with patch.object(m, 'renovate_prs', return_value=[pr]), \
+             patch.object(w, 'related_pr', side_effect=lambda *a: dict(renovate)), \
+             patch.object(m, 'is_renovate', return_value=True), \
+             patch.object(w, 'run_wrapper', side_effect=fake_run), \
+             patch.object(m.time, 'time', return_value=time.time() + w.interval + 5):
+            w.recheck_blockers()
+            w.one_iteration()
+        self.assertEqual(calls, [('renovate', 40)])
 
 
 class PromptContract(unittest.TestCase):

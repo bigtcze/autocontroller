@@ -853,16 +853,21 @@ class ProjectWorker:
         if key in val:
             del val[key];json_atomic(self.retries_file,val)
 
-    def blocker_conditions(self, kind: str, number: int, checkpoint: dict) -> str:
-        """GitHub-only snapshot of the objective conditions of a blocked task. No AI, no comments.
-
-        Comments are deliberately excluded: outsider comments must never wake paid work.
-        Malformed responses raise, so the worker backs off (fail closed).
-        """
+    def base_head(self) -> str:
         branch=gh_json("api",f"repos/{self.repo}/branches/{self.base_branch}")
         head=branch.get("commit",{}).get("sha") if isinstance(branch,dict) else None
         if not re.fullmatch(r"[a-fA-F0-9]{40}",str(head or "")):
             raise ControllerError(f"Cannot read base branch head of {self.repo}")
+        return head
+
+    def blocker_conditions(self, kind: str, number: int, checkpoint: dict, base: str | None = None) -> str:
+        """GitHub-only snapshot of the objective conditions of a blocked task. No AI, no comments.
+
+        Comments are deliberately excluded: outsider comments must never wake paid work.
+        Malformed responses raise, so the worker backs off (fail closed). `base` lets a recheck
+        pass fetch the base head once for all blocked tasks.
+        """
+        head=base if base is not None else self.base_head()
         pr=self.related_pr(kind,number,checkpoint)
         facts={"base":head,
                "pr":None if pr is None else [pr.get("number"),(pr.get("head") or {}).get("sha"),
@@ -872,7 +877,10 @@ class ProjectWorker:
             if not isinstance(issue,dict) or issue.get("number")!=number:
                 raise ControllerError(f"Invalid Issue response for {self.repo}#{number}")
             facts["issue"]=issue_content_digest(issue)
-            facts["blockers"]=sorted((b.get("number"),str(b.get("state") or "")) for b in blockers_of(self.repo,number))
+            blockers=blockers_of(self.repo,number)
+            if not all(isinstance(b,dict) for b in blockers):
+                raise ControllerError(f"Malformed blocker list for {self.repo}#{number}")
+            facts["blockers"]=sorted((b.get("number"),str(b.get("state") or "")) for b in blockers)
         return sha256_json(facts)
 
     def record_blocker(self, kind: str, number: int, checkpoint: dict, reason: str):
@@ -884,24 +892,43 @@ class ProjectWorker:
         key=f"{kind}:{number}"
         reason=reason[:400]
         now=time.time()
-        signature=self.blocker_conditions(kind,number,checkpoint)
         val=self.retry_map()
         failures=min(8,int((val.get(key) or {}).get("failures",0))+1)
+        # The wait is recorded BEFORE any GitHub read: a failed read cannot cause a paid rerun.
+        # signature None means "no baseline yet"; recheck_blockers stores the first snapshot without waking.
         entry={"failures":failures,"until":now+BLOCKED_RECHECK_SECONDS,"reason":"blocked: "+reason,
-               "blocked":{"signature":signature,"reason":reason,"since":now,"checked_at":now}}
+               "blocked":{"signature":None,"reason":reason,"since":now,"checked_at":now}}
         parkable=(kind in ("issue","renovate","maintenance") and checkpoint.get("phase")=="code"
                   and not checkpoint.get("repairing") and not self.is_bootstrap(kind,number)
                   and not self.pending.exists() and self.checkout_neutral())
+        snapshot_checkpoint=checkpoint
         if parkable:
             parked={k:v for k,v in checkpoint.items() if k not in ("ready_sha","review_evidence","retry_same_task")}
             parked["phase"]="code"
             entry["parked"]=parked
+            snapshot_checkpoint=parked
         val[key]=entry
         json_atomic(self.retries_file,val)
         if parkable:
             self.cycle_state.unlink(missing_ok=True)
         state="parked (checkout neutral; independent work may run)" if parkable else "retained (checkpoint kept)"
         self.notice(f"blocked:{key}",f"{key} blocked by an objective prerequisite, {state}: {reason[:160]}",warning=True)
+        try:
+            entry["blocked"]["signature"]=self.blocker_conditions(kind,number,snapshot_checkpoint)
+        except ControllerError as exc:
+            self.notice(f"blocked-baseline:{key}",f"{key}: blocker baseline unavailable, will record it on recheck ({str(exc)[:160]})")
+            return
+        val=self.retry_map()
+        if key in val:
+            val[key]["blocked"]=entry["blocked"]
+            json_atomic(self.retries_file,val)
+
+    def drop_parked(self, key: str):
+        """Remove the parked copy AFTER its checkpoint was persisted (a crash in between re-restores it)."""
+        val=self.retry_map()
+        if isinstance(val.get(key),dict) and "parked" in val[key]:
+            val[key].pop("parked")
+            json_atomic(self.retries_file,val)
 
     def quota_until(self)->float:
         with self.quota_lock:
@@ -1175,7 +1202,7 @@ class ProjectWorker:
         self.selector_skip.unlink(missing_ok=True)
         self.clear_retry(key)
         # Persist the ownership transition BEFORE starting any new coding call.
-        issue_checkpoint=self.restore_parked("issue",chosen) or {"kind":"issue","number":chosen,"url":selected["url"],
+        issue_checkpoint=self.restore_parked("issue",chosen,selected["url"]) or {"kind":"issue","number":chosen,"url":selected["url"],
                           "phase":"code","started":time.time()}
         tag=releases.release_issue_tag(selected.get("title",""))
         if tag:
@@ -1187,6 +1214,7 @@ class ProjectWorker:
         if selected["status"].lower() not in ("in progress","review"):
             self.project.set_status(selected,"In Progress")
         self.save_checkpoint(issue_checkpoint)
+        self.drop_parked(f"issue:{chosen}")
         self.notice("triage-selected",f"OMO selected Issue #{chosen}: {selected.get('title','')[:110]}",warning=False)
 
     def clear_verified_unstarted_marker(self) -> bool:
@@ -1771,6 +1799,7 @@ class ProjectWorker:
         cycle=json_read(self.cycle_state,None) or {}
         now=time.time()
         changed=False
+        base=None
         for key,entry in list(retries.items()):
             blocked=entry.get("blocked") if isinstance(entry,dict) else None
             if not isinstance(blocked,dict) or float(entry.get("until",0))<=now:
@@ -1782,7 +1811,21 @@ class ProjectWorker:
                 continue
             number=int(raw)
             checkpoint=entry.get("parked") or (cycle if (cycle.get("kind"),cycle.get("number"))==(kind,number) else {})
-            if self.blocker_conditions(kind,number,checkpoint)==blocked.get("signature"):
+            try:
+                # One base-head read per recheck pass, shared by every blocked task.
+                if base is None:
+                    base=self.base_head()
+                current=self.blocker_conditions(kind,number,checkpoint,base=base)
+            except ControllerError as exc:
+                # Fail closed for THIS task only: the wait stays, unrelated work keeps running.
+                self.notice(f"blocked-recheck:{key}",f"{key}: blocker recheck failed, keeping the wait ({str(exc)[:160]})")
+                continue
+            if blocked.get("signature") is None:
+                # Baseline never recorded: store it, do not treat it as a change.
+                blocked.update(signature=current,checked_at=now)
+                changed=True
+                continue
+            if current==blocked.get("signature"):
                 blocked["checked_at"]=now
                 changed=True
                 continue
@@ -1793,22 +1836,25 @@ class ProjectWorker:
         if changed:
             json_atomic(self.retries_file,retries)
 
-    def restore_parked(self, kind: str, number: int) -> dict | None:
-        """Resume a parked task with its exact linkage; the restored checkpoint replaces a fresh one."""
+    def restore_parked(self, kind: str, number: int, url: str) -> dict | None:
+        """The parked checkpoint to resume with its exact linkage, or None for a fresh task.
+
+        Pure read: the caller saves the returned checkpoint and then calls drop_parked, so a crash
+        in between keeps the parked copy for another restore (no duplicate work).
+        """
         key=f"{kind}:{number}"
-        retries=self.retry_map()
-        entry=retries.get(key)
+        entry=self.retry_map().get(key)
         if not isinstance(entry,dict) or not isinstance(entry.get("parked"),dict):
             return None
-        restored=dict(entry["parked"])
+        parked=entry["parked"]
+        # A maintenance task's tag is its URL slot; a stale tag must never be resumed.
+        if kind=="maintenance" and parked.get("release_tag")!=url:
+            return None
+        restored=dict(parked)
         restored.update(phase="code",review_feedback=(
             "Objective blocker conditions changed (or daily recheck): re-evaluate the recorded blocker "
             f"{str((entry.get('blocked') or {}).get('reason',''))[:300]}; resume the same PR; if still blocked, "
             "report it again with the final AUTOCONTROLLER_BLOCKED: <reason> line."))
-        # Persist the checkpoint first: a crash in between keeps the parked copy for another restore.
-        self.save_checkpoint(restored)
-        entry.pop("parked",None)
-        json_atomic(self.retries_file,retries)
         return restored
 
     def _cycle(self, kind: str, number: int, url: str, item: dict | None):
@@ -1818,7 +1864,11 @@ class ProjectWorker:
         if checkpoint and (checkpoint.get("kind"),checkpoint.get("number")) != (kind,number):
             raise ControllerError(f"{self.name}: cannot start unrelated task with checkpoint present")
         if not checkpoint:
-            checkpoint=self.restore_parked(kind,number)
+            restored=self.restore_parked(kind,number,url)
+            if restored:
+                self.save_checkpoint(restored)
+                self.drop_parked(key)
+                checkpoint=restored
         if not checkpoint:
             checkpoint={"kind":kind,"number":number,"url":url,"phase":"code",
                         "started":time.time()}
