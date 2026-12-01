@@ -27,15 +27,14 @@ authorization.
   - No partial releases, such as source code without verified artifacts.
 - The initial release and every feature release additionally require:
   - Recorded real evidence for that candidate: regression, integration and
-    disposable systemd VM tests on every supported distribution, and live
-    sandbox acceptance of the GitHub, OpenCode/OMO lifecycle and Engram
-    learning and recovery paths.
+    disposable systemd VM tests on every supported distribution (amd64), tied to
+    the exact candidate by a successful `vm-lifecycle.yml` run.
   - Owner approval of the exact tag and SHA, per the feature-release bullet
     above (the initial release is always a feature release; see
     `release_policy.is_feature_release`).
-- Deterministic fixtures and simulations never substitute for required live
-  acceptance. When live prerequisites (sandbox credentials, VMs) are
-  unavailable, that is a release blocker, never a waived test.
+- Deterministic fixtures and simulations never substitute for the VM evidence.
+  When VM prerequisites are unavailable, that is a release blocker, never a
+  waived test. Real GitHub and AI live behaviour is not a release gate.
 - Release-specific scope, checklists and readiness status are tracked in GitHub
   Issues, not in this file.
 
@@ -61,6 +60,5 @@ authorization.
 Still required, and still release blockers:
 
 - Owner approval of the exact tag and SHA for feature releases. The controller enforces this.
-- Live evidence content (sandbox acceptance reports) is recorded by the owner. Automation validates only its structure and the report hashes, not the reports themselves.
+- The VM evidence for the exact candidate. Automation validates the schema 2 record and the VM run through the API.
 - None of the release workflow, the container builds, or `update` against a published GitHub release has run on GitHub yet.
-- Live acceptance is still a release blocker. Simulated results never substitute for it.

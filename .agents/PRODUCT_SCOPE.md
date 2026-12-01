@@ -45,8 +45,9 @@ is explicit; see `.agents/SECURITY.md`), bypassing protections.
 
 ## Explicit unknowns / not yet available
 
-- Live acceptance on fresh VMs and real GitHub/OpenCode services
-  (`docs/VALIDATION.md`) has not been performed.
+- Fresh-VM onboarding with real GitHub authentication and real OpenCode services is
+  not verified by automated checks (`docs/VALIDATION.md`). The disposable-VM suite
+  performs fresh-VM installs, but live GitHub and OpenCode behaviour is not a release gate.
 - Managed `update` and `rollback` have not run against a real release, because no
   public release exists yet. Their GitHub download and digest checks are simulated.
 - The controller never updates itself; this is by design, not a gap.
@@ -69,4 +70,4 @@ is explicit; see `.agents/SECURITY.md`), bypassing protections.
   `autonomy-controller.py`); the config keys `update_repository` and
   `release.blocker_label`; the archive layout `autocontroller-<tag>/` with its
   `VERSION` and `MANIFEST.sha256` files; the `release-blocker` label; and
-  `docs/releases/<tag>.evidence.json` schema 1.
+  `docs/releases/<tag>.evidence.json` schema 2.

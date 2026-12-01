@@ -1,13 +1,28 @@
-# Reusable regression gate. Called by required.yml (PR/main) and release.yml
-# (before publication). Holds no secrets and needs only read access.
+# Reusable regression gate. Called by required.yml (PR/main, full: false) and
+# release.yml qualify (full: true). Holds no secrets and needs only read access.
+#
+# Every run: syntax, and `mise run ci` (syntax, lint and the single full hermetic
+# suite on the runner). Each distro container runs a lightweight compatibility
+# smoke (imports, runtime and CLI/config checks), not the full suite.
+# With `full: true` (release qualification only) each distro container runs the
+# full offline suite instead, as an unprivileged user.
 #
 # Clean distribution containers prove OS/Python compatibility only. They do NOT
-# prove systemd, lingering, APT installation of the controller, reboot survival
-# or live GitHub/OpenCode behaviour; those are covered by the live acceptance in
-# docs/VALIDATION.md.
+# prove systemd, lingering, APT installation of the controller or reboot survival.
+# Those are release-gated through the scheduled VM lifecycle evidence (a successful
+# VM-suite run on the exact candidate, see .agents/RELEASE_QUALITY.md).
+# Live GitHub and OpenCode behaviour is not verified and is not a release gate
+# (see docs/VALIDATION.md).
 name: regression
 on:
   workflow_call:
+    inputs:
+      full:
+        description: >-
+          Run the full offline suite in every distro container (release qualification).
+          When false, each distro container runs only the compatibility smoke.
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -60,8 +75,12 @@ jobs:
         run: |
           python3 --version
           cat /etc/os-release
-      - name: Offline regression suite as unprivileged user
+      - name: Full offline regression suite as unprivileged user (release qualification)
+        if: inputs.full
         run: runuser -u tester -- bash /src/scripts/offline-tests.sh
+      - name: Compatibility smoke as unprivileged user (PR and main)
+        if: ${{ !inputs.full }}
+        run: runuser -u tester -- bash /src/scripts/compat-smoke.sh
 
   mise:
     name: mise ci

@@ -5,7 +5,7 @@ settled by the wrapper with no recovery turn. The controller then releases the m
 own phase evidence is complete. Every other case keeps the existing same-root reconciliation.
 
 Simulated only: the fake OpenCode store and its message/time fields (tests/e2e_opencode.py). Live
-OpenCode V2 completion semantics are not verified here (issue #22).
+OpenCode V2 completion semantics are not verified here (not verified live).
 """
 import json
 

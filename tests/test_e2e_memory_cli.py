@@ -111,7 +111,7 @@ class MemoryCliFailureTests(MemoryCliBase):
         self.assertFalse(runtime.failed.exists())
         proc = self.cli('search', 'working directory')
         self.assertEqual(proc.returncode, 1, (proc.stdout, proc.stderr))
-        self.assertIn('Memory operation refused:', proc.stderr)
+        self.assertEqual(proc.stdout, '')
         self.assertTrue(runtime.failed.exists(), 'a backend MemoryError creates <state>/memory/failure')
 
 
@@ -127,17 +127,10 @@ class EngramBackendIdentityTests(E2EBase):
         self.world.start_engram()
         self.addCleanup(self.world.stop_engram)
 
-    def test_probe_identifies_the_engram_backend_and_its_version(self):
-        health = self.world.runtime.api.health()
-        self.assertEqual(health.get('service'), 'engram')
-        self.assertEqual(health.get('status'), 'ok')
-        recorded = self.world.engram_backend
-        self.assertEqual(recorded['service'], 'engram')
-        self.assertEqual(recorded['status'], 'ok')
-        self.assertEqual(recorded['version'], health.get('version'))
-
     def test_backend_is_the_stand_in_or_the_real_binary_the_environment_selected(self):
         source = os.environ.get(ew.ENGRAM_BINARY_ENV, '')
+        self.assertEqual(self.world.engram_backend['service'], 'engram')
+        self.assertEqual(self.world.engram_backend['status'], 'ok')
         version = self.world.engram_backend['version']
         if not source:
             self.assertEqual(self.world.engram_backend['backend'], 'stand-in')

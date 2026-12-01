@@ -170,14 +170,12 @@ def next_patch_tag(previous_tag: str) -> str:
 
 
 RELEASE_BLOCKER_LABEL = 'release-blocker'
-LIVE_ACCEPTANCE = ('github', 'opencode_omo', 'engram')
 VM_LIFECYCLE_WORKFLOW = '.github/workflows/vm-lifecycle.yml'
 VM_JOBS = ('vm (debian-12)', 'vm (debian-13)', 'vm (ubuntu-24.04)', 'vm (ubuntu-26.04)')
 EVIDENCE_PATH = 'docs/releases/{tag}.evidence.json'
 RELEASE_DOCS_PREFIX = 'docs/releases/'
 # Lowercase only: evidence hex is compared as written, so an uppercase digest would not match its source.
 HEX40 = re.compile(r'[0-9a-f]{40}')
-HEX64 = re.compile(r'[0-9a-f]{64}')
 
 
 def open_release_blockers(repo: str, pages: Callable, label: str = RELEASE_BLOCKER_LABEL) -> list[dict]:
@@ -197,23 +195,20 @@ def open_release_blockers(repo: str, pages: Callable, label: str = RELEASE_BLOCK
             and str(x.get('state') or '').lower() == 'open']
 
 
-def _iso_date(value: Any) -> bool:
-    try:
-        datetime.strptime(str(value), '%Y-%m-%d')
-        return True
-    except ValueError:
-        return False
-
-
 def validate_evidence(doc: Any, tag: str) -> list[str]:
-    """Schema 1 evidence record for one feature release. Returns errors; empty means valid."""
+    """Schema 2 evidence for one feature release: structure only. Returns errors; empty means valid.
+
+    Exactly `schema`, `tag`, `candidate_sha` and `vm_lifecycle_run`. Schema 1 records, and any record
+    with `live_acceptance`, are rejected. The check does not read VM results: `qualify_release` verifies
+    the referenced vm-lifecycle run through the API.
+    """
     if not isinstance(doc, dict):
         return ['evidence is not a JSON object']
     errors = []
-    if set(doc) != {'schema', 'tag', 'candidate_sha', 'vm_lifecycle_run', 'live_acceptance'}:
+    if set(doc) != {'schema', 'tag', 'candidate_sha', 'vm_lifecycle_run'}:
         errors.append('evidence has missing or unexpected top-level keys')
-    if doc.get('schema') != 1:
-        errors.append('evidence schema must be 1')
+    if doc.get('schema') != 2:
+        errors.append('evidence schema must be 2')
     if doc.get('tag') != tag:
         errors.append(f'evidence tag must be {tag}')
     if not HEX40.fullmatch(str(doc.get('candidate_sha') or '')):
@@ -221,24 +216,6 @@ def validate_evidence(doc: Any, tag: str) -> list[str]:
     run = doc.get('vm_lifecycle_run')
     if not isinstance(run, int) or isinstance(run, bool) or run <= 0:
         errors.append('evidence vm_lifecycle_run must be a positive GitHub Actions run id')
-    live = doc.get('live_acceptance')
-    if not isinstance(live, dict) or set(live) != set(LIVE_ACCEPTANCE):
-        errors.append('evidence live_acceptance must contain exactly github, opencode_omo and engram')
-        return errors
-    for name in LIVE_ACCEPTANCE:
-        entry = live.get(name)
-        if not isinstance(entry, dict):
-            errors.append(f'live_acceptance.{name} must be an object')
-            continue
-        if entry.get('result') != 'passed':
-            errors.append(f'live_acceptance.{name}.result must be "passed"')
-        if not HEX64.fullmatch(str(entry.get('report_sha256') or '')):
-            errors.append(f'live_acceptance.{name}.report_sha256 must be 64 hex characters')
-        if not _iso_date(entry.get('date')):
-            errors.append(f'live_acceptance.{name}.date must be an ISO date (YYYY-MM-DD)')
-        summary = entry.get('summary')
-        if not isinstance(summary, str) or not summary.strip() or len(summary) > 500:
-            errors.append(f'live_acceptance.{name}.summary must be 1-500 characters')
     return errors
 
 

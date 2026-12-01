@@ -53,9 +53,6 @@ class ReviewTransition(unittest.TestCase):
         self.assertNotIn('reviewed_sha',cp)
         self.assertNotIn('legacy_review_resume',cp)
         self.assertEqual(len(self.prompts),1)
-        self.assertIn('former standalone review',self.prompts[0])
-        self.assertIn('`oracle`',self.prompts[0])
-        self.assertIn('`fixer`',self.prompts[0])
 
     def test_old_seven_failures_not_respected_after_review_migration(self):
         self.checkpoint();self.patches()

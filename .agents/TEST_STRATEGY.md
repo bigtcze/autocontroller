@@ -30,11 +30,13 @@ Git config, removes GitHub/provider tokens, and puts failing shims for `gh`,
   `config.example.json` globals matching the controller's defaults, CI/release
   images digest-pinned with a Renovate docker manager, and `mise.toml` pinning
   ruff with `ci` running lint, and absence of personal paths/tokens.
-- **CI matrix**: `.github/workflows/regression.yml` runs syntax checks, the
-  suite as an unprivileged user in clean `debian:12`, `debian:13`,
-  `ubuntu:24.04`, `ubuntu:26.04` containers (digest-pinned; Renovate maintains
-  the digests), and `mise run ci`. Containers
-  prove OS/Python compatibility of the code and tests only; they are **not** a
+- **CI matrix**: `.github/workflows/regression.yml` runs syntax checks and
+  `mise run ci` (the one full hermetic suite on every PR and `main` push). Each
+  of `debian:12`, `debian:13`, `ubuntu:24.04`, `ubuntu:26.04` containers
+  (digest-pinned; Renovate maintains the digests) runs the lightweight
+  compatibility smoke `scripts/compat-smoke.sh` as an unprivileged user. Release
+  qualification sets `full: true` and runs the full suite in all four containers.
+  Containers prove OS/Python compatibility only; they are **not** a
   systemd/VM installation test.
 
 ## Rules
@@ -44,8 +46,8 @@ Git config, removes GitHub/provider tokens, and puts failing shims for `gh`,
   internals or test scaffolding. Test infrastructure itself only where a
   concrete failure could invalidate important evidence or isolation. Prefer
   existing fixtures and standard tools over bespoke testing frameworks.
-- Preserve meaningful unit, regression, negative, integration and real
-  acceptance coverage. Consolidate redundant or brittle tests only under
+- Preserve meaningful unit, regression, negative, integration and
+  end-to-end coverage. Consolidate redundant or brittle tests only under
   the authorization described in GUARDRAILS.md; explain retained coverage
   and run the existing required checks. Do not optimize for test count.
 - Deterministic, isolated fixtures; no network, paid services, real GitHub,
@@ -57,10 +59,9 @@ Git config, removes GitHub/provider tokens, and puts failing shims for `gh`,
   failures. Full suite green is required for acceptance.
 - Scope: the rules above govern the regression suite wherever it runs. The
   scheduled VM suite (`vm-lifecycle.yml`) uses real packages and network but no
-  secrets (see `docs/VM_TESTING.md`). Release live acceptance (see
-  `.agents/RELEASE_QUALITY.md`) is a separate, explicitly invoked path with
-  isolated nonproduction sandbox credentials and repositories and bounded AI
-  spend. It never runs in PR jobs or with privileged secrets.
+  secrets (see `docs/VM_TESTING.md`). Release qualification (see
+  `.agents/RELEASE_QUALITY.md`) uses the regression and VM suites only. No live
+  GitHub or AI run is required, and none runs in PR jobs or with privileged secrets.
 
 ## Inherited gaps (not covered by automation)
 

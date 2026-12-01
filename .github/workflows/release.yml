@@ -2,7 +2,8 @@
 # agents never create tags or releases.
 #
 # Jobs, in order:
-#   qualify    regression matrix (reusable regression.yml; its jobs carry timeouts)
+#   qualify    regression (reusable regression.yml with full: true: the full offline
+#              suite in all four distro containers; its jobs carry timeouts)
 #   candidate  SemVer + main ancestry, then release_artifacts.py qualify (read-only)
 #   artifacts  reproducible archive built in four distribution containers (read-only)
 #   publish    the only job with contents: write. Rebuilds, compares the SHA256 with
@@ -21,6 +22,8 @@ jobs:
   qualify:
     name: qualify
     uses: ./.github/workflows/regression.yml
+    with:
+      full: true
   candidate:
     name: candidate
     runs-on: ubuntu-26.04

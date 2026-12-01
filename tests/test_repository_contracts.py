@@ -160,6 +160,47 @@ def disables_persisted_credentials(block):
     return False
 
 
+def workflow_jobs(text):
+    """Job keys under `jobs:` (two-space indent)."""
+    return re.findall(r'(?m)^  ([A-Za-z0-9_-]+):\n(?=    )', text.split('\njobs:\n', 1)[1])
+
+
+def is_reusable_call(block):
+    """True for a job that calls a reusable workflow; its timeouts live on the called jobs."""
+    return bool(re.search(r'(?m)^    uses: \./\.github/workflows/', block))
+
+
+def needs_of(block):
+    match = re.search(r'(?m)^    needs: \[([^\]]*)\]', block)
+    return {name.strip() for name in match.group(1).split(',')} if match else set()
+
+
+def top_level_permissions(text):
+    """Scopes under the top-level `permissions:` key, stripped; None when absent."""
+    match = re.search(r'(?m)^permissions:\n((?:  \S.*\n?)+)', text)
+    return {line.strip() for line in match.group(1).splitlines()} if match else None
+
+
+RUN_KEY = re.compile(r'^\s*(?:-\s+)?run:')
+
+
+def run_bodies(text):
+    """The value of every `run:` key: the inline value plus the block scalar that follows it."""
+    lines = text.splitlines()
+    bodies = []
+    for i, line in enumerate(lines):
+        if not RUN_KEY.match(line):
+            continue
+        key = line.index('run:')
+        body = [line[key + len('run:'):]]
+        for nxt in lines[i + 1:]:
+            if nxt.strip() and _indent(nxt) <= key:
+                break
+            body.append(nxt)
+        bodies.append('\n'.join(body))
+    return bodies
+
+
 class RepositoryContractTests(unittest.TestCase):
     def test_bootstrap_contract_is_satisfied_by_this_repository(self):
         paths = {relative(p) for p in tracked_like_files()}
@@ -175,21 +216,60 @@ class RepositoryContractTests(unittest.TestCase):
             with self.subTest(workflow=path.name):
                 self.assertNotIn('pull_request_target', path.read_text(encoding='utf-8'))
 
-    def test_required_and_regression_workflows_have_no_secrets(self):
-        for name in ('required.yml', 'regression.yml'):
-            with self.subTest(workflow=name):
-                self.assertNotIn('secrets.', workflow_text(name))
+    def test_no_workflow_uses_secrets(self):
+        for path in sorted(WORKFLOWS.glob('*.yml')):
+            with self.subTest(workflow=path.name):
+                self.assertNotIn('secrets.', path.read_text(encoding='utf-8'))
 
     def test_required_workflow_contract(self):
         text = workflow_text('required.yml')
-        self.assertRegex(text, r'(?m)^name: required$')
-        self.assertIn('pull_request:', text)
-        self.assertRegex(text, r'push:\s*\n\s*branches: \[main\]')
+        on_block = re.search(r'(?ms)^on:\n(.*?)(?=^\S)', text)
+        self.assertIsNotNone(on_block, 'required.yml has no top-level on: block')
+        self.assertRegex(on_block.group(1), r'(?m)^  pull_request:$')
+        self.assertRegex(on_block.group(1), r'(?m)^  push:\n    branches: \[main\]$')
         block = job_block(text, 'required')
         self.assertIsNotNone(block, 'required job missing')
+        self.assertIn('name: required', block)  # the status check name
         self.assertIn('if: always()', block)
-        self.assertIn('needs:', block)
+        self.assertIn('regression', needs_of(block))
         self.assertIn('needs.regression.result', block)
+        scripts = '\n'.join(run_bodies(block))
+        self.assertRegex(scripts, r'= success', 'the aggregate must require success, not merely completion')
+
+    def test_regression_full_input_defaults_false_and_gates_each_distro_step(self):
+        text = workflow_text('regression.yml')
+        full = re.search(r'(?m)^      full:\n(?:        .*\n)+', text)
+        self.assertIsNotNone(full, 'regression.yml has no full input')
+        self.assertIn('type: boolean', full.group(0))
+        self.assertIn('default: false', full.group(0))
+        # The full suite runs only when full is set; the smoke runs only when it is not.
+        steps = {}
+        for name in ('Full offline regression suite', 'Compatibility smoke'):
+            match = re.search(r'(?ms)^      - name: ' + re.escape(name) + r'.*?(?=^      - name: |\Z)', text)
+            self.assertIsNotNone(match, f'distro step missing: {name}')
+            steps[name] = match.group(0)
+        self.assertRegex(steps['Full offline regression suite'], r'(?m)^        if: inputs\.full$')
+        self.assertRegex(steps['Compatibility smoke'], r'(?m)^        if: \$\{\{ !inputs\.full \}\}$')
+        self.assertIn('scripts/offline-tests.sh', '\n'.join(run_bodies(steps['Full offline regression suite'])))
+        self.assertIn('scripts/compat-smoke.sh', '\n'.join(run_bodies(steps['Compatibility smoke'])))
+        # `mise ci` and syntax stay unconditional: the single full hermetic run on every PR and push.
+        for job in ('syntax', 'mise'):
+            with self.subTest(job=job):
+                self.assertNotIn('if:', job_block(text, job))
+
+    def test_pr_and_main_run_the_full_suite_once_and_release_is_the_only_full_caller(self):
+        required = workflow_text('required.yml')
+        self.assertIsNone(re.search(r'(?m)^    with:', job_block(required, 'regression')),
+                          'required.yml must not pass inputs: PRs get the default (smoke) distro run')
+        self.assertNotRegex(required, r'full:\s*true')
+        release = workflow_text('release.yml')
+        self.assertEqual(len(re.findall(r'(?m)^      full: true$', release)), 1)
+
+    def test_gating_workflows_have_no_path_filters(self):
+        # A path filter would skip the required check on some changes, leaving it unreported.
+        for name in ('required.yml', 'regression.yml'):
+            with self.subTest(workflow=name):
+                self.assertNotRegex(workflow_text(name), r'(?m)^\s*paths(-ignore)?:')
 
     def test_required_concurrency_group_is_not_shared_for_push(self):
         text = workflow_text('required.yml')
@@ -198,7 +278,9 @@ class RepositoryContractTests(unittest.TestCase):
         # Push runs (including pushes to main) must each get a unique group.
         self.assertIn('github.run_id', group.group(1))
         self.assertIn("github.event_name == 'pull_request'", group.group(1))
-        self.assertRegex(text, r"(?m)^  cancel-in-progress: \$\{\{ github\.event_name == 'pull_request' \}\}$")
+        cancel = re.search(r'(?m)^  cancel-in-progress: (.+)$', text)
+        self.assertIsNotNone(cancel, 'cancel-in-progress missing')
+        self.assertIn("github.event_name == 'pull_request'", cancel.group(1))
 
     def test_no_continue_on_error(self):
         for path in WORKFLOWS.glob('*.yml'):
@@ -238,53 +320,68 @@ class RepositoryContractTests(unittest.TestCase):
     def test_top_level_permissions_are_read_only(self):
         for path in WORKFLOWS.glob('*.yml'):
             with self.subTest(workflow=path.name):
-                self.assertRegex(path.read_text(encoding='utf-8'),
-                                 r'(?m)^permissions:\n  contents: read$')
+                self.assertEqual(top_level_permissions(path.read_text(encoding='utf-8')), {'contents: read'})
+
+    def test_no_run_block_interpolates_an_expression(self):
+        # Interpolating ${{ }} inside run: is a script-injection shape; values go through env:.
+        for path in sorted(WORKFLOWS.glob('*.yml')):
+            for body in run_bodies(path.read_text(encoding='utf-8')):
+                with self.subTest(workflow=path.name, run=body.strip().splitlines()[0][:60]):
+                    self.assertNotIn('${{', body)
+
+    def test_run_bodies_parser_finds_inline_and_block_scripts(self):
+        snippet = ('jobs:\n  a:\n    steps:\n'
+                   '      - run: echo "${{ github.sha }}"\n'  # inline form, injected
+                   '      - name: b\n'
+                   '        run: |\n'
+                   '          echo "$VALUE"\n'
+                   '        env:\n'
+                   '          VALUE: ${{ github.sha }}\n')   # expression in env, not in run
+        bodies = run_bodies(snippet)
+        self.assertEqual(len(bodies), 2)
+        self.assertTrue(any('${{' in b for b in bodies))
+        self.assertEqual(sum('${{' in b for b in bodies), 1)
 
     def test_vm_lifecycle_triggers_are_schedule_and_manual_only(self):
         text = workflow_text('vm-lifecycle.yml')
-        self.assertRegex(text, r'(?m)^on:\n  schedule:\n    - cron: ')
-        self.assertIn('  workflow_dispatch:', text)
+        triggers = text.split('permissions:', 1)[0].split('on:', 1)[1]
+        self.assertIn('schedule:', triggers)
+        self.assertIn('workflow_dispatch:', triggers)
         for trigger in ('pull_request', 'push:', 'pull_request_target', 'workflow_call', 'release'):
             with self.subTest(trigger=trigger):
-                self.assertNotIn(trigger, text.split('permissions:', 1)[0].split('on:', 1)[1])
+                self.assertNotIn(trigger, triggers)
 
-    def test_vm_lifecycle_has_no_secrets(self):
-        self.assertNotIn('secrets.', workflow_text('vm-lifecycle.yml'))
-
-    def test_vm_lifecycle_every_job_has_a_timeout(self):
-        text = workflow_text('vm-lifecycle.yml')
-        jobs = re.findall(r'(?m)^  ([A-Za-z0-9_-]+):\n(?=    )', text.split('\njobs:\n', 1)[1])
-        self.assertTrue(jobs, 'no jobs parsed from vm-lifecycle.yml')
-        for job in jobs:
-            with self.subTest(job=job):
+    def test_every_job_has_a_timeout_within_the_vm_limit(self):
+        # Reusable-workflow callers have no timeout of their own; their called jobs carry one.
+        for path in sorted(WORKFLOWS.glob('*.yml')):
+            text = path.read_text(encoding='utf-8')
+            jobs = workflow_jobs(text)
+            self.assertTrue(jobs, f'no jobs parsed from {path.name}')
+            for job in jobs:
                 block = job_block(text, job)
-                self.assertRegex(block, r'(?m)^    timeout-minutes: (\d+)$')
-                minutes = int(re.search(r'(?m)^    timeout-minutes: (\d+)$', block).group(1))
-                self.assertLessEqual(minutes, 150)
+                if is_reusable_call(block):
+                    continue
+                with self.subTest(workflow=path.name, job=job):
+                    match = re.search(r'(?m)^    timeout-minutes: (\d+)$', block)
+                    self.assertIsNotNone(match, 'job has no timeout-minutes')
+                    self.assertLessEqual(int(match.group(1)), 150)
 
     def test_vm_lifecycle_matrix_covers_all_four_distros(self):
         text = workflow_text('vm-lifecycle.yml')
         block = job_block(text, 'vm')
         self.assertIn('fail-fast: false', block)
         self.assertIn('fromJSON(needs.plan.outputs.matrix)', block)
-        plan = job_block(text, 'plan')
-        listed = re.search(r"matrix='\[([^\]]+)\]'", plan)
-        self.assertIsNotNone(listed, 'plan job does not list the distro matrix')
-        self.assertEqual(sorted(x.strip().strip('"') for x in listed.group(1).split(',')),
-                         ['debian-12', 'debian-13', 'ubuntu-24.04', 'ubuntu-26.04'])
+        # The plan job's shell script is the one place the distro list is written out.
+        plan_scripts = [body for body in run_bodies(job_block(text, 'plan') or '')]
+        listed = re.findall(r'"((?:debian|ubuntu)-[0-9.]+)"', '\n'.join(plan_scripts))
+        self.assertEqual(sorted(set(listed)), ['debian-12', 'debian-13', 'ubuntu-24.04', 'ubuntu-26.04'])
 
     def test_vm_lifecycle_run_step_passes_matrix_and_paths_through_env(self):
-        # Interpolating ${{ }} inside run: is a script-injection shape; values go through env:.
         block = job_block(workflow_text('vm-lifecycle.yml'), 'vm')
-        run_step = re.search(r'(?ms)^      - name: Run lifecycle scenario\n(.*?)(?=^      - name: |\Z)', block)
-        self.assertIsNotNone(run_step, 'run lifecycle scenario step missing')
-        body = run_step.group(1)
-        env_part, _, run_part = body.partition('        run: |')
-        self.assertIn('DISTRO: ${{ matrix.distro }}', env_part)
-        self.assertNotIn('${{', run_part, 'run: must not interpolate expressions directly')
-        self.assertIn('"$DISTRO"', run_part)
-        self.assertIn('python3 -m vmtest.harness run', run_part)
+        bodies = [b for b in run_bodies(block) if 'vmtest.harness' in b]
+        self.assertEqual(len(bodies), 1, 'exactly one step runs the lifecycle harness')
+        self.assertNotIn('${{', bodies[0])
+        self.assertIn('DISTRO: ${{ matrix.distro }}', block)  # the matrix value reaches the run step via env
 
     def test_every_checkout_step_disables_persisted_credentials(self):
         found = 0
