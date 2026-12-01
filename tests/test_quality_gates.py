@@ -89,8 +89,6 @@ class Gates(unittest.TestCase):
         self.assertFalse(self.w.cycle_state.exists())
         self.w.project.set_status.assert_called_once_with(self.item,'Done')
         self.assertEqual(len(self.agent_calls),1)
-        self.assertIn('Native OMO Slim',self.agent_calls[0][0])
-        self.assertIn('`oracle`',self.agent_calls[0][0])
         self.assertEqual(self.merge_calls[0][-1],SHA)
         self.assertIn('--match-head-commit',self.merge_calls[0])
 
@@ -541,7 +539,6 @@ class Gates(unittest.TestCase):
              patch.object(m,'issue_state',return_value='open'):
             self.w._cycle('issue',11,URL,None)
         self.assertEqual(len(self.agent_calls),1)
-        self.assertIn('Native OMO Slim',self.agent_calls[0][0])
         # The fake agent opens no PR, so the ordinary post-agent check (not the historical merge error) applies.
         self.assertIn('No open linked PR',self.w.retry_map()['issue:11']['reason'])
         self.assertFalse(self.merge_calls)

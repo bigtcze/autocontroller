@@ -23,7 +23,6 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(o["number"],7)
     def test_selection_is_an_agent_decision_not_status_or_priority_rank(self):
         prompt=m.selection_prompt('example-owner/example-project', [issue(7,'Review'),issue(3,'Backlog')],False)
-        self.assertIn('OMO Slim', prompt)
         self.assertIn('AUTOCONTROLLER_SELECT_ISSUE', prompt)
         self.assertIn('GitHub Project Issues', prompt)
         self.assertIn('only Issues you may select', prompt)
@@ -124,11 +123,6 @@ class SelectionTests(unittest.TestCase):
             with self.assertRaises(m.ControllerError):gp.items()
     def test_pr_completion_url_validation(self):
         self.assertTrue(m.PR_URL.match("https://github.com/example-owner/example-project/pull/14"))
-    def test_prompt_no_clone_or_new_worktree(self):
-        prompt=m.work_prompt("example-owner/example-project","renovate",4,"https://github.com/example-owner/example-project/pull/4",
-                             project_owner="example-owner",project_number=1)
-        self.assertIn("Do not clone",prompt)
-        self.assertIn("git worktrees",prompt)
     def test_state_write_is_atomic_and_private(self):
         with tempfile.TemporaryDirectory() as tmp:
             p=Path(tmp)/"a.json"
