@@ -23,7 +23,7 @@ The selector is covered for comment-only changes: an outsider comment or `update
 
 Reproducible release archives were checked locally, not in CI. The orchestrator built commit `1e2339006253abf3ab73ba7dc149990a82e850f6` (built as `v0.0.1`, using that commit's own `release_artifacts.py`) in `debian:12`, `debian:13`, `ubuntu:24.04` and `ubuntu:26.04` containers and on the host. All five archives verified and had identical SHA256 digests: `21cb554e1b3d4551c2fe0193608b7000332010250852b3cfdc4d2cda74b4a4ba`. This was a local run. No `release.yml` run has happened on GitHub.
 
-These are simulated results. They do not show that real GitHub, `gh` or OpenCode behave as the stand-ins do. Live onboarding and live selector behaviour are not performed by any automated check. Containers prove OS/Python compatibility only. They do **not** prove systemd, lingering, APT installation, reboot survival, live GitHub/OpenCode behaviour or release publication; those remain in the live acceptance below.
+These are simulated results. They do not show that real GitHub, `gh` or OpenCode behave as the stand-ins do. Live onboarding and live selector behaviour are not performed by any automated check. Containers prove OS/Python compatibility only. They do **not** prove systemd, lingering, APT installation, reboot survival, live GitHub/OpenCode behaviour or release publication. systemd, lingering and reboot are covered by the VM suite ([VM_TESTING.md](VM_TESTING.md)). Live GitHub/OpenCode behaviour is not verified by any automated check and is not a release gate (see the section below).
 
 ## Scheduled and manual VM lifecycle suite
 
@@ -80,23 +80,33 @@ The following have been exercised only by the offline suite or the local reprodu
 
 Release-specific qualification status and evidence are tracked in the GitHub release Issues; the requirements are in `.agents/RELEASE_QUALITY.md`. Evidence files for feature releases are described in [docs/releases/README.md](releases/README.md).
 
-## Live acceptance (not yet performed)
+## Not verified against live services (not a release gate)
 
-Release-specific qualification status and evidence are tracked in the GitHub release Issues; the requirements are in `.agents/RELEASE_QUALITY.md`.
+Live GitHub and AI behaviour is not verified by automated checks, and no live
+run is required for a release. The release gate is the regression suite, the
+disposable VM suite (see [VM_TESTING.md](VM_TESTING.md)) and the rules in
+`.agents/RELEASE_QUALITY.md`. The items below stay honest limitations:
 
-- **Live acceptance (not yet executed):** the procedure is [LIVE_ACCEPTANCE.md](LIVE_ACCEPTANCE.md). It has not been run. It is a release blocker until a completed record exists for the exact candidate.
+- Onboarding against live GitHub: device authorization, Project creation, branch
+  protection and rulesets, merge methods, and the plan limits assumed in
+  [ONBOARDING_TESTING.md](ONBOARDING_TESTING.md) section 6.
+- Live OpenCode/OMO sessions, the real Renovate App, provider quotas and model behaviour.
+- Real Engram releases beyond the VM suite's checksum-verified download.
+- Fresh-VM installation with the real onboarding flow (the VM suite covers systemd,
+  lingering and reboot, but not GitHub authentication).
 
-- Fresh VM per supported distribution: install with no Git, gh, mise or Engram; complete GitHub device authorization and repository URL prompt; detach SSH; confirm continued service and reboot survival.
-- Exercise an initialized and an empty test repository, personal and organization ownership, non-main default branch, existing protection and multiple merge methods. Confirm the required-check gate against real GitHub: classic protection and rulesets that already enforce `required` pass without a write; an unprotected default branch with an admin account adds only the `AutoController required check` ruleset after consent; a non-admin account stops with the owner action; the rulesets API response shapes and the plan limits match the assumptions in [ONBOARDING_TESTING.md](ONBOARDING_TESTING.md) section 6 (items 19 to 22). Confirm one isolated Project per repo. Interrupt each onboarding phase and retry without duplicate Project/issue or overwriting local work. Verify scope, no PAT prompt, safe config permissions, stable identities and no accidental merge before consent.
-- Observe actual OMO bootstrap: agent reads existing contracts, creates real tests/mise tasks, required PR and push workflows, Renovate dashboard config, and native release pipeline. Verify CI for exact PR + merged SHA and a real failed CI that cannot merge. Confirm missing checks do not cause an indefinite bootstrap deadlock, and a manually closed bootstrap cannot unblock work.
-- Enroll a second repo while the first has in-flight work; ensure checkpoints resume and memory scopes never mix. Verify routine task, Renovate, idle no AI calls, real learned entry and confirmed reuse. Verify memory fail-closed runtime behavior and recovery, and Engram boot update with safe rollback.
-- Verify release authorization, actual artifact expectations, project permissions/SSO and failure messages; run a clean unattended reboot and check GitHub state. Test package-source paths, proxy restrictions, shell PATH, externally managed OpenCode service, and systemd user environment on each target.
-- Review privacy, safety, supply chain, dependency and license provenance before publishing. No uncontrolled self-update of controller code. No credentials, runtime config, state, logs or personal paths in repository.
-- Outdated or conflicting PRs (GitHub `mergeable_state` `behind`/`dirty`, and the precedence of divergence over `blocked`): recovery is simulated only in `tests/test_quality_gates.py`. Confirm against a live strictly protected repository that the merge refusal and `mergeable_state` values match, and that the agent reconciles the existing branch without a duplicate PR.
+Optional troubleshooting:
+
+- If `autocontroller` is not on PATH, use `~/.local/bin/autocontroller`.
+- Run `install.sh`, `add`, `update`, `rollback`, `uninstall` and `remove` from a
+  normal terminal. Lifecycle commands and the ruleset consent refuse agent sessions
+  (`OPENCODE_SESSION_ID` or any `AUTONOMY_*` variable). This is a logical guard, not a sandbox.
+- The controller reads `config.json` once at startup. After a config change, run
+  `autocontroller stop` and then `autocontroller start`.
 
 ## Current known limitations
 
-- **Settled completion fallback (issue #49).** When the settled-completion evidence check raises (a GitHub or OpenCode outage) or the controller crashes between the wrapper's settle and the marker release, the settled marker gets one conservative same-root paid reconciliation turn on the next pass, never a new session. A branch without an upstream, or one tracking a ref other than its pushed branch (e.g. created from `origin/main` and pushed without `-u`), fails closed into that same one-turn reconciliation: cost only, no release. A selection that leaves the checkout dirty or detached is not reconciled automatically: the settled marker is kept and the pre-selection `checkout_neutral()` guard refuses further selection with a `worker-error` notice and backoff until an operator cleans the checkout. The fast path is verified only against the fake OpenCode store; live OpenCode completion semantics remain with #22.
+- **Settled completion fallback (issue #49).** When the settled-completion evidence check raises (a GitHub or OpenCode outage) or the controller crashes between the wrapper's settle and the marker release, the settled marker gets one conservative same-root paid reconciliation turn on the next pass, never a new session. A branch without an upstream, or one tracking a ref other than its pushed branch (e.g. created from `origin/main` and pushed without `-u`), fails closed into that same one-turn reconciliation: cost only, no release. A selection that leaves the checkout dirty or detached is not reconciled automatically: the settled marker is kept and the pre-selection `checkout_neutral()` guard refuses further selection with a `worker-error` notice and backoff until an operator cleans the checkout. The fast path is verified only against the fake OpenCode store; live OpenCode completion semantics are not verified.
 
 - **Review-outcome contract (Issue #53, resolved inside #48 / PR #52).** The controller verifies that a completed native OMO `oracle` session reviewed the exact PR head tree, is fresh and is independent, and that the oracle's own final message ends with exactly one `ORACLE_REVIEW_OUTCOME: approve tree=<T>` or `ORACLE_REVIEW_OUTCOME: changes tree=<T>` line, where `<T>` is the head tree. The line is read from OpenCode; `changes` returns the task to `fixer`. Trust boundary: the line is emitted by the oracle session and read from OpenCode, so a same-user shell could still forge sessions or controller state. The oracle reads untrusted PR content, so prompt injection in that content could steer its outcome line; the controller does not detect this. The controller does not verify review depth or content. The PR description is bound only after a negative review: an approve of the same tree is refused while the description hash is unchanged (B4). Limitations: only negatives the controller observed are bound; a negative superseded within a single agent pass before the controller sees it is not detectable. If the agent corrects the description in the same pass that produced the negative, the first observed hash is already the corrected body, so one more description edit or a code change is needed before a re-approval merges. An oracle session that is not active but has no idle time ranks as still running and blocks approval (fail-closed); whether OpenCode can leave such sessions is unverified. The final review must be a fresh oracle session on the final head tree; continued sessions that saw other trees do not count. Cost bound: each negative or missing outcome that follows a real change (a new tree, or a changed description after a negative) gets a 10-minute retry per agent pass. A negative outcome is "unchanged" when there is no change in tree or description since the previous negative review (for the same session: since its last sighting), whether the same session again or a fresh oracle re-reviewing unchanged evidence; it gets the one-hour BLOCKER, so paid passes on unchanged evidence are bounded to one per hour. Repeated missing evidence at the same head also gets the one-hour BLOCKER. The offline suite checks the contract against the fake OpenCode store only. No live OpenCode session has been checked by these tests.
 

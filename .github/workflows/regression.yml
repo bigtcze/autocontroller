@@ -3,8 +3,8 @@
 #
 # Clean distribution containers prove OS/Python compatibility only. They do NOT
 # prove systemd, lingering, APT installation of the controller, reboot survival
-# or live GitHub/OpenCode behaviour; those are covered by the live acceptance in
-# docs/VALIDATION.md.
+# or live GitHub/OpenCode behaviour. CI does not verify those, and they are not a release
+# gate (see docs/VALIDATION.md).
 name: regression
 on:
   workflow_call:

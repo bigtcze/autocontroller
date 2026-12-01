@@ -6,7 +6,7 @@ advances each session's remaining active lifetime by one poll. Polls are the onl
 ordering of wrapper polls, recovery turns and interrupts is deterministic.
 
 Simulated: OpenCode V2 active-session semantics, descendant lifetimes, interrupts, API faults.
-Not simulated (live sandbox only): real OpenCode server timing, real subagent durations, real
+Not simulated (not verified live): real OpenCode server timing, real subagent durations, real
 interrupt delivery. See docs/E2E_TESTING.md.
 """
 import json

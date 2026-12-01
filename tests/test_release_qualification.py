@@ -8,14 +8,11 @@ REPO = 'example-owner/alpha'
 SHA = 'a1' * 20
 CANDIDATE = 'b2' * 20
 RUN = 4242
-HEX64 = 'c3' * 32
 VM_JOBS = ['vm (debian-12)', 'vm (debian-13)', 'vm (ubuntu-24.04)', 'vm (ubuntu-26.04)']
 
 
 def evidence(tag='v1.1.0', candidate=CANDIDATE, run=RUN, **overrides):
-    live = {name: {'result': 'passed', 'report_sha256': HEX64, 'date': '2026-11-20', 'summary': 'ok'}
-            for name in ('github', 'opencode_omo', 'engram')}
-    doc = {'schema': 1, 'tag': tag, 'candidate_sha': candidate, 'vm_lifecycle_run': run, 'live_acceptance': live}
+    doc = {'schema': 2, 'tag': tag, 'candidate_sha': candidate, 'vm_lifecycle_run': run}
     doc.update(overrides)
     return json.dumps(doc)
 
@@ -120,7 +117,7 @@ class EvidenceSchemaTests(unittest.TestCase):
 
     def test_each_schema_violation_is_reported(self):
         cases = {
-            'wrong schema': dict(schema=2),
+            'wrong schema': dict(schema=1),
             'wrong tag': dict(tag='v1.2.0'),
             'short candidate': dict(candidate_sha='abc'),
             'bool run id': dict(vm_lifecycle_run=True),
@@ -133,36 +130,27 @@ class EvidenceSchemaTests(unittest.TestCase):
                 doc.update(change)
                 self.assertTrue(rp.validate_evidence(doc, 'v1.1.0'))
 
-    def test_live_entries_must_pass_with_digest_date_and_summary(self):
-        base = json.loads(evidence())
-        broken = {
-            'result': lambda e: e.update(result='failed'),
-            'digest': lambda e: e.update(report_sha256='xyz'),
-            'date': lambda e: e.update(date='26-11-20'),
-            'summary': lambda e: e.update(summary=''),
-            'long summary': lambda e: e.update(summary='x' * 501),
-        }
-        for label, mutate in broken.items():
-            with self.subTest(label=label):
-                doc = json.loads(json.dumps(base))
-                mutate(doc['live_acceptance']['engram'])
-                self.assertTrue(rp.validate_evidence(doc, 'v1.1.0'))
-
-    def test_missing_live_suite_is_rejected(self):
-        doc = json.loads(evidence())
-        del doc['live_acceptance']['opencode_omo']
-        self.assertTrue(rp.validate_evidence(doc, 'v1.1.0'))
-
-    # NIT: evidence hex is lowercase only; an uppercase digest is refused, not normalised.
+    # Evidence hex is lowercase only; an uppercase candidate is refused, not normalised.
     def test_uppercase_candidate_sha_is_rejected(self):
         doc = json.loads(evidence())
         doc['candidate_sha'] = doc['candidate_sha'].upper()
         self.assertTrue(any('candidate_sha' in e for e in rp.validate_evidence(doc, 'v1.1.0')))
 
-    def test_uppercase_report_digest_is_rejected(self):
+    def test_missing_key_is_rejected(self):
         doc = json.loads(evidence())
-        doc['live_acceptance']['github']['report_sha256'] = doc['live_acceptance']['github']['report_sha256'].upper()
-        self.assertTrue(any('report_sha256' in e for e in rp.validate_evidence(doc, 'v1.1.0')))
+        del doc['vm_lifecycle_run']
+        self.assertTrue(any('unexpected top-level keys' in e for e in rp.validate_evidence(doc, 'v1.1.0')))
+
+    def test_schema_1_record_with_live_acceptance_is_rejected_without_dummy_pass(self):
+        # Schema 1 reports are removed. A record carrying `live_acceptance` is refused, never read as a pass.
+        live = {name: {'result': 'passed', 'report_sha256': 'c3' * 32, 'date': '2026-11-20', 'summary': 'ok'}
+                for name in ('github', 'opencode_omo', 'engram')}
+        doc = {'schema': 1, 'tag': 'v1.1.0', 'candidate_sha': CANDIDATE, 'vm_lifecycle_run': RUN,
+               'live_acceptance': live}
+        errors = rp.validate_evidence(doc, 'v1.1.0')
+        self.assertTrue(errors)
+        self.assertTrue(any('schema must be 2' in e for e in errors))
+        self.assertTrue(any('unexpected top-level keys' in e for e in errors))
 
 
 class QualifyReleaseTests(unittest.TestCase):

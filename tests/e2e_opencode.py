@@ -40,7 +40,7 @@ recovery turns with kind `resume`, active polls with kind `active_poll`, interru
 form: stderr, exit 97. It never reaches a real service.
 
 Simulated only: the active-session lifetimes are poll counts, not OpenCode's real timing; interrupts
-take effect instantly; descendant spawning is scripted. Live OpenCode behaviour needs the sandbox.
+take effect instantly; descendant spawning is scripted. Live OpenCode behaviour is not verified here.
 """
 import fcntl
 import json

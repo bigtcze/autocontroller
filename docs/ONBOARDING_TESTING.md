@@ -1,8 +1,7 @@
 # Onboarding testing
 
 This document describes how the offline suite exercises `onboarding.py` and the
-controller's selection and admission rules, what the simulation assumes, and a
-live sandbox path, which has not been executed (see [LIVE_ACCEPTANCE.md](LIVE_ACCEPTANCE.md)).
+controller's selection and admission rules, what the simulation assumes, and what it does not verify live.
 
 Everything in the offline part runs with no network, no GitHub or OpenCode
 credentials and no systemd. The live path is a documented procedure that has not
@@ -169,16 +168,15 @@ checked against live GitHub. A live run must confirm or correct each one.
 
 **Selector window limitation.** Only the 100 most recently updated issues are read. An Issue outside that window when NO_ACTION was recorded is merged silently when it reappears, so its label, state, milestone or dependency changes wake triage only at the daily `review_after` recheck. Board-row changes are still caught through the board digest.
 
-## 7. Live sandbox onboarding
+## 7. Live onboarding
 
-Live onboarding is part of the runbook in [LIVE_ACCEPTANCE.md](LIVE_ACCEPTANCE.md),
-section A. It has not been executed, and no live onboarding evidence exists. The runbook
-keeps the owner-authorization, sandbox and teardown constraints. Section 6 above lists
-the GitHub responses this simulation assumes; live runs must confirm or correct them.
+Live onboarding (GitHub authorization, Project creation, required-check rulesets) is not
+verified by any automated check and is not a release gate. Section 6 above lists the
+GitHub responses this simulation assumes; they are not confirmed against live GitHub.
 
 ## 8. Limits
 
 - The suite does not prove GitHub's real responses. Section 6 lists what it assumes.
 - No test runs `install.sh`, the real `autonomy-controller.py` service, or a real OpenCode session.
 - Pagination beyond one page, rate limits, SSO and proxies are not simulated. Branch protection and rulesets are simulated only as the fixed summaries and rows described in section 1 and assumptions 19 to 22; they have not been checked against live GitHub.
-- Live onboarding (section 7, [LIVE_ACCEPTANCE.md](LIVE_ACCEPTANCE.md) section A) and the VM lifecycle suite are separate; see [VALIDATION.md](VALIDATION.md).
+- Live onboarding (section 7) and the VM lifecycle suite are separate; see [VALIDATION.md](VALIDATION.md).
