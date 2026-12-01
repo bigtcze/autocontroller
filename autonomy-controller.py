@@ -605,7 +605,7 @@ Rules:
 - On verification failure, fix the root cause, validate the fix, obtain re-review where needed, and repeat final verification.
 - Push a reviewable PR and preserve all repository-defined tests and required CI gates.
 - Evidence: never claim a test, Docker image, E2E suite or gate was run or exists unless it actually did.
-- Keep the PR DRAFT (or mark it draft) while independent review is incomplete or serious findings remain, and report the blocker. Mark ready only after completed independent review. Record a concise review summary and verification evidence on the PR; no separate report. Do not create custom review-verdict tokens.
+- Keep the PR DRAFT (or mark it draft) while independent review is incomplete or serious findings remain, and report the blocker. Mark ready only after completed independent review. Record a concise review summary and verification evidence on the PR; no separate report. Do not create custom review-verdict tokens, apart from the oracle's own outcome line below.
 - The controller verifies from OpenCode session metadata that a completed native `oracle` subagent review's snapshot equals the exact final PR head tree; so run the final `oracle` review on a clean checkout of the final pushed head, after the last commit (PR description edits are fine). The final review must be a NEW `oracle` subagent session started after the last commit; a continued or resumed `oracle` session that also saw an earlier tree does not count. The oracle must end its own final message with exactly one line `ORACLE_REVIEW_OUTCOME: approve tree=<T>` or `ORACLE_REVIEW_OUTCOME: changes tree=<T>`, where T is `git rev-parse HEAD^{{tree}}` of its checkout. Put that requirement in the oracle brief; never write that line yourself.
 - Controller owns exact-SHA CI verification, merge, Issue closure and release publication. Do NOT merge or close the Issue; never bypass branch protection, required checks or approvals; NEVER run gh release create, push release tags, or skip a requested feature release approval.
 - Red main after a merge: fix through a new PR, never a direct push to main.
@@ -1534,6 +1534,9 @@ class ProjectWorker:
                           f"not head tree {tree[:12]}")
         if latest.get("final_finish") != "stop":
             return None, f"oracle session {session} did not finish with stop; its outcome is not final"
+        # The outcome line must be the last non-empty line of the final message (the contract says "ends with").
+        if latest.get("last_line") != lines[0]:
+            return None, f"oracle session {session} has an ORACLE_REVIEW_OUTCOME line that is not its last line"
         if match.group(1) == "changes":
             return {"sha": head_sha, "tree": tree, "session": session, "root": root, "outcome": "changes"}, ""
         return {"sha": head_sha, "tree": tree, "session": session, "root": root, "outcome": "approve"}, ""
@@ -1724,6 +1727,10 @@ class ProjectWorker:
                                blocker_label=str(self.release_cfg.get("blocker_label",releases.RELEASE_BLOCKER_LABEL)))
             if self.is_bootstrap(kind,number):
                 prompt+=bootstrap.prompt(self.base_branch,self.standard_version)
+            # Stored evidence is trusted only across cycles in which no agent ran (restart, merge->ci pending).
+            # An agent pass can create a newer oracle session, so the stored approve must not outlive it (B1).
+            if checkpoint.pop("review_evidence",None) is not None:
+                self.save_checkpoint(checkpoint)
             rc,tail=self.run_wrapper(prompt,kind,number)
             if self.stop.is_set(): return
             if rc:
@@ -1988,6 +1995,9 @@ class ProjectWorker:
                                project_owner=self.project.owner,project_number=self.project.number,
                                blocker_label=str(self.release_cfg.get("blocker_label",releases.RELEASE_BLOCKER_LABEL)))
             if self.is_bootstrap(kind,number): prompt+=bootstrap.prompt(self.base_branch,self.standard_version)
+            # Same rule as the code phase (B1): an agent pass may create newer oracle sessions.
+            if checkpoint.pop("review_evidence",None) is not None:
+                self.save_checkpoint(checkpoint)
             rc,tail=self.run_wrapper(prompt,kind,number,phase="repair")
             if self.stop.is_set(): return
             if rc:

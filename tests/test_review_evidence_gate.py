@@ -37,7 +37,7 @@ def cand(verdict=None, tree=TREE1, **overrides):
     lines = [outcome_line(verdict, tree)] if verdict else []
     base = {'root': 'ses_root', 'session': 'ses_oracle', 'created': 1, 'idle': 2, 'outcome': 'succeeded',
             'active': False, 'trees': [TREE1], 'snapshot_complete': True,
-            'final_finish': 'stop', 'outcome_lines': lines}
+            'final_finish': 'stop', 'outcome_lines': lines, 'last_line': lines[-1] if lines else None}
     base.update(overrides)
     return base
 
@@ -312,6 +312,42 @@ class ReviewGate(unittest.TestCase):
                 self.assertNotIn('review_evidence', cp)
                 self.assertNotEqual(cp['phase'], 'merge')
                 self.assertEqual(self.merges, [])
+
+    def test_n_outcome_line_followed_by_other_text_is_not_the_last_line_and_never_merges(self):
+        # The contract says the line ENDS the final message. A valid line followed by more text is refused.
+        self.candidates = [cand('approve', last_line='thanks, done')]
+        self.checkpoint('ci')
+        self.cycle()
+        cp = self.cp()
+        self.assertNotIn('review_evidence', cp)
+        self.assertEqual(self.merges, [])
+        self.assertIn('not its last line', self.w.retry_map()['issue:68']['reason'])
+
+    def test_n_stored_approve_does_not_survive_an_agent_pass_that_adds_a_newer_changes_on_the_same_tree(self):
+        # B1: stored approve (ses_ok) on TREE1; PR CI fails, so the task goes to code; the agent pass adds a newer
+        # oracle `changes` session on the same tree. The stored approve must not carry the merge.
+        self.candidates = [cand('approve', session='ses_ok', idle=2)]
+        self.checkpoint('ci', review_evidence=self.stored(SHA, TREE1, 'approve'))
+        self.checkpoint_ci_state = 'failed'
+        ci_patch = patch.object(m, 'pr_ci_state', side_effect=lambda *a, **k: self.checkpoint_ci_state)
+        ci_patch.start()
+        self.addCleanup(ci_patch.stop)
+
+        def agent_adds_changes():
+            self.candidates = [cand('approve', session='ses_ok', idle=2),
+                               cand('changes', session='ses_newer_changes', idle=9)]
+            self.checkpoint_ci_state = 'passed'
+        self.on_agent = agent_adds_changes
+        # ci (CI failed) -> code -> agent pass adds changes -> the gate routes the negative review back to code.
+        for _ in range(3):
+            self.cycle()
+            if (self.cp() or {}).get('review_negative_session'):
+                break
+        self.assertEqual(self.merges, [], 'a newer changes on the same tree must block merge')
+        cp = self.cp()
+        self.assertEqual(cp['phase'], 'code')
+        self.assertEqual(cp.get('review_negative_session'), 'ses_newer_changes')
+        self.assertNotIn('review_evidence', cp)
 
     # ----- (f) restart and legacy checkpoints -------------------------------------
     def test_f_restart_with_stored_evidence_for_current_head_skips_lookup(self):

@@ -217,12 +217,14 @@ class BootstrapBlocksOrdinaryWork(ControllerCase):
         self.p(m, 'pr_ci_state', return_value='failed')
         self.gh_json.side_effect = self.bootstrap_tree_fixture()
         # This test is about the CI gate; the review gate is given a trusted candidate for the head.
-        self.p(self.w, 'review_evidence', return_value=({'sha': SHA, 'tree': '7' * 40,
+        self.p(self.w, 'review_evidence', return_value=({'sha': SHA, 'tree': '7' * 40, 'outcome': 'approve',
                                                          'session': 'ses_oracle', 'root': 'ses_root'}, ''))
         self.w._cycle('issue', BOOT, issue_url(BOOT), None)
         self.agent.assert_not_called()
         self.assertEqual(m.json_read(self.w.cycle_state)['phase'], 'code')
         self.assertTrue(self.w.retry_map()[f'issue:{BOOT}']['until'] > time.time())
+        # The test is about the CI gate, so the retry must be the CI-failed one, not a review gate reason.
+        self.assertEqual(self.w.retry_map()[f'issue:{BOOT}']['reason'], 'Required PR CI failed')
         self.w.one_iteration()
         self.renovate.assert_not_called()
         self.agent.assert_not_called()

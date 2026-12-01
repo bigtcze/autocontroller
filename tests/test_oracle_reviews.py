@@ -127,6 +127,14 @@ class OracleReviewsTests(unittest.TestCase):
         # Only the newest message counts; text is stripped and verbatim; non-text parts are ignored.
         self.assertEqual(cand['outcome_lines'], ['ORACLE_REVIEW_OUTCOME: approve tree=' + 'a' * 40])
         self.assertEqual(cand['final_finish'], 'stop')
+        # The last non-empty text line of the newest message is reported verbatim (here the 'thanks' line).
+        self.assertEqual(cand['last_line'], 'thanks')
+
+    def test_last_line_is_the_outcome_line_when_it_ends_the_message(self):
+        msg = dict(assistant('T1', 'T1'), finish='stop', content=[
+            {'type': 'text', 'text': 'Reviewed.\n\nORACLE_REVIEW_OUTCOME: changes tree=' + 'a' * 40 + '\n\n'}])
+        cand = self.run_listing(self._oracle_api([msg]))['candidates'][0]
+        self.assertEqual(cand['last_line'], 'ORACLE_REVIEW_OUTCOME: changes tree=' + 'a' * 40)
 
     def test_no_outcome_line_and_non_stop_finish_are_reported_not_interpreted(self):
         msg = dict(assistant('T1', 'T1'), finish='length', content=[{'type': 'text', 'text': 'no line here'}])

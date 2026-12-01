@@ -1170,13 +1170,16 @@ def oracle_reviews(kind, number):
             # Messages arrive newest first. The oracle's own final text is read here, never interpreted.
             newest = next((m for m in messages if isinstance(m, dict) and m.get("type") == "assistant"), None)
             outcome_lines = []
+            last_line = None
             if newest is not None:
+                text_lines = []
                 for part in newest.get("content") or []:
                     if not isinstance(part, dict) or part.get("type") != "text" or not isinstance(part.get("text"), str):
                         continue
-                    for line in part["text"].splitlines():
-                        if line.strip().startswith("ORACLE_REVIEW_OUTCOME:"):
-                            outcome_lines.append(line.strip())
+                    text_lines.extend(line.strip() for line in part["text"].splitlines() if line.strip())
+                outcome_lines = [line for line in text_lines if line.startswith("ORACLE_REVIEW_OUTCOME:")]
+                # The last non-empty line of the message text, reported verbatim; the controller decides what it means.
+                last_line = text_lines[-1] if text_lines else None
             candidates.append({
                 "root": root_id,
                 "session": child["id"],
@@ -1188,6 +1191,7 @@ def oracle_reviews(kind, number):
                 "snapshot_complete": complete and bool(messages),
                 "final_finish": newest.get("finish") if newest is not None else None,
                 "outcome_lines": outcome_lines,
+                "last_line": last_line,
             })
     return {"kind": kind, "number": int(number), "candidates": candidates}
 
