@@ -28,7 +28,8 @@ These messages come from onboarding. Each one fails closed, so fix the cause and
 
 | Message (abridged) | Cause and fix |
 | --- | --- |
-| `A running OpenCode V2 service is required by the current safe wrapper.` | The OpenCode V2 API did not answer with a 2.x version. Start OpenCode V2 and rerun onboarding. See [INSTALLATION.md](INSTALLATION.md#onboarding). |
+| `A running OpenCode V2 service is required by the current safe wrapper.` | `opencode api GET /api/info` answered with a version that is not 2.x. Start or upgrade OpenCode V2, then rerun onboarding. See [INSTALLATION.md](INSTALLATION.md#onboarding). |
+| `Command rc=…: opencode api GET /api/info` | The OpenCode CLI call itself failed. Check that OpenCode V2 is running and reachable, then rerun onboarding. The exact CLI behaviour is not verified here. |
 | `OMO Slim role <role> is unavailable in the OpenCode V2 service.` | The `orchestrator`, `fixer` or `oracle` agent is not registered in OpenCode V2. Install or fix Oh My OpenCode Slim, then rerun onboarding. Onboarding makes no model request, so a successful check does not prove the provider works. |
 | `Unset temporary GH_TOKEN/GITHUB_TOKEN` | Unset `GH_TOKEN` and `GITHUB_TOKEN`. The background service needs the persistent `gh` login. |
 | `Checkout origin does not match repository` | The existing checkout's `origin` is a different repository. Use the right URL or fix the checkout. |
@@ -51,7 +52,7 @@ Repositories that cannot use branch protection or rulesets cannot be onboarded u
 
 ## Lifecycle command refused
 
-`update`, `rollback`, `remove`, `uninstall`, and the ruleset consent step refuse to run inside an agent session. This happens when `OPENCODE_SESSION_ID`, any `AUTONOMY_*` variable, or `AUTOCONTROLLER_LEARNING_INSTRUCTIONS` is set. Run the command from a normal terminal. The refusal is a logical guard, not a sandbox. See [SECURITY.md](SECURITY.md).
+`update`, `rollback`, `remove`, `uninstall` and the ruleset consent step refuse to run inside an agent session. The variables that trigger the refusal are listed in [SECURITY.md](SECURITY.md#what-the-controller-guards-logical-guards). Run the command from a normal terminal. The refusal is a logical guard, not a sandbox. See [SECURITY.md](SECURITY.md).
 
 ## Service does not start or stops after a change
 
@@ -89,9 +90,9 @@ Repositories that cannot use branch protection or rulesets cannot be onboarded u
 ## Release is blocked
 
 - An open Issue with the `release-blocker` label blocks a release.
-- A feature release waits for the configured approver's comment `APPROVE FEATURE RELEASE <tag> <sha>`. The approval must be newer than the controller's `AUTOCONTROLLER_FEATURE_RELEASE_REQUEST` comment for the same tag and SHA.
+- A feature release waits for the configured approver's reply to the controller's request comment. The exact strings and rules are in [USAGE.md](USAGE.md#releases).
 - Main CI must be green on the candidate commit before publication.
-- A feature or initial release needs `docs/releases/<tag>.evidence.json`. See [releases/README.md](releases/README.md).
+- For AutoController's own feature or initial releases, the `release.yml` candidate job also requires `docs/releases/<tag>.evidence.json`. The controller does not read it. See [releases/README.md](releases/README.md).
 
 ## Installed on an unsupported system
 

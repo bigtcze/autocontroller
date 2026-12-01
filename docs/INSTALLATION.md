@@ -10,7 +10,7 @@ This page covers installing AutoController on a dedicated Linux host and complet
 
 ## Prerequisites
 
-- **A dedicated account or VM.** Use a normal, non-root, sudo-capable user. The installer refuses to run as root. Onboarding needs temporary sudo for package installation and user lingering. The controller itself does not need passwordless sudo. See [SECURITY.md](SECURITY.md).
+- **A dedicated account or VM.** Use a normal, non-root, sudo-capable user. The installer refuses to run as root. `install.sh` uses temporary sudo for package installation and user lingering. Onboarding does not. The controller itself does not need passwordless sudo. See [SECURITY.md](SECURITY.md).
 - **A running OpenCode V2 service, with OpenCode on `PATH`.** The installer requires an `opencode` binary. Onboarding calls `opencode api GET /api/info` and needs a 2.x version, then `/api/agent/{orchestrator,fixer,oracle}`. It makes no model request. Oh My OpenCode Slim must provide those three agents. The binary location recorded in config defaults to `~/.opencode/bin/opencode`. The systemd unit starts after `opencode-v2.service`, which only orders startup and does not make the controller start or require it.
 - **A persistent provider configuration** for OpenCode. The controller does not configure providers.
 - **A GitHub account** that can authorize GitHub CLI, create a GitHub Project, and push to and merge in the target repository. Onboarding assumes repository-owner Project creation rights.
@@ -59,7 +59,7 @@ Engram installs on the first service start. Its stable release is checked again 
 
 Onboarding is interactive. It proceeds in these steps:
 
-0. **OpenCode runtime check.** Before anything else, it confirms the OpenCode V2 service and the three OMO Slim roles (see Prerequisites). If the service is not running, it stops with `A running OpenCode V2 service is required by the current safe wrapper.`, or with `OMO Slim role <role> is unavailable in the OpenCode V2 service.` for a missing role. Start OpenCode V2 and rerun onboarding.
+0. **OpenCode runtime check.** Before anything else, it confirms the OpenCode V2 service and the three OMO Slim roles (see Prerequisites). If `opencode api GET /api/info` answers with a version that does not start with `2.`, onboarding stops with `A running OpenCode V2 service is required by the current safe wrapper.` If that command itself fails, onboarding stops with the command's error (`Command rc=…`). If a role's `/api/agent/<role>` lookup fails, it stops with `OMO Slim role <role> is unavailable in the OpenCode V2 service.` Fix the OpenCode V2 service or the OMO Slim role, then rerun onboarding.
 1. **GitHub authorization.** It uses the official GitHub CLI device flow. Follow the browser instruction it prints. It requests the `project` and `workflow` scopes at login, and adds `repo` if the account lacks it. A temporary `GH_TOKEN` or `GITHUB_TOKEN` is refused, because the background service needs the persistent `gh` login.
 2. **Repository URL.** Enter the URL of a repository you control. An existing checkout must have the same `origin`, and must have no local changes.
 3. **Confirmation.** Confirm that autonomous changes are allowed. You authorize the controller to create and merge reviewed pull requests under your account's permissions, including for existing open Issues. It cannot bypass required checks or rules using administrative merge flags. Existing branch protection is not removed. An empty repository gets a minimal initial commit to establish a base branch.

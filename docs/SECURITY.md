@@ -26,7 +26,7 @@ These guards stop the controller from doing certain things. They are **logical g
 
 ## Onboarding privileges
 
-Onboarding requires a normal user with **temporary sudo** for package installation and user lingering. The installer refuses root. After onboarding, the controller runs as the normal user and does not need sudo.
+`install.sh` requires a normal user with **temporary sudo** for package installation and user lingering. The installer refuses root. Onboarding itself does not use sudo. After onboarding, the controller runs as the normal user and does not need sudo.
 
 ## GitHub and Project authorization
 

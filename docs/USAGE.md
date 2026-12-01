@@ -8,7 +8,7 @@ Command reference for the `autocontroller` CLI. Run these from a normal terminal
 | --- | --- |
 | `autocontroller add [URL]` | Enrolls another repository (the URL is optional; without it you are prompted). Restarts the service gracefully to load configuration. |
 | `autocontroller status` | Shows the installed version, service state, the kept previous release, each project's cycle phase, drain and memory-failure markers, and the last update result. Read-only. |
-| `autocontroller doctor` | Verifies the installed program files against `MANIFEST.sha256` (release installs), the unit and CLI links, and leftover interrupted operations. It reports problems and exits nonzero. It does not repair anything. |
+| `autocontroller doctor` | Verifies the installed program files against `MANIFEST.sha256` (release installs), the unit and CLI links, and leftover interrupted operations. It also runs the OpenCode runtime check and the controller's `--check`. It reports problems and exits nonzero. It does not repair anything. |
 | `autocontroller logs` | Follows the service journal (`journalctl --user -u autocontroller.service -n 50 -f`). |
 | `autocontroller memory` | Runs the Engram health check (`memory.py --health`). |
 | `autocontroller memory inspect OWNER/REPO [--query TEXT] [--shared]` | Read-only inspection of one repository's memory, optionally filtered by query, or of the shared scope. |
@@ -46,6 +46,7 @@ autocontroller logs
 - Work is selected from the repository's dedicated GitHub Project. Add real repository Issues to that Project. Draft Project cards are not work.
 - The controller never adds Issues to the Project after onboarding. Membership in the Project, with a nonterminal status, is what authorizes an Issue.
 - Each repository has its own Project, checkout, checkpoint, retry state and local memory.
+
 ## Releases
 
 Release automation is designed in [ARCHITECTURE.md](ARCHITECTURE.md#release-automation). This section is the how-to. Release automation is enabled through `release.enabled` in the configuration.
@@ -56,11 +57,11 @@ To request a release:
 2. The agent opens one reviewed release-preparation PR for the Issue. Its body must close the Issue (`Closes #N`). For a maintenance release the controller instead looks for a PR whose body contains the line `Autocontroller-Release: vX.Y.Z`. Only same-repository PRs count.
 3. After the PR merges and push CI passes on the merged commit, the controller decides whether approval is needed. An initial release, a major or minor bump, or a title containing "feature release" needs approval. A patch release goes straight to publication.
 4. For a feature or initial release, the controller posts a comment starting `AUTOCONTROLLER_FEATURE_RELEASE_REQUEST tag=<tag> sha=<sha>` on the Issue. The configured approver (`release.approver`) must post a **newer** comment whose body is exactly `APPROVE FEATURE RELEASE <tag> <sha>`. Any change to the candidate SHA needs a new approval.
-5. For AutoController's own releases, feature and initial releases also need the owner-committed `docs/releases/<tag>.evidence.json` at the tag commit. AutoController's `release.yml` qualify job enforces it with `release_artifacts.py qualify`; the controller does not read that file, and a managed repository's own release workflow decides its own checks. See [releases/README.md](releases/README.md).
+5. For AutoController's own releases, feature and initial releases also need the owner-committed `docs/releases/<tag>.evidence.json` at the tag commit. AutoController's `release.yml` `candidate` job enforces it with `release_artifacts.py qualify`; the controller does not read that file, and a managed repository's own release workflow decides its own checks. See [releases/README.md](releases/README.md).
 
 Before tagging, the controller requires green main CI on the candidate and no open Issues with the configured blocker label (`release.blocker_label`, default `release-blocker`). It then pushes an annotated tag. The tag starts `release.yml`, and the controller verifies the published GitHub Release and its `required_assets`.
 
-Maintenance (patch) releases are proposed automatically once `maintenance_days` have passed since the last release and at least `maintenance_min_renovate_prs` Renovate PRs have merged. They go straight to publication without an approval request. A feature release Issue that is already active suppresses them.
+Maintenance (patch) releases are proposed automatically. They need an existing published release, at least `maintenance_days` since it, at least `maintenance_min_renovate_prs` merged Renovate PRs, and no other merged PR since then unless that PR is technical. A PR is technical if it is a verified Renovate PR or carries one of these labels: `dependencies`, `dependency`, `maintenance`, `chore`, `security`, `bugfix`, `bug` or `fix`. A feature release Issue that is already active suppresses them. They go straight to publication without an approval request.
 
 ## Configuration changes
 

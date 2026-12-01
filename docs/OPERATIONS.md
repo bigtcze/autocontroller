@@ -98,8 +98,7 @@ For `--install-only` from a source checkout, see [INSTALLATION.md](INSTALLATION.
 
 ## Checking state
 
-- `autocontroller status` shows the installed version, service state, the kept previous release, each project's cycle phase, drain and memory-failure markers, and the last update result.
-- `autocontroller doctor` verifies the program files against `MANIFEST.sha256` (release installs), the unit and CLI links, and leftover interrupted operations. It reports problems and exits nonzero, but it repairs nothing.
+Use `autocontroller status` and `autocontroller doctor` as described in [USAGE.md](USAGE.md#commands).
 
 ## Memory and the daily startup
 

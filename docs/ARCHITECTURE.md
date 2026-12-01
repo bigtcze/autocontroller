@@ -31,7 +31,7 @@ Each repository has its own Project, checkout, checkpoint, retry state and local
 ```mermaid
 stateDiagram-v2
     [*] --> selection
-    [*] --> code: Renovate PR or maintenance release
+    [*] --> code: Bootstrap, Renovate PR or maintenance release
     selection --> code: Issue selected
     code --> ci: Draft PR, then ready
     ci --> merge: Approve evidence and required check on exact head
@@ -77,6 +77,8 @@ These are instructions to agents. The controller does not observe or enforce the
 ## Review protocol
 
 This is the detailed contract for the independent review gate. It applies to every PR that reaches a ready head for merge.
+
+If a review cannot be read, for example during an OpenCode or GitHub outage, the task keeps waiting with backoff. It never merges on missing evidence.
 
 **What the controller checks.** Before a ready head can merge, the controller verifies that:
 
@@ -136,13 +138,13 @@ When an agent reports an objective external prerequisite, it writes a final `AUT
 
 Releases use native, tag-triggered workflows. The controller and the owner publish releases. Agents never create tags or releases.
 
-- **Feature releases** need the configured approver's explicit approval of the version and the exact commit. The controller posts a request comment that starts with `AUTOCONTROLLER_FEATURE_RELEASE_REQUEST tag=<tag> sha=<sha>`. The approver must then post a **newer** comment whose body is exactly `APPROVE FEATURE RELEASE <tag> <sha>`.
+- **Feature releases** need the configured approver's explicit approval of the version and the exact commit. The request and approval comment rules are in [USAGE.md](USAGE.md#releases).
 - **Technical maintenance releases** follow the configured cadence (`maintenance_days` and `maintenance_min_renovate_prs`). They are eligible without a feature approval, but still need a green main CI and no open release blockers.
 - **Release blocker.** Open Issues with the blocker label block a release. The label is `release.blocker_label`, default `release-blocker`. A missing label also blocks, because the controller cannot prove there are no blockers. Onboarding creates only the default label.
 - **Publication.** Before tagging, the controller waits for green main CI on the candidate commit and checks for open release blockers. It then pushes an annotated tag on the candidate SHA. The tag starts `release.yml`. The controller waits for the published GitHub Release and checks its `required_assets` before it finishes.
-- **Evidence.** Feature and initial releases need `docs/releases/<tag>.evidence.json` at the tag commit. See [releases/README.md](releases/README.md).
+- **Evidence (AutoController's own releases only).** Feature and initial releases of AutoController need `docs/releases/<tag>.evidence.json` at the tag commit. The `candidate` job of AutoController's `release.yml` checks it with `release_artifacts.py qualify`. The controller does not read this file. A managed repository's release workflow sets its own checks. See [releases/README.md](releases/README.md).
 
-Release policy is enforced by the controller. Whether the published assets are correct depends on the release workflow and its checks.
+The controller enforces the approval, blocker, main-CI and tag-verification gates above. Whether the published assets are correct depends on the release workflow and its checks.
 
 ## Where to go next
 

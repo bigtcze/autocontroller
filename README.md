@@ -19,10 +19,10 @@ It does **not**:
 ## Key capabilities
 
 - **Native GitHub workflow:** Issues, one dedicated Project per repository, draft pull requests and merges. There is no separate tracker.
-- **Gated merges:** the required check must pass on the exact head commit, the merged commit must pass push CI, and an independent oracle review must cover the exact head tree.
+- **Gated merges and completion:** the required check must pass on the exact head commit, the merged commit must pass push CI, and an independent oracle review must cover the exact head tree.
 - **Resumable work:** checkpoints, retries and rate-limit backoff survive restarts. Waiting on CI uses no AI tokens.
 - **Renovate first:** pull requests from the verified `renovate[bot]` identity in the same repository take priority.
-- **Managed lifecycle:** `update`, `rollback` and `remove` for the installed controller, with checksum checks, health checks and automatic restore.
+- **Managed lifecycle:** `update`, `rollback` and `uninstall` for the installed controller, with checksum checks, health checks and automatic restore. `remove` takes one repository out of the configuration.
 - **Repository-scoped memory:** a mandatory Engram backend keeps per-repository notes, with filtered shared knowledge.
 
 ## How it works
@@ -81,7 +81,7 @@ The installer provisions missing system tools, enables user lingering, installs 
 2. **Authorize GitHub** through the official CLI device flow. Follow the browser instruction it prints.
 3. **Enter the URL** of a repository you control, and confirm that the controller may make autonomous changes. You authorize it to create and merge reviewed pull requests under your account's permissions. It cannot bypass required checks or rules.
 4. **Satisfy the branch-protection prerequisite.** Onboarding checks that the default branch requires the `required` status check. If it does not, a repository admin must add that protection, or consent to one new ruleset. Existing protection is never removed or weakened.
-5. **Admit Issues to the Project.** Onboarding creates a dedicated GitHub Project and shows its URL. Add real repository Issues to it. The controller never adds Issues itself after onboarding; agents may add follow-ups for an authorized task (see [SECURITY.md](docs/SECURITY.md#github-and-project-authorization)). The bootstrap Issue runs first: your Issues start only after its PR merges and push CI passes.
+5. **Admit Issues to the Project.** Onboarding creates a dedicated GitHub Project and shows its URL. Add real repository Issues to it. The controller never adds Issues itself after onboarding; agents may add follow-ups for an authorized task (see [SECURITY.md](docs/SECURITY.md#github-and-project-authorization)). Do not enable the Project's built-in Auto-add workflow. The bootstrap Issue runs first: your Issues start only after its PR merges and push CI passes.
 6. **Authorize Renovate.** After the bootstrap PR has added the Renovate configuration, install the [Renovate GitHub App](https://github.com/apps/renovate) for the repository. Only same-repository PRs from the verified `renovate[bot]` identity get priority.
 
 Onboarding details, the rerun behaviour and the plan limits are in [docs/INSTALLATION.md](docs/INSTALLATION.md).
@@ -112,7 +112,7 @@ The full command reference is in [docs/USAGE.md](docs/USAGE.md). Lifecycle comma
 | [TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) | Common errors and how to resolve them |
 | [VALIDATION.md](docs/VALIDATION.md) | Release-readiness evidence and known limitations |
 | [DEVELOPMENT.md](docs/DEVELOPMENT.md) | Contributing, local checks and test suites |
-| [releases/README.md](docs/releases/README.md) | Feature release evidence and approval |
+| [releases/README.md](docs/releases/README.md) | AutoController's own release evidence |
 
 ## Security boundary
 
