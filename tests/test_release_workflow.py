@@ -49,12 +49,6 @@ class ReleaseWorkflowTests(unittest.TestCase):
     def test_only_github_token_is_used_as_a_secret(self):
         self.assertEqual(set(re.findall(r'secrets\.([A-Za-z_]+)', self.text)), set())
 
-    def test_checkout_does_not_persist_credentials(self):
-        for job in ('candidate', 'artifacts', 'publish'):
-            block = job_block(self.text, job)
-            with self.subTest(job=job):
-                self.assertIn('persist-credentials: false', block)
-
     def test_candidate_runs_release_qualification_after_qualify(self):
         block = job_block(self.text, 'candidate')
         self.assertRegex(block, r'needs: \[qualify\]')

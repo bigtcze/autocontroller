@@ -7,18 +7,23 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import importlib
+import inspect
 import io
 import json
 import os
+import pkgutil
 import re
 import subprocess
 import sys
 import tarfile
 import tempfile
 import unittest
+from collections import Counter
 from pathlib import Path
 from unittest import mock
 
+import vmtest
 from vmtest import cloudinit, fetch, harness, manifest, qemu, runner, source
 from vmtest.runner import ScenarioAbort
 
@@ -384,6 +389,30 @@ class RunnerSemanticsTests(TempDirTest):
 
 
 class HarnessWiringTests(unittest.TestCase):
+    def test_every_scenario_step_function_is_wired_exactly_once(self):
+        discovered = sorted(name for _, name, _ in pkgutil.iter_modules(vmtest.__path__) if name.startswith('scenario'))
+        self.assertTrue(discovered, 'no vmtest.scenario* modules discovered')
+        self.assertIn('scenario', discovered)
+        modules = [importlib.import_module('vmtest.' + name) for name in discovered]
+        module_names = {mod.__name__ for mod in modules}
+        defined = {}  # id(func) -> 'module.name', public step_* functions defined in the scenario modules
+        for mod in modules:
+            for name, func in inspect.getmembers(mod, inspect.isfunction):
+                if func.__module__ == mod.__name__ and name.startswith('step_'):
+                    defined[id(func)] = f'{mod.__name__}.{name}'
+        self.assertTrue(defined, 'no step_* functions found in the scenario modules')
+        # Harness-own step functions (wait_ssh, transfer) are excluded: they do not come from these modules.
+        wired = [s.func for s in harness.steps() if getattr(s.func, '__module__', None) in module_names]
+        counts = Counter(id(f) for f in wired)
+        duplicates = sorted(defined.get(i, repr(i)) for i, n in counts.items() if n > 1)
+        self.assertEqual(duplicates, [], 'step function wired more than once in harness.steps()')
+        missing = sorted(defined[i] for i in set(defined) - set(counts))
+        self.assertEqual(missing, [],
+                         'step_* functions defined in vmtest scenario modules but not wired into harness.steps(): '
+                         + ', '.join(missing))
+        self.assertEqual(set(counts), set(defined),
+                         'wired step functions must equal the step_* functions in the scenario modules')
+
     def test_only_the_final_collect_step_is_flagged_and_it_is_last(self):
         steps = harness.steps()
         self.assertEqual(sum(1 for s in steps if s.collect), 1)
