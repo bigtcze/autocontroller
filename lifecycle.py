@@ -4,7 +4,8 @@
 Safety invariants (logical guards, not a sandbox):
 - Controller-spawned agent sessions carry AUTONOMY_* markers. Refuse lifecycle
   changes while any is present so an agent cannot upgrade or remove its controller.
-- Only names in release_artifacts.PROGRAM_FILES are ever written or removed.
+- Only names in a validated program set (the release's PROGRAM.json, a snapshot record, or the
+  installed tree's own lists) are ever written or removed.
 - Writes are staged next to the destination and atomically replaced.
 """
 from __future__ import annotations
@@ -97,7 +98,8 @@ def _remove(path: Path):
 
 
 # ---- program sets ------------------------------------------------------------------
-# A tree's program set is the lists in ITS OWN release_artifacts.py, never the running code's.
+# A tree's program set comes from its OWN PROGRAM.json (or, for a source install without one, its own
+# release_artifacts.py lists), and a snapshot's from its SNAPSHOT.json; never the running code's.
 # An update installs exactly what the verified release declares; a rollback restores exactly
 # the set its snapshot held (names a newer release added are removed, dropped ones restored).
 PROTECTED_NAMES = frozenset({'config.json', 'state', 'updates', 'rollback', 'VERSION', 'MANIFEST.sha256',
@@ -151,6 +153,18 @@ def _check_program(program: dict, origin: str) -> dict:
     return program
 
 
+def _read_program_json(path: Path, origin: str) -> dict:
+    """Read and validate an existing regular PROGRAM.json (already checked by the caller) into a program set.
+
+    Read with json; nothing is imported or executed. `origin` ('release' or 'installed') labels every refusal.
+    """
+    try:
+        doc = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        raise LifecycleError(f'{origin} PROGRAM.json is unreadable: {type(exc).__name__}') from exc
+    return _check_program(_program_from_release_json(doc, origin), origin)
+
+
 def staged_program(tree: Path) -> dict:
     """N6: the program set of a STAGED (incoming) release: its PROGRAM.json is required and must be valid.
 
@@ -159,28 +173,21 @@ def staged_program(tree: Path) -> dict:
     path = tree / 'PROGRAM.json'
     if path.is_symlink() or not path.is_file():
         raise LifecycleError('release has no PROGRAM.json; refusing it')
-    try:
-        doc = json.loads(path.read_text(encoding='utf-8'))
-    except (OSError, UnicodeDecodeError, ValueError) as exc:
-        raise LifecycleError(f'release PROGRAM.json is unreadable: {type(exc).__name__}') from exc
-    return _check_program(_program_from_release_json(doc, 'release'), 'release')
+    return _read_program_json(path, 'release')
 
 
 def installed_program(tree: Path) -> dict:
     """N6 hybrid rule for the INSTALLED tree (the code already running as this user).
 
     Use PROGRAM.json if present. Otherwise parse the installed release_artifacts.py with ast (literal lists
-    only; nothing is imported or executed). If neither gives a valid set, refuse.
+    only; nothing is imported or executed). If neither gives a valid set, refuse. Presence of the declared
+    files is not checked here; program_set does that for an incoming release.
     """
     path = tree / 'PROGRAM.json'
     if path.exists() or path.is_symlink():
         if path.is_symlink() or not path.is_file():
             raise LifecycleError('installed PROGRAM.json is not a regular file; refusing')
-        try:
-            doc = json.loads(path.read_text(encoding='utf-8'))
-        except (OSError, UnicodeDecodeError, ValueError) as exc:
-            raise LifecycleError(f'installed PROGRAM.json is unreadable: {type(exc).__name__}') from exc
-        return _check_program(_program_from_release_json(doc, 'installed'), 'installed')
+        return _read_program_json(path, 'installed')
     source = tree / 'release_artifacts.py'
     if source.is_symlink() or not source.is_file():
         raise LifecycleError('installed tree has no PROGRAM.json and no release_artifacts.py; refusing')
@@ -191,21 +198,20 @@ def installed_program(tree: Path) -> dict:
     return _check_program(_program_from_lists(lists), 'installed')
 
 
-def program_set(tree: Path, *, present: bool = True) -> dict:
-    """The program set a tree declares, plus the presence checks for an incoming release.
+def program_set(tree: Path) -> dict:
+    """The program set of an incoming (staged) release, plus its presence checks.
 
-    Staged trees (present=True) must carry a valid PROGRAM.json; the installed rule above applies otherwise.
-    Every name must be unique, plain, and present in the tree (files as regular files, directories as
-    real directories). Anything else refuses before any change is made.
+    The release must carry a valid PROGRAM.json (staged_program). Every declared name must be present in
+    the tree (files as regular files, directories as real directories). Anything else refuses before any
+    change is made. The installed tree uses installed_program directly and has no presence requirement.
     """
-    program = staged_program(tree) if present else installed_program(tree)
-    if present:
-        for name in program['executable'] + program['data']:
-            if (tree / name).is_symlink() or not (tree / name).is_file():
-                raise LifecycleError(f'release is missing program file: {name}')
-        for name in program['dirs']:
-            if (tree / name).is_symlink() or not (tree / name).is_dir():
-                raise LifecycleError(f'release is missing program directory: {name}')
+    program = staged_program(tree)
+    for name in program['executable'] + program['data']:
+        if (tree / name).is_symlink() or not (tree / name).is_file():
+            raise LifecycleError(f'release is missing program file: {name}')
+    for name in program['dirs']:
+        if (tree / name).is_symlink() or not (tree / name).is_dir():
+            raise LifecycleError(f'release is missing program directory: {name}')
     return program
 
 
@@ -635,11 +641,6 @@ def snapshot_program(snap: Path) -> tuple[dict, list[str]]:
     return program, absent
 
 
-def _installed_program(target: Path) -> dict:
-    """The installed tree's own set, from its installed release_artifacts.py (presence not required)."""
-    return program_set(target, present=False)
-
-
 def _prune(target: Path, old: dict, keep: dict):
     """Remove names the old set installed but the kept set no longer declares (never a kept name)."""
     keep_names = set(program_names(keep))
@@ -669,7 +670,7 @@ def ensure_no_swap(target: Path):
 def stage_swap(target: Path, src: Path, new: dict):
     """Snapshot the current set, then install the verified release's set `new` (read from src)."""
     ensure_no_incoming(target)
-    old = _installed_program(target)
+    old = installed_program(target)
     snapshot(target, target / 'rollback' / 'incoming', old)
     install_program_files(src, target, new)
     _prune(target, old, new)
@@ -688,17 +689,13 @@ def abort_swap(target: Path):
     old, absent = snapshot_program(incoming)
     # The set the failed attempt installed is read from the tree as it now stands. If that is
     # unreadable, refuse: restoring without knowing what to remove could leave new-only files.
-    attempted = _installed_program(target)
+    attempted = installed_program(target)
     install_program_files(incoming, target, old, absent)
     _prune(target, attempted, old)
     _remove(incoming)
 
 
-def installed_version(target: Path) -> str | None:
-    return installed_version_at(target)
-
-
-def installed_version_at(tree: Path) -> str | None:
+def installed_version(tree: Path) -> str | None:
     """The tag recorded in a tree's VERSION file (installed, snapshot or previous store)."""
     doc = _read_json(tree / 'VERSION')
     return doc.get('tag') if isinstance(doc, dict) else None
@@ -796,7 +793,7 @@ def enabled_project_count(target: Path) -> int | None:
 def _py_compile_installed(target: Path) -> bool:
     """Compile every installed executable .py file (the installed set). Any failure, or an unreadable set, is False."""
     try:
-        program = _installed_program(target)
+        program = installed_program(target)
     except LifecycleError:
         return False
     for name in program['executable']:
@@ -969,6 +966,13 @@ def update(target: Path, repo: str, *, gh, tag: str | None = None, yes: bool = F
                              f'previous {before or "version"} {state}')
 
 
+def _restore_from_swap(target: Path, swap: Path, prev_program: dict, current: dict):
+    """Restore the release held in rollback/swap, then remove names only the previous set declared."""
+    install_program_files(swap, target, *snapshot_program(swap))
+    _prune(target, prev_program, current)
+    _remove(swap)
+
+
 def rollback(target: Path, *, yes: bool = False, environ, ask=input, drain_timeout: float = DEFAULT_DRAIN_TIMEOUT,
              health_seconds: int = 30, check=None, sleep=time.sleep, clock=time.monotonic,
              ready_timeout: float = DEFAULT_READY_TIMEOUT) -> str:
@@ -986,7 +990,7 @@ def rollback(target: Path, *, yes: bool = False, environ, ask=input, drain_timeo
         target_tag = target_version.get('tag') if isinstance(target_version, dict) else None
         # Every read that can refuse happens before the service is stopped.
         prev_program, prev_absent = snapshot_program(previous)
-        current = _installed_program(target)
+        current = installed_program(target)
         active = _stop_after_drain(target, drain_timeout, sleep, clock)
         swap = target / 'rollback' / 'swap'
         _remove(swap)
@@ -996,9 +1000,7 @@ def rollback(target: Path, *, yes: bool = False, environ, ask=input, drain_timeo
             _prune(target, current, prev_program)
         except BaseException:
             # Partly written: put the current release back before anything can start.
-            install_program_files(swap, target, *snapshot_program(swap))
-            _prune(target, prev_program, current)
-            _remove(swap)
+            _restore_from_swap(target, swap, prev_program, current)
             raise
         reasons: list[str] = []
         ok = verified(target, active=active, health_seconds=health_seconds, check=check, sleep=sleep, clock=clock,
@@ -1006,9 +1008,7 @@ def rollback(target: Path, *, yes: bool = False, environ, ask=input, drain_timeo
         if not ok:
             reason = '; '.join(reasons) or 'health check failed'
             _stop_unhealthy(target)
-            install_program_files(swap, target, *snapshot_program(swap))
-            _prune(target, prev_program, current)
-            _remove(swap)
+            _restore_from_swap(target, swap, prev_program, current)
             restore_reasons: list[str] = []
             restored = verified(target, active=active, health_seconds=health_seconds, check=check, sleep=sleep,
                                 clock=clock, ready_timeout=ready_timeout, reasons=restore_reasons)
@@ -1091,10 +1091,10 @@ def recover(target: Path, *, yes: bool = False, environ, ask=input, drain_timeou
             append_history(target, {'action': 'rollback', 'from': version, 'to': version, 'result': 'recovered'})
             return 'removed the leftover previous.old; the rollback had already completed'
         # Every read that can refuse happens before the service is stopped.
-        swapped_from = installed_version_at(swap)
+        swapped_from = installed_version(swap)
         if state == 'restore':
             program, absent = snapshot_program(swap)
-            attempted = _installed_program(target)
+            attempted = installed_program(target)
         active = _stop_after_drain(target, drain_timeout, sleep, clock)
         if state == 'restore':
             # A failure here keeps swap, so a retry restores the same tree again.

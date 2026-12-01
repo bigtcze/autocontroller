@@ -70,7 +70,7 @@ class RecoverTest(Base):
         install = self.world.install
         previous = install / 'rollback' / 'previous'
         prev_program, prev_absent = lc.snapshot_program(previous)
-        current = lc.program_set(install, present=False)
+        current = lc.installed_program(install)
         swap = install / 'rollback' / 'swap'
         lc.snapshot(install, swap, current)
         if tamper_swap:

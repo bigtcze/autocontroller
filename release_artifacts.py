@@ -31,7 +31,6 @@ EXECUTABLE_PROGRAM_FILES = ('autonomy-controller.py', 'opencode-project-safe.py'
                             'install.sh')
 DATA_PROGRAM_FILES = ('README.md', 'config.example.json', 'autocontroller.service')
 DATA_PROGRAM_DIRS = ('skills', 'standards', 'tests')
-PROGRAM_FILES = {'0700': EXECUTABLE_PROGRAM_FILES, '0600': DATA_PROGRAM_FILES, 'dirs': DATA_PROGRAM_DIRS}
 GENERATED_FILES = ('VERSION', 'MANIFEST.sha256', 'PROGRAM.json')
 PROGRAM_LISTS = ('EXECUTABLE_PROGRAM_FILES', 'DATA_PROGRAM_FILES', 'DATA_PROGRAM_DIRS')
 PROGRAM_KINDS = {'EXECUTABLE_PROGRAM_FILES': 'executable', 'DATA_PROGRAM_FILES': 'data',

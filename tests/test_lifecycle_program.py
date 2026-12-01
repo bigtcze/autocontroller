@@ -15,7 +15,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'tests'))
 import lifecycle as lc  # noqa: E402
 import release_artifacts as ra  # noqa: E402
-from test_lifecycle_update import Base, git  # noqa: E402
+from test_lifecycle_update import Base, git, program_state  # noqa: E402
 
 RELEASE_LISTS = Path(ROOT / 'release_artifacts.py').read_text(encoding='utf-8')
 
@@ -76,6 +76,30 @@ class ProgramSetTest(Base):
         self.rollback()
         self.assertEqual((self.world.install / dropped).read_text(), before,
                          'the dropped file must come back exactly on rollback')
+
+    def test_failed_health_after_rollback_removes_a_name_only_the_previous_set_declared(self):
+        # v1.0.0 (kept in rollback/previous) declares opencode-project-safe.py; the release installed over it
+        # (v1.2.0) does not. The rolled-back tree (v1.0.0) fails its check, so the current release is restored.
+        # Only _restore_from_swap's prune of the previous set removes that file again.
+        dropped = 'opencode-project-safe.py'
+        kept = tuple(n for n in ra.EXECUTABLE_PROGRAM_FILES if n != dropped)
+        self.publish_v110_with(executable=kept)
+        self.update_to_latest()
+        install = self.world.install
+        self.assertEqual(self.world.tag(), 'v1.2.0')
+        self.assertFalse((install / dropped).exists())
+        self.assertTrue((install / 'rollback' / 'previous' / dropped).is_file(), 'precondition: previous declares it')
+        names = [*ra.EXECUTABLE_PROGRAM_FILES, *ra.DATA_PROGRAM_FILES, *ra.DATA_PROGRAM_DIRS, *ra.GENERATED_FILES,
+                 dropped]
+        before = program_state(install, names)
+        with self.assertRaisesRegex(lc.LifecycleError, 'current release was restored'):
+            self.rollback(check=lambda: self.world.tag() != 'v1.0.0')
+        self.assertEqual(self.world.tag(), 'v1.2.0')
+        self.assertEqual(program_state(install, names), before,
+                         'the restored tree must match the current release exactly, byte for byte')
+        self.assertFalse((install / dropped).exists(), 'the name only the previous set declared must be removed')
+        self.assertFalse((install / 'rollback' / 'swap').exists())
+        self.assertEqual(self.history()[-1]['result'], 'failed_restored')
 
     def test_release_that_drops_readme_and_declares_so_installs(self):
         # N3: verify_extracted used to refuse any release missing a file in THIS code's list, even when

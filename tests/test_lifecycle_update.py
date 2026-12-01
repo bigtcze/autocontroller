@@ -54,6 +54,24 @@ def good_marker(pid: int) -> dict:
     return {'schema': 1, 'pid': pid, 'started': fake_start_ticks(pid), 'at': 1}
 
 
+def program_state(install: Path, names) -> dict:
+    """The bytes of each named entry under install, so a test can compare the exact on-disk program state.
+
+    A file maps to its bytes, a directory to {relative path: bytes} for every file under it, and a missing
+    entry to None.
+    """
+    state = {}
+    for name in names:
+        path = install / name
+        if path.is_dir() and not path.is_symlink():
+            state[name] = {str(p.relative_to(path)): p.read_bytes() for p in sorted(path.rglob('*')) if p.is_file()}
+        elif path.is_file() and not path.is_symlink():
+            state[name] = path.read_bytes()
+        else:
+            state[name] = None
+    return state
+
+
 class FakeService:
     """Stands in for systemctl --user. Start fails when the installed VERSION is in fail_start_for.
 
