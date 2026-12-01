@@ -1638,24 +1638,37 @@ class ProjectWorker:
     def route_negative_review(self, checkpoint: dict, key: str, head: str, evidence: dict, body_hash: str):
         """The latest independent oracle review of this tree requested changes (a negative result, not missing).
 
-        Returns to the agent (fixer). A repeat of the same negative session on an unchanged tree is a BLOCKER with a
-        one-hour retry. A repairing Renovate checkpoint stays in `ci` (no agent runs there). The PR body hash is
-        stored, so a re-approval of the same tree is refused unless the description changed (B4).
+        Returns to the agent (fixer). A repeat of the same negative over unchanged evidence is a BLOCKER with a
+        one-hour retry. A repairing Renovate checkpoint stays in `ci` (no agent runs there).
+
+        State (all four `review_negative_*` fields are per tree; the checkpoint is popped on approve):
+          review_negative_tree         tree of the last negative observed.
+          review_negative_session      oracle session of the last negative observed.
+          review_negative_body         PR body hash at the last REVIEW that was negative (B4 approve refusal;
+                                       a new session's negative sets it to the body it reviewed).
+          review_negative_seen_body    PR body hash at the last SIGHTING of any negative on this tree (B6/B7).
+
+        Classification, using the body the previous review or sighting covered:
+          unchanged        same tree and the body equals the body of the previous review (for a different session)
+                           or of its last sighting (for the same session). Nothing changed, so the hourly BLOCKER.
+          described_changed same tree and session, body differs from the last sighting. Route with 600 s and ask for a
+                           NEW oracle review of the corrected description. No BLOCKER.
+          new              a new tree, or a first observation. Route with 600 s; the binding is set.
+
+        A B4 refusal reads only `review_negative_body`, so a new session's negative binds the body it reviewed.
         """
         tree, session = str(evidence.get("tree") or ""), str(evidence.get("session") or "")
         same_tree = checkpoint.get("review_negative_tree") == tree
         same = same_tree and checkpoint.get("review_negative_session") == session
-        # The binding (B4 approve refusal) is set by the first observation of a negative on this tree, and a later
-        # sighting never moves it. A description correction made after the negative stays a change.
-        if not same or "review_negative_body" not in checkpoint:
-            checkpoint["review_negative_body"] = body_hash
-        # Three-way state, from the body as of the PREVIOUS sighting of any negative on this tree (B6):
-        #   unchanged:       same tree and same description as last seen, whatever the session. Nothing changed,
-        #                    so this is a repeated negative over unchanged evidence (#48 forbids the paid pass).
-        #   described_changed: same tree and session, description edited since last seen; a NEW oracle is needed.
-        #   new:             a new tree or a first observation (the binding above is set).
-        unchanged = same_tree and checkpoint.get("review_negative_seen_body") == body_hash
+        # B7: the body to compare against is the one the previous REVIEW covered for a different session, and the
+        # last SIGHTING for the same session. Computed before the fields below are overwritten.
+        prior_reviewed = checkpoint.get("review_negative_seen_body") if same else checkpoint.get("review_negative_body")
+        unchanged = same_tree and prior_reviewed == body_hash
         described_changed = same and not unchanged and checkpoint.get("review_negative_seen_body") not in (None, body_hash)
+        if not same or "review_negative_body" not in checkpoint:
+            # A new session (or first observation) reviewed the current body, so the binding is that body. A repeat
+            # of the same session never moves it (B5), so a description edit after the negative stays a change.
+            checkpoint["review_negative_body"] = body_hash
         checkpoint["review_negative_seen_body"] = body_hash
         feedback = (
             f"The latest independent oracle review of tree {tree[:12]} (session {session}) requested changes. "

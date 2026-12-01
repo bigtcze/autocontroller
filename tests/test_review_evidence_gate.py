@@ -345,6 +345,45 @@ class ReviewGate(unittest.TestCase):
         self.finish()
         self.assertEqual(self.merges[-1][-1], SHA)
 
+    def test_b7_new_session_negative_on_a_corrected_description_is_routed_then_a_fresh_repeat_blocks(self):
+        # B7 two-pass: ses1 negative on A; description becomes B (described_changed, no BLOCKER); a NEW ses2 says
+        # changes on (T, B): that is a real review of the correction, so it routes at 600 s with no BLOCKER and binds
+        # B. A fresh ses3 on the unchanged (T, B) is then the repeat over unchanged evidence: the hourly BLOCKER.
+        self.candidates = [cand('changes', session='ses1', idle=2)]
+        self.checkpoint('ci')
+        self.cycle()  # ses1 negative on A, 600 s
+        self.assertLess(self.w.retry_map()['issue:68']['until'] - m.time.time(), 3000)
+        self.pr['body'] = 'corrected description B'
+        cp = self.cp()
+        cp['phase'] = 'ci'
+        self.w.save_checkpoint(cp)
+        self.w.clear_retry('issue:68')
+        self.cycle()  # ses1 still newest, body B observed: described_changed, no BLOCKER
+        self.assertNotIn('review-negative:issue:68', json.loads(self.w.notices_file.read_text())
+                         if self.w.notices_file.exists() else {})
+        self.candidates = [cand('changes', session='ses2', idle=9)]  # a NEW oracle reviews (T, B) and says changes
+        cp = self.cp()
+        cp['phase'] = 'ci'
+        self.w.save_checkpoint(cp)
+        self.w.clear_retry('issue:68')
+        self.cycle()
+        self.assertNotIn('review-negative:issue:68', json.loads(self.w.notices_file.read_text())
+                         if self.w.notices_file.exists() else {}, 'a new session reviewing the correction is not a repeat')
+        self.assertLess(self.w.retry_map()['issue:68']['until'] - m.time.time(), 3000, 'routes at the short retry')
+        self.assertEqual(self.cp()['review_negative_session'], 'ses2')
+        self.assertEqual(self.cp()['review_negative_body'], m.hashlib.sha256(b'corrected description B').hexdigest(),
+                         'a new session binds the body it reviewed')
+        self.candidates = [cand('changes', session='ses2', idle=9), cand('changes', session='ses3', idle=12)]
+        cp = self.cp()
+        cp['phase'] = 'ci'
+        self.w.save_checkpoint(cp)
+        self.w.clear_retry('issue:68')
+        self.cycle()  # ses3 is a fresh session on the unchanged (T, B): the repeat over unchanged evidence
+        notices = json.loads(self.w.notices_file.read_text())
+        self.assertIn('BLOCKER', notices['review-negative:issue:68']['message'])
+        self.assertGreater(self.w.retry_map()['issue:68']['until'] - m.time.time(), 3000)
+        self.assertEqual(self.merges, [])
+
     def test_b6_fresh_changes_session_on_unchanged_tree_and_description_is_hourly_blocker(self):
         # A fresh oracle session re-reviews unchanged evidence and says changes again: #48 forbids a paid pass
         # on unchanged evidence, so this is the hourly BLOCKER, even though the session id is new.
