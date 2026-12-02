@@ -1829,6 +1829,37 @@ class QualificationRepairScenario(CoordinatorHarness):
         self.assertEqual(self.mutations_to('dispatches'), [], 'a failed SHA is never re-dispatched')
         self.assertEqual(self.coord()['phase'], 'qualify')
 
+    def test_repair_issue_is_searched_and_created_with_the_configured_blocker_label(self):
+        # With a custom blocker_label the repair Issue must carry that label, so it blocks the release.
+        # The search for an existing repair Issue must use the same label, not the canonical one.
+        self.worker.release_cfg['blocker_label'] = 'ship-blocker'
+        self.store.set_labels(REPO, ('release-blocker', 'ship-blocker'))
+        self._to_qualify_on_controller_repo()
+        self.vm_run(MAIN_A, run_id=9003, conclusion='failure', jobs_ok=False)
+        viewer = self.worker.viewer()
+        real_pages = ctl.gh_api_pages
+        seen = []
+
+        def recording_pages(path, *a, **kw):
+            seen.append(path)
+            return real_pages(path, *a, **kw)
+        with mock.patch.object(ctl, 'gh_api_pages', side_effect=recording_pages):
+            self.worker.ensure_repair_issue(viewer, MAIN_A, 9003, ctl.releases.VM_LIFECYCLE_WORKFLOW)
+        searches = [p for p in seen if '/issues?state=all' in p and 'creator=' in p]
+        self.assertEqual(len(searches), 1, 'the repair search runs once')
+        self.assertIn('labels=ship-blocker', searches[0], 'the repair search uses the configured label')
+        self.assertNotIn('labels=release-blocker', searches[0])
+        creates = [m['argv'] for m in self.store.mutations()
+                   if 'title=Release qualification failed' in ' '.join(m['argv'])]
+        self.assertEqual(len(creates), 1, 'one repair Issue is created')
+        self.assertIn('labels[]=ship-blocker', creates[0], 'the repair Issue carries the configured label')
+        self.assertNotIn('labels[]=release-blocker', creates[0])
+        repair = next(i for i in self.store.read()['repos'][REPO]['issues'].values()
+                      if 'autocontroller-release-qualification' in i['body'])
+        self.assertEqual([x['name'] for x in repair['labels']], ['ship-blocker'])
+        self.assertEqual(self.worker.open_blockers()[0]['number'], repair['number'],
+                         'the repair Issue is an open blocker under the configured label')
+
     def test_repair_issue_post_response_loss_does_not_duplicate(self):
         # The repair POST commits but its reply is lost. A second, direct repair call must adopt the
         # Issue by marker and creator id: it must make no second POST.

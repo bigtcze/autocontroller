@@ -24,6 +24,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 from datetime import datetime, timezone
 from typing import Any
 
@@ -1940,10 +1941,13 @@ class ProjectWorker:
         coord["phase"] = "qualify"
         self.save_release_state(state)
 
+    def blocker_label(self) -> str:
+        """The configured `release.blocker_label`; the canonical `release-blocker` when unset."""
+        return str(self.release_cfg.get("blocker_label", releases.RELEASE_BLOCKER_LABEL))
+
     def open_blockers(self) -> list[dict]:
         """Open Issues with the configured `release.blocker_label`. Raises ValueError when unreadable."""
-        return releases.open_release_blockers(self.repo, gh_api_pages,
-                                              str(self.release_cfg.get("blocker_label", releases.RELEASE_BLOCKER_LABEL)))
+        return releases.open_release_blockers(self.repo, gh_api_pages, self.blocker_label())
 
     def qualification_config(self) -> tuple[str, tuple[str, ...]] | None:
         """Product qualification: explicit config, else the VM workflow only for the controller's own repo."""
@@ -2210,7 +2214,7 @@ class ProjectWorker:
         so a crash between POST and persistence cannot create a duplicate.
         """
         marker = f"{self.QUALIFICATION_MARKER}{sha} run={run_id} -->"
-        rows = gh_api_pages(f"repos/{self.repo}/issues?state=all&creator={viewer['login']}&labels={releases.RELEASE_BLOCKER_LABEL}&per_page=100")
+        rows = gh_api_pages(f"repos/{self.repo}/issues?state=all&creator={viewer['login']}&labels={urllib.parse.quote(self.blocker_label(), safe='')}&per_page=100")
         matches = [r for r in rows if isinstance(r, dict) and not r.get("pull_request")
                    and isinstance(r.get("user"), dict) and r["user"].get("id") == viewer["id"]
                    and marker in str(r.get("body") or "")]
@@ -2223,7 +2227,7 @@ class ProjectWorker:
                     f"`{sha}` (run {run_id}). Release is paused until main changes and the candidate is requalified.")
             created = gh_json("api", "--method", "POST", f"repos/{self.repo}/issues",
                               "-f", "title=Release qualification failed", "-f", f"body={body}",
-                              "-f", f"labels[]={releases.RELEASE_BLOCKER_LABEL}")
+                              "-f", f"labels[]={self.blocker_label()}")
             number = created.get("number") if isinstance(created, dict) else None
             if not isinstance(number, int) or isinstance(number, bool):
                 raise ControllerError("GitHub did not return the repair Issue number")
