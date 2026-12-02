@@ -667,7 +667,8 @@ class FakeGitHub:
     def _search_issues(self, d: dict, query: dict, argv: list[str]):
         """Model only the merged-PR query shape used by release_policy.unreleased_prs."""
         q = query.get('q', '')
-        m = re.fullmatch(r'repo:(\S+) is:pr is:merged base:(\S+) merged:>=(\d{4}-\d{2}-\d{2})', q)
+        # Two shapes: with a baseline (merged:>=day) and the first-release shape with no date filter at all.
+        m = re.fullmatch(r'repo:(\S+) is:pr is:merged base:(\S+)(?: merged:>=(\d{4}-\d{2}-\d{2}))?', q)
         if not m:
             raise UnmodelledCall(f'unmodelled search query: {q!r}')
         repo, base, day = m.group(1), m.group(2), m.group(3)
@@ -676,7 +677,7 @@ class FakeGitHub:
             raise _not_found(argv)
         items = [self._public_pr(p) | {'pull_request': {'url': 'x'}}
                  for p in sorted(r['prs'].values(), key=lambda x: x['number'])
-                 if p['merged_at'] and p['base']['ref'] == base and p['merged_at'][:10] >= day]
+                 if p['merged_at'] and p['base']['ref'] == base and (day is None or p['merged_at'][:10] >= day)]
         return {'total_count': len(items), 'incomplete_results': False, 'items': items}
 
     def _post(self, d, parts, body, argv, actor):

@@ -36,6 +36,7 @@ def facts(**overrides):
     """Minimal stable facts for gate_decision: a baseline, one verified Renovate change, no open work."""
     base={'baseline':'v1.2.4','baseline_sha':OLD,'main':SHA,
           'unreleased':[{'n':1,'title':'bump pkg','renovate':True}],'unreleased_total':1,'commits_ahead':1,
+          'non_renovate_total':0,
           'renovate_count':1,'maintenance_eligible':False,'unfinished_work':0,'pending_feature':False,'security':[]}
     base.update(overrides)
     return base

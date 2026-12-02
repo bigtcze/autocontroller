@@ -126,10 +126,14 @@ def renovate_pr(pr: dict, repo: str) -> bool:
     return is_renovate_identity(pr.get('user')) and same_repository_pr(pr, repo)
 
 
-def approve_request_body(tag: str, sha: str, issue_notes_ref: str = '') -> str:
-    """Canonical request comment. The first line is the authoritative marker; any change of main invalidates it."""
+def approve_request_body(tag: str, sha: str, issue_notes_ref: str = '', nonce: str = '') -> str:
+    """Canonical request comment. The first line is the authoritative marker; any change of main invalidates it.
+
+    The optional `nonce` line is the controller's per-request token: only the persisted nonce is adopted.
+    """
     notes = f'\n\nRelease notes: {issue_notes_ref}' if issue_notes_ref else ''
-    return (f'{APPROVAL_REQUEST} tag={tag} sha={sha}\n\n'
+    nonce_line = f'\nrequest nonce={nonce}' if nonce else ''
+    return (f'{APPROVAL_REQUEST} tag={tag} sha={sha}{nonce_line}\n\n'
             f'Feature release **{tag}** is ready at commit `{sha}`.\n'
             'Development and required CI are complete; publication is waiting for the owner.\n'
             'To approve this **exact candidate**, add a new GitHub Issue comment consisting of:\n\n'
@@ -273,6 +277,30 @@ def verified_high_severity(ids: list[str], gh_json: Callable) -> list[dict]:
     return out
 
 
+DECISION_AGENT = 'autocontroller-decision'
+# Last matching rule wins in OpenCode V2, so the deny-all rule appended after the built-in allows applies.
+DECISION_AGENT_CONFIG = {'agents': {DECISION_AGENT: {
+    'mode': 'subagent',
+    'description': 'AutoController release decision: no tools, no permissions.',
+    'permissions': [{'action': '*', 'resource': '*', 'effect': 'deny'}],
+}}}
+# GitHub credentials never reach the decision call; provider auth stays in HOME/XDG and provider env.
+GITHUB_CREDENTIAL_ENV = ('GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN')
+
+
+def decision_environment(environ: dict, scratch_gh_config: str) -> dict:
+    """The environment for a tool-less decision call: controller/GitHub credentials removed, gh config scratch."""
+    # OPENCODE_PERMISSION and OPENCODE_CONFIG are operator overrides: either could widen the decision agent,
+    # so they are removed. Only the controller's inline config is set below.
+    env = {k: v for k, v in environ.items()
+           if not k.startswith(('AUTONOMY_', 'AUTOCONTROLLER_')) and k != 'OPENCODE_SESSION_ID'
+           and k not in GITHUB_CREDENTIAL_ENV
+           and k not in ('GH_CONFIG_DIR', 'OPENCODE_CONFIG_CONTENT', 'OPENCODE_CONFIG', 'OPENCODE_PERMISSION')}
+    env['GH_CONFIG_DIR'] = scratch_gh_config
+    env['OPENCODE_CONFIG_CONTENT'] = json.dumps(DECISION_AGENT_CONFIG, sort_keys=True)
+    return env
+
+
 def facts_key(facts: dict) -> str:
     """Decision cache key: sha256 of canonical JSON. Callers pass only stable facts (no timestamps or ages)."""
     canon = json.dumps(facts, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
@@ -308,7 +336,11 @@ def gate_decision(outcome: str, facts: dict) -> str | None:
         return f'{outcome} needs a published baseline release'
     if facts.get('pending_feature') is not False:
         return f'{outcome} is blocked: a feature release is pending or its state is unknown'
-    if not unreleased or any(not (isinstance(row, dict) and row.get('renovate') is True) for row in unreleased):
+    # Every row counts, including those beyond the rows sent to the AI: non_renovate_total is computed over all.
+    non_renovate = facts.get('non_renovate_total', 0 if not unreleased else None)
+    if isinstance(non_renovate, bool) or not isinstance(non_renovate, int):
+        return f'{outcome} needs the Renovate-only scope of every unreleased change'
+    if not unreleased or non_renovate > 0 or any(not (isinstance(row, dict) and row.get('renovate') is True) for row in unreleased):
         return f'{outcome} may only ship verified Renovate changes; other work needs FEATURE approval'
     if outcome == 'MAINTENANCE':
         return None if facts.get('maintenance_eligible') is True else 'maintenance threshold not met'

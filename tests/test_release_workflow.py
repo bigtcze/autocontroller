@@ -118,6 +118,15 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertIn('--notes-file "$RUNNER_TEMP/notes.md"', scripts)
         self.assertIn('--generate-notes', scripts)  # empty tag message falls back to GitHub-generated notes
 
+    def test_notes_are_read_from_the_tag_message_only_for_an_annotated_tag(self):
+        # Lightweight tags have no message: %(contents) is read only when %(objecttype) is "tag".
+        scripts = '\n'.join(run_bodies(job_block(self.text, 'publish')))
+        self.assertIn("--format='%(objecttype)'", scripts)
+        self.assertIn('if [[ "$object_type" == "tag" ]]; then', scripts)
+        contents = scripts.index("--format='%(contents)'")
+        self.assertGreater(contents, scripts.index('if [[ "$object_type" == "tag" ]]; then'),
+                           '%(contents) is read only inside the annotated-tag branch')
+
     def test_no_per_version_repository_notes_or_evidence_are_read(self):
         self.assertNotIn('docs/releases', self.text)
         self.assertNotIn('evidence.json', self.text)

@@ -26,8 +26,7 @@ These apply to the whole installation. A key that is absent uses the default sho
 | `drain_timeout_seconds` | `600` | After an agent session exits, how long the worker waits for remaining processes in its process group before sending SIGTERM, then SIGKILL. This is unrelated to the `--drain-timeout` CLI option (default 3600) of `update`, `rollback`, `remove` and `uninstall`. |
 | `retry_max_seconds` | `14400` | Upper bound on the backoff between retries after a failure. |
 | `update_repository` | `bigtcze/autocontroller` | Release source for `autocontroller update`. Use `OWNER/REPOSITORY` only, never a URL. |
-| `release_decision_agent` | `explorer` | OpenCode agent used for release decision and version AI calls. `[A-Za-z0-9_.-]{1,64}`. |
-| `release_decision_model` | unset | Optional `provider/model` for the release decision calls. |
+| `release_decision_model` | unset | Optional `provider/model`, passed as `--model` to the controller-owned tool-less agent `autocontroller-decision` for release decision and version calls. |
 | `release_decision_timeout_seconds` | `300` | Time limit for one release decision or version call (30–3600). |
 | `projects` | `[]` | List of per-repository objects (below). At least one enabled project is needed to run. |
 
