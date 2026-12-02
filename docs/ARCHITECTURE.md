@@ -39,12 +39,14 @@ stateDiagram-v2
     merge --> code: New head, draft, or CI failed
     merge --> postmerge: Merged
     postmerge --> repair: Push CI on merged commit failed
-    postmerge --> release_approval: Release Issue, feature
-    postmerge --> release_publish: Maintenance or non-feature release
+    postmerge --> release_prepare: Release due, coordinator Issue
+    release_prepare --> release_qualify
+    release_qualify --> release_approval: Feature, CI and qualification green
+    release_qualify --> release_publish: HOTFIX or MAINTENANCE
     postmerge --> Done: Non-release work
-    release_approval --> release_publish: Approved
-    release_publish --> release_verify: Tag and workflow run
-    release_verify --> Done
+    release_approval --> release_publish: Owner approved exact SHA
+    release_publish --> release_verify: Annotated tag pushed
+    release_verify --> Done: Native release published
     repair --> ci: Repair PR found
 ```
 
@@ -59,7 +61,7 @@ The controller enforces these. An agent cannot skip them by claiming success.
 3. **Push CI on the merged commit.** A task completes only when the configured `required_workflow` (default `required.yml`) passed on the exact merged commit. *Enforced.*
 4. **Oracle review evidence.** Before a ready head can merge, a completed native OMO `oracle` session must have reviewed that head. The review gate runs in the `ci` phase, after the draft check. Its review must cover the exact head tree, be fresh and be independent. See [Review protocol](#review-protocol). *Enforced, with the trust limits described there.*
 5. **Blocker parking.** A task is parked only on an objective external prerequisite that the agent reports. The controller reads that report. *Enforced for the parking decision. The agent's choice to report a blocker is prompt-directed.*
-6. **Release approval.** A feature release needs the configured approver's explicit approval of the exact tag and commit. See [Release automation](#release-automation). *Enforced.*
+6. **Release approval.** A feature release needs an approval from the controller's own authenticated account for the exact tag and commit (see [SECURITY.md](SECURITY.md#release-approval)). See [Release automation](#release-automation). *Enforced.*
 7. **Release blocker.** Open Issues with the release blocker label block a release. *Enforced.*
 8. **Branch protection.** The controller does not bypass branch protection, rulesets or required reviews, and does not use administrative merge flags. *Enforced in the merge path. GitHub enforces the rules themselves.*
 
@@ -136,15 +138,19 @@ When an agent reports an objective external prerequisite, it writes a final `AUT
 
 ## Release automation
 
-Releases use native, tag-triggered workflows. The controller and the owner publish releases. Agents never create tags or releases.
+Releases use native, tag-triggered workflows. The controller and the owner publish releases. Agents never create tags or releases. The controller never creates a GitHub Release itself: the tag starts `release.yml`, which publishes it.
 
-- **Feature releases** need the configured approver's explicit approval of the version and the exact commit. The request and approval comment rules are in [USAGE.md](USAGE.md#releases).
-- **Technical maintenance releases** follow the configured cadence (`maintenance_days` and `maintenance_min_renovate_prs`). They are eligible without a feature approval, but still need a green main CI and no open release blockers.
-- **Release blocker.** Open Issues with the blocker label block a release. The label is `release.blocker_label`, default `release-blocker`. A missing label also blocks, because the controller cannot prove there are no blockers. Onboarding creates only the default label.
-- **Publication.** Before tagging, the controller waits for green main CI on the candidate commit and checks for open release blockers. It then pushes an annotated tag on the candidate SHA. The tag starts `release.yml`. The controller waits for the published GitHub Release and checks its `required_assets` before it finishes.
-- **Evidence (AutoController's own releases only).** Feature and initial releases of AutoController need `docs/releases/<tag>.evidence.json` at the tag commit. The `candidate` job of AutoController's `release.yml` checks it with `release_artifacts.py qualify`. The controller does not read this file. A managed repository's release workflow sets its own checks. See [releases/README.md](releases/README.md).
+- **Decision, without AI on idle polls.** When no engineering work is open, the controller collects GitHub facts for the release baseline: unreleased merged PRs, verified Renovate PRs, the comparison with the baseline tag and verified advisories. Python gates decide which types are allowed (`NO_RELEASE`, `FEATURE`, `HOTFIX`, `MAINTENANCE`). One AI call chooses among the allowed types only when a release is due, and the answer is cached per facts snapshot. A refused or malformed answer is never published.
+- **One coordinator.** A due release is one GitHub Issue titled `Release coordination: <type> release`, carrying a hidden marker. Only the controller's own account adopts it. Only one coordinator exists at a time. A pending feature release absorbs new scope by requalifying on the new `main`, never by starting a second release. Engineering work continues while it waits. Its phases (prepare, qualify, approval, publish, verify) are persisted in the project's `release.json` state file. Open engineering work holds every phase except verify: once the tag is pushed, verify finishes without waiting for that work and makes no AI call.
+- **Version.** `HOTFIX` and `MAINTENANCE` take the next patch of the baseline tag. `FEATURE` uses `release.target_version` when it is the next minor or major of the baseline. Otherwise one AI call proposes the version.
+- **Qualification (feature only).** The candidate needs a successful `required` push run on the exact commit and, where configured, a successful run of the qualification workflow with all of its jobs. The default is `vm-lifecycle.yml` with its four VM jobs, and only in AutoController's own repository. A failed qualification run is never re-dispatched for the same commit: the controller opens one `release-blocker` repair Issue and waits for `main` to change.
+- **Approval (feature only).** The controller posts one request on the coordinator for the candidate commit. An approval counts only when it is a new, unedited comment from the controller's authenticated account, identified by numeric id, with the exact body. A change of `main` invalidates the request, and a fresh one is posted on the same coordinator. See [SECURITY.md](SECURITY.md#release-approval).
+- **Publication.** Before tagging, the controller re-checks the candidate: `main` is unchanged, main CI is green, and no open `release-blocker` Issue exists. A missing label blocks. It then pushes one annotated tag on the candidate commit, with the release notes generated from the merged scope as the tag message. An existing tag is never moved. A tag at another commit stops the coordinator.
+- **Verification.** `release.yml` re-qualifies the tag, builds the reproducible archives, and publishes a draft that is checked before it becomes public. The controller waits for that GitHub Release and checks its `required_assets`. It never creates the release itself.
+- **Maintenance cadence.** - **Waiting coordinators.** While a technical coordinator waits, a `NO_RELEASE` answer keeps it open with no Issue writes, and a later answer that passes the gate may switch between `HOTFIX` and `MAINTENANCE`. Admitted work that does not change `main` does not invalidate an approval request. A permanently non-actionable Backlog item holds every release.
+- **Maintenance cadence.** A `MAINTENANCE` release is due when a baseline release exists, at least `maintenance_days` have passed since it, and at least `maintenance_min_renovate_prs` verified Renovate PRs are unreleased. Any unreleased change that is not such a PR, including a direct commit, blocks it. At publish, a technical release is refused unless every commit from the baseline to the candidate is attributed to a verified unreleased Renovate PR.
 
-The controller enforces the approval, blocker, main-CI and tag-verification gates above. Whether the published assets are correct depends on the release workflow and its checks.
+The controller enforces the approval, blocker, main-CI and tag gates above. Whether the published assets are correct depends on the release workflow and its checks.
 
 ## Where to go next
 

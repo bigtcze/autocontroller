@@ -174,6 +174,6 @@ class AgentSelectionTests(unittest.TestCase):
     def test_python_priority_is_not_an_issue_selector(self):
         self.assertFalse(hasattr(m,'pick_issue'))
         selection=m.selection_prompt('own/repo',[issue(1,'In Progress'),
-                             {**issue(9),'priority':'P0'}],True)
+                             {**issue(9),'priority':'P0'}])
         self.assertIn('Choose based on engineering judgment',selection)
         self.assertIn('not issue numbers',selection)

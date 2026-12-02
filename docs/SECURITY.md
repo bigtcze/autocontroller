@@ -48,11 +48,29 @@ AutoController stops or waits when a protection or prerequisite is missing. It n
 - required reviews from other users;
 - GitHub Actions policies;
 - branch or ruleset restrictions;
-- the release approval, which only the configured approver can give.
+- the release approval, which only the controller's own authenticated GitHub account can give (see [Release approval](#release-approval)).
 
 Ambiguous or truncated GitHub responses fail closed. Onboarding stops with no further changes.
 
+## Release approval
+
+A feature release is published only after an approval from the GitHub account the controller runs as.
+
+- The controller posts a request comment on the release coordinator Issue for one exact tag and commit.
+- The approval is a **new** comment from that account. It is never edited, and its body is exactly `APPROVE FEATURE RELEASE <tag> <sha>`. It must be newer than the request.
+- Identity is the account's numeric GitHub user id. Logins are never proof, so a comment from another account, including one with the owner's login, does not count.
+- A change of `main` makes the request stale. The controller posts a new request for the new commit.
+
+**Limitation.** GitHub cannot tell a human from an agent that acts with the same account credentials. Agents run `gh` with the controller's credentials, so an agent with that access can post the same approval comment, and the controller cannot detect it. This is a same-account model. The control is who holds the account's credentials and whether the owner reads the request text before approving. Use a dedicated account for the controller, and treat every approval as an owner decision.
+
 ## Untrusted input
+
+The release decision call reads Issue, PR and advisory content, so it is isolated: the `autocontroller-decision` agent is tool-less and deny-all, it runs on a private `opencode run --standalone` server, and it reads no project, operator or `OPENCODE_PERMISSION` configuration. It runs in a private `0700` scratch directory and gets no GitHub credentials. Before every decision call, the controller checks `opencode debug agents --standalone` and refuses the decision unless the agent is present, its last `*` permission rule is deny, and every rule after it is also deny. The check runs on each call, is not cached, and fails closed on unparsable output.
+
+**Known limits of the decision isolation.**
+- OpenCode's global user instructions and plugins (the operator's own `~` configuration) still load for the decision agent. Project configuration and project instructions are disabled (`OPENCODE_DISABLE_PROJECT_CONFIG`, `OPENCODE_DISABLE_CLAUDE_CODE`), and every tool is denied, so the decision reads untrusted text but cannot act on it. A hostile global plugin is outside this boundary: the operator controls that configuration.
+- Technical releases (HOTFIX, MAINTENANCE) ship only when every commit from the baseline to the candidate is attributed to a verified unreleased Renovate PR. The publish step reads the full commit list (`compare`, paged, failing closed on truncation or inconsistency) and each commit's merged PRs (`commits/{sha}/pulls`). A direct commit, a feature PR the search index has not shown, or any unreadable answer refuses the technical release and no tag is pushed. A definitive unattributed commit is recorded for that (baseline, candidate) pair, with its SHA (up to 20; beyond that none are kept), so the next decision is made once with `unattributed_commits: true`; only a FEATURE release, which needs approval, can ship such changes. When main moves to a descendant of the candidate, the refusal is kept only while a stored SHA is still unattributed: those SHAs are re-read, and a cleared lag (for example a Renovate merge commit whose `commits/{sha}/pulls` answer was briefly empty) drops the refusal, so a verified Renovate HOTFIX is not held back. Any read error drops it; publish still re-checks every commit in full.
+- Attribution trusts PR identity, not per-commit authorship. A commit counts as attributed when GitHub lists a merged, verified Renovate PR for it, so a human commit pushed to a Renovate branch and merged through that PR is accepted. Preventing that needs write access control on the Renovate branches and branch protection on `main`, which the controller does not check.
 
 Treat Issue, PR, comment, repository and dependency content as untrusted. The review oracle reads PR content, so prompt injection in that content could steer its outcome line. The controller does not detect this. See [ARCHITECTURE.md](ARCHITECTURE.md#review-protocol).
 

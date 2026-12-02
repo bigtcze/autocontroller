@@ -1,47 +1,48 @@
 """Offline release qualification tests: pure release_policy logic with injected fakes only."""
-import json
 import unittest
 
 import release_policy as rp
 
 REPO = 'example-owner/alpha'
 SHA = 'a1' * 20
-CANDIDATE = 'b2' * 20
-RUN = 4242
-VM_JOBS = ['vm (debian-12)', 'vm (debian-13)', 'vm (ubuntu-24.04)', 'vm (ubuntu-26.04)']
+OTHER = 'd4' * 20
+VM_JOBS = ('vm (debian-12)', 'vm (debian-13)', 'vm (ubuntu-24.04)', 'vm (ubuntu-26.04)')
+QUAL = (rp.VM_LIFECYCLE_WORKFLOW, VM_JOBS)
 
 
-def evidence(tag='v1.1.0', candidate=CANDIDATE, run=RUN, **overrides):
-    doc = {'schema': 2, 'tag': tag, 'candidate_sha': candidate, 'vm_lifecycle_run': run}
-    doc.update(overrides)
-    return json.dumps(doc)
+def run(run_id, sha=SHA, status='completed', conclusion='success', event='push', workflow='vm-lifecycle.yml',
+        path=None):
+    return {'id': run_id, 'head_sha': sha, 'event': event, 'status': status, 'conclusion': conclusion,
+            'path': path or f'.github/workflows/{workflow}'}
+
+
+def jobs_of(names=VM_JOBS, conclusion='success'):
+    return {'total_count': len(names), 'jobs': [{'name': n, 'conclusion': conclusion} for n in names]}
 
 
 class Fakes:
-    """A complete, green GitHub/git world; tests break exactly one thing at a time."""
+    """A complete, green GitHub world; tests break exactly one thing at a time."""
 
     def __init__(self):
-        self.runs = {'workflow_runs': [{'head_sha': SHA, 'event': 'push', 'status': 'completed',
-                                        'conclusion': 'success', 'run_number': 7, 'run_attempt': 1, 'id': 1}],
-                     'total_count': 1}
+        self.required = {'workflow_runs': [{'head_sha': SHA, 'event': 'push', 'status': 'completed',
+                                            'conclusion': 'success', 'run_number': 7, 'run_attempt': 1, 'id': 1}],
+                         'total_count': 1}
+        self.vm_runs = {'workflow_runs': [run(4242)], 'total_count': 1}
+        self.jobs = {4242: jobs_of()}
         self.blockers = []
         self.labels = [{'name': 'release-blocker'}]
-        self.vm_run = {'path': rp.VM_LIFECYCLE_WORKFLOW, 'head_sha': CANDIDATE,
-                       'status': 'completed', 'conclusion': 'success'}
-        self.jobs = {'total_count': 4, 'jobs': [{'name': n, 'conclusion': 'success'} for n in VM_JOBS]}
-        self.evidence = evidence()
-        self.ancestors = {(CANDIDATE, SHA), (SHA, 'origin/main')}
-        self.changed = ['docs/releases/v1.1.0.evidence.json', 'docs/releases/v1.1.0.md']
-        self.main_ok = True
+        self.calls = []
 
     def gh_json(self, *args):
         path = args[-1]
+        self.calls.append(path)
         if '/actions/workflows/required.yml/runs' in path:
-            return self.runs
+            return self.required
+        if '/actions/workflows/vm-lifecycle.yml/runs' in path:
+            return self.vm_runs
         if path.endswith('/jobs?per_page=100'):
-            return self.jobs
-        if '/actions/runs/' in path:
-            return self.vm_run
+            run_id = int(path.split('/actions/runs/')[1].split('/')[0])
+            return self.jobs.get(run_id, {'total_count': 0, 'jobs': []})
         raise AssertionError(f'unexpected gh_json {path}')
 
     def pages(self, path):
@@ -50,11 +51,9 @@ class Fakes:
         assert path.startswith(f'repos/{REPO}/issues?state=open&labels=release-blocker'), path
         return self.blockers
 
-    def qualify(self, tag='v1.1.0', sha=SHA, previous='v1.0.0', **overrides):
-        kwargs = dict(previous_tag=previous, on_main=self.main_ok, gh_json=self.gh_json, pages=self.pages,
-                      is_ancestor=lambda a, b: (a, b) in self.ancestors or a == b,
-                      changed_paths=lambda a, b: self.changed,
-                      read_file=lambda commit, path: self.evidence if path.endswith('.evidence.json') else None)
+    def qualify(self, tag='v1.1.0', sha=SHA, previous='v1.0.0', qualification=QUAL, **overrides):
+        kwargs = dict(previous_tag=previous, on_main=True, gh_json=self.gh_json, pages=self.pages,
+                      qualification=qualification)
         kwargs.update(overrides)
         return rp.qualify_release(REPO, tag, sha, **kwargs)
 
@@ -100,7 +99,6 @@ class BlockerListingTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             rp.open_release_blockers(REPO, lambda path: {'message': 'Not Found'} if 'issues' in path else [{'name': 'release-blocker'}])
 
-    # NIT: the blocker label is URL-encoded; the controller accepts spaces and ':' in it.
     def test_label_with_spaces_is_url_encoded_in_the_query(self):
         seen = []
         rp.open_release_blockers(REPO, listing_pages([], labels=('release blocker: critical',), seen=seen),
@@ -111,46 +109,80 @@ class BlockerListingTests(unittest.TestCase):
         self.assertNotIn(' ', issue_queries[0])
 
 
-class EvidenceSchemaTests(unittest.TestCase):
-    def test_valid_record_has_no_errors(self):
-        self.assertEqual(rp.validate_evidence(json.loads(evidence()), 'v1.1.0'), [])
+class QualificationRunTests(unittest.TestCase):
+    def check(self, gh, sha=SHA, workflow='vm-lifecycle.yml', jobs=VM_JOBS):
+        return rp.qualification_run(REPO, workflow, sha, jobs, gh)
 
-    def test_each_schema_violation_is_reported(self):
-        cases = {
-            'wrong schema': dict(schema=1),
-            'wrong tag': dict(tag='v1.2.0'),
-            'short candidate': dict(candidate_sha='abc'),
-            'bool run id': dict(vm_lifecycle_run=True),
-            'string run id': dict(vm_lifecycle_run='4242'),
-            'extra key': dict(extra=1),
-        }
-        for label, change in cases.items():
-            with self.subTest(label=label):
-                doc = json.loads(evidence())
-                doc.update(change)
-                self.assertTrue(rp.validate_evidence(doc, 'v1.1.0'))
+    def runs_gh(self, runs, total=None, jobs=None, jobs_total=None):
+        listing = {'workflow_runs': runs, 'total_count': len(runs) if total is None else total}
+        job_listing = {'total_count': len(VM_JOBS) if jobs_total is None else jobs_total,
+                       'jobs': jobs if jobs is not None else jobs_of()['jobs']}
 
-    # Evidence hex is lowercase only; an uppercase candidate is refused, not normalised.
-    def test_uppercase_candidate_sha_is_rejected(self):
-        doc = json.loads(evidence())
-        doc['candidate_sha'] = doc['candidate_sha'].upper()
-        self.assertTrue(any('candidate_sha' in e for e in rp.validate_evidence(doc, 'v1.1.0')))
+        def gh(*args):
+            path = args[-1]
+            if '/actions/workflows/' in path and '/runs?' in path:
+                return listing
+            if path.endswith('/jobs?per_page=100'):
+                return job_listing
+            raise AssertionError(path)
+        return gh
 
-    def test_missing_key_is_rejected(self):
-        doc = json.loads(evidence())
-        del doc['vm_lifecycle_run']
-        self.assertTrue(any('unexpected top-level keys' in e for e in rp.validate_evidence(doc, 'v1.1.0')))
+    def test_exact_sha_successful_run_with_all_jobs_is_found(self):
+        self.assertEqual(self.check(self.runs_gh([run(4242)])), (4242, False, []))
 
-    def test_schema_1_record_with_live_acceptance_is_rejected_without_dummy_pass(self):
-        # Schema 1 reports are removed. A record carrying `live_acceptance` is refused, never read as a pass.
-        live = {name: {'result': 'passed', 'report_sha256': 'c3' * 32, 'date': '2026-11-20', 'summary': 'ok'}
-                for name in ('github', 'opencode_omo', 'engram')}
-        doc = {'schema': 1, 'tag': 'v1.1.0', 'candidate_sha': CANDIDATE, 'vm_lifecycle_run': RUN,
-               'live_acceptance': live}
-        errors = rp.validate_evidence(doc, 'v1.1.0')
-        self.assertTrue(errors)
-        self.assertTrue(any('schema must be 2' in e for e in errors))
-        self.assertTrue(any('unexpected top-level keys' in e for e in errors))
+    def test_run_on_another_sha_is_never_accepted(self):
+        # A forged or stale run on another commit is ignored; the listing is queried by head_sha.
+        self.assertEqual(self.check(self.runs_gh([run(9, sha=OTHER)])), (None, False, []))
+
+    def test_wrong_workflow_path_is_not_a_qualification(self):
+        forged = run(9, path='.github/workflows/regression.yml')
+        self.assertEqual(self.check(self.runs_gh([forged])), (None, False, []))
+
+    def test_run_from_unlisted_event_is_ignored(self):
+        self.assertEqual(self.check(self.runs_gh([run(9, event='pull_request')])), (None, False, []))
+
+    def test_pending_run_is_reported_as_pending_not_found(self):
+        self.assertEqual(self.check(self.runs_gh([run(9, status='in_progress', conclusion=None)])), (None, True, []))
+
+    def test_failed_run_is_not_found(self):
+        self.assertEqual(self.check(self.runs_gh([run(9, conclusion='failure')])), (None, False, []))
+
+    def test_newest_successful_run_wins_when_older_one_is_complete(self):
+        got = self.check(self.runs_gh([run(4), run(9)]))
+        self.assertEqual(got[0], 9)
+
+    def test_run_missing_one_required_job_falls_through_to_next_run(self):
+        partial = {9: jobs_of(VM_JOBS[:3])}
+        gh = self.runs_gh([run(9), run(4)])
+        def mixed(*args):
+            path = args[-1]
+            if path.startswith('repos/example-owner/alpha/actions/runs/9/'):
+                return partial[9]
+            return gh(*args)
+        self.assertEqual(self.check(mixed)[0], 4)
+
+    def test_failed_job_is_not_accepted(self):
+        bad = [dict(j, conclusion='failure') if j['name'] == VM_JOBS[1] else j for j in jobs_of()['jobs']]
+        self.assertEqual(self.check(self.runs_gh([run(9)], jobs=bad)), (None, False, []))
+
+    def test_truncated_run_listing_fails_closed(self):
+        self.assertEqual(self.check(self.runs_gh([run(9)], total=150))[2],
+                         ['vm-lifecycle.yml run listing unavailable or truncated'])
+
+    def test_truncated_job_listing_fails_closed(self):
+        self.assertEqual(self.check(self.runs_gh([run(9)], jobs_total=40))[2],
+                         ['vm-lifecycle.yml run 9 job listing unavailable or truncated'])
+
+    def test_unreadable_run_listing_fails_closed(self):
+        def broken(*args):
+            raise RuntimeError('HTTP 500')
+        self.assertTrue(self.check(broken)[2])
+
+    def test_malformed_listing_fails_closed(self):
+        self.assertTrue(self.check(lambda *a: ['not', 'a', 'dict'])[2])
+
+    def test_bad_sha_is_refused(self):
+        self.assertTrue(self.check(self.runs_gh([]), sha='abc')[2])
 
 
 class QualifyReleaseTests(unittest.TestCase):
@@ -161,12 +193,20 @@ class QualifyReleaseTests(unittest.TestCase):
     def test_complete_feature_release_qualifies(self):
         self.assertEqual(Fakes().qualify(), [])
 
-    def test_patch_release_needs_no_evidence_but_all_other_rules(self):
+    def test_patch_release_needs_no_vm_run_but_all_other_rules(self):
         fakes = Fakes()
-        fakes.evidence = None
-        self.assertEqual(fakes.qualify(tag='v1.0.1', previous='v1.0.0'), [])
-        fakes.runs['workflow_runs'][0]['conclusion'] = 'failure'
-        self.assertBlocked(fakes, 'not a completed success', tag='v1.0.1', previous='v1.0.0')
+        self.assertEqual(fakes.qualify(tag='v1.0.1', previous='v1.0.0', qualification=None), [])
+        fakes.required['workflow_runs'][0]['conclusion'] = 'failure'
+        self.assertBlocked(fakes, 'not a completed success', tag='v1.0.1', previous='v1.0.0', qualification=None)
+
+    def test_patch_release_never_queries_the_vm_workflow(self):
+        fakes = Fakes()
+        fakes.qualify(tag='v1.0.1', previous='v1.0.0', qualification=QUAL)
+        self.assertFalse(any('vm-lifecycle' in c for c in fakes.calls))
+
+    def test_feature_release_without_qualification_tuple_is_not_vm_gated(self):
+        # The caller decides which product qualification applies; None means none.
+        self.assertEqual(Fakes().qualify(qualification=None), [])
 
     def test_non_semver_tag_and_bad_sha_are_refused(self):
         self.assertBlocked(Fakes(), 'not a stable SemVer', tag='v1.1.0-rc1')
@@ -177,18 +217,18 @@ class QualifyReleaseTests(unittest.TestCase):
 
     def test_missing_push_run_is_refused(self):
         fakes = Fakes()
-        fakes.runs = {'workflow_runs': [], 'total_count': 0}
+        fakes.required = {'workflow_runs': [], 'total_count': 0}
         self.assertBlocked(fakes, 'no required.yml push run')
 
-    def test_truncated_run_listing_fails_closed(self):
+    def test_truncated_required_listing_fails_closed(self):
         fakes = Fakes()
-        fakes.runs['total_count'] = 150
+        fakes.required['total_count'] = 150
         self.assertBlocked(fakes, 'unavailable or truncated')
 
-    def test_newest_run_must_be_the_successful_one(self):
+    def test_newest_required_run_must_be_the_successful_one(self):
         fakes = Fakes()
-        fakes.runs['workflow_runs'].append({'head_sha': SHA, 'event': 'push', 'status': 'completed',
-                                            'conclusion': 'failure', 'run_number': 8, 'run_attempt': 1, 'id': 2})
+        fakes.required['workflow_runs'].append({'head_sha': SHA, 'event': 'push', 'status': 'completed',
+                                                'conclusion': 'failure', 'run_number': 8, 'run_attempt': 1, 'id': 2})
         self.assertBlocked(fakes, 'newest required.yml push run')
 
     def test_open_release_blocker_is_refused(self):
@@ -198,6 +238,7 @@ class QualifyReleaseTests(unittest.TestCase):
 
     def test_blocker_listing_failure_is_refused(self):
         fakes = Fakes()
+
         def broken(path):
             raise ValueError('unavailable')
         self.assertBlocked(fakes, 'unavailable', pages=broken)
@@ -207,68 +248,30 @@ class QualifyReleaseTests(unittest.TestCase):
         fakes.labels = []
         self.assertBlocked(fakes, "label 'release-blocker' does not exist")
 
-    def test_non_list_label_listing_is_refused(self):
+    def test_feature_release_without_a_successful_vm_run_is_refused(self):
         fakes = Fakes()
-        fakes.labels = {'message': 'Not Found'}
-        self.assertBlocked(fakes, 'label listing unavailable')
+        fakes.vm_runs = {'workflow_runs': [], 'total_count': 0}
+        self.assertBlocked(fakes, 'no successful vm-lifecycle.yml run on ' + SHA)
 
-    def test_feature_release_without_evidence_is_refused(self):
+    def test_feature_release_with_pending_vm_run_reports_pending(self):
         fakes = Fakes()
-        fakes.evidence = None
-        self.assertBlocked(fakes, 'missing docs/releases/v1.1.0.evidence.json')
+        fakes.vm_runs = {'workflow_runs': [run(9, status='in_progress', conclusion=None)], 'total_count': 1}
+        self.assertBlocked(fakes, 'qualification is pending')
 
-    def test_evidence_candidate_must_be_an_ancestor_of_the_release_sha(self):
+    def test_feature_release_vm_run_on_another_sha_does_not_qualify(self):
         fakes = Fakes()
-        fakes.ancestors = {(SHA, 'origin/main')}
-        self.assertBlocked(fakes, 'is not an ancestor')
+        fakes.vm_runs = {'workflow_runs': [run(4242, sha=OTHER)], 'total_count': 1}
+        self.assertBlocked(fakes, 'qualification is missing')
 
-    def test_changes_after_candidate_must_be_release_documentation_only(self):
+    def test_feature_release_vm_job_failure_is_refused(self):
         fakes = Fakes()
-        fakes.changed = ['docs/releases/v1.1.0.md', 'autonomy-controller.py']
-        fakes.ancestors.add((CANDIDATE, SHA))
-        self.assertBlocked(fakes, 'outside docs/releases/')
+        fakes.jobs = {4242: jobs_of(conclusion='failure')}
+        self.assertBlocked(fakes, 'no successful vm-lifecycle.yml run on ' + SHA)
 
-    def test_documentation_only_delta_after_candidate_is_accepted(self):
+    def test_feature_release_vm_listing_failure_fails_closed(self):
         fakes = Fakes()
-        fakes.ancestors.add((CANDIDATE, SHA))
-        self.assertEqual(fakes.qualify(), [])
-
-    def test_vm_run_on_a_different_commit_is_refused(self):
-        fakes = Fakes()
-        fakes.vm_run = dict(fakes.vm_run, head_sha='d4' * 20)
-        self.assertBlocked(fakes, 'head_sha is not candidate')
-
-    def test_vm_run_from_the_wrong_workflow_is_refused(self):
-        fakes = Fakes()
-        fakes.vm_run = dict(fakes.vm_run, path='.github/workflows/regression.yml')
-        self.assertBlocked(fakes, 'is not .github/workflows/vm-lifecycle.yml')
-
-    def test_each_distribution_vm_job_must_succeed(self):
-        for name in VM_JOBS:
-            with self.subTest(job=name):
-                fakes = Fakes()
-                fakes.jobs['jobs'] = [dict(j, conclusion='failure') if j['name'] == name else j
-                                      for j in fakes.jobs['jobs']]
-                self.assertBlocked(fakes, f'job "{name}"')
-
-    def test_missing_vm_job_is_refused(self):
-        fakes = Fakes()
-        fakes.jobs['jobs'] = fakes.jobs['jobs'][:3]
-        fakes.jobs['total_count'] = 3
-        self.assertBlocked(fakes, 'job "vm (ubuntu-26.04)"')
-
-    def test_truncated_job_listing_fails_closed(self):
-        fakes = Fakes()
-        fakes.jobs['total_count'] = 40
-        self.assertBlocked(fakes, 'job listing unavailable or truncated')
-
-    def test_unreadable_run_fails_closed(self):
-        fakes = Fakes()
-        def broken(*args):
-            if '/actions/runs/' in args[-1]:
-                raise RuntimeError('HTTP 500')
-            return fakes.gh_json(*args)
-        self.assertBlocked(fakes, 'cannot read vm-lifecycle run', gh_json=broken)
+        fakes.vm_runs = {'workflow_runs': [run(4242)], 'total_count': 500}
+        self.assertBlocked(fakes, 'vm-lifecycle.yml run listing unavailable or truncated')
 
     def test_previous_tag_is_excluded_from_latest_release_lookup(self):
         releases = [{'tag_name': 'v1.1.0', 'published_at': '2026-11-25T00:00:00Z'},

@@ -19,9 +19,10 @@ Status: unreleased; under development. No public release has been published.
   CI verification; repair PRs; Project status sync.
 - **Safe wrapper** (`opencode-project-safe.py`): runs one OpenCode session per
   task, durable pending markers, crash/restart recovery of the owned session.
-- **Release policy** (`release_policy.py`): stable SemVer, feature-release owner
-  approval bound to tag+SHA, technical maintenance cadence after verified
-  Renovate updates, native tag-triggered publication verification.
+- **Release policy** (`release_policy.py`): stable SemVer, feature-release approval
+  bound to tag+SHA from the controller's account, technical maintenance cadence after
+  verified Renovate updates, native tag-triggered publication verification. One
+  coordinator Issue per release.
 - **Memory** (`memory.py`): controller-owned Engram runtime with staged,
   checksum-verified updates; scoped, bounded learning adapter for agents.
 - **Bootstrap policy** (`bootstrap_policy.py`, `standards/GOLDEN_STANDARD.md`):
@@ -29,7 +30,7 @@ Status: unreleased; under development. No public release has been published.
 - **Release artifacts** (`release_artifacts.py`, `.github/workflows/release.yml`;
   offline-tested, not yet run on GitHub): reproducible `autocontroller-<tag>.tar.gz`
   and `SHA256SUMS` built from a git commit; the tag commit is qualified (green push
-  CI, no open `release-blocker` Issues, evidence for feature releases), built in the
+  CI, no open `release-blocker` Issues, product qualification for feature releases), built in the
   four supported containers, and published only after asset digest verification.
 - **Lifecycle CLI** (`lifecycle.py`; offline-tested, never run against a real
   release): `update` and `rollback` (verified release, drain, one kept previous
@@ -60,7 +61,7 @@ is explicit; see `.agents/SECURITY.md`), bypassing protections.
 - Config keys in `config.example.json`, the install layout
   (`~/scripts/autocontroller`), the `autocontroller.service` unit, the memory
   grant CLI used by agents, PR markers (`Autocontroller-Repair-For:`,
-  `Autocontroller-Release:`), selector result lines and the aggregate check
+  `Autocontroller-Repair-For:` only), selector result lines and the aggregate check
   name `required` are interfaces of running installations; change them only
   with migration and an authorized Issue.
 - Lifecycle and release interfaces: the startup readiness marker `state/ready.json`
@@ -69,5 +70,4 @@ is explicit; see `.agents/SECURITY.md`), bypassing protections.
   and `state/drain.ready` (the same names in `lifecycle.py` and
   `autonomy-controller.py`); the config keys `update_repository` and
   `release.blocker_label`; the archive layout `autocontroller-<tag>/` with its
-  `VERSION` and `MANIFEST.sha256` files; the `release-blocker` label; and
-  `docs/releases/<tag>.evidence.json` schema 2.
+  `VERSION` and `MANIFEST.sha256` files; and the `release-blocker` label.

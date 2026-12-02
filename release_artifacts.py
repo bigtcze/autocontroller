@@ -412,46 +412,21 @@ def _gh_pages(path: str) -> list:
     return rows
 
 
-def _changed_paths(repo_dir: Path, a: str, b: str) -> list[str]:
-    """Every path that differs between commits a and b.
-
-    --no-renames: a rename lists both its source and its destination, so a file moved from outside
-    docs/releases into it is seen as a change outside the allowed prefix (rename detection would
-    show only the destination). -z: NUL-separated paths, so no quoting or newline can hide a name.
-    """
-    proc = subprocess.run(['git', '-C', str(repo_dir), 'diff', '--name-only', '--no-renames', '-z', a, b],
-                          capture_output=True, timeout=GIT_TIMEOUT, check=False)
-    if proc.returncode:
-        raise ArtifactError(f'git diff failed for {a}..{b}')
-    return [path for path in proc.stdout.decode('utf-8', 'replace').split('\0') if path]
-
-
 def qualify(repo: str, tag: str, sha: str, repo_dir: Path = Path('.')) -> list[str]:
     if not HEX40.fullmatch(sha or ''):
         return ['candidate sha must be a full 40-character lowercase hex SHA']
     git = lambda *a: subprocess.run(['git', '-C', str(repo_dir), *a], capture_output=True, timeout=GIT_TIMEOUT, check=False)
-
-    def is_ancestor(a: str, b: str) -> bool:
-        proc = git('merge-base', '--is-ancestor', a, b)
-        if proc.returncode not in (0, 1):
-            raise ArtifactError(f'merge-base failed for {a}..{b}: {proc.stderr.decode("utf-8", "replace").strip()[:200]}')
-        return proc.returncode == 0
-
-    def read_file(commit: str, path: str) -> str | None:
-        if git('cat-file', '-e', f'{commit}:{path}').returncode:
-            return None
-        proc = git('show', f'{commit}:{path}')
-        if proc.returncode:
-            raise ArtifactError(f'cannot read {path} at {commit}')
-        return proc.stdout.decode('utf-8')
-
+    ancestry = git('merge-base', '--is-ancestor', sha, 'origin/main')
+    if ancestry.returncode not in (0, 1):
+        raise ArtifactError(f'merge-base failed for {sha}..origin/main')
     previous = releases.latest_release(repo, _gh_pages, exclude_tag=tag)
     previous_tag = previous['tag_name'] if previous else None
+    # The product qualification for feature releases is AutoController's own VM suite. Managed
+    # repositories keep their own gates; this CLI only enforces AutoController's workflow.
     return releases.qualify_release(
-        repo, tag, sha, previous_tag=previous_tag,
-        on_main=is_ancestor(sha, 'origin/main'),
+        repo, tag, sha, previous_tag=previous_tag, on_main=ancestry.returncode == 0,
         gh_json=lambda *a: _gh_json(*a), pages=_gh_pages,
-        is_ancestor=is_ancestor, changed_paths=lambda a, b: _changed_paths(repo_dir, a, b), read_file=read_file)
+        qualification=(releases.VM_LIFECYCLE_WORKFLOW, releases.VM_JOBS))
 
 
 # ---- CLI -------------------------------------------------------------------------

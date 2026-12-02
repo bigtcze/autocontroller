@@ -26,11 +26,13 @@ These apply to the whole installation. A key that is absent uses the default sho
 | `drain_timeout_seconds` | `600` | After an agent session exits, how long the worker waits for remaining processes in its process group before sending SIGTERM, then SIGKILL. This is unrelated to the `--drain-timeout` CLI option (default 3600) of `update`, `rollback`, `remove` and `uninstall`. |
 | `retry_max_seconds` | `14400` | Upper bound on the backoff between retries after a failure. |
 | `update_repository` | `bigtcze/autocontroller` | Release source for `autocontroller update`. Use `OWNER/REPOSITORY` only, never a URL. |
+| `release_decision_model` | unset | Optional `provider/model`, passed as `--model` to the controller-owned tool-less agent `autocontroller-decision` for release decision and version calls. |
+| `release_decision_timeout_seconds` | `300` | Time limit for one release decision or version call (30–3600). |
 | `projects` | `[]` | List of per-repository objects (below). At least one enabled project is needed to run. |
 
 ## Per-project keys
 
-Each entry in `projects[]` describes one repository. Onboarding writes every key except `conflicting_services`, `legacy_pending_markers` and `release.notes_path`. The default column shows what applies when a key is absent.
+Each entry in `projects[]` describes one repository. Onboarding writes every key except `conflicting_services` and `legacy_pending_markers`. The default column shows what applies when a key is absent.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -56,17 +58,18 @@ These live under `projects[].release`.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `enabled` | `false` (if absent) | Enables the release workflow for this project. Onboarding writes `true`. |
-| `approver` | required when enabled | GitHub login that must approve a feature release. Onboarding writes the authenticated login. |
+| `enabled` | `false` (if absent) | Enables release automation for this project. Onboarding writes `true`. |
 | `workflow` | `release.yml` | Tag-triggered release workflow file. |
 | `strategy` | `tag_workflow` | The only supported value. |
-| `maintenance_days` | `14` | Days since the last release after which a technical release may be due (1–1000). Onboarding writes `14`. |
-| `maintenance_min_renovate_prs` | `3` | Merged Renovate PRs needed for a technical release (1–1000). Onboarding writes `3`. |
+| `target_version` | unset | Optional `vX.Y.Z`. A feature release uses it when it is the next minor or major of the baseline. Otherwise the controller proposes the version. Invalid values stop startup. |
+| `maintenance_days` | `14` | Days since the baseline release after which a maintenance release may be due (1–1000). Onboarding writes `14`. |
+| `maintenance_min_renovate_prs` | `3` | Unreleased verified Renovate PRs needed for a maintenance release (1–1000). Onboarding writes `3`. |
 | `required_assets` | `[]` | Asset names the published release must contain. `{tag}` is replaced by the tag. Onboarding writes an empty list. |
-| `blocker_label` | `release-blocker` | Label whose open Issues block a release. Must be `release-blocker` for this repository's own release. |
-| `notes_path` | unset | Repository-relative release notes file at the candidate commit. `{tag}` is replaced. No leading `/` or `..`. |
+| `blocker_label` | `release-blocker` | Label whose open Issues block a release. Must be `release-blocker` for AutoController's own repository. |
+| `qualification_workflow` | unset | Workflow file whose successful run on the exact candidate qualifies a feature release. Unset in AutoController's own repository means `vm-lifecycle.yml`. Elsewhere, unset means no product qualification. |
+| `qualification_jobs` | unset | Non-empty list of job names that must all succeed in that run. Used with `qualification_workflow`. |
 
-Onboarding writes `release` with `maintenance_days` 14, `maintenance_min_renovate_prs` 3, an empty `required_assets` list, `blocker_label` `release-blocker`, and `approver` set to the authenticated login. Product-specific publication behaviour must be reviewed during bootstrap. See [ARCHITECTURE.md](ARCHITECTURE.md#release-automation).
+Onboarding writes `release` with `enabled`, `workflow`, `strategy`, `maintenance_days` 14, `maintenance_min_renovate_prs` 3, an empty `required_assets` list and `blocker_label` `release-blocker`. Product-specific qualification must be set during bootstrap review. See [ARCHITECTURE.md](ARCHITECTURE.md#release-automation).
 
 ## Internal runtime fields
 

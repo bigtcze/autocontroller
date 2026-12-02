@@ -62,13 +62,13 @@ The `required` GitHub check is the aggregate of the regression jobs. See `.githu
 | Symptoms and fixes | [TROUBLESHOOTING.md](TROUBLESHOOTING.md) |
 | Release readiness and limitations | [VALIDATION.md](VALIDATION.md) |
 | Simulation and test contracts | [E2E_TESTING.md](E2E_TESTING.md), [ONBOARDING_TESTING.md](ONBOARDING_TESTING.md), [VM_TESTING.md](VM_TESTING.md) |
-| Feature release evidence | [releases/README.md](releases/README.md) |
+| Release flow and approval | [USAGE.md](USAGE.md#releases), [SECURITY.md](SECURITY.md#release-approval) |
 
 When you change behaviour, update the owning page and link to it from the others. Do not copy the text into a second place.
 
 ## Release work
 
-Only the controller or the owner publishes releases. Agents never create tags or releases. Feature releases need an evidence file at the tag commit, and the owner writes it. See [releases/README.md](releases/README.md). Release gates are in `.agents/RELEASE_QUALITY.md`.
+Only the controller or the owner publishes releases. Agents never create tags or releases. Feature releases need the owner's approval of the exact tag and commit, given from the controller's account. Release gates are in `.agents/RELEASE_QUALITY.md`. No per-version file is kept in the repository.
 
 ## Third-party material
 

@@ -19,7 +19,6 @@ class FollowUpProjectIdentity(unittest.TestCase):
             'issue': (('org/project', 'issue', 42, ISSUE_URL), {}),
             'repair': (('org/project', 'issue', 42, ISSUE_URL), {'repair_for': 77}),
             'retry': (('org/project', 'issue', 42, ISSUE_URL, 'Docker claim false'), {}),
-            'maintenance': (('org/project', 'maintenance', 0, 'v2.0.1'), {'release_tag': 'v2.0.1'}),
         }
         for name, (args, kwargs) in cases.items():
             with self.subTest(path=name):
@@ -74,9 +73,5 @@ class OmoRoleRouting(unittest.TestCase):
         self.assertIn('`oracle`',p)
         self.assertIn('Docker claim false',p)
         self.assertIn('PR #77',p)
-
-    def test_release_work_points_to_the_release_skill(self):
-        p=mod.work_prompt('org/project','maintenance',0,'v2.0.1',release_tag='v2.0.1',**PROJECT)
-        self.assertIn('skills/github-release/SKILL.md',p)
 
 if __name__=='__main__':unittest.main()

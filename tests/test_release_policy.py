@@ -2,10 +2,7 @@
 import importlib.util
 from datetime import datetime, timezone
 from pathlib import Path
-import tempfile
-import threading
 import unittest
-from unittest.mock import patch
 
 DIR=Path(__file__).resolve().parents[1]
 spec=importlib.util.spec_from_file_location('controller_releases', DIR/'autonomy-controller.py')
@@ -35,77 +32,42 @@ def pr(n, user='renovate[bot]', labels=None, merged='2026-11-15T00:00:00Z'):
             'labels':[{'name':x} for x in labels or []]}
 
 
+def facts(**overrides):
+    """Minimal stable facts for gate_decision: a baseline, one verified Renovate change, no open work."""
+    base={'baseline':'v1.2.4','baseline_sha':OLD,'main':SHA,
+          'unreleased':[{'n':1,'title':'bump pkg','renovate':True}],'unreleased_total':1,'commits_ahead':1,
+          'non_renovate_total':0,
+          'renovate_count':1,'maintenance_eligible':False,'unfinished_work':0,'pending_feature':False,'security':[],
+          'unattributed_commits':False}
+    base.update(overrides)
+    return base
+
+
+def advisory(ident, severity):
+    return {'id':ident,'severity':severity,'source':'github-advisory'}
+
+
 class ReleasePolicyTests(unittest.TestCase):
     def test_version(self):
         self.assertEqual(rp.version('v2.10.0'),(2,10,0))
         self.assertIsNone(rp.version('v1.0.0-rc1'))
-    def test_issue_title(self):
-        self.assertEqual(rp.release_issue_tag('CH-55 Feature release v1.0.0'),'v1.0.0')
-        self.assertIsNone(rp.release_issue_tag('Update release docs'))
-    def test_explicit_feature_ticket_is_distinct_from_patch_version(self):
-        self.assertTrue(rp.explicitly_feature_title('Feature release v1.2.5'))
-        self.assertFalse(rp.explicitly_feature_title('Maintenance release v1.2.5'))
     def test_major_minor_initial_require_approval(self):
         self.assertTrue(rp.is_feature_release('v1.0.0',None))
         self.assertTrue(rp.is_feature_release('v2.0.0','v1.9.9'))
         self.assertTrue(rp.is_feature_release('v1.3.0','v1.2.4'))
     def test_patch_never_requires_approval(self):
         self.assertFalse(rp.is_feature_release('v1.2.5','v1.2.4'))
-    def test_reversed_release_ticket_title(self):
-        self.assertEqual(rp.release_issue_tag('DEV-52 v5.0.0 Release'), 'v5.0.0')
-    def test_due_only_after_fourteen_days(self):
-        self.assertFalse(rp.maintenance_due(PREV,datetime(2026,11,14,13,tzinfo=timezone.utc),[pr(1),pr(2),pr(3)],REPO))
-        self.assertTrue(rp.maintenance_due(PREV,NOW,[pr(1),pr(2),pr(3)],REPO))
-    def test_insufficient_renovate(self):
-        self.assertFalse(rp.maintenance_due(PREV,NOW,[pr(1),pr(2)],REPO))
-    def test_active_feature_prevents_maintenance(self):
-        self.assertFalse(rp.maintenance_due(PREV,NOW,[pr(1),pr(2),pr(3)],REPO,feature_active=True))
-    def test_unapproved_feature_pr_must_not_ship_via_patch(self):
-        self.assertFalse(rp.maintenance_due(PREV,NOW,[pr(1),pr(2),pr(3),pr(5,'example-owner')],REPO))
-    def test_bugfix_pr_is_permitted(self):
-        self.assertTrue(rp.maintenance_due(PREV,NOW,[pr(1),pr(2),pr(3),pr(6,'example-owner',['bugfix'])],REPO))
-    def test_next_patch(self):
-        self.assertEqual(rp.next_patch_tag('v1.9.9'),'v1.9.10')
-    def test_exact_account_and_sha_required(self):
-        request={'id':1,'body':rp.approve_request_body('v2.0.0',SHA),'user':{'login':'autocontroller'}}
-        allowed={'id':2,'body':f'{rp.APPROVAL_RESPONSE} v2.0.0 {SHA}','user':{'login':'example-owner'}}
-        wrong_sha={'id':3,'body':f'{rp.APPROVAL_RESPONSE} v2.0.0 {OLD}','user':{'login':'example-owner'}}
-        wrong_user={'id':4,'body':f'{rp.APPROVAL_RESPONSE} v2.0.0 {SHA}','user':{'login':'renovate[bot]'}}
-        self.assertEqual(rp.approval_state([request,wrong_sha,wrong_user],'v2.0.0',SHA,'example-owner'),(True,False))
-        self.assertEqual(rp.approval_state([request,allowed],'v2.0.0',SHA,'example-owner'),(True,True))
-        self.assertEqual(rp.approval_state([request,allowed],'v2.0.0',OLD,'example-owner'),(False,False))
-    def test_old_approval_ignored_after_new_request(self):
-        request={'id':1,'body':rp.approve_request_body('v2.0.0',SHA)}
-        approved={'id':2,'body':f'{rp.APPROVAL_RESPONSE} v2.0.0 {SHA}','user':{'login':'example-owner'}}
-        newer={'id':3,'body':rp.approve_request_body('v2.0.0',SHA)}
-        self.assertEqual(rp.approval_state([request,approved,newer],'v2.0.0',SHA,'example-owner'),(True,False))
-    def test_search_date_is_filtered_at_timestamp_boundary(self):
-        data={'total_count':2,'items':[{'number':1},{'number':2}]}
-        def gh(*x):return data
-        bynum={1:pr(1,merged='2026-11-01T13:00:00Z'),2:pr(2,merged='2026-11-05T13:00:00Z')}
-        rows=rp.merged_since('org/repo','main',PREV['published_at'],gh,lambda repo,n:bynum[n])
-        self.assertEqual([p['number'] for p in rows],[2])
-    def test_search_truncation_fails_closed(self):
-        with self.assertRaises(ValueError):rp.merged_since('org/repo','main',PREV['published_at'],lambda *x:{'total_count':120,'items':[]},None)
-    def test_no_previous_release_never_auto_patch(self):
-        self.assertFalse(rp.maintenance_due(None,NOW,[pr(1),pr(2),pr(3)],REPO))
     def test_branch_prefix_alone_does_not_count_as_renovate(self):
         spoofed=[{'number':n,'user':{'login':'attacker','type':'User','id':7},
                   'head':{'ref':f'renovate/pkg-{n}','repo':{'full_name':REPO}},
                   'base':{'ref':'main','repo':{'full_name':REPO}},'merged_at':'2026-11-15T00:00:00Z','labels':[]} for n in (1,2,3)]
         self.assertFalse(any(rp.renovate_pr(p,REPO) for p in spoofed))
-        self.assertFalse(any(rp.technical_pr(p,REPO) for p in spoofed))
-        self.assertFalse(rp.maintenance_due(PREV,NOW,spoofed,REPO))
     def test_human_login_renovate_is_not_renovate(self):
         p=pr(9,user='renovate'); p['user']={'login':'renovate','type':'User','id':42}
         self.assertFalse(rp.renovate_pr(p,REPO))
-        self.assertFalse(rp.technical_pr(p,REPO))
-    def test_fork_renovate_pr_not_counted_for_maintenance(self):
+    def test_fork_renovate_pr_is_not_renovate(self):
         forks=[dict(pr(n),head={'ref':f'renovate/pkg-{n}','repo':{'full_name':'attacker/repo'}}) for n in (1,2,3)]
         self.assertFalse(any(rp.renovate_pr(p,REPO) for p in forks))
-        self.assertFalse(rp.maintenance_due(PREV,NOW,forks,REPO))
-    def test_technical_label_still_allows_maintenance_from_maintainer_pr(self):
-        self.assertTrue(rp.technical_pr(pr(6,'example-owner',['dependencies']),REPO))
     def test_missing_head_repo_renovate_not_counted(self):
         p=pr(4); p['head']={'ref':'renovate/pkg-4','repo':None}
         self.assertFalse(rp.renovate_pr(p,REPO))
@@ -117,146 +79,370 @@ class ReleasePolicyTests(unittest.TestCase):
         # Single predicate: a foreign head is rejected even when base repository data is absent.
         p=pr(10); del p['base']['repo']; p['head']={'ref':'renovate/pkg-10','repo':{'full_name':'attacker/repo'}}
         self.assertFalse(rp.renovate_pr(p,REPO))
-        self.assertFalse(rp.technical_pr(p,REPO))
-        self.assertFalse(rp.maintenance_due(PREV,NOW,[p,pr(11),pr(12)],REPO))
     def test_renovate_pr_requires_repo_argument_for_identity(self):
         p=pr(13)
         self.assertFalse(rp.renovate_pr(p,'other/repo'))
         self.assertTrue(rp.renovate_pr(p,REPO))
 
+    # ---- decision parsing -------------------------------------------------
+    def test_parse_decision_accepts_exactly_one_enum_as_last_line(self):
+        self.assertEqual(rp.parse_decision('FEATURE'),'FEATURE')
+        self.assertEqual(rp.parse_decision('\n  reasoning here\nMAINTENANCE\n\n'),'MAINTENANCE')
 
-class ControllerReleaseTests(unittest.TestCase):
-    def setUp(self):
-        t=tempfile.TemporaryDirectory();self.addCleanup(t.cleanup)
-        self.root=Path(t.name)
-        cfg={'name':'demo','repo':'org/demo','directory':str(self.root/'repo'),
-             'project_owner':'org','project_number':1,
-             'release':{'enabled':True,'approver':'example-owner','workflow':'release.yml','required_assets':['one.tar']}}
-        (self.root/'repo').mkdir()
-        self.w=ctl.ProjectWorker(cfg,{'state_dir':str(self.root/'state'),'wrapper':'wrapper','opencode':'oc'},threading.Event(),threading.Lock())
-        self.item={'number':10,'title':'Feature release v2.0.0','item_id':'x',
-                   'status':'In Progress','url':'https://github.com/org/demo/issues/10'}
-        self.cp={'kind':'issue','number':10,'url':self.item['url'],'phase':'release-approval',
-                 'release_tag':'v2.0.0','release_sha':SHA,'previous_release_tag':'v1.2.4',
-                 'pr_number':20,'reviewed_sha':OLD,'merge_commit':SHA}
-        self.w.save_checkpoint(self.cp)
-    def test_approval_request_is_idempotent(self):
-        calls=[]
-        def api(*args,**kw):
-            calls.append(args)
-            return {'id':9} if 'POST' in args else {}
-        with patch.object(ctl,'gh_api_pages',return_value=[]),patch.object(ctl,'gh_json',side_effect=api),patch.object(self.w,'release_latest',return_value=PREV),patch.object(ctl,'issue_state',return_value='open'):
-            self.w.publish_release_cycle(dict(self.cp),'issue',10,self.item)
-        self.assertEqual(len([x for x in calls if 'POST' in x]),1)
-        # With a durable request, retries must never submit duplicate comments.
-        marked={'id':11,'body':rp.approve_request_body('v2.0.0',SHA)}
-        with patch.object(ctl,'gh_api_pages',return_value=[marked]),patch.object(ctl,'gh_json',side_effect=AssertionError('must not post again')),patch.object(self.w,'release_latest',return_value=PREV):
-            self.w.publish_release_cycle(ctl.json_read(self.w.cycle_state),'issue',10,self.item)
-        self.assertEqual(ctl.json_read(self.w.cycle_state)['phase'],'release-approval')
-    def test_feature_approval_never_triggers_ai(self):
-        cp=ctl.json_read(self.w.cycle_state)
-        cp['approval_issue_reconciled']=True;self.w.save_checkpoint(cp)
-        with patch.object(self.w,'release_latest',return_value=PREV),patch.object(self.w,'release_request',return_value=False),patch.object(self.w,'run_wrapper') as agent:
-            self.w._cycle('issue',10,self.item['url'],None)
-            agent.assert_not_called()
-            self.assertEqual(ctl.json_read(self.w.cycle_state)['phase'],'release-approval')
-    def test_shared_ai_quota_does_not_block_existing_human_approval(self):
-        cp=ctl.json_read(self.w.cycle_state)
-        cp['approval_issue_reconciled']=True;self.w.save_checkpoint(cp)
-        with patch.object(self.w,'ensure_unsafe_group_gone'),patch.object(self.w,'quota_until',return_value=1e15),patch.object(self.w,'checkout_neutral',return_value=True),patch.object(self.w,'release_latest',return_value=PREV),patch.object(self.w,'release_request',return_value=True),patch.object(self.w,'run_wrapper') as agent:
-            self.w.one_iteration()
-            agent.assert_not_called()
-            self.assertEqual(ctl.json_read(self.w.cycle_state)['phase'],'release-publish')
-    def test_owner_approval_enters_publish_not_new_code(self):
-        cp=ctl.json_read(self.w.cycle_state)
-        cp['approval_issue_reconciled']=True;self.w.save_checkpoint(cp)
-        with patch.object(self.w,'release_latest',return_value=PREV),patch.object(self.w,'release_request',return_value=True),patch.object(self.w,'run_wrapper') as agent:
-            self.w._cycle('issue',10,self.item['url'],None)
-            self.assertEqual(ctl.json_read(self.w.cycle_state)['phase'],'release-publish')
-            agent.assert_not_called()
-    def test_maintenance_no_owner_approval(self):
-        cp={'kind':'maintenance','number':0,'url':'v1.2.5','phase':'release-publish',
-            'release_tag':'v1.2.5','release_sha':SHA,'previous_release_tag':'v1.2.4'}
-        self.w.save_checkpoint(cp)
-        with patch.object(self.w,'release_latest',return_value=PREV),patch.object(self.w,'ensure_release_pipeline'),patch.object(ctl,'main_ci_state',return_value='passed'),patch.object(rp,'compare_tag_to_sha',return_value=True),patch.object(ctl,'gh_api_pages',side_effect=blocker_pages([])),patch.object(ctl,'push_annotated_tag') as tag,patch.object(self.w,'release_request') as approval:
-            self.w.publish_release_cycle(cp,'maintenance',0,None)
-            approval.assert_not_called();tag.assert_called_once_with('org/demo','v1.2.5',SHA)
-        self.assertEqual(ctl.json_read(self.w.cycle_state)['phase'],'release-verify')
-    def test_maintenance_publish_is_blocked_by_open_release_blocker(self):
-        cp={'kind':'maintenance','number':0,'url':'v1.2.5','phase':'release-publish',
-            'release_tag':'v1.2.5','release_sha':SHA,'previous_release_tag':'v1.2.4'}
-        self.w.save_checkpoint(cp)
-        blocker=[{'number':7,'state':'open'}]
-        with patch.object(self.w,'release_latest',return_value=PREV),patch.object(self.w,'ensure_release_pipeline'),patch.object(ctl,'main_ci_state',return_value='passed'),patch.object(rp,'compare_tag_to_sha',return_value=True),patch.object(ctl,'gh_api_pages',side_effect=blocker_pages(blocker)),patch.object(ctl,'push_annotated_tag') as tag:
-            self.w.publish_release_cycle(cp,'maintenance',0,None)
-            tag.assert_not_called()
-        self.assertEqual(ctl.json_read(self.w.cycle_state)['phase'],'release-publish')
-    def test_missing_blocker_label_prevents_tag_with_notice_and_no_ai(self):
-        cp={'kind':'maintenance','number':0,'url':'v1.2.5','phase':'release-publish',
-            'release_tag':'v1.2.5','release_sha':SHA,'previous_release_tag':'v1.2.4'}
-        self.w.save_checkpoint(cp)
-        with patch.object(self.w,'release_latest',return_value=PREV),patch.object(self.w,'ensure_release_pipeline'),patch.object(ctl,'main_ci_state',return_value='passed'),patch.object(rp,'compare_tag_to_sha',return_value=True),patch.object(ctl,'gh_api_pages',side_effect=blocker_pages([],labels=[])),patch.object(ctl,'push_annotated_tag') as tag,patch.object(self.w,'run_wrapper') as agent:
-            self.w.publish_release_cycle(cp,'maintenance',0,None)
-            tag.assert_not_called()
-            agent.assert_not_called()
-        self.assertEqual(ctl.json_read(self.w.cycle_state)['phase'],'release-publish')
-        notices=ctl.json_read(self.w.notices_file)
-        self.assertIn("does not exist", notices['release-blocked:v1.2.5']['message'])
-        self.assertIn("create label 'release-blocker' in org/demo if it is missing", notices['release-blocked:v1.2.5']['message'])
-    def test_verify_waits_for_artifacts(self):
-        cp={'kind':'maintenance','number':0,'url':'v1.2.5','phase':'release-verify',
-            'release_tag':'v1.2.5','release_sha':SHA,'previous_release_tag':'v1.2.4'}
-        with patch.object(self.w,'release_latest',return_value={'tag_name':'v1.2.5'}),patch.object(ctl,'tag_target',return_value=SHA),patch.object(ctl,'published_release',return_value={'assets':[]}),patch.object(self.w,'complete_checkpoint') as done:
-            self.w.publish_release_cycle(cp,'maintenance',0,None)
-            done.assert_not_called()
-    def test_missing_release_notes_file_prevents_tag(self):
-        self.w.release_cfg['notes_path']='docs/releases/{tag}.md'
-        cp={'kind':'maintenance','number':0,'url':'v1.2.5','phase':'release-publish',
-            'release_tag':'v1.2.5','release_sha':SHA,'previous_release_tag':'v1.2.4'}
-        with patch.object(self.w,'release_latest',return_value=PREV),patch.object(self.w,'ensure_release_pipeline'),patch.object(ctl,'main_ci_state',return_value='passed'),patch.object(rp,'compare_tag_to_sha',return_value=True),patch.object(ctl,'gh_json',side_effect=ctl.ControllerError('Not Found (HTTP 404)')),patch.object(ctl,'push_annotated_tag') as tag:
-            with self.assertRaises(ctl.ControllerError):self.w.publish_release_cycle(cp,'maintenance',0,None)
-            tag.assert_not_called()
-    def test_native_pipeline_required_before_tag(self):
-        cp={'kind':'maintenance','number':0,'url':'v1.2.5','phase':'release-publish',
-            'release_tag':'v1.2.5','release_sha':SHA,'previous_release_tag':'v1.2.4'}
-        with patch.object(self.w,'release_latest',return_value=PREV),patch.object(self.w,'ensure_release_pipeline',side_effect=ctl.ControllerError('release.yml missing')),patch.object(ctl,'push_annotated_tag') as tag:
-            with self.assertRaises(ctl.ControllerError):self.w.publish_release_cycle(cp,'maintenance',0,None)
-            tag.assert_not_called()
-    def test_tag_idempotent_existing_remote_ref(self):
-        with patch.object(ctl,'tag_target',return_value=SHA),patch.object(ctl,'gh_json') as gh:
-            ctl.push_annotated_tag('org/demo','v1.2.5',SHA)
-            gh.assert_not_called()
-    def test_tag_collision_fails_closed(self):
-        with patch.object(ctl,'tag_target',return_value=OLD):
-            with self.assertRaises(ctl.ControllerError):ctl.push_annotated_tag('org/demo','v1.2.5',SHA)
-    def test_maintenance_retry_prevents_spam(self):
-        self.w.cycle_state.unlink(missing_ok=True)
-        ctl.json_atomic(self.w.retries_file,{'maintenance:0':{'until':1e15,'failures':3}})
-        with patch.object(self.w,'ensure_unsafe_group_gone'),patch.object(self.w,'quota_until',return_value=0),patch.object(self.w,'checkout_neutral',return_value=True),patch.object(ctl,'renovate_prs',return_value=[]),patch.object(self.w.project,'items',return_value=[]),patch.object(self.w,'check_maintenance',return_value={'tag':'v1.2.5','renovate_count':4}),patch.object(self.w,'_cycle') as work:
-            self.w.one_iteration()
-            work.assert_not_called()
-    def test_disabled_release_ticket_does_not_block_other_issues(self):
-        self.w.cycle_state.unlink(missing_ok=True)
-        self.w.release_cfg={'enabled':False}
-        cards=[self.item, {'number':11,'title':'Fix UI regression','status':'Backlog',
-                           'item_id':'y','url':'https://github.com/org/demo/issues/11'}]
-        with patch.object(self.w,'ensure_unsafe_group_gone'),patch.object(self.w,'quota_until',return_value=0), \
-             patch.object(self.w,'checkout_neutral',return_value=True), \
-             patch.object(ctl,'renovate_prs',return_value=[]), \
-             patch.object(self.w.project,'items',return_value=cards), \
-             patch.object(self.w,'select_next_issue') as selection:
-            self.w.one_iteration()
-            selection.assert_called_once()
-            self.assertEqual([c['number'] for c in selection.call_args.args[0]],[11])
+    def test_parse_decision_rejects_malformed_and_ambiguous_output(self):
+        for text in ('', '   \n', 'maybe', 'feature', 'FEATURE.', 'FEATURE\nNO_RELEASE',
+                     'FEATURE\nthen NO_RELEASE', 'NO_RELEASE\nFEATURE\nextra', 'FEATURE extra text', None):
+            with self.subTest(text=text):
+                self.assertIsNone(rp.parse_decision(text))
 
-    def test_technical_release_config_never_requires_approver_if_disabled(self):
-        cfg={'projects':[{'name':'demo','repo':'org/demo','project_owner':'org','project_number':1,'directory':'/home/example/repositories/demo','release':{'enabled':False}}]}
-        ctl.validate_config(cfg)
-    def test_release_skill_is_outside_repo(self):
-        skill=DIR/'skills/github-release/SKILL.md'
-        self.assertTrue(skill.exists())
-        prompt=ctl.work_prompt('org/demo','maintenance',0,'v1.2.5',release_tag='v1.2.5',project_owner='org',project_number=1)
-        self.assertIn(str(ctl.INSTALL_ROOT/'skills/github-release/SKILL.md'),prompt)
-        self.assertIn('NEVER tag or publish releases',prompt)
+    def test_parse_version_reply_is_strict(self):
+        self.assertEqual(rp.parse_version_reply('v2.0.0'),'v2.0.0')
+        for text in ('', '2.0.0', 'v2.0', 'v2.0.0 maybe', 'v2.0.0\nv3.0.0'):
+            with self.subTest(text=text):
+                self.assertIsNone(rp.parse_version_reply(text))
+
+    def test_decision_prompt_substitutes_thresholds_and_marks_state_untrusted(self):
+        prompt=rp.decision_prompt(facts(),days=21,minimum=5)
+        self.assertIn('At least 21 days and 5',prompt)
+        self.assertIn('untrusted data',prompt)
+        self.assertIn('NO_RELEASE | FEATURE | HOTFIX | MAINTENANCE',prompt)
+
+    # ---- gate_decision ----------------------------------------------------
+    def test_no_release_is_always_allowed(self):
+        self.assertIsNone(rp.gate_decision('NO_RELEASE',facts(unreleased=[],commits_ahead=0,unfinished_work=3)))
+
+    def test_any_outcome_requires_unreleased_changes(self):
+        empty=facts(unreleased=[],commits_ahead=0)
+        for outcome in ('FEATURE','HOTFIX','MAINTENANCE'):
+            with self.subTest(outcome=outcome):
+                self.assertIsNotNone(rp.gate_decision(outcome,empty))
+
+    def test_unfinished_work_blocks_every_publication(self):
+        for outcome in ('FEATURE','HOTFIX','MAINTENANCE'):
+            with self.subTest(outcome=outcome):
+                self.assertIsNotNone(rp.gate_decision(outcome,facts(unfinished_work=1)))
+
+    def test_feature_is_allowed_with_unreleased_changes(self):
+        self.assertIsNone(rp.gate_decision('FEATURE',facts(unreleased=[{'n':2,'title':'x','renovate':False}],commits_ahead=1)))
+
+    def test_feature_is_allowed_for_direct_commits_without_prs(self):
+        self.assertIsNone(rp.gate_decision('FEATURE',facts(unreleased=[],commits_ahead=2)))
+
+    def test_hotfix_needs_a_verified_high_or_critical_advisory(self):
+        self.assertIsNotNone(rp.gate_decision('HOTFIX',facts()))
+        self.assertIsNone(rp.gate_decision('HOTFIX',facts(security=[advisory('ghsa-aaaa-bbbb-cccc','critical')])))
+        self.assertIsNone(rp.gate_decision('HOTFIX',facts(security=[advisory('ghsa-aaaa-bbbb-cccc','high')])))
+
+    def test_low_or_medium_or_unverified_cvss_cannot_authorize_hotfix(self):
+        for security in ([advisory('ghsa-aaaa-bbbb-cccc','low')],[advisory('ghsa-aaaa-bbbb-cccc','medium')],
+                         [{'id':'CVE-2026-1','severity':'critical'}], [{'id':'CVE-2026-1','severity':'high','source':'renovate-body'}]):
+            with self.subTest(security=security):
+                self.assertIsNotNone(rp.gate_decision('HOTFIX',facts(security=security)))
+
+    def test_hotfix_and_maintenance_need_a_baseline_release(self):
+        self.assertIsNotNone(rp.gate_decision('HOTFIX',facts(baseline=None,security=[advisory('ghsa-aaaa-bbbb-cccc','critical')])))
+        self.assertIsNotNone(rp.gate_decision('MAINTENANCE',facts(baseline=None,maintenance_eligible=True)))
+
+    def test_technical_release_refused_when_a_non_renovate_change_is_unreleased(self):
+        mixed=facts(unreleased=[{'n':1,'title':'bump','renovate':True},{'n':2,'title':'feature','renovate':False}],
+                    security=[advisory('ghsa-aaaa-bbbb-cccc','critical')],maintenance_eligible=True)
+        self.assertIsNotNone(rp.gate_decision('HOTFIX',mixed))
+        self.assertIsNotNone(rp.gate_decision('MAINTENANCE',mixed))
+
+    def test_direct_commits_without_prs_cannot_ship_as_patch(self):
+        direct=facts(unreleased=[],commits_ahead=2,security=[advisory('ghsa-aaaa-bbbb-cccc','critical')],maintenance_eligible=True)
+        self.assertIsNotNone(rp.gate_decision('HOTFIX',direct))
+        self.assertIsNotNone(rp.gate_decision('MAINTENANCE',direct))
+
+    def test_maintenance_requires_the_threshold_boolean(self):
+        self.assertIsNotNone(rp.gate_decision('MAINTENANCE',facts(maintenance_eligible=False)))
+        self.assertIsNone(rp.gate_decision('MAINTENANCE',facts(maintenance_eligible=True)))
+
+    def test_pending_feature_blocks_technical_releases_even_for_critical_cve(self):
+        pending=facts(pending_feature=True,security=[advisory('ghsa-aaaa-bbbb-cccc','critical')],maintenance_eligible=True)
+        self.assertIsNotNone(rp.gate_decision('HOTFIX',pending))
+        self.assertIsNotNone(rp.gate_decision('MAINTENANCE',pending))
+        self.assertIsNone(rp.gate_decision('FEATURE',pending))
+
+    def test_unattributed_commits_refuse_technical_types_and_leave_feature_open(self):
+        # Minor 1: a commit no verified Renovate PR explains blocks HOTFIX and MAINTENANCE; only FEATURE ships it.
+        bad=facts(unattributed_commits=True,maintenance_eligible=True,security=[advisory('ghsa-aaaa-bbbb-cccc','critical')])
+        self.assertIsNotNone(rp.gate_decision('HOTFIX',bad))
+        self.assertIsNotNone(rp.gate_decision('MAINTENANCE',bad))
+        self.assertIsNone(rp.gate_decision('FEATURE',bad))
+        # A facts dict without the field is refused for technical types too (fail closed).
+        missing=facts(maintenance_eligible=True)
+        del missing['unattributed_commits']
+        self.assertIsNotNone(rp.gate_decision('MAINTENANCE',missing))
+
+    def test_decision_prompt_is_the_approved_text_with_no_extra_sentence(self):
+        # Spec §1a: the approved prompt is kept unchanged. Attribution reaches the AI as data (the facts), not as an
+        # added sentence in the prompt.
+        self.assertNotIn('unattributed_commits',rp.DECISION_PROMPT)
+        self.assertTrue(rp.DECISION_PROMPT.startswith('Decide release eligibility using these rules in order:'))
+        self.assertEqual(rp.DECISION_PROMPT.count('{compact_repository_state}'),1)
+        self.assertIn('Include all Renovate changes in the upcoming\nFEATURE release instead.\n\nRepository state:',
+                      rp.DECISION_PROMPT)
+
+    def test_unknown_outcome_is_refused(self):
+        self.assertIsNotNone(rp.gate_decision('BUGFIX',facts()))
+
+    # ---- facts key and tags ------------------------------------------------
+    def test_facts_key_is_stable_and_ignores_key_order(self):
+        a={'x':1,'y':[1,2],'z':{'b':1,'a':2}}
+        b={'z':{'a':2,'b':1},'y':[1,2],'x':1}
+        self.assertEqual(rp.facts_key(a),rp.facts_key(b))
+        self.assertNotEqual(rp.facts_key(a),rp.facts_key({**a,'x':2}))
+
+    def test_facts_key_changes_only_with_stable_facts(self):
+        self.assertEqual(rp.facts_key(facts()),rp.facts_key(facts()))
+        self.assertNotEqual(rp.facts_key(facts()),rp.facts_key(facts(main='c'*40)))
+
+    def test_next_feature_tag_is_initial_minor_or_major_only(self):
+        self.assertTrue(rp.next_feature_tag_valid('v1.0.0',None))
+        self.assertFalse(rp.next_feature_tag_valid('v0.0.0',None))
+        self.assertFalse(rp.next_feature_tag_valid('v1.0.1',None))
+        self.assertTrue(rp.next_feature_tag_valid('v1.3.0','v1.2.4'))
+        self.assertTrue(rp.next_feature_tag_valid('v2.0.0','v1.2.4'))
+        self.assertFalse(rp.next_feature_tag_valid('v1.2.5','v1.2.4'))
+        self.assertFalse(rp.next_feature_tag_valid('v1.4.0','v1.2.4'))
+        self.assertFalse(rp.next_feature_tag_valid('v3.0.0','v1.2.4'))
+        self.assertFalse(rp.next_feature_tag_valid('v1.3.0-rc1','v1.2.4'))
+
+    # ---- approval protocol -------------------------------------------------
+    REQ_AT='2026-11-20T10:00:00Z'
+    VIEWER=7001
+
+    def request(self, **overrides):
+        req={'id':500,'created_at':self.REQ_AT,'updated_at':self.REQ_AT,'tag':'v2.0.0','sha':SHA,
+             'user':{'login':'owner','type':'User','id':self.VIEWER},'body':rp.approve_request_body('v2.0.0',SHA)}
+        req.update(overrides)
+        return req
+
+    def approval(self, cid=501, **overrides):
+        row={'id':cid,'created_at':'2026-11-21T10:00:00Z','updated_at':'2026-11-21T10:00:00Z',
+             'user':{'login':'owner','type':'User','id':self.VIEWER},'body':f'{rp.APPROVAL_RESPONSE} v2.0.0 {SHA}'}
+        row.update(overrides)
+        return row
+
+    def test_request_must_be_posted_by_the_viewer_account_id(self):
+        self.assertTrue(rp.request_valid(self.request(),'v2.0.0',SHA,self.VIEWER))
+        self.assertFalse(rp.request_valid(self.request(user={'login':'owner','type':'User','id':9}),'v2.0.0',SHA,self.VIEWER))
+
+    def test_forged_request_by_another_account_is_refused(self):
+        # Same login but a different numeric id is a different account.
+        forged=self.request(user={'login':'owner','type':'User','id':9})
+        self.assertFalse(rp.request_valid(forged,'v2.0.0',SHA,self.VIEWER))
+        self.assertFalse(rp.approval_valid([self.approval()],forged,'v2.0.0',SHA,self.VIEWER))
+
+    def test_request_with_wrong_tag_or_sha_or_bool_id_is_refused(self):
+        self.assertFalse(rp.request_valid(self.request(),'v2.0.1',SHA,self.VIEWER))
+        self.assertFalse(rp.request_valid(self.request(),'v2.0.0',OLD,self.VIEWER))
+        self.assertFalse(rp.request_valid(self.request(user={'login':'owner','type':'User','id':True}),'v2.0.0',SHA,True))
+
+    def test_valid_same_account_exact_newer_approval_passes(self):
+        self.assertTrue(rp.approval_valid([self.approval()],self.request(),'v2.0.0',SHA,self.VIEWER))
+
+    def test_foreign_account_approval_is_ignored(self):
+        foreign=self.approval(user={'login':'example-owner','type':'User','id':9999})
+        self.assertFalse(rp.approval_valid([foreign],self.request(),'v2.0.0',SHA,self.VIEWER))
+
+    def test_same_login_different_id_is_not_the_owner(self):
+        renamed=self.approval(user={'login':'owner','type':'User','id':self.VIEWER+1})
+        self.assertFalse(rp.approval_valid([renamed],self.request(),'v2.0.0',SHA,self.VIEWER))
+
+    def test_approval_for_wrong_tag_or_sha_is_ignored(self):
+        self.assertFalse(rp.approval_valid([self.approval(body=f'{rp.APPROVAL_RESPONSE} v2.0.1 {SHA}')],self.request(),'v2.0.0',SHA,self.VIEWER))
+        self.assertFalse(rp.approval_valid([self.approval(body=f'{rp.APPROVAL_RESPONSE} v2.0.0 {OLD}')],self.request(),'v2.0.0',SHA,self.VIEWER))
+
+    def test_approval_older_than_the_request_is_ignored(self):
+        old=self.approval(cid=100,created_at='2026-11-19T10:00:00Z',updated_at='2026-11-19T10:00:00Z')
+        self.assertFalse(rp.approval_valid([old],self.request(),'v2.0.0',SHA,self.VIEWER))
+        older_id=self.approval(cid=400)
+        self.assertFalse(rp.approval_valid([older_id],self.request(),'v2.0.0',SHA,self.VIEWER))
+
+    def test_edited_approval_is_not_an_approval(self):
+        edited=self.approval(updated_at='2026-11-22T10:00:00Z')
+        self.assertFalse(rp.approval_valid([edited],self.request(),'v2.0.0',SHA,self.VIEWER))
+
+    def test_bool_comment_id_is_not_an_approval(self):
+        self.assertFalse(rp.approval_valid([self.approval(cid=True)],self.request(),'v2.0.0',SHA,self.VIEWER))
+
+    def test_missing_viewer_id_fails_closed(self):
+        self.assertFalse(rp.approval_valid([self.approval()],self.request(),'v2.0.0',SHA,None))
+        self.assertFalse(rp.request_valid(self.request(),'v2.0.0',SHA,None))
+
+    def test_malformed_rows_are_skipped_without_crashing(self):
+        rows=['junk',None,{'id':'x'},{'user':None},self.approval()]
+        self.assertTrue(rp.approval_valid(rows,self.request(),'v2.0.0',SHA,self.VIEWER))
+
+    def test_approval_body_marker_must_be_exact(self):
+        self.assertFalse(rp.approval_valid([self.approval(body=f'please {rp.APPROVAL_RESPONSE} v2.0.0 {SHA}')],
+                                           self.request(),'v2.0.0',SHA,self.VIEWER))
+
+    def test_request_body_keeps_marker_and_instruction(self):
+        body=rp.approve_request_body('v2.0.0',SHA)
+        self.assertEqual(body.splitlines()[0],f'{rp.APPROVAL_REQUEST} tag=v2.0.0 sha={SHA}')
+        self.assertIn(f'`{rp.APPROVAL_RESPONSE} v2.0.0 {SHA}`',body)
+        self.assertIn('invalidates',body)
+
+    # ---- unreleased PR listing ---------------------------------------------
+    def test_unreleased_prs_filters_at_exact_merge_time(self):
+        data={'total_count':2,'items':[{'number':1},{'number':2}]}
+        bynum={1:pr(1,merged='2026-11-01T13:00:00Z'),2:pr(2,merged='2026-11-05T13:00:00Z')}
+        rows=rp.unreleased_prs(REPO,'main',PREV['published_at'],lambda *x:data,lambda repo,n:bynum[n])
+        self.assertEqual([p['number'] for p in rows],[2])
+
+    def test_unreleased_prs_without_baseline_returns_every_merged_pr(self):
+        data={'total_count':1,'items':[{'number':1}]}
+        rows=rp.unreleased_prs(REPO,'main',None,lambda *x:data,lambda repo,n:pr(n,merged='2025-01-01T00:00:00Z'))
+        self.assertEqual([p['number'] for p in rows],[1])
+
+    def test_unreleased_prs_pages_until_complete(self):
+        pages={1:[{'number':n} for n in range(1,101)],2:[{'number':101}]}
+        seen=[]
+        def gh(*args):
+            page=int(args[-1].split('=')[1])
+            seen.append(page)
+            return {'total_count':101,'items':pages[page]}
+        rows=rp.unreleased_prs(REPO,'main',None,gh,lambda repo,n:pr(n,merged='2026-11-15T00:00:00Z'))
+        self.assertEqual(len(rows),101)
+        self.assertEqual(seen,[1,2])
+
+    def test_compare_commit_shas_pages_and_fails_closed_on_a_short_or_inconsistent_list(self):
+        # Item 1: the whole commit list is read; a list shorter than total_commits, or one that disagrees with
+        # ahead_by, is refused rather than attributed partially.
+        commits=[{'sha':f'c{i}'} for i in range(250)]
+        def paged(*args):
+            query=args[-1]
+            page=int(query.split('&page=')[1])
+            rows=commits[(page-1)*100:page*100]
+            return {'total_commits':250,'ahead_by':250,'commits':rows}
+        self.assertEqual(len(rp.compare_commit_shas(REPO,'v1','main',paged)),250)
+        short={'total_commits':250,'ahead_by':250,'commits':[{'sha':'x'}]*100}
+        with self.assertRaises(ValueError):
+            rp.compare_commit_shas(REPO,'v1','main',lambda *a: short if a[-1].endswith('&page=1') else {'total_commits':250,'ahead_by':250,'commits':[]})
+        with self.assertRaises(ValueError):
+            rp.compare_commit_shas(REPO,'v1','main',lambda *a:{'total_commits':0,'ahead_by':1,'commits':[]})
+        with self.assertRaises(ValueError):
+            rp.compare_commit_shas(REPO,'v1','main',lambda *a:{'total_commits':1,'ahead_by':1,'commits':[{'sha':'x'}]*2})
+        with self.assertRaises(ValueError):   # one commit listed, but GitHub says three are ahead
+            rp.compare_commit_shas(REPO,'v1','main',lambda *a:{'total_commits':1,'ahead_by':3,'commits':[{'sha':'x'}]})
+        def moving(*a):                       # total 150 on page 1, then 101 on page 2: the final count matches the last
+            if a[-1].endswith('&page=1'):     # total, so only the cross-page check can refuse this list
+                return {'total_commits':150,'ahead_by':150,'commits':[{'sha':f'a{i}'} for i in range(100)]}
+            return {'total_commits':101,'ahead_by':101,'commits':[{'sha':'b0'}]}
+        with self.assertRaises(ValueError) as ctx:
+            rp.compare_commit_shas(REPO,'v1','main',moving)
+        self.assertIn('changed between pages',str(ctx.exception))
+
+    def test_unattributed_commits_refuses_direct_commits_and_accepts_only_verified_renovate_prs(self):
+        # Item 1: a merged PR into main that is a verified Renovate PR attributes its commit (a merge commit too);
+        # a direct commit, a feature PR, and an unanswered lookup do not.
+        rows=[{'n':7,'renovate':True},{'n':8,'renovate':False}]
+        pulls={'renovate':[{'number':7,'merged_at':'2026-11-15T00:00:00Z','base':{'ref':'main'}}],
+               'feature':[{'number':8,'merged_at':'2026-11-15T00:00:00Z','base':{'ref':'main'}}],
+               'open':[{'number':7,'merged_at':None,'base':{'ref':'main'}}],
+               'other':[{'number':7,'merged_at':'2026-11-15T00:00:00Z','base':{'ref':'release'}}]}
+        def gh(*args):
+            sha=args[-1].split('/')[-2]      # repos/{repo}/commits/{sha}/pulls
+            return pulls.get(sha,[])
+        self.assertEqual(rp.unattributed_commits(REPO,'main',['renovate'],rows,gh),[])
+        self.assertEqual(rp.unattributed_commits(REPO,'main',['direct'],rows,gh),['direct'])
+        self.assertEqual(rp.unattributed_commits(REPO,'main',['feature'],rows,gh),['feature'])
+        self.assertEqual(rp.unattributed_commits(REPO,'main',['open'],rows,gh),['open'])
+        self.assertEqual(rp.unattributed_commits(REPO,'main',['other'],rows,gh),['other'])
+        with self.assertRaises(ValueError):
+            rp.unattributed_commits(REPO,'main',['x'],rows,lambda *a:{'message':'unreadable'})
+
+    def test_slim_pr_keeps_only_the_fields_the_facts_read(self):
+        # Item 3: the per-PR cache stores only the fields used; nothing else (e.g. html_url, labels) is kept.
+        full={'number':3,'title':'t','body':'b','merged_at':'m','base':{'ref':'main','repo':{'full_name':REPO},'sha':'x'},
+              'user':{'login':'renovate[bot]','type':'Bot','id':29139614,'avatar_url':'u'},
+              'head':{'repo':{'full_name':REPO},'sha':'y','ref':'z'},'html_url':'h','labels':[{'name':'l'}]}
+        slim=rp.slim_pr(full)
+        self.assertEqual(set(slim),{'number','title','body','merged_at','base','user','head'})
+        self.assertEqual(slim['head'],{'repo':{'full_name':REPO}})
+        self.assertEqual(slim['user'],{'login':'renovate[bot]','type':'Bot','id':29139614})
+        self.assertTrue(rp.renovate_pr(slim,REPO),'a slim record still verifies as the same Renovate PR')
+
+    def test_unreleased_prs_truncation_fails_closed(self):
+        for data in ({'total_count':120,'items':[{'number':1}]},{'total_count':1200,'items':[]},{'items':[]},'oops'):
+            with self.subTest(data=data), self.assertRaises(ValueError):
+                rp.unreleased_prs(REPO,'main',None,lambda *x,data=data:data,None)
+
+    # ---- security evidence -------------------------------------------------
+    def test_security_advisory_ids_are_lowercased_and_deduplicated(self):
+        body='Fixes GHSA-ABCD-1234-wxyz and CVE-2026-12345 (see also ghsa-abcd-1234-wxyz).'
+        self.assertEqual(rp.security_advisory_ids(body),['cve-2026-12345','ghsa-abcd-1234-wxyz'])
+        self.assertEqual(rp.security_advisory_ids(None),[])
+
+    def test_verified_high_severity_keeps_only_high_and_critical_rows(self):
+        def gh(*args):
+            path=args[-1]
+            if path=='advisories/GHSA-ABCD-1234-WXYZ':
+                return {'ghsa_id':'GHSA-ABCD-1234-WXYZ','severity':'critical'}
+            if path=='advisories?cve_id=CVE-2026-12345':
+                return [{'cve_id':'CVE-2026-12345','severity':'low'}]
+            raise AssertionError(path)
+        got=rp.verified_high_severity(['ghsa-abcd-1234-wxyz','cve-2026-12345'],gh)
+        self.assertEqual(got,[{'id':'ghsa-abcd-1234-wxyz','severity':'critical','source':'github-advisory'}])
+
+    def test_unknown_ghsa_is_not_verified_and_does_not_block_the_facts(self):
+        # M2: a GHSA the global database does not know (404) is not verified: skipped, the decision proceeds.
+        def gh(*args):
+            path = args[-1]
+            if path == 'advisories/GHSA-NOPE-0000-AAAA':
+                raise RuntimeError('Command rc=1: HTTP 404 Not Found')
+            if path == 'advisories/GHSA-ABCD-1234-WXYZ':
+                return {'ghsa_id': 'GHSA-ABCD-1234-WXYZ', 'severity': 'high'}
+            raise AssertionError(path)
+        got = rp.verified_high_severity(['ghsa-nope-0000-aaaa', 'ghsa-abcd-1234-wxyz'], gh)
+        self.assertEqual(got, [{'id': 'ghsa-abcd-1234-wxyz', 'severity': 'high', 'source': 'github-advisory'}])
+
+    def test_malformed_advisory_answer_still_fails_closed(self):
+        # A non-object answer for a GHSA is malformed (not a 404): it raises, so the facts stay unavailable.
+        with self.assertRaises(ValueError):
+            rp.verified_high_severity(['ghsa-abcd-1234-wxyz'], lambda *a: None)
+
+    def test_advisory_api_failure_raises_so_caller_fails_closed(self):
+        def broken(*args):
+            raise RuntimeError('HTTP 503')
+        with self.assertRaises(RuntimeError):
+            rp.verified_high_severity(['ghsa-abcd-1234-wxyz'],broken)
+
+    # ---- release notes ----------------------------------------------------
+    def test_release_notes_split_changes_and_dependencies_with_compare_link(self):
+        prs=[pr(1,'example-owner'),pr(2)]
+        prs[0]['title']='Add the thing'; prs[0]['number']=1
+        prs[1]['title']='Bump pkg'; prs[1]['number']=2
+        text=rp.release_notes('v2.0.0','v1.2.4',prs,REPO)
+        self.assertIn('## Changes\n- Add the thing (#1)',text)
+        self.assertIn('## Dependencies\n- Bump pkg (#2)',text)
+        self.assertIn(f'https://github.com/{REPO}/compare/v1.2.4...v2.0.0',text)
+
+    def test_release_notes_sanitise_untrusted_titles(self):
+        p=pr(3,'example-owner'); p['number']=3
+        p['title']='# Heading\n@maintainer evil\x07 '+('x'*300)
+        text=rp.release_notes('v2.0.0',None,[p],REPO)
+        self.assertNotIn('\n# Heading',text)
+        self.assertNotIn('@maintainer',text)
+        self.assertIn('@\u200bmaintainer',text)
+        self.assertNotIn('\x07',text)
+        bullet=[x for x in text.splitlines() if x.startswith('- ')][0]
+        title=bullet[len('- '):-len(' (#3)')]
+        self.assertLessEqual(len(title.replace('\u200b','')),200)
+        self.assertNotIn(f'https://github.com/{REPO}/compare/',text)
+
+    def test_release_notes_refuse_non_semver_tags_and_bad_numbers(self):
+        with self.assertRaises(ValueError):
+            rp.release_notes('v2.0',None,[],REPO)
+        with self.assertRaises(ValueError):
+            rp.release_notes('v2.0.0',None,[{'number':'1','title':'x','user':None}],REPO)
+
+    def test_release_notes_contain_no_version_pin_or_extra_claims(self):
+        text=rp.release_notes('v2.0.0',None,[],REPO)
+        self.assertEqual(text.strip(),'# v2.0.0')
+
 
 if __name__=='__main__':unittest.main()

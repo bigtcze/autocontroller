@@ -1,4 +1,5 @@
 import importlib.util
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -22,7 +23,7 @@ class SelectionTests(unittest.TestCase):
         o=m.normalize_project_item({"id":"a","status":"Backlog","content":{"type":"Issue","url":"https://github.com/example-owner/example-project/issues/7"}},"example-owner/example-project")
         self.assertEqual(o["number"],7)
     def test_selection_is_an_agent_decision_not_status_or_priority_rank(self):
-        prompt=m.selection_prompt('example-owner/example-project', [issue(7,'Review'),issue(3,'Backlog')],False)
+        prompt=m.selection_prompt('example-owner/example-project', [issue(7,'Review'),issue(3,'Backlog')])
         self.assertIn('AUTOCONTROLLER_SELECT_ISSUE', prompt)
         self.assertIn('GitHub Project Issues', prompt)
         self.assertIn('only Issues you may select', prompt)
@@ -102,7 +103,7 @@ class SelectionTests(unittest.TestCase):
         with self.assertRaises(m.ControllerError):m.validate_config(cfg)
     def test_autocontroller_release_must_use_canonical_blocker_label(self):
         def cfg(repo,label=None,**top):
-            rc={"enabled":True,"approver":"example-owner"}
+            rc={"enabled":True}
             if label is not None: rc["blocker_label"]=label
             return {"projects":[{"name":"demo","repo":repo,"directory":"/home/example/repositories/demo",
                                  "project_owner":"example-owner","project_number":1,"release":rc}],**top}
@@ -117,6 +118,18 @@ class SelectionTests(unittest.TestCase):
         with self.assertRaises(m.ControllerError):m.validate_config(cfg("example-owner/demo","ship-blocker",update_repository="example-owner/demo"))
         m.validate_config(cfg("example-owner/demo",canonical,update_repository="example-owner/demo"))
         m.validate_config(cfg("example-owner/demo","ship-blocker",update_repository="bigtcze/autocontroller"))
+    def test_legacy_release_decision_agent_key_is_ignored_and_the_config_still_loads(self):
+        # A config from before the controller-owned decision agent still names release_decision_agent.
+        # The key has no effect, so the config must load, and a bad value must not fail either.
+        base={"projects":[{"name":"demo","repo":"example-owner/demo","directory":"/home/example/repositories/demo",
+                           "project_owner":"example-owner","project_number":1}]}
+        for legacy in ("explorer","build","not a valid agent name!"):
+            with self.subTest(agent=legacy):
+                m.validate_config({**base,"release_decision_agent":legacy,"release_decision_timeout_seconds":300})
+        example=json.loads((Path(__file__).resolve().parents[1]/"config.example.json").read_text(encoding="utf-8"))
+        self.assertNotIn("release_decision_agent",example,"the example config no longer ships the dead key")
+        self.assertEqual(list(m.releases.DECISION_AGENT_CONFIG["agents"]),[m.releases.DECISION_AGENT])
+
     def test_project_list_fails_closed_on_truncation(self):
         gp=m.GitHubProject("example-owner/example-project","example-owner",1)
         with patch.object(m,"gh_json",return_value={"items":[],"totalCount":100}):

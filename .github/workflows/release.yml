@@ -4,11 +4,14 @@
 # Jobs, in order:
 #   qualify    regression (reusable regression.yml with full: true: the full offline
 #              suite in all four distro containers; its jobs carry timeouts)
-#   candidate  SemVer + main ancestry, then release_artifacts.py qualify (read-only)
+#   candidate  SemVer + main ancestry, then release_artifacts.py qualify (read-only): required.yml
+#              push CI on the exact tag commit, no open release-blocker Issues and, for feature
+#              releases, a successful vm-lifecycle.yml run on that commit with all four VM jobs
 #   artifacts  reproducible archive built in four distribution containers (read-only)
 #   publish    the only job with contents: write. Rebuilds, compares the SHA256 with
-#              the artifacts job, creates a DRAFT, verifies its asset digests, and
-#              only then publishes it (never a prerelease).
+#              the artifacts job, creates a DRAFT with the notes from the annotated tag
+#              message, verifies its asset digests, and only then publishes it (never a prerelease).
+#              No per-version repository files are read.
 name: release
 on:
   push:
@@ -188,11 +191,20 @@ jobs:
         run: |
           set -euo pipefail
           dist="$RUNNER_TEMP/publish"
+          # Notes come from the annotated tag message (written by the controller from the merged scope),
+          # not from a repository file. An empty message falls back to GitHub-generated notes.
+          git fetch --force --no-tags origin "refs/tags/$TAG:refs/tags/$TAG"
+          # Only an annotated tag carries a message; a lightweight tag has no notes to use.
+          object_type="$(git for-each-ref "refs/tags/$TAG" --format='%(objecttype)')"
+          : > "$RUNNER_TEMP/notes.md"
+          if [[ "$object_type" == "tag" ]]; then
+            git for-each-ref "refs/tags/$TAG" --format='%(contents)' > "$RUNNER_TEMP/notes.md"
+          fi
           # release_artifacts.py publish refuses an existing published release, deletes stale
           # drafts, creates the draft, verifies its two asset digests and re-checks blockers.
-          if [[ -f "docs/releases/$TAG.md" ]]; then
+          if [[ -s "$RUNNER_TEMP/notes.md" ]]; then
             python3 release_artifacts.py publish --repo "$GH_REPO" --tag "$TAG" --dist "$dist" \
-              --notes-file "docs/releases/$TAG.md"
+              --notes-file "$RUNNER_TEMP/notes.md"
           else
             python3 release_artifacts.py publish --repo "$GH_REPO" --tag "$TAG" --dist "$dist" \
               --generate-notes

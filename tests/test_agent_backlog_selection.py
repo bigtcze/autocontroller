@@ -40,7 +40,7 @@ class AgentBacklogSelection(unittest.TestCase):
         w=self.worker
         with patch.object(m,'renovate_prs',return_value=[]), \
              patch.object(w.project,'items',return_value=cards), \
-             patch.object(w,'check_maintenance',return_value=None):
+             patch.object(w,'quota_until',return_value=0):
             return w.one_iteration()
 
     def test_orchestrator_can_choose_lower_priority_higher_number(self):
@@ -146,20 +146,18 @@ class AgentBacklogSelection(unittest.TestCase):
         run.assert_not_called()
         self.assertEqual(m.json_read(w.cycle_state)['kind'],'selection')
 
-    def test_selection_is_scoped_to_release_enabled_state(self):
+    def test_release_titled_issue_is_ordinary_backlog_work(self):
+        # Manual release-issue routing is removed: a title such as 'Release v5.0.0' is just text.
+        # It is selected like any other Issue and never creates a release checkpoint field.
         w=self.worker
-        with patch.object(w,'run_wrapper') as run:
-            self.assertEqual(self.run_one([issue(12,'Release v5.0.0')]),300)
-        run.assert_not_called()
-
-    def test_feature_release_metadata_survives_selection(self):
-        w=self.worker
-        w.release_cfg={'enabled':True}
-        with patch.object(w,'run_wrapper',return_value=(0,'AUTOCONTROLLER_SELECT_ISSUE #12')), \
+        with patch.object(w,'run_wrapper',return_value=(0,'AUTOCONTROLLER_SELECT_ISSUE #12')) as run, \
              patch.object(m,'issue_state',return_value='open'), \
              patch.object(w.project,'set_status'):
             self.run_one([issue(12,'Release v5.0.0')])
-        self.assertEqual(m.json_read(w.cycle_state)['release_tag'],'v5.0.0')
+        self.assertEqual(run.call_count,1)
+        cp=m.json_read(w.cycle_state)
+        self.assertNotIn('release_tag',cp)
+        self.assertNotIn('release_feature',cp)
 
     def test_issue_edit_wakes_triage_without_status_change(self):
         # A real content change (label) wakes triage even when the Project card and
@@ -209,7 +207,6 @@ class OutsiderCommentWake(unittest.TestCase):
             p=patch.object(w,name,return_value=True);p.start();self.addCleanup(p.stop)
         p=patch.object(w,'quota_until',return_value=0);p.start();self.addCleanup(p.stop)
         p=patch.object(m,'renovate_prs',return_value=[]);p.start();self.addCleanup(p.stop)
-        p=patch.object(w,'check_maintenance',return_value=None);p.start();self.addCleanup(p.stop)
 
     def board(self,body='a'*64,status='Backlog'):
         return [dict(issue(10,status=status),body_sha256=body)]

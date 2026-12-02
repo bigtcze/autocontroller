@@ -418,9 +418,12 @@ class RepositoryContractTests(unittest.TestCase):
         self.assertEqual(checkout_steps('jobs: {}\n'), [])
 
     def test_vm_lifecycle_is_not_a_required_gate(self):
-        for name in ('required.yml', 'regression.yml', 'release.yml'):
+        # The VM suite never gates PR CI, and no release job depends on it as a workflow step or job.
+        for name in ('required.yml', 'regression.yml'):
             with self.subTest(workflow=name):
                 self.assertNotIn('vm-lifecycle', workflow_text(name))
+        release = workflow_text('release.yml')
+        self.assertNotRegex(release, r'(?m)^\s*(uses|needs):.*vm-lifecycle')
 
     def test_no_personal_paths_in_tracked_text(self):
         for path in tracked_like_files():
@@ -478,6 +481,41 @@ class RepositoryContractTests(unittest.TestCase):
         mise = tomllib.loads((ROOT / 'mise.toml').read_text(encoding='utf-8'))
         self.assertRegex(mise['tools']['ruff'], r'^\d+\.\d+\.\d+$')
         self.assertTrue({'lint', 'syntax', 'test'} <= set(mise['tasks']['ci']['depends']))
+
+
+class SyntaxScriptTests(unittest.TestCase):
+    """scripts/check-syntax.sh must not fail on a tracked file that was deleted from the working tree."""
+
+    def test_deleted_but_indexed_python_file_is_skipped_not_fatal(self):
+        import shutil
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / 'scripts').mkdir()
+            shutil.copy(ROOT / 'scripts' / 'check-syntax.sh', repo / 'scripts' / 'check-syntax.sh')
+            (repo / 'keep.py').write_text('X = 1\n', encoding='utf-8')
+            (repo / 'gone.py').write_text('Y = 2\n', encoding='utf-8')
+            # The script also checks shell and JSON files; give it valid ones so only the Python path runs.
+            (repo / 'install.sh').write_text('#!/usr/bin/env bash\n', encoding='utf-8')
+            (repo / 'renovate.json').write_text('{}\n', encoding='utf-8')
+            (repo / 'config.example.json').write_text('{}\n', encoding='utf-8')
+            (repo / 'vmtest').mkdir()
+            (repo / 'vmtest' / 'images.json').write_text('{}\n', encoding='utf-8')
+            (repo / 'vmtest' / 'guest').mkdir()
+            for name in ('gh', 'opencode'):
+                (repo / 'vmtest' / 'guest' / name).write_text('#!/usr/bin/env bash\n', encoding='utf-8')
+            git = ['git', '-C', str(repo)]
+            env = {**os.environ, 'GIT_AUTHOR_NAME': 't', 'GIT_AUTHOR_EMAIL': 't@example.invalid',
+                   'GIT_COMMITTER_NAME': 't', 'GIT_COMMITTER_EMAIL': 't@example.invalid'}
+            subprocess.run([*git, 'init', '-q'], check=True, env=env)
+            subprocess.run([*git, 'add', '.'], check=True, env=env)
+            subprocess.run([*git, 'commit', '-q', '-m', 'init'], check=True, env=env)
+            (repo / 'gone.py').unlink()  # still in the index, gone from the working tree
+            proc = subprocess.run(['bash', 'scripts/check-syntax.sh'], cwd=repo,
+                                  capture_output=True, text=True, env=env)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn('py_compile ok: keep.py', proc.stdout)
+            self.assertNotIn('gone.py', proc.stdout)
 
 
 if __name__ == '__main__':

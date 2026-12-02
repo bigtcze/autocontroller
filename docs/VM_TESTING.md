@@ -14,8 +14,8 @@ against real GitHub credentials. The harness never reads or writes `~/scripts/au
 ## Status
 
 The scheduled and manual workflow (`.github/workflows/vm-lifecycle.yml`) runs on GitHub on a
-weekly schedule and by manual dispatch. It is not a required PR check. A release uses only a successful run on
-the exact candidate commit as evidence (see [releases/README.md](releases/README.md)); an
+weekly schedule and by manual dispatch. It is not a required PR check. A feature release uses only a successful run on
+the exact candidate commit as evidence (see [RELEASE_QUALITY.md](../.agents/RELEASE_QUALITY.md)); an
 older or partial run is not evidence for a later candidate.
 
 ## Prerequisites

@@ -8,6 +8,7 @@ Python 3.11+ and the GitHub/OpenCode CLIs are the only runtime dependencies.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import fcntl
 import hashlib
 import json
@@ -16,11 +17,14 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+import urllib.parse
 from datetime import datetime, timezone
 from typing import Any
 
@@ -86,6 +90,14 @@ def command(argv: list[str], *, cwd: Path | None = None, timeout=120, env:dict|N
     return p.stdout
 
 
+_GONE = re.compile(r"HTTP (404|410)\b|\b(404|410) Not Found\b|Not Found \(HTTP 404\)", re.I)
+
+
+def _is_gone(exc: BaseException) -> bool:
+    """True only when GitHub answered 404/410 for the resource (deleted or never existed)."""
+    return bool(_GONE.search(str(exc)))
+
+
 def gh_json(*args: str, timeout=180) -> Any:
     raw = command(["gh", *args], timeout=timeout)
     try:
@@ -146,6 +158,13 @@ OUTCOME_LINE = re.compile(r"^ORACLE_REVIEW_OUTCOME: (approve|changes) tree=([0-9
 BLOCKED_LINE = re.compile(r"^AUTOCONTROLLER_BLOCKED: (\S.{0,299})$", re.M)
 # Daily low-frequency safety recheck for prerequisites GitHub cannot show (mirrors selector review_after).
 BLOCKED_RECHECK_SECONDS = 86400
+# The decision prompt carries at most this many unreleased rows; counts and the gate use every row.
+RELEASE_FACTS_ROW_LIMIT = 100
+# A stored attribution refusal keeps at most this many unattributed SHAs. More than this is stored as none, and the
+# refusal is then dropped at the next main move (nothing to re-check), so it never outlives its evidence.
+ATTRIBUTION_REFUSAL_SHA_LIMIT = 20
+# `opencode debug agents --standalone` starts a private server; bounded, and killed with its whole process group.
+PREFLIGHT_TIMEOUT_SECONDS = 120
 
 
 def blocked_reason(output: str) -> str | None:
@@ -165,7 +184,7 @@ def selection_verdict(output: str) -> int | None:
     raise ControllerError("OMO selector did not return one unambiguous decision")
 
 
-def selection_prompt(repo: str, board: list[dict], release_enabled: bool) -> str:
+def selection_prompt(repo: str, board: list[dict]) -> str:
     """Let OMO choose the *work*, not just implement a Python-picked Issue."""
     summary = [{"number":i["number"], "title":i.get("title", ""),
                 "status":i.get("status", ""), "priority":i.get("priority", ""),
@@ -181,7 +200,6 @@ Decide:
 - Choose based on engineering judgment, not issue numbers, hardcoded statuses, priority labels or one dependency format. Native dependencies and Project fields are evidence, not sole truth.
 - Prefer finishing existing incomplete work/PRs and unblocking useful work. Weigh explicit and implicit dependencies, branch/PR ownership, security, release scope, project readiness.
 - Skip tasks waiting on prerequisites (tasks in retry cooldown are already excluded).
-- Release automation available: {str(release_enabled).lower()}. If false, never select a release-coordinator Issue.
 - Select exactly ONE listed Issue, or none.
 Output: finish with exactly ONE of these lines (no other such lines), using the real number:
 AUTOCONTROLLER_SELECT_ISSUE #123
@@ -315,12 +333,15 @@ def pull_request_state(repo:str, number:int)->str:
     raise ControllerError(f"Unknown PR state for {repo}#{number}: {data.get('state')!r}")
 
 
-def pr_data(repo: str, number: int) -> dict:
+def pr_data(repo: str, number: int, *, merged_fork_ok: bool = False) -> dict:
+    """One PR. A fork head is refused, except for a merged PR when `merged_fork_ok` (release facts only): such a PR
+    is simply not a verified Renovate PR, since releases.renovate_pr is False for any fork head."""
     data = gh_json("api", f"repos/{repo}/pulls/{number}")
     if not isinstance(data, dict) or data.get("number") != number:
         raise ControllerError(f"Invalid PR response for {repo}#{number}")
     head_repo=((data.get("head") or {}).get("repo") or {}).get("full_name")
-    if (head_repo and head_repo.lower()!=repo.lower()) or (data.get("state")=="open" and not head_repo):
+    fork = bool(head_repo) and head_repo.lower()!=repo.lower()
+    if (fork and not (merged_fork_ok and data.get("merged_at"))) or (data.get("state")=="open" and not head_repo):
         raise ControllerError(f"PR #{number} head must originate from existing repository {repo}")
     return data
 
@@ -477,17 +498,6 @@ def repair_pr(repo: str, original_number: int) -> dict | None:
     return matching[0] if matching else None
 
 
-def release_preparation_pr(repo: str, tag: str) -> dict | None:
-    """The one PR which prepares notes/artifacts for this technical release."""
-    candidates=gh_api_pages(f"repos/{repo}/pulls?state=open&per_page=100")
-    marker=re.compile(rf"(?m)^Autocontroller-Release:\s*{re.escape(tag)}\s*$")
-    # Fork PR bodies are untrusted: only same-repository heads may prepare a release.
-    matching=[p for p in candidates if releases.same_repository_pr(p,repo) and marker.search(p.get("body") or "")]
-    if len(matching)>1:
-        raise ControllerError(f"Multiple release preparation PRs for {tag}")
-    return matching[0] if matching else None
-
-
 def tag_target(repo: str, tag: str) -> str | None:
     """Resolve remote lightweight/annotated Git tag; distinguish 404 from API failure."""
     if not releases.version(tag):
@@ -509,14 +519,14 @@ def tag_target(repo: str, tag: str) -> str | None:
     raise ControllerError(f"Unexpected remote tag object for {tag}")
 
 
-def push_annotated_tag(repo: str, tag: str, sha: str):
+def push_annotated_tag(repo: str, tag: str, sha: str, message: str = ""):
     existing=tag_target(repo,tag)
     if existing:
         if existing!=sha:
             raise ControllerError(f"Existing tag {tag} points at {existing}, expected {sha}")
         return  # Retrying after crash; never rewrite or move a tag.
     tag_obj=gh_json("api","--method","POST",f"repos/{repo}/git/tags",
-                    "-f",f"tag={tag}","-f",f"message=Release {tag}",
+                    "-f",f"tag={tag}","-f",f"message={message or f'Release {tag}'}",
                     "-f",f"object={sha}","-f","type=commit")
     object_sha=tag_obj.get("sha")
     if not re.fullmatch(r"[a-fA-F0-9]{40}",str(object_sha or "")):
@@ -563,8 +573,8 @@ def main_ci_state(repo: str, sha: str, workflow_file: str = "required.yml", *, m
     return "passed" if latest.get("conclusion") == "success" else "failed"
 
 
-def work_prompt(repo: str, kind: str, number: int, url: str, feedback: str = "", repair_for: int | None = None, release_tag: str | None = None, *, project_owner: str, project_number: int, blocker_label: str = releases.RELEASE_BLOCKER_LABEL, resume_repair: int | None = None) -> str:
-    mode = "Renovate pull request" if kind == "renovate" else ("technical release preparation" if kind == "maintenance" else "GitHub Project backlog issue")
+def work_prompt(repo: str, kind: str, number: int, url: str, feedback: str = "", repair_for: int | None = None, *, project_owner: str, project_number: int, blocker_label: str = releases.RELEASE_BLOCKER_LABEL, resume_repair: int | None = None) -> str:
+    mode = "Renovate pull request" if kind == "renovate" else "GitHub Project backlog issue"
     if resume_repair:
         link = (f"Main CI is red after a merge. Continue the existing repair PR #{resume_repair} for the red main; "
                 "never edit or reopen the merged original PR, and never create a replacement or duplicate PR. "
@@ -574,21 +584,11 @@ def work_prompt(repo: str, kind: str, number: int, url: str, feedback: str = "",
                 "Fix via a NEW PR; never edit or reopen the merged PR. "
                 "Put this marker on its own line in the PR body:\n"
                 f"Autocontroller-Repair-For: #{repair_for}")
-    elif kind == "maintenance":
-        link = (f"Prepare ONE normal release-notes/qualification PR for {release_tag}. "
-                f"PR body must include the exact line 'Autocontroller-Release: {release_tag}'. "
-                "Never create a tag or publish a GitHub Release; the controller owns publication.")
     elif kind == "issue":
         link = (f"PR description MUST contain 'Closes #{number}' so GitHub "
                 "links the PR to the Issue.")
     else:
         link = "Use the existing Renovate PR; never create a duplicate dependency PR."
-    release_guidance = (
-        f"\nRelease prep {release_tag}:\n"
-        f"- Read the release skill {INSTALL_ROOT}/skills/github-release/SKILL.md; apply its SemVer/release-notes conventions, the repo's engineering/release contracts and native release artifact workflow.\n"
-        f"- Release notes in the project's existing location (e.g. docs/releases/{release_tag}.md) via a reviewed PR; ordinary product docs, NEVER repo-local controller configuration.\n"
-        "- NEVER tag or publish releases.\n"
-    ) if release_tag else ""
     findings_guidance = (
         "Prior CI/review findings for this task: resolve each via `fixer`; `oracle` re-reviews the corrections. Never ignore them or claim checks that did not run. Findings:\n"
         + feedback[:6000]
@@ -599,7 +599,7 @@ Task:
 - Type: {mode}
 - Ref: {url} (#{number})
 - {link}
-{release_guidance}
+
 Roles:
 - You: analysis, plan, coordination, acceptance. Do not do routine implementation yourself.
 - Native OMO Slim `fixer` subagent: Delegate implementation, verification, tests and fixes. No concurrent writers.
@@ -761,7 +761,9 @@ class ProjectWorker:
         self.worker_backoff=self.pdir/"worker-backoff.json"
         self.notices_file=self.pdir/"notices.json"
         self.unsafe_file=self.pdir/"unsafe-group.json"
-        self.release_cache=self.pdir/"release-check.json"
+        self.release_state=self.pdir/"release.json"
+        self.facts_file=self.pdir/"release-facts.json"
+        self.pr_cache_file=self.pdir/"release-pr-cache.json"
         self.selector_skip=self.pdir/"selector-idle.json"
         self.project=GitHubProject(self.repo,str(cfg["project_owner"]),int(cfg["project_number"]))
         self.wrapper=str(Path(global_cfg["wrapper"]).expanduser())
@@ -770,6 +772,8 @@ class ProjectWorker:
         self.current=None
         self.base_branch=str(cfg.get("base_branch","main"))
         self.release_cfg=cfg.get("release",{}) or {}
+        # Qualification default applies only to the controller's own repository (see validate_config).
+        self.update_repository=str(global_cfg.get("update_repository","bigtcze/autocontroller"))
         self.bootstrap_issue=int(cfg.get("bootstrap_issue",0))
         self.standard_version=str(cfg.get("standard_version",bootstrap.VERSION))
         self.bootstrap_done=self.pdir/"bootstrap-complete.json"
@@ -907,7 +911,7 @@ class ProjectWorker:
         # signature None means "no baseline yet"; recheck_blockers stores the first snapshot without waking.
         entry={"failures":failures,"until":now+BLOCKED_RECHECK_SECONDS,"reason":"blocked: "+reason,
                "blocked":{"signature":None,"reason":reason,"checked_at":now}}
-        parkable=(kind in ("issue","renovate","maintenance") and checkpoint.get("phase")=="code"
+        parkable=(kind in ("issue","renovate") and checkpoint.get("phase")=="code"
                   and not checkpoint.get("repairing") and not self.is_bootstrap(kind,number)
                   and not self.pending.exists() and self.checkout_neutral())
         snapshot_checkpoint=checkpoint
@@ -1156,7 +1160,7 @@ class ProjectWorker:
         if not self.checkout_neutral():
             raise ControllerError("Cannot select a new task with a dirty/non-main checkout")
         if "decision" not in checkpoint:
-            prompt=selection_prompt(self.repo,board,self.release_enabled())
+            prompt=selection_prompt(self.repo,board)
             previous=str(retries.get(key,{}).get("reason") or "").strip()
             if previous:
                 prompt += ("\nPrevious selection attempt could not be applied: "
@@ -1204,7 +1208,6 @@ class ProjectWorker:
         live_board=self.project.items()
         selected=next((i for i in live_board if i["number"]==chosen),None)
         if (selected is None or selected["status"].lower() in TERMINAL_PROJECT_STATUSES or
-            (not self.release_enabled() and releases.release_issue_tag(selected.get("title",""))) or
             issue_state(self.repo,chosen)!="open" or
             float(self.retry_map().get(f"issue:{chosen}",{}).get("until",0))>time.time()):
             checkpoint.pop("chosen_issue",None)
@@ -1217,10 +1220,6 @@ class ProjectWorker:
         # Persist the ownership transition BEFORE starting any new coding call.
         issue_checkpoint=self.restore_parked("issue",chosen,selected["url"]) or {"kind":"issue","number":chosen,"url":selected["url"],
                           "phase":"code","started":time.time()}
-        tag=releases.release_issue_tag(selected.get("title",""))
-        if tag:
-            issue_checkpoint["release_tag"]=tag
-            issue_checkpoint["release_feature"]=releases.explicitly_feature_title(selected.get("title",""))
         # Keep the model decision persisted until the GitHub status update
         # succeeds. A crash between Project update and checkpoint promotion
         # simply re-applies the same idempotent selected Issue (no AI replay).
@@ -1326,6 +1325,33 @@ class ProjectWorker:
     def save_checkpoint(self, value: dict):
         json_atomic(self.cycle_state, value)
 
+    LEGACY_RELEASE_PHASES = ("release-approval", "release-publish", "release-verify")
+
+    def migrate_legacy_release(self, checkpoint: dict | None) -> dict | None:
+        """Drop pre-upgrade manual release checkpoints; fail closed when a tag may exist.
+
+        A `maintenance` checkpoint, or a manual issue checkpoint in a release phase, never
+        pushed a tag unless it reached `release-verify`. Those before verify are dropped with
+        a notice and their retry key cleared. `release-verify` may have pushed a tag, so it
+        stops the worker until someone inspects GitHub manually.
+        """
+        if not checkpoint:
+            return checkpoint
+        kind = checkpoint.get("kind")
+        phase = checkpoint.get("phase")
+        if kind != "maintenance" and phase not in self.LEGACY_RELEASE_PHASES:
+            return checkpoint
+        if phase == "release-verify":
+            raise ControllerError(
+                f"{self.name}: legacy release checkpoint in release-verify for {kind} "
+                f"{checkpoint.get('number')}; a tag may already exist. Inspect the repository and "
+                "release manually, then remove state/projects/" + self.name + "/cycle.json.")
+        self.notice(f"legacy-release:{kind}:{checkpoint.get('number')}",
+                    f"dropping legacy release checkpoint {kind}:{checkpoint.get('number')} in phase {phase}; no tag was pushed")
+        self.clear_retry(f"{kind}:{checkpoint.get('number')}")
+        self.cycle_state.unlink(missing_ok=True)
+        return None
+
     def migrate_legacy_review(self, checkpoint: dict | None) -> dict | None:
         """Resume pre-upgrade review checkpoints with agent-led OMO review.
 
@@ -1334,6 +1360,7 @@ class ProjectWorker:
         the *old reviewer*: drain it first, then run a fresh coding session.
         Preserve all other task/release state and unrelated retry entries.
         """
+        checkpoint=self.migrate_legacy_release(checkpoint)
         if not checkpoint or checkpoint.get("phase") != "review":
             return checkpoint
         cp=dict(checkpoint)
@@ -1362,8 +1389,995 @@ class ProjectWorker:
     def release_enabled(self) -> bool:
         return bool(self.release_cfg.get("enabled",False))
 
+    def viewer(self) -> dict:
+        """Authenticated GitHub account. Identity is the numeric id; logins are never proof."""
+        data=gh_json("api","user")
+        if not isinstance(data,dict) or isinstance(data.get("id"),bool) or not isinstance(data.get("id"),int) \
+           or not isinstance(data.get("login"),str) or not data["login"]:
+            raise ControllerError("Cannot verify the authenticated GitHub account")
+        return {"id":data["id"],"login":data["login"]}
+
+    def load_release_state(self) -> dict:
+        state=json_read(self.release_state,{}) or {}
+        return state if isinstance(state,dict) else {}
+
+    def save_release_state(self, state: dict):
+        json_atomic(self.release_state,state)
+
+    def release_verifying(self) -> bool:
+        """True while the coordinator is in the post-tag verify phase (the tag is already pushed)."""
+        coord=self.load_release_state().get("coordinator")
+        return isinstance(coord,dict) and coord.get("phase")=="verify"
+
+    def coordinator_number(self) -> int | None:
+        coord=self.load_release_state().get("coordinator") or {}
+        number=coord.get("number")
+        return number if isinstance(number,int) and not isinstance(number,bool) else None
+
+    def open_work(self, items: list[dict], prs: list[dict], retries: dict) -> bool:
+        """Any unfinished engineering work blocks release decisions (pure, no GitHub calls).
+
+        A retry entry blocks only while it still describes live work: a parked or blocked entry always
+        does; an issue entry needs a non-terminal Project item; a renovate entry needs its open PR.
+        Expired entries for vanished work never block (see `release_hold_reasons` for the notice).
+        """
+        reasons = self.release_hold_reasons(items, prs, retries)
+        if reasons:
+            self.notice("release-held", "release waits: " + "; ".join(reasons), warning=False, period=86400)
+        return bool(reasons)
+
+    def release_hold_reasons(self, items: list[dict], prs: list[dict], retries: dict) -> list[str]:
+        """Why release waits on engineering work, one phrase each. Empty when nothing holds it."""
+        coord = self.coordinator_number()
+        open_items = {item["number"] for item in items
+                      if item["number"] != coord and item["status"].lower() not in TERMINAL_PROJECT_STATUSES}
+        reasons = [f"project item #{n} is not finished" for n in sorted(open_items)]
+        open_renovate = {int(p["number"]) for p in prs if isinstance(p, dict) and releases.renovate_pr(p, self.repo)}
+        if any(not isinstance(p, dict) for p in prs):
+            reasons.append("an open pull request could not be read")
+        reasons += [f"renovate PR #{n} is open" for n in sorted(open_renovate)]
+        cycle_refs = self._cycle_references()
+        for key, entry in retries.items():
+            kind, _, raw = str(key).partition(":")
+            held = isinstance(entry, dict) and bool(entry.get("parked") or entry.get("blocked"))
+            if kind == "selection" and raw == "0":
+                reasons.append("selection is retrying")
+            elif kind == "issue" and held:
+                # A blocked/parked Issue holds release until recheck_blockers finds it closed or gone and prunes it.
+                reasons.append(f"{key} is blocked or parked")
+            elif kind == "issue" and self._issue_open(raw, items):
+                reasons.append(f"{key} is retrying")
+            elif kind == "renovate" and held:
+                # A held Renovate record blocks only while its PR is open or a cycle checkpoint still names it.
+                if raw.isdigit() and (int(raw) in open_renovate or int(raw) in cycle_refs):
+                    reasons.append(f"{key} is blocked or parked")
+            elif kind == "renovate" and raw.isdigit() and int(raw) in open_renovate:
+                reasons.append(f"{key} is retrying")
+        return reasons
+
+    def _cycle_references(self) -> set[int]:
+        """Numbers of Renovate PRs that the persisted cycle checkpoint is working on."""
+        checkpoint = json_read(self.cycle_state, None)
+        if isinstance(checkpoint, dict) and checkpoint.get("kind") == "renovate":
+            number = checkpoint.get("number")
+            if isinstance(number, int) and not isinstance(number, bool):
+                return {number}
+        return set()
+
+    def _issue_open(self, raw: str, items: list[dict]) -> bool:
+        """An issue retry counts while its Project item is not terminal (a missing item is not work).
+
+        Non-numeric keys cannot be matched to an item, so they stay blocking (fail closed).
+        """
+        if not raw.isdigit():
+            return True
+        item = next((i for i in items if i["number"] == int(raw)), None)
+        return item is not None and item["status"].lower() not in TERMINAL_PROJECT_STATUSES
+
+    def release_facts(self, baseline: dict | None, baseline_sha: str | None, main: str, *,
+                      fresh: bool = False, state: dict | None = None) -> dict | None:
+        """Compact, stable facts for the decision. None (plus a notice) when GitHub data is incomplete.
+
+        Fails closed: a truncated PR search, an unreadable comparison, or more than 100 unreleased
+        PRs (the gate needs every row to judge Renovate-only scope) yields no facts at all.
+
+        Cache: one merged-PR search per pass. The stored facts are reused only when the baseline, its SHA, its
+        publish time, main, the search total and the sorted PR numbers are all unchanged, so a PR that appears
+        in the index later always changes the key. Only the per-PR data is cached (by number), and advisory
+        verdicts are always looked up again from the advisory IDs named in Renovate PRs.
+
+        `fresh=True` (the publish gate) bypasses both caches: every PR is read again and the snapshot is replaced.
+        """
+        tag = baseline.get("tag_name") if baseline else None
+        published_at = baseline.get("published_at") if baseline else None
+        try:
+            total, numbers = releases.merged_pr_numbers(self.repo, self.base_branch, published_at, gh_json)
+        except (ValueError, ControllerError) as exc:
+            self.notice("release-facts", f"release facts unavailable; no release decision ({exc})")
+            return None
+        pre_key = {"baseline": tag, "baseline_sha": baseline_sha, "main": main, "published_at": published_at,
+                   "search_total": total, "numbers": numbers}
+        cached = self.load_facts_snapshot()
+        cached_facts = cached.get("facts") if isinstance(cached.get("facts"), dict) else {}
+        if cached and cached.get("pre_key") == pre_key and not fresh:
+            ids = cached.get("advisory_ids") if isinstance(cached.get("advisory_ids"), list) else None
+            try:
+                advisories = releases.verified_high_severity(ids, gh_json) if ids is not None else None
+            except (ValueError, ControllerError) as exc:
+                self.notice("release-facts", f"release facts unavailable; no release decision ({exc})")
+                return None
+            if advisories is not None:
+                facts = dict(cached_facts, security=advisories)
+                return self.with_attribution_flag(self.with_maintenance_flag(facts, baseline), baseline, main, state)
+        try:
+            prs = self.fetch_unreleased_prs(published_at, numbers, fresh=fresh)
+            ahead = 0
+            if tag:
+                data = gh_json("api", f"repos/{self.repo}/compare/{tag}...{main}")
+                ahead = data.get("ahead_by") if isinstance(data, dict) else None
+                if isinstance(ahead, bool) or not isinstance(ahead, int):
+                    raise ValueError("commit comparison unavailable")
+            # Advisory IDs come from Renovate PR bodies only; the verdict is looked up on every pass.
+            ids = sorted({ident for p in prs if releases.renovate_pr(p, self.repo)
+                          for ident in releases.security_advisory_ids(p.get("body") or "")})
+            advisories = releases.verified_high_severity(ids, gh_json)
+        except (ValueError, ControllerError) as exc:
+            self.notice("release-facts", f"release facts unavailable; no release decision ({exc})")
+            return None
+        # Every row decides the Renovate-only scope and the counts; only the first 100 rows reach the AI.
+        rows = [{"n": int(p["number"]), "title": str(p.get("title") or "")[:200],
+                 "renovate": releases.renovate_pr(p, self.repo)} for p in prs]
+        renovate_count = sum(1 for row in rows if row["renovate"])
+        facts = {"baseline": tag, "baseline_sha": baseline_sha, "main": main,
+                 "commits_ahead": ahead, "unreleased": rows[:RELEASE_FACTS_ROW_LIMIT],
+                 "unreleased_total": len(rows), "non_renovate_total": len(rows) - renovate_count,
+                 "renovate_count": renovate_count, "maintenance_eligible": False,
+                 # Always False by design: one coordinator slot, and a pending FEATURE coordinator absorbs new scope by requalification, never by a second release.
+                 "unfinished_work": 0, "pending_feature": False,
+                 "security": advisories}
+        self.save_facts_snapshot({"pre_key": pre_key, "facts": dict(facts), "advisory_ids": ids})
+        return self.with_attribution_flag(self.with_maintenance_flag(facts, baseline), baseline, main, state)
+
+    def attribution_rows(self, baseline: dict) -> list[dict]:
+        """Unreleased merged PRs since the baseline as the attribution check needs them: {"n", "renovate"}.
+
+        Fresh reads only. Raises ValueError or ControllerError on any unreadable answer.
+        """
+        total, numbers = releases.merged_pr_numbers(self.repo, self.base_branch, baseline.get("published_at"), gh_json)
+        prs = self.fetch_unreleased_prs(baseline.get("published_at"), numbers, fresh=True)
+        return [{"n": int(p["number"]), "renovate": releases.renovate_pr(p, self.repo)} for p in prs]
+
+    def technical_commit_attribution(self, baseline: dict, sha: str) -> tuple[str | None, list[str]]:
+        """(reason, unattributed). Reason is None when every commit from the baseline to `sha` is a verified
+        unreleased Renovate PR. `unattributed` lists the SHAs with no verified Renovate PR, and is non-empty only
+        for a definitive answer: a readable commit list in which some commit is not attributed. An unreadable or
+        truncated answer is a refusal with `unattributed` empty, so it is never stored as a direct commit.
+
+        Fresh reads only (no cache). Fails closed on every error.
+        """
+        try:
+            rows = self.attribution_rows(baseline)
+            shas = releases.compare_commit_shas(self.repo, baseline["tag_name"], sha, gh_json)
+            bad = releases.unattributed_commits(self.repo, self.base_branch, shas, rows, gh_json)
+        except (ValueError, ControllerError) as exc:
+            return f"commit attribution unavailable ({exc})", []
+        if bad:
+            return f"{len(bad)} commit(s) not attributable to a verified Renovate PR (first {bad[0][:12]})", bad
+        return None, []
+
+    def fetch_unreleased_prs(self, published_at: str | None, numbers: list[int], *, fresh: bool = False) -> list[dict]:
+        """Unreleased merged PRs for `numbers`, with per-PR data cached by number (a merged PR does not change).
+
+        A cached PR is re-checked for merge time and base; anything that no longer qualifies is dropped.
+        `fresh=True` reads every PR again and does not use the cache.
+        """
+        cache = {} if fresh else self.load_pr_cache()
+        current = {}
+        for number in numbers:
+            pr = cache.get(str(number)) if isinstance(cache.get(str(number)), dict) else None
+            if pr is None:
+                # A merged fork PR is read (never raises): it is simply not a verified Renovate PR.
+                pr = pr_data(self.repo, number, merged_fork_ok=True)
+            current[str(number)] = releases.slim_pr(pr)
+        # Only a changed mapping is written: an unchanged pass does not rewrite the file.
+        if current != self.load_pr_cache():
+            self.save_pr_cache(current)
+        return releases.unreleased_prs(self.repo, self.base_branch, published_at, gh_json,
+                                       lambda repo, n: current[str(n)], numbers=numbers)
+
+    def load_pr_cache(self) -> dict:
+        state = json_read(self.pr_cache_file, {}) or {}
+        return state if isinstance(state, dict) else {}
+
+    def save_pr_cache(self, cache: dict):
+        json_atomic(self.pr_cache_file, cache)
+
+    def with_attribution_flag(self, facts: dict, baseline: dict | None, main: str, state: dict | None) -> dict:
+        """Set `unattributed_commits` from the coordinator's persisted refusal for this baseline and main.
+
+        Not cached: applied to every read, so the facts cache key does not change with it. True only while the
+        stored refusal names the same baseline tag and a candidate that is still an ancestor of main (the caller
+        drops it otherwise). When True, one synthetic non-Renovate row (`n` None) is added to `unreleased` and
+        counted in `non_renovate_total`, so the AI sees the unattributed work as data and the gate refuses
+        technical types on the usual Renovate-only rule. The decision key changes with the flag, so the AI is
+        asked once and the answer is cached under that key.
+        """
+        coord = (state or {}).get("coordinator") if isinstance(state, dict) else None
+        refusal = coord.get("attribution_refused") if isinstance(coord, dict) else None
+        base_tag = baseline.get("tag_name") if baseline else None
+        # Matches the main it was verified against: the refused candidate itself, or a later main it was confirmed
+        # to be an ancestor of when the candidate moved (refusal_survives_move stores that main).
+        flagged = bool(isinstance(refusal, dict) and refusal.get("baseline") == base_tag
+                       and main in (refusal.get("candidate"), refusal.get("verified_main")))
+        facts["unattributed_commits"] = flagged
+        if flagged:
+            unreleased = [dict(row) for row in facts.get("unreleased", []) if isinstance(row, dict)]
+            unreleased.append({"n": None, "title": "commit(s) on main without a pull request", "renovate": False})
+            facts["unreleased"] = unreleased
+            facts["unreleased_total"] = int(facts.get("unreleased_total", 0)) + 1
+            facts["non_renovate_total"] = int(facts.get("non_renovate_total", 0)) + 1
+        return facts
+
+    def with_maintenance_flag(self, facts: dict, baseline: dict | None) -> dict:
+        """Set `maintenance_eligible` from the stored Renovate count and the current date (not cached)."""
+        days = int(self.release_cfg.get("maintenance_days", 14))
+        minimum = int(self.release_cfg.get("maintenance_min_renovate_prs", 3))
+        facts["maintenance_eligible"] = bool(baseline) \
+            and releases.released_since(baseline, datetime.now(timezone.utc)) >= days \
+            and int(facts.get("renovate_count", 0)) >= minimum
+        return facts
+
+    def load_facts_snapshot(self) -> dict:
+        state = json_read(self.facts_file, {}) or {}
+        return state if isinstance(state, dict) else {}
+
+    def save_facts_snapshot(self, snapshot: dict):
+        json_atomic(self.facts_file, snapshot)
+
+    def release_step(self, items: list[dict], ai_allowed: bool = True):
+        """Release coordination. Never runs while a task checkpoint exists (caller guarantees).
+
+        Without a coordinator this decides whether a release is due (design §3 B1-B7). AI runs only
+        when the facts changed, the shared quota is clear and `release:0` is not backing off.
+        """
+        if not self.release_enabled():
+            return
+        state = self.load_release_state()
+        if isinstance(state.get("coordinator"), dict):
+            self.coordinate_release(state, items, ai_allowed)
+            return
+        baseline = self.release_latest()
+        baseline_sha = tag_target(self.repo, baseline["tag_name"]) if baseline else None
+        main = self.base_head()
+        if baseline_sha == main:
+            return
+        ci = main_ci_state(self.repo, main)
+        if ci != "passed":
+            self.notice("release-main-ci", f"main {main[:12]} CI is {ci}; release waits for passing main CI", warning=False)
+            return
+        facts = self.release_facts(baseline, baseline_sha, main)
+        if facts is None:
+            return
+        if not facts["unreleased"] and facts["commits_ahead"] <= 0:
+            return
+        outcome = self.release_decision_for(state, facts, ai_allowed)
+        if outcome is None:
+            return
+        error = releases.gate_decision(outcome, facts)
+        if error:
+            self.notice("release-gate", f"release decision {outcome} rejected by policy gate: {error}")
+            return
+        if outcome == "NO_RELEASE":
+            return
+        state["coordinator"] = {"number": None, "nonce": os.urandom(16).hex(), "type": outcome,
+                                "phase": "create", "baseline": facts["baseline"], "candidate": main,
+                                "tag": None, "version_scope": [],
+                                "qualification": {"sha": None, "run_id": None, "dispatched_at": None},
+                                "request": None}
+        self.save_release_state(state)
+        self.coordinate_release(state, items, ai_allowed)
+
+    def release_decision_for(self, state: dict, facts: dict, ai_allowed: bool) -> str | None:
+        """Cached decision keyed by facts; one AI call per facts change, persisted before any API write."""
+        key = releases.facts_key(facts)
+        cached = state.get("decision") or {}
+        if isinstance(cached, dict) and cached.get("key") == key and cached.get("outcome") in releases.RELEASE_TYPES:
+            return cached["outcome"]
+        backoff = float(self.retry_map().get("release:0", {}).get("until", 0))
+        if not ai_allowed or self.quota_until() > time.time() or backoff > time.time():
+            return None
+        try:
+            outcome = self.release_decision(facts)
+        except ControllerError as exc:
+            # ai_text already paused shared quota on QUOTA_ERROR; any failure backs off, no replay.
+            self.retry("release:0", f"release decision call failed: {exc}")
+            return None
+        if outcome is None:
+            self.retry("release:0", "release decision reply was malformed")
+            return None
+        state["decision"] = {"key": key, "outcome": outcome, "facts": facts}
+        self.save_release_state(state)
+        return outcome
+
+    COORDINATOR_MARKER = "<!-- autocontroller-release-coordinator nonce="
+
+    def coordinator_body(self, coord: dict, notes: str = "") -> str:
+        lines = [f"{self.COORDINATOR_MARKER}{coord['nonce']} -->",
+                 f"Autonomous {coord['type']} release coordination. Controller-owned; do not edit.",
+                 "", f"- Baseline: {coord.get('baseline') or 'none'}",
+                 f"- Candidate commit: `{coord.get('candidate') or 'pending'}`",
+                 f"- Tag: `{coord.get('tag') or 'pending'}`"]
+        if notes:
+            lines += ["", "Release notes preview:", "", notes]
+        return "\n".join(lines)
+
+    COORDINATOR_TITLE_PREFIX = "Release coordination:"
+
+    def is_coordinator_ticket(self, row: dict) -> bool:
+        """A coordinator is an open Issue whose FIRST body line is the marker and whose title starts with the prefix.
+
+        A marker quoted anywhere else (or in an issue with another title) is someone else's work.
+        """
+        body = str(row.get("body") or "")
+        first_line = body.split("\n", 1)[0].rstrip("\r")
+        return (first_line.startswith(self.COORDINATOR_MARKER)
+                and str(row.get("title") or "").startswith(self.COORDINATOR_TITLE_PREFIX))
+
+    def discover_coordinators(self, viewer: dict) -> list[dict]:
+        """Open Issues created by the verified viewer that are coordinator tickets (see is_coordinator_ticket)."""
+        rows = gh_api_pages(f"repos/{self.repo}/issues?state=open&creator={viewer['login']}&per_page=100")
+        found = []
+        for row in rows:
+            if not isinstance(row, dict) or row.get("pull_request"):
+                continue
+            user = row.get("user") if isinstance(row.get("user"), dict) else {}
+            if user.get("id") != viewer["id"] or isinstance(user.get("id"), bool):
+                continue
+            if self.is_coordinator_ticket(row):
+                found.append(row)
+        return found
+
+    def ensure_coordinator(self, state: dict, viewer: dict):
+        """Create phase: adopt or create the coordinator Issue, persist its number, admit to Project.
+
+        A crash after POST is recovered by the persisted nonce in the marker. More than one
+        legitimate coordinator is ambiguous and fails closed.
+        """
+        coord = state["coordinator"]
+        found = self.discover_coordinators(viewer)
+        if len(found) > 1:
+            raise ControllerError(f"{len(found)} legitimate release coordinator Issues exist; refusing to choose")
+        if found:
+            adopted = found[0]
+            if self.COORDINATOR_MARKER + coord["nonce"] + " -->" not in str(adopted.get("body") or ""):
+                # Local state was lost or differs: the one legitimate ticket is adopted and re-marked.
+                self.remark_coordinator(adopted, coord)
+            number = int(adopted["number"])
+        else:
+            title = f"Release coordination: {coord['type']} release"
+            created = gh_json("api", "--method", "POST", f"repos/{self.repo}/issues",
+                              "-f", f"title={title}", "-f", f"body={self.coordinator_body(coord)}")
+            number = created.get("number") if isinstance(created, dict) else None
+            if not isinstance(number, int) or isinstance(number, bool):
+                raise ControllerError("GitHub did not return the coordinator Issue number")
+        coord["number"] = number
+        self.save_release_state(state)
+        self.admit_coordinator(number)
+
+    def remark_coordinator(self, row: dict, coord: dict):
+        """Rewrite the marker line of the adopted ticket to the persisted nonce (the body is otherwise kept)."""
+        number = int(row["number"])
+        body = str(row.get("body") or "")
+        remarked = re.sub(r"<!-- autocontroller-release-coordinator nonce=[0-9a-fA-F]+ -->",
+                          f"{self.COORDINATOR_MARKER}{coord['nonce']} -->", body, count=1)
+        gh_json("api", "--method", "PATCH", f"repos/{self.repo}/issues/{number}", "-f", f"body={remarked}")
+        self.notice(f"release-coordinator-remark:{number}",
+                    f"adopted release coordinator #{number} and rewrote its marker nonce", warning=False)
+
+    def admit_coordinator(self, number: int):
+        """Reopen a closed coordinator, ensure Project membership, and set In Progress. Never blocker-labelled."""
+        if issue_state(self.repo, number) != "open":
+            gh_json("api", "--method", "PATCH", f"repos/{self.repo}/issues/{number}", "-f", "state=open")
+        url = f"https://github.com/{self.repo}/issues/{number}"
+        items = self.project.items()
+        item = next((i for i in items if i["number"] == number), None)
+        if item is None:
+            gh_json("project", "item-add", str(self.project.number), "--owner", self.project.owner,
+                    "--url", url, "--format", "json")
+            items = self.project.items()
+            item = next((i for i in items if i["number"] == number), None)
+        if item is None:
+            raise ControllerError(f"coordinator #{number} is not visible in the Project after admission")
+        if item["status"].lower() != "in progress":
+            self.project.set_status(item, "In Progress")
+
+    def reset_coordinator(self, coord: dict, *, phase: str, candidate: str | None = None,
+                          keep_refusal: bool = False):
+        """Invalidate everything that depended on the previous candidate or baseline."""
+        # The request nonce is dropped too: the next request gets a new one, so no earlier request is re-adopted.
+        coord.update(phase=phase, request=None, request_nonce=None,
+                     qualification={"sha": None, "run_id": None, "dispatched_at": None})
+        # A stored attribution refusal names one (baseline, candidate). A reset that moves to a new candidate drops
+        # it unless the caller checked that the refused candidate is still an ancestor (refusal_survives_move).
+        # The publish refusal resets without a candidate and keeps it, so the next pass does not re-read.
+        if candidate is not None and not keep_refusal:
+            coord.pop("attribution_refused", None)
+        if candidate is not None:
+            coord["candidate"] = candidate
+
+    def refusal_survives_move(self, coord: dict, baseline: dict | None, main: str) -> bool:
+        """True when the stored attribution refusal still applies to the new main.
+
+        It applies when the baseline is unchanged, the refused candidate is an ancestor of `main` (compare status
+        ahead or identical), and at least one stored unattributed SHA is still unattributed: `commits/{sha}/pulls`
+        has no merged, verified Renovate PR into the base for it. Those SHAs are re-read now, so a lagging
+        `commits/{sha}/pulls` that has since cleared does not keep a verified Renovate PR blocked. When True the
+        stored SHAs are narrowed to the still-unattributed subset and the refusal is stored as `verified_main`.
+
+        Only reduces cost: the publish attribution still runs in full on whatever candidate is finally published.
+        Any read error, a missing or over-limit SHA list, or a cleared list drops the refusal (fail closed).
+        """
+        refused = coord.get("attribution_refused")
+        base_tag = baseline.get("tag_name") if baseline else None
+        if not isinstance(refused, dict) or not base_tag or refused.get("baseline") != base_tag:
+            return False
+        stored = refused.get("unattributed")
+        if not isinstance(stored, list) or not stored:
+            return False        # nothing recorded to re-check (over the limit or an older state): must recheck all
+        try:
+            data = gh_json("api", f"repos/{self.repo}/compare/{refused.get('candidate')}...{main}")
+            if not (isinstance(data, dict) and data.get("status") in ("ahead", "identical")):
+                return False
+            rows = self.attribution_rows(baseline)
+            still = releases.unattributed_commits(self.repo, self.base_branch, stored, rows, gh_json)
+        except (ValueError, ControllerError):
+            return False
+        if not still:
+            return False        # every stored SHA is attributed now: the refusal is stale
+        refused["unattributed"] = still
+        refused["verified_main"] = main
+        return True
+
+    def coordinate_release(self, state: dict, items: list[dict], ai_allowed: bool):
+        """Advance the single coordinator. Every pass re-reads main and the baseline first."""
+        viewer = self.viewer()
+        coord = state["coordinator"]
+        if coord.get("number") is None or coord.get("phase") == "create":
+            self.ensure_coordinator(state, viewer)
+            coord["phase"] = "prepare"
+            self.save_release_state(state)
+        self.admit_coordinator(int(coord["number"]))
+        main = self.base_head()
+        baseline = self.release_latest()
+        base_tag = baseline["tag_name"] if baseline else None
+        # M4: a crash after the tag was pushed and the release published leaves a coordinator whose tag is
+        # already the baseline. Finish it straight away: no reset, no refreshed decision, no second version.
+        tag, candidate = coord.get("tag"), coord.get("candidate")
+        if tag and candidate and base_tag == tag and tag_target(self.repo, tag) == candidate:
+            self.release_verify(state, viewer, baseline, main, ai_allowed)
+            return
+        if base_tag != coord.get("baseline") and base_tag != coord.get("tag"):
+            coord["baseline"] = base_tag
+            self.reset_coordinator(coord, phase="prepare", candidate=main)
+            coord["tag"], coord["version_scope"] = None, []
+        if coord["phase"] in ("prepare", "qualify", "approval", "publish") and main != coord.get("candidate"):
+            keep = self.refusal_survives_move(coord, baseline, main)
+            self.reset_coordinator(coord, phase="prepare", candidate=main, keep_refusal=keep)
+        if coord["type"] != "FEATURE" and coord["phase"] != "verify":
+            if not self.refresh_technical_type(state, baseline, main, ai_allowed):
+                self.save_release_state(state)
+                return
+        self.save_release_state(state)
+        handler = {"prepare": self.release_prepare, "qualify": self.release_qualify,
+                   "approval": self.release_approval, "publish": self.release_publish,
+                   "verify": self.release_verify}.get(coord["phase"])
+        if handler is None:
+            raise ControllerError(f"unknown release coordinator phase {coord['phase']!r}")
+        handler(state, viewer, baseline, main, ai_allowed)
+
+    def refresh_technical_type(self, state: dict, baseline: dict | None, main: str, ai_allowed: bool) -> bool:
+        """Technical coordinators follow current facts. FEATURE replaces them; HOTFIX/MAINTENANCE may switch.
+
+        NO_RELEASE keeps the coordinator open and waiting (no Issue writes); a later facts change is re-decided.
+        Returns False when the coordinator must wait (notice already emitted).
+        """
+        coord = state["coordinator"]
+        baseline_sha = tag_target(self.repo, baseline["tag_name"]) if baseline else None
+        facts = self.release_facts(baseline, baseline_sha, main, state=state)
+        if facts is None:
+            return False
+        outcome = self.release_decision_for(state, facts, ai_allowed)
+        if outcome is None:
+            return False
+        if outcome == "FEATURE":
+            # A patch tag must never leak into a FEATURE release: choose a fresh version.
+            coord.update(type="FEATURE", tag=None, version_scope=[])
+            # The refusal was for a technical type; FEATURE goes through approval and never reads it.
+            coord.pop("attribution_refused", None)
+            self.reset_coordinator(coord, phase="prepare")
+            return True
+        if outcome == "NO_RELEASE":
+            # Keyed on the decision, with a long period: each distinct decision is noticed once, not hourly.
+            self.notice(f"release-technical-wait:{coord['number']}",
+                        f"{coord['type']} coordinator #{coord['number']} waits: current decision is NO_RELEASE "
+                        f"(facts {releases.facts_key(facts)[:12]})",
+                        warning=False, period=7 * 24 * 3600)
+            return False
+        error = releases.gate_decision(outcome, facts)
+        if error:
+            # The message is the dedupe key's value: an identical refusal is noticed once a week, not hourly.
+            self.notice(f"release-technical-gate:{coord['number']}",
+                        f"{coord['type']} coordinator waits: current decision {outcome}, gate {error}",
+                        warning=False, period=7 * 24 * 3600)
+            return False
+        if outcome != coord["type"]:
+            # HOTFIX and MAINTENANCE share the next-patch tag: keep it, and re-run prepare so the Issue body
+            # and the qualification/publish state describe the new type.
+            coord["type"] = outcome
+            self.reset_coordinator(coord, phase="prepare")
+        return True
+
+    def release_prepare(self, state: dict, viewer: dict, baseline: dict | None, main: str, ai_allowed: bool):
+        """Choose the exact tag, check collisions, write the coordinator body, then qualify."""
+        coord = state["coordinator"]
+        base_tag = baseline["tag_name"] if baseline else None
+        # choose_tag reuses the persisted tag only while the version scope is unchanged.
+        tag = self.choose_tag(state, baseline, ai_allowed)
+        if tag is None:
+            return
+        coord["tag"] = tag
+        target = tag_target(self.repo, tag)
+        if target is not None and target != main:
+            self.notice("release-tag-collision", f"tag {tag} already exists at {target[:12]}, not {main[:12]}; refusing")
+            coord["tag"] = None
+            self.save_release_state(state)
+            return
+        prs = self.release_prs_for_notes(baseline)
+        notes = releases.release_notes(tag, base_tag, prs, self.repo)
+        coord["notes"] = notes
+        gh_json("api", "--method", "PATCH", f"repos/{self.repo}/issues/{coord['number']}",
+                "-f", f"title=Release coordination: {coord['type']} release",
+                "-f", f"body={self.coordinator_body(coord, notes)}")
+        coord["phase"] = "qualify"
+        self.save_release_state(state)
+
+    def blocker_label(self) -> str:
+        """The configured `release.blocker_label`; the canonical `release-blocker` when unset."""
+        return str(self.release_cfg.get("blocker_label", releases.RELEASE_BLOCKER_LABEL))
+
+    def open_blockers(self) -> list[dict]:
+        """Open Issues with the configured `release.blocker_label`. Raises ValueError when unreadable."""
+        return releases.open_release_blockers(self.repo, gh_api_pages, self.blocker_label())
+
+    def qualification_config(self) -> tuple[str, tuple[str, ...]] | None:
+        """Product qualification: explicit config, else the VM workflow only for the controller's own repo."""
+        workflow = self.release_cfg.get("qualification_workflow")
+        jobs = self.release_cfg.get("qualification_jobs")
+        if workflow is None and self.repo == self.update_repository:
+            return releases.VM_LIFECYCLE_WORKFLOW, tuple(releases.VM_JOBS)
+        if workflow is None or not jobs:
+            return None
+        return str(workflow), tuple(str(j) for j in jobs)
+
+    def release_qualify(self, state: dict, viewer: dict, baseline: dict | None, main: str, ai_allowed: bool):
+        """Required CI, blockers and product qualification. FEATURE only; technical types go straight to publish."""
+        coord = state["coordinator"]
+        ci = main_ci_state(self.repo, coord["candidate"])
+        if ci != "passed":
+            self.notice("release-qualify-ci", f"candidate {coord['candidate'][:12]} CI is {ci}; waiting", warning=False)
+            return
+        try:
+            blockers = self.open_blockers()
+        except ValueError as exc:
+            self.notice("release-blockers", f"release blockers unreadable; waiting ({exc})")
+            return
+        if blockers:
+            self.notice("release-blockers", "open release blockers: " + ", ".join(f"#{b.get('number')}" for b in blockers), warning=False)
+            return
+        qual = self.qualification_config() if coord["type"] == "FEATURE" else None
+        if qual is None:
+            coord["phase"] = "approval" if coord["type"] == "FEATURE" else "publish"
+            self.save_release_state(state)
+            return
+        workflow, jobs = qual
+        run_id, pending, errors = releases.qualification_run(self.repo, workflow, coord["candidate"], jobs, gh_json)
+        if errors:
+            self.notice("release-qualify-read", "qualification state unreadable; waiting: " + "; ".join(errors))
+            return
+        q = coord["qualification"]
+        if run_id is None:
+            if pending:
+                return
+            failed_id, failed_errors = releases.failed_qualification_run(self.repo, workflow, coord["candidate"], gh_json)
+            if failed_errors:
+                self.notice("release-qualify-read", "qualification failure state unreadable; waiting: " + "; ".join(failed_errors))
+                return
+            if failed_id is not None:
+                # Never re-dispatch for a failed SHA: one repair Issue, then wait for main to change.
+                self.ensure_repair_issue(viewer, coord["candidate"], failed_id, workflow)
+                self.notice(f"release-qualify-failed:{coord['candidate']}",
+                            f"qualification failed for {coord['candidate'][:12]} (run {failed_id}); repair Issue admitted", period=86400)
+                return
+            dispatched = q.get("dispatched_at") if q.get("sha") == coord["candidate"] else None
+            if dispatched and time.time() - float(dispatched) < 6 * 3600:
+                return
+            q.update(sha=coord["candidate"], run_id=None, dispatched_at=time.time())
+            self.save_release_state(state)  # persist before the API write
+            gh_json("api", "--method", "POST",
+                    f"repos/{self.repo}/actions/workflows/{workflow}/dispatches", "-f", f"ref={self.base_branch}")
+            self.notice("release-qualify-dispatch", f"dispatched {workflow} for {coord['candidate'][:12]}", warning=False)
+            return
+        q.update(sha=coord["candidate"], run_id=run_id)
+        coord["phase"] = "approval" if coord["type"] == "FEATURE" else "publish"
+        self.save_release_state(state)
+
+    def release_approval(self, state: dict, viewer: dict, baseline: dict | None, main: str, ai_allowed: bool):
+        """Owner approval for FEATURE. Zero AI: polls GitHub comments only; request posted at most once per candidate."""
+        coord = state["coordinator"]
+        number, tag, sha = int(coord["number"]), coord["tag"], coord["candidate"]
+        comments = gh_api_pages(f"repos/{self.repo}/issues/{number}/comments?per_page=100")
+        request = coord.get("request")
+        request_row = next((c for c in comments if isinstance(c, dict) and request
+                            and c.get("id") == request.get("id")), None)
+        if request is not None and not releases.request_valid(request_row, tag, sha, viewer["id"]):
+            # Deleted, edited or foreign request: drop it and post a fresh one on the same Issue.
+            self.notice(f"release-request-reset:{tag}", f"approval request for {tag} is missing or invalid; reposting", warning=False)
+            coord["request"] = request = None
+            self.save_release_state(state)
+        if request is None:
+            self.post_or_adopt_request(state, comments, number, viewer, tag, sha)
+        if self.approval_granted(comments, coord["request"], tag, sha, viewer):
+            coord["phase"] = "publish"
+            self.save_release_state(state)
+            return
+        self.notice(f"release-approval:{tag}",
+                    f"OWNER APPROVAL REQUIRED for {tag} at {sha[:12]}: see GitHub Issue #{number}", period=86400)
+
+    def approval_granted(self, comments: list[dict], request: dict | None, tag: str, sha: str, viewer: dict) -> bool:
+        """Approval is judged against the persisted request record (id, created_at, tag, sha).
+
+        The live comment is only confirmed by `request_valid`, which checks the marker line and the
+        viewer's numeric id; `approval_valid` then compares the approval to the persisted anchor.
+        """
+        if not isinstance(request, dict):
+            return False
+        live = next((c for c in comments if isinstance(c, dict) and c.get("id") == request.get("id")), None)
+        if not releases.request_valid(live, tag, sha, viewer["id"]):
+            return False
+        # The live row must still be the request the controller persisted (same creation stamp, tag, sha).
+        if live.get("created_at") != request.get("created_at") or request.get("tag") != tag or request.get("sha") != sha:
+            return False
+        # approval_valid reads the request's tag/sha beside the live body; both were just confirmed.
+        return releases.approval_valid(comments, {**live, "tag": tag, "sha": sha}, tag, sha, viewer["id"])
+
+    def post_or_adopt_request(self, state: dict, comments: list[dict], number: int, viewer: dict,
+                              tag: str, sha: str) -> dict:
+        """Adopt only the request carrying the persisted nonce, else POST one. Persisted before the POST.
+
+        A nonce is minted with every new request, so an earlier request for the same SHA (approved or not)
+        is never re-adopted after a reset.
+        """
+        coord = state["coordinator"]
+        nonce = coord.get("request_nonce")
+        if not isinstance(nonce, str) or not nonce:
+            nonce = coord["request_nonce"] = os.urandom(12).hex()
+            self.save_release_state(state)  # the nonce is persisted before any POST
+        adopted = next((c for c in comments if releases.request_valid(c, tag, sha, viewer["id"])
+                        and f"request nonce={nonce}" in str(c.get("body") or "")), None)
+        if adopted is None:
+            posted = gh_json("api", "--method", "POST", f"repos/{self.repo}/issues/{number}/comments",
+                             "-f", f"body={releases.approve_request_body(tag, sha, nonce=nonce)}")
+            adopted = posted if isinstance(posted, dict) else None
+        if adopted is None or not releases.request_valid(adopted, tag, sha, viewer["id"]):
+            raise ControllerError("approval request response is not a valid viewer-authored request")
+        request = {"id": adopted["id"], "created_at": adopted["created_at"], "tag": tag, "sha": sha}
+        coord["request"] = request
+        self.save_release_state(state)
+        return request
+
+    def release_publish(self, state: dict, viewer: dict, baseline: dict | None, main: str, ai_allowed: bool):
+        """Final re-check, then one annotated tag push. The tag is never moved."""
+        coord = state["coordinator"]
+        tag, sha = coord["tag"], coord["candidate"]
+        if main != sha:
+            keep = self.refusal_survives_move(coord, baseline, main)
+            self.reset_coordinator(coord, phase="prepare", candidate=main, keep_refusal=keep)
+            self.save_release_state(state)
+            return
+        if baseline and coord.get("baseline") != baseline["tag_name"]:
+            self.reset_coordinator(coord, phase="prepare")
+            self.save_release_state(state)
+            return
+        existing = tag_target(self.repo, tag)
+        if existing == sha:
+            # Crash after a successful push but before persisting verify: the tag is already ours.
+            coord["phase"] = "verify"
+            self.save_release_state(state)
+            return
+        if existing is not None:
+            raise ControllerError(f"tag {tag} already points at {existing}, not candidate {sha}; refusing")
+        if self.open_work(self.project.items(), renovate_prs(self.repo), self.retry_map()):
+            return
+        if not self.publish_rechecks_pass(state, viewer, baseline, sha):
+            return
+        notes = coord.get("notes")
+        if not notes:
+            raise ControllerError("release notes missing from coordinator state; refusing to publish")
+        self.ensure_release_pipeline()
+        push_annotated_tag(self.repo, tag, sha, message=notes)
+        coord["phase"] = "verify"
+        self.save_release_state(state)
+
+    def publish_rechecks_pass(self, state: dict, viewer: dict, baseline: dict | None, sha: str) -> bool:
+        """Final gate before the irreversible push. Any failed check waits or moves back; never posts."""
+        coord = state["coordinator"]
+        tag = coord["tag"]
+        if self.base_head() != sha:
+            return False
+        if self.main_ci_state_or_wait(sha) != "passed":
+            return False
+        try:
+            blockers = self.open_blockers()
+        except ValueError as exc:
+            self.notice("release-blockers", f"release blockers unreadable; waiting ({exc})")
+            return False
+        if blockers:
+            self.notice("release-blockers", "open release blockers: " + ", ".join(f"#{b.get('number')}" for b in blockers), warning=False)
+            return False
+        if baseline and not releases.compare_tag_to_sha(self.repo, baseline["tag_name"], sha, gh_json):
+            # The candidate must still be ahead of the baseline it was prepared against.
+            self.reset_coordinator(coord, phase="prepare")
+            self.save_release_state(state)
+            return False
+        qual = self.qualification_config() if coord["type"] == "FEATURE" else None
+        if qual is not None:
+            workflow, jobs = qual
+            run_id, pending, errors = releases.qualification_run(self.repo, workflow, sha, jobs, gh_json)
+            if errors or run_id is None or pending:
+                coord["phase"] = "qualify"
+                self.save_release_state(state)
+                return False
+        if coord["type"] == "FEATURE":
+            comments = gh_api_pages(f"repos/{self.repo}/issues/{coord['number']}/comments?per_page=100")
+            if not self.approval_granted(comments, coord.get("request"), tag, sha, viewer):
+                coord["phase"] = "approval"
+                self.save_release_state(state)
+                return False
+            return True
+        # Technical types skip approval, so the push is the only moment their scope is checked again. The facts
+        # are read WITHOUT any cache and the gate is re-run on them: a stale cached decision never ships a
+        # feature as HOTFIX/MAINTENANCE. A failure is a wait, never a push; the coordinator goes back to prepare.
+        facts = self.release_facts(baseline, tag_target(self.repo, baseline["tag_name"]) if baseline else None, sha,
+                                   fresh=True)
+        error = "facts unavailable" if facts is None else releases.gate_decision(coord["type"], facts)
+        if error is None and baseline:
+            # Every commit between the baseline and the candidate must belong to a verified unreleased Renovate PR.
+            # This catches direct commits and feature PRs the search index has not shown yet.
+            error, unattributed = self.technical_commit_attribution(baseline, sha)
+            if unattributed:
+                # A definitive unattributed commit is stored for this (baseline, candidate): the next decision is made
+                # with `unattributed_commits: true`, so the AI can choose FEATURE. An unreadable answer is not stored.
+                # The SHAs are kept so a later main move re-checks them (refusal_survives_move). Over the limit,
+                # none are kept, and the refusal does not survive a move.
+                kept = unattributed if len(unattributed) <= ATTRIBUTION_REFUSAL_SHA_LIMIT else []
+                coord["attribution_refused"] = {"baseline": baseline["tag_name"], "candidate": sha, "unattributed": kept}
+        if error:
+            self.notice("release-publish-gate",
+                        f"{coord['type']} release refused at publish for {sha[:12]}: {error}; no tag is pushed",
+                        warning=False, period=7 * 24 * 3600)
+            self.reset_coordinator(coord, phase="prepare")
+            self.save_release_state(state)
+            return False
+        return True
+
+    def main_ci_state_or_wait(self, sha: str) -> str:
+        """Main CI for the candidate. Pending or failed is a wait, never a publish."""
+        ci = main_ci_state(self.repo, sha)
+        if ci != "passed":
+            self.notice("release-publish-ci", f"candidate {sha[:12]} CI is {ci}; publish waits", warning=False)
+        return ci
+
+    def release_verify(self, state: dict, viewer: dict, baseline: dict | None, main: str, ai_allowed: bool):
+        """Confirm the pushed tag and published release, then finish the coordinator and reset state."""
+        coord = state["coordinator"]
+        tag, sha = coord["tag"], coord["candidate"]
+        if tag_target(self.repo, tag) != sha:
+            raise ControllerError(f"tag {tag} does not point at {sha}; inspect manually")
+        published = published_release(self.repo, tag)
+        if published is None:
+            # The GitHub release may be created by the native workflow; wait for it, never create one here.
+            self.notice("release-verify", f"tag {tag} pushed; waiting for the published release", warning=False)
+            return
+        # `{tag}` lets one configuration name per-version assets (for example the archive).
+        expected = {a.replace("{tag}", tag) for a in self.release_cfg.get("required_assets", [])}
+        found = {a.get("name") for a in (published.get("assets") or [])}
+        if not expected.issubset(found):
+            self.notice(f"release-assets:{tag}", f"waiting for required release assets {sorted(expected - found)}",
+                        warning=False)
+            return
+        number = int(coord["number"])
+        if issue_state(self.repo, number) != "closed":
+            gh_json("api", "--method", "PATCH", f"repos/{self.repo}/issues/{number}",
+                    "-f", "state=closed", "-f", "state_reason=completed")
+        item = next((i for i in self.project.items() if i["number"] == number), None)
+        if item and item["status"].lower() != "done":
+            self.project.set_status(item, "Done")
+        self.save_release_state({"decision": None})
+        self.notice("release-published", f"published {tag} at {sha[:12]}", warning=False)
+
+    QUALIFICATION_MARKER = "<!-- autocontroller-release-qualification sha="
+
+    def ensure_repair_issue(self, viewer: dict, sha: str, run_id: int, workflow: str):
+        """Exactly one admitted repair Issue per failed qualification run.
+
+        Intent (marker) is persisted before POST; discovery is by marker plus the viewer's numeric id,
+        so a crash between POST and persistence cannot create a duplicate.
+        """
+        marker = f"{self.QUALIFICATION_MARKER}{sha} run={run_id} -->"
+        rows = gh_api_pages(f"repos/{self.repo}/issues?state=all&creator={viewer['login']}&labels={urllib.parse.quote(self.blocker_label(), safe='')}&per_page=100")
+        matches = [r for r in rows if isinstance(r, dict) and not r.get("pull_request")
+                   and isinstance(r.get("user"), dict) and r["user"].get("id") == viewer["id"]
+                   and marker in str(r.get("body") or "")]
+        if len(matches) > 1:
+            raise ControllerError(f"{len(matches)} repair Issues for {sha[:12]} run {run_id}; refusing to choose")
+        if matches:
+            number = int(matches[0]["number"])
+        else:
+            body = (f"{marker}\nThe required product qualification ({workflow}) failed for candidate "
+                    f"`{sha}` (run {run_id}). Release is paused until main changes and the candidate is requalified.")
+            created = gh_json("api", "--method", "POST", f"repos/{self.repo}/issues",
+                              "-f", "title=Release qualification failed", "-f", f"body={body}",
+                              "-f", f"labels[]={self.blocker_label()}")
+            number = created.get("number") if isinstance(created, dict) else None
+            if not isinstance(number, int) or isinstance(number, bool):
+                raise ControllerError("GitHub did not return the repair Issue number")
+        self.admit_repair_issue(number)
+
+    def admit_repair_issue(self, number: int):
+        """Repair Issues are normal engineering work: admit to the Project as Backlog if not present."""
+        url = f"https://github.com/{self.repo}/issues/{number}"
+        if not any(i["number"] == number for i in self.project.items()):
+            gh_json("project", "item-add", str(self.project.number), "--owner", self.project.owner,
+                    "--url", url, "--format", "json")
+
+    def release_prs_for_notes(self, baseline: dict | None) -> list[dict]:
+        """Unreleased merged PRs for the notes and the FEATURE scope. Same slim, fork-tolerant read as the facts:
+        a merged fork PR is a non-Renovate row, never an exception (the strict reader raised here, a crash loop)."""
+        published = baseline.get("published_at") if baseline else None
+        _, numbers = releases.merged_pr_numbers(self.repo, self.base_branch, published, gh_json)
+        return self.fetch_unreleased_prs(published, numbers)
+
+    def choose_tag(self, state: dict, baseline: dict | None, ai_allowed: bool) -> str | None:
+        """Technical: next patch. FEATURE: config target, persisted tag for the same scope, or one AI proposal."""
+        coord = state["coordinator"]
+        base_tag = baseline["tag_name"] if baseline else None
+        if coord["type"] != "FEATURE":
+            return releases.next_patch_tag(base_tag)
+        target = self.release_cfg.get("target_version")
+        if target and releases.next_feature_tag_valid(str(target), base_tag):
+            return str(target)
+        prs = self.release_prs_for_notes(baseline)
+        scope = sorted(int(p["number"]) for p in prs if not releases.renovate_pr(p, self.repo))
+        if coord.get("tag") and coord.get("version_scope") == scope:
+            return coord["tag"]
+        if not ai_allowed or self.quota_until() > time.time() \
+           or float(self.retry_map().get("release:0", {}).get("until", 0)) > time.time():
+            return None
+        titles = [str(p.get("title") or "") for p in prs]
+        try:
+            reply = self.ai_text(releases.version_prompt(base_tag, titles), "version proposal")
+        except ControllerError as exc:
+            self.retry("release:0", f"version proposal call failed: {exc}")
+            return None
+        tag = releases.parse_version_reply(reply)
+        if tag is None or not releases.next_feature_tag_valid(tag, base_tag):
+            self.retry("release:0", "version proposal was malformed or invalid")
+            return None
+        coord["version_scope"] = scope
+        return tag
+
     def release_latest(self) -> dict | None:
         return releases.latest_release(self.repo,gh_api_pages)
+
+    def ai_text(self, prompt: str, title: str) -> str:
+        """Tiny one-shot OpenCode call for release decisions/version proposals.
+
+        No safe wrapper, checkout, AGENTS.md, memory or --auto. Fresh temp cwd and a scrubbed
+        environment. QUOTA_ERROR pauses the shared quota; other failures raise ControllerError.
+        """
+        # The agent is controller-owned and tool-less (see release_policy.DECISION_AGENT_CONFIG). The call
+        # cannot be pointed at a tool-bearing agent by configuration.
+        timeout=int(self.global_cfg.get("release_decision_timeout_seconds",300))
+        # --standalone: a private server is started as a child of this call, so its inline agent config is
+        # visible and the process-group kill also stops the server. A shared service would not see it.
+        argv=[self.openc,"run","--standalone","--archived","--agent",releases.DECISION_AGENT]
+        model=self.global_cfg.get("release_decision_model")
+        if model:
+            argv+=["--model",str(model)]
+        argv+=["--title",f"{self.name} {title}",prompt]
+        with self.decision_scratch() as scratch:
+            gh_config=scratch/"gh-config"
+            gh_config.mkdir()
+            env=releases.decision_environment(dict(os.environ),str(gh_config))
+            self.ensure_decision_agent_preflight(scratch)
+            # Own process group, so a timeout kills the call and everything it started.
+            proc=subprocess.Popen(argv,cwd=str(scratch),env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
+                                  text=True,start_new_session=True)
+            try:
+                out,err=proc.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                self._kill_decision_group(proc)
+                raise ControllerError(f"release decision call timed out after {timeout}s") from None
+        output=(out or "")+(err or "")
+        if proc.returncode!=0:
+            if QUOTA_ERROR.search(output):
+                self.quota_pause()
+                raise ControllerError("release decision call hit shared quota")
+            raise ControllerError(f"release decision call failed rc={proc.returncode}")
+        return out or ""
+
+    @contextlib.contextmanager
+    def decision_scratch(self):
+        """A private 0700 scratch directory under the controller's project state, removed after the call.
+
+        Never a shared temporary directory: OpenCode reads project configuration from its working directory.
+        """
+        root=self.pdir/"decision-scratch"
+        root.mkdir(parents=True,exist_ok=True)
+        os.chmod(root,0o700)
+        scratch=Path(tempfile.mkdtemp(prefix="autocontroller-ai-",dir=str(root)))
+        os.chmod(scratch,0o700)
+        try:
+            yield scratch
+        finally:
+            shutil.rmtree(scratch,ignore_errors=True)
+
+    def ensure_decision_agent_preflight(self, scratch: Path) -> None:
+        """Before every decision call: the controller-owned agent must be present and deny-all (non-AI check).
+
+        Not cached: the listing is cheap and the OpenCode install or config can change between calls.
+        A refusal raises ControllerError, which backs off `release:0` like any other decision failure.
+        """
+        env=releases.decision_environment(dict(os.environ),str(scratch/"gh-config"))
+        (scratch/"gh-config").mkdir(exist_ok=True)
+        # Own process group, as for the decision call: a timeout kills the server child too, not only the leader.
+        try:
+            proc=subprocess.Popen([self.openc,"debug","agents","--standalone"],cwd=str(scratch),env=env,
+                                  stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,start_new_session=True)
+        except OSError as exc:
+            reason=f"agent listing failed: {exc}"
+        else:
+            try:
+                out,_=proc.communicate(timeout=PREFLIGHT_TIMEOUT_SECONDS)
+            except subprocess.TimeoutExpired:
+                self._kill_decision_group(proc)
+                reason=f"agent listing timed out after {PREFLIGHT_TIMEOUT_SECONDS}s"
+            else:
+                reason=None if proc.returncode==0 else f"agent listing rc={proc.returncode}"
+                if reason is None:
+                    reason=releases.decision_agent_preflight(out or "")
+        if reason is not None:
+            self.notice("release-decision-preflight",f"release decisions refused: {reason}")
+            raise ControllerError(f"release decision preflight refused: {reason}")
+
+    @staticmethod
+    def _kill_decision_group(proc: subprocess.Popen) -> None:
+        """SIGKILL the decision call's process group, then reap the leader without blocking."""
+        try:
+            os.killpg(proc.pid,signal.SIGKILL)
+        except OSError:
+            pass
+        try:
+            proc.communicate(timeout=10)
+        except (subprocess.TimeoutExpired,OSError,ValueError):
+            pass
+
+    def release_decision(self, facts: dict) -> str | None:
+        """Classify with one tiny call; malformed or failed replies return None (fail closed)."""
+        days=int(self.release_cfg.get("maintenance_days",14))
+        minimum=int(self.release_cfg.get("maintenance_min_renovate_prs",3))
+        text=self.ai_text(releases.decision_prompt(facts,days,minimum),"release decision")
+        return releases.parse_decision(text)
 
     def ensure_release_pipeline(self):
         # Repo-native artifact publication is the only supported release mode.
@@ -1373,150 +2387,12 @@ class ProjectWorker:
             raise ControllerError("Invalid native release workflow filename")
         gh_json("api",f"repos/{self.repo}/actions/workflows/{wf}")
 
-    def feature_release_tag(self, checkpoint: dict, item: dict | None) -> str | None:
-        return checkpoint.get("release_tag") or releases.release_issue_tag((item or {}).get("title",""))
-
-    def release_request(self, issue: int, tag: str, sha: str) -> bool:
-        approver=str(self.release_cfg.get("approver") or "").strip()
-        if not approver:
-            raise ControllerError("Feature release requires explicit release.approver GitHub login")
-        path=f"repos/{self.repo}/issues/{issue}/comments?per_page=100"
-        comments=gh_api_pages(path)
-        present,accepted=releases.approval_state(comments,tag,sha,approver)
-        if not present:
-            gh_json("api","--method","POST",f"repos/{self.repo}/issues/{issue}/comments",
-                    "-f",f"body={releases.approve_request_body(tag,sha)}")
-            self.notice(f"feature-release-approval:{tag}",
-                        f"OWNER APPROVAL REQUIRED for {tag} at {sha}: see GitHub Issue #{issue}",period=86400)
-            return False
-        if not accepted:
-            self.notice(f"feature-release-approval:{tag}",
-                        f"waiting for {approver} to approve feature release {tag} at {sha}",warning=False,period=86400)
-        return accepted
-
-    def publish_release_cycle(self, checkpoint: dict, kind: str, number: int, item: dict | None):
-        self.memory_gate()
-        tag=checkpoint.get("release_tag")
-        sha=checkpoint.get("release_sha")
-        if not releases.version(tag) or not re.fullmatch(r"[0-9a-fA-F]{40}",sha or ""):
-            raise ControllerError("Release has no exact candidate tag/SHA")
-        previous=checkpoint.get("previous_release_tag") or None
-        current=self.release_latest()
-        newest=current.get("tag_name") if current else None
-        if newest!=previous and not (current and newest==tag):
-            raise ControllerError(f"Release baseline changed from {previous} to {newest}; candidate needs reconciliation")
-        if checkpoint["phase"]=="release-approval":
-            # A release PR may auto-close the issue via Closes #N. Reopen it
-            # and restore In Progress so GitHub Projects cannot show false Done.
-            if not checkpoint.get("approval_issue_reconciled"):
-                if issue_state(self.repo,number)=="closed":
-                    command(["gh","issue","reopen",str(number),"--repo",self.repo],timeout=90)
-                target=item or next((x for x in self.project.items() if x["number"]==number),None)
-                if target and target["status"].lower()!="in progress":
-                    self.project.set_status(target,"In Progress")
-                checkpoint["approval_issue_reconciled"]=True
-                self.save_checkpoint(checkpoint)
-            if not self.release_request(number,tag,sha):
-                return
-            checkpoint["phase"]="release-publish"
-            self.save_checkpoint(checkpoint)
-            return
-        if checkpoint["phase"]=="release-publish":
-            self.ensure_release_pipeline()
-            if main_ci_state(self.repo,sha,self.cfg.get("required_workflow","required.yml"))!="passed":
-                self.notice(f"release-main-ci:{tag}",f"waiting for green main CI on {tag} candidate",warning=False)
-                return
-            # Check that this candidate contains changes since the LAST
-            # release and belongs to the main line; never publish empty tags.
-            if previous and not releases.compare_tag_to_sha(self.repo,previous,sha,gh_json):
-                raise ControllerError("Release candidate is not ahead of the previous release tag")
-            # Optional project-native notes location. A tag workflow
-            # requires this exact file; fail BEFORE tag publication if absent.
-            notes_pattern=str(self.release_cfg.get("notes_path") or "")
-            if notes_pattern:
-                notes_path=notes_pattern.replace("{tag}",tag)
-                if (not re.fullmatch(r"[A-Za-z0-9_.\/-]+",notes_path)
-                    or notes_path.startswith("/") or ".." in notes_path.split("/")):
-                    raise ControllerError("Unsafe release notes path in configuration")
-                note_file=gh_json("api",f"repos/{self.repo}/contents/{notes_path}?ref={sha}")
-                if note_file.get("type")!="file" or int(note_file.get("size",0))<=0:
-                    raise ControllerError(f"Release note {notes_path} missing/empty at candidate {sha}")
-            # Open release-blocker Issues stop publication before any tag exists. No AI session runs here.
-            label=str(self.release_cfg.get("blocker_label",releases.RELEASE_BLOCKER_LABEL))
-            try:
-                blockers=releases.open_release_blockers(self.repo,gh_api_pages,label)
-            except ValueError as exc:
-                # A missing label or unusable listing is not proof of "no blockers": never tag.
-                self.notice(f"release-blocked:{tag}",f"release {tag} not tagged: {exc}; create label '{label}' in {self.repo} if it is missing")
-                return
-            if blockers:
-                numbers=", ".join(f"#{x.get('number')}" for x in blockers)
-                self.notice(f"release-blocked:{tag}",f"release {tag} blocked by open {label} Issues {numbers}",warning=False)
-                return
-            # Never recreate/move a pre-existing release tag on retry.
-            self.memory_gate()
-            push_annotated_tag(self.repo,tag,sha)
-            checkpoint["phase"]="release-verify"
-            self.save_checkpoint(checkpoint)
-            return
-        if checkpoint["phase"]=="release-verify":
-            if tag_target(self.repo,tag)!=sha:
-                raise ControllerError(f"Published tag {tag} does not point to approved {sha}")
-            published=published_release(self.repo,tag)
-            if not published:
-                self.notice(f"release-publishing:{tag}",f"native GitHub release pipeline still publishing {tag}",warning=False)
-                return
-            # `{tag}` lets one configuration name per-version assets (for example the archive).
-            expected={a.replace("{tag}",tag) for a in self.release_cfg.get("required_assets",[])}
-            found={a.get("name") for a in (published.get("assets") or [])}
-            if not expected.issubset(found):
-                self.notice(f"release-assets:{tag}",f"waiting for required release assets {sorted(expected-found)}")
-                return
-            self.cleanup_checkout()
-            self.complete_checkpoint(kind,number,item)
-            self.release_cache.unlink(missing_ok=True)
-            self.notice(f"release-published:{tag}",f"GitHub Release {tag} verified with required assets",warning=False)
-            return
-        raise ControllerError(f"Invalid release phase {checkpoint.get('phase')}")
-
-    def check_maintenance(self, items: list[dict]) -> dict | None:
-        """Read-only due check: no AI calls while waiting for interval or PRs."""
-        if not self.release_enabled():
-            return None
-        now=time.time()
-        cached=json_read(self.release_cache,{}) or {}
-        if cached.get("until",0)>now:
-            return cached.get("decision")
-        current=self.release_latest()
-        decision=None
-        if current and releases.released_since(current,datetime.now(timezone.utc))>=int(self.release_cfg.get("maintenance_days",14)):
-            # An active feature-release ticket suppresses maintenance, including
-            # one waiting on explicit human approval.
-            active=any(releases.release_issue_tag(item.get("title",""))
-                       and item.get("status","").lower() in ("in progress","review")
-                       for item in items)
-            if not active:
-                prs=releases.merged_since(self.repo,self.base_branch,current["published_at"],
-                                           gh_json,pr_data)
-                if releases.maintenance_due(current,datetime.now(timezone.utc),prs,self.repo,
-                     days=int(self.release_cfg.get("maintenance_days",14)),
-                     minimum=int(self.release_cfg.get("maintenance_min_renovate_prs",3))):
-                    tag=releases.next_patch_tag(current["tag_name"])
-                    # A release Issue already owning this version takes
-                    # precedence, even if it is still in Backlog.
-                    if not any(releases.release_issue_tag(x.get("title",""))==tag for x in items):
-                        decision={"tag":tag,"previous":current["tag_name"],
-                                  "renovate_count":sum(releases.renovate_pr(p,self.repo) for p in prs)}
-        # Low-frequency GitHub API discovery even if the normal issue poll is 5m.
-        json_atomic(self.release_cache,{"until":now+1800,"decision":decision})
-        return decision
-
     def related_pr(self, kind: str, number: int, checkpoint: dict) -> dict | None:
         # After discovery, lock the quality gate to the exact PR (including
         # additional post-merge repair PRs), not whichever PR appears newest.
         # "repair" pins the already-merged failing PR (pr_number) so a reopened
         # Issue's historical merge is not mistaken for a missing linkage.
-        if checkpoint.get("phase") in ("repair", "ci", "merge", "postmerge", "release-approval", "release-publish", "release-verify") and checkpoint.get("pr_number"):
+        if checkpoint.get("phase") in ("repair", "ci", "merge", "postmerge") and checkpoint.get("pr_number"):
             return pr_data(self.repo, int(checkpoint["pr_number"]))
         # A red-main repair must stay on its repair PR in every phase; the
         # original Issue linkage points at the already-merged, failing PR.
@@ -1524,9 +2400,6 @@ class ProjectWorker:
             return pr_data(self.repo, int(checkpoint["pr_number"]))
         if kind == "renovate":
             return pr_data(self.repo, number)
-        if kind == "maintenance":
-            p=release_preparation_pr(self.repo,checkpoint["release_tag"])
-            return pr_data(self.repo,int(p["number"])) if p else None
         # A repair PR may supersede an earlier one; always use live linkage.
         linked = linked_issue_pr(self.repo, number)
         return pr_data(self.repo, int(linked["number"])) if linked else None
@@ -1878,8 +2751,74 @@ class ProjectWorker:
         else:
             self.retry(key, f"Oracle session {session} requested changes for tree {tree[:12]}", min_seconds=600)
 
+    def prune_closed_holds(self):
+        """Drop held `issue:N` / `renovate:N` records whose work is closed or deleted. One GitHub read each.
+
+        Runs per record: a 404/410 means the work is gone (prune) only when the repository itself is readable,
+        checked once per pass and only when a 404/410 needs it; any other error keeps the record held for the next
+        pass. Each record is throttled by its own `prune_checked_at` against the poll interval, the same pattern
+        as `blocked.checked_at`. The timestamp is kept apart from `blocked.checked_at`, which recheck_blockers
+        uses for its own signature check. Nothing here raises, so one bad record never stalls the scheduler.
+        """
+        now = time.time()
+        repo_readable = None          # read at most once per pass, only when a 404/410 would be taken as "gone"
+        checked, to_clear = [], []
+        for key, entry in list(self.retry_map().items()):
+            if not isinstance(entry, dict) or not (entry.get("parked") or entry.get("blocked")):
+                continue
+            kind, _, raw = str(key).partition(":")
+            if kind not in ("issue", "renovate") or not raw.isdigit():
+                continue
+            if now - float(entry.get("prune_checked_at", 0) or 0) < self.interval:
+                continue
+            number = int(raw)
+            checked.append(key)          # every record that is read is stamped, errors included
+            try:
+                if kind == "issue":
+                    closed = issue_state(self.repo, number) == "closed"
+                else:
+                    closed = pull_request_state(self.repo, number) != "open"
+            except ControllerError as exc:
+                if not _is_gone(exc):
+                    self.notice(f"hold-prune:{key}", f"{key}: closed-work check failed, keeping the hold ({str(exc)[:160]})",
+                                period=86400)
+                    continue
+                if repo_readable is None:
+                    repo_readable = self.repo_readable()
+                if not repo_readable:
+                    # A 404 on a repository we cannot read is not proof that this one item is gone. Its own notice
+                    # key, so a flip between "check failed" and "repository unreadable" is not re-noticed every pass.
+                    self.notice(f"hold-prune-repo:{key}",
+                                f"{key}: repository unreadable, keeping the hold ({str(exc)[:160]})", period=86400)
+                    continue
+                closed = True
+            except Exception as exc:
+                self.notice(f"hold-prune:{key}", f"{key}: closed-work check failed, keeping the hold ({str(exc)[:160]})",
+                            period=86400)
+                continue
+            # A Renovate PR named by the persisted cycle checkpoint is still being worked on: keep it.
+            if closed and not (kind == "renovate" and number in self._cycle_references()):
+                to_clear.append(key)
+        if checked or to_clear:
+            val = self.retry_map()
+            for key in to_clear:
+                val.pop(key, None)
+            for key in checked:
+                if key in val and isinstance(val[key], dict):
+                    val[key]["prune_checked_at"] = now
+            json_atomic(self.retries_file, val)
+
+    def repo_readable(self) -> bool:
+        """One read of the repository itself: True only when GitHub answers for it. Any error reads as unreadable."""
+        try:
+            return isinstance(gh_json("api", f"repos/{self.repo}"), dict)
+        except Exception:
+            return False
+
     def recheck_blockers(self):
         """Re-evaluate parked/blocked tasks with GitHub only. Changed conditions clear the wait now."""
+        # Before the retry map is loaded below: that map is written back at the end, so a prune must come first.
+        self.prune_closed_holds()
         retries=self.retry_map()
         cycle=json_read(self.cycle_state,None) or {}
         now=time.time()
@@ -1933,9 +2872,6 @@ class ProjectWorker:
         if not isinstance(entry,dict) or not isinstance(entry.get("parked"),dict):
             return None
         parked=entry["parked"]
-        # A maintenance task's tag is its URL slot; a stale tag must never be resumed.
-        if kind=="maintenance" and parked.get("release_tag")!=url:
-            return None
         restored=dict(parked)
         restored.update(phase="code",review_feedback=(
             "Objective blocker conditions changed (or daily recheck): re-evaluate the recorded blocker "
@@ -1958,24 +2894,11 @@ class ProjectWorker:
         if not checkpoint:
             checkpoint={"kind":kind,"number":number,"url":url,"phase":"code",
                         "started":time.time()}
-            if kind=="issue":
-                feature_tag=releases.release_issue_tag((item or {}).get("title",""))
-                if feature_tag:
-                    checkpoint["release_tag"]=feature_tag
-                    checkpoint["release_feature"]=releases.explicitly_feature_title((item or {}).get("title",""))
-            elif kind=="maintenance":
-                checkpoint["release_tag"]=url  # URL slot carries exact SemVer tag
             self.save_checkpoint(checkpoint)
         if item is not None and item["status"].lower() not in ("in progress", "review"):
             self.project.set_status(item,"In Progress")
         phase=checkpoint.get("phase","code")
-        # Human approval and native release publication do not use AI.
-        # Never block these phases merely because a different worker hit quota.
-        non_ai_release=phase in ("release-approval","release-publish","release-verify")
-        if not non_ai_release and self.quota_until()>time.time():
-            return
-        if phase in ("release-approval","release-publish","release-verify"):
-            self.publish_release_cycle(checkpoint,kind,number,item)
+        if self.quota_until()>time.time():
             return
         pr=self.related_pr(kind,number,checkpoint)
         if pr and pr.get("base",{}).get("ref") != self.base_branch:
@@ -2041,7 +2964,7 @@ class ProjectWorker:
                     self.cycle_state.unlink(missing_ok=True)
                 return
             started=time.time()
-            prompt=work_prompt(self.repo,kind,number,url,checkpoint.get("review_feedback",""),release_tag=checkpoint.get("release_tag"),
+            prompt=work_prompt(self.repo,kind,number,url,checkpoint.get("review_feedback",""),
                                project_owner=self.project.owner,project_number=self.project.number,
                                blocker_label=str(self.release_cfg.get("blocker_label",releases.RELEASE_BLOCKER_LABEL)),
                                resume_repair=checkpoint.get("pr_number") if checkpoint.get("repairing") else None)
@@ -2295,22 +3218,6 @@ class ProjectWorker:
                 self.save_checkpoint(checkpoint)
                 self.retry(key,"Merged main CI failed; repair required",min_seconds=900)
                 return
-            tag=checkpoint.get("release_tag")
-            if tag:
-                if not self.release_enabled():
-                    raise ControllerError("Release ticket ready, but native release automation is disabled in project config")
-                previous=self.release_latest()
-                previous_tag=previous.get("tag_name") if previous else None
-                if previous_tag and releases.version(tag)<=releases.version(previous_tag):
-                    raise ControllerError(f"Release {tag} is not newer than {previous_tag}")
-                checkpoint.update(phase=("release-approval" if kind=="issue" and
-                                   (checkpoint.get("release_feature") or
-                                    releases.is_feature_release(tag,previous_tag)) else "release-publish"),
-                                  previous_release_tag=previous_tag,
-                                  release_sha=sha)
-                self.save_checkpoint(checkpoint)
-                # Never mark the release coordinator issue Done before publication.
-                return
             self.cleanup_checkout()
             self.complete_checkpoint(kind,number,item)
             return
@@ -2357,10 +3264,13 @@ class ProjectWorker:
 
     def next_cycle_delay(self):
         cp=json_read(self.cycle_state,None) or {}
-        if cp.get("phase") in ("ci","merge","postmerge","release-publish","release-verify"):
+        if cp.get("phase") in ("ci","merge","postmerge"):
             return max(30,int(self.global_cfg.get("ci_poll_seconds",90)))
-        if cp.get("phase")=="release-approval":
-            return self.interval  # Poll GitHub comments only; no LLM while waiting.
+        # Release coordination polls GitHub; publish/verify advance quickly, approval waits at the normal interval.
+        state=self.load_release_state()
+        coord=state.get("coordinator") if isinstance(state.get("coordinator"),dict) else {}
+        if not cp and coord.get("phase") in ("publish","verify"):
+            return max(30,int(self.global_cfg.get("ci_poll_seconds",90)))
         return int(self.global_cfg.get("post_cycle_seconds",15))
 
     def one_iteration(self):
@@ -2382,8 +3292,13 @@ class ProjectWorker:
                 self.notice("legacy:"+path,f"legacy checkpoint {path} exists; work deferred")
                 return self.interval
         checkpoint=self.migrate_legacy_review(json_read(self.cycle_state,None))
-        if self.quota_until()>time.time() and not (checkpoint and checkpoint.get("phase") in
-              ("release-approval","release-publish","release-verify")):
+        if self.quota_until()>time.time():
+            # Only an active release coordinator makes GitHub progress during cooldown
+            # (approval, publish, verify). Without one, cooldown makes no GitHub calls.
+            if not checkpoint and self.release_enabled() and isinstance(self.load_release_state().get("coordinator"),dict):
+                items=self.project.items()
+                if not self.open_work(items,renovate_prs(self.repo),self.retry_map()):
+                    self.release_step(items,ai_allowed=False)
             return max(5,min(300,self.quota_until()-time.time()))
         self.recheck_blockers()
         if checkpoint and checkpoint.get("kind")=="selection":
@@ -2393,7 +3308,7 @@ class ProjectWorker:
                 return max(5,min(self.interval,until-time.time()))
             project_items=self.project.items()
             eligible=[i for i in project_items if i["status"].lower() not in TERMINAL_PROJECT_STATUSES
-                      and (self.release_enabled() or not releases.release_issue_tag(i.get("title","")))
+                      and i["number"]!=self.coordinator_number()
                       and float(self.retry_map().get(f"issue:{i['number']}",{}).get("until",0))<=time.time()]
             self.select_next_issue(eligible,checkpoint=checkpoint)
             return self.next_cycle_delay()
@@ -2443,21 +3358,21 @@ class ProjectWorker:
                 self._cycle("renovate",int(pr["number"]),pr["html_url"],None)
                 return self.next_cycle_delay()
         project_items=self.project.items()
-        maintenance=self.check_maintenance(project_items)
-        if maintenance:
-            # A failed/no-PR release preparation must NOT call OpenCode again
-            # every post-cycle interval. Honor the same persistent task backoff.
-            cooldown=float(retries.get("maintenance:0",{}).get("until",0))
-            if cooldown<=time.time():
-                tag=maintenance["tag"]
-                self.notice("maintenance-due",f"technical release {tag} eligible after {maintenance['renovate_count']} merged Renovate PRs",warning=False)
-                self._cycle("maintenance",0,tag,None)
-                return self.next_cycle_delay()
         # OMO owns backlog ordering and dependency reasoning. Python only
-        # screens out objective terminal, release-disabled and retrying items.
+        # screens out objective terminal, coordinator and retrying items.
         eligible=[i for i in project_items if i["status"].lower() not in TERMINAL_PROJECT_STATUSES
-                  and (self.release_enabled() or not releases.release_issue_tag(i.get("title","")))
+                  and i["number"]!=self.coordinator_number()
                   and float(retries.get(f"issue:{i['number']}",{}).get("until",0))<=time.time()]
+        # Release coordination runs only when no other work is open. The exception is the verify phase: the tag is
+        # already pushed and immutable, and verification is read-mostly with no AI, so it may finish even then.
+        if not self.open_work(project_items,prs,retries):
+            self.release_step(project_items)
+        elif self.release_verifying():
+            # Verification failures must not stop development: the coordinator stays in verify and is retried.
+            try:
+                self.release_step(project_items,ai_allowed=False)
+            except ControllerError as exc:
+                self.notice("release-verify",f"release verification failed; development continues ({exc})")
         if eligible:
             idle=json_read(self.selector_skip,{}) or {}
             if idle and float(idle.get("review_after",0))>time.time():
@@ -2534,6 +3449,14 @@ def validate_config(config:dict):
     update_repo=config.get("update_repository","bigtcze/autocontroller")
     if not isinstance(update_repo,str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*",update_repo):
         raise ControllerError("update_repository must be OWNER/REPOSITORY")
+    # Legacy key: release_decision_agent is ignored. The decision call always runs the controller-owned,
+    # tool-less agent, so an old config that still sets it loads without effect.
+    model=config.get("release_decision_model")
+    if model is not None and not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.:-]+",str(model)):
+        raise ControllerError("release_decision_model must be provider/model")
+    timeout=int(config.get("release_decision_timeout_seconds",300))
+    if timeout<30 or timeout>3600:
+        raise ControllerError("release_decision_timeout_seconds must be 30-3600")
     names=set(); repos=set(); dirs=set(); projects=set()
     for p in config["projects"]:
         if not p.get("enabled",True): continue
@@ -2549,12 +3472,20 @@ def validate_config(config:dict):
             raise ControllerError("Invalid required_workflow filename")
         rc=p.get("release",{}) or {}
         if rc.get("enabled",False):
-            if not re.fullmatch(r"[A-Za-z0-9_.-]+",str(rc.get("approver") or "")):
-                raise ControllerError("Enabled release requires release.approver GitHub login")
-            for f in ("maintenance_days","maintenance_min_renovate_prs"):
-                value=int(rc.get(f,14 if f=="maintenance_days" else 3))
+            for f,default in (("maintenance_days",14),("maintenance_min_renovate_prs",3)):
+                value=int(rc.get(f,default))
                 if value<1 or value>1000:
                     raise ControllerError(f"Invalid release.{f}")
+            target=rc.get("target_version")
+            if target is not None and not releases.version(str(target)):
+                raise ControllerError("Invalid release.target_version (expected vX.Y.Z)")
+            qual_wf=rc.get("qualification_workflow")
+            if qual_wf is not None and not re.fullmatch(r"[A-Za-z0-9_.-]+\.ya?ml",str(qual_wf)):
+                raise ControllerError("Invalid release.qualification_workflow filename")
+            qual_jobs=rc.get("qualification_jobs")
+            if qual_jobs is not None and (not isinstance(qual_jobs,list) or not qual_jobs
+                                          or not all(isinstance(j,str) and j for j in qual_jobs)):
+                raise ControllerError("release.qualification_jobs must be a non-empty list of job names")
             if rc.get("strategy","tag_workflow")!="tag_workflow":
                 raise ControllerError("Only GitHub native tag-triggered release workflow is supported")
             if not isinstance(rc.get("required_assets",[]),list) or not all(isinstance(a,str) for a in rc.get("required_assets",[])):
