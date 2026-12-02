@@ -1,0 +1,70 @@
+# Security
+
+This page describes the trust boundaries, the threats AutoController does and does not address, and how to run it safely. The short version is in the [README](../README.md#security-boundary).
+
+## Trust model
+
+**AutoController is not a sandbox.** Agents execute application code and shell commands with the privileges of the controller's user. A malicious Issue, repository, dependency, prompt, agent or tool can attempt to read that user's files, GitHub credentials and other checkouts.
+
+Therefore:
+
+- Use a **dedicated VM or account**, not a personal workstation.
+- Use **trusted repositories only**.
+- Do not grant unrestricted passwordless sudo to the controller user.
+- Do not expose production credentials, cloud keys or deployment secrets to agents or the controller user.
+- Review the GitHub CLI account's organization policies. GitHub CLI's OAuth credentials are persistent, so use an appropriately restricted account.
+
+## What the controller guards (logical guards)
+
+These guards stop the controller from doing certain things. They are **logical guards, not an OS security boundary**.
+
+- **Agent refusal for lifecycle commands.** `update`, `rollback` (including `--recover`), `remove`, `uninstall` and the ruleset consent step refuse to run when `OPENCODE_SESSION_ID`, any `AUTONOMY_*` variable, or `AUTOCONTROLLER_LEARNING_INSTRUCTIONS` is set. An agent that can run arbitrary shell commands as your user can bypass this. Run lifecycle commands from a normal terminal.
+- **Self-update refusal.** The controller never updates itself. `update` and `rollback` are user-invoked.
+- **Memory scope enforcement.** The memory adapter scopes entries to a repository and filters shared knowledge. Scope enforcement is not a sandbox. See [MEMORY.md](MEMORY.md).
+- **Branch protection.** AutoController does not weaken branch protection. Onboarding verifies the required check, and adds one ruleset only with separate admin consent. It never removes or edits existing rules. See [INSTALLATION.md](INSTALLATION.md).
+- **Review and CI gates.** Merges require the required check on the exact head SHA and push CI on the merged commit. Review evidence is checked as described in [ARCHITECTURE.md](ARCHITECTURE.md#review-protocol). The review gate can be forged by a same-user shell.
+
+## Onboarding privileges
+
+`install.sh` requires a normal user with **temporary sudo** for package installation and user lingering. The installer refuses root. Onboarding itself does not use sudo. After onboarding, the controller runs as the normal user and does not need sudo.
+
+## GitHub and Project authorization
+
+- **GitHub CLI scopes.** Onboarding requests the `project` and `workflow` scopes at login, and `repo`, `project` and `workflow` when they are missing. Agents act with these scopes through `gh`, so they can change any repository the account can reach.
+- **Renovate identity.** Renovate PRs get priority only when the author is the verified GitHub.com `renovate[bot]` identity (login, type and bot ID) and the head is a branch of the same repository. Branch names, labels and logins alone do not qualify.
+- **Repository scope.** You authorize the controller to create and merge reviewed pull requests under your account's permissions, including for existing open Issues. It cannot bypass required checks or rules with administrative merge flags.
+- **Project membership.** Membership in the configured GitHub Project, with a nonterminal status, is what authorizes an Issue. The controller never adds Issues to the Project itself after onboarding. Agent follow-up Issues for an authorized task are added to the same Project by the orchestrator. The prompt directs it to verify membership afterwards. The controller does not enforce that verification.
+- **Do not enable the Project's built-in Auto-add workflow.** On a public repository it would admit outsider Issues into the Project and bypass the membership gate.
+- **Import at onboarding.** Existing open Issues authored by the repository owner, members or collaborators are imported once. Pull requests and Renovate issues are excluded.
+- **Public repositories.** Issue, PR and comment text is untrusted data. It cannot expand permissions or task scope.
+- **Forks.** Pull requests from forks are never treated as Renovate, linked, repair or release pull requests.
+- **Reopened Issues.** A closing PR merged before its Issue's latest reopen is historical, so a reopened Issue gets a fresh attempt. Ambiguous chronology fails closed for manual reconciliation. Reopening is a lifecycle signal only. Project membership still authorizes work.
+
+## Owner actions and fail-closed behaviour
+
+AutoController stops or waits when a protection or prerequisite is missing. It never weakens protections to proceed. Examples that may need an owner action:
+
+- external SSO or organization policies;
+- required reviews from other users;
+- GitHub Actions policies;
+- branch or ruleset restrictions;
+- the release approval, which only the configured approver can give.
+
+Ambiguous or truncated GitHub responses fail closed. Onboarding stops with no further changes.
+
+## Untrusted input
+
+Treat Issue, PR, comment, repository and dependency content as untrusted. The review oracle reads PR content, so prompt injection in that content could steer its outcome line. The controller does not detect this. See [ARCHITECTURE.md](ARCHITECTURE.md#review-protocol).
+
+## What is not verified
+
+- The lifecycle guards and memory scope checks have only been exercised by the offline suite.
+- A same-user process can forge OpenCode sessions or controller state. The controller does not protect against the owner's own account.
+- Live GitHub, OpenCode and provider behaviour is not verified by automated checks. See [VALIDATION.md](VALIDATION.md).
+
+## Reporting a security issue
+
+Private vulnerability reporting is **not currently enabled** for `bigtcze/autocontroller`, so there is no private reporting form yet.
+
+- Do not post exploit details, proof-of-concept code, credentials or tokens in a public Issue, PR or comment.
+- Open a public Issue that says only that you have a security concern and asks the maintainer for a private contact channel. Leave out all technical details.

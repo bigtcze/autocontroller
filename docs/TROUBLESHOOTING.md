@@ -1,0 +1,106 @@
+# Troubleshooting
+
+Find the symptom below, then follow the fix. For the commands mentioned, see [USAGE.md](USAGE.md). For managed update and recovery steps, see [OPERATIONS.md](OPERATIONS.md).
+
+## First checks
+
+```sh
+autocontroller status
+autocontroller doctor
+autocontroller logs
+```
+
+`doctor` reports problems and exits nonzero. It does not repair anything.
+
+## `autocontroller` is not found
+
+The CLI link is `~/.local/bin/autocontroller`. If `~/.local/bin` is not on your interactive `PATH`, run `~/.local/bin/autocontroller` with the full path, or add the directory to `PATH`.
+
+## Installer refuses to run
+
+- **`Run as your normal OpenCode user, not root.`**: run `install.sh` as your normal, sudo-capable user.
+- **`Stop the existing AutoController before upgrading`**: the service is active. Stop it with `autocontroller stop`, then run `bash install.sh --install-only` (source installs) or the installer again.
+- **`Install/configure OpenCode V2 and OMO Slim first.`**: install OpenCode V2 and make sure its `opencode` binary is on `PATH`. See [INSTALLATION.md](INSTALLATION.md).
+
+## Onboarding stops
+
+These messages come from onboarding. Each one fails closed, so fix the cause and rerun onboarding. A rerun is safe.
+
+| Message (abridged) | Cause and fix |
+| --- | --- |
+| `A running OpenCode V2 service is required by the current safe wrapper.` | `opencode api GET /api/info` answered with a version that is not 2.x. Start or upgrade OpenCode V2, then rerun onboarding. See [INSTALLATION.md](INSTALLATION.md#onboarding). |
+| `Command rc=…: opencode api GET /api/info` | The OpenCode CLI call itself failed. Check that OpenCode V2 is running and reachable, then rerun onboarding. The exact CLI behaviour is not verified here. |
+| `OMO Slim role <role> is unavailable in the OpenCode V2 service.` | The `orchestrator`, `fixer` or `oracle` agent is not registered in OpenCode V2. Install or fix Oh My OpenCode Slim, then rerun onboarding. Onboarding makes no model request, so a successful check does not prove the provider works. |
+| `Unset temporary GH_TOKEN/GITHUB_TOKEN` | Unset `GH_TOKEN` and `GITHUB_TOKEN`. The background service needs the persistent `gh` login. |
+| `Checkout origin does not match repository` | The existing checkout's `origin` is a different repository. Use the right URL or fix the checkout. |
+| `Existing checkout has local work; refusing to overwrite it` | Commit, stash or clean up local changes in the checkout. Onboarding does not discard work. |
+| `Project list truncated; refusing possible duplicate` | GitHub returned a partial list. Rerun onboarding. |
+| `Ambiguous or closed onboarding Project; resolve in GitHub` | More than one matching Project exists, or the matching one is closed. Resolve it in GitHub. |
+| `Project is already assigned to another repository` | The Project belongs to a different repository. Use another Project. |
+| `Existing Project contains issues from another repository` | The Project is contaminated. Use a dedicated Project. |
+| `Multiple or closed bootstrap issues found` | More than one bootstrap Issue, or a closed one. Resolve them in GitHub before rerunning. |
+| `Repository already configured but disabled` | Onboarding will not change a disabled repository's state. Enable it or remove it deliberately. |
+| `Default branch '…' does not enforce status check …` | The default branch does not require the `required` check. A repository admin must add the protection, or consent to the ruleset path. See [INSTALLATION.md](INSTALLATION.md). |
+| `Ruleset 'AutoController required check' exists but does not enforce …` | Onboarding will not modify an existing ruleset. Re-enable it with the required check and no bypass for this account. |
+| `Adding ruleset … did not complete` | The response was lost or ambiguous. If the ruleset now exists in GitHub, rerun onboarding. Otherwise check GitHub. |
+| `GitHub refused to add ruleset …` | GitHub rejected the request. The message names the detail. Resolve it in GitHub, then rerun. |
+| `Label 'release-blocker' is needed but a differently cased label exists` | Rename the existing label to `release-blocker`, then rerun. |
+
+If a repository was enrolled before onboarding created the `release-blocker` label, create it manually with `gh label create release-blocker --repo OWNER/REPO`. A rerun does not create it.
+
+Repositories that cannot use branch protection or rulesets cannot be onboarded until their plan allows requiring the check.
+
+## Lifecycle command refused
+
+`update`, `rollback`, `remove`, `uninstall` and the ruleset consent step refuse to run inside an agent session. The variables that trigger the refusal are listed in [SECURITY.md](SECURITY.md#what-the-controller-guards-logical-guards). Run the command from a normal terminal. The refusal is a logical guard, not a sandbox. See [SECURITY.md](SECURITY.md).
+
+## Service does not start or stops after a change
+
+- After a config change, restart the service ([USAGE.md](USAGE.md#configuration-changes)).
+- A config that has no enabled project is refused by validation for a running controller.
+- Check `autocontroller logs` for the validation message.
+
+## Update or rollback fails
+
+- **Failed health check.** The command names the failed check and restores the previous release. Read the reason in its output and in `updates/history.json`.
+- **Readiness timeout.** The controller did not publish `state/ready.json` in time. A rollback to a pre-readiness release always times out; reinstall that release instead. See [OPERATIONS.md](OPERATIONS.md#health-checks).
+- **Drain timeout.** Workers did not park in time, so nothing was replaced. Wait for the cycle to finish, or retry with a longer `--drain-timeout`.
+- **Digest or downgrade refusal.** The archive or checksum did not match, or the requested tag is older than the installed one. Check the release and do not force it.
+
+## `doctor` reports a leftover operation
+
+- Leftover `rollback/swap`, or `rollback/previous.old`: run `autocontroller rollback --recover` ([details](OPERATIONS.md#interrupted-operations-and---recover)).
+- Leftover `rollback/incoming`: no command restores it; inspect it before retrying ([details](OPERATIONS.md#interrupted-operations-and---recover)).
+- Stale `state/drain.request` with no update running: remove the file with the `rm` command `doctor` prints ([details](OPERATIONS.md#interrupted-operations-and---recover)).
+
+## Memory is blocked
+
+- The controller stops memory-dependent work when Engram is unhealthy. `autocontroller memory` runs the health check.
+- `autocontroller status` shows a memory-failure marker when one is set.
+- If Engram reports that an existing process still owns the store, stop that process before a restart. Do not delete the store to get past the error.
+- The updater's staged copy is not a backup. See [MEMORY.md](MEMORY.md).
+
+## A task stays parked or waits
+
+- **Parked on a blocker.** The agent reported an external prerequisite with `AUTOCONTROLLER_BLOCKED: <reason>`. The task wakes when GitHub state changes, or at the daily safety recheck. Fix the prerequisite. See [ARCHITECTURE.md](ARCHITECTURE.md#blocked-tasks).
+- **Waiting on review evidence.** The controller needs a fresh oracle review of the exact head tree with an `ORACLE_REVIEW_OUTCOME` line. Repeated missing evidence gets an hourly retry. See [ARCHITECTURE.md](ARCHITECTURE.md#review-protocol).
+- **Waiting on CI.** CI waits consume no AI tokens. The required check must pass on the exact head SHA, and push CI must pass on the merged commit.
+- **Empty backlog.** An empty or unchanged backlog produces no AI calls. Add real repository Issues to the dedicated Project. Draft Project cards are not work.
+
+## Release is blocked
+
+- An open Issue with the `release-blocker` label blocks a release.
+- A feature release waits for the configured approver's reply to the controller's request comment. The exact strings and rules are in [USAGE.md](USAGE.md#releases).
+- Main CI must be green on the candidate commit before publication.
+- For AutoController's own feature or initial releases, the `release.yml` candidate job also requires `docs/releases/<tag>.evidence.json`. The controller does not read it. See [releases/README.md](releases/README.md).
+
+## Installed on an unsupported system
+
+The installer checks the OS and systemd, but not the CPU architecture. AutoController is supported only on amd64 with Debian 12 or 13, or Ubuntu 24.04 or 26.04, and systemd. Other systems, including arm64, are unsupported and may not work.
+
+## Where to get more detail
+
+- Full command reference: [USAGE.md](USAGE.md).
+- Configuration keys: [CONFIGURATION.md](CONFIGURATION.md).
+- Recovery and rollback mechanics: [OPERATIONS.md](OPERATIONS.md).
+- Known limitations and what is not verified: [VALIDATION.md](VALIDATION.md).

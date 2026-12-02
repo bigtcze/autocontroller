@@ -1,0 +1,154 @@
+# Architecture
+
+This page describes how AutoController is put together and which behaviours are **enforced by the controller** and which are **directed by prompts** to agents. The two are labelled separately throughout. Only enforced behaviour is a guarantee. Prompt-directed behaviour depends on the agent following instructions and is not checked by the controller.
+
+## Components
+
+- **Controller (`autonomy-controller.py`).** A stdlib-only Python process, one worker per enabled project. It selects work, drives agent sessions, waits on GitHub state, enforces merge and release gates, and records checkpoints and retries.
+- **Safe wrapper (`opencode-project-safe.py`).** Runs an OpenCode V2 session for a project, records its session and settles its result.
+- **Onboarding (`onboarding.py`).** Interactive setup of GitHub authorization, the repository, the dedicated Project, the required-check gate, the bootstrap Issue and the config.
+- **Repository contract (`bootstrap_policy.py`).** Defines the versioned repository contract that the bootstrap task must satisfy. It requires the agent contract files under `.agents/` and `AGENTS.md`, the `required.yml` and `release.yml` workflows, a mise configuration, a Renovate configuration, and a `.agents/STANDARD_VERSION` marker that matches the controller's version. The controller checks this only for the bootstrap task: on the bootstrap PR's head SHA during the `ci` and `merge` phases, and on `merge_commit` when the bootstrap task completes. Release qualification does not run this check. The contract follows the versioned [Golden Standard](../standards/GOLDEN_STANDARD.md).
+- **Lifecycle (`lifecycle.py`).** Managed `update`, `rollback`, `remove`, `uninstall`, `status` and `doctor`.
+- **Memory (`memory.py`).** Starts and talks to the Engram backend. See [MEMORY.md](MEMORY.md).
+- **Release tooling (`release_artifacts.py`, `release_policy.py`).** Builds and verifies release archives, and applies the release approval and blocker rules.
+- **Installer (`install.sh`).** Checks the OS, installs prerequisites, links the unit and CLI, and starts onboarding.
+- **OpenCode V2 and Oh My OpenCode Slim (external).** Provide the `orchestrator`, `fixer` and `oracle` agents. AutoController does not install or change them.
+- **GitHub (external).** Issues, one Project per repository, pull requests, checks, rulesets and releases.
+
+Each repository has its own Project, checkout, checkpoint, retry state and local memory.
+
+## Operating model
+
+- **One active task per repository.** Unrelated repositories can work concurrently. *Enforced.*
+- **Recovery first.** Existing checkpoints are reconciled before new work. *Enforced.*
+- **Bootstrap first.** A new project finishes its mandatory bootstrap task before other work. *Enforced.*
+- **Selection order.** Each pass checks, in order: (1) the bootstrap task, until it is complete; (2) Renovate pull requests, which must come from the verified `renovate[bot]` GitHub App identity with a head branch in the same repository (branch names and fork pull requests never qualify); (3) a due technical maintenance release, when the cadence and Renovate count are met and no feature release is active; (4) the native OMO orchestrator's choice of the next actionable Issue from the dedicated Project. The selection is not a plain issue-number sort, and it does not require a human-managed Ready queue. *Renovate identity is enforced. The orchestrator's choice among Issues is prompt-directed.*
+- **Quiet when idle.** An empty backlog produces no AI calls. An unchanged non-actionable backlog is polled with deterministic state and a low-frequency safety recheck. CI waits consume no AI tokens. *Enforced.*
+- **Persistent retries.** Rate limits and task or infrastructure retries persist across restarts. *Enforced.*
+
+## Work cycle
+
+```mermaid
+stateDiagram-v2
+    [*] --> selection
+    [*] --> code: Bootstrap, Renovate PR or maintenance release
+    selection --> code: Issue selected
+    code --> ci: Draft PR, then ready
+    ci --> merge: Approve evidence and required check on exact head
+    ci --> code: Draft, divergence, missing or negative review, or check failed
+    merge --> code: New head, draft, or CI failed
+    merge --> postmerge: Merged
+    postmerge --> repair: Push CI on merged commit failed
+    postmerge --> release_approval: Release Issue, feature
+    postmerge --> release_publish: Maintenance or non-feature release
+    postmerge --> Done: Non-release work
+    release_approval --> release_publish: Approved
+    release_publish --> release_verify: Tag and workflow run
+    release_verify --> Done
+    repair --> ci: Repair PR found
+```
+
+The diagram shows the main enforced transitions. Its state ids use `_` where the controller's checkpoint phases use `-` (for example `release_approval` is the `release-approval` phase). Within the `code` phase, planning, slicing and fixer work are prompt-directed.
+
+## Enforced gates
+
+The controller enforces these. An agent cannot skip them by claiming success.
+
+1. **Required check on the exact head.** A pull request merges only when the configured `required_check` (default `required`) has passed on the exact ready head SHA. *Enforced.*
+2. **Ready head.** The agent marks the PR ready; the controller's work prompt tells it to do so only after a completed independent review. The controller enforces the consequences. It refuses a draft PR and returns the task to `code`. It records the exact ready head SHA (`ready_sha`) and merges only that SHA, and only with stored `approve` review evidence for it. A new head, or a return to draft, sends the task back to `code`. *Draft refusal, SHA recording and the merge check are enforced. Marking the PR ready is prompt-directed.*
+3. **Push CI on the merged commit.** A task completes only when the configured `required_workflow` (default `required.yml`) passed on the exact merged commit. *Enforced.*
+4. **Oracle review evidence.** Before a ready head can merge, a completed native OMO `oracle` session must have reviewed that head. The review gate runs in the `ci` phase, after the draft check. Its review must cover the exact head tree, be fresh and be independent. See [Review protocol](#review-protocol). *Enforced, with the trust limits described there.*
+5. **Blocker parking.** A task is parked only on an objective external prerequisite that the agent reports. The controller reads that report. *Enforced for the parking decision. The agent's choice to report a blocker is prompt-directed.*
+6. **Release approval.** A feature release needs the configured approver's explicit approval of the exact tag and commit. See [Release automation](#release-automation). *Enforced.*
+7. **Release blocker.** Open Issues with the release blocker label block a release. *Enforced.*
+8. **Branch protection.** The controller does not bypass branch protection, rulesets or required reviews, and does not use administrative merge flags. *Enforced in the merge path. GitHub enforces the rules themselves.*
+
+## Prompt-directed behaviour
+
+These are instructions to agents. The controller does not observe or enforce them.
+
+- **Role split.** The orchestrator analyses the task, `fixer` implements, and `oracle` reviews independently.
+- **Draft until ready.** The agent keeps unresolved work as a draft PR. The controller checks the resulting state, but the agent decides when work is complete.
+- **Adaptive slicing.** The orchestrator maps acceptance criteria to bounded slices. Simple tasks stay a single `fixer` assignment. For complex tasks, each slice is implemented by a fresh `fixer` session and checked by a separate fresh read-only completeness verification against the actual diff. Gaps go back to the implementer. A final independent `oracle` review and full verification follow. The controller does not observe or enforce slices or verifiers.
+- **Autonomous decisions.** The orchestrator makes reasonable technical and product decisions within the authorized requirements and existing contracts. It consults `oracle` when needed, and records material decisions in the PR or Issue. It does not wait for human clarification.
+- **Failure classes.** Agents classify failures as actionable implementation, review or CI failures; transient service or quota failures; or objective external prerequisites. Only the last is reported as a blocker.
+- **Commit and PR hygiene.** Agents write the PR description and the review summary. The controller reads the review outcome line (below) but not the review content.
+
+## Review protocol
+
+This is the detailed contract for the independent review gate. It applies to every PR that reaches a ready head for merge.
+
+If a review cannot be read, for example during an OpenCode or GitHub outage, the task keeps waiting with backoff. It never merges on missing evidence.
+
+**What the controller checks.** Before a ready head can merge, the controller verifies that:
+
+- a completed native OMO `oracle` session reviewed the head. Its OpenCode snapshot tree must equal the git tree of the exact PR head;
+- the session is **fresh**: it reviewed the current tree;
+- the session is **independent**: it is a subagent session of the task;
+- the oracle's final message ends with exactly one outcome line:
+  - `ORACLE_REVIEW_OUTCOME: approve tree=<T>`, or
+  - `ORACLE_REVIEW_OUTCOME: changes tree=<T>`,
+  where `<T>` is the git tree of the reviewed checkout.
+
+**Outcome handling.**
+
+- The controller reads the outcome line only from the oracle's own final message in OpenCode. It never reads it from the orchestrator or the root session.
+- `changes` sends the task back to `fixer`.
+- A missing, duplicate, malformed, wrong-tree, non-`stop` or not-the-last-line result is treated as missing.
+- The newest oracle session that covers the head tree decides, whatever its status. An older `approve` never outranks a newer failed, running or continued session.
+- Missing or stale evidence returns the task to the agent. Repeated absence at the same head is reported as a blocker with an hourly retry.
+- The final review must be a fresh oracle session on the final head tree. Continued sessions that saw other trees do not count.
+- Only oracle sessions that are children of the guarded task root are detected. Maintenance tasks share task number `#0`, so an earlier review of an identical tree counts.
+
+**Description binding.** The PR description is bound only after a negative review. An `approve` of the same tree is refused until the description (hashed) changes.
+
+**What the controller does not check.** It verifies the outcome line, not the depth or content of the review.
+
+**Retry and cost bounds.**
+
+- Each negative or missing outcome that follows a real change (a new tree, or a changed description after a negative) gets a 10-minute retry per agent pass.
+- A negative outcome is "unchanged" when the tree and description are unchanged since the previous negative review. For the same session, that means since its last sighting. This includes the same session again, or a fresh oracle re-reviewing unchanged evidence. Unchanged negatives get the one-hour blocker, so paid passes on unchanged evidence are bounded to one per hour.
+- Repeated missing evidence at the same head also gets the one-hour blocker.
+
+**Red-main repair.** When the merged `main` commit fails CI, the agent repairs main through a new repair PR. The repair PR follows the same review gate, including for a Renovate task. The original merged PR is never retried.
+
+**Limits and trust boundary.**
+
+- The outcome line is emitted by the oracle session and read from OpenCode. A same-user shell could forge sessions or controller state, so this is **not a security boundary** against the owner's account.
+- The oracle reads untrusted PR content. Prompt injection in that content could steer its outcome line. The controller does not detect this.
+- Only negatives the controller observed are bound. A negative superseded within a single agent pass before the controller sees it is not detectable.
+- If the agent corrects the description in the same pass that produced the negative, the first observed hash already holds the corrected body. Another description edit or a code change is then needed before a re-approval can merge.
+- An oracle session that is not active but has no idle time ranks as still running and blocks approval. This is fail-closed. Whether OpenCode can leave such sessions is unverified.
+- The review gate does not bypass branch protection.
+- The offline suite checks this contract against a fake OpenCode store only. No live OpenCode session has been checked by these tests.
+
+## Blocked tasks
+
+When an agent reports an objective external prerequisite, it writes a final `AUTOCONTROLLER_BLOCKED: <reason>` line.
+
+- **Parking rule (enforced).** The controller parks a task only when the checkout is neutral on the base branch, no wrapper session is pending, and the task is not an unresolved red-main repair or the bootstrap task. Otherwise the checkpoint is kept and nothing runs.
+- **Reading the marker (enforced).** The controller takes the **last** `AUTOCONTROLLER_BLOCKED:` line in the agent log tail, not only the final message, because the wrapper prints settlement lines afterwards. Text that echoes the marker can therefore also park a task.
+- **Quiet while parked (enforced).** A parked task makes no AI calls while a GitHub-only snapshot is unchanged. The snapshot covers the base head, related PR state, Issue content and blockers. Comments are excluded. Independent eligible work may run.
+- **Wake-up (enforced).** A changed snapshot wakes the task. A woken Issue becomes eligible again for selection and resumes its parked checkpoint (same PR) when selected. Renovate and maintenance tasks resume directly. Maintenance resumes only when its release tag still matches.
+- **Daily recheck (enforced).** A daily safety recheck covers prerequisites GitHub cannot show.
+- **Scope.** The marker only reduces paid retries. It never advances CI, review or merge. Any merge to the base branch wakes every blocked task for one re-evaluation.
+- **Live gap.** Real agents emitting `AUTOCONTROLLER_BLOCKED` have not been verified live.
+
+## Release automation
+
+Releases use native, tag-triggered workflows. The controller and the owner publish releases. Agents never create tags or releases.
+
+- **Feature releases** need the configured approver's explicit approval of the version and the exact commit. The request and approval comment rules are in [USAGE.md](USAGE.md#releases).
+- **Technical maintenance releases** follow the configured cadence (`maintenance_days` and `maintenance_min_renovate_prs`). They are eligible without a feature approval, but still need a green main CI and no open release blockers.
+- **Release blocker.** Open Issues with the blocker label block a release. The label is `release.blocker_label`, default `release-blocker`. A missing label also blocks, because the controller cannot prove there are no blockers. Onboarding creates only the default label.
+- **Publication.** Before tagging, the controller waits for green main CI on the candidate commit and checks for open release blockers. It then pushes an annotated tag on the candidate SHA. The tag starts `release.yml`. The controller waits for the published GitHub Release and checks its `required_assets` before it finishes.
+- **Evidence (AutoController's own releases only).** Feature and initial releases of AutoController need `docs/releases/<tag>.evidence.json` at the tag commit. The `candidate` job of AutoController's `release.yml` checks it with `release_artifacts.py qualify`. The controller does not read this file. A managed repository's release workflow sets its own checks. See [releases/README.md](releases/README.md).
+
+The controller enforces the approval, blocker, main-CI and tag-verification gates above. Whether the published assets are correct depends on the release workflow and its checks.
+
+## Where to go next
+
+- Memory design: [MEMORY.md](MEMORY.md).
+- Trust boundaries and threats: [SECURITY.md](SECURITY.md).
+- Configuration keys: [CONFIGURATION.md](CONFIGURATION.md).
+- Release-readiness evidence: [VALIDATION.md](VALIDATION.md).

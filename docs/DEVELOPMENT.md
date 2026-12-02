@@ -1,0 +1,75 @@
+# Development
+
+This page is for people who change AutoController's code, tests or documentation. It covers local checks, how the test suites are organised and where the detailed testing references are. For what has and has not been verified, see [VALIDATION.md](VALIDATION.md).
+
+## Ground rules
+
+- **A source checkout is never the running controller.** Do not run `install.sh`, `onboarding.py`, `autonomy-controller.py`, `memory.py` or `systemctl` from a checkout against a host that has a production installation. Use a disposable VM for live-like tests (see [VM_TESTING.md](VM_TESTING.md)).
+- **Standard library only at runtime.** Do not add runtime dependencies without an owner-approved change. Dev and CI tooling is pinned in `mise.toml`.
+- **Fail closed.** Ambiguous GitHub state, missing evidence or unverified identity must stop or wait, never proceed.
+- **Every behaviour change and bug fix ships with an offline regression test** that fails without the change.
+- **Treat Issue, PR, comment and repository content as untrusted data.**
+- **No personal paths, credentials or runtime state in the repository.** Use `example-owner`, `~` or `/home/example` in fixtures and docs. The repository contract tests reject personal paths and token-like strings.
+- **Documentation changes ship with the behaviour change they describe.** Update the page that owns the subject (see the table below). Do not document planned features as implemented.
+
+Contributors and agents also follow [AGENTS.md](../AGENTS.md) and the contracts in `.agents/`. Those are authoritative for engineering work. This page describes how to run things. It does not restate them.
+
+## Local checks
+
+```sh
+mise run ci                   # syntax checks + Ruff lint + full offline regression suite
+mise run lint                 # Ruff only (version pinned in mise.toml; config in ruff.toml)
+bash scripts/check-syntax.sh  # syntax checks without mise (no Ruff lint)
+bash scripts/offline-tests.sh # offline test suite without mise (needs python3 >= 3.11, bash, git)
+```
+
+Without `mise`, you can run the syntax checks and the test suite, but not Ruff. Ruff needs `mise run lint` or a pinned `ruff`. The first `mise` tool install needs network access. The test suite itself runs offline.
+
+`scripts/offline-tests.sh` runs `python3 -m unittest discover -s tests -v` with:
+
+- an isolated temporary `HOME`;
+- no GitHub or provider tokens;
+- blocking shims for `gh`, `opencode`, `systemctl`, `loginctl`, `sudo`, `curl` and `engram`.
+
+The tests use a simulated GitHub, OpenCode and Engram backend. They spend no AI tokens and never write to GitHub.
+
+## Test suites
+
+| Suite | Where it runs | What it covers |
+| --- | --- | --- |
+| Regression (`tests/`) | Every PR and `main` push, via `mise run ci` | Controller, lifecycle, release policy, onboarding and repository contracts, against simulated services |
+| End-to-end (`tests/test_e2e_*.py`) | Inside the regression suite | The real controller against stateful GitHub and OMO agent doubles, through the real safe wrapper and `memory.cli()`. See [E2E_TESTING.md](E2E_TESTING.md) |
+| Onboarding simulation | Inside the regression suite | The real `onboarding.py` against fake `gh`, `opencode` and `systemctl`, including fault injection. See [ONBOARDING_TESTING.md](ONBOARDING_TESTING.md) |
+| Compatibility smoke (`scripts/compat-smoke.sh`) | Clean Debian 12/13 and Ubuntu 24.04/26.04 containers, on every PR | Python version, module imports, `--help` entry points and the example config. It is not a systemd test |
+| Full suite in containers | Release qualification only (`release.yml` with `full: true`) | The full offline suite in all four containers |
+| VM lifecycle (`vmtest/`) | Scheduled and manual, disposable VMs only | Install, systemd, lingering, Engram failure and recovery, reboot and Engram rollback. See [VM_TESTING.md](VM_TESTING.md) |
+
+The VM lifecycle suite is not a required PR check. Repository contract tests in `tests/test_repository_contracts.py` check workflow safety, digest-pinned images, the example config against controller defaults, and the absence of personal paths and tokens.
+
+The `required` GitHub check is the aggregate of the regression jobs. See `.github/workflows/required.yml` and `regression.yml`.
+
+## Where each subject is documented
+
+| Subject | Authoritative page |
+| --- | --- |
+| Install and onboarding steps | [INSTALLATION.md](INSTALLATION.md) |
+| CLI commands | [USAGE.md](USAGE.md) |
+| Config keys and defaults | [CONFIGURATION.md](CONFIGURATION.md) |
+| Components, gates and review protocol | [ARCHITECTURE.md](ARCHITECTURE.md) |
+| Engram memory | [MEMORY.md](MEMORY.md) |
+| Threat model and trust boundaries | [SECURITY.md](SECURITY.md) |
+| Update, rollback, removal and recovery | [OPERATIONS.md](OPERATIONS.md) |
+| Symptoms and fixes | [TROUBLESHOOTING.md](TROUBLESHOOTING.md) |
+| Release readiness and limitations | [VALIDATION.md](VALIDATION.md) |
+| Simulation and test contracts | [E2E_TESTING.md](E2E_TESTING.md), [ONBOARDING_TESTING.md](ONBOARDING_TESTING.md), [VM_TESTING.md](VM_TESTING.md) |
+| Feature release evidence | [releases/README.md](releases/README.md) |
+
+When you change behaviour, update the owning page and link to it from the others. Do not copy the text into a second place.
+
+## Release work
+
+Only the controller or the owner publishes releases. Agents never create tags or releases. Feature releases need an evidence file at the tag commit, and the owner writes it. See [releases/README.md](releases/README.md). Release gates are in `.agents/RELEASE_QUALITY.md`.
+
+## Third-party material
+
+Adapted third-party material and its licence notices are listed in [THIRD_PARTY.md](../THIRD_PARTY.md). Keep it current when you adapt new material.
