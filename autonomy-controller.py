@@ -1403,6 +1403,11 @@ class ProjectWorker:
     def save_release_state(self, state: dict):
         json_atomic(self.release_state,state)
 
+    def release_verifying(self) -> bool:
+        """True while the coordinator is in the post-tag verify phase (the tag is already pushed)."""
+        coord=self.load_release_state().get("coordinator")
+        return isinstance(coord,dict) and coord.get("phase")=="verify"
+
     def coordinator_number(self) -> int | None:
         coord=self.load_release_state().get("coordinator") or {}
         number=coord.get("number")
@@ -1935,6 +1940,11 @@ class ProjectWorker:
         coord["phase"] = "qualify"
         self.save_release_state(state)
 
+    def open_blockers(self) -> list[dict]:
+        """Open Issues with the configured `release.blocker_label`. Raises ValueError when unreadable."""
+        return releases.open_release_blockers(self.repo, gh_api_pages,
+                                              str(self.release_cfg.get("blocker_label", releases.RELEASE_BLOCKER_LABEL)))
+
     def qualification_config(self) -> tuple[str, tuple[str, ...]] | None:
         """Product qualification: explicit config, else the VM workflow only for the controller's own repo."""
         workflow = self.release_cfg.get("qualification_workflow")
@@ -1953,7 +1963,7 @@ class ProjectWorker:
             self.notice("release-qualify-ci", f"candidate {coord['candidate'][:12]} CI is {ci}; waiting", warning=False)
             return
         try:
-            blockers = releases.open_release_blockers(self.repo, gh_api_pages)
+            blockers = self.open_blockers()
         except ValueError as exc:
             self.notice("release-blockers", f"release blockers unreadable; waiting ({exc})")
             return
@@ -2103,7 +2113,7 @@ class ProjectWorker:
         if self.main_ci_state_or_wait(sha) != "passed":
             return False
         try:
-            blockers = releases.open_release_blockers(self.repo, gh_api_pages)
+            blockers = self.open_blockers()
         except ValueError as exc:
             self.notice("release-blockers", f"release blockers unreadable; waiting ({exc})")
             return False
@@ -2169,9 +2179,17 @@ class ProjectWorker:
         tag, sha = coord["tag"], coord["candidate"]
         if tag_target(self.repo, tag) != sha:
             raise ControllerError(f"tag {tag} does not point at {sha}; inspect manually")
-        if published_release(self.repo, tag) is None:
+        published = published_release(self.repo, tag)
+        if published is None:
             # The GitHub release may be created by the native workflow; wait for it, never create one here.
             self.notice("release-verify", f"tag {tag} pushed; waiting for the published release", warning=False)
+            return
+        # `{tag}` lets one configuration name per-version assets (for example the archive).
+        expected = {a.replace("{tag}", tag) for a in self.release_cfg.get("required_assets", [])}
+        found = {a.get("name") for a in (published.get("assets") or [])}
+        if not expected.issubset(found):
+            self.notice(f"release-assets:{tag}", f"waiting for required release assets {sorted(expected - found)}",
+                        warning=False)
             return
         number = int(coord["number"])
         if issue_state(self.repo, number) != "closed":
@@ -3341,9 +3359,12 @@ class ProjectWorker:
         eligible=[i for i in project_items if i["status"].lower() not in TERMINAL_PROJECT_STATUSES
                   and i["number"]!=self.coordinator_number()
                   and float(retries.get(f"issue:{i['number']}",{}).get("until",0))<=time.time()]
-        # Release coordination runs only when no other work is open.
+        # Release coordination runs only when no other work is open. The exception is the verify phase: the tag is
+        # already pushed and immutable, and verification is read-mostly with no AI, so it may finish even then.
         if not self.open_work(project_items,prs,retries):
             self.release_step(project_items)
+        elif self.release_verifying():
+            self.release_step(project_items,ai_allowed=False)
         if eligible:
             idle=json_read(self.selector_skip,{}) or {}
             if idle and float(idle.get("review_after",0))>time.time():

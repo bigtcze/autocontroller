@@ -392,7 +392,9 @@ def verified_high_severity(ids: list[str], gh_json: Callable) -> list[dict]:
 DECISION_AGENT = 'autocontroller-decision'
 # Last matching rule wins in OpenCode V2, so the deny-all rule appended after the built-in allows applies.
 DECISION_AGENT_CONFIG = {'agents': {DECISION_AGENT: {
-    'mode': 'subagent',
+    # Invoked directly with `opencode run --agent`, so it is a primary agent; hidden keeps it out of user pickers.
+    'mode': 'primary',
+    'hidden': True,
     'description': 'AutoController release decision: no tools, no permissions.',
     'permissions': [{'action': '*', 'resource': '*', 'effect': 'deny'}],
 }}}

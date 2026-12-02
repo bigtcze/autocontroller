@@ -344,7 +344,10 @@ class ApprovalEdgeCases(CoordinatorHarness):
                      updated_at='2026-11-26T12:31:00Z')
         self._assert_still_waiting()
 
-    def test_unrelated_blocked_issue_does_not_stop_approval_polling(self):
+    def test_release_step_with_a_blocked_retry_entry_still_polls_approval_without_ai(self):
+        """Calls release_step directly, skipping the open-work gate in one_iteration. A blocked Issue
+        retry entry is present; approval polling must still make no AI call. In one_iteration a blocked
+        Issue holds release_step entirely (see open_work), so this test does not cover that path."""
         c = self._request_phase()
         # An ordinary Issue is parked as blocked. It must not stop the coordinator's zero-AI polling.
         ctl.json_atomic(self.worker.retries_file,
@@ -505,7 +508,7 @@ sys.stdout.write("NO_RELEASE\\n")
     @staticmethod
     def _agent(permissions, agent_id=None) -> dict:
         return {'id': agent_id or ctl.releases.DECISION_AGENT, 'name': agent_id or ctl.releases.DECISION_AGENT,
-                'mode': 'subagent', 'hidden': False, 'permissions': permissions}
+                'mode': 'primary', 'hidden': True, 'permissions': permissions}
 
     DENY_ALL = [{'action': '*', 'resource': '*', 'effect': 'allow'}, {'action': '*', 'resource': '*', 'effect': 'deny'}]
 
@@ -2211,3 +2214,155 @@ class DevelopmentFirstScheduling(CoordinatorHarness):
         self._restart_worker()
         self._poll(3)
         self.assertEqual(len(self._release_decisions()), 1, 'polls and restart make no further decision call')
+
+
+class DecisionAgentMode(unittest.TestCase):
+    """The decision agent is run with `opencode run --agent`, so it must be a primary agent, hidden from pickers."""
+
+    def test_the_decision_agent_is_a_hidden_primary_agent(self):
+        agent = ctl.releases.DECISION_AGENT_CONFIG['agents'][ctl.releases.DECISION_AGENT]
+        self.assertEqual(agent['mode'], 'primary')
+        self.assertIs(agent['hidden'], True)
+
+
+class ReleaseVerifyAndBlockerLabelScenario(CoordinatorHarness):
+    """Restored gates: `required_assets` before the coordinator closes, the configured blocker label at
+    qualify and publish, and verify-only progress past open work through the real `one_iteration`."""
+
+    def _stub_gates(self):
+        # Checkout, bootstrap, memory and the selector are not under test. Queued work stays queued.
+        for name, value in (('checkout_neutral', True), ('bootstrap_gate', False), ('memory_gate', None),
+                            ('ensure_unsafe_group_gone', None), ('recheck_blockers', None),
+                            ('select_next_issue', None)):
+            patcher = mock.patch.object(self.worker, name, return_value=value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _feature_to_publish(self):
+        self.set_baseline()
+        self.set_main(MAIN_A)
+        self.green_run(MAIN_A)
+        self.merged_pr(title='feat: thing', renovate=False)
+        self.ai_replies.extend(['FEATURE', 'v1.3.0'])
+        self.run_release()          # decision + version + prepare
+        self.run_release()          # qualify passes (no blocker, no qualification workflow)
+        self.run_release()          # approval request posted
+        self.approve(self.coord()['number'], 'v1.3.0', MAIN_A)
+        self.run_release()          # approval observed
+        self.assertEqual(self.coord()['phase'], 'publish')
+
+    def _push_tag(self):
+        """publish -> verify: the tag is pushed at the candidate while the GitHub release is not yet published."""
+        self.run_release()
+        self.assertEqual(self.coord()['phase'], 'verify')
+        self.assertEqual(self.tag_commit('v1.3.0'), MAIN_A)
+
+    def test_release_verify_waits_for_required_asset_then_completes(self):
+        self.worker.release_cfg['required_assets'] = ['app.tar.gz']
+        self._feature_to_publish()
+        number = self.coord()['number']
+        self._push_tag()
+        self.store.set_release(REPO, 'v1.3.0', assets=[], days_ago=0)  # published, but the asset is missing
+        self.run_release()
+        self.assertEqual(self.coord().get('phase'), 'verify', 'no completion while a required asset is missing')
+        self.assertEqual(self.store.issue(REPO, number)['state'], 'open')
+        notices = json.loads(self.worker.notices_file.read_text(encoding='utf-8'))
+        self.assertIn('app.tar.gz', notices['release-assets:v1.3.0']['message'])
+        self.store.set_release(REPO, 'v1.3.0', assets=['app.tar.gz'], days_ago=0)  # the asset appears
+        self.run_release()
+        self.assertEqual(self.state(), {'decision': None}, 'verification completes once the asset is present')
+        self.assertEqual(self.store.issue(REPO, number)['state'], 'closed')
+
+    def test_required_asset_template_substitutes_the_release_tag(self):
+        self.worker.release_cfg['required_assets'] = ['autocontroller-{tag}.tar.gz', 'SHA256SUMS']
+        self._feature_to_publish()
+        self._push_tag()
+        self.store.set_release(REPO, 'v1.3.0', assets=['SHA256SUMS'], days_ago=0)  # the archive is still missing
+        self.run_release()
+        self.assertEqual(self.coord().get('phase'), 'verify', 'the per-tag archive is still expected')
+        self.store.set_release(REPO, 'v1.3.0', assets=['autocontroller-v1.3.0.tar.gz', 'SHA256SUMS'], days_ago=0)
+        self.run_release()
+        self.assertEqual(self.state(), {'decision': None}, 'the substituted per-tag asset completes verification')
+
+    def test_custom_blocker_label_is_queried_and_blocks_for_other_repositories(self):
+        self.worker.release_cfg['blocker_label'] = 'ship-blocker'
+        self.store.set_labels(REPO, ('release-blocker', 'ship-blocker'))
+        ignored = self.store.add_issue(REPO, title='Other label', labels=('release-blocker',))
+        blocker = self.store.add_issue(REPO, title='Crash on upgrade', labels=('ship-blocker',))
+        self.set_baseline()
+        self.set_main(MAIN_A)
+        self.green_run(MAIN_A)
+        self.merged_pr(title='feat: thing', renovate=False)
+        self.ai_replies.extend(['FEATURE', 'v1.3.0'])
+        self.run_release()          # decision + version + prepare
+        self.run_release()          # qualify: the configured label blocks
+        number = self.coord()['number']
+        self.assertEqual(self.coord()['phase'], 'qualify')
+        self.assertEqual(self.mutations_to(f'issues/{number}/comments'), [], 'no approval request while blocked')
+        message = json.loads(self.worker.notices_file.read_text(encoding='utf-8'))['release-blockers']['message']
+        self.assertIn(f'#{blocker}', message)
+        self.assertNotIn(f'#{ignored}', message, 'the default label is not the configured blocker')
+        self.store.set_issue_state(REPO, blocker, 'closed')
+        self.run_release()
+        self.assertEqual(self.coord()['phase'], 'approval', 'closing the configured blocker lets qualification pass')
+        self.run_release()          # approval request posted
+        self.approve(number, 'v1.3.0', MAIN_A)
+        self.run_release()
+        self.assertEqual(self.coord()['phase'], 'publish')
+        late = self.store.add_issue(REPO, title='Late blocker', labels=('ship-blocker',))
+        self.run_release()
+        self.assertIsNone(self.store.tag(REPO, 'v1.3.0'), 'the configured label also blocks the tag push')
+        self.assertEqual(self.coord()['phase'], 'publish')
+        self.store.set_issue_state(REPO, late, 'closed')
+        self.run_release()
+        self.assertEqual(self.tag_commit('v1.3.0'), MAIN_A)
+        self.assertEqual(self.store.issue(REPO, ignored)['state'], 'open', 'the other label never blocked')
+
+    def test_verify_completes_through_one_iteration_while_unrelated_work_is_open(self):
+        self._stub_gates()
+        self._feature_to_publish()
+        number = self.coord()['number']
+        self._push_tag()
+        self.store.set_release(REPO, 'v1.3.0', assets=[], days_ago=0)  # published; nothing is required
+        unrelated = self.store.add_issue(REPO, title='unrelated', body='', project=f'{OWNER}/7', status='In Progress')
+        ai_before = self.ai_count()
+        self.worker.one_iteration()
+        self.assertEqual(self.ai_count(), ai_before, 'verification makes no AI call while work is open')
+        self.assertEqual(self.store.issue(REPO, number)['state'], 'closed', 'the tagged coordinator closes')
+        self.assertEqual(self.store.project_status(PROJECT, number), 'Done')
+        self.assertEqual(self.state(), {'decision': None})
+        self.assertEqual(self.store.project_status(PROJECT, unrelated), 'In Progress', 'unrelated work is untouched')
+
+    def test_qualify_and_approval_still_wait_while_unrelated_work_is_open(self):
+        # Only verify may pass open work. qualify and approval have no open_work check of their own, so the
+        # one_iteration gate is the only thing that holds them.
+        self._stub_gates()
+        self.set_baseline()
+        self.set_main(MAIN_A)
+        self.green_run(MAIN_A)
+        self.merged_pr(title='feat: thing', renovate=False)
+        self.ai_replies.extend(['FEATURE', 'v1.3.0'])
+        self.run_release()          # decision + version + prepare
+        self.assertEqual(self.coord()['phase'], 'qualify')
+        unrelated = self.store.add_issue(REPO, title='unrelated', body='', project=f'{OWNER}/7', status='In Progress')
+        ai_before = self.ai_count()
+        self.worker.one_iteration()
+        self.assertEqual(self.coord()['phase'], 'qualify', 'qualify does not advance while work is open')
+        self.assertEqual(self.mutations_to('issues/2/comments'), [], 'no approval request while work is open')
+        self.assertEqual(self.ai_count(), ai_before, 'open work never reaches the release AI')
+        # Work settles: approval may now run and posts its request.
+        self.store.set_project_status(PROJECT, unrelated, 'Done')
+        self.worker.one_iteration()
+        self.assertEqual(self.coord()['phase'], 'approval')
+        self.worker.one_iteration()  # the approval phase posts its request on the next pass
+        self.assertIsNotNone(self.coord().get('request'), 'the approval request is posted once work is settled')
+
+    def test_publish_phase_still_waits_while_unrelated_work_is_open(self):
+        self._stub_gates()
+        self._feature_to_publish()
+        self.store.add_issue(REPO, title='unrelated', body='', project=f'{OWNER}/7', status='In Progress')
+        ai_before = self.ai_count()
+        self.worker.one_iteration()
+        self.assertEqual(self.coord()['phase'], 'publish', 'only the verify phase may proceed past open work')
+        self.assertIsNone(self.store.tag(REPO, 'v1.3.0'), 'no tag is pushed while work is open')
+        self.assertEqual(self.ai_count(), ai_before, 'open work never reaches the release AI')
