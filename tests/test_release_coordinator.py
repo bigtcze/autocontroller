@@ -2599,6 +2599,19 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
                       'the owner is told how to release the hold after re-enabling')
         self.assertNotIn('disabled_manually', repairs[0]['body'], 'the body uses a stable reason, not GitHub text')
 
+    def test_deleted_registered_workflow_is_missing_not_disabled(self):
+        # GitHub keeps the record of a workflow whose file was deleted, reporting state 'deleted'. That is a missing
+        # file: one repair Issue asking for a PR that restores it, with no owner-settings BLOCKED instruction.
+        self._due_feature()
+        self.store.set_workflow(REPO, 'release.yml', state='deleted', removed=True)
+        self.run_release()
+        self.run_release()
+        self._assert_blocked_without_release_writes()
+        repairs = self._repairs()
+        self.assertEqual(len(repairs), 1, 'exactly one repair Issue for the deleted workflow')
+        self.assertNotIn('AUTOCONTROLLER_BLOCKED', repairs[0]['body'], 'a deleted file is fixed by a PR, not settings')
+        self.assertIn('is not ready', repairs[0]['body'], 'the restore/reconcile variant is used')
+
     def test_disabled_workflow_admits_one_repair(self):
         self._due_feature()
         self.store.set_workflow(REPO, 'release.yml', state='disabled_manually')

@@ -118,7 +118,9 @@ class FakeGitHub:
         """Test-side: change one workflow file. `removed=True` deletes it from the default branch (404 at the
         workflow and contents endpoints), `removed=False` restores it, None leaves it. `state` sets its GitHub
         state, `content` replaces the file text, `fault` makes the workflow endpoint fail with that text.
-        `omit_state=True` makes the workflow answer lack its `state` field (malformed), False restores it."""
+        `omit_state=True` makes the workflow answer lack its `state` field (malformed), False restores it.
+        `state='deleted'` with `removed=True` models a registered workflow whose file is gone: the workflow
+        endpoint still answers (state `deleted`) and only the contents endpoint 404s."""
         def change(d):
             r = d['repos'][repo]
             if state is not None:
@@ -135,7 +137,8 @@ class FakeGitHub:
                     gone.append(name)
                 if not removed and name in gone:
                     gone.remove(name)
-                if removed and name in r['workflows']:
+                # A deleted-but-registered workflow stays listed (state 'deleted' answers at the workflow endpoint).
+                if removed and state != 'deleted' and name in r['workflows']:
                     r['workflows'].remove(name)
                 if not removed and name not in r['workflows']:
                     r['workflows'].append(name)
@@ -753,6 +756,8 @@ class FakeGitHub:
                 # A malformed answer: the workflow exists but the state field is absent.
                 return {'id': 1, 'path': f'.github/workflows/{rest[2]}'}
             state = r.get('workflow_state', {}).get(rest[2], 'active')
+            # A registered workflow whose file was deleted from the default branch is still listed (GitHub reports
+            # state `deleted`); the contents endpoint then 404s. Modelled by set_workflow(state='deleted').
             return {'id': 1, 'path': f'.github/workflows/{rest[2]}', 'state': state}
         raise UnmodelledCall(f'unmodelled GET {"/".join(parts)} {query}')
 

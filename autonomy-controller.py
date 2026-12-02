@@ -2411,9 +2411,15 @@ class ProjectWorker:
         state=data.get("state")
         if not isinstance(state,str):
             return "unknown", f"workflow {wf} answer malformed"
-        if state!="active":
+        if state=="active":
+            pass
+        elif state.startswith("disabled"):
+            # disabled_manually / disabled_inactivity / disabled_fork: the owner re-enables it in settings.
             # A stable key, not the raw state text: the repair Issue body is controller-authored.
             return "broken", "disabled"
+        else:
+            # `deleted`: the record remains but the file is gone from the default branch, so a PR restores it.
+            return "broken", f"workflow {wf} is missing on the default branch"
         try:
             content=gh_json("api",f"repos/{self.repo}/contents/.github/workflows/{wf}?ref={main}")
         except ControllerError as exc:
