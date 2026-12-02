@@ -25,7 +25,7 @@ class AgentBacklogSelection(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.worker=m.ProjectWorker({'name':'demo','repo':'org/repo',
                     'directory':'/home/example/repositories/repo','project_owner':'org',
-                    'project_number':2},
+                    'project_number':2,'release':{'enabled':False}},
                     {'state_dir':temp.name,'poll_seconds':300,
                      'wrapper':'/tmp/guard','opencode':'/tmp/opencode'},
                      threading.Event(),threading.Lock())
@@ -199,7 +199,7 @@ class OutsiderCommentWake(unittest.TestCase):
         temp=tempfile.TemporaryDirectory();self.addCleanup(temp.cleanup)
         self.worker=m.ProjectWorker({'name':'demo','repo':'org/repo',
                     'directory':'/home/example/repositories/repo','project_owner':'org',
-                    'project_number':2},
+                    'project_number':2,'release':{'enabled':False}},
                     {'state_dir':temp.name,'poll_seconds':300,'wrapper':'/tmp/guard','opencode':'/tmp/opencode'},
                     threading.Event(),threading.Lock())
         w=self.worker

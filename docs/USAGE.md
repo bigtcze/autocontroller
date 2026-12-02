@@ -49,7 +49,9 @@ autocontroller logs
 
 ## Releases
 
-Release automation is designed in [ARCHITECTURE.md](ARCHITECTURE.md#release-automation). This section is the how-to. It is enabled per project by `release.enabled` (onboarding writes `true`); see [CONFIGURATION.md](CONFIGURATION.md#release-keys) for every key.
+Release automation is designed in [ARCHITECTURE.md](ARCHITECTURE.md#release-automation). This section is the how-to. It is enabled by default for every enabled project; only `release.enabled: false` opts out (onboarding writes `true`). See [CONFIGURATION.md](CONFIGURATION.md#release-keys) for every key.
+
+Before a release is due, the controller checks the native release workflow (`release.workflow`, default `release.yml`). If that workflow is missing, disabled or not triggered by a tag push, no coordinator, approval request or tag is created. The controller opens one `release-blocker` repair Issue, admits it to the Project as Backlog, and waits. Once the repair merges with green CI and main moves, the same coordinator resumes through its normal reset, requalify and fresh approval steps. A transient GitHub error only waits and never opens a repair Issue.
 
 Nothing is requested by hand. The controller decides when a release is due from GitHub facts, and it does so without AI on idle polls:
 

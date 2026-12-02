@@ -137,6 +137,16 @@ class ReleaseBlockerLabelIntegrationTests(OnboardingCase):
         self.assertEqual(self.w.gh()['repos'][repo]['labels'], ['release-blocker'])
 
 
+class ReleaseDefaultOnboardingTests(OnboardingCase):
+    def test_repository_without_a_release_workflow_onboards_with_release_enabled(self):
+        repo = self.w.add_repo(OWNER, 'demo', default_branch='trunk')
+        # The seeded repository has no .github/workflows/release.yml; onboarding asks nothing extra for it.
+        r = self.onboard(repo)
+        self.assertEqual(r.rc, 0, r.stderr)
+        self.assertEqual(self.entries(repo)[0]['release']['enabled'], True)
+        self.assertEqual(self.entries(repo)[0]['release']['workflow'], 'release.yml')
+
+
 class RefusalTests(OnboardingCase):
     def test_merge_modes_preferred_method_and_refusal_without_methods(self):
         cases = [(('squash', 'merge', 'rebase'), 'squash'), (('merge',), 'merge'), (('rebase',), 'rebase')]

@@ -8,6 +8,7 @@ Python 3.11+ and the GitHub/OpenCode CLIs are the only runtime dependencies.
 from __future__ import annotations
 
 import argparse
+import base64
 import contextlib
 import fcntl
 import hashlib
@@ -1387,7 +1388,8 @@ class ProjectWorker:
         return cp
 
     def release_enabled(self) -> bool:
-        return bool(self.release_cfg.get("enabled",False))
+        # Enabled by default; only an explicit boolean false opts out.
+        return self.release_cfg.get("enabled", True) is not False
 
     def viewer(self) -> dict:
         """Authenticated GitHub account. Identity is the numeric id; logins are never proof."""
@@ -1669,6 +1671,9 @@ class ProjectWorker:
             return
         if outcome == "NO_RELEASE":
             return
+        # Before any coordinator, approval request or tag: the native workflow must be ready.
+        if not self.release_workflow_gate(self.viewer(), main):
+            return
         state["coordinator"] = {"number": None, "nonce": os.urandom(16).hex(), "type": outcome,
                                 "phase": "create", "baseline": facts["baseline"], "candidate": main,
                                 "tag": None, "version_scope": [],
@@ -1873,6 +1878,8 @@ class ProjectWorker:
                    "verify": self.release_verify}.get(coord["phase"])
         if handler is None:
             raise ControllerError(f"unknown release coordinator phase {coord['phase']!r}")
+        if coord["phase"] != "verify" and not self.release_workflow_gate(viewer, main):
+            return
         handler(state, viewer, baseline, main, ai_allowed)
 
     def refresh_technical_type(self, state: dict, baseline: dict | None, main: str, ai_allowed: bool) -> bool:
@@ -2103,7 +2110,8 @@ class ProjectWorker:
         notes = coord.get("notes")
         if not notes:
             raise ControllerError("release notes missing from coordinator state; refusing to publish")
-        self.ensure_release_pipeline()
+        if not self.release_workflow_gate(viewer, sha):
+            return
         push_annotated_tag(self.repo, tag, sha, message=notes)
         coord["phase"] = "verify"
         self.save_release_state(state)
@@ -2379,13 +2387,91 @@ class ProjectWorker:
         text=self.ai_text(releases.decision_prompt(facts,days,minimum),"release decision")
         return releases.parse_decision(text)
 
-    def ensure_release_pipeline(self):
-        # Repo-native artifact publication is the only supported release mode.
-        # Unlike a naked `gh release create`, it can honor product release DoD.
+    RELEASE_WORKFLOW_MARKER = "<!-- autocontroller-release-workflow workflow={wf} -->"
+
+    def release_workflow_state(self, main: str) -> tuple[str, str]:
+        """Native release workflow readiness: ("ready"|"broken"|"unknown", reason).
+
+        "broken" is definitive (missing, disabled or not tag-triggered). "unknown" is any transient or
+        malformed read: the caller waits and never creates a repair Issue from it.
+        """
         wf=str(self.release_cfg.get("workflow","release.yml"))
         if not re.fullmatch(r"[A-Za-z0-9_.-]+\.ya?ml",wf):
-            raise ControllerError("Invalid native release workflow filename")
-        gh_json("api",f"repos/{self.repo}/actions/workflows/{wf}")
+            return "broken", "invalid release.workflow filename"
+        try:
+            data=gh_json("api",f"repos/{self.repo}/actions/workflows/{wf}")
+        except ControllerError as exc:
+            if _is_gone(exc) and self.repo_readable():
+                return "broken", f"workflow {wf} is missing on the default branch"
+            return "unknown", f"workflow {wf} unreadable ({exc})"
+        if not isinstance(data,dict):
+            return "unknown", f"workflow {wf} answer is malformed"
+        state=data.get("state")
+        if not isinstance(state,str):
+            return "unknown", f"workflow {wf} answer has no string state"
+        if state!="active":
+            return "broken", f"workflow {wf} is disabled ({state})"
+        try:
+            content=gh_json("api",f"repos/{self.repo}/contents/.github/workflows/{wf}?ref={main}")
+        except ControllerError as exc:
+            if _is_gone(exc) and self.repo_readable():
+                return "broken", f"workflow file {wf} is missing at {main[:12]}"
+            return "unknown", f"workflow file {wf} unreadable ({exc})"
+        text=None
+        if isinstance(content,dict) and content.get("encoding")=="base64" and isinstance(content.get("content"),str):
+            try:
+                text=base64.b64decode(content["content"]).decode("utf-8")
+            except (ValueError,UnicodeDecodeError):
+                text=None
+        if text is None:
+            return "unknown", f"workflow file {wf} answer is malformed"
+        if not re.search(r"\bpush\b",text):
+            return "broken", f"workflow {wf} is incompatible: not triggered by tag push"
+        return "ready", ""
+
+    def ensure_workflow_repair_issue(self, viewer: dict, reason: str):
+        """Exactly one admitted `release-blocker` repair Issue per release workflow file.
+
+        Same discipline as `ensure_repair_issue`: the marker is keyed by the workflow file, discovery is by
+        marker plus the viewer's numeric id, and a lost POST reply is adopted, not duplicated.
+        """
+        wf=str(self.release_cfg.get("workflow","release.yml"))
+        marker=self.RELEASE_WORKFLOW_MARKER.format(wf=wf)
+        rows=gh_api_pages(f"repos/{self.repo}/issues?state=open&creator={viewer['login']}&labels={urllib.parse.quote(self.blocker_label(), safe='')}&per_page=100")
+        matches=[r for r in rows if isinstance(r,dict) and not r.get("pull_request")
+                 and isinstance(r.get("user"),dict) and r["user"].get("id")==viewer["id"]
+                 and marker in str(r.get("body") or "")]
+        if len(matches)>1:
+            raise ControllerError(f"{len(matches)} release workflow repair Issues for {wf}; refusing to choose")
+        if matches:
+            number=int(matches[0]["number"])
+        else:
+            body=(f"{marker}\nRelease is paused: the configured native release workflow `.github/workflows/{wf}` "
+                  f"is not ready ({reason}).\n\nRequired: create or reconcile a native stable SemVer tag-triggered "
+                  f"release workflow per the Golden Standard, or re-enable it. Preserve every existing release contract. "
+                  f"This Issue does not authorise publication or tags.")
+            created=gh_json("api","--method","POST",f"repos/{self.repo}/issues",
+                            "-f","title=Release workflow needs repair",
+                            "-f",f"body={body}",
+                            "-f",f"labels[]={self.blocker_label()}")
+            number=created.get("number") if isinstance(created,dict) else None
+            if not isinstance(number,int) or isinstance(number,bool):
+                raise ControllerError("GitHub did not return the repair Issue number")
+        self.admit_repair_issue(number)
+        self.notice(f"release-workflow-repair:{wf}",
+                    f"release workflow {wf} is not ready ({reason}); repair Issue #{number} admitted",
+                    period=86400)
+
+    def release_workflow_gate(self, viewer: dict, main: str) -> bool:
+        """True only when the native release workflow is ready. Definitive breakage admits one repair Issue."""
+        state,reason=self.release_workflow_state(main)
+        if state=="ready":
+            return True
+        if state=="broken":
+            self.ensure_workflow_repair_issue(viewer,reason)
+            return False
+        self.notice("release-workflow-read",f"release workflow readiness unknown; release waits ({reason})")
+        return False
 
     def related_pr(self, kind: str, number: int, checkpoint: dict) -> dict | None:
         # After discovery, lock the quality gate to the exact PR (including
@@ -3470,8 +3556,11 @@ def validate_config(config:dict):
             raise ControllerError("Invalid required_check name")
         if not re.fullmatch(r"[A-Za-z0-9_.-]+\.ya?ml",str(p.get("required_workflow","required.yml"))):
             raise ControllerError("Invalid required_workflow filename")
-        rc=p.get("release",{}) or {}
-        if rc.get("enabled",False):
+        rc=p.get("release")
+        if rc is None: rc={}
+        if not isinstance(rc,dict): raise ControllerError("release must be an object")
+        if not isinstance(rc.get("enabled",True),bool): raise ControllerError("release.enabled must be true or false")
+        if rc.get("enabled",True):
             for f,default in (("maintenance_days",14),("maintenance_min_renovate_prs",3)):
                 value=int(rc.get(f,default))
                 if value<1 or value>1000:
@@ -3479,6 +3568,8 @@ def validate_config(config:dict):
             target=rc.get("target_version")
             if target is not None and not releases.version(str(target)):
                 raise ControllerError("Invalid release.target_version (expected vX.Y.Z)")
+            if not re.fullmatch(r"[A-Za-z0-9_.-]+\.ya?ml",str(rc.get("workflow","release.yml"))):
+                raise ControllerError("Invalid release.workflow filename")
             qual_wf=rc.get("qualification_workflow")
             if qual_wf is not None and not re.fullmatch(r"[A-Za-z0-9_.-]+\.ya?ml",str(qual_wf)):
                 raise ControllerError("Invalid release.qualification_workflow filename")
