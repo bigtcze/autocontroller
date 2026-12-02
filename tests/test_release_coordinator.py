@@ -165,6 +165,25 @@ def _sha(*parts: str) -> str:
 class FirstReleaseScenario(CoordinatorHarness):
     """Scenario 1: first release end-to-end, restart, zero AI on idle polls."""
 
+    def test_merged_fork_pr_lets_feature_prepare_succeed_with_its_title_in_the_notes(self):
+        # M1: a merged PR from a fork is read by the notes path (fork-tolerant), not by the strict reader that
+        # raised and stalled the worker. The title reaches the notes sanitised.
+        self.set_baseline()
+        self.set_main(MAIN_A)
+        self.green_run(MAIN_A)
+        n = self.merged_pr(title='feat: from a fork @maintainer\x07 ok', renovate=False)
+        self.store._txn(lambda d: d['repos'][REPO]['prs'][str(n)]['head'].__setitem__('repo', {'full_name': 'example-fork/app'}))
+        self.attribute_main(OLD, MAIN_A, [n])
+        self.ai_replies.extend(['FEATURE', 'v1.3.0'])
+        self.run_release()                               # must not raise: decision, then prepare
+        coord = self.coord()
+        self.assertEqual((coord.get('type'), coord.get('phase')), ('FEATURE', 'qualify'),
+                         'FEATURE prepare succeeds with a merged fork PR in scope')
+        notes = coord.get('notes') or ''
+        self.assertIn('feat: from a fork @\u200bmaintainer ok', notes, 'the fork PR title is in the notes, sanitised')
+        self.assertNotIn('\x07', notes, 'control characters are removed from the title')
+        self.assertNotIn(' @maintainer', notes, 'an @ mention is neutralised')
+
     def test_first_feature_release_publishes_after_owner_approval_with_zero_idle_ai(self):
         self.set_baseline()
         self.set_main(MAIN_A)
@@ -1082,6 +1101,59 @@ class TechnicalReleaseScenario(CoordinatorHarness):
         self.assertEqual(self.mutations_to('refs'), [])
         self.assertEqual(self.coord().get('phase'), 'prepare')
 
+    def _direct_commit_on_main(self, renovate_prs: int = 3):
+        """Baseline, Renovate PRs, then a direct commit (no PR) on top of main. Returns the direct commit's sha."""
+        self._technical_baseline(renovate_prs=renovate_prs)
+        direct = _sha('direct', REPO)
+        numbers = sorted(p['number'] for p in self.store.read()['repos'][REPO]['prs'].values())
+        commits = [(_sha('commit', REPO, str(n)), [n]) for n in numbers]
+        commits.append((direct, []))                       # direct commit, not attributed to any PR
+        self.store.add_commits_after(REPO, OLD, commits)
+        self.set_main(direct)
+        self.green_run(direct)                             # main CI must be green for the candidate to be prepared
+        return direct
+
+    def test_direct_commit_beside_renovate_is_one_refusal_one_extra_decision_and_no_repeated_patch(self):
+        # Minor 1: the refusal is persisted for (baseline, candidate). The next decision is made once with
+        # `unattributed_commits: true`; it is cached under that key, so over many passes there is one extra call
+        # in total, and no repeated coordinator PATCH, prepare or attribution loop.
+        direct = self._direct_commit_on_main()
+        self.ai_replies.extend(['MAINTENANCE'])            # decision 1: no unattributed flag yet
+        self.run_release()                                 # decision, then prepare
+        self.run_release()                                 # qualify
+        self.run_release()                                 # publish: refused at attribution
+        self.assertIsNone(self.store.tag(REPO, 'v1.2.5'), 'the direct commit never ships as MAINTENANCE')
+        self.assertEqual(self.coord().get('attribution_refused'), {'baseline': 'v1.2.4', 'candidate': direct})
+        # The refusal re-decides once with the flag; the AI answers NO_RELEASE and the coordinator waits.
+        self.ai_replies.extend(['NO_RELEASE'])
+        before_calls = self.ai_count()
+        number = self.coord()['number']
+        writes_before = len(self.mutations_to(f'issues/{number}'))
+        for _ in range(8):
+            self.run_release()
+        self.assertEqual(self.ai_count() - before_calls, 1, 'the refusal gives exactly one extra decision call')
+        self.assertEqual(self.mutations_to(f'issues/{number}')[writes_before:], [],
+                         'no repeated coordinator PATCH while the refusal stands')
+        self.assertIsNone(self.store.tag(REPO, 'v1.2.5'))
+        flagged = [c for c in self.ai_calls[before_calls - 1:] if 'unattributed_commits' in c[0]]
+        self.assertTrue(flagged, 'the decision after the refusal sees unattributed_commits: true')
+
+    def test_feature_answer_after_direct_commit_refusal_converts_the_coordinator_and_waits_for_approval(self):
+        # Minor 1: the AI picks FEATURE for the unattributed commit; the coordinator converts and needs approval.
+        direct = self._direct_commit_on_main()
+        self.ai_replies.extend(['MAINTENANCE'])
+        self.run_release(); self.run_release(); self.run_release()
+        self.assertEqual(self.coord().get('attribution_refused', {}).get('candidate'), direct)
+        self.ai_replies.extend(['FEATURE', 'v1.3.0'])
+        self.run_release()                                 # FEATURE decision; convert and prepare
+        coord = self.coord()
+        self.assertEqual(coord.get('type'), 'FEATURE', 'the coordinator converts to FEATURE')
+        self.assertNotIn('attribution_refused', coord, 'a FEATURE conversion drops the technical refusal')
+        self.run_release()                                 # qualify
+        self.run_release()                                 # approval requested, not published
+        self.assertEqual(self.coord().get('phase'), 'approval', 'FEATURE still needs owner approval')
+        self.assertIsNone(self.store.tag(REPO, 'v1.3.0'), 'nothing is published before approval')
+
     def test_pure_renovate_release_with_full_attribution_still_publishes(self):
         # Item 1 (regression guard): every commit is a verified unreleased Renovate PR, so the patch still ships.
         self._technical_baseline(renovate_prs=3)
@@ -1101,6 +1173,13 @@ class TechnicalReleaseScenario(CoordinatorHarness):
             self._publish_patch('MAINTENANCE')
         self.assertIsNone(self.store.tag(REPO, 'v1.2.5'), 'an incomplete commit list never ships')
         self.assertEqual(self.mutations_to('refs'), [])
+        # Minor 1: an unreadable answer is not a direct commit. Nothing is stored, so no flagged decision is requested
+        # (the scripted AI has no reply left: any extra decision call would fail the test).
+        self.assertNotIn('attribution_refused', self.coord(), 'an unreadable answer is never stored as unattributed')
+        ai_before = self.ai_count()
+        for _ in range(3):
+            self.run_release()
+        self.assertEqual(self.ai_count(), ai_before, 'an unreadable refusal makes no extra decision call')
 
     def test_fork_pr_merged_into_main_is_non_renovate_and_the_facts_still_exist(self):
         # Item 2: a merged fork PR does not raise in the release facts path; it is counted as non-Renovate, so a
@@ -1369,6 +1448,7 @@ class PendingFeatureCriticalScenario(CoordinatorHarness):
         # verified critical advisory, so a technical release can never replace a pending feature.
         facts = {'baseline': 'v1.2.4', 'unreleased': [{'n': 9, 'title': 'fix', 'renovate': True}],
                  'commits_ahead': 1, 'unfinished_work': 0, 'pending_feature': True, 'non_renovate_total': 0,
+                 'unattributed_commits': False,
                  'security': [{'severity': 'critical', 'source': 'github-advisory'}]}
         self.assertIn('pending', ctl.releases.gate_decision('HOTFIX', facts))
         facts['pending_feature'] = False
@@ -1785,6 +1865,18 @@ class StaleRetryScheduling(CoordinatorHarness):
         self.worker.interval = 0                       # the per-record throttle would otherwise skip this pass
         self.worker.recheck_blockers()
         self.assertNotIn(f'issue:{number}', self.worker.retry_map(), 'once readable again, the 404 prunes the hold')
+
+    def test_check_failed_and_repository_unreadable_have_separate_notice_keys(self):
+        # Nit: the two hold-prune notices have their own keys, so flipping between "check failed" and "repository
+        # unreadable" does not overwrite one dedupe key and re-notice the other every pass.
+        number = self.store.add_issue(REPO, title='flaky', body='', project=f'{OWNER}/7', status='Done')
+        self._retry(f'issue:{number}', blocked={'signature': None, 'reason': 'waiting', 'checked_at': time.time()})
+        self.store.set_repo_unreadable(REPO, True)
+        self.store._txn(lambda d: d['repos'][REPO]['issues'].pop(str(number)))
+        self.worker.prune_closed_holds()
+        notices = json.loads(self.worker.notices_file.read_text(encoding='utf-8'))
+        self.assertIn(f'hold-prune-repo:issue:{number}', notices, 'the repo-unreadable notice has its own key')
+        self.assertNotIn(f'hold-prune:issue:{number}', notices, 'and does not use the check-failed key')
 
     def test_hold_prune_is_throttled_per_record_by_the_poll_interval(self):
         # Item 4: each record is read at most once per interval; a read stamps the record.

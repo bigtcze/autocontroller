@@ -480,6 +480,10 @@ def gate_decision(outcome: str, facts: dict) -> str | None:
         return 'no unreleased changes'
     if outcome == 'FEATURE':
         return None
+    # The publish step found a commit that no verified unreleased Renovate PR explains (a direct commit, a feature
+    # PR the index has not shown). Technical types cannot ship it; only FEATURE, which needs approval, can.
+    if facts.get('unattributed_commits') is not False:
+        return f'{outcome} refused: unattributed commits on main (only FEATURE can ship them)'
     baseline = facts.get('baseline')
     if not isinstance(baseline, str) or not baseline:
         return f'{outcome} needs a published baseline release'
@@ -517,6 +521,10 @@ a FEATURE release awaits approval.
 
 Include all Renovate changes in the upcoming
 FEATURE release instead.
+
+A commit on main that no verified Renovate PR
+explains (unattributed_commits: true) blocks HOTFIX
+and MAINTENANCE: answer FEATURE, which needs approval.
 
 Repository state:
 {compact_repository_state}

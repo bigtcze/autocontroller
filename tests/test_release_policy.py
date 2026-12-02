@@ -37,7 +37,8 @@ def facts(**overrides):
     base={'baseline':'v1.2.4','baseline_sha':OLD,'main':SHA,
           'unreleased':[{'n':1,'title':'bump pkg','renovate':True}],'unreleased_total':1,'commits_ahead':1,
           'non_renovate_total':0,
-          'renovate_count':1,'maintenance_eligible':False,'unfinished_work':0,'pending_feature':False,'security':[]}
+          'renovate_count':1,'maintenance_eligible':False,'unfinished_work':0,'pending_feature':False,'security':[],
+          'unattributed_commits':False}
     base.update(overrides)
     return base
 
@@ -162,6 +163,17 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertIsNotNone(rp.gate_decision('HOTFIX',pending))
         self.assertIsNotNone(rp.gate_decision('MAINTENANCE',pending))
         self.assertIsNone(rp.gate_decision('FEATURE',pending))
+
+    def test_unattributed_commits_refuse_technical_types_and_leave_feature_open(self):
+        # Minor 1: a commit no verified Renovate PR explains blocks HOTFIX and MAINTENANCE; only FEATURE ships it.
+        bad=facts(unattributed_commits=True,maintenance_eligible=True,security=[advisory('ghsa-aaaa-bbbb-cccc','critical')])
+        self.assertIsNotNone(rp.gate_decision('HOTFIX',bad))
+        self.assertIsNotNone(rp.gate_decision('MAINTENANCE',bad))
+        self.assertIsNone(rp.gate_decision('FEATURE',bad))
+        # A facts dict without the field is refused for technical types too (fail closed).
+        missing=facts(maintenance_eligible=True)
+        del missing['unattributed_commits']
+        self.assertIsNotNone(rp.gate_decision('MAINTENANCE',missing))
 
     def test_unknown_outcome_is_refused(self):
         self.assertIsNotNone(rp.gate_decision('BUGFIX',facts()))

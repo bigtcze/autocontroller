@@ -1466,7 +1466,7 @@ class ProjectWorker:
         return item is not None and item["status"].lower() not in TERMINAL_PROJECT_STATUSES
 
     def release_facts(self, baseline: dict | None, baseline_sha: str | None, main: str, *,
-                      fresh: bool = False) -> dict | None:
+                      fresh: bool = False, state: dict | None = None) -> dict | None:
         """Compact, stable facts for the decision. None (plus a notice) when GitHub data is incomplete.
 
         Fails closed: a truncated PR search, an unreadable comparison, or more than 100 unreleased
@@ -1499,7 +1499,7 @@ class ProjectWorker:
                 return None
             if advisories is not None:
                 facts = dict(cached_facts, security=advisories)
-                return self.with_maintenance_flag(facts, baseline)
+                return self.with_attribution_flag(self.with_maintenance_flag(facts, baseline), baseline, main, state)
         try:
             prs = self.fetch_unreleased_prs(published_at, numbers, fresh=fresh)
             ahead = 0
@@ -1527,13 +1527,15 @@ class ProjectWorker:
                  "unfinished_work": 0, "pending_feature": False,
                  "security": advisories}
         self.save_facts_snapshot({"pre_key": pre_key, "facts": dict(facts), "advisory_ids": ids})
-        return self.with_maintenance_flag(facts, baseline)
+        return self.with_attribution_flag(self.with_maintenance_flag(facts, baseline), baseline, main, state)
 
-    def technical_commit_attribution(self, baseline: dict, sha: str) -> str | None:
-        """None when every commit from the baseline to `sha` is a verified unreleased Renovate PR, else a reason.
+    def technical_commit_attribution(self, baseline: dict, sha: str) -> tuple[str | None, bool]:
+        """(reason, unattributed). Reason is None when every commit from the baseline to `sha` is a verified
+        unreleased Renovate PR. `unattributed` is True only for a definitive answer: a readable commit list in
+        which some commit has no verified Renovate PR. An unreadable or truncated answer is a refusal with
+        `unattributed` False, so it is never stored as a direct commit.
 
-        Fresh reads only (no cache). Fails closed: an unreadable or truncated commit list, or an unreadable
-        commit-to-PR answer, refuses the technical release.
+        Fresh reads only (no cache). Fails closed on every error.
         """
         try:
             total, numbers = releases.merged_pr_numbers(self.repo, self.base_branch, baseline.get("published_at"), gh_json)
@@ -1542,10 +1544,10 @@ class ProjectWorker:
             shas = releases.compare_commit_shas(self.repo, baseline["tag_name"], sha, gh_json)
             bad = releases.unattributed_commits(self.repo, self.base_branch, shas, rows, gh_json)
         except (ValueError, ControllerError) as exc:
-            return f"commit attribution unavailable ({exc})"
+            return f"commit attribution unavailable ({exc})", False
         if bad:
-            return f"{len(bad)} commit(s) not attributable to a verified Renovate PR (first {bad[0][:12]})"
-        return None
+            return f"{len(bad)} commit(s) not attributable to a verified Renovate PR (first {bad[0][:12]})", True
+        return None, False
 
     def fetch_unreleased_prs(self, published_at: str | None, numbers: list[int], *, fresh: bool = False) -> list[dict]:
         """Unreleased merged PRs for `numbers`, with per-PR data cached by number (a merged PR does not change).
@@ -1573,6 +1575,20 @@ class ProjectWorker:
 
     def save_pr_cache(self, cache: dict):
         json_atomic(self.pr_cache_file, cache)
+
+    def with_attribution_flag(self, facts: dict, baseline: dict | None, main: str, state: dict | None) -> dict:
+        """Set `unattributed_commits` from the coordinator's persisted refusal for this baseline and main.
+
+        Not cached: the flag is applied to every read, so the facts cache key does not change with it. It is
+        True only while the stored refusal names the same baseline tag and candidate. The decision key changes
+        with it, so the AI sees the refusal once and the answer is cached under that key.
+        """
+        coord = (state or {}).get("coordinator") if isinstance(state, dict) else None
+        refusal = coord.get("attribution_refused") if isinstance(coord, dict) else None
+        base_tag = baseline.get("tag_name") if baseline else None
+        facts["unattributed_commits"] = bool(isinstance(refusal, dict) and refusal.get("baseline") == base_tag
+                                             and refusal.get("candidate") == main)
+        return facts
 
     def with_maintenance_flag(self, facts: dict, baseline: dict | None) -> dict:
         """Set `maintenance_eligible` from the stored Renovate count and the current date (not cached)."""
@@ -1752,6 +1768,10 @@ class ProjectWorker:
         # The request nonce is dropped too: the next request gets a new one, so no earlier request is re-adopted.
         coord.update(phase=phase, request=None, request_nonce=None,
                      qualification={"sha": None, "run_id": None, "dispatched_at": None})
+        # A stored attribution refusal names one (baseline, candidate). A reset that moves to a candidate drops it.
+        # The publish refusal itself resets without a candidate and keeps it, so the next pass does not re-read.
+        if candidate is not None:
+            coord.pop("attribution_refused", None)
         if candidate is not None:
             coord["candidate"] = candidate
 
@@ -1799,7 +1819,7 @@ class ProjectWorker:
         """
         coord = state["coordinator"]
         baseline_sha = tag_target(self.repo, baseline["tag_name"]) if baseline else None
-        facts = self.release_facts(baseline, baseline_sha, main)
+        facts = self.release_facts(baseline, baseline_sha, main, state=state)
         if facts is None:
             return False
         outcome = self.release_decision_for(state, facts, ai_allowed)
@@ -1808,6 +1828,8 @@ class ProjectWorker:
         if outcome == "FEATURE":
             # A patch tag must never leak into a FEATURE release: choose a fresh version.
             coord.update(type="FEATURE", tag=None, version_scope=[])
+            # The refusal was for a technical type; FEATURE goes through approval and never reads it.
+            coord.pop("attribution_refused", None)
             self.reset_coordinator(coord, phase="prepare")
             return True
         if outcome == "NO_RELEASE":
@@ -2058,7 +2080,11 @@ class ProjectWorker:
         if error is None and baseline:
             # Every commit between the baseline and the candidate must belong to a verified unreleased Renovate PR.
             # This catches direct commits and feature PRs the search index has not shown yet.
-            error = self.technical_commit_attribution(baseline, sha)
+            error, unattributed = self.technical_commit_attribution(baseline, sha)
+            if unattributed:
+                # A definitive unattributed commit is stored for this (baseline, candidate): the next decision is made
+                # with `unattributed_commits: true`, so the AI can choose FEATURE. An unreadable answer is not stored.
+                coord["attribution_refused"] = {"baseline": baseline["tag_name"], "candidate": sha}
         if error:
             self.notice("release-publish-gate",
                         f"{coord['type']} release refused at publish for {sha[:12]}: {error}; no tag is pushed",
@@ -2131,8 +2157,11 @@ class ProjectWorker:
                     "--url", url, "--format", "json")
 
     def release_prs_for_notes(self, baseline: dict | None) -> list[dict]:
+        """Unreleased merged PRs for the notes and the FEATURE scope. Same slim, fork-tolerant read as the facts:
+        a merged fork PR is a non-Renovate row, never an exception (the strict reader raised here, a crash loop)."""
         published = baseline.get("published_at") if baseline else None
-        return releases.unreleased_prs(self.repo, self.base_branch, published, gh_json, pr_data)
+        _, numbers = releases.merged_pr_numbers(self.repo, self.base_branch, published, gh_json)
+        return self.fetch_unreleased_prs(published, numbers)
 
     def choose_tag(self, state: dict, baseline: dict | None, ai_allowed: bool) -> str | None:
         """Technical: next patch. FEATURE: config target, persisted tag for the same scope, or one AI proposal."""
@@ -2673,9 +2702,10 @@ class ProjectWorker:
                 if repo_readable is None:
                     repo_readable = self.repo_readable()
                 if not repo_readable:
-                    # A 404 on a repository we cannot read is not proof that this one item is gone.
-                    self.notice(f"hold-prune:{key}", f"{key}: repository unreadable, keeping the hold ({str(exc)[:160]})",
-                                period=86400)
+                    # A 404 on a repository we cannot read is not proof that this one item is gone. Its own notice
+                    # key, so a flip between "check failed" and "repository unreadable" is not re-noticed every pass.
+                    self.notice(f"hold-prune-repo:{key}",
+                                f"{key}: repository unreadable, keeping the hold ({str(exc)[:160]})", period=86400)
                     continue
                 closed = True
             except Exception as exc:
