@@ -1123,7 +1123,8 @@ class TechnicalReleaseScenario(CoordinatorHarness):
         self.run_release()                                 # qualify
         self.run_release()                                 # publish: refused at attribution
         self.assertIsNone(self.store.tag(REPO, 'v1.2.5'), 'the direct commit never ships as MAINTENANCE')
-        self.assertEqual(self.coord().get('attribution_refused'), {'baseline': 'v1.2.4', 'candidate': direct})
+        self.assertEqual(self.coord().get('attribution_refused'),
+                         {'baseline': 'v1.2.4', 'candidate': direct, 'unattributed': [direct]})
         # The refusal re-decides once with the flag; the AI answers NO_RELEASE and the coordinator waits.
         self.ai_replies.extend(['NO_RELEASE'])
         before_calls = self.ai_count()
@@ -1166,14 +1167,15 @@ class TechnicalReleaseScenario(CoordinatorHarness):
             + [(direct, []), (new_main, [renovate])])
         self.set_main(new_main)
         self.green_run(new_main)
+        # The publish cycle is the only caller of compare_commit_shas; the survival check reads only the stored SHAs.
         attribution_calls = []
-        real = ctl.releases.unattributed_commits
+        real = ctl.releases.compare_commit_shas
         def counted(*a, **kw):
             attribution_calls.append(a)
             return real(*a, **kw)
         self.ai_replies.extend(['NO_RELEASE'])
         ai_before = self.ai_count()
-        with mock.patch.object(ctl.releases, 'unattributed_commits', side_effect=counted):
+        with mock.patch.object(ctl.releases, 'compare_commit_shas', side_effect=counted):
             self.run_release()                           # main moved: decision with the flag still applied
             after_move = self.ai_count()
             for _ in range(4):
@@ -1185,6 +1187,108 @@ class TechnicalReleaseScenario(CoordinatorHarness):
         self.assertEqual(self.ai_count(), after_move, 'idle passes make no further decision')
         self.assertEqual(attribution_calls, [], 'no publish attribution cycle runs while the refusal is kept')
         self.assertIsNone(self.store.tag(REPO, 'v1.2.5'))
+
+    def _lagging_renovate_on_main(self, lagged_count: int = 1, renovate_prs: int = 2):
+        """Baseline, Renovate PRs, then `lagged_count` more Renovate PRs whose merge commits' `commits/{sha}/pulls`
+        lags (lists nothing). Returns (head sha, lagged PR numbers)."""
+        self._technical_baseline(renovate_prs=renovate_prs)
+        lagged = [self.merged_pr(title=RENOVATE_TITLE, renovate=True) for _ in range(lagged_count)]
+        head = self._history_with_lag(lagged)
+        self.green_run(head)
+        return head, lagged
+
+    def _history_with_lag(self, lagged: list[int], cleared: tuple = ()) -> str:
+        """Rebuild main from OLD: one commit per merged PR, in order. A lagged PR's commit lists no PR until it is in
+        `cleared` (the lag has cleared, so `commits/{sha}/pulls` now names the Renovate PR). Returns the head sha."""
+        numbers = sorted(p['number'] for p in self.store.read()['repos'][REPO]['prs'].values() if p['merged_at'])
+        commits = [(_sha('commit', REPO, str(n)), [] if (n in lagged and n not in cleared) else [n]) for n in numbers]
+        self.store.add_commits_after(REPO, OLD, commits)
+        self.set_main(commits[-1][0])
+        return commits[-1][0]
+
+    def test_a_lagging_attribution_that_has_cleared_drops_the_refusal_so_a_critical_renovate_hotfix_ships(self):
+        # Oracle Minor 1: a transient `commits/{sha}/pulls` = [] lag must not block a verified CRITICAL Renovate HOTFIX.
+        # The refusal holds only while a stored unattributed SHA is still unattributed; once the lag clears it is dropped.
+        head, lagged = self._lagging_renovate_on_main()
+        self.ai_replies.extend(['MAINTENANCE'])
+        self.run_release(); self.run_release(); self.run_release()
+        self.assertIsNone(self.store.tag(REPO, 'v1.2.5'), 'the lagged commit does not ship as MAINTENANCE')
+        self.assertEqual(self.coord().get('attribution_refused'),
+                         {'baseline': 'v1.2.4', 'candidate': head, 'unattributed': [head]})
+        # The lag clears, and a verified CRITICAL Renovate PR merges on top: main moves.
+        self.store.set_advisory('CVE-2026-7777', 'critical')
+        self.merged_pr(title=RENOVATE_TITLE, renovate=True, body='Security fix for CVE-2026-7777')
+        new_main = self._history_with_lag(lagged, cleared=tuple(lagged))
+        self.green_run(new_main)
+        self.ai_replies.extend(['HOTFIX'])
+        decisions_before = self.ai_count()
+        self.run_release()                 # the refusal no longer holds: unflagged decision, HOTFIX adopted and prepared
+        facts = self._facts_in_prompt(self.ai_calls[decisions_before][0])
+        self.assertIs(facts['unattributed_commits'], False, 'the cleared commit no longer refuses the move')
+        self.assertNotIn('attribution_refused', self.coord(), 'a refusal with no unattributed commit left is dropped')
+        self.assertEqual(self.coord().get('type'), 'HOTFIX', 'the verified CRITICAL Renovate PR ships as HOTFIX')
+        self.run_release()                 # qualify: technical types skip product qualification
+        self.run_release()                 # publish: attribution re-checked, every commit now attributed
+        self.assertEqual(self.tag_commit('v1.2.5'), new_main)
+        self.assertIsNone(self.coord().get('request'), 'a technical HOTFIX never waits for approval')
+
+    def test_a_lagging_attribution_still_unattributed_keeps_the_refusal_narrowed_to_that_commit(self):
+        # Oracle Minor 1, kept case: two commits were refused; one lag clears, one does not. The refusal is kept and
+        # narrowed to the still-unattributed commit, and the decision after the move is still flagged.
+        head, lagged = self._lagging_renovate_on_main(lagged_count=2)
+        first, second = lagged
+        self.ai_replies.extend(['MAINTENANCE'])
+        self.run_release(); self.run_release(); self.run_release()
+        self.assertEqual(self.coord().get('attribution_refused'),
+                         {'baseline': 'v1.2.4', 'candidate': head,
+                          'unattributed': [_sha('commit', REPO, str(first)), head]})
+        self.merged_pr(title=RENOVATE_TITLE, renovate=True)            # a plain Renovate merge on top
+        new_main = self._history_with_lag(lagged, cleared=(first,))
+        self.green_run(new_main)
+        self.ai_replies.extend(['NO_RELEASE'])
+        before = self.ai_count()
+        self.run_release()
+        self.assertEqual(self.coord().get('attribution_refused'),
+                         {'baseline': 'v1.2.4', 'candidate': head, 'unattributed': [head], 'verified_main': new_main})
+        facts = self._facts_in_prompt(self.ai_calls[before][0])
+        self.assertIs(facts['unattributed_commits'], True, 'the still-unattributed commit keeps the decision flagged')
+
+    def test_over_the_sha_limit_no_shas_are_stored_and_the_refusal_drops_on_the_next_move(self):
+        # Over ATTRIBUTION_REFUSAL_SHA_LIMIT nothing is stored to re-check, so a main move must drop the refusal
+        # (fail closed: the next decision is unflagged and publish re-checks everything).
+        head, lagged = self._lagging_renovate_on_main(lagged_count=2)
+        self.ai_replies.extend(['MAINTENANCE'])
+        with mock.patch.object(ctl, 'ATTRIBUTION_REFUSAL_SHA_LIMIT', 1):
+            self.run_release(); self.run_release(); self.run_release()
+        self.assertEqual(self.coord().get('attribution_refused'),
+                         {'baseline': 'v1.2.4', 'candidate': head, 'unattributed': []})
+        self.merged_pr(title=RENOVATE_TITLE, renovate=True)
+        new_main = self._history_with_lag(lagged)
+        self.green_run(new_main)
+        self.ai_replies.extend(['NO_RELEASE'])
+        before = self.ai_count()
+        self.run_release()
+        self.assertNotIn('attribution_refused', self.coord(), 'no stored SHAs to re-check: the refusal is dropped')
+        facts = self._facts_in_prompt(self.ai_calls[before][0])
+        self.assertIs(facts['unattributed_commits'], False)
+
+    def test_an_unreadable_recheck_on_a_move_drops_the_refusal(self):
+        # Fail closed: a read error while re-checking the stored SHAs drops the refusal. Publish still re-checks in full.
+        head, lagged = self._lagging_renovate_on_main()
+        self.ai_replies.extend(['MAINTENANCE'])
+        self.run_release(); self.run_release(); self.run_release()
+        self.assertEqual(self.coord().get('attribution_refused', {}).get('candidate'), head)
+        self.merged_pr(title=RENOVATE_TITLE, renovate=True)
+        new_main = self._history_with_lag(lagged)
+        self.green_run(new_main)
+        self.ai_replies.extend(['NO_RELEASE'])
+        before = self.ai_count()
+        with mock.patch.object(ctl.releases, 'unattributed_commits',
+                               side_effect=ValueError('commit-to-PR lookup unreadable')):
+            self.run_release()
+        self.assertNotIn('attribution_refused', self.coord(), 'an unreadable re-check is not a kept refusal')
+        facts = self._facts_in_prompt(self.ai_calls[before][0])
+        self.assertIs(facts['unattributed_commits'], False)
 
     def test_main_that_drops_the_refused_commit_drops_the_refusal(self):
         # Oracle Minor 2 (the other branch): main moves to a history that no longer contains the refused candidate.

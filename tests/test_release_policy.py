@@ -434,14 +434,6 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertLessEqual(len(title.replace('\u200b','')),200)
         self.assertNotIn(f'https://github.com/{REPO}/compare/',text)
 
-    def test_release_notes_list_the_unattributed_row_without_a_pr_number(self):
-        # Minor 1 follow-up: the synthetic row (n None) is a change line with no "(#None)"; a real PR keeps its number.
-        synthetic={'n':None,'title':'commit(s) on main without a pull request','renovate':False}
-        text=rp.release_notes('v1.2.5','v1.2.4',[synthetic,pr(4,'example-dev')],REPO)
-        self.assertNotIn('#None',text)
-        self.assertIn('- commit(s) on main without a pull request\n',text)
-        self.assertIn('(#4)',text)
-
     def test_release_notes_refuse_non_semver_tags_and_bad_numbers(self):
         with self.assertRaises(ValueError):
             rp.release_notes('v2.0',None,[],REPO)

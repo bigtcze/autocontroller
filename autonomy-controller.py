@@ -159,6 +159,9 @@ BLOCKED_LINE = re.compile(r"^AUTOCONTROLLER_BLOCKED: (\S.{0,299})$", re.M)
 BLOCKED_RECHECK_SECONDS = 86400
 # The decision prompt carries at most this many unreleased rows; counts and the gate use every row.
 RELEASE_FACTS_ROW_LIMIT = 100
+# A stored attribution refusal keeps at most this many unattributed SHAs. More than this is stored as none, and the
+# refusal is then dropped at the next main move (nothing to re-check), so it never outlives its evidence.
+ATTRIBUTION_REFUSAL_SHA_LIMIT = 20
 # `opencode debug agents --standalone` starts a private server; bounded, and killed with its whole process group.
 PREFLIGHT_TIMEOUT_SECONDS = 120
 
@@ -1529,25 +1532,32 @@ class ProjectWorker:
         self.save_facts_snapshot({"pre_key": pre_key, "facts": dict(facts), "advisory_ids": ids})
         return self.with_attribution_flag(self.with_maintenance_flag(facts, baseline), baseline, main, state)
 
-    def technical_commit_attribution(self, baseline: dict, sha: str) -> tuple[str | None, bool]:
+    def attribution_rows(self, baseline: dict) -> list[dict]:
+        """Unreleased merged PRs since the baseline as the attribution check needs them: {"n", "renovate"}.
+
+        Fresh reads only. Raises ValueError or ControllerError on any unreadable answer.
+        """
+        total, numbers = releases.merged_pr_numbers(self.repo, self.base_branch, baseline.get("published_at"), gh_json)
+        prs = self.fetch_unreleased_prs(baseline.get("published_at"), numbers, fresh=True)
+        return [{"n": int(p["number"]), "renovate": releases.renovate_pr(p, self.repo)} for p in prs]
+
+    def technical_commit_attribution(self, baseline: dict, sha: str) -> tuple[str | None, list[str]]:
         """(reason, unattributed). Reason is None when every commit from the baseline to `sha` is a verified
-        unreleased Renovate PR. `unattributed` is True only for a definitive answer: a readable commit list in
-        which some commit has no verified Renovate PR. An unreadable or truncated answer is a refusal with
-        `unattributed` False, so it is never stored as a direct commit.
+        unreleased Renovate PR. `unattributed` lists the SHAs with no verified Renovate PR, and is non-empty only
+        for a definitive answer: a readable commit list in which some commit is not attributed. An unreadable or
+        truncated answer is a refusal with `unattributed` empty, so it is never stored as a direct commit.
 
         Fresh reads only (no cache). Fails closed on every error.
         """
         try:
-            total, numbers = releases.merged_pr_numbers(self.repo, self.base_branch, baseline.get("published_at"), gh_json)
-            prs = self.fetch_unreleased_prs(baseline.get("published_at"), numbers, fresh=True)
-            rows = [{"n": int(p["number"]), "renovate": releases.renovate_pr(p, self.repo)} for p in prs]
+            rows = self.attribution_rows(baseline)
             shas = releases.compare_commit_shas(self.repo, baseline["tag_name"], sha, gh_json)
             bad = releases.unattributed_commits(self.repo, self.base_branch, shas, rows, gh_json)
         except (ValueError, ControllerError) as exc:
-            return f"commit attribution unavailable ({exc})", False
+            return f"commit attribution unavailable ({exc})", []
         if bad:
-            return f"{len(bad)} commit(s) not attributable to a verified Renovate PR (first {bad[0][:12]})", True
-        return None, False
+            return f"{len(bad)} commit(s) not attributable to a verified Renovate PR (first {bad[0][:12]})", bad
+        return None, []
 
     def fetch_unreleased_prs(self, published_at: str | None, numbers: list[int], *, fresh: bool = False) -> list[dict]:
         """Unreleased merged PRs for `numbers`, with per-PR data cached by number (a merged PR does not change).
@@ -1790,25 +1800,37 @@ class ProjectWorker:
             coord["candidate"] = candidate
 
     def refusal_survives_move(self, coord: dict, baseline: dict | None, main: str) -> bool:
-        """True when the stored attribution refusal still applies to the new main: same baseline, and the refused
-        candidate is an ancestor of `main` (compare status ahead or identical).
+        """True when the stored attribution refusal still applies to the new main.
 
-        When True the refusal is re-verified against `main` and stored as `verified_main`, so the flag applies
-        without another read. Only reduces cost: the publish attribution still runs in full on whatever candidate
-        is finally published. Any compare error drops the refusal (fail closed).
+        It applies when the baseline is unchanged, the refused candidate is an ancestor of `main` (compare status
+        ahead or identical), and at least one stored unattributed SHA is still unattributed: `commits/{sha}/pulls`
+        has no merged, verified Renovate PR into the base for it. Those SHAs are re-read now, so a lagging
+        `commits/{sha}/pulls` that has since cleared does not keep a verified Renovate PR blocked. When True the
+        stored SHAs are narrowed to the still-unattributed subset and the refusal is stored as `verified_main`.
+
+        Only reduces cost: the publish attribution still runs in full on whatever candidate is finally published.
+        Any read error, a missing or over-limit SHA list, or a cleared list drops the refusal (fail closed).
         """
         refused = coord.get("attribution_refused")
         base_tag = baseline.get("tag_name") if baseline else None
         if not isinstance(refused, dict) or not base_tag or refused.get("baseline") != base_tag:
             return False
+        stored = refused.get("unattributed")
+        if not isinstance(stored, list) or not stored:
+            return False        # nothing recorded to re-check (over the limit or an older state): must recheck all
         try:
             data = gh_json("api", f"repos/{self.repo}/compare/{refused.get('candidate')}...{main}")
+            if not (isinstance(data, dict) and data.get("status") in ("ahead", "identical")):
+                return False
+            rows = self.attribution_rows(baseline)
+            still = releases.unattributed_commits(self.repo, self.base_branch, stored, rows, gh_json)
         except (ValueError, ControllerError):
             return False
-        if isinstance(data, dict) and data.get("status") in ("ahead", "identical"):
-            refused["verified_main"] = main
-            return True
-        return False
+        if not still:
+            return False        # every stored SHA is attributed now: the refusal is stale
+        refused["unattributed"] = still
+        refused["verified_main"] = main
+        return True
 
     def coordinate_release(self, state: dict, items: list[dict], ai_allowed: bool):
         """Advance the single coordinator. Every pass re-reads main and the baseline first."""
@@ -2121,7 +2143,10 @@ class ProjectWorker:
             if unattributed:
                 # A definitive unattributed commit is stored for this (baseline, candidate): the next decision is made
                 # with `unattributed_commits: true`, so the AI can choose FEATURE. An unreadable answer is not stored.
-                coord["attribution_refused"] = {"baseline": baseline["tag_name"], "candidate": sha}
+                # The SHAs are kept so a later main move re-checks them (refusal_survives_move). Over the limit,
+                # none are kept, and the refusal does not survive a move.
+                kept = unattributed if len(unattributed) <= ATTRIBUTION_REFUSAL_SHA_LIMIT else []
+                coord["attribution_refused"] = {"baseline": baseline["tag_name"], "candidate": sha, "unattributed": kept}
         if error:
             self.notice("release-publish-gate",
                         f"{coord['type']} release refused at publish for {sha[:12]}: {error}; no tag is pushed",
