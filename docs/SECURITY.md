@@ -65,6 +65,8 @@ A feature release is published only after an approval from the GitHub account th
 
 ## Untrusted input
 
+The release decision call reads Issue, PR and advisory content, so it is isolated: the `autocontroller-decision` agent is tool-less and deny-all, it runs on a private `opencode run --standalone` server, and it reads no project, operator or `OPENCODE_PERMISSION` configuration. It runs in a private `0700` scratch directory and gets no GitHub credentials. Before any decision, the controller checks `opencode debug agents --standalone` and refuses every decision unless the agent is present and its last permission rule is deny. The check fails closed on unparsable output.
+
 Treat Issue, PR, comment, repository and dependency content as untrusted. The review oracle reads PR content, so prompt injection in that content could steer its outcome line. The controller does not detect this. See [ARCHITECTURE.md](ARCHITECTURE.md#review-protocol).
 
 ## What is not verified

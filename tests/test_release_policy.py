@@ -310,6 +310,23 @@ class ReleasePolicyTests(unittest.TestCase):
         got=rp.verified_high_severity(['ghsa-abcd-1234-wxyz','cve-2026-12345'],gh)
         self.assertEqual(got,[{'id':'ghsa-abcd-1234-wxyz','severity':'critical','source':'github-advisory'}])
 
+    def test_unknown_ghsa_is_not_verified_and_does_not_block_the_facts(self):
+        # M2: a GHSA the global database does not know (404) is not verified: skipped, the decision proceeds.
+        def gh(*args):
+            path = args[-1]
+            if path == 'advisories/GHSA-NOPE-0000-AAAA':
+                raise RuntimeError('Command rc=1: HTTP 404 Not Found')
+            if path == 'advisories/GHSA-ABCD-1234-WXYZ':
+                return {'ghsa_id': 'GHSA-ABCD-1234-WXYZ', 'severity': 'high'}
+            raise AssertionError(path)
+        got = rp.verified_high_severity(['ghsa-nope-0000-aaaa', 'ghsa-abcd-1234-wxyz'], gh)
+        self.assertEqual(got, [{'id': 'ghsa-abcd-1234-wxyz', 'severity': 'high', 'source': 'github-advisory'}])
+
+    def test_malformed_advisory_answer_still_fails_closed(self):
+        # A non-object answer for a GHSA is malformed (not a 404): it raises, so the facts stay unavailable.
+        with self.assertRaises(ValueError):
+            rp.verified_high_severity(['ghsa-abcd-1234-wxyz'], lambda *a: None)
+
     def test_advisory_api_failure_raises_so_caller_fails_closed(self):
         def broken(*args):
             raise RuntimeError('HTTP 503')

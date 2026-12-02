@@ -396,6 +396,30 @@ class NonceRecoveryScenario(CoordinatorHarness):
         self.assertNotIn('nonce=0123456789abcdef', body)
         self.assertEqual(self.store.read()['repos'][REPO]['issues'][str(number)]['state'], 'open')
 
+    def test_a_viewer_issue_that_only_quotes_the_marker_is_not_adopted_or_modified(self):
+        # Coordinator discovery: the marker must be the FIRST body line and the title must start with
+        # `Release coordination:`. An issue that quotes the marker elsewhere is someone else's work.
+        quoted = self.store.add_issue(
+            REPO, title='Question about the coordinator marker', body=(
+                'Why does the release bot write <!-- autocontroller-release-coordinator nonce=abcdef -->?'),
+            author=VIEWER, association='OWNER')
+        titled_wrong = self.store.add_issue(
+            REPO, title='Notes', body='<!-- autocontroller-release-coordinator nonce=abcdef -->\nnotes',
+            author=VIEWER, association='OWNER')
+        self.set_baseline()
+        self.set_main(MAIN_A)
+        self.green_run(MAIN_A)
+        self.merged_pr(title='feat: thing', renovate=False)
+        self.ai_replies.extend(['FEATURE', 'v1.3.0'])
+        self.run_release()
+        created = self.coord()['number']
+        self.assertNotIn(created, (quoted, titled_wrong), 'a quoted or mis-titled issue is never adopted')
+        for number, before in ((quoted, 'Why does the release bot'), (titled_wrong, 'notes')):
+            body = self.store.issue(REPO, number)['body']
+            self.assertIn(before, body)
+            self.assertNotIn(f'nonce={self.coord()["nonce"]}', body, 'it is never re-marked')
+        self.assertEqual(self.store.read()['repos'][REPO]['issues'][str(quoted)]['state'], 'open')
+
     def test_two_legitimate_tickets_with_other_nonces_still_fail_closed(self):
         self._ticket('0123456789abcdef0123456789abcdef')
         self._ticket('11111111111111111111111111111111')
@@ -413,15 +437,28 @@ class NonceRecoveryScenario(CoordinatorHarness):
 
 
 class DecisionCallIsToolless(unittest.TestCase):
-    """M4: the release decision call runs with every tool denied and no GitHub credentials, in its own group.
+    """M4/B1/M1: the release decision call runs a controller-owned, tool-less agent on a private server.
 
-    A fake `opencode` executable records what it was run with and optionally starts a child that
-    outlives it. No model, network or real OpenCode is used.
+    A fake `opencode` executable records what it was run with. `debug agents` (the non-AI preflight)
+    prints the listing named by FAKE_AGENTS. `run` records argv/env/cwd and answers NO_RELEASE, or starts
+    a child that outlives it in FAKE_MODE=sleep. No model, network or real OpenCode is used.
     """
 
     FAKE = '''#!/usr/bin/env python3
 import json, os, subprocess, sys, time
-record = {"argv": sys.argv[1:], "cwd": os.getcwd(), "env": dict(os.environ)}
+argv = sys.argv[1:]
+if argv[:2] == ["debug", "agents"]:
+    with open(os.environ["FAKE_AGENTS_RECORD"], "w", encoding="utf-8") as fh:
+        json.dump({"argv": argv, "cwd": os.getcwd(), "env": dict(os.environ)}, fh)
+    if os.environ.get("FAKE_AGENTS_MODE") == "hang":
+        # Like `debug agents --standalone` starting a private server: a child that outlives the leader.
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
+        with open(os.environ["FAKE_AGENTS_RECORD"] + ".child", "w", encoding="utf-8") as fh:
+            fh.write(str(child.pid))
+        time.sleep(600)
+    sys.stdout.write(open(os.environ["FAKE_AGENTS"], encoding="utf-8").read())
+    sys.exit(0)
+record = {"argv": argv, "cwd": os.getcwd(), "env": dict(os.environ)}
 with open(os.environ["FAKE_RECORD"], "w", encoding="utf-8") as fh:
     json.dump(record, fh)
 if os.environ.get("FAKE_MODE") == "sleep":
@@ -432,24 +469,46 @@ if os.environ.get("FAKE_MODE") == "sleep":
 sys.stdout.write("NO_RELEASE\\n")
 '''
 
+    @staticmethod
+    def _listing(*agents) -> str:
+        """Rendering of `opencode debug agents --standalone` (a JSON array, rules in order)."""
+        return json.dumps(list(agents), indent=2)
+
+    @staticmethod
+    def _agent(permissions, agent_id=None) -> dict:
+        return {'id': agent_id or ctl.releases.DECISION_AGENT, 'name': agent_id or ctl.releases.DECISION_AGENT,
+                'mode': 'subagent', 'hidden': False, 'permissions': permissions}
+
+    DENY_ALL = [{'action': '*', 'resource': '*', 'effect': 'allow'}, {'action': '*', 'resource': '*', 'effect': 'deny'}]
+
     def setUp(self):
         tmp = Path(tempfile.mkdtemp(prefix='decision-'))
         self.addCleanup(shutil.rmtree, tmp, True)
         self.tmp = tmp
         self.record = tmp / 'record.json'
+        self.agents_record = tmp / 'agents-record.json'
+        self.agents_out = tmp / 'agents.json'
+        self.agents_out.write_text(self._listing(self._agent(self.DENY_ALL)), encoding='utf-8')
         self.fake = tmp / 'opencode'
         self.fake.write_text(self.FAKE, encoding='utf-8')
         self.fake.chmod(0o755)
         self.cfg = {'name': 'app', 'repo': REPO, 'directory': str(tmp / 'checkout'), 'project_owner': OWNER,
                     'project_number': 7, 'release': {'enabled': True}}
-        self.glob = {'state_dir': str(tmp / 'state'), 'wrapper': str(tmp / 'wrapper'),
+        # The state dir is a private location outside the shared temporary directory, so the
+        # 'not under /tmp' check is real. It is created with a unique name and removed after the test.
+        self.state = Path(tempfile.mkdtemp(prefix='autocontroller-state-', dir=str(Path.home())))
+        self.addCleanup(shutil.rmtree, self.state, True)
+        self.glob = {'state_dir': str(self.state), 'wrapper': str(tmp / 'wrapper'),
                      'opencode': str(self.fake), 'poll_seconds': 300, 'update_repository': 'example-owner/controller',
                      'release_decision_timeout_seconds': 30}
         self.worker = ctl.ProjectWorker(self.cfg, self.glob, threading.Event(), threading.Lock())
         env = {'GH_TOKEN': 'ghp_secret', 'GITHUB_TOKEN': 'ghs_secret', 'GH_ENTERPRISE_TOKEN': 'x',
-               'FAKE_RECORD': str(self.record), 'OPENCODE_SESSION_ID': 'ses_1', 'AUTOCONTROLLER_X': '1',
+               'FAKE_RECORD': str(self.record), 'FAKE_AGENTS': str(self.agents_out),
+               'FAKE_AGENTS_RECORD': str(self.agents_record),
+               'OPENCODE_SESSION_ID': 'ses_1', 'AUTOCONTROLLER_X': '1',
                'AUTONOMY_Y': '2', 'OPENAI_API_KEY': 'provider-key', 'HOME': str(tmp / 'home'),
-               'OPENCODE_PERMISSION': '{"*":"allow"}', 'OPENCODE_CONFIG': str(tmp / 'operator.json')}
+               'OPENCODE_PERMISSION': '{"*":"allow"}', 'OPENCODE_CONFIG': str(tmp / 'operator.json'),
+               'OPENCODE_CONFIG_DIR': str(tmp / 'operator-dir')}
         patcher = mock.patch.dict(os.environ, env)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -474,6 +533,13 @@ sys.stdout.write("NO_RELEASE\\n")
         self.assertEqual(config['agents'][ctl.releases.DECISION_AGENT]['permissions'],
                          [{'action': '*', 'resource': '*', 'effect': 'deny'}])
 
+    def test_the_call_attaches_to_a_private_standalone_server(self):
+        # B1: a shared service does not see the inline agent config; the call must run its own server.
+        self._run()
+        argv = self._record()['argv']
+        self.assertIn('--standalone', argv, 'the call runs a private server so the inline config is visible')
+        self.assertEqual(argv[0], 'run')
+
     def test_github_tokens_are_stripped_and_gh_config_is_an_empty_scratch_dir(self):
         self._run()
         env = self._record()['env']
@@ -493,18 +559,42 @@ sys.stdout.write("NO_RELEASE\\n")
         self.assertEqual(list(gh_dir.iterdir()) if gh_dir.exists() else [], [],
                          'GH_CONFIG_DIR is an empty directory')
 
-    def test_the_call_runs_in_a_fresh_temporary_working_directory(self):
+    def test_project_config_and_claude_code_are_disabled_and_operator_config_dir_is_stripped(self):
+        # M1: a world-writable cwd could inject project config. The call disables it and strips the dirs.
+        self._run()
+        env = self._record()['env']
+        self.assertEqual(env.get('OPENCODE_DISABLE_PROJECT_CONFIG'), '1')
+        self.assertEqual(env.get('OPENCODE_DISABLE_CLAUDE_CODE'), '1')
+        self.assertNotIn('OPENCODE_CONFIG_DIR', env, 'an operator config directory is not read')
+
+    def test_the_call_runs_in_a_private_0700_directory_under_the_state_dir(self):
         self._run()
         cwd = Path(self._record()['cwd'])
-        self.assertNotEqual(cwd, Path(self.cfg['directory']), 'never the controller checkout')
+        # The isolated test HOME may itself live under the system temp dir, so check the parent chain
+        # instead of a path prefix: the cwd is never a direct child of the shared temporary directory.
+        self.assertNotEqual(cwd.parent.resolve(), Path(tempfile.gettempdir()).resolve(),
+                            'the cwd is not in a shared temporary directory')
+        self.assertTrue(str(cwd).startswith(str(self.worker.pdir)), 'the cwd is under the private project state dir')
         self.assertTrue(cwd.name.startswith('autocontroller-ai-'))
+        self.assertFalse(cwd.exists(), 'the scratch directory is removed after the call')
+
+    def test_the_scratch_directory_is_mode_0700(self):
+        seen = {}
+        real = ctl.subprocess.Popen
+
+        def probe(argv, **kwargs):
+            if argv[1:2] == ['run']:
+                seen['mode'] = os.stat(kwargs['cwd']).st_mode & 0o777
+            return real(argv, **kwargs)
+        with mock.patch.object(ctl.subprocess, 'Popen', side_effect=probe):
+            self._run()
+        self.assertEqual(seen['mode'], 0o700)
 
     def test_timeout_kills_the_child_that_outlives_the_decision_call(self):
         with self.assertRaises(ctl.ControllerError):
             self._run(mode='sleep', timeout=1)
         child = int((self.record.parent / 'record.json.child').read_text(encoding='utf-8'))
-        self.assertFalse(Path(f'/proc/{child}').exists() and self._alive(child),
-                         'the child of the decision call is killed with its process group')
+        self.assertFalse(self._alive(child), 'the child of the decision call is killed with its process group')
 
     @staticmethod
     def _alive(pid: int) -> bool:
@@ -513,6 +603,57 @@ sys.stdout.write("NO_RELEASE\\n")
                 return fh.read().split(')')[-1].split()[0] != 'Z'
         except OSError:
             return False
+
+    # --- preflight (M1): debug agents --standalone must show the deny-all agent --------------------------
+
+    def _run_refused(self, listing: str) -> None:
+        self.agents_out.write_text(listing, encoding='utf-8')
+        self.worker.decision_preflight = None   # the cache is per worker process; a fresh worker re-checks
+        with self.assertRaises(ctl.ControllerError):
+            self._run()
+        self.assertFalse(self.record.exists(), 'the decision call is not made when the preflight refuses')
+
+    def test_preflight_present_and_denied_allows_the_decision(self):
+        self.agents_out.write_text(self._listing(self._agent(self.DENY_ALL)), encoding='utf-8')
+        self.assertEqual(self._run().strip(), 'NO_RELEASE')
+        self.assertTrue(self.record.exists())
+        preflight = self._agents_record()
+        self.assertEqual(preflight['argv'], ['debug', 'agents', '--standalone'])
+        self.assertEqual(preflight['env'].get('OPENCODE_DISABLE_PROJECT_CONFIG'), '1')
+        self.assertTrue(str(preflight['cwd']).startswith(str(self.worker.pdir)),
+                        'the preflight runs in the same private directory as the decision call')
+
+    def test_preflight_timeout_kills_the_whole_group_and_refuses_the_decision(self):
+        # A hung `debug agents --standalone` that started a child: the timeout kills the group, not only the
+        # leader, so the child is not orphaned. The decision is refused, not made.
+        self.worker.decision_preflight = None
+        with mock.patch.dict(os.environ, {'FAKE_AGENTS_MODE': 'hang'}), \
+                mock.patch.object(ctl, 'PREFLIGHT_TIMEOUT_SECONDS', 1):
+            with self.assertRaises(ctl.ControllerError):
+                self._run()
+        self.assertFalse(self.record.exists(), 'the decision call is not made when the preflight times out')
+        child = int(Path(str(self.agents_record) + '.child').read_text(encoding='utf-8'))
+        self.assertFalse(self._alive(child), 'the preflight child is killed with its process group')
+
+    def test_preflight_missing_agent_refuses_the_decision(self):
+        self._run_refused(self._listing(self._agent(self.DENY_ALL, agent_id='build')))
+
+    def test_preflight_widened_last_star_allow_refuses_the_decision(self):
+        widened = [{'action': '*', 'resource': '*', 'effect': 'deny'}, {'action': '*', 'resource': '*', 'effect': 'allow'}]
+        self._run_refused(self._listing(self._agent(widened)))
+
+    def test_preflight_unparsable_output_refuses_the_decision(self):
+        self._run_refused('not json at all')
+
+    def test_preflight_is_cached_per_worker_process(self):
+        self._run()
+        self.record.unlink()
+        self._run()
+        self.assertEqual(self._agents_record()['argv'], ['debug', 'agents', '--standalone'])
+        self.assertTrue(self.record.exists(), 'the second decision reuses the cached preflight')
+
+    def _agents_record(self) -> dict:
+        return json.loads(self.agents_record.read_text(encoding='utf-8'))
 
 
 class NoPriorReleaseScenario(CoordinatorHarness):
@@ -578,6 +719,20 @@ class DecisionFactsScenario(CoordinatorHarness):
         self.run_release()
         self.assertIsNone(self.coord().get('type'), 'a non-Renovate row beyond 100 blocks a technical release')
         self.assertIsNone(self.store.tag(REPO, 'v1.2.5'))
+
+    def test_unknown_ghsa_in_a_renovate_body_still_gets_a_decision_and_no_hotfix(self):
+        # M2: an advisory id the global database does not know is not verified. The decision still happens and
+        # the gate refuses HOTFIX (no verified high/critical advisory), instead of blocking releases forever.
+        self.set_baseline(days_ago=20)
+        self.set_main(MAIN_A)
+        self.green_run(MAIN_A)
+        self.merged_pr(title=RENOVATE_TITLE, renovate=True, body='Fixes GHSA-nope-0000-aaaa')
+        self.ai_replies.append('HOTFIX')
+        self.run_release()
+        self.assertEqual(self.ai_count(), 1, 'the decision is made despite the unknown advisory')
+        self.assertEqual(self.state()['decision']['outcome'], 'HOTFIX', 'the model answered HOTFIX')
+        self.assertNotIn('coordinator', self.state(), 'the policy gate refuses HOTFIX: no coordinator is opened')
+        self.assertIsNone(self.store.tag(REPO, 'v1.2.5'), 'no HOTFIX tag: the advisory is not verified')
 
     def test_advisory_lookup_failure_makes_no_decision_and_no_ai_call(self):
         # M: a failed advisory lookup is "facts unavailable": no AI call, no persisted decision.
@@ -765,13 +920,46 @@ class RenovateDecisionScenario(CoordinatorHarness):
         self._baseline_with_renovate(1)
         self.ai_replies.append('NO_RELEASE')
         self.run_release()
+        # A merge always moves main, so the new PR arrives with a new main SHA (the pre-key relies on it).
         self.merged_pr(title=RENOVATE_TITLE, renovate=True)
+        self.set_main(MAIN_B)
+        self.green_run(MAIN_B)
         self.ai_replies.append('NO_RELEASE')
         self.run_release()
         self.assertEqual(self.ai_count(), 2, 'a changed facts key triggers exactly one new decision')
         self.run_release()
         self.run_release()
         self.assertEqual(self.ai_count(), 2)
+
+    def test_unchanged_polls_make_zero_pr_or_search_calls(self):
+        # Cheap pre-key: the same baseline (tag, SHA, publish time) and main reuse the stored facts, so polls
+        # make no merged-PR search and no PR fetch. Only the date-dependent maintenance flag is recomputed.
+        self._baseline_with_renovate(1)
+        self.ai_replies.append('NO_RELEASE')
+        self.run_release()
+        self.assertEqual(self.ai_count(), 1)
+        with mock.patch.object(ctl, 'gh_json', side_effect=ctl.gh_json) as gh, \
+                mock.patch.object(ctl, 'pr_data', side_effect=ctl.pr_data) as pr:
+            for _ in range(3):
+                self.run_release()
+        searches = [c for c in gh.call_args_list if any('search/issues' in str(a) for a in c.args)]
+        self.assertEqual(searches, [], 'unchanged polls do not search merged PRs')
+        self.assertEqual(pr.call_count, 0, 'unchanged polls do not fetch PRs')
+        self.assertEqual(self.ai_count(), 1, 'the cached decision is still used')
+
+    def test_a_new_main_sha_recomputes_the_facts_once(self):
+        self._baseline_with_renovate(1)
+        self.ai_replies.append('NO_RELEASE')
+        self.run_release()
+        self.merged_pr(title=RENOVATE_TITLE, renovate=True)
+        self.set_main(MAIN_B)
+        self.green_run(MAIN_B)
+        self.ai_replies.append('NO_RELEASE')
+        with mock.patch.object(ctl, 'gh_json', side_effect=ctl.gh_json) as gh:
+            self.run_release()
+        searches = [c for c in gh.call_args_list if any('search/issues' in str(a) for a in c.args)]
+        self.assertEqual(len(searches), 1, 'a new main SHA recomputes the unreleased set')
+        self.assertEqual(self.ai_count(), 2, 'the changed facts get exactly one new decision')
 
     def test_threshold_crossing_without_new_commits_triggers_one_decision(self):
         # Two Renovate PRs released 20 days ago: only the day count crosses the threshold.
@@ -837,6 +1025,8 @@ class TechnicalReleaseScenario(CoordinatorHarness):
         self.store.set_project_status(f'{OWNER}/7', number, 'In Progress')
         # Facts change: a non-Renovate PR merges, so the decision is re-evaluated and comes back NO_RELEASE.
         self.merged_pr(title='docs: note', renovate=False)
+        self.set_main(MAIN_B)              # a merge moves main: the facts key changes with it
+        self.green_run(MAIN_B)
         self.ai_replies.append('NO_RELEASE')
         writes_before = len(self.mutations_to(f'issues/{number}'))
         ai_before = self.ai_count()
@@ -848,6 +1038,26 @@ class TechnicalReleaseScenario(CoordinatorHarness):
         self.assertEqual(self.coord().get('number'), number, 'the coordinator is kept, not abandoned')
         self.assertIsNone(self.store.tag(REPO, 'v1.2.5'), 'nothing is published on NO_RELEASE')
 
+    def test_waiting_notice_is_not_repeated_hourly_for_the_same_decision(self):
+        # NO_RELEASE on a waiting technical coordinator is noticed once per decision, not every hour.
+        self._technical_baseline()
+        self.ai_replies.append('MAINTENANCE')
+        self.run_release()
+        number = self.coord()['number']
+        self.merged_pr(title='docs: note', renovate=False)
+        self.set_main(MAIN_B)
+        self.green_run(MAIN_B)
+        self.ai_replies.append('NO_RELEASE')
+        self.run_release()
+        notices_file = self.worker.notices_file
+        state = json.loads(notices_file.read_text(encoding='utf-8'))
+        entry = state[f'release-technical-wait:{number}']
+        entry['at'] = entry['at'] - 2 * 3600              # two hours later, same decision
+        notices_file.write_text(json.dumps(state), encoding='utf-8')
+        with mock.patch.object(ctl.LOG, 'info') as info, mock.patch.object(ctl.LOG, 'warning') as warn:
+            self.run_release()
+        self.assertEqual(info.call_count + warn.call_count, 0, 'the same NO_RELEASE is not repeated after an hour')
+
     def test_maintenance_coordinator_switches_to_hotfix_on_a_verified_critical_renovate(self):
         # M2: a waiting MAINTENANCE coordinator adopts HOTFIX when current facts pass the HOTFIX gate.
         self._technical_baseline()
@@ -856,13 +1066,15 @@ class TechnicalReleaseScenario(CoordinatorHarness):
         self.assertEqual(self.coord().get('type'), 'MAINTENANCE')
         self.store.set_advisory('CVE-2026-5555', 'critical')
         self.merged_pr(title=RENOVATE_TITLE, renovate=True, body='Security fix for CVE-2026-5555')
+        self.set_main(MAIN_B)              # the merge moves main: a new candidate for the HOTFIX
+        self.green_run(MAIN_B)
         self.ai_replies.extend(['HOTFIX'])
         self.run_release()                 # decision HOTFIX: adopted, prepared with the same next patch
         self.assertEqual(self.coord().get('type'), 'HOTFIX', 'the coordinator adopts the verified HOTFIX')
         self.assertEqual(self.coord().get('tag'), 'v1.2.5', 'the switch keeps the next patch tag')
         self.run_release()                 # qualify: technical types skip product qualification
         self.run_release()                 # publish
-        self.assertEqual(self.tag_commit('v1.2.5'), MAIN_A)
+        self.assertEqual(self.tag_commit('v1.2.5'), MAIN_B)
         self.assertEqual(self.ai_count(), 2, 'one decision per facts change, no extra calls')
         self.assertIsNone(self.coord().get('request'), 'a technical switch never requests approval')
 
@@ -1181,6 +1393,46 @@ class PublishIdempotency(CoordinatorHarness):
         self.assertEqual(self.coord()['phase'], 'verify')
         self.assertEqual(self.mutations_to('refs'), [], 'the existing tag is not pushed again')
 
+    def test_crash_after_publish_before_restart_goes_straight_to_verify_for_feature(self):
+        # M4: the tag was pushed at the candidate and the release published, then the process died before the
+        # coordinator was closed. The baseline now names the new tag and main may have moved on. The restart
+        # must verify and finish: no decision call, no second version, no reset.
+        self._to_publish()
+        number = self.coord()['number']
+        self.store._txn(lambda d: d['repos'][REPO]['tags'].__setitem__('v1.3.0', MAIN_A))
+        self.store.set_release(REPO, 'v1.3.0', days_ago=0)
+        self.set_main(MAIN_B)                    # main moved after the candidate was tagged
+        self.green_run(MAIN_B)
+        ai_before = self.ai_count()
+        self.run_release()
+        self.assertEqual(self.ai_count(), ai_before, 'no decision or version call after the publish')
+        self.assertEqual(self.store.issue(REPO, number)['state'], 'closed', 'the coordinator is closed')
+        self.assertEqual(self.state(), {'decision': None}, 'the coordinator state is cleared')
+        self.assertEqual(self.mutations_to('refs'), [], 'the published tag is not pushed again')
+
+    def test_crash_after_publish_before_restart_finishes_a_technical_release_without_ai(self):
+        # The same crash for a MAINTENANCE/HOTFIX coordinator: no refreshed decision, no new patch version.
+        self.set_baseline(days_ago=20)
+        self.set_main(MAIN_A)
+        self.green_run(MAIN_A)
+        for _ in range(3):
+            self.merged_pr(title=RENOVATE_TITLE, renovate=True)
+        self.ai_replies.append('MAINTENANCE')
+        self.run_release()
+        self.assertEqual(self.coord()['type'], 'MAINTENANCE')
+        self.assertEqual(self.coord()['tag'], 'v1.2.5')
+        number = self.coord()['number']
+        self.store._txn(lambda d: d['repos'][REPO]['tags'].__setitem__('v1.2.5', MAIN_A))
+        self.store.set_release(REPO, 'v1.2.5', days_ago=0)
+        self.set_main(MAIN_B)
+        self.green_run(MAIN_B)
+        ai_before = self.ai_count()
+        self.run_release()
+        self.assertEqual(self.ai_count(), ai_before, 'no refreshed decision after the publish')
+        self.assertEqual(self.store.issue(REPO, number)['state'], 'closed')
+        self.assertEqual(self.state(), {'decision': None})
+        self.assertEqual(self.mutations_to('refs'), [], 'the published patch is not pushed again')
+
     def test_tag_pointing_elsewhere_at_publish_is_refused(self):
         self._to_publish()
         self.store._txn(lambda d: d['repos'][REPO]['tags'].__setitem__('v1.3.0', MAIN_B))
@@ -1226,6 +1478,28 @@ class StaleRetryScheduling(CoordinatorHarness):
         number = self.store.add_issue(REPO, title='parked ticket', body='', project=f'{OWNER}/7', status='Done')
         self._retry(f'issue:{number}', parked={'phase': 'code'})
         self.assertTrue(self._open_work(), 'a parked checkpoint is open work')
+
+    def test_blocked_renovate_retry_for_a_superseded_pr_does_not_block(self):
+        # M3: the Renovate PR was merged or closed after it was blocked; the record describes no live work.
+        n = self.merged_pr(title=RENOVATE_TITLE, renovate=True, days_ago=0.2)
+        self._retry(f'renovate:{n}', blocked={'signature': None, 'reason': 'waiting', 'checked_at': time.time()})
+        self.assertFalse(self._open_work(), 'a blocked record for a merged Renovate PR is not held work')
+        self.assertIn(f'renovate:{n}', self.worker.retry_map(), 'the Renovate record is left for its own cycle')
+
+    def test_blocked_issue_closed_as_not_planned_is_pruned_and_does_not_block(self):
+        # A non-terminal Project item would hold release on its own, so the item is Done here: only the
+        # retry record is under test.
+        number = self.store.add_issue(REPO, title='dropped ticket', body='', project=f'{OWNER}/7', status='Done')
+        self.store.set_issue_state(REPO, number, 'closed')
+        self._retry(f'issue:{number}', blocked={'signature': None, 'reason': 'waiting', 'checked_at': time.time()})
+        self.assertFalse(self._open_work(), 'a closed Issue no longer holds release')
+        self.assertNotIn(f'issue:{number}', self.worker.retry_map(), 'the entry for the closed Issue is pruned')
+
+    def test_blocked_open_issue_still_blocks_even_when_its_item_is_done(self):
+        number = self.store.add_issue(REPO, title='open blocked', body='', project=f'{OWNER}/7', status='Done')
+        self._retry(f'issue:{number}', blocked={'signature': None, 'reason': 'waiting', 'checked_at': time.time()})
+        self.assertTrue(self._open_work(), 'an open Issue with a blocked record still holds release')
+        self.assertIn(f'issue:{number}', self.worker.retry_map(), 'an open blocked record is not pruned')
 
     def test_the_hold_reason_is_noticed_once_and_names_the_work(self):
         number = self.store.add_issue(REPO, title='queued', body='', project=f'{OWNER}/7', status='Backlog')

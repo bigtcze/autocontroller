@@ -8,6 +8,7 @@ Python 3.11+ and the GitHub/OpenCode CLIs are the only runtime dependencies.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import fcntl
 import hashlib
 import json
@@ -16,6 +17,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -149,6 +151,8 @@ BLOCKED_LINE = re.compile(r"^AUTOCONTROLLER_BLOCKED: (\S.{0,299})$", re.M)
 BLOCKED_RECHECK_SECONDS = 86400
 # The decision prompt carries at most this many unreleased rows; counts and the gate use every row.
 RELEASE_FACTS_ROW_LIMIT = 100
+# `opencode debug agents --standalone` starts a private server; bounded, and killed with its whole process group.
+PREFLIGHT_TIMEOUT_SECONDS = 120
 
 
 def blocked_reason(output: str) -> str | None:
@@ -743,6 +747,7 @@ class ProjectWorker:
         self.notices_file=self.pdir/"notices.json"
         self.unsafe_file=self.pdir/"unsafe-group.json"
         self.release_state=self.pdir/"release.json"
+        self.facts_file=self.pdir/"release-facts.json"
         self.selector_skip=self.pdir/"selector-idle.json"
         self.project=GitHubProject(self.repo,str(cfg["project_owner"]),int(cfg["project_number"]))
         self.wrapper=str(Path(global_cfg["wrapper"]).expanduser())
@@ -1410,16 +1415,37 @@ class ProjectWorker:
         if any(not isinstance(p, dict) for p in prs):
             reasons.append("an open pull request could not be read")
         reasons += [f"renovate PR #{n} is open" for n in sorted(open_renovate)]
+        cycle_refs = self._cycle_references()
         for key, entry in retries.items():
             kind, _, raw = str(key).partition(":")
             held = isinstance(entry, dict) and bool(entry.get("parked") or entry.get("blocked"))
             if kind == "selection" and raw == "0":
                 reasons.append("selection is retrying")
-            elif kind == "issue" and (held or self._issue_open(raw, items)):
-                reasons.append(f"{key} is {'blocked or parked' if held else 'retrying'}")
-            elif kind == "renovate" and (held or raw.isdigit() and int(raw) in open_renovate):
-                reasons.append(f"{key} is {'blocked or parked' if held else 'retrying'}")
+            elif kind == "issue" and held:
+                # A blocked/parked Issue still holds release while it is open. A closed one (for example closed as
+                # not planned) describes no work: its entry is pruned, with one issue_state read.
+                if raw.isdigit() and issue_state(self.repo, int(raw)) == "closed":
+                    self.clear_retry(key)
+                    continue
+                reasons.append(f"{key} is blocked or parked")
+            elif kind == "issue" and self._issue_open(raw, items):
+                reasons.append(f"{key} is retrying")
+            elif kind == "renovate" and held:
+                # A held Renovate record blocks only while its PR is open or a cycle checkpoint still names it.
+                if raw.isdigit() and (int(raw) in open_renovate or int(raw) in cycle_refs):
+                    reasons.append(f"{key} is blocked or parked")
+            elif kind == "renovate" and raw.isdigit() and int(raw) in open_renovate:
+                reasons.append(f"{key} is retrying")
         return reasons
+
+    def _cycle_references(self) -> set[int]:
+        """Numbers of Renovate PRs that the persisted cycle checkpoint is working on."""
+        checkpoint = json_read(self.cycle_state, None)
+        if isinstance(checkpoint, dict) and checkpoint.get("kind") == "renovate":
+            number = checkpoint.get("number")
+            if isinstance(number, int) and not isinstance(number, bool):
+                return {number}
+        return set()
 
     def _issue_open(self, raw: str, items: list[dict]) -> bool:
         """An issue retry counts while its Project item is not terminal (a missing item is not work).
@@ -1438,6 +1464,17 @@ class ProjectWorker:
         PRs (the gate needs every row to judge Renovate-only scope) yields no facts at all.
         """
         tag = baseline.get("tag_name") if baseline else None
+        # Cheap pre-key: the GitHub-derived facts depend only on (baseline, its SHA, publish time, main). When those
+        # are unchanged, reuse them; only the date-dependent maintenance flag is recomputed below.
+        pre_key = {"baseline": tag, "baseline_sha": baseline_sha, "main": main,
+                   "published_at": baseline.get("published_at") if baseline else None}
+        cached = self.load_facts_snapshot()
+        # An advisory verdict changes without any commit (the GitHub database is not part of the pre-key), so
+        # a snapshot that names advisories is never reused: its verdict is looked up again.
+        cached_facts = cached.get("facts") if isinstance(cached.get("facts"), dict) else {}
+        names_advisories = bool(cached_facts.get("security"))
+        if cached and cached.get("pre_key") == pre_key and not names_advisories:
+            return self.with_maintenance_flag(dict(cached_facts), baseline)
         try:
             prs = releases.unreleased_prs(self.repo, self.base_branch,
                                           baseline.get("published_at") if baseline else None,
@@ -1459,17 +1496,31 @@ class ProjectWorker:
         rows = [{"n": int(p["number"]), "title": str(p.get("title") or "")[:200],
                  "renovate": releases.renovate_pr(p, self.repo)} for p in prs]
         renovate_count = sum(1 for row in rows if row["renovate"])
+        facts = {"baseline": tag, "baseline_sha": baseline_sha, "main": main,
+                 "commits_ahead": ahead, "unreleased": rows[:RELEASE_FACTS_ROW_LIMIT],
+                 "unreleased_total": len(rows), "non_renovate_total": len(rows) - renovate_count,
+                 "renovate_count": renovate_count, "maintenance_eligible": False,
+                 # Always False by design: one coordinator slot, and a pending FEATURE coordinator absorbs new scope by requalification, never by a second release.
+                 "unfinished_work": 0, "pending_feature": False,
+                 "security": advisories}
+        self.save_facts_snapshot({"pre_key": pre_key, "facts": dict(facts)})
+        return self.with_maintenance_flag(facts, baseline)
+
+    def with_maintenance_flag(self, facts: dict, baseline: dict | None) -> dict:
+        """Set `maintenance_eligible` from the stored Renovate count and the current date (not cached)."""
         days = int(self.release_cfg.get("maintenance_days", 14))
         minimum = int(self.release_cfg.get("maintenance_min_renovate_prs", 3))
-        maintenance_eligible = bool(baseline) and releases.released_since(baseline, datetime.now(timezone.utc)) >= days \
-            and renovate_count >= minimum
-        return {"baseline": tag, "baseline_sha": baseline_sha, "main": main,
-                "commits_ahead": ahead, "unreleased": rows[:RELEASE_FACTS_ROW_LIMIT],
-                "unreleased_total": len(rows), "non_renovate_total": len(rows) - renovate_count,
-                "renovate_count": renovate_count, "maintenance_eligible": maintenance_eligible,
-                # Always False by design: one coordinator slot, and a pending FEATURE coordinator absorbs new scope by requalification, never by a second release.
-                "unfinished_work": 0, "pending_feature": False,
-                "security": advisories}
+        facts["maintenance_eligible"] = bool(baseline) \
+            and releases.released_since(baseline, datetime.now(timezone.utc)) >= days \
+            and int(facts.get("renovate_count", 0)) >= minimum
+        return facts
+
+    def load_facts_snapshot(self) -> dict:
+        state = json_read(self.facts_file, {}) or {}
+        return state if isinstance(state, dict) else {}
+
+    def save_facts_snapshot(self, snapshot: dict):
+        json_atomic(self.facts_file, snapshot)
 
     def release_step(self, items: list[dict], ai_allowed: bool = True):
         """Release coordination. Never runs while a task checkpoint exists (caller guarantees).
@@ -1548,8 +1599,20 @@ class ProjectWorker:
             lines += ["", "Release notes preview:", "", notes]
         return "\n".join(lines)
 
+    COORDINATOR_TITLE_PREFIX = "Release coordination:"
+
+    def is_coordinator_ticket(self, row: dict) -> bool:
+        """A coordinator is an open Issue whose FIRST body line is the marker and whose title starts with the prefix.
+
+        A marker quoted anywhere else (or in an issue with another title) is someone else's work.
+        """
+        body = str(row.get("body") or "")
+        first_line = body.split("\n", 1)[0].rstrip("\r")
+        return (first_line.startswith(self.COORDINATOR_MARKER)
+                and str(row.get("title") or "").startswith(self.COORDINATOR_TITLE_PREFIX))
+
     def discover_coordinators(self, viewer: dict) -> list[dict]:
-        """Open Issues created by the verified viewer whose body starts with the coordinator marker."""
+        """Open Issues created by the verified viewer that are coordinator tickets (see is_coordinator_ticket)."""
         rows = gh_api_pages(f"repos/{self.repo}/issues?state=open&creator={viewer['login']}&per_page=100")
         found = []
         for row in rows:
@@ -1558,7 +1621,7 @@ class ProjectWorker:
             user = row.get("user") if isinstance(row.get("user"), dict) else {}
             if user.get("id") != viewer["id"] or isinstance(user.get("id"), bool):
                 continue
-            if self.COORDINATOR_MARKER in str(row.get("body") or ""):
+            if self.is_coordinator_ticket(row):
                 found.append(row)
         return found
 
@@ -1636,6 +1699,12 @@ class ProjectWorker:
         main = self.base_head()
         baseline = self.release_latest()
         base_tag = baseline["tag_name"] if baseline else None
+        # M4: a crash after the tag was pushed and the release published leaves a coordinator whose tag is
+        # already the baseline. Finish it straight away: no reset, no refreshed decision, no second version.
+        tag, candidate = coord.get("tag"), coord.get("candidate")
+        if tag and candidate and base_tag == tag and tag_target(self.repo, tag) == candidate:
+            self.release_verify(state, viewer, baseline, main, ai_allowed)
+            return
         if base_tag != coord.get("baseline") and base_tag != coord.get("tag"):
             coord["baseline"] = base_tag
             self.reset_coordinator(coord, phase="prepare", candidate=main)
@@ -1674,9 +1743,11 @@ class ProjectWorker:
             self.reset_coordinator(coord, phase="prepare")
             return True
         if outcome == "NO_RELEASE":
+            # Keyed on the decision, with a long period: each distinct decision is noticed once, not hourly.
             self.notice(f"release-technical-wait:{coord['number']}",
-                        f"{coord['type']} coordinator #{coord['number']} waits: current decision is NO_RELEASE",
-                        warning=False)
+                        f"{coord['type']} coordinator #{coord['number']} waits: current decision is NO_RELEASE "
+                        f"(facts {releases.facts_key(facts)[:12]})",
+                        warning=False, period=7 * 24 * 3600)
             return False
         error = releases.gate_decision(outcome, facts)
         if error:
@@ -2017,17 +2088,20 @@ class ProjectWorker:
         # The agent is controller-owned and tool-less (see release_policy.DECISION_AGENT_CONFIG). The call
         # cannot be pointed at a tool-bearing agent by configuration.
         timeout=int(self.global_cfg.get("release_decision_timeout_seconds",300))
-        argv=[self.openc,"run","--archived","--agent",releases.DECISION_AGENT]
+        # --standalone: a private server is started as a child of this call, so its inline agent config is
+        # visible and the process-group kill also stops the server. A shared service would not see it.
+        argv=[self.openc,"run","--standalone","--archived","--agent",releases.DECISION_AGENT]
         model=self.global_cfg.get("release_decision_model")
         if model:
             argv+=["--model",str(model)]
         argv+=["--title",f"{self.name} {title}",prompt]
-        with tempfile.TemporaryDirectory(prefix="autocontroller-ai-") as scratch:
-            gh_config=Path(scratch)/"gh-config"
+        with self.decision_scratch() as scratch:
+            gh_config=scratch/"gh-config"
             gh_config.mkdir()
             env=releases.decision_environment(dict(os.environ),str(gh_config))
+            self.ensure_decision_agent_preflight(scratch)
             # Own process group, so a timeout kills the call and everything it started.
-            proc=subprocess.Popen(argv,cwd=scratch,env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
+            proc=subprocess.Popen(argv,cwd=str(scratch),env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
                                   text=True,start_new_session=True)
             try:
                 out,err=proc.communicate(timeout=timeout)
@@ -2041,6 +2115,53 @@ class ProjectWorker:
                 raise ControllerError("release decision call hit shared quota")
             raise ControllerError(f"release decision call failed rc={proc.returncode}")
         return out or ""
+
+    @contextlib.contextmanager
+    def decision_scratch(self):
+        """A private 0700 scratch directory under the controller's project state, removed after the call.
+
+        Never a shared temporary directory: OpenCode reads project configuration from its working directory.
+        """
+        root=self.pdir/"decision-scratch"
+        root.mkdir(parents=True,exist_ok=True)
+        os.chmod(root,0o700)
+        scratch=Path(tempfile.mkdtemp(prefix="autocontroller-ai-",dir=str(root)))
+        os.chmod(scratch,0o700)
+        try:
+            yield scratch
+        finally:
+            shutil.rmtree(scratch,ignore_errors=True)
+
+    def ensure_decision_agent_preflight(self, scratch: Path) -> None:
+        """Once per worker process: the controller-owned agent must be present and deny-all (non-AI check).
+
+        A refusal raises ControllerError, which backs off `release:0` like any other decision failure.
+        The result is cached on the worker; a worker restart re-checks.
+        """
+        if getattr(self,"decision_preflight",None) is True:
+            return
+        env=releases.decision_environment(dict(os.environ),str(scratch/"gh-config"))
+        (scratch/"gh-config").mkdir(exist_ok=True)
+        # Own process group, as for the decision call: a timeout kills the server child too, not only the leader.
+        try:
+            proc=subprocess.Popen([self.openc,"debug","agents","--standalone"],cwd=str(scratch),env=env,
+                                  stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,start_new_session=True)
+        except OSError as exc:
+            reason=f"agent listing failed: {exc}"
+        else:
+            try:
+                out,_=proc.communicate(timeout=PREFLIGHT_TIMEOUT_SECONDS)
+            except subprocess.TimeoutExpired:
+                self._kill_decision_group(proc)
+                reason=f"agent listing timed out after {PREFLIGHT_TIMEOUT_SECONDS}s"
+            else:
+                reason=None if proc.returncode==0 else f"agent listing rc={proc.returncode}"
+                if reason is None:
+                    reason=releases.decision_agent_preflight(out or "")
+        if reason is not None:
+            self.notice("release-decision-preflight",f"release decisions refused: {reason}")
+            raise ControllerError(f"release decision preflight refused: {reason}")
+        self.decision_preflight=True
 
     @staticmethod
     def _kill_decision_group(proc: subprocess.Popen) -> None:

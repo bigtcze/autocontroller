@@ -253,12 +253,25 @@ def security_advisory_ids(text: str) -> list[str]:
     return sorted(set(GHSA_ID.findall(lowered)) | set(CVE_ID.findall(lowered)))
 
 
+_NOT_FOUND = re.compile(r'HTTP 404|404 Not Found|Not Found \(HTTP 404\)', re.I)
+
+
 def verified_high_severity(ids: list[str], gh_json: Callable) -> list[dict]:
-    """High/critical rows from the GitHub global advisory database. API errors raise: callers fail closed."""
+    """High/critical rows from the GitHub global advisory database.
+
+    A GHSA the database does not know (HTTP 404) is not verified: it is skipped, so it neither qualifies a
+    HOTFIX nor blocks the release decision. Transport failures, 5xx and malformed answers still raise, and
+    callers treat them as unavailable facts (fail closed).
+    """
     out = []
     for ident in ids:
         if GHSA_ID.fullmatch(ident):
-            data = gh_json('api', f'advisories/{ident.upper()}')
+            try:
+                data = gh_json('api', f'advisories/{ident.upper()}')
+            except Exception as exc:  # the caller's gh wrapper raises; only a clean 404 is "not verified"
+                if _NOT_FOUND.search(str(exc)):
+                    continue
+                raise
             rows, key = ([data] if isinstance(data, dict) else None), 'ghsa_id'
         elif CVE_ID.fullmatch(ident):
             data = gh_json('api', f'advisories?cve_id={ident.upper()}')
@@ -289,16 +302,48 @@ GITHUB_CREDENTIAL_ENV = ('GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GIT
 
 
 def decision_environment(environ: dict, scratch_gh_config: str) -> dict:
-    """The environment for a tool-less decision call: controller/GitHub credentials removed, gh config scratch."""
-    # OPENCODE_PERMISSION and OPENCODE_CONFIG are operator overrides: either could widen the decision agent,
-    # so they are removed. Only the controller's inline config is set below.
+    """The environment for a tool-less decision call: controller/GitHub credentials removed, gh config scratch.
+
+    Operator and project configuration is not read: OPENCODE_CONFIG, OPENCODE_CONFIG_DIR and
+    OPENCODE_PERMISSION could widen the decision agent, and the project config is disabled below.
+    Only the controller's inline config is set.
+    """
     env = {k: v for k, v in environ.items()
            if not k.startswith(('AUTONOMY_', 'AUTOCONTROLLER_')) and k != 'OPENCODE_SESSION_ID'
            and k not in GITHUB_CREDENTIAL_ENV
-           and k not in ('GH_CONFIG_DIR', 'OPENCODE_CONFIG_CONTENT', 'OPENCODE_CONFIG', 'OPENCODE_PERMISSION')}
+           and k not in ('GH_CONFIG_DIR', 'OPENCODE_CONFIG_CONTENT', 'OPENCODE_CONFIG', 'OPENCODE_CONFIG_DIR',
+                         'OPENCODE_PERMISSION')}
     env['GH_CONFIG_DIR'] = scratch_gh_config
     env['OPENCODE_CONFIG_CONTENT'] = json.dumps(DECISION_AGENT_CONFIG, sort_keys=True)
+    env['OPENCODE_DISABLE_PROJECT_CONFIG'] = '1'
+    env['OPENCODE_DISABLE_CLAUDE_CODE'] = '1'
     return env
+
+
+def decision_agent_preflight(listing: str) -> str | None:
+    """Parse `opencode debug agents --standalone` (a JSON array) and return a refusal reason, or None.
+
+    Strict: the output must be a JSON array of objects; the controller-owned agent must be present and its
+    last rule for permission `*` must be a deny. Anything else fails closed.
+    """
+    try:
+        agents = json.loads(listing)
+    except (TypeError, ValueError):
+        return 'agent listing is not JSON'
+    if not isinstance(agents, list):
+        return 'agent listing is not a JSON array'
+    found = [a for a in agents if isinstance(a, dict) and a.get('id') == DECISION_AGENT]
+    if len(found) != 1:
+        return f'{DECISION_AGENT} is missing or ambiguous in the agent listing'
+    rules = found[0].get('permissions')
+    if not isinstance(rules, list):
+        return 'decision agent permissions are not a list'
+    star = [r for r in rules if isinstance(r, dict) and r.get('action') == '*' and r.get('resource') == '*']
+    if not star or not isinstance(star[-1].get('effect'), str):
+        return 'decision agent has no deny rule for every permission'
+    if star[-1]['effect'] != 'deny':
+        return 'decision agent last rule for every permission is not deny'
+    return None
 
 
 def facts_key(facts: dict) -> str:
