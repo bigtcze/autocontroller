@@ -2595,6 +2595,8 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
         repairs = self._repairs()
         self.assertEqual(len(repairs), 1)
         self.assertIn('AUTOCONTROLLER_BLOCKED: release workflow disabled in repository settings', repairs[0]['body'])
+        self.assertIn('closes this Issue', repairs[0]['body'],
+                      'the owner is told how to release the hold after re-enabling')
         self.assertNotIn('disabled_manually', repairs[0]['body'], 'the body uses a stable reason, not GitHub text')
 
     def test_disabled_workflow_admits_one_repair(self):

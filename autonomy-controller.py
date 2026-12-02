@@ -2452,7 +2452,8 @@ class ProjectWorker:
             if reason=="disabled":
                 detail=(f"The native release workflow `.github/workflows/{wf}` is disabled. This is fixed by the "
                         f"repository owner re-enabling it in the repository's Actions settings, not by a pull request. "
-                        f"Do not retry; end your final message with exactly this line:\n"
+                        f"After re-enabling it, the owner closes this Issue and sets its Project item to Done to release "
+                        f"the hold. Do not retry; end your final message with exactly this line:\n"
                         f"AUTOCONTROLLER_BLOCKED: release workflow disabled in repository settings")
             else:
                 detail=(f"The configured native release workflow `.github/workflows/{wf}` is not ready ({reason}).\n\n"
