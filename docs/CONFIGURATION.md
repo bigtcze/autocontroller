@@ -59,7 +59,7 @@ These live under `projects[].release`.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `enabled` | `true` (if absent) | Release automation for this project. Only an explicit `false` opts out, and a non-boolean value is refused at startup. Onboarding writes `true`. |
-| `workflow` | `release.yml` | Tag-triggered release workflow file under `.github/workflows/`. Before a release is due, the controller checks that it is active, present on the default branch and triggered by a tag push. A definitive failure opens one `release-blocker` repair Issue and holds the release; an unreadable GitHub answer only waits. |
+| `workflow` | `release.yml` | Tag-triggered release workflow file under `.github/workflows/`. When a release is due, before any coordinator, approval request or tag, the controller checks that the workflow is active, present at the candidate commit and has a `push` trigger. This is a conservative text heuristic: it does not parse YAML or verify the tag filter. A definitive failure opens one `release-blocker` repair Issue and holds the release; an unreadable GitHub answer only waits. A disabled workflow must be re-enabled by the owner in the repository's Actions settings. |
 | `strategy` | `tag_workflow` | The only supported value. |
 | `target_version` | unset | Optional `vX.Y.Z`. A feature release uses it when it is the next minor or major of the baseline. Otherwise the controller proposes the version. Invalid values stop startup. |
 | `maintenance_days` | `14` | Days since the baseline release after which a maintenance release may be due (1–1000). Onboarding writes `14`. |

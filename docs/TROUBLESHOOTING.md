@@ -95,7 +95,7 @@ Repositories that cannot use branch protection or rulesets cannot be onboarded u
 - Main CI must be green on the candidate commit before publication.
 - A missing `release-blocker` label blocks a release. If the label was never created (for example, a repository enrolled before onboarding created it), create it by hand.
 - A failed product-qualification run for a candidate is not re-dispatched. The controller opens one `release-blocker` repair Issue and waits for a new commit on `main`.
-- A release workflow that is missing, disabled or not triggered by a tag push holds the release before any tag or approval request. The controller opens one `release-blocker` repair Issue (titled "Release workflow needs repair"). Fix or re-enable `.github/workflows/<release.workflow>`; the same coordinator resumes after main moves. A notice that readiness is `unknown` is transient and never opens an Issue.
+- When a release is due, a release workflow that is missing, disabled or has no `push` trigger holds the release before any coordinator, approval request or tag. The controller opens one `release-blocker` repair Issue (titled "Release workflow needs repair"). A missing or incompatible workflow is fixed by a pull request that restores `.github/workflows/<release.workflow>`. A disabled workflow must be re-enabled by the owner in the repository's Actions settings, because a pull request cannot fix it. An existing coordinator resumes after the repair merges and main moves; otherwise the next due release starts normally. A notice that readiness is `unknown` is transient and never opens an Issue.
 
 ## Installed on an unsupported system
 

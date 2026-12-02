@@ -1878,7 +1878,8 @@ class ProjectWorker:
                    "verify": self.release_verify}.get(coord["phase"])
         if handler is None:
             raise ControllerError(f"unknown release coordinator phase {coord['phase']!r}")
-        if coord["phase"] != "verify" and not self.release_workflow_gate(viewer, main):
+        # Publish is gated inside release_publish, after its crash-recovery check (tag already ours -> verify).
+        if coord["phase"] in ("prepare", "qualify", "approval") and not self.release_workflow_gate(viewer, main):
             return
         handler(state, viewer, baseline, main, ai_allowed)
 
@@ -2397,26 +2398,28 @@ class ProjectWorker:
         """
         wf=str(self.release_cfg.get("workflow","release.yml"))
         if not re.fullmatch(r"[A-Za-z0-9_.-]+\.ya?ml",wf):
-            return "broken", "invalid release.workflow filename"
+            # Config error, caught by validate_config too: never a repository problem, so no repair Issue.
+            raise ControllerError("Invalid release.workflow filename")
         try:
             data=gh_json("api",f"repos/{self.repo}/actions/workflows/{wf}")
         except ControllerError as exc:
             if _is_gone(exc) and self.repo_readable():
                 return "broken", f"workflow {wf} is missing on the default branch"
-            return "unknown", f"workflow {wf} unreadable ({exc})"
+            return "unknown", f"workflow {wf} unreadable"
         if not isinstance(data,dict):
-            return "unknown", f"workflow {wf} answer is malformed"
+            return "unknown", f"workflow {wf} answer malformed"
         state=data.get("state")
         if not isinstance(state,str):
-            return "unknown", f"workflow {wf} answer has no string state"
+            return "unknown", f"workflow {wf} answer malformed"
         if state!="active":
-            return "broken", f"workflow {wf} is disabled ({state})"
+            # A stable key, not the raw state text: the repair Issue body is controller-authored.
+            return "broken", "disabled"
         try:
             content=gh_json("api",f"repos/{self.repo}/contents/.github/workflows/{wf}?ref={main}")
         except ControllerError as exc:
             if _is_gone(exc) and self.repo_readable():
                 return "broken", f"workflow file {wf} is missing at {main[:12]}"
-            return "unknown", f"workflow file {wf} unreadable ({exc})"
+            return "unknown", f"workflow {wf} unreadable"
         text=None
         if isinstance(content,dict) and content.get("encoding")=="base64" and isinstance(content.get("content"),str):
             try:
@@ -2424,7 +2427,7 @@ class ProjectWorker:
             except (ValueError,UnicodeDecodeError):
                 text=None
         if text is None:
-            return "unknown", f"workflow file {wf} answer is malformed"
+            return "unknown", f"workflow {wf} answer malformed"
         if not re.search(r"\bpush\b",text):
             return "broken", f"workflow {wf} is incompatible: not triggered by tag push"
         return "ready", ""
@@ -2446,10 +2449,16 @@ class ProjectWorker:
         if matches:
             number=int(matches[0]["number"])
         else:
-            body=(f"{marker}\nRelease is paused: the configured native release workflow `.github/workflows/{wf}` "
-                  f"is not ready ({reason}).\n\nRequired: create or reconcile a native stable SemVer tag-triggered "
-                  f"release workflow per the Golden Standard, or re-enable it. Preserve every existing release contract. "
-                  f"This Issue does not authorise publication or tags.")
+            if reason=="disabled":
+                detail=(f"The native release workflow `.github/workflows/{wf}` is disabled. This is fixed by the "
+                        f"repository owner re-enabling it in the repository's Actions settings, not by a pull request. "
+                        f"Do not retry; end your final message with exactly this line:\n"
+                        f"AUTOCONTROLLER_BLOCKED: release workflow disabled in repository settings")
+            else:
+                detail=(f"The configured native release workflow `.github/workflows/{wf}` is not ready ({reason}).\n\n"
+                        f"Required: create or reconcile a native stable SemVer tag-triggered release workflow per the "
+                        f"Golden Standard. Preserve every existing release contract.")
+            body=f"{marker}\nRelease is paused. {detail}\n\nThis Issue does not authorise publication or tags."
             created=gh_json("api","--method","POST",f"repos/{self.repo}/issues",
                             "-f","title=Release workflow needs repair",
                             "-f",f"body={body}",
@@ -2470,7 +2479,8 @@ class ProjectWorker:
         if state=="broken":
             self.ensure_workflow_repair_issue(viewer,reason)
             return False
-        self.notice("release-workflow-read",f"release workflow readiness unknown; release waits ({reason})")
+        # Stable message (dedupe works): the reason is a fixed class, never raw GitHub error text.
+        self.notice("release-workflow-read",f"release workflow readiness unknown ({reason}); release waits")
         return False
 
     def related_pr(self, kind: str, number: int, checkpoint: dict) -> dict | None:

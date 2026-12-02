@@ -1908,6 +1908,31 @@ class PublishIdempotency(CoordinatorHarness):
         self.run_release()
         self.assertEqual(self.coord()['phase'], 'publish')
 
+    def test_workflow_breaking_during_publish_pushes_no_tag_and_admits_one_repair(self):
+        # Approved, all gates green, phase publish: the native workflow is then removed. No tag may be pushed.
+        self._to_publish()
+        self.store.set_workflow(REPO, 'release.yml', removed=True)
+        for _ in range(2):
+            self.run_release()
+        self.assertIsNone(self.store.tag(REPO, 'v1.3.0'), 'no tag while the native workflow is broken')
+        self.assertEqual(self.mutations_to('refs'), [], 'no tag ref may be created')
+        self.assertEqual(self.coord()['phase'], 'publish', 'the coordinator holds in publish')
+        repairs = [i for i in self.store.read()['repos'][REPO]['issues'].values()
+                   if 'autocontroller-release-workflow' in i['body']]
+        self.assertEqual(len(repairs), 1, 'exactly one repair Issue')
+
+    def test_tag_pushed_before_a_crash_reaches_verify_even_if_the_workflow_later_breaks(self):
+        # The tag was pushed at the candidate; the process died before verify was saved. The workflow is then
+        # removed. Publish's crash-recovery check runs before the gate, so the coordinator moves to verify.
+        self._to_publish()
+        self.store._txn(lambda d: d['repos'][REPO]['tags'].__setitem__('v1.3.0', MAIN_A))
+        self.store.set_workflow(REPO, 'release.yml', removed=True)
+        self.run_release()
+        self.assertEqual(self.coord()['phase'], 'verify', 'an already-pushed tag moves to verify without the gate')
+        repairs = [i for i in self.store.read()['repos'][REPO]['issues'].values()
+                   if 'autocontroller-release-workflow' in i['body']]
+        self.assertEqual(repairs, [], 'no repair Issue for a tag that already exists')
+
     def test_crash_after_push_before_verify_recognises_the_existing_tag(self):
         self._to_publish()
         # The push succeeded, then the process died before the phase was persisted.
@@ -2555,6 +2580,22 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
             self.run_release()
         self.run_release()
         self.assertEqual(len(self._repairs()), 1, 'the retry adopts the Issue by marker, not a second POST')
+
+    def test_invalid_release_workflow_filename_is_a_config_error_with_no_repair_issue(self):
+        self._due_feature()
+        self.worker.release_cfg['workflow'] = '../evil.yml'
+        with self.assertRaises(ctl.ControllerError):
+            self.run_release()
+        self.assertEqual(self._repairs(), [], 'a config error never opens a repository repair Issue')
+
+    def test_disabled_workflow_repair_body_carries_the_blocked_line_and_no_untrusted_text(self):
+        self._due_feature()
+        self.store.set_workflow(REPO, 'release.yml', state='disabled_manually')
+        self.run_release()
+        repairs = self._repairs()
+        self.assertEqual(len(repairs), 1)
+        self.assertIn('AUTOCONTROLLER_BLOCKED: release workflow disabled in repository settings', repairs[0]['body'])
+        self.assertNotIn('disabled_manually', repairs[0]['body'], 'the body uses a stable reason, not GitHub text')
 
     def test_disabled_workflow_admits_one_repair(self):
         self._due_feature()
