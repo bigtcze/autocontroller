@@ -62,6 +62,9 @@ This file is the release contract. The implemented flow is described in
 - Controller: blocks tag creation while `release-blocker` Issues are open (label
   from `release.blocker_label`). AutoController's own release must use the
   canonical `release-blocker` label.
+- Controller coordination: while engineering work is open, the coordinator holds
+  every phase except verify. Once the tag is pushed, verify runs without waiting
+  for that work and makes no AI call.
 - Label existence, for all three gates (controller pre-tag,
   `release_artifacts.py qualify`, and the `publish` recheck): GitHub lists no
   Issues for a missing label, so a missing blocker label or an unreadable label

@@ -349,7 +349,8 @@ class ApprovalEdgeCases(CoordinatorHarness):
         retry entry is present; approval polling must still make no AI call. In one_iteration a blocked
         Issue holds release_step entirely (see open_work), so this test does not cover that path."""
         c = self._request_phase()
-        # An ordinary Issue is parked as blocked. It must not stop the coordinator's zero-AI polling.
+        # An ordinary Issue is parked as blocked. Calling release_step directly bypasses the one_iteration
+        # open-work gate, so this checks only that approval polling itself makes no AI call and keeps its request.
         ctl.json_atomic(self.worker.retries_file,
                         {'issue:12': {'failures': 1, 'until': 9e12, 'reason': 'blocked: x',
                                       'blocked': {'signature': 's', 'reason': 'x', 'checked_at': 0}}})
@@ -669,6 +670,17 @@ sys.stdout.write("NO_RELEASE\\n")
         self.assertFalse(self.record.exists(), 'the decision call is not made when the preflight times out')
         child = int(Path(str(self.agents_record) + '.child').read_text(encoding='utf-8'))
         self.assertFalse(self._alive(child), 'the preflight child is killed with its process group')
+
+    def test_preflight_subagent_mode_refuses_the_decision(self):
+        # The call runs the agent with `--agent`, so a listing that calls it a subagent is refused.
+        agent = self._agent(self.DENY_ALL)
+        agent['mode'] = 'subagent'
+        self._run_refused(self._listing(agent))
+
+    def test_preflight_missing_mode_refuses_the_decision(self):
+        agent = self._agent(self.DENY_ALL)
+        del agent['mode']
+        self._run_refused(self._listing(agent))
 
     def test_preflight_missing_agent_refuses_the_decision(self):
         self._run_refused(self._listing(self._agent(self.DENY_ALL, agent_id='build')))
@@ -2363,6 +2375,43 @@ class ReleaseVerifyAndBlockerLabelScenario(CoordinatorHarness):
         self.assertEqual(self.store.project_status(PROJECT, number), 'Done')
         self.assertEqual(self.state(), {'decision': None})
         self.assertEqual(self.store.project_status(PROJECT, unrelated), 'In Progress', 'unrelated work is untouched')
+
+    def test_a_failing_verify_does_not_stop_development_selection_through_one_iteration(self):
+        # The verify-only pass runs while work is open. A tag at the wrong commit is a ControllerError there;
+        # it must be noticed and must not stop new development selection, nor close or move the coordinator.
+        self._stub_gates_except_selection()
+        self._feature_to_publish()
+        number = self.coord()['number']
+        self._push_tag()
+        self.store.set_tag(REPO, 'v1.3.0', MAIN_B)              # the tag now points at another commit
+        self.store.set_release(REPO, 'v1.3.0', assets=[], days_ago=0)
+        eligible = self.store.add_issue(REPO, title='next feature', body='', project=f'{OWNER}/7', status='Backlog')
+        selections = []
+
+        def scripted_selector(worker, prompt, kind, number, phase='code', timeout_seconds=None):
+            # The OMO selection session: it answers with the eligible Issue, as a real selector would.
+            if kind == 'selection':
+                selections.append(prompt)
+                return 0, f'AUTOCONTROLLER_SELECT_ISSUE #{eligible}\n'
+            raise AssertionError(f'unexpected wrapper session {kind}')
+        ai_before = self.ai_count()
+        with mock.patch.object(ctl.ProjectWorker, 'run_wrapper', autospec=True, side_effect=scripted_selector):
+            self.worker.one_iteration()
+        self.assertEqual(len(selections), 1, 'development selection still runs while the verify fails')
+        self.assertEqual(self.ai_count(), ai_before, 'no release decision call is made while work is open')
+        self.assertEqual(self.coord().get('phase'), 'verify', 'the failed verify keeps the coordinator in verify')
+        self.assertEqual(self.store.issue(REPO, number)['state'], 'open', 'the coordinator is not closed')
+        self.assertEqual(self.store.project_status(PROJECT, eligible), 'In Progress', 'the selected Issue is started')
+        notices = json.loads(self.worker.notices_file.read_text(encoding='utf-8'))
+        self.assertIn('release verification failed; development continues', notices['release-verify']['message'])
+
+    def _stub_gates_except_selection(self):
+        # As _stub_gates, but the real selector runs (through a scripted run_wrapper) so a selection is observable.
+        for name, value in (('checkout_neutral', True), ('bootstrap_gate', False), ('memory_gate', None),
+                            ('ensure_unsafe_group_gone', None), ('recheck_blockers', None)):
+            patcher = mock.patch.object(self.worker, name, return_value=value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def test_qualify_and_approval_still_wait_while_unrelated_work_is_open(self):
         # Only verify may pass open work. qualify and approval have no open_work check of their own, so the

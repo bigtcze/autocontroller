@@ -436,6 +436,9 @@ def decision_agent_preflight(listing: str) -> str | None:
     found = [a for a in agents if isinstance(a, dict) and a.get('id') == DECISION_AGENT]
     if len(found) != 1:
         return f'{DECISION_AGENT} is missing or ambiguous in the agent listing'
+    # The call runs it as the primary agent (`opencode run --agent`); a subagent or unknown mode is refused.
+    if found[0].get('mode') != 'primary':
+        return f'{DECISION_AGENT} is not a primary agent'
     rules = found[0].get('permissions')
     if not isinstance(rules, list):
         return 'decision agent permissions are not a list'

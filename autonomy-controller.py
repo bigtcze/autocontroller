@@ -3368,7 +3368,11 @@ class ProjectWorker:
         if not self.open_work(project_items,prs,retries):
             self.release_step(project_items)
         elif self.release_verifying():
-            self.release_step(project_items,ai_allowed=False)
+            # Verification failures must not stop development: the coordinator stays in verify and is retried.
+            try:
+                self.release_step(project_items,ai_allowed=False)
+            except ControllerError as exc:
+                self.notice("release-verify",f"release verification failed; development continues ({exc})")
         if eligible:
             idle=json_read(self.selector_skip,{}) or {}
             if idle and float(idle.get("review_after",0))>time.time():
