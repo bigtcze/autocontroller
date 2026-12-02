@@ -288,6 +288,63 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertEqual(len(rows),101)
         self.assertEqual(seen,[1,2])
 
+    def test_compare_commit_shas_pages_and_fails_closed_on_a_short_or_inconsistent_list(self):
+        # Item 1: the whole commit list is read; a list shorter than total_commits, or one that disagrees with
+        # ahead_by, is refused rather than attributed partially.
+        commits=[{'sha':f'c{i}'} for i in range(250)]
+        def paged(*args):
+            query=args[-1]
+            page=int(query.split('&page=')[1])
+            rows=commits[(page-1)*100:page*100]
+            return {'total_commits':250,'ahead_by':250,'commits':rows}
+        self.assertEqual(len(rp.compare_commit_shas(REPO,'v1','main',paged)),250)
+        short={'total_commits':250,'ahead_by':250,'commits':[{'sha':'x'}]*100}
+        with self.assertRaises(ValueError):
+            rp.compare_commit_shas(REPO,'v1','main',lambda *a: short if a[-1].endswith('&page=1') else {'total_commits':250,'ahead_by':250,'commits':[]})
+        with self.assertRaises(ValueError):
+            rp.compare_commit_shas(REPO,'v1','main',lambda *a:{'total_commits':0,'ahead_by':1,'commits':[]})
+        with self.assertRaises(ValueError):
+            rp.compare_commit_shas(REPO,'v1','main',lambda *a:{'total_commits':1,'ahead_by':1,'commits':[{'sha':'x'}]*2})
+        with self.assertRaises(ValueError):   # one commit listed, but GitHub says three are ahead
+            rp.compare_commit_shas(REPO,'v1','main',lambda *a:{'total_commits':1,'ahead_by':3,'commits':[{'sha':'x'}]})
+        def moving(*a):                       # total 150 on page 1, then 101 on page 2: the final count matches the last
+            if a[-1].endswith('&page=1'):     # total, so only the cross-page check can refuse this list
+                return {'total_commits':150,'ahead_by':150,'commits':[{'sha':f'a{i}'} for i in range(100)]}
+            return {'total_commits':101,'ahead_by':101,'commits':[{'sha':'b0'}]}
+        with self.assertRaises(ValueError) as ctx:
+            rp.compare_commit_shas(REPO,'v1','main',moving)
+        self.assertIn('changed between pages',str(ctx.exception))
+
+    def test_unattributed_commits_refuses_direct_commits_and_accepts_only_verified_renovate_prs(self):
+        # Item 1: a merged PR into main that is a verified Renovate PR attributes its commit (a merge commit too);
+        # a direct commit, a feature PR, and an unanswered lookup do not.
+        rows=[{'n':7,'renovate':True},{'n':8,'renovate':False}]
+        pulls={'renovate':[{'number':7,'merged_at':'2026-11-15T00:00:00Z','base':{'ref':'main'}}],
+               'feature':[{'number':8,'merged_at':'2026-11-15T00:00:00Z','base':{'ref':'main'}}],
+               'open':[{'number':7,'merged_at':None,'base':{'ref':'main'}}],
+               'other':[{'number':7,'merged_at':'2026-11-15T00:00:00Z','base':{'ref':'release'}}]}
+        def gh(*args):
+            sha=args[-1].split('/')[-2]      # repos/{repo}/commits/{sha}/pulls
+            return pulls.get(sha,[])
+        self.assertEqual(rp.unattributed_commits(REPO,'main',['renovate'],rows,gh),[])
+        self.assertEqual(rp.unattributed_commits(REPO,'main',['direct'],rows,gh),['direct'])
+        self.assertEqual(rp.unattributed_commits(REPO,'main',['feature'],rows,gh),['feature'])
+        self.assertEqual(rp.unattributed_commits(REPO,'main',['open'],rows,gh),['open'])
+        self.assertEqual(rp.unattributed_commits(REPO,'main',['other'],rows,gh),['other'])
+        with self.assertRaises(ValueError):
+            rp.unattributed_commits(REPO,'main',['x'],rows,lambda *a:{'message':'unreadable'})
+
+    def test_slim_pr_keeps_only_the_fields_the_facts_read(self):
+        # Item 3: the per-PR cache stores only the fields used; nothing else (e.g. html_url, labels) is kept.
+        full={'number':3,'title':'t','body':'b','merged_at':'m','base':{'ref':'main','repo':{'full_name':REPO},'sha':'x'},
+              'user':{'login':'renovate[bot]','type':'Bot','id':29139614,'avatar_url':'u'},
+              'head':{'repo':{'full_name':REPO},'sha':'y','ref':'z'},'html_url':'h','labels':[{'name':'l'}]}
+        slim=rp.slim_pr(full)
+        self.assertEqual(set(slim),{'number','title','body','merged_at','base','user','head'})
+        self.assertEqual(slim['head'],{'repo':{'full_name':REPO}})
+        self.assertEqual(slim['user'],{'login':'renovate[bot]','type':'Bot','id':29139614})
+        self.assertTrue(rp.renovate_pr(slim,REPO),'a slim record still verifies as the same Renovate PR')
+
     def test_unreleased_prs_truncation_fails_closed(self):
         for data in ({'total_count':120,'items':[{'number':1}]},{'total_count':1200,'items':[]},{'items':[]},'oops'):
             with self.subTest(data=data), self.assertRaises(ValueError):

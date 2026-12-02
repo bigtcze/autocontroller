@@ -91,6 +91,15 @@ class CoordinatorHarness(unittest.TestCase):
     def set_main(self, sha: str):
         self.store._txn(lambda d: d['repos'][REPO].__setitem__('main_sha', sha))
 
+    def attribute_main(self, base_sha: str, head_sha: str, pr_numbers: list[int]):
+        """Test-side: main after `base_sha` is one commit per PR (in order), ending at `head_sha`."""
+        commits = [(_sha('commit', REPO, str(n)), [n]) for n in pr_numbers]
+        if commits:
+            commits[-1] = (head_sha, commits[-1][1])
+        else:
+            commits = [(head_sha, [])]
+        self.store.add_commits_after(REPO, base_sha, commits)
+
     def set_baseline(self, tag: str = 'v1.2.4', *, days_ago: float = 20, sha: str = OLD):
         self.store.set_release(REPO, tag, days_ago=days_ago)
         self.store._txn(lambda d: d['repos'][REPO]['tags'].__setitem__(tag, sha))
@@ -760,7 +769,8 @@ class DecisionFactsScenario(CoordinatorHarness):
         self.set_baseline(days_ago=20)
         self.set_main(MAIN_A)
         self.green_run(MAIN_A)
-        self.merged_pr(title=RENOVATE_TITLE, renovate=True, body='Fixes CVE-2026-7777')
+        pr = self.merged_pr(title=RENOVATE_TITLE, renovate=True, body='Fixes CVE-2026-7777')
+        self.attribute_main(OLD, MAIN_A, [pr])
         self.ai_replies.append('MAINTENANCE')
         self.run_release()                          # decision on the unverified advisory: MAINTENANCE stays
         self.assertEqual(self.ai_count(), 1)
@@ -1028,8 +1038,10 @@ class TechnicalReleaseScenario(CoordinatorHarness):
         self.set_baseline(days_ago=20)
         self.set_main(MAIN_A)
         self.green_run(MAIN_A)
-        for _ in range(renovate_prs):
-            self.merged_pr(title=RENOVATE_TITLE, renovate=True, body=body)
+        numbers = [self.merged_pr(title=RENOVATE_TITLE, renovate=True, body=body) for _ in range(renovate_prs)]
+        # Each Renovate PR is its own commit on main after the baseline, so every commit is attributable.
+        self.attribute_main(OLD, MAIN_A, numbers)
+
 
     def _publish_patch(self, decision: str):
         # Technical releases take the next patch from the baseline; the only AI call is the decision.
@@ -1037,6 +1049,92 @@ class TechnicalReleaseScenario(CoordinatorHarness):
         self.run_release()             # decision, then prepare the patch coordinator
         self.run_release()             # qualify: technical types skip product qualification
         self.run_release()             # publish: no approval step exists for a technical release
+
+    def test_direct_commit_beside_a_renovate_pr_is_refused_at_publish(self):
+        # Item 1: gate_decision passes (one verified Renovate PR, commits_ahead > 0), but a direct commit on main
+        # has no PR to attribute it to. The publish gate refuses; no technical tag is pushed.
+        self._technical_baseline(renovate_prs=3)
+        direct = _sha('direct', REPO)
+        numbers = [p['number'] for p in self.store.read()['repos'][REPO]['prs'].values()]
+        commits = [(_sha('commit', REPO, str(n)), [n]) for n in sorted(numbers)[:-1]]
+        commits.append((direct, []))              # a direct commit, not attributed to any PR
+        commits.append((MAIN_A, [sorted(numbers)[-1]]))
+        self.store.add_commits_after(REPO, OLD, commits)
+        self._publish_patch('MAINTENANCE')
+        self.assertIsNone(self.store.tag(REPO, 'v1.2.5'), 'a direct commit on a technical release is never pushed')
+        self.assertEqual(self.mutations_to('refs'), [], 'nothing is pushed on the technical path')
+        self.assertEqual(self.coord().get('phase'), 'prepare', 'the refusal goes back to prepare')
+
+    def test_unindexed_feature_pr_is_detected_at_publish_through_commit_attribution(self):
+        # Item 1 / oracle Minor 2: the search index has not shown a feature PR (so the facts are clean), but its
+        # merge commit is on main. Commit attribution finds it at publish and refuses the technical tag.
+        self._technical_baseline(renovate_prs=3)
+        feature = self.merged_pr(title='feat: unapproved', renovate=False)
+        self.store.set_search_lag(REPO, feature, True)
+        numbers = sorted(p['number'] for p in self.store.read()['repos'][REPO]['prs'].values()
+                         if p['merged_at'] and p['number'] != feature)
+        commits = [(_sha('commit', REPO, str(n)), [n]) for n in numbers[:-1]]
+        commits.append((_sha('commit', REPO, str(feature)), [feature]))
+        commits.append((MAIN_A, [numbers[-1]]))
+        self.store.add_commits_after(REPO, OLD, commits)
+        self._publish_patch('MAINTENANCE')
+        self.assertIsNone(self.store.tag(REPO, 'v1.2.5'), 'the unindexed feature never ships as MAINTENANCE')
+        self.assertEqual(self.mutations_to('refs'), [])
+        self.assertEqual(self.coord().get('phase'), 'prepare')
+
+    def test_pure_renovate_release_with_full_attribution_still_publishes(self):
+        # Item 1 (regression guard): every commit is a verified unreleased Renovate PR, so the patch still ships.
+        self._technical_baseline(renovate_prs=3)
+        self._publish_patch('MAINTENANCE')
+        self.assertEqual(self.tag_commit('v1.2.5'), MAIN_A)
+
+    def test_technical_publish_with_a_truncated_commit_list_refuses_and_pushes_nothing(self):
+        # Item 1 (fail closed): the commit list reports more commits than it returns and the second page is empty.
+        self._technical_baseline(renovate_prs=3)
+        real = ctl.gh_json
+        def truncated(*args, **kwargs):
+            value = real(*args, **kwargs)
+            if args[:1] == ('api',) and any('/compare/' in str(a) for a in args) and str(args[-1]).endswith('&page=1'):
+                value = dict(value, total_commits=value['total_commits'] + 5)
+            return value
+        with mock.patch.object(ctl, 'gh_json', side_effect=truncated):
+            self._publish_patch('MAINTENANCE')
+        self.assertIsNone(self.store.tag(REPO, 'v1.2.5'), 'an incomplete commit list never ships')
+        self.assertEqual(self.mutations_to('refs'), [])
+
+    def test_fork_pr_merged_into_main_is_non_renovate_and_the_facts_still_exist(self):
+        # Item 2: a merged fork PR does not raise in the release facts path; it is counted as non-Renovate, so a
+        # FEATURE-only scope stays available and a technical release is refused.
+        self.set_baseline(days_ago=20)
+        self.set_main(MAIN_A)
+        self.green_run(MAIN_A)
+        n = self.merged_pr(title='feat: from a fork', renovate=False)
+        self.store._txn(lambda d: d['repos'][REPO]['prs'][str(n)]['head'].__setitem__('repo', {'full_name': 'example-fork/app'}))
+        self.attribute_main(OLD, MAIN_A, [n])
+        baseline = ctl.releases.latest_release(REPO, ctl.gh_api_pages)
+        facts = self.worker.release_facts(baseline, OLD, MAIN_A)
+        self.assertIsNotNone(facts, 'a merged fork PR must not make the facts unavailable')
+        self.assertEqual(facts['non_renovate_total'], 1)
+        self.assertIsNotNone(ctl.releases.gate_decision('MAINTENANCE', facts), 'a fork PR blocks technical types')
+        self.assertIsNone(ctl.releases.gate_decision('FEATURE', facts), 'the FEATURE-only scope stays available')
+
+    def test_unchanged_pr_cache_is_not_rewritten_on_a_later_pass(self):
+        # Item 3: fetch_unreleased_prs writes the per-PR cache only when its content changed.
+        self._technical_baseline(renovate_prs=3)
+        numbers = [p['number'] for p in self.store.read()['repos'][REPO]['prs'].values()]
+        self.worker.fetch_unreleased_prs(None, numbers)          # first pass: the cache is written
+        writes = []
+        real = ctl.json_atomic
+        def spy(path, value, *a, **k):
+            if str(path).endswith('release-pr-cache.json'):
+                writes.append(path)
+            return real(path, value, *a, **k)
+        with mock.patch.object(ctl, 'json_atomic', side_effect=spy):
+            self.worker.fetch_unreleased_prs(None, numbers)      # unchanged: no write
+            self.assertEqual(writes, [], 'an unchanged per-PR cache is not written again')
+            self.store._txn(lambda d: d['repos'][REPO]['prs'][str(numbers[0])].__setitem__('title', 'chore: renamed'))
+            self.worker.fetch_unreleased_prs(None, numbers, fresh=True)   # re-read: the changed record is written
+        self.assertEqual(len(writes), 1, 'a changed per-PR record is written')
 
     def test_maintenance_publishes_an_automatic_patch_with_no_approval_request(self):
         self._technical_baseline()
@@ -1674,6 +1772,56 @@ class StaleRetryScheduling(CoordinatorHarness):
              mock.patch.object(self.worker, 'migrate_legacy_review', return_value=None):
             self.worker.one_iteration()                 # must not raise
         self.assertNotIn(f'issue:{number}', self.worker.retry_map())
+
+    def test_repo_level_404_keeps_the_hold_when_the_repository_is_unreadable(self):
+        # Item 4: a 404 on the item is taken as "gone" only when the repository itself is readable.
+        number = self.store.add_issue(REPO, title='maybe deleted', body='', project=f'{OWNER}/7', status='Done')
+        self._retry(f'issue:{number}', blocked={'signature': None, 'reason': 'waiting', 'checked_at': time.time()})
+        self.store.set_repo_unreadable(REPO, True)
+        self.store._txn(lambda d: d['repos'][REPO]['issues'].pop(str(number)))
+        self.worker.recheck_blockers()                  # must not raise
+        self.assertIn(f'issue:{number}', self.worker.retry_map(), 'an unreadable repository keeps every hold')
+        self.store.set_repo_unreadable(REPO, False)
+        self.worker.interval = 0                       # the per-record throttle would otherwise skip this pass
+        self.worker.recheck_blockers()
+        self.assertNotIn(f'issue:{number}', self.worker.retry_map(), 'once readable again, the 404 prunes the hold')
+
+    def test_hold_prune_is_throttled_per_record_by_the_poll_interval(self):
+        # Item 4: each record is read at most once per interval; a read stamps the record.
+        number = self.store.add_issue(REPO, title='live ticket', body='', project=f'{OWNER}/7', status='Done')
+        self._retry(f'issue:{number}', blocked={'signature': None, 'reason': 'waiting', 'checked_at': time.time()})
+        reads = []
+        real = ctl.issue_state
+        def counted(repo, n):
+            reads.append(n)
+            return real(repo, n)
+        with mock.patch.object(ctl, 'issue_state', side_effect=counted):
+            self.worker.prune_closed_holds()
+            self.worker.prune_closed_holds()
+        self.assertEqual(reads, [number], 'the second pass inside the interval makes no read for this record')
+        self.assertIn('prune_checked_at', self.worker.retry_map()[f'issue:{number}'])
+        self.worker.interval = 0
+        with mock.patch.object(ctl, 'issue_state', side_effect=counted):
+            self.worker.prune_closed_holds()
+        self.assertEqual(reads, [number, number], 'after the interval the record is read again')
+
+    def test_hold_prune_notice_is_daily_not_hourly(self):
+        # Item 4: a persistent check failure is noticed once a day.
+        number = self.store.add_issue(REPO, title='flaky ticket', body='', project=f'{OWNER}/7', status='Done')
+        self._retry(f'issue:{number}', blocked={'signature': None, 'reason': 'waiting', 'checked_at': time.time()})
+        def flaky(repo, n):
+            raise ctl.ControllerError('Command rc=1: gh api: gh: Server Error (HTTP 500)')
+        with mock.patch.object(ctl, 'issue_state', side_effect=flaky):
+            self.worker.prune_closed_holds()
+        state = json.loads(self.worker.notices_file.read_text(encoding='utf-8'))
+        entry = state[f'hold-prune:issue:{number}']
+        entry['at'] = entry['at'] - 2 * 3600
+        self.worker.notices_file.write_text(json.dumps(state), encoding='utf-8')
+        self.worker.interval = 0
+        with mock.patch.object(ctl.LOG, 'info') as info, mock.patch.object(ctl.LOG, 'warning') as warn, \
+             mock.patch.object(ctl, 'issue_state', side_effect=flaky):
+            self.worker.prune_closed_holds()
+        self.assertEqual(info.call_count + warn.call_count, 0, 'the same hold-prune failure is not repeated after 2h')
 
     def test_blocked_open_issue_still_blocks_even_when_its_item_is_done(self):
         number = self.store.add_issue(REPO, title='open blocked', body='', project=f'{OWNER}/7', status='Done')

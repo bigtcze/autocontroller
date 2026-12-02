@@ -115,6 +115,66 @@ def unreleased_prs(repo: str, base: str, published_at: str | None, gh_json: Call
     return out
 
 
+COMPARE_PAGE_SIZE = 100
+COMPARE_COMMIT_LIMIT = 1000
+
+
+def compare_commit_shas(repo: str, base: str, head: str, gh_json: Callable) -> list[str]:
+    """Every commit SHA in `base...head`, oldest first. Fails closed unless the whole list was read.
+
+    The compare endpoint returns at most 250 commits without paging; `total_commits` says how many exist. A list
+    whose length differs from the total, or a page that ends early, raises ValueError.
+    """
+    shas: list[str] = []
+    total = None
+    ahead = None
+    for page in range(1, COMPARE_COMMIT_LIMIT // COMPARE_PAGE_SIZE + 2):
+        data = gh_json('api', f'repos/{repo}/compare/{base}...{head}?per_page={COMPARE_PAGE_SIZE}&page={page}')
+        if not isinstance(data, dict) or not isinstance(data.get('total_commits'), int) or isinstance(data.get('total_commits'), bool):
+            raise ValueError('commit comparison unreadable; refusing technical release')
+        if not isinstance(data.get('ahead_by'), int) or isinstance(data.get('ahead_by'), bool):
+            raise ValueError('commit comparison unreadable; refusing technical release')
+        rows = data.get('commits')
+        if not isinstance(rows, list) or any(not isinstance(row, dict) or not isinstance(row.get('sha'), str) for row in rows):
+            raise ValueError('commit comparison unreadable; refusing technical release')
+        if total is not None and (data['total_commits'] != total or data['ahead_by'] != ahead):
+            # The comparison changed between two pages (a new commit, or a stale page): the list cannot be trusted.
+            raise ValueError('commit comparison changed between pages; refusing technical release')
+        total = data['total_commits']
+        ahead = data['ahead_by']
+        shas.extend(row['sha'] for row in rows)
+        if total > COMPARE_COMMIT_LIMIT:
+            raise ValueError('commit comparison too large to attribute; refusing technical release')
+        if len(shas) >= total:
+            break
+        if not rows:
+            raise ValueError('commit comparison truncated; refusing technical release')
+    # A candidate that GitHub calls ahead has at least one commit; an empty list would attribute nothing.
+    if total is None or len(shas) != total or total != ahead or len(set(shas)) != len(shas) or (ahead > 0 and not shas):
+        raise ValueError('commit comparison incomplete; refusing technical release')
+    return shas
+
+
+def unattributed_commits(repo: str, base: str, shas: list[str], unreleased: list[dict], gh_json: Callable) -> list[str]:
+    """Commits in `shas` that do not belong to a verified unreleased Renovate PR into `base`.
+
+    A commit is attributed when `commits/{sha}/pulls` lists a merged PR into `base` that is one of the unreleased
+    rows and is a verified Renovate PR. Merge commits of Renovate PRs are attributed to that PR this way. Any
+    other commit (a direct commit, a feature PR, an unindexed PR, an empty or unreadable answer) is returned.
+    """
+    renovate_numbers = {int(row['n']) for row in unreleased if row.get('renovate') is True and isinstance(row.get('n'), int)}
+    bad = []
+    for sha in shas:
+        pulls = gh_json('api', f'repos/{repo}/commits/{sha}/pulls')
+        if not isinstance(pulls, list):
+            raise ValueError('commit-to-PR lookup unreadable; refusing technical release')
+        attributed = any(isinstance(p, dict) and p.get('number') in renovate_numbers and bool(p.get('merged_at'))
+                         and (p.get('base') or {}).get('ref') == base for p in pulls)
+        if not attributed:
+            bad.append(sha)
+    return bad
+
+
 def is_renovate_identity(user: Any) -> bool:
     """Only the genuine GitHub.com Renovate App bot account (login + type + id)."""
     if not isinstance(user, dict):
@@ -131,6 +191,29 @@ def same_repository_pr(pr: dict, repo: str) -> bool:
         return False
     base_repo = (pr.get('base') or {}).get('repo')
     return base_repo is None or str((base_repo or {}).get('full_name') or '').lower() == repo
+
+
+def _repo_name(value: Any) -> dict | None:
+    if not isinstance(value, dict):
+        return None
+    return {'full_name': value.get('full_name')}
+
+
+def slim_pr(pr: dict) -> dict:
+    """The only PR fields the release facts read: what the per-PR cache stores.
+
+    Everything the facts and the verified-identity checks use (number, title, body for advisory IDs, merged_at,
+    base ref and repository, user identity, head repository) and nothing else.
+    """
+    base = pr.get('base') if isinstance(pr.get('base'), dict) else {}
+    head = pr.get('head') if isinstance(pr.get('head'), dict) else {}
+    user = pr.get('user') if isinstance(pr.get('user'), dict) else None
+    return {'number': pr.get('number'), 'title': pr.get('title'), 'body': pr.get('body'),
+            'merged_at': pr.get('merged_at'),
+            'base': {'ref': base.get('ref'), 'repo': _repo_name(base.get('repo'))},
+            'user': None if user is None else {'login': user.get('login'), 'type': user.get('type'),
+                                               'id': user.get('id')},
+            'head': {'repo': _repo_name(head.get('repo'))}}
 
 
 def renovate_pr(pr: dict, repo: str) -> bool:
@@ -374,10 +457,11 @@ def facts_key(facts: dict) -> str:
 def gate_decision(outcome: str, facts: dict) -> str | None:
     """Python enforcement of the AI outcome. Returns an error string when not allowed, else None.
 
-    Technical types (HOTFIX, MAINTENANCE) decide on PR scope: they need at least one unreleased merged PR and every
-    one of them must be a verified Renovate PR. A direct commit without a PR is counted in commits_ahead but has no
-    PR to attribute, so it cannot satisfy that scope and it blocks technical types; it can ship only as FEATURE.
-    Documented in docs/SECURITY.md (known limits).
+    Technical types (HOTFIX, MAINTENANCE) need at least one unreleased merged PR and every one of them must be a
+    verified Renovate PR. This function sees only the search-indexed PRs. The publish step applies the stronger
+    check: every commit from the baseline to the candidate must be attributed to such a PR
+    (technical_commit_attribution), so a direct commit or an unindexed feature PR refuses the tag. See
+    docs/SECURITY.md (known limits).
     """
     if outcome not in RELEASE_TYPES:
         return f'unknown release type {outcome!r}'

@@ -329,12 +329,15 @@ def pull_request_state(repo:str, number:int)->str:
     raise ControllerError(f"Unknown PR state for {repo}#{number}: {data.get('state')!r}")
 
 
-def pr_data(repo: str, number: int) -> dict:
+def pr_data(repo: str, number: int, *, merged_fork_ok: bool = False) -> dict:
+    """One PR. A fork head is refused, except for a merged PR when `merged_fork_ok` (release facts only): such a PR
+    is simply not a verified Renovate PR, since releases.renovate_pr is False for any fork head."""
     data = gh_json("api", f"repos/{repo}/pulls/{number}")
     if not isinstance(data, dict) or data.get("number") != number:
         raise ControllerError(f"Invalid PR response for {repo}#{number}")
     head_repo=((data.get("head") or {}).get("repo") or {}).get("full_name")
-    if (head_repo and head_repo.lower()!=repo.lower()) or (data.get("state")=="open" and not head_repo):
+    fork = bool(head_repo) and head_repo.lower()!=repo.lower()
+    if (fork and not (merged_fork_ok and data.get("merged_at"))) or (data.get("state")=="open" and not head_repo):
         raise ControllerError(f"PR #{number} head must originate from existing repository {repo}")
     return data
 
@@ -1526,6 +1529,24 @@ class ProjectWorker:
         self.save_facts_snapshot({"pre_key": pre_key, "facts": dict(facts), "advisory_ids": ids})
         return self.with_maintenance_flag(facts, baseline)
 
+    def technical_commit_attribution(self, baseline: dict, sha: str) -> str | None:
+        """None when every commit from the baseline to `sha` is a verified unreleased Renovate PR, else a reason.
+
+        Fresh reads only (no cache). Fails closed: an unreadable or truncated commit list, or an unreadable
+        commit-to-PR answer, refuses the technical release.
+        """
+        try:
+            total, numbers = releases.merged_pr_numbers(self.repo, self.base_branch, baseline.get("published_at"), gh_json)
+            prs = self.fetch_unreleased_prs(baseline.get("published_at"), numbers, fresh=True)
+            rows = [{"n": int(p["number"]), "renovate": releases.renovate_pr(p, self.repo)} for p in prs]
+            shas = releases.compare_commit_shas(self.repo, baseline["tag_name"], sha, gh_json)
+            bad = releases.unattributed_commits(self.repo, self.base_branch, shas, rows, gh_json)
+        except (ValueError, ControllerError) as exc:
+            return f"commit attribution unavailable ({exc})"
+        if bad:
+            return f"{len(bad)} commit(s) not attributable to a verified Renovate PR (first {bad[0][:12]})"
+        return None
+
     def fetch_unreleased_prs(self, published_at: str | None, numbers: list[int], *, fresh: bool = False) -> list[dict]:
         """Unreleased merged PRs for `numbers`, with per-PR data cached by number (a merged PR does not change).
 
@@ -1537,9 +1558,12 @@ class ProjectWorker:
         for number in numbers:
             pr = cache.get(str(number)) if isinstance(cache.get(str(number)), dict) else None
             if pr is None:
-                pr = pr_data(self.repo, number)
-            current[str(number)] = pr
-        self.save_pr_cache(current)
+                # A merged fork PR is read (never raises): it is simply not a verified Renovate PR.
+                pr = pr_data(self.repo, number, merged_fork_ok=True)
+            current[str(number)] = releases.slim_pr(pr)
+        # Only a changed mapping is written: an unchanged pass does not rewrite the file.
+        if current != self.load_pr_cache():
+            self.save_pr_cache(current)
         return releases.unreleased_prs(self.repo, self.base_branch, published_at, gh_json,
                                        lambda repo, n: current[str(n)], numbers=numbers)
 
@@ -2031,6 +2055,10 @@ class ProjectWorker:
         facts = self.release_facts(baseline, tag_target(self.repo, baseline["tag_name"]) if baseline else None, sha,
                                    fresh=True)
         error = "facts unavailable" if facts is None else releases.gate_decision(coord["type"], facts)
+        if error is None and baseline:
+            # Every commit between the baseline and the candidate must belong to a verified unreleased Renovate PR.
+            # This catches direct commits and feature PRs the search index has not shown yet.
+            error = self.technical_commit_attribution(baseline, sha)
         if error:
             self.notice("release-publish-gate",
                         f"{coord['type']} release refused at publish for {sha[:12]}: {error}; no tag is pushed",
@@ -2613,16 +2641,25 @@ class ProjectWorker:
     def prune_closed_holds(self):
         """Drop held `issue:N` / `renovate:N` records whose work is closed or deleted. One GitHub read each.
 
-        Runs per record: a 404/410 means the work is gone (prune); any other error keeps the record held for
-        the next pass. Nothing here raises, so one bad record never stalls the scheduler.
+        Runs per record: a 404/410 means the work is gone (prune) only when the repository itself is readable,
+        checked once per pass and only when a 404/410 needs it; any other error keeps the record held for the next
+        pass. Each record is throttled by its own `prune_checked_at` against the poll interval, the same pattern
+        as `blocked.checked_at`. The timestamp is kept apart from `blocked.checked_at`, which recheck_blockers
+        uses for its own signature check. Nothing here raises, so one bad record never stalls the scheduler.
         """
+        now = time.time()
+        repo_readable = None          # read at most once per pass, only when a 404/410 would be taken as "gone"
+        checked, to_clear = [], []
         for key, entry in list(self.retry_map().items()):
             if not isinstance(entry, dict) or not (entry.get("parked") or entry.get("blocked")):
                 continue
             kind, _, raw = str(key).partition(":")
             if kind not in ("issue", "renovate") or not raw.isdigit():
                 continue
+            if now - float(entry.get("prune_checked_at", 0) or 0) < self.interval:
+                continue
             number = int(raw)
+            checked.append(key)          # every record that is read is stamped, errors included
             try:
                 if kind == "issue":
                     closed = issue_state(self.repo, number) == "closed"
@@ -2630,15 +2667,39 @@ class ProjectWorker:
                     closed = pull_request_state(self.repo, number) != "open"
             except ControllerError as exc:
                 if not _is_gone(exc):
-                    self.notice(f"hold-prune:{key}", f"{key}: closed-work check failed, keeping the hold ({str(exc)[:160]})")
+                    self.notice(f"hold-prune:{key}", f"{key}: closed-work check failed, keeping the hold ({str(exc)[:160]})",
+                                period=86400)
+                    continue
+                if repo_readable is None:
+                    repo_readable = self.repo_readable()
+                if not repo_readable:
+                    # A 404 on a repository we cannot read is not proof that this one item is gone.
+                    self.notice(f"hold-prune:{key}", f"{key}: repository unreadable, keeping the hold ({str(exc)[:160]})",
+                                period=86400)
                     continue
                 closed = True
             except Exception as exc:
-                self.notice(f"hold-prune:{key}", f"{key}: closed-work check failed, keeping the hold ({str(exc)[:160]})")
+                self.notice(f"hold-prune:{key}", f"{key}: closed-work check failed, keeping the hold ({str(exc)[:160]})",
+                            period=86400)
                 continue
             # A Renovate PR named by the persisted cycle checkpoint is still being worked on: keep it.
             if closed and not (kind == "renovate" and number in self._cycle_references()):
-                self.clear_retry(key)
+                to_clear.append(key)
+        if checked or to_clear:
+            val = self.retry_map()
+            for key in to_clear:
+                val.pop(key, None)
+            for key in checked:
+                if key in val and isinstance(val[key], dict):
+                    val[key]["prune_checked_at"] = now
+            json_atomic(self.retries_file, val)
+
+    def repo_readable(self) -> bool:
+        """One read of the repository itself: True only when GitHub answers for it. Any error reads as unreadable."""
+        try:
+            return isinstance(gh_json("api", f"repos/{self.repo}"), dict)
+        except Exception:
+            return False
 
     def recheck_blockers(self):
         """Re-evaluate parked/blocked tasks with GitHub only. Changed conditions clear the wait now."""

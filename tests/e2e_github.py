@@ -111,6 +111,21 @@ class FakeGitHub:
                                 'release_workflow_ok': True, 'labels': ['release-blocker']}
         self._txn(change)
 
+    def set_repo_unreadable(self, repo: str, unreadable: bool = True):
+        """Test-side: the repository itself answers 404 (its own items are unchanged)."""
+        self._txn(lambda d: d['repos'][repo].__setitem__('unreadable', unreadable))
+
+    def add_commits_after(self, repo: str, base_sha: str, commits: list[tuple[str, list[int]]]):
+        """Test-side: commits on main after `base_sha`, each (sha, PR numbers it is attributed to). An empty PR list
+        is a direct commit. `commits/<sha>/pulls` answers from this list; compare lists it too."""
+        def change(d):
+            r = d['repos'][repo]
+            history = r.setdefault('history', {})
+            rows = [{'sha': sha, 'pulls': list(pulls)} for sha, pulls in commits]
+            history[base_sha] = rows
+            r['main_sha'] = rows[-1]['sha'] if rows else base_sha
+        self._txn(change)
+
     def set_labels(self, repo: str, names: tuple):
         """Test-side: the repository's label catalog (GitHub lists no Issues for a label that is absent)."""
         self._txn(lambda d: d['repos'][repo].__setitem__('labels', list(names)))
@@ -578,6 +593,11 @@ class FakeGitHub:
             raise _not_found(argv)
         r = d['repos'][repo]
         rest = parts[3:]
+        if rest == []:
+            # The repository itself. `unreadable` makes it answer 404 while its items stay as they are.
+            if r.get('unreadable'):
+                raise _not_found(argv)
+            return {'full_name': repo, 'default_branch': r['default_branch']}
         if rest == ['pulls']:
             rows = [p for p in r['prs'].values() if p['state'] == 'open']
             rows = [self._public_pr(p) for p in sorted(rows, key=lambda x: x['number'])]
@@ -617,7 +637,19 @@ class FakeGitHub:
             base, head = rest[1].split('...', 1)
             # A candidate is "ahead" when it is a different commit than the base tag's target.
             ahead = head != (self._tag_commit(r, base) or base)
-            return {'status': 'ahead' if ahead else 'identical', 'ahead_by': 1 if ahead else 0}
+            # Commits from the base tag's target up to the head, as GitHub lists them: 250 per unpaged answer,
+            # `per_page`/`page` page through the list, and `total_commits` always states the full count.
+            full = self._history_after(r, self._tag_commit(r, base) or base, head)
+            per_page = int(query.get('per_page', 250) or 250)
+            page = int(query.get('page', 1) or 1)
+            limit = min(per_page, 250)
+            window = full[(page - 1) * limit: page * limit] if 'page' in query else full[:250]
+            return {'status': 'ahead' if ahead else 'identical', 'ahead_by': len(full) if full else (1 if ahead else 0),
+                    'total_commits': len(full),
+                    'commits': [{'sha': c['sha'], 'commit': {'message': c['sha']}} for c in window]}
+        if rest[:1] == ['commits'] and len(rest) == 3 and rest[2] == 'pulls':
+            # Merged PRs that introduced the commit: the attribution recorded for it (none for a direct commit).
+            return [self._public_pr(r['prs'][str(n)]) for n in self._attributed(r, rest[1])]
         if rest[:2] == ['git', 'tags'] and len(rest) == 3:
             commit = r['tag_objects'].get(rest[2])
             if commit is None:
@@ -743,6 +775,29 @@ class FakeGitHub:
         # Annotated tags point at a tag object; lightweight tags point at a commit.
         kind = 'tag' if target in r['tag_objects'] else 'commit'
         return {'ref': f'refs/tags/{tag}', 'object': {'type': kind, 'sha': target}}
+
+    @staticmethod
+    def _history_after(r: dict, base: str, head: str) -> list[dict]:
+        """The commits after `base` up to `head` on the recorded main history (empty when none recorded)."""
+        history = r.get('history', {})
+        chain = []
+        cursor = base
+        while cursor in history:
+            rows = history[cursor]
+            chain.extend(rows)
+            cursor = rows[-1]['sha'] if rows else cursor
+            if cursor == head or not rows:
+                break
+        return chain
+
+    @staticmethod
+    def _attributed(r: dict, sha: str) -> list[int]:
+        """PR numbers recorded for `sha` on the main history (empty for a direct commit)."""
+        for rows in r.get('history', {}).values():
+            for row in rows:
+                if row['sha'] == sha:
+                    return list(row['pulls'])
+        return []
 
     @staticmethod
     def _tag_commit(r: dict, tag: str) -> str | None:

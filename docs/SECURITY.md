@@ -69,7 +69,7 @@ The release decision call reads Issue, PR and advisory content, so it is isolate
 
 **Known limits of the decision isolation.**
 - OpenCode's global user instructions and plugins (the operator's own `~` configuration) still load for the decision agent. Project configuration and project instructions are disabled (`OPENCODE_DISABLE_PROJECT_CONFIG`, `OPENCODE_DISABLE_CLAUDE_CODE`), and every tool is denied, so the decision reads untrusted text but cannot act on it. A hostile global plugin is outside this boundary: the operator controls that configuration.
-- A direct commit without a pull request is counted in `commits_ahead`, but it has no PR to attribute. Technical releases (HOTFIX, MAINTENANCE) decide on PR scope and are refused while such a commit is unreleased. Only a FEATURE release, which needs approval, can ship it.
+- Technical releases (HOTFIX, MAINTENANCE) ship only when every commit from the baseline to the candidate is attributed to a verified unreleased Renovate PR. The publish step reads the full commit list (`compare`, paged, failing closed on truncation or inconsistency) and each commit's merged PRs (`commits/{sha}/pulls`). A direct commit, a feature PR the search index has not shown, or any unreadable answer refuses the technical release and no tag is pushed. Only a FEATURE release, which needs approval, can ship such changes.
 
 Treat Issue, PR, comment, repository and dependency content as untrusted. The review oracle reads PR content, so prompt injection in that content could steer its outcome line. The controller does not detect this. See [ARCHITECTURE.md](ARCHITECTURE.md#review-protocol).
 
