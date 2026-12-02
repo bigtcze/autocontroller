@@ -637,6 +637,9 @@ class FakeGitHub:
             base, head = rest[1].split('...', 1)
             # A candidate is "ahead" when it is a different commit than the base tag's target.
             ahead = head != (self._tag_commit(r, base) or base)
+            if self._is_commit_sha(base) and not self._reaches(r, base, head):
+                # A commit that is not an ancestor of the head (recorded or not): GitHub reports the two as diverged.
+                return {'status': 'diverged', 'ahead_by': 0, 'total_commits': 0, 'commits': []}
             # Commits from the base tag's target up to the head, as GitHub lists them: 250 per unpaged answer,
             # `per_page`/`page` page through the list, and `total_commits` always states the full count.
             full = self._history_after(r, self._tag_commit(r, base) or base, head)
@@ -789,6 +792,36 @@ class FakeGitHub:
             if cursor == head or not rows:
                 break
         return chain
+
+    @staticmethod
+    def _all_history_shas(r: dict) -> set[str]:
+        """Every commit SHA recorded on the main history (chain keys and rows)."""
+        shas = set()
+        for base, rows in r.get('history', {}).items():
+            shas.add(base)
+            shas.update(row['sha'] for row in rows)
+        return shas
+
+    @staticmethod
+    def _is_commit_sha(value: str) -> bool:
+        """A full 40-character lowercase hex commit SHA (a tag or branch name is never one)."""
+        return len(value) == 40 and all(c in '0123456789abcdef' for c in value)
+
+    @classmethod
+    def _reaches(cls, r: dict, base: str, head: str) -> bool:
+        """True when `base` is `head` or an ancestor of it on the recorded history (walks the chain back)."""
+        if base == head:
+            return True
+        # The recorded main history as one ordered list: each segment's base, then its rows, segment by segment.
+        # `base` is an ancestor of `head` when it comes before `head` in that list. A row inside a segment counts,
+        # which _history_after (chain keys only) does not follow.
+        ordered = []
+        for start, rows in r.get('history', {}).items():
+            ordered.append(start)
+            ordered.extend(row['sha'] for row in rows)
+        if base not in ordered or head not in ordered:
+            return False
+        return ordered.index(base) < ordered.index(head)
 
     @staticmethod
     def _attributed(r: dict, sha: str) -> list[int]:

@@ -1579,15 +1579,27 @@ class ProjectWorker:
     def with_attribution_flag(self, facts: dict, baseline: dict | None, main: str, state: dict | None) -> dict:
         """Set `unattributed_commits` from the coordinator's persisted refusal for this baseline and main.
 
-        Not cached: the flag is applied to every read, so the facts cache key does not change with it. It is
-        True only while the stored refusal names the same baseline tag and candidate. The decision key changes
-        with it, so the AI sees the refusal once and the answer is cached under that key.
+        Not cached: applied to every read, so the facts cache key does not change with it. True only while the
+        stored refusal names the same baseline tag and a candidate that is still an ancestor of main (the caller
+        drops it otherwise). When True, one synthetic non-Renovate row (`n` None) is added to `unreleased` and
+        counted in `non_renovate_total`, so the AI sees the unattributed work as data and the gate refuses
+        technical types on the usual Renovate-only rule. The decision key changes with the flag, so the AI is
+        asked once and the answer is cached under that key.
         """
         coord = (state or {}).get("coordinator") if isinstance(state, dict) else None
         refusal = coord.get("attribution_refused") if isinstance(coord, dict) else None
         base_tag = baseline.get("tag_name") if baseline else None
-        facts["unattributed_commits"] = bool(isinstance(refusal, dict) and refusal.get("baseline") == base_tag
-                                             and refusal.get("candidate") == main)
+        # Matches the main it was verified against: the refused candidate itself, or a later main it was confirmed
+        # to be an ancestor of when the candidate moved (refusal_survives_move stores that main).
+        flagged = bool(isinstance(refusal, dict) and refusal.get("baseline") == base_tag
+                       and main in (refusal.get("candidate"), refusal.get("verified_main")))
+        facts["unattributed_commits"] = flagged
+        if flagged:
+            unreleased = [dict(row) for row in facts.get("unreleased", []) if isinstance(row, dict)]
+            unreleased.append({"n": None, "title": "commit(s) on main without a pull request", "renovate": False})
+            facts["unreleased"] = unreleased
+            facts["unreleased_total"] = int(facts.get("unreleased_total", 0)) + 1
+            facts["non_renovate_total"] = int(facts.get("non_renovate_total", 0)) + 1
         return facts
 
     def with_maintenance_flag(self, facts: dict, baseline: dict | None) -> dict:
@@ -1763,17 +1775,40 @@ class ProjectWorker:
         if item["status"].lower() != "in progress":
             self.project.set_status(item, "In Progress")
 
-    def reset_coordinator(self, coord: dict, *, phase: str, candidate: str | None = None):
+    def reset_coordinator(self, coord: dict, *, phase: str, candidate: str | None = None,
+                          keep_refusal: bool = False):
         """Invalidate everything that depended on the previous candidate or baseline."""
         # The request nonce is dropped too: the next request gets a new one, so no earlier request is re-adopted.
         coord.update(phase=phase, request=None, request_nonce=None,
                      qualification={"sha": None, "run_id": None, "dispatched_at": None})
-        # A stored attribution refusal names one (baseline, candidate). A reset that moves to a candidate drops it.
-        # The publish refusal itself resets without a candidate and keeps it, so the next pass does not re-read.
-        if candidate is not None:
+        # A stored attribution refusal names one (baseline, candidate). A reset that moves to a new candidate drops
+        # it unless the caller checked that the refused candidate is still an ancestor (refusal_survives_move).
+        # The publish refusal resets without a candidate and keeps it, so the next pass does not re-read.
+        if candidate is not None and not keep_refusal:
             coord.pop("attribution_refused", None)
         if candidate is not None:
             coord["candidate"] = candidate
+
+    def refusal_survives_move(self, coord: dict, baseline: dict | None, main: str) -> bool:
+        """True when the stored attribution refusal still applies to the new main: same baseline, and the refused
+        candidate is an ancestor of `main` (compare status ahead or identical).
+
+        When True the refusal is re-verified against `main` and stored as `verified_main`, so the flag applies
+        without another read. Only reduces cost: the publish attribution still runs in full on whatever candidate
+        is finally published. Any compare error drops the refusal (fail closed).
+        """
+        refused = coord.get("attribution_refused")
+        base_tag = baseline.get("tag_name") if baseline else None
+        if not isinstance(refused, dict) or not base_tag or refused.get("baseline") != base_tag:
+            return False
+        try:
+            data = gh_json("api", f"repos/{self.repo}/compare/{refused.get('candidate')}...{main}")
+        except (ValueError, ControllerError):
+            return False
+        if isinstance(data, dict) and data.get("status") in ("ahead", "identical"):
+            refused["verified_main"] = main
+            return True
+        return False
 
     def coordinate_release(self, state: dict, items: list[dict], ai_allowed: bool):
         """Advance the single coordinator. Every pass re-reads main and the baseline first."""
@@ -1798,7 +1833,8 @@ class ProjectWorker:
             self.reset_coordinator(coord, phase="prepare", candidate=main)
             coord["tag"], coord["version_scope"] = None, []
         if coord["phase"] in ("prepare", "qualify", "approval", "publish") and main != coord.get("candidate"):
-            self.reset_coordinator(coord, phase="prepare", candidate=main)
+            keep = self.refusal_survives_move(coord, baseline, main)
+            self.reset_coordinator(coord, phase="prepare", candidate=main, keep_refusal=keep)
         if coord["type"] != "FEATURE" and coord["phase"] != "verify":
             if not self.refresh_technical_type(state, baseline, main, ai_allowed):
                 self.save_release_state(state)
@@ -2008,7 +2044,8 @@ class ProjectWorker:
         coord = state["coordinator"]
         tag, sha = coord["tag"], coord["candidate"]
         if main != sha:
-            self.reset_coordinator(coord, phase="prepare", candidate=main)
+            keep = self.refusal_survives_move(coord, baseline, main)
+            self.reset_coordinator(coord, phase="prepare", candidate=main, keep_refusal=keep)
             self.save_release_state(state)
             return
         if baseline and coord.get("baseline") != baseline["tag_name"]:

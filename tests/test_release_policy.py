@@ -175,6 +175,15 @@ class ReleasePolicyTests(unittest.TestCase):
         del missing['unattributed_commits']
         self.assertIsNotNone(rp.gate_decision('MAINTENANCE',missing))
 
+    def test_decision_prompt_is_the_approved_text_with_no_extra_sentence(self):
+        # Spec §1a: the approved prompt is kept unchanged. Attribution reaches the AI as data (the facts), not as an
+        # added sentence in the prompt.
+        self.assertNotIn('unattributed_commits',rp.DECISION_PROMPT)
+        self.assertTrue(rp.DECISION_PROMPT.startswith('Decide release eligibility using these rules in order:'))
+        self.assertEqual(rp.DECISION_PROMPT.count('{compact_repository_state}'),1)
+        self.assertIn('Include all Renovate changes in the upcoming\nFEATURE release instead.\n\nRepository state:',
+                      rp.DECISION_PROMPT)
+
     def test_unknown_outcome_is_refused(self):
         self.assertIsNotNone(rp.gate_decision('BUGFIX',facts()))
 
@@ -424,6 +433,14 @@ class ReleasePolicyTests(unittest.TestCase):
         title=bullet[len('- '):-len(' (#3)')]
         self.assertLessEqual(len(title.replace('\u200b','')),200)
         self.assertNotIn(f'https://github.com/{REPO}/compare/',text)
+
+    def test_release_notes_list_the_unattributed_row_without_a_pr_number(self):
+        # Minor 1 follow-up: the synthetic row (n None) is a change line with no "(#None)"; a real PR keeps its number.
+        synthetic={'n':None,'title':'commit(s) on main without a pull request','renovate':False}
+        text=rp.release_notes('v1.2.5','v1.2.4',[synthetic,pr(4,'example-dev')],REPO)
+        self.assertNotIn('#None',text)
+        self.assertIn('- commit(s) on main without a pull request\n',text)
+        self.assertIn('(#4)',text)
 
     def test_release_notes_refuse_non_semver_tags_and_bad_numbers(self):
         with self.assertRaises(ValueError):

@@ -1135,8 +1135,78 @@ class TechnicalReleaseScenario(CoordinatorHarness):
         self.assertEqual(self.mutations_to(f'issues/{number}')[writes_before:], [],
                          'no repeated coordinator PATCH while the refusal stands')
         self.assertIsNone(self.store.tag(REPO, 'v1.2.5'))
-        flagged = [c for c in self.ai_calls[before_calls - 1:] if 'unattributed_commits' in c[0]]
-        self.assertTrue(flagged, 'the decision after the refusal sees unattributed_commits: true')
+        # Minor 3: the decision prompt carries the facts JSON with the flag and the synthetic non-Renovate row.
+        facts = self._facts_in_prompt(self.ai_calls[before_calls][0])
+        self.assertIs(facts['unattributed_commits'], True, 'the flag is true in the facts JSON, not just its name')
+        synthetic = [row for row in facts['unreleased'] if row.get('n') is None]
+        self.assertEqual(synthetic, [{'n': None, 'title': 'commit(s) on main without a pull request', 'renovate': False}])
+        self.assertEqual(facts['non_renovate_total'], 1, 'the synthetic row counts as non-Renovate work')
+
+    @staticmethod
+    def _facts_in_prompt(prompt: str) -> dict:
+        """The facts JSON object embedded in a decision prompt (the approved template ends it before 'Return exactly')."""
+        start = prompt.index('{"')
+        decoder = json.JSONDecoder()
+        obj, _ = decoder.raw_decode(prompt[start:])
+        return obj
+
+    def test_renovate_merge_after_a_refusal_keeps_the_refusal_without_an_unflagged_decision_or_attribution_cycle(self):
+        # Oracle Minor 2: the refused direct commit stays an ancestor when a Renovate PR merges on top of it. The
+        # refusal survives the move (compare ahead), so no unflagged decision is requested and the stored refusal
+        # still flags the next decision; attribution is not re-run on each pass until the candidate changes.
+        direct = self._direct_commit_on_main()
+        self.ai_replies.extend(['MAINTENANCE'])
+        self.run_release(); self.run_release(); self.run_release()
+        self.assertEqual(self.coord().get('attribution_refused', {}).get('candidate'), direct)
+        # Renovate PR merges on top of the refused commit: main moves, the refused commit is still an ancestor.
+        renovate = self.merged_pr(title=RENOVATE_TITLE, renovate=True)
+        new_main = _sha('renovate-after-refusal', REPO)
+        self.store.add_commits_after(REPO, OLD, [(_sha('commit', REPO, str(n)), [n]) for n in sorted(
+            p['number'] for p in self.store.read()['repos'][REPO]['prs'].values() if p['merged_at'] and p['number'] != renovate)]
+            + [(direct, []), (new_main, [renovate])])
+        self.set_main(new_main)
+        self.green_run(new_main)
+        attribution_calls = []
+        real = ctl.releases.unattributed_commits
+        def counted(*a, **kw):
+            attribution_calls.append(a)
+            return real(*a, **kw)
+        self.ai_replies.extend(['NO_RELEASE'])
+        ai_before = self.ai_count()
+        with mock.patch.object(ctl.releases, 'unattributed_commits', side_effect=counted):
+            self.run_release()                           # main moved: decision with the flag still applied
+            after_move = self.ai_count()
+            for _ in range(4):
+                self.run_release()
+        decisions = self.ai_calls[ai_before:]
+        self.assertEqual(len(decisions), 1, 'the moved main gets one decision, not one per pass')
+        facts = self._facts_in_prompt(decisions[0][0])
+        self.assertIs(facts['unattributed_commits'], True, 'the decision after the move still carries the refusal')
+        self.assertEqual(self.ai_count(), after_move, 'idle passes make no further decision')
+        self.assertEqual(attribution_calls, [], 'no publish attribution cycle runs while the refusal is kept')
+        self.assertIsNone(self.store.tag(REPO, 'v1.2.5'))
+
+    def test_main_that_drops_the_refused_commit_drops_the_refusal(self):
+        # Oracle Minor 2 (the other branch): main moves to a history that no longer contains the refused candidate.
+        # The compare is not ahead, so the refusal is dropped and a new decision is made without the stale flag.
+        direct = self._direct_commit_on_main()
+        self.ai_replies.extend(['MAINTENANCE'])
+        self.run_release(); self.run_release(); self.run_release()
+        self.assertEqual(self.coord().get('attribution_refused', {}).get('candidate'), direct)
+        # Rebuilt main: the same Renovate PRs, without the direct commit, ending on a new commit.
+        numbers = sorted(p['number'] for p in self.store.read()['repos'][REPO]['prs'].values() if p['merged_at'])
+        rebuilt = _sha('rebuilt-main', REPO)
+        self.store.add_commits_after(REPO, OLD, [(_sha('commit', REPO, str(n)), [n]) for n in numbers[:-1]]
+                                     + [(rebuilt, [numbers[-1]])])
+        self.set_main(rebuilt)
+        self.green_run(rebuilt)
+        self.ai_replies.extend(['NO_RELEASE'])
+        ai_before = self.ai_count()
+        self.run_release()
+        self.assertNotIn('attribution_refused', self.coord(), 'a refused commit that is not an ancestor is dropped')
+        self.assertEqual(self.ai_count() - ai_before, 1, 'the new main gets one decision')
+        facts = self._facts_in_prompt(self.ai_calls[ai_before][0])
+        self.assertIs(facts['unattributed_commits'], False, 'the decision for the rebuilt main is not flagged')
 
     def test_feature_answer_after_direct_commit_refusal_converts_the_coordinator_and_waits_for_approval(self):
         # Minor 1: the AI picks FEATURE for the unattributed commit; the coordinator converts and needs approval.

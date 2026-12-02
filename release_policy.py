@@ -522,10 +522,6 @@ a FEATURE release awaits approval.
 Include all Renovate changes in the upcoming
 FEATURE release instead.
 
-A commit on main that no verified Renovate PR
-explains (unattributed_commits: true) blocks HOTFIX
-and MAINTENANCE: answer FEATURE, which needs approval.
-
 Repository state:
 {compact_repository_state}
 
@@ -661,6 +657,10 @@ def release_notes(tag: str, previous_tag: str | None, prs: list[dict], repo: str
     changes, dependencies = [], []
     for pr in prs:
         number = pr.get('number') if isinstance(pr, dict) else None
+        if number is None and isinstance(pr, dict) and pr.get('renovate') is False:
+            # The synthetic unattributed-commits row (no PR): listed as a change, never as "(#None)".
+            changes.append(f'- {clean(pr.get("title"))}')
+            continue
         if not isinstance(number, int) or isinstance(number, bool):
             raise ValueError('release notes need integer PR numbers')
         line = f'- {clean(pr.get("title"))} (#{number})'
