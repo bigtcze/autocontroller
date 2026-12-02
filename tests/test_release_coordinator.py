@@ -11,6 +11,7 @@ import json
 import shutil
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -863,3 +864,111 @@ class PublishIdempotency(CoordinatorHarness):
         with self.assertRaises(ctl.ControllerError):
             self.run_release()
         self.assertEqual(self.mutations_to('refs'), [], 'a foreign tag is never moved')
+
+
+class DevelopmentFirstScheduling(CoordinatorHarness):
+    """Owner refinement of spec §1a: no release-decision AI while admitted development is unfinished.
+
+    Three queued tickets run through the real `one_iteration`. Each completion merges a PR, a Renovate
+    PR merges and the maintenance day threshold crosses, but a ticket is still open, so polls and
+    restarts make zero decision calls. Only when the last ticket settles is the decision made, once,
+    over the cumulative merged scope; polls and a restart then add nothing.
+    """
+
+    def _queue(self, title: str) -> int:
+        return self.store.add_issue(REPO, title=title, body='', project=f'{OWNER}/7', status='Backlog')
+
+    def _complete(self, number: int, title: str):
+        """Ticket settles: its PR merges (main moves) and the Project item is Done."""
+        self.merged_pr(title=title, renovate=False)
+        self.store.set_project_status(f'{OWNER}/7', number, 'Done')
+        self.green_run(self.next_main())
+
+    def next_main(self) -> str:
+        self._main_n = getattr(self, '_main_n', 0) + 1
+        sha = _sha('main', str(self._main_n))
+        self.set_main(sha)
+        return sha
+
+    def _release_decisions(self) -> list[str]:
+        return [p for p, t in self.ai_calls if t == 'release decision']
+
+    def _merged_numbers_in_decision(self, prompt: str) -> set[int]:
+        start = prompt.index('{')
+        facts = json.loads(prompt[start:prompt.rindex('}') + 1])
+        return {row['n'] for row in facts['unreleased']}
+
+    def _poll(self, times: int):
+        """Real scheduler iterations. Queued tickets are not selected, so only the release gate runs."""
+        for _ in range(times):
+            self.worker.one_iteration()
+
+    def _restart_worker(self):
+        self.worker = ctl.ProjectWorker(self.worker.cfg, self.worker.global_cfg,
+                                        threading.Event(), threading.Lock())
+        self._stub_gates()
+        self.worker.project.project_id = 'PVT_7'
+        self.worker.project.status_field_id = 'FLD_7'
+        self.worker.project.options = {'backlog': 'OPT_7_0', 'in progress': 'OPT_7_1',
+                                       'review': 'OPT_7_2', 'done': 'OPT_7_3'}
+        self.worker.quota_clear = lambda started: None
+
+    def _stub_gates(self):
+        # Checkout, bootstrap, memory and the selector are not under test. Queued tickets stay queued.
+        for name, value in (('checkout_neutral', True), ('bootstrap_gate', False), ('memory_gate', None),
+                            ('ensure_unsafe_group_gone', None), ('recheck_blockers', None),
+                            ('select_next_issue', None)):
+            patcher = mock.patch.object(self.worker, name, return_value=value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_one_decision_after_the_last_ticket_settles_across_polls_and_restart(self):
+        self._stub_gates()
+        self.set_baseline(days_ago=20)
+        self.set_main(MAIN_A)
+        self.green_run(MAIN_A)
+        first, second, third = self._queue('dev one'), self._queue('dev two'), self._queue('dev three')
+        self.ai_replies.extend(['NO_RELEASE'] * 3)   # scripted; the gate must never reach them early
+
+        # Ticket one completes; a Renovate PR merges; maintenance crosses (baseline 20 days old).
+        self.store.set_project_status(f'{OWNER}/7', first, 'Done')
+        self.merged_pr(title='dev one', renovate=False)
+        for _ in range(3):
+            self.merged_pr(title=RENOVATE_TITLE, renovate=True, days_ago=0.2)
+        self.green_run(self.next_main())
+        self._poll(4)
+        self.assertEqual(self._release_decisions(), [],
+                         'a queued ticket blocks the decision: zero calls after an intermediate completion')
+
+        # Ticket two settles too. Ticket three is still queued: still zero calls.
+        self._complete(second, 'dev two')
+        self._poll(4)
+        self.assertEqual(self._release_decisions(), [], 'one queued ticket is still open: zero calls')
+
+        # Ticket three is blocked and its Project item is already Done (its PR merged elsewhere). Only its
+        # blocked/parked retry record stays open. That record alone must keep the release waiting.
+        self.store.set_project_status(f'{OWNER}/7', third, 'Done')
+        ctl.json_atomic(self.worker.retries_file, {f'issue:{third}': {
+            'failures': 1, 'until': time.time() + 3600, 'reason': 'blocked: waiting on dependency',
+            'blocked': {'signature': None, 'reason': 'waiting on dependency', 'checked_at': time.time()}}})
+        self._poll(4)
+        self.assertEqual(self._release_decisions(), [],
+                         'a blocked/parked retry record is open work even when its Project item is Done')
+        ctl.json_atomic(self.worker.retries_file, {})
+
+        # Last ticket settles: exactly one decision over the cumulative merged scope.
+        self._complete(third, 'dev three')
+        self._poll(1)
+        decisions = self._release_decisions()
+        self.assertEqual(len(decisions), 1, 'the last settle triggers exactly one decision')
+        merged = self._merged_numbers_in_decision(decisions[0])
+        all_merged = {n for n, p in self.store.read()['repos'][REPO]['prs'].items()
+                      if p['state'] == 'closed' and p.get('merged_at')}
+        self.assertEqual(merged, {int(n) for n in all_merged},
+                         'the decision carries every merged PR since the baseline (cumulative scope)')
+
+        # Polls and a restart add nothing: the cached decision is reused.
+        self._poll(3)
+        self._restart_worker()
+        self._poll(3)
+        self.assertEqual(len(self._release_decisions()), 1, 'polls and restart make no further decision call')
