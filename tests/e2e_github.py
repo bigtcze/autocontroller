@@ -66,6 +66,7 @@ class FakeGitHub:
         # flock serialises processes; this lock serialises threads of one process
         # (flock is per open file description and is not a thread-level guarantee).
         self._thread_lock = threading.RLock()
+        self._lose_responses: list[str] = []   # argv fragments whose next mutation loses its reply
         if not self.path.exists():
             self._write({'repos': {}, 'projects': {}, 'users': {}, 'mutations': [], 'reads': 0,
                          'next_id': 1000})
@@ -224,6 +225,35 @@ class FakeGitHub:
             return cid
         return self._txn(change)
 
+    def add_owner_comment(self, repo: str, issue: int, body: str, *, user_id: int, login: str = 'example-owner',
+                          created_at: str | None = None, updated_at: str | None = None) -> int:
+        """Test-side: a comment with an arbitrary author id/login and explicit timestamps (defaults to now-ish clock)."""
+        def change(d):
+            r = d['repos'][repo]
+            cid = self._id(d)
+            stamp = created_at or self._tick(d)
+            r['comments'].setdefault(str(issue), []).append(
+                {'id': cid, 'body': body, 'user': {'login': login, 'type': 'User', 'id': user_id},
+                 'created_at': stamp, 'updated_at': updated_at or stamp})
+            return cid
+        return self._txn(change)
+
+    def set_viewer(self, repo: str, *, login: str = 'example-controller', user_id: int = 8008):
+        """Test-side: the authenticated account `gh api user` returns for this world."""
+        self._txn(lambda d: d.setdefault('viewer', {}).update({'login': login, 'id': user_id, 'type': 'User'}))
+
+    def set_workflow_runs(self, repo: str, workflow: str, rows: list[dict], jobs: dict | None = None):
+        """Test-side: runs of a workflow file, with optional job listings keyed by run id."""
+        def change(d):
+            r = d['repos'][repo]
+            r.setdefault('wf_runs', {})[workflow] = rows
+            r.setdefault('run_jobs', {}).update({str(k): v for k, v in (jobs or {}).items()})
+        self._txn(change)
+
+    def set_advisory(self, ident: str, severity: str):
+        """Test-side: a global advisory with a severity (GHSA or CVE identifier)."""
+        self._txn(lambda d: d.setdefault('advisories', {}).__setitem__(ident.lower(), {'severity': severity}))
+
     def add_push_run(self, repo: str, sha: str, status: str, conclusion: str | None = None):
         """Test-side: a required.yml push run for an exact commit (e.g. a release candidate on main)."""
         def change(d):
@@ -308,11 +338,20 @@ class FakeGitHub:
         status, value = self._txn(change)
         if status == 'error':
             raise ctl.ControllerError(value)
+        if self._lose_responses and self._is_mutating(argv) and self._lose_responses[0] in ' '.join(argv):
+            # The write committed on GitHub, but the HTTP response never reached the controller.
+            self._lose_responses.pop(0)
+            raise ctl.ControllerError(f"Command rc=1: {' '.join(argv)}: connection reset after commit")
         return value
+
+    def lose_response_for(self, fragment: str):
+        """Next mutating call whose argv contains `fragment` commits, then its response is lost."""
+        self._lose_responses.append(fragment)
 
     @staticmethod
     def _is_mutating(argv: list[str]) -> bool:
         if argv[1:3] in (['issue', 'close'], ['issue', 'reopen'], ['pr', 'merge'], ['project', 'item-edit'],
+                         ['project', 'item-add'],
                          ['pr', 'create'], ['pr', 'ready'], ['pr', 'sync'], ['issue', 'comment'],
                          ['release', 'create']):
             return True
@@ -339,6 +378,8 @@ class FakeGitHub:
             return json.dumps({'items': items, 'totalCount': len(items)})
         if argv[1:3] == ['project', 'item-edit']:
             return self._item_edit(d, argv)
+        if argv[1:3] == ['project', 'item-add']:
+            return self._item_add(d, argv)
         if argv[1:3] in (['issue', 'close'], ['issue', 'reopen']):
             repo = argv[argv.index('--repo') + 1]
             issue = d['repos'][repo]['issues'][argv[3]]
@@ -381,6 +422,19 @@ class FakeGitHub:
         if key not in d['projects']:
             raise UnmodelledCall(f'unknown project {key}')
         return d['projects'][key]
+
+    def _item_add(self, d: dict, argv: list[str]) -> str:
+        """`gh project item-add <n> --owner o --url <issue url>`: admits an Issue as Backlog."""
+        owner, url = argv[argv.index('--owner') + 1], argv[argv.index('--url') + 1]
+        m = re.fullmatch(r'https://github\.com/([^/]+/[^/]+)/issues/(\d+)', url)
+        if not m:
+            raise ctl.ControllerError(f'Command rc=1: unknown item url {url}')
+        repo, n = m.group(1), m.group(2)
+        key = next((k for k, p in d['projects'].items() if p['owner'] == owner and p['repo'] == repo), None)
+        if key is None or n not in d['repos'][repo]['issues']:
+            raise ctl.ControllerError(f'Command rc=1: cannot add {url} to project {owner}')
+        d['projects'][key]['items'].setdefault(n, {'item_id': f'PVTI_{repo}_{n}', 'status': 'Backlog'})
+        return json.dumps({'id': d['projects'][key]['items'][n]['item_id']})
 
     def _item_edit(self, d: dict, argv: list[str]) -> str:
         item_id = argv[argv.index('--id') + 1]
@@ -451,6 +505,10 @@ class FakeGitHub:
         method = argv[argv.index('--method') + 1] if '--method' in argv else 'GET'
         if argv[2] == 'graphql':
             return json.dumps(self._graphql(d, argv))
+        if argv[2:3] == ['user'] and method == 'GET':
+            return json.dumps(d.get('viewer') or {'login': 'example-controller', 'id': 8008, 'type': 'User'})
+        if argv[2:3] == ['advisories'] or (len(argv) > 2 and str(argv[2]).startswith('advisories')):
+            return json.dumps(self._advisory(d, argv[2]))
         path = next((a for a in argv[2:] if a.startswith(('repos/', 'search/'))), None)
         if path is None:
             raise UnmodelledCall(f'unmodelled api call: {argv}')
@@ -464,12 +522,45 @@ class FakeGitHub:
         query = {k: v[0] for k, v in parse_qs(url.query).items()}
         if method == 'GET':
             # `gh api --method GET ... -f k=v` sends k=v as URL query parameters (this is how
-            # release_policy.merged_since sends its search `q`). Merge them in, URL first.
+            # release_policy.unreleased_prs sends its search `q`). Merge them in, URL first.
             query.update(body)
             return json.dumps(self._get(d, parts, query, argv, '--slurp' in argv))
         if method == 'POST':
             return json.dumps(self._post(d, parts, body, argv, actor))
+        if method == 'PATCH':
+            return json.dumps(self._patch(d, parts, body, argv))
         raise UnmodelledCall(f'unmodelled method {method}: {argv}')
+
+    def _advisory(self, d: dict, path: str) -> dict | list:
+        """`advisories/GHSA-…` (one object) or `advisories?cve_id=CVE-…` (a list), from the test-seeded table."""
+        table = d.get('advisories', {})
+        if path.startswith('advisories/'):
+            ident = path.split('/', 1)[1].lower()
+            row = table.get(ident)
+            if row is None:
+                raise _not_found([path])
+            return {'ghsa_id': ident, 'severity': row['severity']}
+        m = re.search(r'cve_id=(CVE-\d{4}-\d+)', path, re.I)
+        if not m:
+            raise UnmodelledCall(f'unmodelled advisory query: {path}')
+        row = table.get(m.group(1).lower())
+        return [{'cve_id': m.group(1).lower(), 'severity': row['severity']}] if row else []
+
+    def _patch(self, d, parts, body, argv):
+        repo = f'{parts[1]}/{parts[2]}'
+        r = d['repos'].get(repo)
+        if r is None or parts[3:4] != ['issues'] or len(parts) != 5 or parts[4] not in r['issues']:
+            raise _not_found(argv)
+        issue = r['issues'][parts[4]]
+        if 'state' in body:
+            if body['state'] not in ('open', 'closed'):
+                raise ctl.ControllerError('Command rc=1: invalid state (HTTP 422)')
+            issue['state'] = body['state']
+            if body['state'] == 'open':
+                r.setdefault('reopens', {}).setdefault(parts[4], []).append(self._tick(d))
+        if 'body' in body:
+            issue['body'] = body['body']
+        return self._public_issue(issue)
 
     def _get(self, d, parts, query, argv, slurp):
         if parts[0] == 'search':
@@ -500,6 +591,8 @@ class FakeGitHub:
                 rows = [x for x in rows if wanted <= {label['name'] for label in x.get('labels', [])}]
             if query.get('state') == 'open':
                 rows = [x for x in rows if x.get('state') == 'open']
+            if 'creator' in query:
+                rows = [x for x in rows if (x.get('user') or {}).get('login') == query['creator']]
             rows = sorted(rows, key=lambda x: -x['number'])
             return [rows] if slurp else rows
         if rest[:1] == ['issues'] and len(rest) == 2:
@@ -554,6 +647,17 @@ class FakeGitHub:
             sha = query.get('head_sha', '')
             rows = [x for x in r['runs'] if x['head_sha'] == sha and x['event'] == 'push']
             return {'workflow_runs': rows}
+        if rest[:2] == ['actions', 'workflows'] and len(rest) == 4 and rest[3] == 'runs':
+            # Runs of any workflow file (qualification). Path and head sha match release_policy's filters.
+            wf = rest[2]
+            sha = query.get('head_sha', '')
+            rows = [x for x in r.get('wf_runs', {}).get(wf, []) if x.get('head_sha') == sha]
+            return {'total_count': len(rows), 'workflow_runs': rows}
+        if rest[:2] == ['actions', 'runs'] and len(rest) == 4 and rest[3] == 'jobs':
+            jobs = r.get('run_jobs', {}).get(rest[2])
+            if jobs is None:
+                raise _not_found(argv)
+            return {'total_count': len(jobs), 'jobs': jobs}
         if rest[:2] == ['actions', 'workflows'] and len(rest) == 3:
             if rest[2] not in r['workflows']:
                 raise _not_found(argv)
@@ -561,7 +665,7 @@ class FakeGitHub:
         raise UnmodelledCall(f'unmodelled GET {"/".join(parts)} {query}')
 
     def _search_issues(self, d: dict, query: dict, argv: list[str]):
-        """Model only the merged-PR query shape used by release_policy.merged_since."""
+        """Model only the merged-PR query shape used by release_policy.unreleased_prs."""
         q = query.get('q', '')
         m = re.fullmatch(r'repo:(\S+) is:pr is:merged base:(\S+) merged:>=(\d{4}-\d{2}-\d{2})', q)
         if not m:
@@ -580,10 +684,31 @@ class FakeGitHub:
         r = d['repos'][repo]
         rest = parts[3:]
         if rest[:1] == ['issues'] and len(rest) == 3 and rest[2] == 'comments':
+            # Like GitHub: a POSTed comment is authored by the authenticated account.
             cid = self._id(d)
-            comment = {'id': cid, 'body': body.get('body', ''), 'user': {'login': 'example-bot', 'type': 'Bot', 'id': 5005}}
+            viewer = d.get('viewer') or {'login': 'example-controller', 'id': 8008, 'type': 'User'}
+            stamp = self._tick(d)
+            comment = {'id': cid, 'body': body.get('body', ''), 'created_at': stamp, 'updated_at': stamp,
+                       'user': {'login': viewer['login'], 'type': 'User', 'id': viewer['id']}}
             r['comments'].setdefault(rest[1], []).append(comment)
             return comment
+        if rest == ['issues'] and len(rest) == 1:
+            # POST repos/<repo>/issues: a new Issue authored by the verified viewer account.
+            viewer = d.get('viewer') or {'login': 'example-controller', 'id': 8008, 'type': 'User'}
+            n = max([int(k) for k in r['issues']] + [int(k) for k in r['prs']] + [0]) + 1
+            labels = [x for x in body.get('labels[]', '').split(',') if x] if 'labels[]' in body else []
+            r['labels'] = sorted(set(r.get('labels', [])) | set(labels))
+            r['issues'][str(n)] = {'number': n, 'title': body.get('title', ''), 'body': body.get('body', ''),
+                                   'state': 'open', 'author_association': 'OWNER',
+                                   'user': {'login': viewer['login'], 'type': 'User', 'id': viewer['id']},
+                                   'labels': [{'name': x} for x in labels], 'milestone': None,
+                                   'assignees': [], 'comments': 0,
+                                   'html_url': f'https://github.com/{repo}/issues/{n}'}
+            return self._public_issue(r['issues'][str(n)])
+        if rest[:2] == ['actions', 'workflows'] and len(rest) == 4 and rest[3] == 'dispatches':
+            # workflow_dispatch: records the request; a completed run is test-seeded, never invented here.
+            r.setdefault('dispatches', []).append({'workflow': rest[2], 'ref': body.get('ref')})
+            return {}
         if rest == ['git', 'tags']:
             obj = self._id(d)
             sha = _sha('tagobj', repo, body['tag'], body['object'], str(obj))

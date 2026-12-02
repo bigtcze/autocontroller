@@ -90,9 +90,11 @@ Repositories that cannot use branch protection or rulesets cannot be onboarded u
 ## Release is blocked
 
 - An open Issue with the `release-blocker` label blocks a release.
-- A feature release waits for the configured approver's reply to the controller's request comment. The exact strings and rules are in [USAGE.md](USAGE.md#releases).
+- A feature release waits for an approval on the coordinator Issue. The controller's own account must post a new comment with the exact text the request asks for, for the exact commit. Any change to `main` makes the request stale, and a new one is posted. The exact rules are in [USAGE.md](USAGE.md#releases) and [SECURITY.md](SECURITY.md#release-approval).
+- An approval from any other account, or one that was edited, does not count.
 - Main CI must be green on the candidate commit before publication.
-- For AutoController's own feature or initial releases, the `release.yml` candidate job also requires `docs/releases/<tag>.evidence.json`. The controller does not read it. See [releases/README.md](releases/README.md).
+- A missing `release-blocker` label blocks a release. If the label was never created (for example, a repository enrolled before onboarding created it), create it by hand.
+- A failed product-qualification run for a candidate is not re-dispatched. The controller opens one `release-blocker` repair Issue and waits for a new commit on `main`.
 
 ## Installed on an unsupported system
 

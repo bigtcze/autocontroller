@@ -11,7 +11,7 @@
   prompt-directed behaviour, review protocol), `MEMORY.md`, `SECURITY.md`,
   `OPERATIONS.md`, `TROUBLESHOOTING.md`, `DEVELOPMENT.md`, and `VALIDATION.md`
   (release-readiness evidence and limitations). `E2E_TESTING.md`,
-  `ONBOARDING_TESTING.md`, `VM_TESTING.md` and `releases/README.md` are linked,
+  `ONBOARDING_TESTING.md` and `VM_TESTING.md` are linked,
   not duplicated. Public docs must be understandable without `AGENTS.md` or
   `.agents/`.
 - `docs/VALIDATION.md`: release-readiness matrix — what automated tests and CI

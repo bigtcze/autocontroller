@@ -11,5 +11,7 @@
   "drain_timeout_seconds": 600,
   "update_repository": "bigtcze/autocontroller",
   "retry_max_seconds": 14400,
+  "release_decision_agent": "explorer",
+  "release_decision_timeout_seconds": 300,
   "projects": []
 }

@@ -68,9 +68,6 @@ class BlockedTaskBase(unittest.TestCase):
         p = patch.object(m, 'renovate_prs', return_value=[])
         p.start()
         self.addCleanup(p.stop)
-        p = patch.object(w, 'check_maintenance', return_value=None)
-        p.start()
-        self.addCleanup(p.stop)
         self.board = [issue(11)]
 
     def fake_gh_json(self, *args, **kw):
@@ -326,27 +323,6 @@ class ActionablePathUnchanged(BlockedTaskBase):
         self.assertNotIn('blocked', w.retry_map().get('issue:11', {}))
 
 
-class ReleaseGateUnchanged(BlockedTaskBase):
-    def test_release_approval_polls_without_ai_despite_other_blocked_entry(self):
-        w = self.worker
-        m.json_atomic(w.retries_file, {'issue:12': {'failures': 1, 'until': time.time() + 86400,
-                                                    'reason': 'blocked: x',
-                                                    'blocked': {'signature': 's', 'reason': 'x',
-                                                                'checked_at': 0}}})
-        m.json_atomic(w.cycle_state, {'kind': 'issue', 'number': 11, 'url': self.board[0]['url'],
-                                      'phase': 'release-approval', 'release_tag': 'v2.0.0',
-                                      'release_sha': SHA, 'started': time.time()})
-        with patch.object(w, 'publish_release_cycle') as publish, patch.object(w, 'run_wrapper') as run:
-            self.iterate([issue(11)])
-        publish.assert_called_once()
-        run.assert_not_called()
-
-    def test_work_prompt_keeps_release_approval_wording(self):
-        prompt = m.work_prompt('org/repo', 'issue', 11, 'https://github.com/org/repo/issues/11',
-                               project_owner='org', project_number=2)
-        self.assertIn('skip a requested feature release approval', prompt)
-
-
 class RecheckFailureIsolated(BlockedTaskBase):
     """B1: one failing GitHub read must not stall unrelated active work."""
 
@@ -401,21 +377,6 @@ class RecheckFailureIsolated(BlockedTaskBase):
             self.assertTrue(any(c.args[0] == 'blocked-recheck:issue:11' for c in notice.call_args_list))
             w._cycle('issue', 12, issue(12)['url'], None)
         ci.assert_called_once()
-
-    def test_release_approval_still_reaches_publish_despite_failed_recheck(self):
-        w = self.worker
-        self.park()
-        m.json_atomic(w.cycle_state, {'kind': 'issue', 'number': 12, 'url': issue(12)['url'],
-                                      'phase': 'release-approval', 'release_tag': 'v2.0.0',
-                                      'release_sha': SHA, 'started': time.time()})
-        with patch.object(m, 'blockers_of', side_effect=m.ControllerError('boom')), \
-             patch.object(m.time, 'time', return_value=time.time() + w.interval + 5), \
-             patch.object(w, 'publish_release_cycle') as publish, patch.object(w, 'run_wrapper') as run:
-            w.recheck_blockers()
-            w.one_iteration()
-        publish.assert_called_once()
-        run.assert_not_called()
-
 
 class RecordFailureNoRerun(BlockedTaskBase):
     """N1: a GitHub failure while recording the blocker must not cause an agent rerun."""
@@ -480,18 +441,6 @@ class RestoreCrashAndMaintenance(BlockedTaskBase):
             self.pr = draft_pr(draft=False)
             w._cycle('issue', 11, self.board[0]['url'], None)
         run.assert_called_once()
-
-    def test_stale_maintenance_tag_is_not_resumed(self):
-        w = self.worker
-        m.json_atomic(w.retries_file, {'maintenance:0': {'failures': 1, 'until': 0, 'reason': 'blocked: x',
-                                                          'blocked': {'signature': 's', 'reason': 'x',
-                                                                      'checked_at': 0},
-                                                          'parked': {'kind': 'maintenance', 'number': 0,
-                                                                     'url': 'v1.0.0', 'release_tag': 'v1.0.0',
-                                                                     'phase': 'code', 'started': 0}}})
-        self.assertIsNone(w.restore_parked('maintenance', 0, 'v1.1.0'))
-        restored = w.restore_parked('maintenance', 0, 'v1.0.0')
-        self.assertEqual(restored['release_tag'], 'v1.0.0')
 
     def test_bootstrap_task_with_marker_is_retained_not_parked(self):
         w = self.worker

@@ -273,21 +273,9 @@ class MarkerPrSelectionTests(unittest.TestCase):
         with patch.object(m,'gh_api_pages',return_value=[headless]):
             self.assertIsNone(m.repair_pr(REPO,21))
 
-    def test_release_preparation_fork_with_marker_ignored(self):
-        fork={'number':70,'state':'open','body':'Autocontroller-Release: v1.2.5',
-              'head':{'ref':'x','repo':{'full_name':'attacker/repo'}},'base':{'ref':'main','repo':{'full_name':REPO}}}
-        own={'number':71,'state':'open','body':'Autocontroller-Release: v1.2.5',
-             'head':{'ref':'release','repo':{'full_name':REPO}},'base':{'ref':'main','repo':{'full_name':REPO}}}
-        with patch.object(m,'gh_api_pages',return_value=[fork,own]):
-            self.assertEqual(m.release_preparation_pr(REPO,'v1.2.5')['number'],71)
-        with patch.object(m,'gh_api_pages',return_value=[fork]):
-            self.assertIsNone(m.release_preparation_pr(REPO,'v1.2.5'))
-
-    def test_release_preparation_two_same_repo_still_error(self):
-        a={'number':71,'state':'open','body':'Autocontroller-Release: v1.2.5','head':{'ref':'a','repo':{'full_name':REPO}}}
-        b={'number':72,'state':'open','body':'Autocontroller-Release: v1.2.5','head':{'ref':'b','repo':{'full_name':REPO}}}
-        with patch.object(m,'gh_api_pages',return_value=[a,b]):
-            with self.assertRaises(m.ControllerError):m.release_preparation_pr(REPO,'v1.2.5')
+    def test_release_preparation_marker_is_no_longer_a_pr_selector(self):
+        # Releases are coordinated by a GitHub Issue; the release PR trailer is no longer a selector.
+        self.assertFalse(hasattr(m,'release_preparation_pr'))
 
 
 if __name__=='__main__':unittest.main()

@@ -41,7 +41,7 @@ def onboarded_cfg(directory):
     that onboarding.py writes exactly this shape, so this cannot drift silently."""
     return onboarded_project_entry(name='repo', repo=REPO, directory=directory, base_branch='main',
                                    project_owner='org', project_number=2, bootstrap_issue=BOOT,
-                                   merge_method='squash', approver='example-owner')
+                                   merge_method='squash')
 
 
 def executable_strings_containing(tree, needle):
@@ -130,7 +130,6 @@ class ControllerCase(unittest.TestCase):
         self.p(self.w, 'checkout_neutral', return_value=True)
         self.p(self.w, 'checkout_state', return_value=('main', False))
         self.p(self.w, 'quota_until', return_value=0)
-        self.p(self.w, 'check_maintenance', return_value=None)
         self.p(self.w, 'cleanup_checkout')
         self.renovate = self.p(m, 'renovate_prs', return_value=[])
         self.issue_state = self.p(m, 'issue_state', return_value='open')
@@ -326,6 +325,19 @@ class AdmissionWithoutReady(ControllerCase):
 
     def test_empty_board_with_open_unlinked_repository_issues_makes_no_ai_call(self):
         self.items.return_value = []
+        # Release reads are fixtured explicitly: no published release, no merged PRs, so release is not
+        # due and the release decision (the only AI-capable release step) is never reached.
+        def fixtured(*args, **kwargs):
+            # gh_api_pages sends ('api', '--method', 'GET', <path>, ...); branch reads are ('api', <path>).
+            path = next((a for a in args if isinstance(a, str) and a.startswith('repos/')), '')
+            if path == 'repos/org/repo/releases?per_page=100':
+                return []
+            if path == 'repos/org/repo/branches/main':
+                return {'commit': {'sha': 'a' * 40}}
+            if '/actions/workflows/required.yml/runs?' in path:
+                return {'workflow_runs': []}  # no main CI yet: release waits, never decides
+            return self.activity_only_fixture(*args, **kwargs)
+        self.gh_json.side_effect = fixtured
         self.w.one_iteration()
         self.agent.assert_not_called()
         self.set_status.assert_not_called()
@@ -345,27 +357,6 @@ class AdmissionWithoutReady(ControllerCase):
         self.assertTrue(self.w.retry_map()['selection:0']['until'] > time.time())
         self.w.one_iteration()
         self.assertEqual(self.agent_kinds(), ['selection'])
-
-
-class OutsiderApproval(ControllerCase):
-    TAG = 'v2.0.0'
-
-    def comments(self, approval_login):
-        request = {'id': 1, 'body': releases.approve_request_body(self.TAG, SHA), 'user': BOT}
-        approval = {'id': 2, 'body': f'{releases.APPROVAL_RESPONSE} {self.TAG} {SHA}',
-                    'user': {'login': approval_login, 'type': 'User', 'id': 4004}}
-        return [request, approval]
-
-    def test_outsider_exact_approval_text_does_not_approve_release(self):
-        self.p(m, 'gh_api_pages', return_value=self.comments('example-outsider'))
-        posted = self.p(m, 'gh_json', return_value={})
-        self.assertFalse(self.w.release_request(11, self.TAG, SHA))
-        posted.assert_not_called()
-
-    def test_owner_exact_approval_text_approves_release_positive_control(self):
-        self.p(m, 'gh_api_pages', return_value=self.comments('example-owner'))
-        self.p(m, 'gh_json', return_value={})
-        self.assertTrue(self.w.release_request(11, self.TAG, SHA))
 
 
 class ForkPullRequests(ControllerCase):
@@ -432,11 +423,18 @@ class OutsiderCommentsDoNotWake(ControllerCase):
 
 
 class NoAutoAdmission(ControllerCase):
-    def test_controller_source_never_invokes_project_item_add(self):
+    def test_controller_source_invokes_project_item_add_only_for_release_admission(self):
         # Parsed AST, not raw text: comments and docstrings are not code and cannot
         # trip or hide the check. Only executable string literals count.
+        # Release coordination (design §3) admits its own coordinator and repair Issues with item-add;
+        # no other function may. Task admission still never calls it (runtime test below).
         tree = ast.parse((ROOT / 'autonomy-controller.py').read_text(encoding='utf-8'))
-        self.assertEqual(executable_strings_containing(tree, 'item-add'), [])
+        allowed = {'admit_coordinator', 'admit_repair_issue'}
+        hits = executable_strings_containing(tree, 'item-add')
+        owners = {n.name for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)
+                  and any(getattr(c, 'lineno', -1) in hits for c in ast.walk(n))}
+        self.assertTrue(hits, 'the release admission path must be the only item-add user')
+        self.assertLessEqual(owners, allowed, f'unexpected item-add in {owners - allowed}')
         # The work_prompt exclusion must cover instruction text only: no executable call inside it.
         work = [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == 'work_prompt']
         self.assertEqual(len(work), 1)

@@ -14,6 +14,7 @@ import unittest
 import unittest.mock
 from pathlib import Path
 
+import e2e_github as eg
 import e2e_world as ew
 
 R = 'example-owner/alpha'
@@ -830,6 +831,120 @@ class IdleBoardTests(E2EBase):
         self._assert_fully_idle()
 
 
+class ReleaseWhileBugWorkTests(E2EBase):
+    """Scenario 3, full claim, through the real `one_iteration` and the scripted work session.
+
+    A FEATURE coordinator waits for approval on SHA A. A new bug Issue is admitted and the worker
+    runs its normal work session while the request is pending: the scripted agent opens the PR and
+    the controller merges it. That merge moves main from A to B. The A approval is then rejected, a
+    fresh request for B is posted on the SAME coordinator, and B's approval publishes exactly once.
+    """
+
+    RELEASE = {'enabled': True, 'required_assets': []}
+    SHA_A = 'a1' * 20
+    BUG_SHA = 'c3' * 20
+    VIEWER_ID = 8008
+
+    def _ai(self, replies):
+        calls, pending = [], list(replies)
+        def fake_ai(worker, prompt, title):
+            calls.append(title)
+            if not pending:
+                raise AssertionError(f'unscripted ai_text call: {title}')
+            return pending.pop(0)
+        patch = unittest.mock.patch.object(ew.ctl.ProjectWorker, 'ai_text', autospec=True, side_effect=fake_ai)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return calls
+
+    def _coord(self) -> dict:
+        return ew.ctl.json_read(self.world.worker('alpha').release_state, {}).get('coordinator') or {}
+
+    def _main(self) -> str:
+        return self.gh.read()['repos'][R]['main_sha']
+
+    def test_work_session_runs_while_request_is_pending_and_approval_for_b_publishes_once(self):
+        self.world.add_project('alpha', R, 1, release=self.RELEASE)
+        self.gh.set_release(R, 'v1.2.4', days_ago=1)
+        self.gh.set_tag(R, 'v1.2.4', 'd0' * 20)
+        self.gh._txn(lambda d: d['repos'][R].__setitem__('main_sha', self.SHA_A))
+        self.gh.add_push_run(R, self.SHA_A, 'completed', 'success')
+        self.gh.add_merged_pr(R, days_ago=0.2, user={'login': 'example-dev', 'type': 'User', 'id': 3003},
+                              title='feat: thing')
+        ai = self._ai(['FEATURE', 'v1.3.0'])
+
+        # Decision and version, then the request is posted on SHA A and waits.
+        self.drive('alpha', 3)
+        coord = self._coord()
+        self.assertEqual((coord.get('type'), coord.get('phase'), coord.get('candidate')),
+                         ('FEATURE', 'approval', self.SHA_A))
+        number, request_a = coord['number'], coord['request']['id']
+        ai_before_work = len(ai)
+        # Contract: release_step never runs while engineering work (a non-coordinator item) is open.
+        open_release_calls = []
+        real_release_step = ew.ctl.ProjectWorker.release_step
+        def spy_release_step(worker, items, ai_allowed=True):
+            if any(i['number'] != number and i['status'] != 'Done' for i in items):
+                open_release_calls.append([i['number'] for i in items])
+            return real_release_step(worker, items, ai_allowed=ai_allowed)
+        self.enterContext(unittest.mock.patch.object(ew.ctl.ProjectWorker, 'release_step', spy_release_step))
+
+        # A new bug Issue is admitted. The next iterations run the normal work session.
+        bug = self.gh.add_issue(R, title='Bug: crash', body='Fix the crash', project='example-owner/1',
+                                status='Backlog')
+        self.world.script('alpha', [
+            {'output': 'AUTOCONTROLLER_SELECT_ISSUE #%d' % bug},
+            {'actions': [{'gh': ['gh', 'pr', 'create', '--repo', R, '--title', 'Fix crash',
+                                 '--body', f'Closes #{bug}', '--head-sha', self.BUG_SHA]}],
+             'oracle_review': {'kind': 'issue', 'number': bug, 'repo': R, 'pr': None,
+                               'session': 'ses_oracle_bug', 'outcome': 'approve'},
+             'output': 'Orchestrator: fixer completed; oracle reviewed'},
+        ])
+        self.drive('alpha', 2)
+        self.assertTrue(self.sessions('code'), 'the bug work session must run while the request is pending')
+        self.assertEqual(self._coord()['request']['id'], request_a, 'the pending request is untouched by the work')
+        self.assertEqual(self._coord()['phase'], 'approval', 'the approval wait does not block the work')
+        self.assertEqual(len(ai), ai_before_work, 'the work session is the scripted agent, not a release AI call')
+        self.assertEqual(open_release_calls, [], 'release is suspended while engineering work is open')
+
+        # The bug PR passes its gate and merges. That merge is the main move from A to B.
+        pr = next(p for p in self.gh.read()['repos'][R]['prs'].values()
+                  if p['state'] == 'open' and p['head']['sha'] == self.BUG_SHA)
+        self.gh.set_checks(R, pr['number'], self.BUG_SHA, [{'name': 'required', 'bucket': 'pass'}])
+        self.drive('alpha', 2)
+        self.assertEqual(self.gh.pr(R, pr['number'])['state'], 'closed', 'the bug PR merged while A waited')
+        sha_b = self._main()
+        self.assertNotEqual(sha_b, self.SHA_A, 'the merge moved main off A')
+        self.gh.add_push_run(R, sha_b, 'completed', 'success')
+
+        # The A approval is now stale: the coordinator requalifies on B and posts a fresh request.
+        self.gh.add_owner_comment(R, number, f'APPROVE FEATURE RELEASE v1.3.0 {self.SHA_A}',
+                                  user_id=self.VIEWER_ID, login='example-controller')
+        # Requalification walks prepare -> qualify -> approval, one pass each, then posts a fresh request.
+        for _ in range(6):
+            done = self._coord().get('candidate') == sha_b and (self._coord().get('request') or {}).get('sha') == sha_b
+            if done and self._coord().get('phase') == 'approval':
+                break
+            self.drive('alpha', 1)
+        coord = self._coord()
+        self.assertEqual(coord['number'], number, 'the same coordinator is requalified, not replaced')
+        self.assertEqual(coord['candidate'], sha_b)
+        self.assertNotEqual(coord['request']['id'], request_a, 'a fresh request for B is posted')
+        self.assertEqual(coord['phase'], 'approval')
+        self.assertIsNone(self.gh.tag(R, 'v1.3.0'), 'the A approval must not publish')
+
+        # B is approved by the viewer's numeric id: publish exactly once.
+        self.gh.add_owner_comment(R, number, f'APPROVE FEATURE RELEASE v1.3.0 {sha_b}',
+                                  user_id=self.VIEWER_ID, login='example-controller')
+        self.drive('alpha', 2)
+        # The tag is annotated: the ref holds the tag object, so peel it to the commit it names.
+        self.assertEqual(eg.FakeGitHub._tag_commit(self.gh.read()['repos'][R], 'v1.3.0'), sha_b)
+        # One publish = one tag object plus one ref write. A second publish would add a second pair.
+        tag_objects = [a for a in self.gh.mutation_argvs() if 'git/tags' in ' '.join(a)]
+        ref_writes = [a for a in self.gh.mutation_argvs() if 'git/refs' in ' '.join(a)]
+        self.assertEqual((len(tag_objects), len(ref_writes)), (1, 1), 'B publishes exactly once')
+
+
 class ConcurrentProjectsTests(E2EBase):
     """Scenario 4: two independent projects run concurrently without crossing state."""
 
@@ -1062,200 +1177,6 @@ class CrashRecoveryTests(E2EBase):
         self.assertEqual(len(self.sessions()), 1, 'restarts never start a second AI session')
 
 
-class ReleaseGateTests(E2EBase):
-    """Scenario 8: release gates: owner approval, tag at exact SHA, tag collision fails closed."""
-
-    RELEASE = {'enabled': True, 'approver': 'example-owner', 'required_assets': []}
-    SHA = 'b7' * 20
-
-    def _release_candidate(self, tag: str, sha: str) -> int:
-        """Project with a feature-release Issue whose candidate is already green on main."""
-        self.world.add_project('alpha', R, 1, release=self.RELEASE)
-        self.gh.set_release(R, 'v1.0.0', days_ago=20)
-        issue = self.gh.add_issue(R, title=f'Release {tag} feature', body='r',
-                                  project='example-owner/1', status='In Progress')
-        self.gh.add_push_run(R, sha, 'completed', 'success')
-        return issue
-
-    def _checkpoint_at(self, phase: str, issue: int, tag: str, sha: str, **extra):
-        cp = {'kind': 'issue', 'number': issue, 'url': f'https://github.com/{R}/issues/{issue}',
-              'phase': phase, 'release_tag': tag, 'release_feature': True, 'release_sha': sha,
-              'previous_release_tag': 'v1.0.0', 'started': 0.0}
-        cp.update(extra)
-        ew.ctl.json_atomic(self.world.worker('alpha').cycle_state, cp)
-
-    def _phase(self) -> str:
-        return self.checkpoint()['phase']
-
-    def test_feature_release_needs_owner_approval_then_tags_exact_sha(self):
-        issue = self._release_candidate('v1.1.0', self.SHA)
-        self._checkpoint_at('release-approval', issue, 'v1.1.0', self.SHA)
-        worker = self.world.worker('alpha')
-
-        # 1. First pass posts the approval request and stops before any tag.
-        worker.one_iteration()
-        comments = self.gh.read()['repos'][R]['comments'].get(str(issue), [])
-        self.assertTrue(any(c['body'].startswith('AUTOCONTROLLER_FEATURE_RELEASE_REQUEST tag=v1.1.0')
-                            for c in comments))
-        self.assertEqual(self._phase(), 'release-approval')
-        self.assertIsNone(self.gh.tag(R, 'v1.1.0'))
-
-        # 2. Text from a non-owner, even the exact approval line, is not approval.
-        self.gh.add_comment(R, issue, f'APPROVE FEATURE RELEASE v1.1.0 {self.SHA}', login='example-dev')
-        worker.one_iteration()
-        self.assertEqual(self._phase(), 'release-approval')
-        self.assertIsNone(self.gh.tag(R, 'v1.1.0'))
-
-        # 3. The owner approves the exact candidate: publication moves on, and a tag is created at that SHA.
-        self.gh.add_comment(R, issue, f'APPROVE FEATURE RELEASE v1.1.0 {self.SHA}', login='example-owner')
-        worker.one_iteration()
-        self.assertEqual(self._phase(), 'release-publish')
-        worker.one_iteration()
-        self.assertEqual(self._phase(), 'release-verify')
-        self.assertIsNotNone(self.gh.tag(R, 'v1.1.0'))
-        self.assertEqual(ew.eg.ctl.tag_target(R, 'v1.1.0'), self.SHA)
-
-        # 3b. The native release pipeline publishes; verification then completes the Issue.
-        self.gh.set_release(R, 'v1.1.0', days_ago=0)
-        worker.one_iteration()
-        self.assertIsNone(self.checkpoint(), 'verified release closes the checkpoint')
-        self.assertEqual(self.gh.issue(R, issue)['state'], 'closed')
-        self.assertEqual(self.gh.project_status('example-owner/1', issue), 'Done')
-
-        # 4. Tag writes come only from the controller actor, never an agent.
-        tag_writes = [m for m in self.gh.mutations() if 'git/refs' in ' '.join(m['argv'])]
-        self.assertEqual(len(tag_writes), 1)
-        self.assertEqual(tag_writes[0]['actor'], 'controller')
-        self.assertEqual(self.sessions(), [], 'release gates never start an AI session')
-
-    def test_release_verify_waits_for_required_asset_then_completes(self):
-        release = dict(self.RELEASE, required_assets=['app.tar.gz'])
-        self.world.add_project('alpha', R, 1, release=release)
-        self.gh.set_release(R, 'v1.0.0', days_ago=20)
-        issue = self.gh.add_issue(R, title='Release v1.1.0 feature', body='r',
-                                  project='example-owner/1', status='In Progress')
-        self.gh.add_push_run(R, self.SHA, 'completed', 'success')
-        self._checkpoint_at('release-verify', issue, 'v1.1.0', self.SHA)
-        self.gh.set_tag(R, 'v1.1.0', self.SHA)  # the controller already pushed the tag at the approved SHA
-        self.gh.set_release(R, 'v1.1.0', assets=[], days_ago=0)  # published, but the asset is missing
-        worker = self.world.worker('alpha')
-
-        worker.one_iteration()
-        worker.one_iteration()
-        self.assertEqual(self._phase(), 'release-verify', 'no completion while an asset is missing')
-        self.assertEqual(self.gh.issue(R, issue)['state'], 'open')
-        self.assertEqual(self.gh.project_status('example-owner/1', issue), 'In Progress')
-
-        self.gh.set_release(R, 'v1.1.0', assets=['app.tar.gz'], days_ago=0)  # the asset appears
-        worker.one_iteration()
-        self.assertIsNone(self.checkpoint(), 'verification completes once the required asset is present')
-        self.assertEqual(self.gh.issue(R, issue)['state'], 'closed')
-        self.assertEqual(self.gh.project_status('example-owner/1', issue), 'Done')
-        self.assertEqual(self.sessions(), [], 'waiting on assets never starts an AI session')
-
-    def test_approval_for_a_different_sha_does_not_release_this_candidate(self):
-        issue = self._release_candidate('v1.1.0', self.SHA)
-        self._checkpoint_at('release-approval', issue, 'v1.1.0', self.SHA)
-        worker = self.world.worker('alpha')
-        worker.one_iteration()  # posts the request for this SHA
-        self.gh.add_comment(R, issue, 'APPROVE FEATURE RELEASE v1.1.0 ' + 'c0' * 20, login='example-owner')
-        worker.one_iteration()
-        self.assertEqual(self._phase(), 'release-approval')
-        self.assertIsNone(self.gh.tag(R, 'v1.1.0'))
-
-    def test_open_release_blocker_prevents_tag_and_never_starts_ai(self):
-        issue = self._release_candidate('v1.1.0', self.SHA)
-        blocker = self.gh.add_issue(R, title='Crash on upgrade', labels=('release-blocker',))
-        self._checkpoint_at('release-publish', issue, 'v1.1.0', self.SHA)
-        worker = self.world.worker('alpha')
-        worker.one_iteration()
-        worker.one_iteration()
-        self.assertEqual(self._phase(), 'release-publish', 'the release stays in publish while blocked')
-        self.assertIsNone(self.gh.tag(R, 'v1.1.0'), 'no tag may exist while a blocker is open')
-        self.assertEqual(self.gh.mutation_argvs(['gh', 'api', '--method', 'POST']), [],
-                         'no tag or release write while blocked')
-        self.assertEqual(self.sessions(), [], 'a blocked release never starts an AI session')
-        self.assertEqual(self.gh.issue(R, blocker)['state'], 'open')
-
-    def test_missing_blocker_label_prevents_tag_with_notice_and_never_starts_ai(self):
-        issue = self._release_candidate('v1.1.0', self.SHA)
-        self.gh.set_labels(R, ())  # the label was deleted: GitHub would list no blockers at all
-        self._checkpoint_at('release-publish', issue, 'v1.1.0', self.SHA)
-        worker = self.world.worker('alpha')
-        worker.one_iteration()
-        self.assertEqual(self._phase(), 'release-publish')
-        self.assertIsNone(self.gh.tag(R, 'v1.1.0'), 'no tag may exist without the blocker label')
-        self.assertEqual(self.sessions(), [], 'a missing label never starts an AI session')
-        notices = ew.ctl.json_read(worker.notices_file)
-        self.assertIn('release-blocked:v1.1.0', notices)
-
-    def test_custom_blocker_label_is_queried_and_blocks_for_other_repositories(self):
-        release = dict(self.RELEASE, blocker_label='ship-blocker')
-        self.world.add_project('alpha', R, 1, release=release)
-        self.gh.set_labels(R, ('release-blocker', 'ship-blocker'))
-        self.gh.set_release(R, 'v1.0.0', days_ago=20)
-        issue = self.gh.add_issue(R, title='Release v1.1.0 feature', body='r',
-                                  project='example-owner/1', status='In Progress')
-        self.gh.add_push_run(R, self.SHA, 'completed', 'success')
-        ignored = self.gh.add_issue(R, title='Other label', labels=('release-blocker',))  # not the configured label
-        blocker = self.gh.add_issue(R, title='Crash on upgrade', labels=('ship-blocker',))
-        self._checkpoint_at('release-publish', issue, 'v1.1.0', self.SHA)
-        worker = self.world.worker('alpha')
-        worker.one_iteration()
-        self.assertIsNone(self.gh.tag(R, 'v1.1.0'), 'the configured label gates publication')
-        notices = ew.ctl.json_read(worker.notices_file)
-        self.assertIn(f'#{blocker}', notices['release-blocked:v1.1.0']['message'])
-        self.assertNotIn(f'#{ignored}', notices['release-blocked:v1.1.0']['message'])
-        self.gh.set_issue_state(R, blocker, 'closed')
-        worker.one_iteration()
-        self.assertEqual(self._phase(), 'release-verify')
-        self.assertEqual(self.gh.issue(R, ignored)['state'], 'open', 'the other label never blocked')
-        self.assertEqual(self.sessions(), [])
-
-    def test_closing_the_blocker_lets_publication_continue(self):
-        issue = self._release_candidate('v1.1.0', self.SHA)
-        blocker = self.gh.add_issue(R, title='Crash on upgrade', labels=('release-blocker',))
-        self._checkpoint_at('release-publish', issue, 'v1.1.0', self.SHA)
-        worker = self.world.worker('alpha')
-        worker.one_iteration()
-        self.assertIsNone(self.gh.tag(R, 'v1.1.0'))
-        self.gh.set_issue_state(R, blocker, 'closed')
-        worker.one_iteration()
-        self.assertEqual(self._phase(), 'release-verify')
-        self.assertEqual(ew.eg.ctl.tag_target(R, 'v1.1.0'), self.SHA)
-        self.assertEqual(self.sessions(), [])
-
-    def test_required_asset_template_substitutes_the_release_tag(self):
-        release = dict(self.RELEASE, required_assets=['autocontroller-{tag}.tar.gz', 'SHA256SUMS'])
-        self.world.add_project('alpha', R, 1, release=release)
-        self.gh.set_release(R, 'v1.0.0', days_ago=20)
-        issue = self.gh.add_issue(R, title='Release v1.1.0 feature', body='r',
-                                  project='example-owner/1', status='In Progress')
-        self.gh.add_push_run(R, self.SHA, 'completed', 'success')
-        self._checkpoint_at('release-verify', issue, 'v1.1.0', self.SHA)
-        self.gh.set_tag(R, 'v1.1.0', self.SHA)
-        self.gh.set_release(R, 'v1.1.0', assets=['SHA256SUMS'], days_ago=0)  # the archive is still missing
-        worker = self.world.worker('alpha')
-        worker.one_iteration()
-        self.assertEqual(self._phase(), 'release-verify', 'the literal {tag} name is never expected')
-        self.gh.set_release(R, 'v1.1.0', assets=['autocontroller-v1.1.0.tar.gz', 'SHA256SUMS'], days_ago=0)
-        worker.one_iteration()
-        self.assertIsNone(self.checkpoint(), 'the substituted per-tag asset completes verification')
-
-    def test_existing_tag_at_other_sha_fails_closed_and_is_not_moved(self):
-        other = 'd0' * 20
-        self.world.add_project('alpha', R, 1, release=self.RELEASE)
-        self.gh.set_release(R, 'v1.0.0', days_ago=20)
-        self.gh.set_tag(R, 'v1.0.1', other)
-        self.gh.add_push_run(R, self.SHA, 'completed', 'success')
-        self._checkpoint_at('release-publish', 0, 'v1.0.1', self.SHA,
-                            kind='maintenance', url='v1.0.1')
-        with self.assertRaises(ew.ctl.ControllerError):
-            self.world.worker('alpha').one_iteration()
-        self.assertEqual(self.gh.tag(R, 'v1.0.1'), other, 'a conflicting tag must never be moved')
-        self.assertEqual(self.gh.mutation_argvs(['gh', 'api', '--method', 'POST']), [])
-
-
 class FakeChecksExitCodeTests(E2EBase):
     """Minor 4: the fake `gh pr checks` uses the real exit codes (8 pending, 1 fail, 0 pass).
 
@@ -1320,67 +1241,6 @@ class WorkerRunLoopOutageTests(E2EBase):
         self.assertFalse(thread.is_alive(), 'the worker thread stops cleanly when the stop event is set')
         self.assertEqual(self.sessions(), [], 'stopping never starts an AI session')
         self.assertEqual(self.gh.mutations(), [], 'an outage produces no GitHub mutation')
-
-
-class MaintenanceDueTests(E2EBase):
-    """Maintenance releases: the due rule (>=14 days since release, >=3 merged verified Renovate PRs).
-
-    Due: the worker enters the maintenance cycle and the release-preparation session is the ONLY
-    AI call. Not due (negatives): no maintenance session and no AI call at all.
-    """
-
-    RELEASE = {'enabled': True, 'approver': 'example-owner', 'required_assets': []}
-    RENOVATE = {'login': 'renovate[bot]', 'type': 'Bot', 'id': 29139614}
-    HUMAN = {'login': 'example-dev', 'type': 'User', 'id': 3003}
-
-    def _project_with_release(self, *, release_days_ago: float, renovate: int, human: int = 0):
-        self.world.add_project('alpha', R, 1, release=self.RELEASE)
-        self.gh.set_release(R, 'v1.0.0', days_ago=release_days_ago)
-        for _ in range(renovate):
-            self.gh.add_merged_pr(R, days_ago=2, user=self.RENOVATE, title='chore(deps): bump lib')
-        for _ in range(human):
-            self.gh.add_merged_pr(R, days_ago=2, user=self.HUMAN, title='feat: something')
-
-    def test_due_release_enters_maintenance_and_the_only_ai_call_is_release_preparation(self):
-        self._project_with_release(release_days_ago=20, renovate=3)
-        self.world.script('alpha', [{'output': 'release preparation: no PR yet'}])
-        self.drive('alpha', 1)
-
-        sessions = self.sessions()
-        self.assertEqual(len(sessions), 1, 'exactly one AI session: the release preparation')
-        session = sessions[0]
-        self.assertEqual(session['phase'], 'code')
-        self.assertIn('v1.0.1', session['prompt'], 'the next patch tag is the release being prepared')
-        # No PR was produced, so the attempt is recorded as an incomplete maintenance task that backs off.
-        retries = ew.ctl.json_read(self.world.worker('alpha').retries_file, {}) or {}
-        self.assertIn('maintenance:0', retries, 'the failed preparation is recorded, not retried at once')
-        self.assertIsNone(self.gh.tag(R, 'v1.0.1'), 'preparation never tags or publishes')
-        self.assertEqual(self.gh.mutations(), [], 'no GitHub mutation from an attempt without a PR')
-
-        # Inside the backoff window a second pass starts no further AI session.
-        self.drive('alpha', 1)
-        self.assertEqual(len(self.sessions()), 1, 'the only AI call is the release-preparation session')
-
-    # Not-due negatives: no AI session and no checkpoint. Each case needs its own world (E2EBase
-    # builds one per test), so each is a separate test rather than a subTest loop.
-    def test_not_due_with_too_few_renovate_prs_makes_no_ai_call(self):
-        self._project_with_release(release_days_ago=20, renovate=2)
-        self.drive('alpha', 2)
-        self.assertEqual(self.sessions(), [], 'no AI session while maintenance is not due')
-        self.assertIsNone(self.checkpoint())
-
-    def test_not_due_with_release_younger_than_fourteen_days_makes_no_ai_call(self):
-        self._project_with_release(release_days_ago=5, renovate=3)
-        self.drive('alpha', 2)
-        self.assertEqual(self.sessions(), [], 'no AI session while maintenance is not due')
-        self.assertIsNone(self.checkpoint())
-
-    def test_non_technical_merged_pr_blocks_maintenance_even_with_three_renovate_prs(self):
-        # A non-technical merged PR would be published under a patch version, so it also blocks.
-        self._project_with_release(release_days_ago=20, renovate=3, human=1)
-        self.drive('alpha', 2)
-        self.assertEqual(self.sessions(), [], 'no AI session while maintenance is not due')
-        self.assertIsNone(self.checkpoint())
 
 
 if __name__ == '__main__':

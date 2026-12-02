@@ -1,6 +1,6 @@
 ---
 name: github-release
-description: Prepare consistent, verified GitHub feature and maintenance release notes using SemVer and Keep a Changelog conventions; never publish without the external controller gate.
+description: Reference for how AutoController prepares GitHub release notes and what it never does during a release. Never publish without the external controller gate.
 compatibility: Requires git and GitHub CLI (gh)
 ---
 
@@ -18,10 +18,10 @@ Follow the project's AGENTS.md and release/engineering contracts first. Do not m
 ## Release preparation
 
 1. Verify authenticated `gh`, clean checkout, stable SemVer release tag and the most recent published release. Compare the **actual changes** since the previous release, including merged PR titles, bodies and the source diff; never infer behavior from commit titles alone.
-2. Select the intended version: features use the release coordinator's authorized major/minor version; routine maintenance is a PATCH increment selected by the controller. Never silently promote a maintenance release to a feature release.
-3. Prepare release notes in the repository's normal release notes location (for example `docs/releases/vX.Y.Z.md`). Keep sections consistent: `Highlights` when there are actual user-visible changes, `Fixes`, `Security`, `Dependencies`, and `Upgrade notes` when applicable. Omit empty headings. Explain user-facing impacts, not internal commit-message jargon. Give PR references, note meaningful breaking changes or upgrade/migration impacts, and link to the full compare range.
+2. Use the version the release coordinator assigns: a feature release uses its authorized major or minor version, and a technical release is a PATCH increment. Never silently promote a technical release to a feature release.
+3. Do not write a per-version release file. The controller builds the release notes deterministically from the merged PR titles (Changes and Dependencies sections, plus a compare link) and stores them in the annotated tag message. Do not replace them with generated or hand-written notes unless the controller asks for it.
 4. For a dependency-only technical patch, describe meaningful dependency/security fixes and update impact; never claim product features, vulnerability remediation, platform tests, or image artifacts without evidence. Where upgrade impacts are unknown, say so rather than inventing them.
-5. Preserve the project's required production validation and release artifacts. Create or update the single release-preparation PR through normal branch protection and required CI. Obtain the independent OMO `oracle` review inside the orchestrator's normal task session, fix blockers through `fixer`, and leave any unresolved PR in Draft. The controller then verifies GitHub CI and performs the protected merge; the native tag-triggered workflow handles publication. If requirements cannot be verified, report blockers rather than declare success.
+5. Release preparation does not open a release PR. The controller qualifies the candidate commit, obtains the owner's approval for a feature release, and pushes the tag. If a requirement cannot be verified, report the blocker rather than declare success.
 
 ## Prohibited actions
 

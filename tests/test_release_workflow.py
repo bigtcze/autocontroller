@@ -111,6 +111,22 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertNotIn('--prerelease', self.text)
         self.assertNotIn('--prerelease', (ROOT / 'release_artifacts.py').read_text(encoding='utf-8'))
 
+    def test_publish_takes_notes_from_the_annotated_tag_message(self):
+        scripts = '\n'.join(run_bodies(job_block(self.text, 'publish')))
+        self.assertIn('git fetch --force --no-tags origin "refs/tags/$TAG:refs/tags/$TAG"', scripts)
+        self.assertIn("git for-each-ref \"refs/tags/$TAG\" --format='%(contents)' > \"$RUNNER_TEMP/notes.md\"", scripts)
+        self.assertIn('--notes-file "$RUNNER_TEMP/notes.md"', scripts)
+        self.assertIn('--generate-notes', scripts)  # empty tag message falls back to GitHub-generated notes
+
+    def test_no_per_version_repository_notes_or_evidence_are_read(self):
+        self.assertNotIn('docs/releases', self.text)
+        self.assertNotIn('evidence.json', self.text)
+
+    def test_candidate_qualification_is_unchanged_by_notes_change(self):
+        # The notes step runs only in publish; candidate still qualifies the exact tag commit with no repo file reads.
+        block = job_block(self.text, 'candidate')
+        self.assertIn('python3 release_artifacts.py qualify --repo "$GH_REPO" --tag "$TAG" --sha "$SHA"', block)
+
 
 if __name__ == '__main__':
     unittest.main()

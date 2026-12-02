@@ -76,7 +76,7 @@ class WrittenConfigShapeTests(OnboardingCase):
         expected = onboarded_project_entry(
             name=written['name'], repo=repo, directory=self.w.checkout_dir(repo),
             base_branch='trunk', project_owner=OWNER, project_number=project['number'],
-            bootstrap_issue=bootstrap, merge_method='squash', approver=OWNER)
+            bootstrap_issue=bootstrap, merge_method='squash')
         self.assertEqual(written, expected)
 
 

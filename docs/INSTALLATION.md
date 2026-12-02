@@ -30,7 +30,7 @@ cd autocontroller-vX.Y.Z
 bash install.sh
 ```
 
-Feature releases also need the owner's approval of the exact tag and commit before publication. See [releases/README.md](releases/README.md).
+Feature releases also need the owner's approval of the exact tag and commit before publication. See [USAGE.md](USAGE.md#releases).
 
 ## Install from source
 

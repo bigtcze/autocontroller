@@ -411,7 +411,7 @@ def onboard(url=None):
     cfg={'name':name,'enabled':True,'repo':repo,'directory':str(directory),'base_branch':branch,
          'project_owner':owner,'project_number':project.number,'required_check':REQUIRED_CHECK,
          'required_workflow':'required.yml','merge_method':method,'bootstrap_issue':bootstrap,'standard_version':VERSION,
-         'release':{'enabled':True,'approver':user['login'],'workflow':'release.yml','strategy':'tag_workflow','maintenance_days':14,'maintenance_min_renovate_prs':3,'required_assets':[],'blocker_label':'release-blocker'}}
+         'release':{'enabled':True,'workflow':'release.yml','strategy':'tag_workflow','maintenance_days':14,'maintenance_min_renovate_prs':3,'required_assets':[],'blocker_label':'release-blocker'}}
     config.setdefault('state_dir',str(ROOT/'state'));config.setdefault('wrapper',str(ROOT/'opencode-project-safe.py'));config.setdefault('opencode',binary)
     config['projects'].append(cfg)
     c.validate_config(config)

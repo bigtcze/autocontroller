@@ -112,7 +112,6 @@ The full command reference is in [docs/USAGE.md](docs/USAGE.md). Lifecycle comma
 | [TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) | Common errors and how to resolve them |
 | [VALIDATION.md](docs/VALIDATION.md) | Release-readiness evidence and known limitations |
 | [DEVELOPMENT.md](docs/DEVELOPMENT.md) | Contributing, local checks and test suites |
-| [releases/README.md](docs/releases/README.md) | AutoController's own release evidence |
 
 ## Security boundary
 

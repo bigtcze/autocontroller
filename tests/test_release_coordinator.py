@@ -1,0 +1,865 @@
+"""Release coordinator behaviour (design §3, spec §1a, scenarios 1-7) over the offline FakeGitHub.
+
+`ProjectWorker` runs for real. Only the GitHub argv seam (`ctl.command` and `subprocess.run`)
+is replaced by `e2e_github.patch_targets`, and `ProjectWorker.ai_text` is replaced by a counter that
+returns scripted enums. No real OpenCode, GitHub, network or systemctl is ever touched.
+"""
+from __future__ import annotations
+
+
+import json
+import shutil
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import e2e_github as eg
+
+# The same controller module object the fake raises from, so ControllerError classes match.
+ctl = eg.ctl
+
+REPO = 'example-owner/app'
+OWNER = 'example-owner'
+PROJECT = f'{OWNER}/7'
+OLD = 'b' * 40          # the released baseline commit
+MAIN_A = 'a' * 40       # first candidate
+MAIN_B = 'c' * 40       # later main
+RENOVATE = eg.RENOVATE_USER
+VIEWER = {'login': 'example-controller', 'id': 8008, 'type': 'User'}
+OWNER_USER = {'login': OWNER, 'type': 'User', 'id': 1001}
+OTHER_USER = {'login': 'stranger', 'type': 'User', 'id': 9009}
+VM_JOBS = ('vm (debian-12)', 'vm (debian-13)', 'vm (ubuntu-24.04)', 'vm (ubuntu-26.04)')
+
+
+class CoordinatorHarness(unittest.TestCase):
+    """A real ProjectWorker over a temporary FakeGitHub, with a counting ai_text."""
+
+    def setUp(self):
+        tmp = Path(tempfile.mkdtemp(prefix='coord-'))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.store = eg.FakeGitHub(tmp / 'github.json')
+        self.store.add_repo(REPO)
+        self.store.add_project(REPO, OWNER, 7)
+        self.store.set_viewer(REPO, login=VIEWER['login'], user_id=VIEWER['id'])
+        self.store.set_labels(REPO, ('release-blocker',))
+        self.checkout = tmp / 'checkout'
+        self.checkout.mkdir()
+        self.ai_calls: list[tuple[str, str]] = []
+        self.ai_replies: list = []        # scripted: str to return, or Exception to raise
+        self.ai_patch = mock.patch.object(ctl.ProjectWorker, 'ai_text', autospec=True,
+                                          side_effect=self._fake_ai)
+        self.ai_patch.start()
+        self.addCleanup(self.ai_patch.stop)
+        cmd_fn, run_fn = eg.patch_targets(self.store)
+        self.p_cmd = mock.patch.object(ctl, 'command', side_effect=cmd_fn)
+        self.p_run = mock.patch.object(ctl.subprocess, 'run', side_effect=run_fn)
+        self.p_cmd.start(); self.p_run.start()
+        self.addCleanup(self.p_cmd.stop); self.addCleanup(self.p_run.stop)
+        cfg = {'name': 'app', 'repo': REPO, 'directory': str(self.checkout), 'project_owner': OWNER,
+               'project_number': 7,
+               'release': {'enabled': True, 'workflow': 'release.yml', 'maintenance_days': 14,
+                           'maintenance_min_renovate_prs': 3, 'required_assets': []}}
+        glob = {'state_dir': str(tmp / 'state'), 'wrapper': str(tmp / 'wrapper'),
+                'opencode': str(tmp / 'oc'), 'poll_seconds': 300, 'ci_poll_seconds': 90,
+                'update_repository': 'example-owner/controller'}
+        self.worker = ctl.ProjectWorker(cfg, glob, threading.Event(), threading.Lock())
+        self.worker.project.project_id = 'PVT_7'
+        self.worker.project.status_field_id = 'FLD_7'
+        self.worker.project.options = {'backlog': 'OPT_7_0', 'in progress': 'OPT_7_1',
+                                       'review': 'OPT_7_2', 'done': 'OPT_7_3'}
+        # Quota and checkpoints are clean; no task checkpoint unless a test creates one.
+        self.worker.quota_clear = lambda started: None
+
+    # --- AI seam ------------------------------------------------------------
+    def _fake_ai(self, worker, prompt, title):
+        self.ai_calls.append((prompt, title))
+        if not self.ai_replies:
+            raise AssertionError(f'unscripted ai_text call: {title}')
+        reply = self.ai_replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    def ai_count(self) -> int:
+        return len(self.ai_calls)
+
+    # --- world helpers -----------------------------------------------------------
+    def set_main(self, sha: str):
+        self.store._txn(lambda d: d['repos'][REPO].__setitem__('main_sha', sha))
+
+    def set_baseline(self, tag: str = 'v1.2.4', *, days_ago: float = 20, sha: str = OLD):
+        self.store.set_release(REPO, tag, days_ago=days_ago)
+        self.store._txn(lambda d: d['repos'][REPO]['tags'].__setitem__(tag, sha))
+
+    def merged_pr(self, *, title: str, renovate: bool, body: str = '', days_ago: float = 0.2) -> int:
+        """A PR merged into main after the baseline. Renovate identity is the genuine bot account."""
+        user = RENOVATE if renovate else {'login': 'example-dev', 'type': 'User', 'id': 3003}
+        n = self.store.add_merged_pr(REPO, days_ago=days_ago, user=user, title=title)
+        self.store._txn(lambda d: d['repos'][REPO]['prs'][str(n)].__setitem__('body', body))
+        return n
+
+    def green_run(self, sha: str):
+        self.store._txn(lambda d: d['repos'][REPO]['runs'].append(
+            {'id': 5000 + len(d['repos'][REPO]['runs']), 'run_number': len(d['repos'][REPO]['runs']) + 1,
+             'run_attempt': 1, 'head_sha': sha, 'event': 'push', 'status': 'completed',
+             'conclusion': 'success'}))
+
+    def vm_run(self, sha: str, *, run_id: int, conclusion: str = 'success', jobs_ok: bool = True):
+        def change(d):
+            r = d['repos'][REPO]
+            r.setdefault('wf_runs', {}).setdefault('vm-lifecycle.yml', []).append(
+                {'id': run_id, 'head_sha': sha, 'path': '.github/workflows/vm-lifecycle.yml',
+                 'status': 'completed', 'conclusion': conclusion, 'event': 'workflow_dispatch'})
+            rows = [{'name': n, 'conclusion': 'success' if jobs_ok else 'failure', 'id': i}
+                    for i, n in enumerate(VM_JOBS)]
+            r.setdefault('run_jobs', {})[str(run_id)] = rows
+        self.store._txn(change)
+
+    def owner_comment(self, issue: int, body: str, *, user=None, created_at=None, updated_at=None) -> int:
+        u = user or OWNER_USER
+        return self.store.add_owner_comment(REPO, issue, body, user_id=u['id'], login=u['login'],
+                                            created_at=created_at, updated_at=updated_at)
+
+    def approve(self, issue: int, tag: str, sha: str, **stamps) -> int:
+        """Owner approval in the same-account model (design §3): a comment by the viewer's numeric id."""
+        return self.store.add_owner_comment(REPO, issue, f'APPROVE FEATURE RELEASE {tag} {sha}',
+                                            user_id=VIEWER['id'], login=VIEWER['login'], **stamps)
+
+    def state(self) -> dict:
+        return json.loads(self.worker.release_state.read_text(encoding='utf-8')) \
+            if self.worker.release_state.exists() else {}
+
+    def coord(self) -> dict:
+        return self.state().get('coordinator') or {}
+
+    def run_release(self, ai_allowed: bool = True):
+        """One release_step over the current Project items, as one_iteration would call it."""
+        self.worker.release_step(self.worker.project.items(), ai_allowed=ai_allowed)
+
+    def tag_commit(self, tag: str) -> str | None:
+        """The commit a tag resolves to, through annotated tag objects (what GitHub's ref API reports)."""
+        r = self.store.read()['repos'][REPO]
+        return ctl.tag_target(REPO, tag) if r['tags'].get(tag) is not None else None
+
+    def mutations_to(self, fragment: str) -> list[list[str]]:
+        return [m['argv'] for m in self.store.mutations() if any(fragment in a for a in m['argv'])]
+
+
+def _sha(*parts: str) -> str:
+    return eg._sha(*parts)
+
+
+class FirstReleaseScenario(CoordinatorHarness):
+    """Scenario 1: first release end-to-end, restart, zero AI on idle polls."""
+
+    def test_first_feature_release_publishes_after_owner_approval_with_zero_idle_ai(self):
+        self.set_baseline()
+        self.set_main(MAIN_A)
+        self.green_run(MAIN_A)
+        self.merged_pr(title='feat: thing', renovate=False)
+        self.ai_replies.extend(['FEATURE', 'v1.3.0'])
+        self.run_release()
+        self.assertEqual(self.ai_count(), 2)
+        coord = self.coord()
+        self.assertEqual((coord['type'], coord['tag'], coord['phase']), ('FEATURE', 'v1.3.0', 'qualify'))
+        # Qualification passes only with a successful vm run; this repo has none configured, so the
+        # candidate moves straight to approval on the next pass.
+        self.run_release()
+        self.assertEqual(self.coord()['phase'], 'approval')
+        # Owner approval is required before publication. Idle polls make no AI call.
+        self.run_release()
+        self.run_release()
+        self.assertEqual(self.ai_count(), 2, 'idle polls must not call AI')
+        self.assertEqual(self.coord()['phase'], 'approval')
+        request_id = self.coord()['request']['id']
+        # Restart: a fresh worker over the same state directory resumes without AI.
+        self.worker = self._restart_worker()
+        self.run_release()
+        self.assertEqual(self.ai_count(), 2, 'restart must not call AI')
+        self.assertEqual(self.coord()['request']['id'], request_id, 'restart must not repost the request')
+        # Owner approval lands and publish happens exactly once.
+        self.approve(coord['number'], 'v1.3.0', MAIN_A)
+        self.run_release()                      # approval observed: phase moves to publish
+        self.assertEqual(self.coord()['phase'], 'publish')
+        self.run_release()                      # publish pushes the annotated tag
+        self.assertEqual(self.tag_commit('v1.3.0'), MAIN_A)
+        # The native release workflow, not the controller, publishes the GitHub release for the tag.
+        self.store.set_release(REPO, 'v1.3.0', days_ago=0)
+        self.run_release()                      # verify: release visible, coordinator closed
+        self.run_release()                      # verify again must not push a second time
+        self.assertEqual(len(self.mutations_to('refs')), 1, 'tag ref must be created exactly once')
+        self.assertEqual(self.store.issue(REPO, coord['number'])['state'], 'closed')
+        self.assertEqual(self.state(), {'decision': None})
+
+    def _restart_worker(self):
+        cfg = self.worker.cfg
+        return ctl.ProjectWorker(cfg, self.worker.global_cfg, threading.Event(), threading.Lock())
+
+
+class DeletedRequestRepost(CoordinatorHarness):
+    """A deleted approval request is reposted once on the same Issue; the old id never anchors approval."""
+
+    def test_deleted_request_is_reposted_once_and_the_new_id_replaces_the_old(self):
+        self.set_baseline()
+        self.set_main(MAIN_A)
+        self.green_run(MAIN_A)
+        self.merged_pr(title='feat: thing', renovate=False)
+        self.ai_replies.extend(['FEATURE', 'v1.3.0'])
+        self.run_release()
+        self.run_release()
+        self.run_release()
+        number = self.coord()['number']
+        old_id = self.coord()['request']['id']
+        # The owner-visible request is deleted from the Issue.
+        self.store._txn(lambda d: d['repos'][REPO]['comments'].__setitem__(
+            str(number), [c for c in d['repos'][REPO]['comments'].get(str(number), []) if c['id'] != old_id]))
+        self.run_release()
+        new = self.coord()['request']
+        self.assertNotEqual(new['id'], old_id, 'the deleted request is replaced, not reused')
+        self.assertEqual(new['tag'], 'v1.3.0')
+        self.assertEqual(new['sha'], MAIN_A)
+        self.assertEqual(len(self.mutations_to(f'issues/{number}/comments')), 2,
+                         'exactly one repost: the original request plus one replacement')
+        self.assertEqual(self.coord()['phase'], 'approval')
+        self.assertIsNone(self.store.tag(REPO, 'v1.3.0'), 'the deleted request never approved anything')
+
+
+class ApprovalEdgeCases(CoordinatorHarness):
+    """Spec §1a approval rules: only the verified viewer's exact, untouched, newer comment counts."""
+
+    def _request_phase(self) -> dict:
+        self.set_baseline()
+        self.set_main(MAIN_A)
+        self.green_run(MAIN_A)
+        self.merged_pr(title='feat: thing', renovate=False)
+        self.ai_replies.extend(['FEATURE', 'v1.3.0'])
+        self.run_release()          # decision + version
+        self.run_release()          # qualify passes (no vm workflow in this repo)
+        self.run_release()          # request posted, approval waiting
+        self.assertEqual(self.coord()['phase'], 'approval')
+        return self.coord()
+
+    def _assert_still_waiting(self):
+        self.run_release()
+        self.assertEqual(self.coord()['phase'], 'approval', 'invalid approval must not publish')
+        self.assertIsNone(self.store.tag(REPO, 'v1.3.0'))
+
+    def test_foreign_numeric_id_with_owner_login_is_not_approval(self):
+        c = self._request_phase()
+        self.owner_comment(c['number'], f'APPROVE FEATURE RELEASE v1.3.0 {MAIN_A}',
+                           user={'login': OWNER, 'type': 'User', 'id': 1001})
+        self._assert_still_waiting()
+
+    def test_forged_request_by_other_id_does_not_anchor_approval(self):
+        c = self._request_phase()
+        # A foreign account posts the exact approval text: it must not count, so the candidate waits.
+        self.owner_comment(c['number'], f'APPROVE FEATURE RELEASE v1.3.0 {MAIN_A}', user=OTHER_USER)
+        self._assert_still_waiting()
+
+    def test_approval_for_wrong_tag_is_rejected(self):
+        c = self._request_phase()
+        self.approve(c['number'], 'v1.3.1', MAIN_A)
+        self._assert_still_waiting()
+
+    def test_approval_for_wrong_sha_is_rejected(self):
+        c = self._request_phase()
+        self.approve(c['number'], 'v1.3.0', OLD)
+        self._assert_still_waiting()
+
+    def test_approval_older_than_request_is_stale(self):
+        c = self._request_phase()
+        self.approve(c['number'], 'v1.3.0', MAIN_A, created_at='2026-11-01T00:00:00Z',
+                     updated_at='2026-11-01T00:00:00Z')
+        self._assert_still_waiting()
+
+    def test_edited_approval_never_counts(self):
+        c = self._request_phase()
+        self.approve(c['number'], 'v1.3.0', MAIN_A, created_at='2026-11-26T12:30:00Z',
+                     updated_at='2026-11-26T12:31:00Z')
+        self._assert_still_waiting()
+
+    def test_unrelated_blocked_issue_does_not_stop_approval_polling(self):
+        c = self._request_phase()
+        # An ordinary Issue is parked as blocked. It must not stop the coordinator's zero-AI polling.
+        ctl.json_atomic(self.worker.retries_file,
+                        {'issue:12': {'failures': 1, 'until': 9e12, 'reason': 'blocked: x',
+                                      'blocked': {'signature': 's', 'reason': 'x', 'checked_at': 0}}})
+        ai_before = self.ai_count()
+        self.run_release()
+        self.run_release()
+        self.assertEqual(self.ai_count(), ai_before, 'approval polling must stay AI-free')
+        self.assertEqual(self.coord()['phase'], 'approval')
+        self.assertEqual(self.coord()['request']['id'], c['request']['id'])
+        self.assertIsNone(self.store.tag(REPO, 'v1.3.0'))
+
+    def test_identity_lookup_failure_fails_closed(self):
+        self._request_phase()
+        with mock.patch.object(ctl.ProjectWorker, 'viewer', side_effect=ctl.ControllerError('identity down')):
+            with self.assertRaises(ctl.ControllerError):
+                self.run_release()
+        self.assertEqual(self.coord()['phase'], 'approval')
+        self.assertIsNone(self.store.tag(REPO, 'v1.3.0'))
+
+
+class ResponseLossScenario(CoordinatorHarness):
+    """Scenario 2: the coordinator Issue POST commits but its response is lost; no duplicate ticket."""
+
+    def test_lost_issue_post_response_adopts_the_ticket_without_duplicating(self):
+        self.set_baseline()
+        self.set_main(MAIN_A)
+        self.green_run(MAIN_A)
+        self.merged_pr(title='feat: thing', renovate=False)
+        self.ai_replies.extend(['FEATURE', 'v1.3.0'])
+        self.store.lose_response_for('repos/example-owner/app/issues')
+        with self.assertRaises(ctl.ControllerError):
+            self.run_release()
+        # The ticket exists on GitHub, but the controller never saw its number. The persisted nonce is the
+        # only link, and the state still says "create" so the next pass must recover, not POST again.
+        created = [i for i in self.store.read()['repos'][REPO]['issues'].values()
+                   if 'autocontroller-release-coordinator' in i['body']]
+        self.assertEqual(len(created), 1)
+        self.assertEqual(self.coord().get('phase'), 'create')
+        self.assertIsNone(self.coord().get('number'))
+        self.assertEqual(self.ai_count(), 1, 'the decision is cached; the lost POST must not replay AI')
+        self.run_release()
+        issues = [i for i in self.store.read()['repos'][REPO]['issues'].values()
+                  if 'autocontroller-release-coordinator' in i['body']]
+        self.assertEqual(len(issues), 1, 'recovery must adopt the existing ticket, not create a second one')
+        self.assertEqual(self.coord()['number'], created[0]['number'])
+        self.assertEqual(self.coord()['phase'], 'qualify')
+        self.assertEqual(self.ai_count(), 2, 'exactly one decision and one version proposal in total')
+
+
+class ShaChangeWhileWaitingScenario(CoordinatorHarness):
+    """Scenario 3: main moves to B while the A request waits. A's approval never publishes B."""
+
+    def _to_approval_on(self, sha: str, tag: str = 'v1.3.0'):
+        self.set_main(sha)
+        self.green_run(sha)
+        self.ai_replies.extend(['FEATURE', tag])
+        self.run_release()          # decision + version
+        self.run_release()          # qualify passes (no vm workflow configured)
+        self.run_release()          # request for this exact tag/sha posted
+        self.assertEqual(self.coord()['phase'], 'approval')
+        self.assertEqual((self.coord()['candidate'], self.coord()['tag']), (sha, tag))
+
+    def test_main_moving_during_wait_rejects_old_approval_and_publishes_new_sha_once(self):
+        self.set_baseline()
+        self.merged_pr(title='feat: thing', renovate=False)
+        self._to_approval_on(MAIN_A)
+        request_a = self.coord()['request']
+        number = self.coord()['number']
+        # The owner approves A's exact text while main is still A...
+        # ...but main moves to B before the approval is observed.
+        self.set_main(MAIN_B)
+        self.green_run(MAIN_B)
+        self.approve(number, 'v1.3.0', MAIN_A)
+        self.run_release()
+        self.assertEqual(self.coord()['candidate'], MAIN_B, 'the coordinator must re-anchor on the new main')
+        self.assertEqual(self.coord()['phase'], 'qualify', 'a new candidate must requalify before approval')
+        self.assertIsNone(self.coord()['request'], 'the A request must be dropped with the old candidate')
+        self.assertIsNone(self.store.tag(REPO, 'v1.3.0'), 'A approval must never publish B')
+        # Requalify, then post a fresh request for exactly B.
+        self.run_release()
+        self.run_release()
+        request_b = self.coord()['request']
+        self.assertIsNotNone(request_b)
+        self.assertNotEqual(request_b['id'], request_a['id'])
+        self.assertEqual((request_b['tag'], request_b['sha']), ('v1.3.0', MAIN_B))
+        self.assertEqual(self.coord()['phase'], 'approval')
+        self.assertIsNone(self.store.tag(REPO, 'v1.3.0'))
+        # Only a fresh approval of B publishes, exactly once.
+        self.approve(number, 'v1.3.0', MAIN_B)
+        self.run_release()
+        self.run_release()
+        self.assertEqual(self.tag_commit('v1.3.0'), MAIN_B)
+        self.assertEqual(len(self.mutations_to('refs')), 1, 'publish must push exactly one tag')
+
+
+class RenovateAndMainBeforeTagScenario(CoordinatorHarness):
+    """Scenario 4: main moves right before the tag push. The publish re-checks and never pushes a stale SHA."""
+
+    def test_main_moving_right_before_the_tag_push_requalifies_instead_of_pushing_stale_sha(self):
+        self.set_baseline()
+        self.set_main(MAIN_A)
+        self.green_run(MAIN_A)
+        self.merged_pr(title='feat: thing', renovate=False)
+        self.ai_replies.extend(['FEATURE', 'v1.3.0'])
+        self.run_release()
+        self.run_release()
+        self.run_release()
+        number = self.coord()['number']
+        self.approve(number, 'v1.3.0', MAIN_A)
+        self.run_release()                     # approval observed; coordinator is at publish
+        self.assertEqual(self.coord()['phase'], 'publish')
+        # Main moves to B between approval and push, as a Renovate merge would do in the window.
+        self.set_main(MAIN_B)
+        self.green_run(MAIN_B)
+        self.run_release()
+        self.assertIsNone(self.store.tag(REPO, 'v1.3.0'), 'the stale A candidate must never be pushed')
+        self.assertEqual(self.mutations_to('refs'), [], 'no tag ref may be created for A')
+        self.assertEqual(self.coord()['candidate'], MAIN_B)
+        self.assertEqual(self.coord()['phase'], 'qualify')
+
+    def test_main_moving_inside_the_publish_pass_is_caught_by_the_publish_recheck(self):
+        # Race: the coordinator reads main = A, then main becomes B before the push. Only the
+        # publish-time re-check can stop a stale A tag, so the first read returns A and later reads B.
+        self.set_baseline()
+        self.set_main(MAIN_A)
+        self.green_run(MAIN_A)
+        self.merged_pr(title='feat: thing', renovate=False)
+        self.ai_replies.extend(['FEATURE', 'v1.3.0'])
+        self.run_release()
+        self.run_release()
+        self.run_release()
+        self.approve(self.coord()['number'], 'v1.3.0', MAIN_A)
+        self.run_release()
+        self.assertEqual(self.coord()['phase'], 'publish')
+        reads = iter([MAIN_A])
+        real_head = ctl.ProjectWorker.base_head
+        with mock.patch.object(ctl.ProjectWorker, 'base_head',
+                               autospec=True, side_effect=lambda w: next(reads, None) or real_head(w)):
+            self.set_main(MAIN_B)
+            self.green_run(MAIN_B)
+            self.run_release()
+        self.assertIsNone(self.store.tag(REPO, 'v1.3.0'), 'a stale A tag must not be pushed after main moved')
+        self.assertEqual(self.mutations_to('refs'), [])
+
+
+class QuotaCooldownScenario(CoordinatorHarness):
+    """Scenario 6: during provider quota cooldown, approval progress happens with zero AI."""
+
+    def test_quota_cooldown_still_posts_request_and_observes_approval_with_zero_ai(self):
+        self.set_baseline()
+        self.set_main(MAIN_A)
+        self.green_run(MAIN_A)
+        self.merged_pr(title='feat: thing', renovate=False)
+        # Decision and version are settled before the quota trips, so the cooldown has nothing to classify.
+        self.ai_replies.extend(['FEATURE', 'v1.3.0'])
+        self.run_release()
+        self.run_release()
+        self.assertEqual(self.coord()['phase'], 'approval')
+        ai_before = self.ai_count()
+        # Quota exhausted: the shared cooldown is active and no checkpoint is in flight.
+        with mock.patch.object(ctl.ProjectWorker, 'quota_until', lambda self: float('inf')):
+            self.worker.one_iteration()
+            self.assertIsNotNone(self.coord()['request'], 'the request is posted with zero AI during cooldown')
+            number = self.coord()['number']
+            self.approve(number, 'v1.3.0', MAIN_A)
+            self.worker.one_iteration()
+            self.assertEqual(self.coord()['phase'], 'publish', 'approval is observed during cooldown')
+            self.worker.one_iteration()
+        self.assertEqual(self.ai_count(), ai_before, 'quota cooldown must make no AI call')
+        self.assertEqual(self.tag_commit('v1.3.0'), MAIN_A)
+
+    def test_cooldown_defers_a_due_decision_instead_of_calling_ai(self):
+        # With no coordinator yet and a new unreleased PR, a decision IS due. During cooldown it must wait:
+        # no AI call, no coordinator, no release checkpoint. This fails if cooldown ignores the AI gate.
+        self.set_baseline()
+        self.set_main(MAIN_A)
+        self.green_run(MAIN_A)
+        self.merged_pr(title='feat: thing', renovate=False)
+        ai_before = self.ai_count()
+        with mock.patch.object(ctl.ProjectWorker, 'quota_until', lambda self: float('inf')):
+            self.worker.one_iteration()
+        self.assertEqual(self.ai_count(), ai_before, 'a due decision must wait out the quota cooldown')
+        self.assertEqual(self.state(), {}, 'nothing is decided or persisted during cooldown')
+
+
+RENOVATE_TITLE = 'chore(deps): update dependency left-pad to v2'
+
+
+class RenovateDecisionScenario(CoordinatorHarness):
+    """Scenario 7 (Renovate): one decision per facts change, zero AI on polls and restarts."""
+
+    def _baseline_with_renovate(self, count: int):
+        self.set_baseline(days_ago=1)
+        self.set_main(MAIN_A)
+        self.green_run(MAIN_A)
+        for _ in range(count):
+            self.merged_pr(title=RENOVATE_TITLE, renovate=True)
+
+    def test_renovate_below_thresholds_gets_one_no_release_decision_across_polls_and_restart(self):
+        self._baseline_with_renovate(1)
+        self.ai_replies.append('NO_RELEASE')
+        self.run_release()
+        self.assertEqual(self.ai_count(), 1)
+        self.assertEqual(self.state()['decision']['outcome'], 'NO_RELEASE')
+        for _ in range(3):
+            self.run_release()
+        self.worker = self._restart()
+        self.run_release()
+        self.assertEqual(self.ai_count(), 1, 'NO_RELEASE is cached: polls and restart make no AI call')
+        self.assertIsNone(self.coord().get('number'), 'NO_RELEASE never opens a coordinator')
+
+    def test_second_renovate_pr_triggers_exactly_one_new_decision(self):
+        self._baseline_with_renovate(1)
+        self.ai_replies.append('NO_RELEASE')
+        self.run_release()
+        self.merged_pr(title=RENOVATE_TITLE, renovate=True)
+        self.ai_replies.append('NO_RELEASE')
+        self.run_release()
+        self.assertEqual(self.ai_count(), 2, 'a changed facts key triggers exactly one new decision')
+        self.run_release()
+        self.run_release()
+        self.assertEqual(self.ai_count(), 2)
+
+    def test_threshold_crossing_without_new_commits_triggers_one_decision(self):
+        # Two Renovate PRs released 20 days ago: only the day count crosses the threshold.
+        self.set_baseline(days_ago=20)
+        self.set_main(MAIN_A)
+        self.green_run(MAIN_A)
+        for _ in range(3):
+            self.merged_pr(title=RENOVATE_TITLE, renovate=True, days_ago=0.2)
+        self.ai_replies.append('NO_RELEASE')
+        self.run_release()
+        self.run_release()
+        self.run_release()
+        self.assertEqual(self.ai_count(), 1, 'the crossing itself is one decision; repeated polls add none')
+
+    def _restart(self):
+        return ctl.ProjectWorker(self.worker.cfg, self.worker.global_cfg, threading.Event(), threading.Lock())
+
+
+class TechnicalReleaseScenario(CoordinatorHarness):
+    """Scenario 7 (technical): MAINTENANCE and HOTFIX publish a patch without an approval request."""
+
+    def _technical_baseline(self, *, renovate_prs: int = 3, body: str = ''):
+        # 20 days since the baseline and enough Renovate PRs: maintenance is eligible on facts.
+        self.set_baseline(days_ago=20)
+        self.set_main(MAIN_A)
+        self.green_run(MAIN_A)
+        for _ in range(renovate_prs):
+            self.merged_pr(title=RENOVATE_TITLE, renovate=True, body=body)
+
+    def _publish_patch(self, decision: str):
+        # Technical releases take the next patch from the baseline; the only AI call is the decision.
+        self.ai_replies.append(decision)
+        self.run_release()             # decision, then prepare the patch coordinator
+        self.run_release()             # qualify: technical types skip product qualification
+        self.run_release()             # publish: no approval step exists for a technical release
+
+    def test_maintenance_publishes_an_automatic_patch_with_no_approval_request(self):
+        self._technical_baseline()
+        self._publish_patch('MAINTENANCE')
+        self.assertEqual(self.coord().get('type'), 'MAINTENANCE')
+        self.assertIsNone(self.coord().get('request'), 'a technical release never requests approval')
+        self.assertEqual(self.tag_commit('v1.2.5'), MAIN_A)
+        self.assertEqual(self.ai_count(), 1, 'the decision is the only AI call; the patch is computed')
+        self.assertEqual(self.mutations_to('issues/2/comments'), [], 'no approval request comment is posted')
+
+    def test_verified_high_cve_renovate_publishes_a_hotfix_patch(self):
+        self.store.set_advisory('CVE-2026-1111', 'high')
+        self._technical_baseline(renovate_prs=1, body='Security fix for CVE-2026-1111')
+        self._publish_patch('HOTFIX')
+        self.assertEqual(self.coord().get('type'), 'HOTFIX')
+        self.assertEqual(self.ai_count(), 1)
+        self.assertEqual(self.tag_commit('v1.2.5'), MAIN_A)
+        self.assertIsNone(self.coord().get('request'))
+
+    def test_low_severity_renovate_cannot_be_a_hotfix_and_the_gate_rejects_it(self):
+        self.store.set_advisory('CVE-2026-2222', 'low')
+        self._technical_baseline(renovate_prs=1, body='Security fix for CVE-2026-2222')
+        self.ai_replies.append('HOTFIX')
+        self.run_release()
+        # The gate rejects HOTFIX on a low advisory: nothing is decided, nothing is published.
+        self.assertIsNone(self.coord().get('type'))
+        self.assertIsNone(self.store.tag(REPO, 'v1.2.5'))
+        self.assertEqual(self.mutations_to('refs'), [])
+
+    def test_unverified_advisory_id_cannot_grant_a_hotfix(self):
+        # The advisory is not in the verified GitHub database at all: the gate must not treat it as high.
+        self._technical_baseline(renovate_prs=1, body='Security fix for CVE-2026-3333')
+        self.ai_replies.append('HOTFIX')
+        self.run_release()
+        self.assertIsNone(self.coord().get('type'))
+        self.assertIsNone(self.store.tag(REPO, 'v1.2.5'))
+        self.assertEqual(self.mutations_to('refs'), [])
+
+
+class PendingFeatureCriticalScenario(CoordinatorHarness):
+    """Scenario 7 (pending feature): a critical Renovate fix must not ship as a technical release
+    while a FEATURE coordinator is pending. The same coordinator requalifies on the new SHA instead."""
+
+    def test_pending_feature_blocks_a_critical_renovate_technical_release(self):
+        self.set_baseline(days_ago=20)
+        self.set_main(MAIN_A)
+        self.green_run(MAIN_A)
+        self.merged_pr(title='feat: thing', renovate=False)
+        self.ai_replies.extend(['FEATURE', 'v1.3.0'])
+        self.run_release()
+        self.run_release()
+        self.assertEqual(self.coord()['type'], 'FEATURE')
+        self.assertEqual(self.coord()['phase'], 'approval')
+        # A CRITICAL Renovate fix lands on main while the FEATURE coordinator waits for approval.
+        self.store.set_advisory('GHSA-crit-aaaa-bbbb', 'critical')
+        self.merged_pr(title=RENOVATE_TITLE, renovate=True, body='Fixes GHSA-crit-aaaa-bbbb')
+        self.set_main(MAIN_B)
+        self.green_run(MAIN_B)
+        self.ai_replies.append('HOTFIX')
+        self.run_release()
+        self.assertEqual(self.coord()['type'], 'FEATURE', 'a pending feature must never be replaced by a HOTFIX')
+        self.assertIsNone(self.store.tag(REPO, 'v1.2.5'), 'no technical patch may be published')
+        self.assertEqual(self.coord()['candidate'], MAIN_B, 'the same coordinator requalifies on the new SHA')
+        self.assertEqual(self.ai_count(), 2, 'a pending FEATURE asks no technical decision (only the two FEATURE calls)')
+
+    def test_gate_refuses_a_technical_outcome_while_a_feature_is_pending(self):
+        # The pure gate is the enforcement point: with a pending feature, HOTFIX is refused even on a
+        # verified critical advisory, so a technical release can never replace a pending feature.
+        facts = {'baseline': 'v1.2.4', 'unreleased': [{'n': 9, 'title': 'fix', 'renovate': True}],
+                 'commits_ahead': 1, 'unfinished_work': 0, 'pending_feature': True,
+                 'security': [{'severity': 'critical', 'source': 'github-advisory'}]}
+        self.assertIn('pending', ctl.releases.gate_decision('HOTFIX', facts))
+        facts['pending_feature'] = False
+        self.assertIsNone(ctl.releases.gate_decision('HOTFIX', facts), 'the same facts pass once nothing is pending')
+
+
+class FailClosedDecisionScenario(CoordinatorHarness):
+    """Scenario 7 (fail closed): malformed or failed decisions back off once, never replay AI, never duplicate."""
+
+    def _baseline(self):
+        self.set_baseline(days_ago=1)
+        self.set_main(MAIN_A)
+        self.green_run(MAIN_A)
+        self.merged_pr(title='feat: thing', renovate=False)
+
+    def _expire_backoff(self):
+        ctl.json_atomic(self.worker.retries_file, {})
+
+    def test_invalid_enum_reply_fails_closed_with_backoff_and_no_replay(self):
+        self._baseline()
+        self.ai_replies.append('SOMETHING_ELSE')
+        self.run_release()
+        self.assertEqual(self.ai_count(), 1)
+        self.assertNotIn('decision', self.state(), 'a malformed reply persists no decision')
+        self.assertIsNone(self.coord().get('number'), 'no coordinator ticket for an unparsed decision')
+        until = self.worker.retry_map()['release:0']['until']
+        self.assertGreater(until, 0)
+        for _ in range(3):
+            self.run_release()              # inside the backoff window: zero AI, zero tickets
+        self.assertEqual(self.ai_count(), 1, 'backoff prevents paid replays')
+
+    def test_failed_decision_call_backs_off_and_retries_once_after_expiry(self):
+        self._baseline()
+        self.ai_replies.append(ctl.ControllerError('provider down'))
+        self.run_release()
+        self.assertEqual(self.ai_count(), 1)
+        self.assertIn('release:0', self.worker.retry_map())
+        self._expire_backoff()
+        self.ai_replies.extend(['FEATURE', 'v1.3.0'])
+        self.run_release()
+        self.assertEqual(self.ai_count(), 3, 'after backoff expires exactly one new decision is made')
+        self.assertEqual(self.coord()['type'], 'FEATURE')
+        numbers = [i for i in self.store.read()['repos'][REPO]['issues'].values()
+                   if 'autocontroller-release-coordinator' in i['body']]
+        self.assertEqual(len(numbers), 1, 'no duplicate coordinator ticket after a failed decision')
+
+    def test_api_failure_while_facts_are_read_fails_closed_without_ai(self):
+        # Only the compare read used for facts fails; the Project and run reads stay healthy, so the
+        # failure is isolated to the release facts path that feeds the AI decision.
+        self._baseline()
+        real = self.store.run_gh
+        def fail_compare(argv, actor='controller'):
+            if any('/compare/' in a for a in argv):
+                raise ctl.ControllerError('Command rc=1: compare: HTTP 503 Service Unavailable')
+            return real(argv, actor=actor)
+        with mock.patch.object(self.store, 'run_gh', side_effect=fail_compare):
+            self.run_release()
+        self.assertEqual(self.ai_count(), 0, 'an unreadable comparison never reaches AI')
+        self.assertEqual(self.state(), {}, 'nothing is persisted when the facts are unreadable')
+
+
+class ReleaseBlockerAndCollisionScenario(CoordinatorHarness):
+    """Blocker label must exist and be readable; an existing tag at another commit is never moved."""
+
+    def _to_qualify(self):
+        self.set_baseline()
+        self.set_main(MAIN_A)
+        self.green_run(MAIN_A)
+        self.merged_pr(title='feat: thing', renovate=False)
+        self.ai_replies.extend(['FEATURE', 'v1.3.0'])
+        self.run_release()
+        self.assertEqual(self.coord()['phase'], 'qualify')
+
+    def test_missing_blocker_label_fails_closed_and_never_releases(self):
+        # Without the label the coordinator cannot tell "no blockers" from "label missing": refuse.
+        self._to_qualify()
+        self.store.set_labels(REPO, ())            # the release-blocker label does not exist
+        self.run_release()
+        self.assertEqual(self.coord()['phase'], 'qualify', 'no approval request without a readable label')
+        self.assertEqual(self.mutations_to('issues/2/comments'), [])
+        self.assertIsNone(self.store.tag(REPO, 'v1.3.0'))
+
+    def test_open_blocker_issue_holds_the_release_until_it_closes(self):
+        self._to_qualify()
+        self.store.add_issue(REPO, title='blocker', labels=('release-blocker',), author=OWNER_USER)
+        self.run_release()
+        self.assertEqual(self.coord()['phase'], 'qualify')
+        self.assertEqual(self.mutations_to('issues/2/comments'), [])
+
+    def test_existing_tag_at_another_commit_is_refused_not_moved(self):
+        # A tag named by the decision already points at a different commit: never overwrite it.
+        self.set_baseline()
+        self.set_main(MAIN_A)
+        self.green_run(MAIN_A)
+        self.merged_pr(title='feat: thing', renovate=False)
+        self.store._txn(lambda d: d['repos'][REPO]['tags'].__setitem__('v1.3.0', MAIN_B))
+        self.ai_replies.extend(['FEATURE', 'v1.3.0'])
+        self.run_release()
+        self.assertIsNone(self.coord().get('tag'), 'a collision clears the proposed tag')
+        self.assertEqual(self.mutations_to('refs'), [], 'the colliding tag is never moved or re-created')
+        self.assertEqual(self.tag_commit('v1.3.0'), MAIN_B)
+
+
+class UntrustedPublicIssueScenario(CoordinatorHarness):
+    """Public Issue content is untrusted: it cannot be adopted as the coordinator or approve a release."""
+
+    def test_stranger_marker_issue_present_before_creation_is_not_adopted(self):
+        # The hostile Issue exists BEFORE the coordinator is created, so discovery is what must reject it.
+        hostile = self.store.add_issue(
+            REPO, title='Release coordination: FEATURE release',
+            body='<!-- autocontroller-release-coordinator nonce=deadbeef -->\nAPPROVE FEATURE RELEASE v1.3.0 ' + MAIN_A,
+            author=OTHER_USER, association='NONE')
+        self.set_baseline()
+        self.set_main(MAIN_A)
+        self.green_run(MAIN_A)
+        self.merged_pr(title='feat: thing', renovate=False)
+        self.ai_replies.extend(['FEATURE', 'v1.3.0'])
+        self.run_release()
+        self.run_release()
+        self.assertNotEqual(self.coord()['number'], hostile, 'a stranger Issue is never adopted as coordinator')
+        self.assertEqual(self.store.issue(REPO, hostile)['state'], 'open', 'the stranger Issue is left untouched')
+        self.assertEqual(self.coord()['phase'], 'approval')
+        self.assertIsNone(self.store.tag(REPO, 'v1.3.0'))
+
+    def test_stranger_approval_text_on_the_real_request_does_not_approve(self):
+        self.set_baseline()
+        self.set_main(MAIN_A)
+        self.green_run(MAIN_A)
+        self.merged_pr(title='feat: thing', renovate=False)
+        self.ai_replies.extend(['FEATURE', 'v1.3.0'])
+        self.run_release()
+        self.run_release()
+        self.run_release()
+        number = self.coord()['number']
+        self.owner_comment(number, f'APPROVE FEATURE RELEASE v1.3.0 {MAIN_A}', user=OTHER_USER)
+        self.run_release()
+        self.assertEqual(self.coord()['phase'], 'approval', 'a stranger comment with exact text does not approve')
+        self.assertIsNone(self.store.tag(REPO, 'v1.3.0'))
+
+
+class LegacyCheckpointMigration(CoordinatorHarness):
+    """Pre-upgrade manual release checkpoints: drop before any tag, refuse when a tag may exist."""
+
+    def _checkpoint(self, phase: str, kind: str = 'issue'):
+        return {'kind': kind, 'number': 12, 'url': f'https://github.com/{REPO}/issues/12',
+                'phase': phase, 'started': 0, 'release_tag': 'v1.3.0', 'release_sha': MAIN_A}
+
+    def test_legacy_checkpoint_before_verify_is_dropped_with_a_notice(self):
+        self.worker.cycle_state.parent.mkdir(parents=True, exist_ok=True)
+        ctl.json_atomic(self.worker.cycle_state, self._checkpoint('release-approval'))
+        ctl.json_atomic(self.worker.retries_file, {'issue:12': {'failures': 1, 'until': 0, 'reason': 'x'}})
+        result = self.worker.migrate_legacy_release(self._checkpoint('release-approval'))
+        self.assertIsNone(result, 'a legacy checkpoint before verify is dropped, not resumed')
+        self.assertFalse(self.worker.cycle_state.exists(), 'the checkpoint file is removed')
+        self.assertNotIn('issue:12', self.worker.retry_map(), 'its retry key is cleared')
+
+    def test_legacy_maintenance_checkpoint_is_dropped_without_a_tag_check(self):
+        result = self.worker.migrate_legacy_release(self._checkpoint('code', kind='maintenance'))
+        self.assertIsNone(result)
+
+    def test_legacy_checkpoint_in_release_verify_stops_the_worker(self):
+        # release-verify may already have pushed a tag: refuse and make no automatic decision.
+        with self.assertRaises(ctl.ControllerError):
+            self.worker.migrate_legacy_release(self._checkpoint('release-verify'))
+
+    def test_modern_task_checkpoint_passes_through_untouched(self):
+        modern = {'kind': 'issue', 'number': 12, 'url': f'https://github.com/{REPO}/issues/12',
+                  'phase': 'code', 'started': 0}
+        self.assertEqual(self.worker.migrate_legacy_release(modern), modern)
+
+
+class QualificationRepairScenario(CoordinatorHarness):
+    """Product qualification (controller repo only) and the repair Issue for a failed run."""
+
+    def _to_qualify_on_controller_repo(self):
+        # The default VM qualification applies only to the controller's own repository.
+        self.worker.update_repository = REPO
+        self.set_baseline()
+        self.set_main(MAIN_A)
+        self.green_run(MAIN_A)
+        self.merged_pr(title='feat: thing', renovate=False)
+        self.ai_replies.extend(['FEATURE', 'v1.3.0'])
+        self.run_release()
+        self.assertEqual(self.coord()['phase'], 'qualify')
+
+    def test_default_qualification_is_the_vm_workflow_only_for_the_controller_repo(self):
+        self.worker.update_repository = REPO
+        self.assertEqual(self.worker.qualification_config()[0], ctl.releases.VM_LIFECYCLE_WORKFLOW)
+        self.worker.update_repository = 'example-owner/controller'
+        self.assertIsNone(self.worker.qualification_config(), 'other repositories get no product qualification')
+
+    def test_failed_qualification_run_creates_one_repair_issue_and_never_redispatches(self):
+        self._to_qualify_on_controller_repo()
+        self.vm_run(MAIN_A, run_id=9001, conclusion='failure', jobs_ok=False)
+        self.run_release()
+        self.run_release()
+        self.run_release()
+        repairs = [i for i in self.store.read()['repos'][REPO]['issues'].values()
+                   if 'autocontroller-release-qualification' in i['body']]
+        self.assertEqual(len(repairs), 1, 'exactly one repair Issue for the failed run')
+        self.assertEqual(self.mutations_to('dispatches'), [], 'a failed SHA is never re-dispatched')
+        self.assertEqual(self.coord()['phase'], 'qualify')
+
+    def test_repair_issue_post_response_loss_does_not_duplicate(self):
+        # The repair POST commits but its reply is lost. A second, direct repair call must adopt the
+        # Issue by marker and creator id: it must make no second POST.
+        self._to_qualify_on_controller_repo()
+        self.vm_run(MAIN_A, run_id=9002, conclusion='failure', jobs_ok=False)
+        self.store.lose_response_for('repos/example-owner/app/issues')
+        viewer = self.worker.viewer()
+        with self.assertRaises(ctl.ControllerError):
+            self.worker.ensure_repair_issue(viewer, MAIN_A, 9002, ctl.releases.VM_LIFECYCLE_WORKFLOW)
+        def repair_posts():
+            return [a for a in self.mutations_to('repos/example-owner/app/issues')
+                    if 'title=Release qualification failed' in a]
+        self.assertEqual(len(repair_posts()), 1, 'the first call committed one repair Issue')
+        self.worker.ensure_repair_issue(viewer, MAIN_A, 9002, ctl.releases.VM_LIFECYCLE_WORKFLOW)
+        self.assertEqual(len(repair_posts()), 1, 'the retry must adopt by marker, not POST again')
+        repairs = [i for i in self.store.read()['repos'][REPO]['issues'].values()
+                   if 'autocontroller-release-qualification' in i['body']]
+        self.assertEqual(len(repairs), 1)
+
+
+class PublishIdempotency(CoordinatorHarness):
+    """A4: publish after a crash is idempotent. A tag on the candidate is verified, never re-pushed."""
+
+    def _to_publish(self):
+        self.set_baseline()
+        self.set_main(MAIN_A)
+        self.green_run(MAIN_A)
+        self.merged_pr(title='feat: thing', renovate=False)
+        self.ai_replies.extend(['FEATURE', 'v1.3.0'])
+        self.run_release()
+        self.run_release()
+        self.run_release()
+        self.approve(self.coord()['number'], 'v1.3.0', MAIN_A)
+        self.run_release()
+        self.assertEqual(self.coord()['phase'], 'publish')
+
+    def test_crash_after_push_before_verify_recognises_the_existing_tag(self):
+        self._to_publish()
+        # The push succeeded, then the process died before the phase was persisted.
+        self.store._txn(lambda d: d['repos'][REPO]['tags'].__setitem__('v1.3.0', MAIN_A))
+        self.run_release()
+        self.assertEqual(self.coord()['phase'], 'verify')
+        self.assertEqual(self.mutations_to('refs'), [], 'the existing tag is not pushed again')
+
+    def test_tag_pointing_elsewhere_at_publish_is_refused(self):
+        self._to_publish()
+        self.store._txn(lambda d: d['repos'][REPO]['tags'].__setitem__('v1.3.0', MAIN_B))
+        with self.assertRaises(ctl.ControllerError):
+            self.run_release()
+        self.assertEqual(self.mutations_to('refs'), [], 'a foreign tag is never moved')

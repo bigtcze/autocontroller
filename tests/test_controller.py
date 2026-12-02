@@ -22,7 +22,7 @@ class SelectionTests(unittest.TestCase):
         o=m.normalize_project_item({"id":"a","status":"Backlog","content":{"type":"Issue","url":"https://github.com/example-owner/example-project/issues/7"}},"example-owner/example-project")
         self.assertEqual(o["number"],7)
     def test_selection_is_an_agent_decision_not_status_or_priority_rank(self):
-        prompt=m.selection_prompt('example-owner/example-project', [issue(7,'Review'),issue(3,'Backlog')],False)
+        prompt=m.selection_prompt('example-owner/example-project', [issue(7,'Review'),issue(3,'Backlog')])
         self.assertIn('AUTOCONTROLLER_SELECT_ISSUE', prompt)
         self.assertIn('GitHub Project Issues', prompt)
         self.assertIn('only Issues you may select', prompt)
@@ -102,7 +102,7 @@ class SelectionTests(unittest.TestCase):
         with self.assertRaises(m.ControllerError):m.validate_config(cfg)
     def test_autocontroller_release_must_use_canonical_blocker_label(self):
         def cfg(repo,label=None,**top):
-            rc={"enabled":True,"approver":"example-owner"}
+            rc={"enabled":True}
             if label is not None: rc["blocker_label"]=label
             return {"projects":[{"name":"demo","repo":repo,"directory":"/home/example/repositories/demo",
                                  "project_owner":"example-owner","project_number":1,"release":rc}],**top}

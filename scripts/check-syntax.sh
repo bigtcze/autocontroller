@@ -23,6 +23,8 @@ if [[ ${#PY_FILES[@]} -eq 0 ]]; then
   exit 1
 fi
 for file in "${PY_FILES[@]}"; do
+  # A file deleted from the working tree but still in the index is not checked.
+  [[ -f "$file" ]] || continue
   python3 -m py_compile -- "$file"
   echo "py_compile ok: $file"
 done

@@ -48,9 +48,20 @@ AutoController stops or waits when a protection or prerequisite is missing. It n
 - required reviews from other users;
 - GitHub Actions policies;
 - branch or ruleset restrictions;
-- the release approval, which only the configured approver can give.
+- the release approval, which only the controller's own authenticated GitHub account can give (see [Release approval](#release-approval)).
 
 Ambiguous or truncated GitHub responses fail closed. Onboarding stops with no further changes.
+
+## Release approval
+
+A feature release is published only after an approval from the GitHub account the controller runs as.
+
+- The controller posts a request comment on the release coordinator Issue for one exact tag and commit.
+- The approval is a **new** comment from that account. It is never edited, and its body is exactly `APPROVE FEATURE RELEASE <tag> <sha>`. It must be newer than the request.
+- Identity is the account's numeric GitHub user id. Logins are never proof, so a comment from another account, including one with the owner's login, does not count.
+- A change of `main` makes the request stale. The controller posts a new request for the new commit.
+
+**Limitation.** GitHub cannot tell a human from an agent that acts with the same account credentials. Agents run `gh` with the controller's credentials, so an agent with that access can post the same approval comment, and the controller cannot detect it. This is a same-account model. The control is who holds the account's credentials and whether the owner reads the request text before approving. Use a dedicated account for the controller, and treat every approval as an owner decision.
 
 ## Untrusted input
 

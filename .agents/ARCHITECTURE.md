@@ -9,7 +9,7 @@
 | `onboarding.py` | Interactive/resumable enrollment; CLI entry point |
 | `autonomy-controller.py` | Main loop, `ProjectWorker` per repository, GitHub/CI/merge/release orchestration, objective-blocker parking |
 | `opencode-project-safe.py` | Wrapper around the OpenCode V2 CLI/API owning exactly one root session per task |
-| `release_policy.py` | Pure release decisions (SemVer, approvals, maintenance eligibility, Renovate identity, release-blocker and evidence validation) |
+| `release_policy.py` | Pure release decisions (SemVer, release-type gates, approval identity, maintenance eligibility, Renovate identity, release-blocker and qualification validation) |
 | `release_artifacts.py` | Reproducible `autocontroller-<tag>.tar.gz` and `SHA256SUMS` from a git commit; validated extraction and verification; `qualify` CLI for the release workflow |
 | `lifecycle.py` | Installed-controller lifecycle: agent guard, locks, drain handshake, verified update and rollback, remove, uninstall, status, doctor and memory inspect helpers |
 | `bootstrap_policy.py` | Golden Standard prompt and exact-commit contract verification |
@@ -28,8 +28,7 @@
    then polls GitHub for the linked PR, `required` checks on the exact head,
    merges without admin override, verifies push CI on the merge commit, closes
    the Issue and updates the Project.
-5. Releases: owner approval comment (feature) or cadence (maintenance) → tag at
-   exact SHA → native `release.yml` publishes → controller verifies.
+5. Releases: one coordinator Issue per release → decision (Python gates, one AI call when due) → version and product qualification → approval from the controller's account for a feature → annotated tag at the exact SHA → native `release.yml` publishes → controller verifies.
 
 ## Storage
 
