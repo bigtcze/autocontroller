@@ -66,9 +66,13 @@ def compare_tag_to_sha(repo: str, tag: str, sha: str, gh_json: Callable) -> bool
     return data.get('status') == 'ahead' and int(data.get('ahead_by',0))>0
 
 
-def unreleased_prs(repo: str, base: str, published_at: str | None, gh_json: Callable, fetch_pr: Callable) -> list[dict]:
-    """Merged PRs into `base` after `published_at` (all merged PRs when None). Fails closed on truncation."""
-    # GitHub Search is date-granular; the exact merged_at is checked on each result below.
+def merged_pr_numbers(repo: str, base: str, published_at: str | None, gh_json: Callable) -> tuple[int, list[int]]:
+    """(total, sorted numbers) of merged PRs into `base` after `published_at`. Fails closed on truncation.
+
+    The search index can lag behind main: callers that cache facts include this result in their key, so a PR
+    that becomes searchable later changes the key and the facts are read again.
+    """
+    # GitHub Search is date-granular; the exact merged_at is checked on each result by the caller.
     query = f'repo:{repo} is:pr is:merged base:{base}'
     if published_at:
         query += f' merged:>={parse_date(published_at).strftime("%Y-%m-%d")}'
@@ -86,9 +90,21 @@ def unreleased_prs(repo: str, base: str, published_at: str | None, gh_json: Call
             break
     if total is None or total > len(results) or total > 1000:
         raise ValueError('Merged PR search truncated; refusing release')
+    numbers = sorted({int(item['number']) for item in results})
+    return total, numbers
+
+
+def unreleased_prs(repo: str, base: str, published_at: str | None, gh_json: Callable, fetch_pr: Callable,
+                   numbers: list[int] | None = None) -> list[dict]:
+    """Merged PRs into `base` after `published_at` (all merged PRs when None). Fails closed on truncation.
+
+    `numbers` lets a caller that already searched pass the same result instead of searching again.
+    """
+    if numbers is None:
+        _, numbers = merged_pr_numbers(repo, base, published_at, gh_json)
     out = []
-    for item in results:
-        pr = fetch_pr(repo, int(item['number']))
+    for number in numbers:
+        pr = fetch_pr(repo, int(number))
         if not pr.get('merged_at'):
             continue
         if published_at and parse_date(pr['merged_at']) <= parse_date(published_at):
@@ -338,11 +354,14 @@ def decision_agent_preflight(listing: str) -> str | None:
     rules = found[0].get('permissions')
     if not isinstance(rules, list):
         return 'decision agent permissions are not a list'
-    star = [r for r in rules if isinstance(r, dict) and r.get('action') == '*' and r.get('resource') == '*']
-    if not star or not isinstance(star[-1].get('effect'), str):
+    star = [i for i, r in enumerate(rules) if isinstance(r, dict) and r.get('action') == '*' and r.get('resource') == '*']
+    if not star or not isinstance(rules[star[-1]].get('effect'), str):
         return 'decision agent has no deny rule for every permission'
-    if star[-1]['effect'] != 'deny':
-        return 'decision agent last rule for every permission is not deny'
+    # The last matching rule wins, so the deny-all must be last among the `*`/`*` rules AND every rule after it
+    # must also be a deny: a trailing allow (for example bash) would re-open a tool the decision must not use.
+    for rule in rules[star[-1]:]:
+        if not isinstance(rule, dict) or rule.get('effect') != 'deny':
+            return 'decision agent has an allow rule after its deny-all'
     return None
 
 
@@ -355,9 +374,10 @@ def facts_key(facts: dict) -> str:
 def gate_decision(outcome: str, facts: dict) -> str | None:
     """Python enforcement of the AI outcome. Returns an error string when not allowed, else None.
 
-    Limitation: direct commits without a PR cannot be attributed, so they are counted only through
-    commits_ahead. A technical release needs at least one unreleased PR and every one of them Renovate;
-    direct commits can therefore only ship inside a FEATURE release.
+    Technical types (HOTFIX, MAINTENANCE) decide on PR scope: they need at least one unreleased merged PR and every
+    one of them must be a verified Renovate PR. A direct commit without a PR is counted in commits_ahead but has no
+    PR to attribute, so it cannot satisfy that scope and it blocks technical types; it can ship only as FEATURE.
+    Documented in docs/SECURITY.md (known limits).
     """
     if outcome not in RELEASE_TYPES:
         return f'unknown release type {outcome!r}'

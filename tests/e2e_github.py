@@ -250,6 +250,14 @@ class FakeGitHub:
             r.setdefault('run_jobs', {}).update({str(k): v for k, v in (jobs or {}).items()})
         self._txn(change)
 
+    def set_search_lag(self, repo: str, number: int, lagging: bool):
+        """Test-side: hide (or show) a merged PR from the merged-PR search index while it stays readable."""
+        def change(d):
+            lag = set(d['repos'][repo].get('search_lag', []))
+            (lag.add if lagging else lag.discard)(number)
+            d['repos'][repo]['search_lag'] = sorted(lag)
+        self._txn(change)
+
     def set_advisory(self, ident: str, severity: str):
         """Test-side: a global advisory with a severity (GHSA or CVE identifier)."""
         self._txn(lambda d: d.setdefault('advisories', {}).__setitem__(ident.lower(), {'severity': severity}))
@@ -675,9 +683,12 @@ class FakeGitHub:
         r = d['repos'].get(repo)
         if r is None:
             raise _not_found(argv)
+        # `search_lag`: PR numbers the search index has not caught up with yet (the PR itself is still readable).
+        lagging = set(r.get('search_lag', []))
         items = [self._public_pr(p) | {'pull_request': {'url': 'x'}}
                  for p in sorted(r['prs'].values(), key=lambda x: x['number'])
-                 if p['merged_at'] and p['base']['ref'] == base and (day is None or p['merged_at'][:10] >= day)]
+                 if p['merged_at'] and p['base']['ref'] == base and (day is None or p['merged_at'][:10] >= day)
+                 and p['number'] not in lagging]
         return {'total_count': len(items), 'incomplete_results': False, 'items': items}
 
     def _post(self, d, parts, body, argv, actor):

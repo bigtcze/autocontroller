@@ -89,6 +89,14 @@ def command(argv: list[str], *, cwd: Path | None = None, timeout=120, env:dict|N
     return p.stdout
 
 
+_GONE = re.compile(r"HTTP (404|410)\b|\b(404|410) Not Found\b|Not Found \(HTTP 404\)", re.I)
+
+
+def _is_gone(exc: BaseException) -> bool:
+    """True only when GitHub answered 404/410 for the resource (deleted or never existed)."""
+    return bool(_GONE.search(str(exc)))
+
+
 def gh_json(*args: str, timeout=180) -> Any:
     raw = command(["gh", *args], timeout=timeout)
     try:
@@ -748,6 +756,7 @@ class ProjectWorker:
         self.unsafe_file=self.pdir/"unsafe-group.json"
         self.release_state=self.pdir/"release.json"
         self.facts_file=self.pdir/"release-facts.json"
+        self.pr_cache_file=self.pdir/"release-pr-cache.json"
         self.selector_skip=self.pdir/"selector-idle.json"
         self.project=GitHubProject(self.repo,str(cfg["project_owner"]),int(cfg["project_number"]))
         self.wrapper=str(Path(global_cfg["wrapper"]).expanduser())
@@ -1422,11 +1431,7 @@ class ProjectWorker:
             if kind == "selection" and raw == "0":
                 reasons.append("selection is retrying")
             elif kind == "issue" and held:
-                # A blocked/parked Issue still holds release while it is open. A closed one (for example closed as
-                # not planned) describes no work: its entry is pruned, with one issue_state read.
-                if raw.isdigit() and issue_state(self.repo, int(raw)) == "closed":
-                    self.clear_retry(key)
-                    continue
+                # A blocked/parked Issue holds release until recheck_blockers finds it closed or gone and prunes it.
                 reasons.append(f"{key} is blocked or parked")
             elif kind == "issue" and self._issue_open(raw, items):
                 reasons.append(f"{key} is retrying")
@@ -1457,35 +1462,50 @@ class ProjectWorker:
         item = next((i for i in items if i["number"] == int(raw)), None)
         return item is not None and item["status"].lower() not in TERMINAL_PROJECT_STATUSES
 
-    def release_facts(self, baseline: dict | None, baseline_sha: str | None, main: str) -> dict | None:
+    def release_facts(self, baseline: dict | None, baseline_sha: str | None, main: str, *,
+                      fresh: bool = False) -> dict | None:
         """Compact, stable facts for the decision. None (plus a notice) when GitHub data is incomplete.
 
         Fails closed: a truncated PR search, an unreadable comparison, or more than 100 unreleased
         PRs (the gate needs every row to judge Renovate-only scope) yields no facts at all.
+
+        Cache: one merged-PR search per pass. The stored facts are reused only when the baseline, its SHA, its
+        publish time, main, the search total and the sorted PR numbers are all unchanged, so a PR that appears
+        in the index later always changes the key. Only the per-PR data is cached (by number), and advisory
+        verdicts are always looked up again from the advisory IDs named in Renovate PRs.
+
+        `fresh=True` (the publish gate) bypasses both caches: every PR is read again and the snapshot is replaced.
         """
         tag = baseline.get("tag_name") if baseline else None
-        # Cheap pre-key: the GitHub-derived facts depend only on (baseline, its SHA, publish time, main). When those
-        # are unchanged, reuse them; only the date-dependent maintenance flag is recomputed below.
-        pre_key = {"baseline": tag, "baseline_sha": baseline_sha, "main": main,
-                   "published_at": baseline.get("published_at") if baseline else None}
-        cached = self.load_facts_snapshot()
-        # An advisory verdict changes without any commit (the GitHub database is not part of the pre-key), so
-        # a snapshot that names advisories is never reused: its verdict is looked up again.
-        cached_facts = cached.get("facts") if isinstance(cached.get("facts"), dict) else {}
-        names_advisories = bool(cached_facts.get("security"))
-        if cached and cached.get("pre_key") == pre_key and not names_advisories:
-            return self.with_maintenance_flag(dict(cached_facts), baseline)
+        published_at = baseline.get("published_at") if baseline else None
         try:
-            prs = releases.unreleased_prs(self.repo, self.base_branch,
-                                          baseline.get("published_at") if baseline else None,
-                                          gh_json, pr_data)
+            total, numbers = releases.merged_pr_numbers(self.repo, self.base_branch, published_at, gh_json)
+        except (ValueError, ControllerError) as exc:
+            self.notice("release-facts", f"release facts unavailable; no release decision ({exc})")
+            return None
+        pre_key = {"baseline": tag, "baseline_sha": baseline_sha, "main": main, "published_at": published_at,
+                   "search_total": total, "numbers": numbers}
+        cached = self.load_facts_snapshot()
+        cached_facts = cached.get("facts") if isinstance(cached.get("facts"), dict) else {}
+        if cached and cached.get("pre_key") == pre_key and not fresh:
+            ids = cached.get("advisory_ids") if isinstance(cached.get("advisory_ids"), list) else None
+            try:
+                advisories = releases.verified_high_severity(ids, gh_json) if ids is not None else None
+            except (ValueError, ControllerError) as exc:
+                self.notice("release-facts", f"release facts unavailable; no release decision ({exc})")
+                return None
+            if advisories is not None:
+                facts = dict(cached_facts, security=advisories)
+                return self.with_maintenance_flag(facts, baseline)
+        try:
+            prs = self.fetch_unreleased_prs(published_at, numbers, fresh=fresh)
             ahead = 0
             if tag:
                 data = gh_json("api", f"repos/{self.repo}/compare/{tag}...{main}")
                 ahead = data.get("ahead_by") if isinstance(data, dict) else None
                 if isinstance(ahead, bool) or not isinstance(ahead, int):
                     raise ValueError("commit comparison unavailable")
-            # The advisory lookup is part of the facts: an unreadable advisory is incomplete facts, not a verdict.
+            # Advisory IDs come from Renovate PR bodies only; the verdict is looked up on every pass.
             ids = sorted({ident for p in prs if releases.renovate_pr(p, self.repo)
                           for ident in releases.security_advisory_ids(p.get("body") or "")})
             advisories = releases.verified_high_severity(ids, gh_json)
@@ -1503,8 +1523,32 @@ class ProjectWorker:
                  # Always False by design: one coordinator slot, and a pending FEATURE coordinator absorbs new scope by requalification, never by a second release.
                  "unfinished_work": 0, "pending_feature": False,
                  "security": advisories}
-        self.save_facts_snapshot({"pre_key": pre_key, "facts": dict(facts)})
+        self.save_facts_snapshot({"pre_key": pre_key, "facts": dict(facts), "advisory_ids": ids})
         return self.with_maintenance_flag(facts, baseline)
+
+    def fetch_unreleased_prs(self, published_at: str | None, numbers: list[int], *, fresh: bool = False) -> list[dict]:
+        """Unreleased merged PRs for `numbers`, with per-PR data cached by number (a merged PR does not change).
+
+        A cached PR is re-checked for merge time and base; anything that no longer qualifies is dropped.
+        `fresh=True` reads every PR again and does not use the cache.
+        """
+        cache = {} if fresh else self.load_pr_cache()
+        current = {}
+        for number in numbers:
+            pr = cache.get(str(number)) if isinstance(cache.get(str(number)), dict) else None
+            if pr is None:
+                pr = pr_data(self.repo, number)
+            current[str(number)] = pr
+        self.save_pr_cache(current)
+        return releases.unreleased_prs(self.repo, self.base_branch, published_at, gh_json,
+                                       lambda repo, n: current[str(n)], numbers=numbers)
+
+    def load_pr_cache(self) -> dict:
+        state = json_read(self.pr_cache_file, {}) or {}
+        return state if isinstance(state, dict) else {}
+
+    def save_pr_cache(self, cache: dict):
+        json_atomic(self.pr_cache_file, cache)
 
     def with_maintenance_flag(self, facts: dict, baseline: dict | None) -> dict:
         """Set `maintenance_eligible` from the stored Renovate count and the current date (not cached)."""
@@ -1751,9 +1795,10 @@ class ProjectWorker:
             return False
         error = releases.gate_decision(outcome, facts)
         if error:
-            self.notice("release-technical-gate",
+            # The message is the dedupe key's value: an identical refusal is noticed once a week, not hourly.
+            self.notice(f"release-technical-gate:{coord['number']}",
                         f"{coord['type']} coordinator waits: current decision {outcome}, gate {error}",
-                        warning=False)
+                        warning=False, period=7 * 24 * 3600)
             return False
         if outcome != coord["type"]:
             # HOTFIX and MAINTENANCE share the next-patch tag: keep it, and re-run prepare so the Issue body
@@ -1979,6 +2024,20 @@ class ProjectWorker:
                 coord["phase"] = "approval"
                 self.save_release_state(state)
                 return False
+            return True
+        # Technical types skip approval, so the push is the only moment their scope is checked again. The facts
+        # are read WITHOUT any cache and the gate is re-run on them: a stale cached decision never ships a
+        # feature as HOTFIX/MAINTENANCE. A failure is a wait, never a push; the coordinator goes back to prepare.
+        facts = self.release_facts(baseline, tag_target(self.repo, baseline["tag_name"]) if baseline else None, sha,
+                                   fresh=True)
+        error = "facts unavailable" if facts is None else releases.gate_decision(coord["type"], facts)
+        if error:
+            self.notice("release-publish-gate",
+                        f"{coord['type']} release refused at publish for {sha[:12]}: {error}; no tag is pushed",
+                        warning=False, period=7 * 24 * 3600)
+            self.reset_coordinator(coord, phase="prepare")
+            self.save_release_state(state)
+            return False
         return True
 
     def main_ci_state_or_wait(self, sha: str) -> str:
@@ -2133,13 +2192,11 @@ class ProjectWorker:
             shutil.rmtree(scratch,ignore_errors=True)
 
     def ensure_decision_agent_preflight(self, scratch: Path) -> None:
-        """Once per worker process: the controller-owned agent must be present and deny-all (non-AI check).
+        """Before every decision call: the controller-owned agent must be present and deny-all (non-AI check).
 
+        Not cached: the listing is cheap and the OpenCode install or config can change between calls.
         A refusal raises ControllerError, which backs off `release:0` like any other decision failure.
-        The result is cached on the worker; a worker restart re-checks.
         """
-        if getattr(self,"decision_preflight",None) is True:
-            return
         env=releases.decision_environment(dict(os.environ),str(scratch/"gh-config"))
         (scratch/"gh-config").mkdir(exist_ok=True)
         # Own process group, as for the decision call: a timeout kills the server child too, not only the leader.
@@ -2161,7 +2218,6 @@ class ProjectWorker:
         if reason is not None:
             self.notice("release-decision-preflight",f"release decisions refused: {reason}")
             raise ControllerError(f"release decision preflight refused: {reason}")
-        self.decision_preflight=True
 
     @staticmethod
     def _kill_decision_group(proc: subprocess.Popen) -> None:
@@ -2554,8 +2610,40 @@ class ProjectWorker:
         else:
             self.retry(key, f"Oracle session {session} requested changes for tree {tree[:12]}", min_seconds=600)
 
+    def prune_closed_holds(self):
+        """Drop held `issue:N` / `renovate:N` records whose work is closed or deleted. One GitHub read each.
+
+        Runs per record: a 404/410 means the work is gone (prune); any other error keeps the record held for
+        the next pass. Nothing here raises, so one bad record never stalls the scheduler.
+        """
+        for key, entry in list(self.retry_map().items()):
+            if not isinstance(entry, dict) or not (entry.get("parked") or entry.get("blocked")):
+                continue
+            kind, _, raw = str(key).partition(":")
+            if kind not in ("issue", "renovate") or not raw.isdigit():
+                continue
+            number = int(raw)
+            try:
+                if kind == "issue":
+                    closed = issue_state(self.repo, number) == "closed"
+                else:
+                    closed = pull_request_state(self.repo, number) != "open"
+            except ControllerError as exc:
+                if not _is_gone(exc):
+                    self.notice(f"hold-prune:{key}", f"{key}: closed-work check failed, keeping the hold ({str(exc)[:160]})")
+                    continue
+                closed = True
+            except Exception as exc:
+                self.notice(f"hold-prune:{key}", f"{key}: closed-work check failed, keeping the hold ({str(exc)[:160]})")
+                continue
+            # A Renovate PR named by the persisted cycle checkpoint is still being worked on: keep it.
+            if closed and not (kind == "renovate" and number in self._cycle_references()):
+                self.clear_retry(key)
+
     def recheck_blockers(self):
         """Re-evaluate parked/blocked tasks with GitHub only. Changed conditions clear the wait now."""
+        # Before the retry map is loaded below: that map is written back at the end, so a prune must come first.
+        self.prune_closed_holds()
         retries=self.retry_map()
         cycle=json_read(self.cycle_state,None) or {}
         now=time.time()

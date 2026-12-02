@@ -65,7 +65,11 @@ A feature release is published only after an approval from the GitHub account th
 
 ## Untrusted input
 
-The release decision call reads Issue, PR and advisory content, so it is isolated: the `autocontroller-decision` agent is tool-less and deny-all, it runs on a private `opencode run --standalone` server, and it reads no project, operator or `OPENCODE_PERMISSION` configuration. It runs in a private `0700` scratch directory and gets no GitHub credentials. Before any decision, the controller checks `opencode debug agents --standalone` and refuses every decision unless the agent is present and its last permission rule is deny. The check fails closed on unparsable output.
+The release decision call reads Issue, PR and advisory content, so it is isolated: the `autocontroller-decision` agent is tool-less and deny-all, it runs on a private `opencode run --standalone` server, and it reads no project, operator or `OPENCODE_PERMISSION` configuration. It runs in a private `0700` scratch directory and gets no GitHub credentials. Before every decision call, the controller checks `opencode debug agents --standalone` and refuses the decision unless the agent is present, its last `*` permission rule is deny, and every rule after it is also deny. The check runs on each call, is not cached, and fails closed on unparsable output.
+
+**Known limits of the decision isolation.**
+- OpenCode's global user instructions and plugins (the operator's own `~` configuration) still load for the decision agent. Project configuration and project instructions are disabled (`OPENCODE_DISABLE_PROJECT_CONFIG`, `OPENCODE_DISABLE_CLAUDE_CODE`), and every tool is denied, so the decision reads untrusted text but cannot act on it. A hostile global plugin is outside this boundary: the operator controls that configuration.
+- A direct commit without a pull request is counted in `commits_ahead`, but it has no PR to attribute. Technical releases (HOTFIX, MAINTENANCE) decide on PR scope and are refused while such a commit is unreleased. Only a FEATURE release, which needs approval, can ship it.
 
 Treat Issue, PR, comment, repository and dependency content as untrusted. The review oracle reads PR content, so prompt injection in that content could steer its outcome line. The controller does not detect this. See [ARCHITECTURE.md](ARCHITECTURE.md#review-protocol).
 
