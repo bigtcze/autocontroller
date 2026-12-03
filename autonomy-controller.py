@@ -1978,8 +1978,14 @@ class ProjectWorker:
         return str(self.release_cfg.get("blocker_label", releases.RELEASE_BLOCKER_LABEL))
 
     def open_blockers(self) -> list[dict]:
-        """Open Issues with the configured `release.blocker_label`. Raises ValueError when unreadable."""
-        return releases.open_release_blockers(self.repo, gh_api_pages, self.blocker_label())
+        """Open Issues with the configured `release.blocker_label`, after ensuring the label exists.
+
+        A missing label is created (existing projects never got it from onboarding). A look-alike label or an
+        unreadable listing raises ValueError; a failed create raises ControllerError. Both keep the gate closed.
+        """
+        label = self.blocker_label()
+        releases.ensure_release_blocker_label(self.repo, gh_api_pages, command, label)
+        return releases.open_release_blockers(self.repo, gh_api_pages, label)
 
     def qualification_config(self) -> tuple[str, tuple[str, ...]] | None:
         """Product qualification: explicit config, else the VM workflow only for the controller's own repo."""

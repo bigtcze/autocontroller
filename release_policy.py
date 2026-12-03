@@ -323,6 +323,24 @@ def open_release_blockers(repo: str, pages: Callable, label: str = RELEASE_BLOCK
             and str(x.get('state') or '').lower() == 'open']
 
 
+def ensure_release_blocker_label(repo: str, pages: Callable, create: Callable, label: str = RELEASE_BLOCKER_LABEL) -> None:
+    """Create `label` only when absent; an existing label is never changed. Shared by onboarding and the controller.
+
+    `create(argv)` runs the `gh label create` argv. An unreadable listing or a look-alike label raises ValueError
+    and nothing is created. Failures of the lookup or the create propagate, so the gate stays closed.
+    """
+    labels = pages(f'repos/{repo}/labels?per_page=100')
+    if not isinstance(labels, list):
+        raise ValueError('Release blocker label listing unavailable; refusing release')
+    names = [str(x.get('name') or '') for x in labels if isinstance(x, dict)]
+    if label in names:
+        return
+    # A look-alike label (different case) is not created: the owner must rename it, or the gate would never match.
+    if any(name.lower() == label.lower() for name in names):
+        raise ValueError(f"Label '{label}' is needed but a differently cased label exists in {repo}; rename it to '{label}'")
+    create(['gh', 'label', 'create', label, '--repo', repo, '--color', 'B60205', '--description', 'Blocks stable release qualification'])
+
+
 
 
 # ---- next version, security evidence, decision prompt and policy gate ---------------

@@ -46,7 +46,7 @@ These messages come from onboarding. Each one fails closed, so fix the cause and
 | `GitHub refused to add ruleset …` | GitHub rejected the request. The message names the detail. Resolve it in GitHub, then rerun. |
 | `Label 'release-blocker' is needed but a differently cased label exists` | Rename the existing label to `release-blocker`, then rerun. |
 
-If a repository was enrolled before onboarding created the `release-blocker` label, create it manually with `gh label create release-blocker --repo OWNER/REPO`. A rerun does not create it.
+The controller creates the configured `release.blocker_label` when it is missing, before each release blocker check, so an enrolled repository needs no manual step. If the label cannot be listed or created, the release waits and is checked again on a later cycle.
 
 Repositories that cannot use branch protection or rulesets cannot be onboarded until their plan allows requiring the check.
 
@@ -93,7 +93,7 @@ Repositories that cannot use branch protection or rulesets cannot be onboarded u
 - A feature release waits for an approval on the coordinator Issue. The controller's own account must post a new comment with the exact text the request asks for, for the exact commit. Any change to `main` makes the request stale, and a new one is posted. The exact rules are in [USAGE.md](USAGE.md#releases) and [SECURITY.md](SECURITY.md#release-approval).
 - An approval from any other account, or one that was edited, does not count.
 - Main CI must be green on the candidate commit before publication.
-- A missing `release-blocker` label blocks a release. If the label was never created (for example, a repository enrolled before onboarding created it), create it by hand.
+- A missing `release-blocker` label is created by the controller before the blocker check. A release waits, and is checked again on a later cycle, if the label cannot be listed or created. A differently cased look-alike label is never created or edited; rename it to `release-blocker`.
 - A failed product-qualification run for a candidate is not re-dispatched. The controller opens one `release-blocker` repair Issue and waits for a new commit on `main`.
 - When a release is due, a release workflow that is missing, deleted, disabled or has no `push` trigger holds the release before any coordinator, approval request or tag. The controller opens one `release-blocker` repair Issue (titled "Release workflow needs repair"). A missing, `deleted` or incompatible workflow is fixed by a pull request that restores `.github/workflows/<release.workflow>`. A `disabled_*` workflow must be re-enabled by the owner in the repository's Actions settings, because a pull request cannot fix it. Then the owner closes the repair Issue and sets its Project item to Done; until both are done, the Issue keeps holding release. An existing coordinator resumes after the repair merges and main moves; otherwise the next due release starts normally. A notice that readiness is `unknown` is transient and never opens an Issue.
 - **Prepare waits for release notes** (`release-notes:<n>` notice: "no merged PR is attributed"). The release notes come from merged PRs since the baseline. If `main` only has direct commits, or no PR has merged yet, there is nothing factual to publish, so the coordinator waits. Merge a PR (or land the change through one); the next pass continues.

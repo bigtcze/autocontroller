@@ -78,10 +78,10 @@ This file is the release contract. The implemented flow is described in
 - Label existence, for all three gates (controller pre-tag,
   `release_artifacts.py qualify`, and the `publish` recheck): GitHub lists no
   Issues for a missing label, so a missing blocker label or an unreadable label
-  listing blocks the release. Onboarding creates only the default
-  `release-blocker` label, when absent, for every onboarded repository.
-  Repositories enrolled before that change must create the label manually;
-  onboarding resume does not create it.
+  listing blocks the release. The controller creates the configured
+  `release.blocker_label`, when absent, before the controller pre-tag check;
+  onboarding creates it through the same shared provisioning. An existing label
+  is never changed, and a differently cased look-alike is never created.
 - Installed-controller lifecycle (`onboarding.py update|rollback|remove|uninstall`):
   - Run lifecycle commands from a normal terminal. They are refused when
     `OPENCODE_SESSION_ID` or any `AUTONOMY_*` marker is set. This is a logical
