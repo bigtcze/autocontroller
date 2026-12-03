@@ -50,7 +50,7 @@ Each entry in `projects[]` describes one repository. Onboarding writes every key
 | `standard_version` | written by onboarding | Golden Standard version the bootstrap targets. |
 | `conflicting_services` | `[]` (optional) | systemd user units that must not be active while this project runs. |
 | `legacy_pending_markers` | `[]` (optional) | Paths of legacy checkpoints. Work is deferred while any exists. |
-| `release` | disabled if absent | Release settings, below. Onboarding writes `enabled: true`. |
+| `release` | enabled if absent | Release settings, below. Onboarding writes `enabled: true`. |
 
 ## Release keys
 
@@ -58,8 +58,8 @@ These live under `projects[].release`.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `enabled` | `false` (if absent) | Enables release automation for this project. Onboarding writes `true`. |
-| `workflow` | `release.yml` | Tag-triggered release workflow file. |
+| `enabled` | `true` (if absent) | Release automation for this project. Only an explicit `false` opts out, and a non-boolean value is refused at startup. Onboarding writes `true`. |
+| `workflow` | `release.yml` | Tag-triggered release workflow file under `.github/workflows/`. When a release is due, before any coordinator, approval request or tag, the controller checks that the workflow is active, present at the candidate commit and has a `push` trigger. This is a conservative text heuristic: it does not parse YAML or verify the tag filter. A definitive failure opens one `release-blocker` repair Issue and holds the release; an unreadable GitHub answer only waits. A `disabled_*` workflow state must be re-enabled by the owner in the repository's Actions settings; then the owner closes the repair Issue and sets its Project item to Done, which releases the hold. A missing file, or a `deleted` workflow whose file was removed, is fixed by a pull request that restores it. |
 | `strategy` | `tag_workflow` | The only supported value. |
 | `target_version` | unset | Optional `vX.Y.Z`. A feature release uses it when it is the next minor or major of the baseline. Otherwise the controller proposes the version. Invalid values stop startup. |
 | `maintenance_days` | `14` | Days since the baseline release after which a maintenance release may be due (1–1000). Onboarding writes `14`. |

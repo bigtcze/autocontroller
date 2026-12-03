@@ -1908,6 +1908,31 @@ class PublishIdempotency(CoordinatorHarness):
         self.run_release()
         self.assertEqual(self.coord()['phase'], 'publish')
 
+    def test_workflow_breaking_during_publish_pushes_no_tag_and_admits_one_repair(self):
+        # Approved, all gates green, phase publish: the native workflow is then removed. No tag may be pushed.
+        self._to_publish()
+        self.store.set_workflow(REPO, 'release.yml', removed=True)
+        for _ in range(2):
+            self.run_release()
+        self.assertIsNone(self.store.tag(REPO, 'v1.3.0'), 'no tag while the native workflow is broken')
+        self.assertEqual(self.mutations_to('refs'), [], 'no tag ref may be created')
+        self.assertEqual(self.coord()['phase'], 'publish', 'the coordinator holds in publish')
+        repairs = [i for i in self.store.read()['repos'][REPO]['issues'].values()
+                   if 'autocontroller-release-workflow' in i['body']]
+        self.assertEqual(len(repairs), 1, 'exactly one repair Issue')
+
+    def test_tag_pushed_before_a_crash_reaches_verify_even_if_the_workflow_later_breaks(self):
+        # The tag was pushed at the candidate; the process died before verify was saved. The workflow is then
+        # removed. Publish's crash-recovery check runs before the gate, so the coordinator moves to verify.
+        self._to_publish()
+        self.store._txn(lambda d: d['repos'][REPO]['tags'].__setitem__('v1.3.0', MAIN_A))
+        self.store.set_workflow(REPO, 'release.yml', removed=True)
+        self.run_release()
+        self.assertEqual(self.coord()['phase'], 'verify', 'an already-pushed tag moves to verify without the gate')
+        repairs = [i for i in self.store.read()['repos'][REPO]['issues'].values()
+                   if 'autocontroller-release-workflow' in i['body']]
+        self.assertEqual(repairs, [], 'no repair Issue for a tag that already exists')
+
     def test_crash_after_push_before_verify_recognises_the_existing_tag(self):
         self._to_publish()
         # The push succeeded, then the process died before the phase was persisted.
@@ -2446,3 +2471,230 @@ class ReleaseVerifyAndBlockerLabelScenario(CoordinatorHarness):
         self.assertEqual(self.coord()['phase'], 'publish', 'only the verify phase may proceed past open work')
         self.assertIsNone(self.store.tag(REPO, 'v1.3.0'), 'no tag is pushed while work is open')
         self.assertEqual(self.ai_count(), ai_before, 'open work never reaches the release AI')
+
+
+class ReleaseDefaultAndValidation(CoordinatorHarness):
+    """Release is enabled by default; only an explicit boolean false opts out. Malformed values are refused."""
+
+    def _worker_with(self, release):
+        cfg = dict(self.worker.cfg)
+        if release is ...:
+            cfg.pop('release', None)
+        else:
+            cfg['release'] = release
+        return ctl.ProjectWorker(cfg, self.worker.global_cfg, threading.Event(), threading.Lock())
+
+    def test_absent_release_object_and_absent_enabled_key_are_enabled(self):
+        self.assertTrue(self._worker_with(...).release_enabled(), 'no release object means enabled')
+        self.assertTrue(self._worker_with({'workflow': 'release.yml'}).release_enabled(),
+                        'a release object without enabled means enabled')
+        self.assertTrue(self._worker_with({'enabled': True}).release_enabled())
+
+    def test_explicit_false_opts_out_and_makes_no_github_calls(self):
+        worker = self._worker_with({'enabled': False})
+        self.assertFalse(worker.release_enabled())
+        with mock.patch.object(ctl, 'gh_json', side_effect=AssertionError('no GitHub call')), \
+             mock.patch.object(ctl, 'gh_api_pages', side_effect=AssertionError('no GitHub call')):
+            worker.release_step([], ai_allowed=True)
+
+    def test_own_repository_without_a_release_object_validates_with_the_default_label(self):
+        # The controller's own repository has release enabled by default; with no release object the default
+        # canonical blocker label applies, so the config is accepted.
+        own = {'name': 'controller', 'repo': 'example-owner/controller', 'directory': '/home/example/repositories/controller',
+               'project_owner': 'example-owner', 'project_number': 1}
+        ctl.validate_config({'projects': [dict(own)], 'update_repository': 'example-owner/controller'})
+
+    def test_validation_accepts_absent_release_and_rejects_malformed_values(self):
+        base = {'name': 'demo', 'repo': 'example-owner/demo', 'directory': '/home/example/repositories/demo',
+                'project_owner': 'example-owner', 'project_number': 1}
+        ctl.validate_config({'projects': [dict(base)]})
+        ctl.validate_config({'projects': [dict(base, release={'enabled': True})]})
+        with self.assertRaises(ctl.ControllerError):
+            ctl.validate_config({'projects': [dict(base, release={'enabled': 'yes'})]})
+        with self.assertRaises(ctl.ControllerError):
+            ctl.validate_config({'projects': [dict(base, release=['enabled'])]})
+        with self.assertRaises(ctl.ControllerError):
+            ctl.validate_config({'projects': [dict(base, release={'workflow': '../evil.yml'})]})
+
+
+class ReleaseWorkflowReadiness(CoordinatorHarness):
+    """A due release waits for a ready native release workflow. Definitive breakage admits ONE repair Issue;
+    transient or unreadable answers only wait. No tag or approval request is ever made without readiness."""
+
+    def _due_feature(self):
+        self.set_baseline()
+        self.set_main(MAIN_A)
+        self.green_run(MAIN_A)
+        self.merged_pr(title='feat: thing', renovate=False)
+        self.ai_replies.extend(['FEATURE', 'v1.3.0'])
+
+    def _repairs(self):
+        return [i for i in self.store.read()['repos'][REPO]['issues'].values()
+                if 'autocontroller-release-workflow' in i['body']]
+
+    def _assert_blocked_without_release_writes(self):
+        self.assertFalse(self.store.read()['repos'][REPO].get('dispatches'))
+        self.assertIsNone(self.coord().get('number'), 'no coordinator Issue is created')
+        writes = [a for a in self.mutations_to('issues/') if a[1] != 'project']
+        self.assertEqual(writes, [], 'no coordinator or approval write (repair Issue POSTs are checked separately)')
+        self.assertIsNone(self.store.tag(REPO, 'v1.3.0'), 'no tag is pushed')
+
+    def _restart_worker(self):
+        return ctl.ProjectWorker(self.worker.cfg, self.worker.global_cfg, threading.Event(), threading.Lock())
+
+    def test_compatible_workflow_lets_the_release_proceed_without_a_repair(self):
+        self._due_feature()
+        self.run_release()
+        self.assertEqual(self.coord()['phase'], 'qualify', 'release proceeds as before')
+        self.assertEqual(self._repairs(), [], 'a compatible workflow never creates a repair Issue')
+        self.assertEqual(self.mutations_to('actions/workflows'), [], 'the workflow is never written')
+
+    def test_missing_workflow_admits_one_repair_and_never_creates_a_coordinator(self):
+        self._due_feature()
+        self.store.set_workflow(REPO, 'release.yml', removed=True)
+        for _ in range(3):
+            self.run_release()
+        self._assert_blocked_without_release_writes()
+        repairs = self._repairs()
+        self.assertEqual(len(repairs), 1, 'exactly one repair Issue across repeated polls')
+        self.assertEqual([x['name'] for x in repairs[0]['labels']], ['release-blocker'])
+        project_items = self.store.read()['projects'][PROJECT]['items']
+        self.assertIn(str(repairs[0]['number']), project_items, 'the repair Issue is admitted to the Project')
+
+    def test_restart_keeps_exactly_one_repair_issue(self):
+        self._due_feature()
+        self.store.set_workflow(REPO, 'release.yml', removed=True)
+        self.run_release()
+        self.worker = self._restart_worker()
+        self.run_release()
+        self.worker = self._restart_worker()
+        self.run_release()
+        self.assertEqual(len(self._repairs()), 1, 'a restart reuses the same repair Issue by marker')
+
+    def test_lost_repair_post_reply_does_not_duplicate(self):
+        self._due_feature()
+        self.store.set_workflow(REPO, 'release.yml', removed=True)
+        self.store.lose_response_for('repos/example-owner/app/issues')
+        # The POST commits, its reply is lost: the poll fails closed on that pass, then the next one adopts the Issue.
+        with self.assertRaises(ctl.ControllerError):
+            self.run_release()
+        self.run_release()
+        self.assertEqual(len(self._repairs()), 1, 'the retry adopts the Issue by marker, not a second POST')
+
+    def test_invalid_release_workflow_filename_is_a_config_error_with_no_repair_issue(self):
+        self._due_feature()
+        self.worker.release_cfg['workflow'] = '../evil.yml'
+        with self.assertRaises(ctl.ControllerError):
+            self.run_release()
+        self.assertEqual(self._repairs(), [], 'a config error never opens a repository repair Issue')
+
+    def test_disabled_workflow_repair_body_carries_the_blocked_line_and_no_untrusted_text(self):
+        self._due_feature()
+        self.store.set_workflow(REPO, 'release.yml', state='disabled_manually')
+        self.run_release()
+        repairs = self._repairs()
+        self.assertEqual(len(repairs), 1)
+        self.assertIn('AUTOCONTROLLER_BLOCKED: release workflow disabled in repository settings', repairs[0]['body'])
+        self.assertIn('closes this Issue', repairs[0]['body'],
+                      'the owner is told how to release the hold after re-enabling')
+        self.assertNotIn('disabled_manually', repairs[0]['body'], 'the body uses a stable reason, not GitHub text')
+
+    def test_deleted_registered_workflow_is_missing_not_disabled(self):
+        # GitHub keeps the record of a workflow whose file was deleted, reporting state 'deleted'. That is a missing
+        # file: one repair Issue asking for a PR that restores it, with no owner-settings BLOCKED instruction.
+        self._due_feature()
+        self.store.set_workflow(REPO, 'release.yml', state='deleted', removed=True)
+        self.run_release()
+        self.run_release()
+        self._assert_blocked_without_release_writes()
+        repairs = self._repairs()
+        self.assertEqual(len(repairs), 1, 'exactly one repair Issue for the deleted workflow')
+        self.assertNotIn('AUTOCONTROLLER_BLOCKED', repairs[0]['body'], 'a deleted file is fixed by a PR, not settings')
+        self.assertIn('is not ready', repairs[0]['body'], 'the restore/reconcile variant is used')
+
+    def test_disabled_workflow_admits_one_repair(self):
+        self._due_feature()
+        self.store.set_workflow(REPO, 'release.yml', state='disabled_manually')
+        self.run_release()
+        self.run_release()
+        self._assert_blocked_without_release_writes()
+        self.assertEqual(len(self._repairs()), 1)
+
+    def test_incompatible_workflow_without_a_tag_push_trigger_admits_one_repair(self):
+        self._due_feature()
+        self.store.set_workflow(REPO, 'release.yml', content='on:\n  workflow_dispatch:\njobs: {}\n')
+        self.run_release()
+        self.run_release()
+        self._assert_blocked_without_release_writes()
+        self.assertEqual(len(self._repairs()), 1)
+
+    def test_workflow_answer_without_a_state_field_is_malformed_not_disabled(self):
+        # A malformed answer is unknown, never a definitive "disabled": no repair Issue, no coordinator.
+        self._due_feature()
+        self.store.set_workflow(REPO, 'release.yml', omit_state=True)
+        self.run_release()
+        self.run_release()
+        self._assert_blocked_without_release_writes()
+        self.assertEqual(self._repairs(), [], 'a missing state field is never a repair')
+
+    def test_transient_workflow_error_never_creates_a_repair(self):
+        self._due_feature()
+        self.store.set_workflow(REPO, 'release.yml', fault='HTTP 503 Service Unavailable')
+        self.run_release()
+        self.run_release()
+        self._assert_blocked_without_release_writes()
+        self.assertEqual(self._repairs(), [], 'a transient read is never a repair')
+
+    def test_repository_level_404_never_creates_a_repair(self):
+        self._due_feature()
+        self.store.set_workflow(REPO, 'release.yml', removed=True)
+        self.store.set_repo_unreadable(REPO, True)
+        self.run_release()
+        self._assert_blocked_without_release_writes()
+        self.assertEqual(self._repairs(), [], 'an unreadable repository is not proof the workflow is missing')
+
+
+class ExistingCoordinatorWorkflowRepair(CoordinatorHarness):
+    """A coordinator already waiting for approval holds when the workflow breaks, and resumes after the repair."""
+
+    def test_waiting_coordinator_holds_on_missing_workflow_and_resumes_after_repair(self):
+        self.set_baseline()
+        self.set_main(MAIN_A)
+        self.green_run(MAIN_A)
+        self.merged_pr(title='feat: thing', renovate=False)
+        self.ai_replies.extend(['FEATURE', 'v1.3.0'])
+        self.run_release()
+        self.run_release()
+        self.run_release()
+        self.assertEqual(self.coord()['phase'], 'approval')
+        number = self.coord()['number']
+        request_a = self.coord()['request']
+        self.store.set_workflow(REPO, 'release.yml', removed=True)
+        self.approve(number, 'v1.3.0', MAIN_A)
+        self.run_release()
+        self.run_release()
+        self.assertIsNone(self.store.tag(REPO, 'v1.3.0'), 'a missing workflow never lets the tag through')
+        self.assertEqual(self.coord()['number'], number, 'the same coordinator stays')
+        self.assertEqual(self.coord()['phase'], 'approval', 'it holds in approval; no publish')
+        repairs = [i for i in self.store.read()['repos'][REPO]['issues'].values()
+                   if 'autocontroller-release-workflow' in i['body']]
+        self.assertEqual(len(repairs), 1, 'one repair Issue for the broken workflow')
+        # Repair merged and restored: main moves to B with green CI. The same coordinator requalifies and
+        # then needs a fresh approval for B; the A approval never publishes B.
+        self.store.set_workflow(REPO, 'release.yml', removed=False)
+        self.store.set_issue_state(REPO, repairs[0]['number'], 'closed')
+        self.store.set_project_status(PROJECT, repairs[0]['number'], 'Done')
+        self.set_main(MAIN_B)
+        self.green_run(MAIN_B)
+        self.run_release()
+        self.assertEqual(self.coord()['number'], number, 'the SAME coordinator resumes')
+        self.assertEqual(self.coord()['candidate'], MAIN_B)
+        self.assertNotEqual(self.coord()['request'], request_a)
+        self.run_release()
+        self.run_release()
+        self.assertEqual(self.coord()['phase'], 'approval')
+        self.approve(number, 'v1.3.0', MAIN_B)
+        self.run_release()
+        self.run_release()
+        self.assertEqual(self.tag_commit('v1.3.0'), MAIN_B, 'the resumed coordinator publishes B exactly once')
+        self.assertEqual(len(self.mutations_to('refs')), 1)

@@ -29,6 +29,8 @@ _spec.loader.exec_module(ctl)
 
 REQUIRED_WORKFLOW = 'required.yml'
 RENOVATE_USER = {'login': 'renovate[bot]', 'type': 'Bot', 'id': 29139614}
+# A native release workflow that publishes on a stable tag push (the shape the readiness check accepts).
+TAG_RELEASE_WORKFLOW = 'on:\n  push:\n    tags: ["v*.*.*"]\njobs:\n  release:\n    runs-on: ubuntu-24.04\n'
 
 
 class UnmodelledCall(AssertionError):
@@ -109,6 +111,41 @@ class FakeGitHub:
                                 'tag_objects': {}, 'comments': {}, 'runs': [], 'releases': {},
                                 'main_sha': _sha('main', repo, '0'), 'workflows': ['required.yml', 'release.yml'],
                                 'release_workflow_ok': True, 'labels': ['release-blocker']}
+        self._txn(change)
+
+    def set_workflow(self, repo: str, name: str, *, state: str | None = None, removed: bool | None = None,
+                     content: str | None = None, fault: str | None = None, omit_state: bool | None = None):
+        """Test-side: change one workflow file. `removed=True` deletes it from the default branch (404 at the
+        workflow and contents endpoints), `removed=False` restores it, None leaves it. `state` sets its GitHub
+        state, `content` replaces the file text, `fault` makes the workflow endpoint fail with that text.
+        `omit_state=True` makes the workflow answer lack its `state` field (malformed), False restores it.
+        `state='deleted'` with `removed=True` models a registered workflow whose file is gone: the workflow
+        endpoint still answers (state `deleted`) and only the contents endpoint 404s."""
+        def change(d):
+            r = d['repos'][repo]
+            if state is not None:
+                r.setdefault('workflow_state', {})[name] = state
+            if omit_state is not None:
+                omitted = r.setdefault('workflow_state_omitted', [])
+                if omit_state and name not in omitted:
+                    omitted.append(name)
+                if not omit_state and name in omitted:
+                    omitted.remove(name)
+            if removed is not None:
+                gone = r.setdefault('workflow_removed', [])
+                if removed and name not in gone:
+                    gone.append(name)
+                if not removed and name in gone:
+                    gone.remove(name)
+                # A deleted-but-registered workflow stays listed (state 'deleted' answers at the workflow endpoint).
+                if removed and state != 'deleted' and name in r['workflows']:
+                    r['workflows'].remove(name)
+                if not removed and name not in r['workflows']:
+                    r['workflows'].append(name)
+            if content is not None:
+                r.setdefault('workflow_content', {})[name] = content
+            if fault is not None:
+                r.setdefault('workflow_fault', {})[name] = fault
         self._txn(change)
 
     def set_repo_unreadable(self, repo: str, unreadable: bool = True):
@@ -678,7 +715,15 @@ class FakeGitHub:
                 {'path': p, 'type': 'blob', 'mode': '100644', 'size': len(c)} for p, c in files.items()]}
         if rest[:1] == ['contents'] and len(rest) >= 2:
             path = '/'.join(rest[1:])
-            files = r.get('trees', {}).get(query.get('ref', ''), {})
+            ref = query.get('ref', '')
+            files = dict(r.get('trees', {}).get(ref, {}))
+            # Every commit of the repository carries the native release workflow unless a test removed it or set
+            # its content. Kept out of `trees` so git-tree reads keep their existing shape.
+            files.setdefault('.github/workflows/release.yml', TAG_RELEASE_WORKFLOW)
+            for name in r.get('workflow_removed', []):
+                files.pop(f'.github/workflows/{name}', None)
+            for name, text in r.get('workflow_content', {}).items():
+                files[f'.github/workflows/{name}'] = text
             if path not in files:
                 raise _not_found(argv)
             import base64
@@ -704,7 +749,16 @@ class FakeGitHub:
         if rest[:2] == ['actions', 'workflows'] and len(rest) == 3:
             if rest[2] not in r['workflows']:
                 raise _not_found(argv)
-            return {'id': 1, 'path': f'.github/workflows/{rest[2]}'}
+            fault = r.get('workflow_fault', {}).get(rest[2])
+            if fault:
+                raise ctl.ControllerError(f'Command rc=1: {" ".join(argv)}: {fault}')
+            if rest[2] in r.get('workflow_state_omitted', []):
+                # A malformed answer: the workflow exists but the state field is absent.
+                return {'id': 1, 'path': f'.github/workflows/{rest[2]}'}
+            state = r.get('workflow_state', {}).get(rest[2], 'active')
+            # A registered workflow whose file was deleted from the default branch is still listed (GitHub reports
+            # state `deleted`); the contents endpoint then 404s. Modelled by set_workflow(state='deleted').
+            return {'id': 1, 'path': f'.github/workflows/{rest[2]}', 'state': state}
         raise UnmodelledCall(f'unmodelled GET {"/".join(parts)} {query}')
 
     def _search_issues(self, d: dict, query: dict, argv: list[str]):

@@ -37,7 +37,7 @@ class RenovateCycleRefusalTests(unittest.TestCase):
         subprocess.run(['git','-C',str(checkout),'add','README'],check=True)
         subprocess.run(['git','-C',str(checkout),'-c','user.name=offline-test','-c','user.email=offline-test@example.invalid','-c','commit.gpgsign=false',
                         'commit','-q','-m','init'],check=True)
-        cfg={'name':'demo','repo':REPO,'directory':str(checkout),'project_owner':'own','project_number':1}
+        cfg={'name':'demo','repo':REPO,'directory':str(checkout),'project_owner':'own','project_number':1,'release':{'enabled':False}}
         self.w=m.ProjectWorker(cfg,{'state_dir':str(root/'state'),'opencode':'oc','wrapper':'wrapper'},
                                threading.Event(),threading.Lock())
 

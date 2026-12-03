@@ -148,7 +148,7 @@ class WorkerTests(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        cfg={"name":"example-project","repo":"example-owner/example-project","directory":"/home/example/repositories/example-project","project_owner":"example-owner","project_number":1}
+        cfg={"name":"example-project","repo":"example-owner/example-project","directory":"/home/example/repositories/example-project","project_owner":"example-owner","project_number":1,"release":{"enabled":False}}
         global_cfg={"state_dir":self.tmp.name,"wrapper":"/tmp/wrapper","opencode":"/tmp/opencode"}
         import threading
         self.w=m.ProjectWorker(cfg,global_cfg,threading.Event(),threading.Lock())
