@@ -429,7 +429,7 @@ class NoAutoAdmission(ControllerCase):
         # Release coordination (design §3) admits its own coordinator and repair Issues with item-add;
         # no other function may. Task admission still never calls it (runtime test below).
         tree = ast.parse((ROOT / 'autonomy-controller.py').read_text(encoding='utf-8'))
-        allowed = {'admit_coordinator', 'admit_repair_issue'}
+        allowed = {'admit_coordinator', 'admit_coordinator_item', 'admit_repair_issue'}
         hits = executable_strings_containing(tree, 'item-add')
         owners = {n.name for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)
                   and any(getattr(c, 'lineno', -1) in hits for c in ast.walk(n))}

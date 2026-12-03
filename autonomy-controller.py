@@ -150,6 +150,8 @@ def is_renovate(pr: dict, repo: str) -> bool:
 # Only objective project membership and terminal state are scheduler concerns.
 # Backlog priority, ticket dependencies and work order belong to OMO.
 TERMINAL_PROJECT_STATUSES = {"done", "completed", "closed", "cancelled", "canceled", "archived"}
+# The statuses ProjectBoard.set_status("Done") may write, so a completed coordinator is confirmed by the same names.
+DONE_PROJECT_STATUSES = {"done", "completed", "closed"}
 SELECT_ISSUE = re.compile(r"^AUTOCONTROLLER_SELECT_ISSUE\s+#?(\d+)\s*$", re.M)
 SELECT_NONE = re.compile(r"^AUTOCONTROLLER_NO_ACTION\s*$", re.M)
 # Emitted by the independent oracle itself as the last line of its final message (issue #48 outcome contract).
@@ -1806,20 +1808,25 @@ class ProjectWorker:
         self.notice(f"release-coordinator-remark:{number}",
                     f"adopted release coordinator #{number} and rewrote its marker nonce", warning=False)
 
+    def project_item(self, number: int) -> dict | None:
+        return next((i for i in self.project.items() if i["number"] == number), None)
+
+    def admit_coordinator_item(self, number: int) -> dict:
+        """The coordinator's Project item: added when absent, re-read, and fail closed if it still is not visible."""
+        item = self.project_item(number)
+        if item is None:
+            gh_json("project", "item-add", str(self.project.number), "--owner", self.project.owner,
+                    "--url", f"https://github.com/{self.repo}/issues/{number}", "--format", "json")
+            item = self.project_item(number)
+        if item is None:
+            raise ControllerError(f"coordinator #{number} is not visible in the Project after admission")
+        return item
+
     def admit_coordinator(self, number: int):
         """Reopen a closed coordinator, ensure Project membership, and set In Progress. Never blocker-labelled."""
         if issue_state(self.repo, number) != "open":
             gh_json("api", "--method", "PATCH", f"repos/{self.repo}/issues/{number}", "-f", "state=open")
-        url = f"https://github.com/{self.repo}/issues/{number}"
-        items = self.project.items()
-        item = next((i for i in items if i["number"] == number), None)
-        if item is None:
-            gh_json("project", "item-add", str(self.project.number), "--owner", self.project.owner,
-                    "--url", url, "--format", "json")
-            items = self.project.items()
-            item = next((i for i in items if i["number"] == number), None)
-        if item is None:
-            raise ControllerError(f"coordinator #{number} is not visible in the Project after admission")
+        item = self.admit_coordinator_item(number)
         if item["status"].lower() != "in progress":
             self.project.set_status(item, "In Progress")
 
@@ -1878,7 +1885,6 @@ class ProjectWorker:
             self.ensure_coordinator(state, viewer)
             coord["phase"] = "prepare"
             self.save_release_state(state)
-        self.admit_coordinator(int(coord["number"]))
         main = self.base_head()
         baseline = self.release_latest()
         base_tag = baseline["tag_name"] if baseline else None
@@ -1895,6 +1901,10 @@ class ProjectWorker:
         if coord["phase"] in ("prepare", "qualify", "approval", "publish") and main != coord.get("candidate"):
             keep = self.refusal_survives_move(coord, baseline, main)
             self.reset_coordinator(coord, phase="prepare", candidate=main, keep_refusal=keep)
+        # A verifying coordinator is finalising: admitting it would reopen it and regress its Done status. Admission
+        # happens here, after any reset out of verify, and before technical refresh so waiting still keeps it admitted.
+        if coord["phase"] != "verify":
+            self.admit_coordinator(int(coord["number"]))
         if coord["type"] != "FEATURE" and coord["phase"] != "verify":
             if not self.refresh_technical_type(state, baseline, main, ai_allowed):
                 self.save_release_state(state)
@@ -2263,14 +2273,43 @@ class ProjectWorker:
         if notes_ok is not True:
             return
         number = int(coord["number"])
-        if issue_state(self.repo, number) != "closed":
-            gh_json("api", "--method", "PATCH", f"repos/{self.repo}/issues/{number}",
-                    "-f", "state=closed", "-f", "state_reason=completed")
-        item = next((i for i in self.project.items() if i["number"] == number), None)
-        if item and item["status"].lower() != "done":
-            self.project.set_status(item, "Done")
+        # Completion is persisted only after both the closed-as-completed Issue and its terminal Project status are
+        # confirmed. A crash or failure before that leaves the state in verify, and the next pass repeats both steps.
+        if not self.close_coordinator_completed(number):
+            self.notice(f"release-finalize:{number}", f"tag {tag} published; coordinator #{number} is not confirmed "
+                        "closed as completed; retrying", warning=False)
+            return
+        if not self.mark_coordinator_done(number):
+            self.notice(f"release-finalize:{number}", f"tag {tag} published; coordinator #{number} is not confirmed "
+                        "Done on the Project board; retrying", warning=False)
+            return
         self.save_release_state({"decision": None})
         self.notice("release-published", f"published {tag} at {sha[:12]}", warning=False)
+
+    def close_coordinator_completed(self, number: int) -> bool:
+        """Close the coordinator as completed unless it already is; True when GitHub reports it so.
+
+        Only a closed Issue whose state_reason is `completed` is left alone, so a finished coordinator is never reopened
+        or rewritten. The PATCH response is the Issue as GitHub stored it, so it is the confirmation.
+        """
+        def completed(issue: dict) -> bool:
+            return str(issue.get("state") or "").lower() == "closed" and issue.get("state_reason") == "completed"
+        issue = gh_json("api", f"repos/{self.repo}/issues/{number}")
+        if issue.get("pull_request"):
+            raise ControllerError(f"{self.repo}#{number} is a PR, not Issue")
+        if completed(issue):
+            return True
+        issue = gh_json("api", "--method", "PATCH", f"repos/{self.repo}/issues/{number}",
+                        "-f", "state=closed", "-f", "state_reason=completed")
+        return completed(issue)
+
+    def mark_coordinator_done(self, number: int) -> bool:
+        """Set the coordinator's Project item to Done and re-read it; True only when the board shows a done status."""
+        item = self.admit_coordinator_item(number)
+        if item["status"].lower() not in DONE_PROJECT_STATUSES:
+            self.project.set_status(item, "Done")
+        confirmed = self.project_item(number)
+        return confirmed is not None and confirmed["status"].lower() in DONE_PROJECT_STATUSES
 
     def verify_published_notes(self, state: dict, tag: str, published: dict) -> bool | None:
         """True when the published body is complete; None when verify must wait.

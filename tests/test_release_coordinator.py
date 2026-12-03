@@ -2522,6 +2522,81 @@ class ReleaseVerifyAndBlockerLabelScenario(CoordinatorHarness):
         self.assertIsNone(self.store.tag(REPO, 'v1.3.0'), 'no tag is pushed while work is open')
         self.assertEqual(self.ai_count(), ai_before, 'open work never reaches the release AI')
 
+    # Issue #76: completion of a published release must be idempotent across crashes and API failures.
+    def _to_published_verify(self):
+        self._feature_to_publish()
+        number = self.coord()['number']
+        self._push_tag()
+        self.publish_release('v1.3.0', days_ago=0)          # the native workflow published the release
+        return number
+
+    def _board(self, number: int, status: str):
+        self.store._txn(lambda d: d['projects'][PROJECT]['items'][str(number)].__setitem__('status', status))
+
+    def _mark(self) -> int:
+        return len(self.store.mutations())
+
+    def _since(self, mark: int, fragment: str) -> list[list[str]]:
+        """Mutations made after `mark` whose argv contains `fragment` (only this pass, not the whole run)."""
+        return [m['argv'] for m in self.store.mutations()[mark:] if any(fragment in a for a in m['argv'])]
+
+    def test_crash_after_issue_closed_before_board_and_persist_is_completed_without_reopening(self):
+        number = self._to_published_verify()
+        self.store.set_issue_state(REPO, number, 'closed', 'completed')   # the process died right after closing
+        mark = self._mark()
+        self.run_release()
+        self.assertEqual(self._since(mark, 'state=open'), [], 'a coordinator closed as completed is never reopened')
+        self.assertEqual(self.store.project_status(PROJECT, number), 'Done')
+        self.assertEqual(self.store.issue(REPO, number)['state'], 'closed')
+        self.assertEqual(self.state(), {'decision': None})
+
+    def test_crash_after_board_done_before_persist_is_completed_without_reopening_or_moving_the_board(self):
+        number = self._to_published_verify()
+        self.store.set_issue_state(REPO, number, 'closed', 'completed')
+        self._board(number, 'Done')                                       # the board update landed, then the crash
+        mark = self._mark()
+        self.run_release()
+        self.assertEqual(self._since(mark, 'state=open'), [], 'the Done coordinator is not reopened')
+        self.assertEqual(self._since(mark, 'item-edit'), [], 'a Done coordinator is never moved back to In Progress')
+        self.assertEqual(self.state(), {'decision': None})
+
+    def test_failed_board_update_keeps_completion_unpersisted_and_the_retry_does_not_reopen(self):
+        number = self._to_published_verify()
+        self.store.fail_next('item-edit', 1)
+        with self.assertRaises(ctl.ControllerError):
+            self.run_release()
+        self.assertEqual(self.store.issue(REPO, number)['state'], 'closed', 'the issue is closed before the board write')
+        self.assertEqual(self.coord().get('phase'), 'verify', 'completion is not persisted while the board is not Done')
+        mark = self._mark()
+        self.run_release()
+        self.assertEqual(self._since(mark, 'state=open'), [], 'the retry never reopens the closed coordinator')
+        self.assertEqual(self.store.project_status(PROJECT, number), 'Done')
+        self.assertEqual(self.state(), {'decision': None})
+
+    def test_absent_project_membership_is_readded_and_set_done_without_reopening_the_coordinator(self):
+        number = self._to_published_verify()
+        self.store.set_issue_state(REPO, number, 'closed', 'completed')
+        self.store._txn(lambda d: d['projects'][PROJECT]['items'].pop(str(number)))   # not on the board any more
+        mark = self._mark()
+        self.run_release()
+        self.assertEqual(self._since(mark, 'state=open'), [], 'membership is restored without reopening the issue')
+        self.assertEqual(len(self._since(mark, 'item-add')), 1, 'the coordinator is added back to the Project')
+        self.assertEqual(self.store.project_status(PROJECT, number), 'Done')
+        self.assertEqual(self.state(), {'decision': None})
+
+    def test_board_without_a_done_column_keeps_completion_unpersisted_until_done_is_confirmed(self):
+        number = self._to_published_verify()
+        for name in ('done', 'completed', 'closed'):                       # set_status finds no terminal option
+            self.worker.project.options.pop(name, None)
+        self.run_release()
+        self.assertEqual(self.store.issue(REPO, number)['state'], 'closed')
+        self.assertEqual(self.store.project_status(PROJECT, number), 'In Progress', 'the board was not moved')
+        self.assertEqual(self.coord().get('phase'), 'verify', 'no completion while the board is not confirmed Done')
+        self.worker.project.options['done'] = 'OPT_7_3'
+        self.run_release()
+        self.assertEqual(self.store.project_status(PROJECT, number), 'Done')
+        self.assertEqual(self.state(), {'decision': None})
+
 
 class ReleaseDefaultAndValidation(CoordinatorHarness):
     """Release is enabled by default; only an explicit boolean false opts out. Malformed values are refused."""
