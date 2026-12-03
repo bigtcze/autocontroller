@@ -19,20 +19,26 @@ This page covers installing AutoController on a dedicated Linux host and complet
 
 The controller does not install, modify or upgrade OpenCode or Oh My OpenCode Slim.
 
-## Install from a published release (not yet available)
+## Install from a published release (recommended)
 
-No public release has been published, so these steps cannot be run today. Once a release exists, `release.yml` builds `autocontroller-vX.Y.Z.tar.gz` and `SHA256SUMS`. The publish step (`release_artifacts.py publish`) creates a draft, verifies it, and only then publishes. It re-checks open release blockers before publishing.
+Stable releases are published on the [Releases page](https://github.com/bigtcze/autocontroller/releases). Each one has `autocontroller-<tag>.tar.gz` and `SHA256SUMS`. These commands always fetch the latest stable release and need `curl` beforehand:
 
 ```sh
+base=https://github.com/bigtcze/autocontroller/releases/latest/download
+curl -fsSLO "$base/SHA256SUMS"
+archive=$(awk '{print $2}' SHA256SUMS)
+curl -fsSLO "$base/$archive"
 sha256sum -c SHA256SUMS
-tar -xzf autocontroller-vX.Y.Z.tar.gz
-cd autocontroller-vX.Y.Z
+tar -xzf "$archive"
+cd "${archive%.tar.gz}"
 bash install.sh
 ```
 
-Feature releases also need the owner's approval of the exact tag and commit before publication. See [USAGE.md](USAGE.md#releases).
+Check the `sha256sum -c` result before extracting. GitHub also reports a digest for each uploaded asset. Later releases are installed with `autocontroller update` (see [OPERATIONS.md](OPERATIONS.md)), not by repeating these steps. Release publication rules are in [USAGE.md](USAGE.md#releases).
 
-## Install from source
+## Install from source (alternative)
+
+Use a source checkout to run unreleased code:
 
 ```sh
 git clone https://github.com/bigtcze/autocontroller

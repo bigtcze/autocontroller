@@ -1,8 +1,5 @@
 # Release quality
 
-Status: no release has been published. Publication requires explicit owner
-authorization.
-
 This file is the release contract. The implemented flow is described in
 [docs/USAGE.md](../docs/USAGE.md#releases) and
 [docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md#release-automation).
@@ -45,9 +42,15 @@ This file is the release contract. The implemented flow is described in
 - Deterministic fixtures and simulations never substitute for real product
   qualification. Real GitHub and AI live behaviour is not a release gate.
 - Release-specific scope, checklists and readiness status are tracked in GitHub
-  Issues, not in this file.
+  Issues, not in this file. Evidence for published releases is in
+  [docs/VALIDATION.md](../docs/VALIDATION.md).
+- An ordinary engineering Issue authorizes engineering work only. It does not
+  authorize a release, release scheduling or version selection. Release
+  coordination and approval are controller-generated (a coordinator Issue, and
+  exact tag and SHA feature approval from the controller's account), and are
+  separate from engineering Issues. Coding agents never create tags or releases.
 
-## Implementation state (offline-tested; not yet run on GitHub)
+## Implementation
 
 - `.github/workflows/release.yml`, on a SemVer tag push:
   - `qualify` re-runs the regression matrix (`regression.yml`, `full: true`).
@@ -107,11 +110,12 @@ This file is the release contract. The implemented flow is described in
     boot-time start.
 - `required_assets` entries may use the `{tag}` placeholder.
 
-Still required, and still release blockers:
+Requirements that every release must still meet:
 
 - Owner approval of the exact tag and SHA for feature releases. The controller
   enforces this.
 - The product-qualification run for the exact candidate (feature releases).
   The controller validates the workflow run through the API before tagging.
-- None of the release workflow, the container builds, or `update` against a
-  published GitHub release has run on GitHub yet.
+
+Known limitation: `update` and `rollback` have not yet been exercised between two
+published GitHub releases. See [docs/VALIDATION.md](../docs/VALIDATION.md).
