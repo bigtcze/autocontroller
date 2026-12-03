@@ -342,14 +342,29 @@ class RepositoryContractTests(unittest.TestCase):
         self.assertTrue(any('${{' in b for b in bodies))
         self.assertEqual(sum('${{' in b for b in bodies), 1)
 
-    def test_vm_lifecycle_triggers_are_schedule_and_manual_only(self):
+    def test_vm_lifecycle_triggers_are_main_push_schedule_and_manual_only(self):
         text = workflow_text('vm-lifecycle.yml')
         triggers = text.split('permissions:', 1)[0].split('on:', 1)[1]
         self.assertIn('schedule:', triggers)
         self.assertIn('workflow_dispatch:', triggers)
-        for trigger in ('pull_request', 'push:', 'pull_request_target', 'workflow_call', 'release'):
+        # push runs only on main: exactly one branch filter, no tags, paths or branches-ignore.
+        push = re.search(r'(?m)^  push:\n((?:    .*\n|\n)*?)(?=^  \S|\Z)', triggers)
+        self.assertIsNotNone(push, 'vm-lifecycle.yml has no push: trigger')
+        self.assertRegex(push.group(1), r'(?m)^    branches: \[main\]$')
+        for key in ('tags', 'paths', 'branches-ignore'):
+            with self.subTest(key=key):
+                self.assertNotRegex(push.group(1), rf'(?m)^\s*{key}:')
+        for trigger in ('pull_request', 'pull_request_target', 'workflow_call', 'release'):
             with self.subTest(trigger=trigger):
                 self.assertNotIn(trigger, triggers)
+
+    def test_vm_lifecycle_concurrency_is_keyed_per_commit_and_never_cancels(self):
+        # A newer main push must not drop the pending run of an older commit (each candidate needs its own run).
+        text = workflow_text('vm-lifecycle.yml')
+        group = re.search(r'(?m)^concurrency:\n  group: (.+)$', text)
+        self.assertIsNotNone(group, 'vm-lifecycle.yml has no top-level concurrency group')
+        self.assertIn('${{ github.sha }}', group.group(1))
+        self.assertRegex(text, r'(?m)^  cancel-in-progress: false$')
 
     def test_every_job_has_a_timeout_within_the_vm_limit(self):
         # Reusable-workflow callers have no timeout of their own; their called jobs carry one.
