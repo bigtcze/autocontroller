@@ -454,7 +454,8 @@ class ReleasePolicyTests(unittest.TestCase):
 
     def test_placeholder_or_empty_notes_have_no_meaningful_content(self):
         for text in ['', '  \n', '# v1.2.3', 'Release v1.2.3', 'v1.2.3', 'Release v1.2.3\n\nFull changelog: https://github.com/org/repo/compare/v1.2.2...v1.2.3',
-                     '# Release v1.2.3\nhttps://github.com/org/repo/compare/v1.2.2...v1.2.3']:
+                     '# Release v1.2.3\nhttps://github.com/org/repo/compare/v1.2.2...v1.2.3',
+                     '<!-- release-notes-config: exclude Renovate -->\n# v1.2.3']:
             with self.subTest(text=text):
                 self.assertEqual(rp.notes_content(text),[])
 

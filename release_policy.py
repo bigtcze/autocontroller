@@ -686,7 +686,7 @@ def notes_content(text: Any) -> list[str]:
     content = []
     for raw in str(text or '').replace('\r\n', '\n').split('\n'):
         line = raw.strip()
-        if not line or re.match(r'#{1,6}(?:\s|$)', line):
+        if not line or re.match(r'#{1,6}(?:\s|$)', line) or re.fullmatch(r'<!--.*-->', line):
             continue
         if re.fullmatch(r'(?:release\s+)?v?\d+(?:\.\d+)*(?:[-+][0-9A-Za-z.+-]*)?', line, re.IGNORECASE):
             continue
@@ -699,6 +699,16 @@ def notes_content(text: Any) -> list[str]:
 def notes_pr_numbers(text: Any) -> set[int]:
     """PR numbers the controller-generated notes name: the trailing `(#N)` of each bullet line."""
     return {int(n) for n in re.findall(r'\(#(\d+)\)\s*$', str(text or ''), re.MULTILINE)}
+
+
+def missing_note_lines(notes: Any, missing: set[int]) -> list[str]:
+    """The controller note bullets whose trailing `(#N)` is in `missing`, in their original order."""
+    lines = []
+    for line in str(notes or '').replace('\r\n', '\n').split('\n'):
+        match = re.search(r'\(#(\d+)\)\s*$', line)
+        if match and int(match.group(1)) in missing:
+            lines.append(line.rstrip())
+    return lines
 
 
 def body_references_prs(text: Any, numbers: set[int]) -> set[int]:

@@ -2811,12 +2811,21 @@ class ReleaseNotesContentScenario(CoordinatorHarness):
         state = self.state()
         state['coordinator']['notes'] = '# v1.3.0'     # placeholder persisted by an earlier release
         self.worker.save_release_state(state)
+        requests_before = len(self.mutations_to('issues/%d/comments' % number))
         self.run_release()
         self.assertIsNone(self.store.tag(REPO, 'v1.3.0'), 'a placeholder never reaches the tag push')
         self.assertEqual(self.mutations_to('refs'), [])
         self.assertEqual(self.coord()['phase'], 'prepare', 'the notes are regenerated in prepare')
         self.assertEqual(self.store.issue(REPO, number)['state'], 'open')
-
+        # The approval is bound to tag and SHA, so the same pass sequence continues with the existing approval.
+        for _ in range(6):                      # prepare regenerates the notes, then qualify, approval and publish
+            if self.store.tag(REPO, 'v1.3.0') is not None:
+                break
+            self.run_release()
+        self.assertNotEqual(self.coord()['notes'], '# v1.3.0', 'the regenerated notes are meaningful')
+        self.assertEqual(self.tag_commit('v1.3.0'), MAIN_A, 'the tag is pushed once the notes are regenerated')
+        self.assertEqual(len(self.mutations_to('issues/%d/comments' % number)), requests_before,
+                         'no new approval request is posted: the existing one is retained')
 
 
 class PublishedBodyVerification(CoordinatorHarness):
@@ -2854,18 +2863,66 @@ class PublishedBodyVerification(CoordinatorHarness):
         self.assertEqual(self.store.issue(REPO, number)['state'], 'closed')
         self.assertEqual(self._patches(), [], 'a meaningful body is never rewritten')
 
-    def test_meaningful_body_missing_a_pr_waits_and_is_never_overwritten(self):
+    def _release_body(self) -> str:
+        return self.store.read()['repos'][REPO]['releases']['v1.3.0']['body']
+
+    def test_changelog_style_body_without_pr_refs_gets_one_append_and_completes(self):
         numbers = self._to_verify(prs=2)
         number = self.coord()['number']
-        body = f'Fixes and notes, see https://github.com/{REPO}/pull/{numbers[0]} only.'
-        self.publish_release('v1.3.0', body=body)
+        original = '## CHANGELOG\n- Reworked the parser\n- Fixed the lock order\n'
+        self.publish_release('v1.3.0', body=original)
+        self.run_release()
+        self.assertEqual(len(self._patches()), 1, 'one append PATCH')
+        self.assertTrue(self._release_body().startswith(original.rstrip()),
+                        'the existing text is kept byte-for-byte as the prefix')
+        for n in numbers:
+            self.assertIn(f'(#{n})', self._release_body(), 'every missing note line is appended')
+        self.assertEqual(self.store.issue(REPO, number)['state'], 'open', 'the append pass does not complete')
+        self.run_release()
+        self.assertEqual(self.store.issue(REPO, number)['state'], 'closed')
+        self.assertEqual(len(self._patches()), 1, 'no second PATCH once every PR is referenced')
+
+    def test_generated_style_body_missing_renovate_pr_appends_only_the_missing_line(self):
+        # GitHub's generated notes exclude a Renovate PR: only that PR's line is appended, the rest is untouched.
+        numbers = self._to_verify(prs=2)
+        number = self.coord()['number']
+        listed = numbers[0]
+        generated = f'## What\'s Changed\n* feat: thing by @example-dev in https://github.com/{REPO}/pull/{listed}'
+        self.publish_release('v1.3.0', body=generated)
+        self.run_release()
+        self.assertEqual(len(self._patches()), 1)
+        appended = self._release_body()[len(generated):]
+        self.assertTrue(self._release_body().startswith(generated), 'the generated text is the prefix')
+        self.assertNotIn(f'(#{listed})', appended, 'a PR the body already references is not appended')
+        self.assertIn(f'(#{numbers[1]})', appended, 'the missing PR line is appended')
+        self.run_release()
+        self.assertEqual(self.store.issue(REPO, number)['state'], 'closed')
+
+    def test_failed_append_patch_is_retried_and_then_completes(self):
+        self._to_verify(prs=2)
+        number = self.coord()['number']
+        self.publish_release('v1.3.0', body='## CHANGELOG\n- x\n')
+        self.store._txn(lambda d: d['repos'][REPO]['releases']['v1.3.0'].__setitem__('fail_body_patches', 1))
+        with self.assertRaises(ctl.ControllerError):
+            self.run_release()
+        self.assertNotIn('notes_reconciled', self.coord(), 'a failed append is not recorded as a repair')
+        self.run_release()
+        self.assertEqual(len(self._patches()), 2, 'the failed append was retried')
+        self.run_release()
+        self.assertEqual(self.store.issue(REPO, number)['state'], 'closed')
+
+    def test_body_still_missing_a_pr_after_the_one_append_waits_with_a_warning(self):
+        self._to_verify(prs=2)
+        number = self.coord()['number']
+        self.publish_release('v1.3.0', body='## CHANGELOG\n- x\n')
+        self.run_release()                      # the one append
+        self.store._txn(lambda d: d['repos'][REPO]['releases']['v1.3.0'].__setitem__('body', '## CHANGELOG\n- x\n'))
         self.run_release()
         self.run_release()
-        self.assertEqual(self._patches(), [], 'a meaningful body is never overwritten')
-        self.assertEqual(self.store.issue(REPO, number)['state'], 'open', 'a missing PR reference never completes')
-        self.assertEqual(self.store.read()['repos'][REPO]['releases']['v1.3.0']['body'], body)
+        self.assertEqual(len(self._patches()), 1, 'exactly one repair per tag, no loop')
+        self.assertEqual(self.store.issue(REPO, number)['state'], 'open')
         notices = ctl.json_read(self.worker.notices_file, {})
-        self.assertIn(f'PRs [{numbers[1]}]', notices['release-notes-mismatch:v1.3.0']['message'])
+        self.assertIn('still incomplete', notices['release-notes-mismatch:v1.3.0']['message'])
 
     def test_placeholder_body_is_repaired_once_then_completes(self):
         self._to_verify()
@@ -2933,3 +2990,16 @@ class PublishedBodyVerification(CoordinatorHarness):
         self.assertEqual(len(self.store.mutations()), before, 'legacy state: no write of any kind')
         self.assertEqual(self.store.issue(REPO, number)['state'], 'open')
         self.assertEqual(self.coord()['phase'], 'verify')
+
+    def test_legacy_notes_with_a_meaningful_published_body_complete_with_an_info_notice(self):
+        self._to_verify()
+        number = self.coord()['number']
+        state = self.state()
+        state['coordinator']['notes'] = '# v1.3.0'     # legacy persisted notes
+        self.worker.save_release_state(state)
+        self.publish_release('v1.3.0', body='## Highlights\n- Shipped the thing\n')
+        self.run_release()
+        self.assertEqual(self.store.issue(REPO, number)['state'], 'closed', 'a meaningful body completes')
+        self.assertEqual(self._patches(), [], 'the published body is never edited for legacy notes')
+        notices = ctl.json_read(self.worker.notices_file, {})
+        self.assertIn('completing with the published body', notices['release-notes-legacy:v1.3.0']['message'])
