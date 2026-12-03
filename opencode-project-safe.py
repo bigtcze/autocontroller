@@ -6,9 +6,10 @@ import re
 import secrets
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.parse
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 ROOT = Path(os.environ["AUTONOMY_PROJECT_ROOT"]).expanduser().resolve()
 PROJECT_NAME = os.environ["AUTONOMY_PROJECT_NAME"]
@@ -1101,12 +1102,116 @@ def _root_title_pattern(kind, number):
     )
 
 
-def oracle_reviews(kind, number):
+class Unverifiable(Exception):
+    """A snapshot tree that cannot be proven equivalent to the head tree; reported, never passed."""
+
+
+TREE_CHECK_TIMEOUT = 60
+
+
+def _git(args, *, cwd=None, stdin=None):
+    """Read-only git: argv list, explicit timeout. Returns (returncode, stdout bytes)."""
+    proc = subprocess.run(["git", *args], cwd=cwd or str(ROOT), input=stdin, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, timeout=TREE_CHECK_TIMEOUT, check=False)
+    return proc.returncode, proc.stdout
+
+
+def _snapshot_store(project_id):
+    """The single OpenCode snapshot git dir for this project whose core.worktree is ROOT. Never written."""
+    if not isinstance(project_id, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+", project_id) or project_id in (".", ".."):
+        raise Unverifiable("session has no usable projectID for its snapshot store")
+    data_home = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
+    base = Path(data_home) / "opencode" / "snapshot" / project_id
+    stores = sorted(p for p in base.iterdir() if p.is_dir()) if base.is_dir() else []
+    matches = []
+    for store in stores:
+        rc, out = _git(["--git-dir", str(store), "config", "--get", "core.worktree"])
+        if rc:
+            continue
+        worktree = Path(out.decode(errors="replace").strip())
+        if not worktree.is_absolute():
+            worktree = store / worktree
+        if worktree.resolve() == ROOT:
+            matches.append(store)
+    if len(matches) != 1:
+        raise Unverifiable(f"{len(matches)} snapshot store(s) for this checkout under project {project_id}; need exactly one")
+    return matches[0]
+
+
+def _tree_entries(args, tree):
+    """Recursive listing {path bytes: (mode, oid)}. Any non-blob entry (e.g. a submodule) is unverifiable."""
+    rc, out = _git([*args, "ls-tree", "-r", "-z", "--full-tree", tree])
+    if rc:
+        raise Unverifiable(f"tree {tree[:12]} is not readable")
+    entries = {}
+    for record in out.split(b"\0"):
+        if not record:
+            continue
+        meta, sep, path = record.partition(b"\t")
+        fields = meta.split(b" ")
+        if not sep or len(fields) != 3:
+            raise Unverifiable(f"tree {tree[:12]} has an unreadable listing")
+        mode, kind, oid = fields
+        if kind != b"blob":
+            raise Unverifiable(f"unsupported tree entry {kind.decode(errors='replace')} at {os.fsdecode(path)}")
+        entries[path] = (mode, oid)
+    return entries
+
+
+def _git_ignored(extra, head):
+    """The subset of `extra` that Git ignores under the head tree's .gitignore files, the checkout's
+    info/exclude and core.excludesFile (what `git status` treats as ignored). Materialized in a temp dir."""
+    with tempfile.TemporaryDirectory() as work:
+        for path, (mode, oid) in head.items():
+            if PurePosixPath(os.fsdecode(path)).name != ".gitignore" or mode not in (b"100644", b"100755"):
+                continue
+            rc, content = _git(["cat-file", "blob", oid.decode()])
+            if rc:
+                raise Unverifiable(f"cannot read head {os.fsdecode(path)}")
+            target = Path(work, os.fsdecode(path))
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(content)
+        rc, gitdir = _git(["rev-parse", "--absolute-git-dir"])
+        if rc:
+            raise Unverifiable("checkout git dir is unreadable")
+        rc, out = _git(["--git-dir", gitdir.decode(errors="replace").strip(), "--work-tree", work,
+                        "check-ignore", "--no-index", "-z", "--stdin"],
+                       cwd=work, stdin=b"".join(path + b"\0" for path in extra))
+        if rc not in (0, 1):
+            raise Unverifiable("git check-ignore failed")
+        return {path for path in out.split(b"\0") if path}
+
+
+def _compare_tree(project_id, tree, head_tree):
+    """(result, reason) for one snapshot tree against the head tree. 'equivalent' only when Git proves it."""
+    try:
+        store = _snapshot_store(project_id)
+        head = _tree_entries([], head_tree)
+        snap = _tree_entries(["--git-dir", str(store)], tree)
+        for path, entry in head.items():
+            if snap.get(path) != entry:
+                return "different", f"tracked path {os.fsdecode(path)} is missing or differs from the head tree"
+        extra = sorted(path for path in snap if path not in head)
+        if extra:
+            ignored = _git_ignored(extra, head)
+            for path in extra:
+                if path not in ignored:
+                    return "different", f"snapshot adds {os.fsdecode(path)}, which Git does not ignore"
+        return "equivalent", "only Git-ignored snapshot files differ" if extra else "same tracked content"
+    except (Unverifiable, OSError, subprocess.TimeoutExpired) as exc:
+        return "unverifiable", str(exc) or type(exc).__name__
+
+
+def oracle_reviews(kind, number, head_tree):
     """Read-only evidence listing: candidate completed-or-running oracle children per exact root.
 
     Emits structure only; the controller decides whether a candidate proves review of a head tree.
+    Snapshot trees other than head_tree get a read-only `tree_checks` verdict (equivalent/different/unverifiable).
     """
+    if not re.fullmatch(r"[a-fA-F0-9]{40}", head_tree or ""):
+        raise RuntimeError("Invalid head tree")
     verify_v2_service()
+    tree_cache = {}
     pattern = _root_title_pattern(kind, number)
     search = urllib.parse.quote(f"{PROJECT_NAME} {kind} #{int(number)}", safe="")
     roots = []
@@ -1133,6 +1238,7 @@ def oracle_reviews(kind, number):
         for child in children:
             if child.get("agent") != "oracle" or not isinstance(child.get("id"), str):
                 continue
+            child_project_id = child.get("projectID")
             trees = set()
             complete = True
             messages = []
@@ -1180,6 +1286,13 @@ def oracle_reviews(kind, number):
                 outcome_lines = [line for line in text_lines if line.startswith("ORACLE_REVIEW_OUTCOME:")]
                 # The last non-empty line of the message text, reported verbatim; the controller decides what it means.
                 last_line = text_lines[-1] if text_lines else None
+            tree_checks = {}
+            for tree in sorted(trees - {head_tree}):
+                key = (child_project_id, tree)
+                if key not in tree_cache:
+                    result, reason = _compare_tree(child_project_id, tree, head_tree)
+                    tree_cache[key] = {"result": result, "reason": reason}
+                tree_checks[tree] = tree_cache[key]
             candidates.append({
                 "root": root_id,
                 "session": child["id"],
@@ -1188,6 +1301,7 @@ def oracle_reviews(kind, number):
                 "outcome": child.get("outcome"),
                 "active": child["id"] in active,
                 "trees": sorted(trees),
+                "tree_checks": tree_checks,
                 "snapshot_complete": complete and bool(messages),
                 "final_finish": newest.get("finish") if newest is not None else None,
                 "outcome_lines": outcome_lines,
@@ -1293,9 +1407,9 @@ def release_settled():
 
 
 def main():
-    if sys.argv[1:2] == ["--oracle-reviews"] and len(sys.argv) == 4:
+    if sys.argv[1:2] == ["--oracle-reviews"] and len(sys.argv) == 5:
         try:
-            print(json.dumps(oracle_reviews(sys.argv[2], sys.argv[3]), sort_keys=True))
+            print(json.dumps(oracle_reviews(sys.argv[2], sys.argv[3], sys.argv[4]), sort_keys=True))
             sys.exit(0)
         except Exception as exc:
             print("ORACLE REVIEWS UNAVAILABLE:", exc, file=sys.stderr)

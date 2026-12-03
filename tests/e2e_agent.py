@@ -247,7 +247,7 @@ def run_session(argv: list[str]) -> int:
     if argv[:1] == ['--interrupt-owned']:
         log_invocation(folder, {'kind': 'interrupt', 'project': os.environ.get('AUTONOMY_PROJECT_NAME')})
         return 0
-    if argv[:1] == ['--oracle-reviews'] and len(argv) == 3:
+    if argv[:1] == ['--oracle-reviews'] and len(argv) == 4:
         listing = oracle_reviews_listing(folder, os.environ['AUTONOMY_PROJECT_NAME'], argv[1], argv[2])
         print(json.dumps(listing, sort_keys=True))
         return 0

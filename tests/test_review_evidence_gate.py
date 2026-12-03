@@ -219,7 +219,7 @@ class ReviewGate(unittest.TestCase):
         self.assertEqual(len(self.merges), 1)
         self.assertIn('--match-head-commit', self.merges[0])
         self.assertEqual(self.merges[0][self.merges[0].index('--match-head-commit') + 1], SHA)
-        self.assertEqual(self.lookups, [['--oracle-reviews', 'issue', '68']])
+        self.assertEqual(self.lookups, [['--oracle-reviews', 'issue', '68', TREE1]])
 
     # ----- (e) description-only and identical-tree commits -------------------------
     def test_e_description_only_edit_at_same_head_needs_no_new_lookup(self):
@@ -739,7 +739,7 @@ class ReviewGate(unittest.TestCase):
         self.cycle()
         self.assertEqual(self.cp()['phase'], 'code')
         self.assertEqual(self.merges, [])
-        self.assertEqual(self.lookups[-1], ['--oracle-reviews', 'issue', '68'])
+        self.assertEqual(self.lookups[-1], ['--oracle-reviews', 'issue', '68', TREE2])
         # Only a review of the new tree satisfies the gate.
         self.candidates = [cand('approve', tree=TREE2, session='ses_on_tree2', trees=[TREE2])]
         self.finish()
@@ -777,6 +777,49 @@ class ReviewGate(unittest.TestCase):
         flat = ' '.join(self.prompts[0].split())
         self.assertIn('must be a NEW `oracle` subagent session started after the last commit', flat)
         self.assertIn('a continued or resumed `oracle` session that also saw an earlier tree does not count', flat)
+
+    # ----- snapshot trees verified by the wrapper (git-ignored extras only) -------------
+    def test_equivalent_snapshot_tree_is_accepted_as_head_tree_for_approve(self):
+        # Live case: the snapshot differs from the head tree only by Git-ignored files, so approve merges.
+        self.candidates = [cand('approve', trees=[TREE2], tree_checks={TREE2: {'result': 'equivalent', 'reason': 'x'}})]
+        self.checkpoint('ci')
+        self.finish()
+        self.assertEqual(len(self.merges), 1)
+        self.assertEqual(self.merges[0][-1], SHA)
+
+    def test_different_snapshot_tree_never_counts_for_approve(self):
+        self.candidates = [cand('approve', trees=[TREE2], tree_checks={TREE2: {'result': 'different', 'reason': 'x'}})]
+        self.checkpoint('ci')
+        self.cycle()
+        self.assertEqual(self.merges, [])
+        self.assertNotIn('review_evidence', self.cp())
+
+    def test_newer_unverifiable_candidate_does_not_let_an_older_approve_through(self):
+        self.candidates = [cand('approve', session='ses_old', idle=2),
+                           cand('approve', session='ses_unknown', idle=9, trees=[TREE2],
+                                tree_checks={TREE2: {'result': 'unverifiable', 'reason': 'no store'}})]
+        self.checkpoint('ci')
+        self.cycle()
+        self.assertEqual(self.merges, [])
+        self.assertNotIn('review_evidence', self.cp())
+        self.assertIn('ses_unknown', self.w.retry_map()['issue:68']['reason'])
+
+    def test_continued_session_with_a_different_other_tree_cannot_approve(self):
+        self.candidates = [cand('approve', session='ses_continued', idle=9, trees=[TREE1, TREE2],
+                                tree_checks={TREE2: {'result': 'different', 'reason': 'x'}})]
+        self.checkpoint('ci')
+        self.cycle()
+        self.assertEqual(self.merges, [])
+        self.assertNotIn('review_evidence', self.cp())
+
+    def test_changes_from_an_equivalent_snapshot_tree_is_negative_evidence(self):
+        self.candidates = [cand('changes', session='ses_neg', trees=[TREE2],
+                                tree_checks={TREE2: {'result': 'equivalent', 'reason': 'x'}})]
+        self.checkpoint('ci')
+        self.cycle()
+        self.assertEqual(self.cp()['phase'], 'code')
+        self.assertEqual(self.cp()['review_negative_session'], 'ses_neg')
+        self.assertEqual(self.merges, [])
 
 
 if __name__ == '__main__':

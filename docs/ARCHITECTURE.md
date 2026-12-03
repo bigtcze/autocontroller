@@ -84,7 +84,7 @@ If a review cannot be read, for example during an OpenCode or GitHub outage, the
 
 **What the controller checks.** Before a ready head can merge, the controller verifies that:
 
-- a completed native OMO `oracle` session reviewed the head. Its OpenCode snapshot tree must equal the git tree of the exact PR head;
+- a completed native OMO `oracle` session reviewed the head. Its OpenCode snapshot tree must equal the git tree of the exact PR head, or be verified equivalent: the snapshot differs only by files that Git ignores under the head tree's `.gitignore` rules (OpenCode's snapshot store can hold such files). Read-only Git checks compare the two trees; any difference in tracked content, or any non-ignored extra file, is `different`; a snapshot that cannot be verified (missing or ambiguous snapshot store, unsupported entries, Git errors) is `unverifiable` and fails closed;
 - the session is **fresh**: it reviewed the current tree;
 - the session is **independent**: it is a subagent session of the task;
 - the oracle's final message ends with exactly one outcome line:
