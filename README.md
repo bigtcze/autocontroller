@@ -62,12 +62,12 @@ Download the latest stable release from the [Releases page](https://github.com/b
 
 ```sh
 base=https://github.com/bigtcze/autocontroller/releases/latest/download
-curl -fsSLO "$base/SHA256SUMS"
-archive=$(awk '{print $2}' SHA256SUMS)
-curl -fsSLO "$base/$archive"
-sha256sum -c SHA256SUMS
-tar -xzf "$archive"
-cd "${archive%.tar.gz}"
+curl -fsSLO "$base/SHA256SUMS" &&
+archive=$(awk '{print $2}' SHA256SUMS) &&
+curl -fsSLO "$base/$archive" &&
+sha256sum -c SHA256SUMS &&
+tar -xzf "$archive" &&
+cd "${archive%.tar.gz}" &&
 bash install.sh
 ```
 

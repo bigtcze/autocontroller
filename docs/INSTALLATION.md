@@ -25,16 +25,16 @@ Stable releases are published on the [Releases page](https://github.com/bigtcze/
 
 ```sh
 base=https://github.com/bigtcze/autocontroller/releases/latest/download
-curl -fsSLO "$base/SHA256SUMS"
-archive=$(awk '{print $2}' SHA256SUMS)
-curl -fsSLO "$base/$archive"
-sha256sum -c SHA256SUMS
-tar -xzf "$archive"
-cd "${archive%.tar.gz}"
+curl -fsSLO "$base/SHA256SUMS" &&
+archive=$(awk '{print $2}' SHA256SUMS) &&
+curl -fsSLO "$base/$archive" &&
+sha256sum -c SHA256SUMS &&
+tar -xzf "$archive" &&
+cd "${archive%.tar.gz}" &&
 bash install.sh
 ```
 
-Check the `sha256sum -c` result before extracting. GitHub also reports a digest for each uploaded asset. Later releases are installed with `autocontroller update` (see [OPERATIONS.md](OPERATIONS.md)), not by repeating these steps. Release publication rules are in [USAGE.md](USAGE.md#releases).
+The chain stops if any step, including the checksum, fails. GitHub also reports a digest for each uploaded asset. Later releases are installed with `autocontroller update` (see [OPERATIONS.md](OPERATIONS.md)), not by repeating these steps. Release publication rules are in [USAGE.md](USAGE.md#releases).
 
 ## Install from source (alternative)
 

@@ -45,10 +45,11 @@ This file is the release contract. The implemented flow is described in
   Issues, not in this file. Evidence for published releases is in
   [docs/VALIDATION.md](../docs/VALIDATION.md).
 - An ordinary engineering Issue authorizes engineering work only. It does not
-  authorize a release, release scheduling or version selection. Release
-  coordination and approval are controller-generated (a coordinator Issue, and
-  exact tag and SHA feature approval from the controller's account), and are
-  separate from engineering Issues. Coding agents never create tags or releases.
+  authorize a release, release scheduling or version selection. The controller
+  generates the release coordinator Issue and the approval request; a feature
+  release's approval is the owner's exact tag and SHA comment from the
+  controller's account. Both are separate from engineering Issues. Coding agents
+  never create tags or releases.
 
 ## Implementation
 
@@ -109,13 +110,6 @@ This file is the release contract. The implemented flow is described in
     blocks further updates until a human inspects it. Nothing here prevents a
     boot-time start.
 - `required_assets` entries may use the `{tag}` placeholder.
-
-Requirements that every release must still meet:
-
-- Owner approval of the exact tag and SHA for feature releases. The controller
-  enforces this.
-- The product-qualification run for the exact candidate (feature releases).
-  The controller validates the workflow run through the API before tagging.
 
 Known limitation: `update` and `rollback` have not yet been exercised between two
 published GitHub releases. See [docs/VALIDATION.md](../docs/VALIDATION.md).

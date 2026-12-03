@@ -32,10 +32,11 @@ Status: stable releases are published on GitHub (see the Releases page). Develop
   and `SHA256SUMS` built from a git commit; the tag commit is qualified (green push
   CI, no open `release-blocker` Issues, product qualification for feature releases), built in the
   four supported containers, and published only after asset digest verification.
-- **Lifecycle CLI** (`lifecycle.py`; `update` and `rollback` against a real
-  release are not yet exercised, see below): `update` and `rollback` (verified release, drain, one kept previous
-  release, health check, automatic rollback), `remove`, `uninstall`, `status`,
-  `doctor`, `memory inspect`, and the refusal inside agent sessions.
+- **Lifecycle CLI** (`lifecycle.py`; `update`/`rollback` between published
+  releases not yet exercised, see below): `update` and `rollback` (verified
+  release, drain, one kept previous release, health check, automatic rollback),
+  `remove`, `uninstall`, `status`, `doctor`, `memory inspect`, and the refusal
+  inside agent sessions.
 
 ## Non-goals
 
@@ -49,9 +50,8 @@ is explicit; see `.agents/SECURITY.md`), bypassing protections.
 - Fresh-VM onboarding with real GitHub authentication and real OpenCode services is
   not verified by automated checks (`docs/VALIDATION.md`). The disposable-VM suite
   performs fresh-VM installs, but live GitHub and OpenCode behaviour is not a release gate.
-- Managed `update` and `rollback` have not yet run from one published release to
-  another, because only one stable release exists. Their GitHub download and digest
-  checks are otherwise simulated in tests.
+- Managed `update` and `rollback` have not yet been run between two published
+  releases. Their GitHub download and digest checks are otherwise simulated in tests.
 - The controller never updates itself; this is by design, not a gap.
 - The agent refusal in lifecycle commands is a logical guard, not a sandbox.
 

@@ -57,7 +57,7 @@ Local runs on a KVM host (QEMU 10.0.13, docker recipe in VM_TESTING.md). Each ro
 Earlier `final2` runs (before the dpkg-lock probe fix) also passed 16/16 on all four distros.
 Earlier `final` runs (before the seed string change): debian-13, ubuntu-24.04 and ubuntu-26.04 passed 16/16; debian-12 failed at boot because cloud-init 22.4.2 ignored the `ds=nocloud` seed and fell back to `DataSourceNone`. The `nocloud-net` name fixed it. Earlier history: ubuntu-24.04 run 2 and debian-13 run 9 passed on an earlier tree; ubuntu-24.04 run 1 failed at step h on a readiness race, since fixed in the harness.
 
-These are local runs. The scheduled workflow has run on GitHub (see Status above), but a release needs its own successful run on the exact candidate.
+These are local runs. The scheduled workflow has run on GitHub (see Status above), but a feature release needs its own successful run on the exact candidate.
 
 ## Release and lifecycle paths
 
@@ -65,7 +65,7 @@ Stable release v1.0.0 is evidence that the release path has run on GitHub. It wa
 
 Remaining gaps on these paths:
 
-- Managed `update` and `rollback` between two real published releases have not been run, because only one release exists. They have run only against the simulated GitHub API and fake `systemctl`.
+- Managed `update` and `rollback` between two real published releases have not been run. They have run only against the simulated GitHub API and fake `systemctl`.
 - Container image digests are pinned in `regression.yml` and `release.yml`; Renovate digest updates have landed through this repository (for example #68, #69, #78 and #79).
 
 Release-specific qualification status is tracked in the GitHub release Issues; the requirements are in `.agents/RELEASE_QUALITY.md`. No per-version evidence file is kept in the repository.
