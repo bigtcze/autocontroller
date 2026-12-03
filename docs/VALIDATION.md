@@ -30,7 +30,7 @@ Simulated onboarding (`tests/test_onboarding_integration.py`) runs the real `onb
 
 The selector is covered for comment-only changes: an outsider comment or `updated_at` bump after a no-action decision does not start a new OMO session, while body, label and status changes do (`tests/test_agent_backlog_selection.py`, `tests/test_admission_and_authority.py`). Known limits: only the 100 most recently updated issues are read, so an Issue outside that window changes its label, state, milestone or dependencies without waking triage until the daily recheck; and the first iteration after the signature upgrade causes one deliberate re-selection per project.
 
-Reproducible release archives were checked locally, not in CI. A local check built one commit with its own `release_artifacts.py` in the `debian:12`, `debian:13`, `ubuntu:24.04` and `ubuntu:26.04` containers and on the host. The archives verified and had identical SHA256 digests. The digest depends on the tag, so no digest is recorded here. This was a local run. No `release.yml` run has happened on GitHub.
+Reproducible release archives were first checked locally. A local check built one commit with its own `release_artifacts.py` in the `debian:12`, `debian:13`, `ubuntu:24.04` and `ubuntu:26.04` containers and on the host. The archives verified and had identical SHA256 digests. The digest depends on the tag, so no digest is recorded here. The `release.yml` artifacts job has since built the archives in those containers on GitHub (see "Release and lifecycle paths" below).
 
 These are simulated results. They do not show that real GitHub, `gh` or OpenCode behave as the stand-ins do. Live onboarding and live selector behaviour are not performed by any automated check. Containers prove OS/Python compatibility only. They do **not** prove systemd, lingering, APT installation, reboot survival, live GitHub/OpenCode behaviour or release publication. systemd, lingering and reboot are covered by the VM suite ([VM_TESTING.md](VM_TESTING.md)). Live GitHub/OpenCode behaviour is not verified by any automated check and is not a release gate (see the section below).
 
@@ -38,7 +38,7 @@ These are simulated results. They do not show that real GitHub, `gh` or OpenCode
 
 `.github/workflows/vm-lifecycle.yml` runs `vmtest/` on every push to `main`, weekly (cron) and on manual dispatch (optional single-distro input). It has one matrix job per distribution (debian-12, debian-13, ubuntu-24.04, ubuntu-26.04), using pinned official cloud images in QEMU. It covers a clean install, Engram failure and recovery, logout and reboot persistence, an Engram rollback, a crash and a repeated install. See [VM_TESTING.md](VM_TESTING.md) for the scenario, the real/stand-in split and the limits.
 
-- **Status:** the workflow runs on GitHub on every push to `main`, on its weekly schedule and by manual dispatch. In scheduled run 46429751685, `vm (ubuntu-26.04)` failed because the guest's unauthenticated Engram release lookup hit a GitHub API rate limit (HTTP 403). The controller failed closed, as designed. A targeted rerun (46725659388) passed. A release still needs one successful four-distro run on its exact candidate. Local runs are recorded under "Local VM evidence" below. The workflow is not a required check, and `required.yml` and `regression.yml` do not reference it.
+- **Status:** the workflow runs on GitHub on every push to `main`, on its weekly schedule and by manual dispatch. In scheduled run 46429751685, `vm (ubuntu-26.04)` failed because the guest's unauthenticated Engram release lookup hit a GitHub API rate limit (HTTP 403). The controller failed closed, as designed. A targeted rerun (46725659388) passed. A feature release needs one successful four-distro run on its exact candidate; for the v1.0.0 commit, `vm-lifecycle.yml` run 47017859391 succeeded. Local runs are recorded under "Local VM evidence" below. The workflow is not a required check, and `required.yml` and `regression.yml` do not reference it.
 - **Local VM evidence:** on the final tree (`-final3`), all four distros passed 16/16 steps (KVM). Each result is recorded exactly as the harness reported it.
 - **Still not covered by this suite:** arm64 (unsupported), live GitHub authentication and onboarding, real GitHub Project/PR/CI behaviour, live OpenCode/OMO sessions and provider behaviour, release publication. The OpenCode and GitHub CLI used by the controller are stand-ins.
 - **TCG:** timings without `/dev/kvm` are unmeasured; see VM_TESTING.md.
@@ -57,17 +57,15 @@ Local runs on a KVM host (QEMU 10.0.13, docker recipe in VM_TESTING.md). Each ro
 Earlier `final2` runs (before the dpkg-lock probe fix) also passed 16/16 on all four distros.
 Earlier `final` runs (before the seed string change): debian-13, ubuntu-24.04 and ubuntu-26.04 passed 16/16; debian-12 failed at boot because cloud-init 22.4.2 ignored the `ds=nocloud` seed and fell back to `DataSourceNone`. The `nocloud-net` name fixed it. Earlier history: ubuntu-24.04 run 2 and debian-13 run 9 passed on an earlier tree; ubuntu-24.04 run 1 failed at step h on a readiness race, since fixed in the harness.
 
-These are local runs. The scheduled workflow has run on GitHub (see Status above), but a release needs its own successful run on the exact candidate.
+These are local runs. The scheduled workflow has run on GitHub (see Status above), but a feature release needs its own successful run on the exact candidate.
 
-## Release and lifecycle paths: simulated only
+## Release and lifecycle paths
 
-The following have been exercised only by the offline suite or the local reproducibility check above. None of them has been executed live:
+Stable release v1.0.0 is evidence that the release path has run on GitHub. It was published on 2026-12-03 at https://github.com/bigtcze/autocontroller/releases/tag/v1.0.0 by `release.yml` run 47047017628 (qualify, candidate, artifacts and publish all succeeded) for commit a4a44aa. The `required` push run (47017859531) and `vm-lifecycle.yml` run (47017859391) succeeded on that commit. GitHub reports a sha256 digest for each uploaded asset (`autocontroller-v1.0.0.tar.gz` and `SHA256SUMS`). This reflects the release workflow at that commit; later changes to the publish path, such as the notes-content rules from #81, are verified offline until a release runs them on GitHub. Renovate digest updates have landed through this repository (for example #68, #69, #78 and #79).
 
-- `release.yml` publication: qualification, the draft release, asset digest verification and publish have not run on GitHub.
-- Docker reproducibility builds in CI: the container builds have run only locally, as described above.
-- Container image digests are pinned in `regression.yml` and `release.yml` and maintained by Renovate. No Renovate digest update has yet been observed landing through this repository.
-- Real `update` against GitHub Releases: no published release exists, so `update` and `rollback` have only run against the simulated GitHub API and fake `systemctl`.
-- Digest presence on real release assets: GitHub's digests for uploaded assets have not been observed.
+Remaining gaps on these paths:
+
+- Managed `update` and `rollback` between two real published releases have not been run. They have run only against the simulated GitHub API and fake `systemctl`.
 
 Release-specific qualification status is tracked in the GitHub release Issues; the requirements are in `.agents/RELEASE_QUALITY.md`. No per-version evidence file is kept in the repository.
 

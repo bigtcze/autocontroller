@@ -1,6 +1,6 @@
 # Product scope
 
-Status: unreleased; under development. No public release has been published.
+Status: stable releases are published on GitHub (see the Releases page). Development continues on `main`.
 
 ## Implemented and authorized
 
@@ -28,14 +28,15 @@ Status: unreleased; under development. No public release has been published.
 - **Bootstrap policy** (`bootstrap_policy.py`, `standards/GOLDEN_STANDARD.md`):
   versioned repository contract verified at the exact merged commit.
 - **Release artifacts** (`release_artifacts.py`, `.github/workflows/release.yml`;
-  offline-tested, not yet run on GitHub): reproducible `autocontroller-<tag>.tar.gz`
+  published on GitHub since v1.0.0): reproducible `autocontroller-<tag>.tar.gz`
   and `SHA256SUMS` built from a git commit; the tag commit is qualified (green push
   CI, no open `release-blocker` Issues, product qualification for feature releases), built in the
   four supported containers, and published only after asset digest verification.
-- **Lifecycle CLI** (`lifecycle.py`; offline-tested, never run against a real
-  release): `update` and `rollback` (verified release, drain, one kept previous
-  release, health check, automatic rollback), `remove`, `uninstall`, `status`,
-  `doctor`, `memory inspect`, and the refusal inside agent sessions.
+- **Lifecycle CLI** (`lifecycle.py`; offline-tested; `update`/`rollback` between
+  published releases not yet exercised, see below): `update` and `rollback`
+  (verified release, drain, one kept previous release, health check, automatic
+  rollback), `remove`, `uninstall`, `status`, `doctor`, `memory inspect`, and the
+  refusal inside agent sessions.
 
 ## Non-goals
 
@@ -44,13 +45,13 @@ sandboxing agents, managing non-GitHub forges, desktop OSes or other Linux
 distributions, unrestricted automatic adding of Issues to the Project (admission
 is explicit; see `.agents/SECURITY.md`), bypassing protections.
 
-## Explicit unknowns / not yet available
+## Explicit unknowns
 
 - Fresh-VM onboarding with real GitHub authentication and real OpenCode services is
   not verified by automated checks (`docs/VALIDATION.md`). The disposable-VM suite
   performs fresh-VM installs, but live GitHub and OpenCode behaviour is not a release gate.
-- Managed `update` and `rollback` have not run against a real release, because no
-  public release exists yet. Their GitHub download and digest checks are simulated.
+- Managed `update` and `rollback` have not yet been run between two published
+  releases. Their GitHub download and digest checks are otherwise simulated in tests.
 - The controller never updates itself; this is by design, not a gap.
 - The agent refusal in lifecycle commands is a logical guard, not a sandbox.
 

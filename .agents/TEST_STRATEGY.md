@@ -70,8 +70,8 @@ Git config, removes GitHub/provider tokens, and puts failing shims for `gh`,
   merge methods, real CI interaction, Renovate App behaviour.
 - Live OpenCode/OMO sessions, provider quotas and real Engram releases. This includes the real server's active-session semantics, real subagent timing, real interrupt delivery and the real `/proc` cmdline of a launched guard: only the fake's poll-driven model is tested.
 - Live agent follow-up admission (orchestrator `item-add` / `item-edit` / verification of Issues it creates): only the work-prompt contract and a simulated admission in the E2E double are tested.
-- Release workflow publication (never triggered during development).
-- Managed `update` and `rollback` against real GitHub Releases: simulated only (fake GitHub API and `gh`, local archives). Digest presence on real release assets is not verified.
+- Release workflow publication: has run on GitHub (first with v1.0.0, see `docs/VALIDATION.md`); changes to the publish path are simulated offline until a release runs them.
+- Managed `update` and `rollback` between two real published releases: not yet exercised; otherwise simulated (fake GitHub API and `gh`, local archives).
 - Startup readiness (`state/ready.json`): live systemd verification is not automated. Offline tests use a fake service and simulated `/proc` start ticks; they prove the health rule, not that a real controller publishes the marker under systemd.
 
 These are tracked in `docs/VALIDATION.md` and dedicated Issues.

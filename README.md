@@ -2,7 +2,7 @@
 
 AutoController drives existing OpenCode V2 and Oh My OpenCode Slim agents through native GitHub Issues, Projects and pull requests, starting from one repository URL.
 
-> **Unreleased development version.** No public release has been published yet. The required evidence is the deterministic regression suite and the four-distro amd64 VM lifecycle tests. Live GitHub and AI-provider behaviour is not verified by automated checks. Try it first on a disposable, trusted repository.
+> **Stable releases are published** on the [Releases page](https://github.com/bigtcze/autocontroller/releases). The required evidence is the deterministic regression suite and the four-distro amd64 VM lifecycle tests. Live GitHub and AI-provider behaviour is not verified by automated checks. Try it first on a disposable, trusted repository.
 
 ## Overview
 
@@ -56,16 +56,22 @@ Full details: [docs/INSTALLATION.md](docs/INSTALLATION.md).
 
 ## Quick Start
 
-### From a published release (not yet available)
+### From a published release
 
-Once a release exists, `release.yml` will build `autocontroller-vX.Y.Z.tar.gz` and `SHA256SUMS`:
+Download the latest stable release from the [Releases page](https://github.com/bigtcze/autocontroller/releases/latest). Each release has `autocontroller-<tag>.tar.gz` and `SHA256SUMS`. The commands below need `curl` on the host beforehand, and always fetch the latest release:
 
 ```sh
-sha256sum -c SHA256SUMS
-tar -xzf autocontroller-vX.Y.Z.tar.gz
-cd autocontroller-vX.Y.Z
+base=https://github.com/bigtcze/autocontroller/releases/latest/download
+curl -fsSLO "$base/SHA256SUMS" &&
+archive=$(awk '{print $2}' SHA256SUMS) &&
+curl -fsSLO "$base/$archive" &&
+sha256sum -c SHA256SUMS &&
+tar -xzf "$archive" &&
+cd "${archive%.tar.gz}" &&
 bash install.sh
 ```
+
+Later releases are installed with `autocontroller update`, not by repeating these steps.
 
 ### From a source checkout
 
@@ -119,7 +125,7 @@ Use a dedicated VM or account and trusted repositories only. Agents execute appl
 
 ## Status and validation
 
-No public release exists. Automated evidence is the offline regression suite on every PR, the compatibility smoke in Debian and Ubuntu containers, and a four-distro VM lifecycle suite that runs on every push to main, on a schedule and on manual dispatch. Release gates are in [docs/VALIDATION.md](docs/VALIDATION.md). Live GitHub, OpenCode, provider and Renovate App behaviour is not verified by automated checks, and live acceptance is not a release gate.
+Stable releases are published on the [Releases page](https://github.com/bigtcze/autocontroller/releases). Automated evidence is the offline regression suite on every PR, the compatibility smoke in Debian and Ubuntu containers, and a four-distro VM lifecycle suite that runs on every push to main, on a schedule and on manual dispatch. Release gates are in [docs/VALIDATION.md](docs/VALIDATION.md). Live GitHub, OpenCode, provider and Renovate App behaviour is not verified by automated checks, and live acceptance is not a release gate.
 
 ## License
 

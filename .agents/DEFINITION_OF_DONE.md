@@ -17,4 +17,7 @@ An Issue is the unit of work. It is done only when all hold:
 6. After merge, the `required.yml` push run on the exact merge commit is green.
 7. README/docs/contracts are updated for user-visible or contract changes;
    compatibility obligations are preserved or migrated.
-8. No release, tag or deployment unless the Issue is an authorized release.
+8. An engineering Issue authorizes its engineering work only, not a release,
+   release scheduling or version selection. Releases, tags and deployments are
+   made only by the controller's release coordination or by the owner, never by
+   the coding agent (see `RELEASE_QUALITY.md`).
