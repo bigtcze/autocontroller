@@ -317,8 +317,7 @@ class SnapshotTreeClassificationTests(unittest.TestCase):
                               text=True, timeout=60).stdout.strip()
 
     def classify(self, tree):
-        with patch.object(self.mod, 'verify_v2_service', return_value=None):
-            return self.mod._compare_tree('proj_1', tree, self.head_tree)
+        return self.mod._compare_tree('proj_1', tree, self.head_tree)
 
     def test_extra_git_ignored_files_are_equivalent(self):
         # Reproduces the live case: OpenCode snapshot holds files under the ignored `.agent/`.
@@ -347,6 +346,27 @@ class SnapshotTreeClassificationTests(unittest.TestCase):
         tree = self.snapshot(extra={'.agent/n.md': 'x'})
         git('--git-dir', str(self.store), 'config', 'core.worktree', str(self.data_home), env=self.env)
         self.assertEqual(self.classify(tree)[0], 'unverifiable')
+
+    def test_pathspec_magic_names_are_literal_and_not_ignored(self):
+        # As a pathspec, `:(top)` would match the `.agent/` rule; literally it is a directory named `:(top).agent`.
+        tree = self.snapshot(extra={':(top).agent/x.py': 'x'})
+        result, reason = self.classify(tree)
+        self.assertEqual(result, 'different')
+        self.assertIn(':(top).agent/x.py', reason)
+
+    def test_path_excluded_only_by_checkout_info_exclude_is_different(self):
+        (self.root / '.git' / 'info').mkdir(exist_ok=True)
+        (self.root / '.git' / 'info' / 'exclude').write_text('local.txt\n')
+        tree = self.snapshot(extra={'local.txt': 'x'})
+        result, reason = self.classify(tree)
+        self.assertEqual(result, 'different')
+        self.assertIn('local.txt', reason)
+
+    def test_git_timeout_is_infrastructure_failure_not_evidence(self):
+        tree = self.snapshot(extra={'.agent/n.md': 'x'})
+        with patch.object(self.mod.subprocess, 'run', side_effect=subprocess.TimeoutExpired('git', 60)):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                self.classify(tree)
 
     def test_missing_tracked_path_is_different_even_with_an_ignored_extra(self):
         tree = self.snapshot(extra={'.agent/n.md': 'x'}, remove=['app.py'])

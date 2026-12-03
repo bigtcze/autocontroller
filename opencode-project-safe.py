@@ -1109,9 +1109,9 @@ class Unverifiable(Exception):
 TREE_CHECK_TIMEOUT = 60
 
 
-def _git(args, *, cwd=None, stdin=None):
+def _git(args, *, cwd=None, stdin=None, env=None):
     """Read-only git: argv list, explicit timeout. Returns (returncode, stdout bytes)."""
-    proc = subprocess.run(["git", *args], cwd=cwd or str(ROOT), input=stdin, stdout=subprocess.PIPE,
+    proc = subprocess.run(["git", *args], cwd=cwd or str(ROOT), env=env, input=stdin, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL, timeout=TREE_CHECK_TIMEOUT, check=False)
     return proc.returncode, proc.stdout
 
@@ -1159,27 +1159,34 @@ def _tree_entries(args, tree):
 
 
 def _git_ignored(extra, head):
-    """The subset of `extra` that Git ignores under the head tree's .gitignore files, the checkout's
-    info/exclude and core.excludesFile (what `git status` treats as ignored). Materialized in a temp dir."""
+    """The subset of `extra` that the head tree's committed .gitignore files ignore. Nothing else is consulted:
+    the checkout's info/exclude, core.excludesFile and global or system config are not part of the policy.
+
+    Runs in a throwaway repository inside a temp dir. Paths are prefixed with `./` so check-ignore treats them
+    as literal paths, not pathspec magic such as `:(top)`.
+    """
     with tempfile.TemporaryDirectory() as work:
+        work_root = Path(work).resolve()
         for path, (mode, oid) in head.items():
             if PurePosixPath(os.fsdecode(path)).name != ".gitignore" or mode not in (b"100644", b"100755"):
                 continue
             rc, content = _git(["cat-file", "blob", oid.decode()])
             if rc:
                 raise Unverifiable(f"cannot read head {os.fsdecode(path)}")
-            target = Path(work, os.fsdecode(path))
+            target = (work_root / os.fsdecode(path)).resolve()
+            if work_root not in target.parents:
+                raise Unverifiable(f"head path {os.fsdecode(path)} escapes the policy directory")
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(content)
-        rc, gitdir = _git(["rev-parse", "--absolute-git-dir"])
+        env = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "HOME": work, "PATH": os.environ.get("PATH", "")}
+        rc, _ = _git(["init", "-q", "--template="], cwd=str(work_root), env=env)
         if rc:
-            raise Unverifiable("checkout git dir is unreadable")
-        rc, out = _git(["--git-dir", gitdir.decode(errors="replace").strip(), "--work-tree", work,
-                        "check-ignore", "--no-index", "-z", "--stdin"],
-                       cwd=work, stdin=b"".join(path + b"\0" for path in extra))
+            raise Unverifiable("cannot create the policy repository")
+        rc, out = _git(["-c", "core.excludesFile=" + os.devnull, "check-ignore", "--no-index", "-z", "--stdin"],
+                       cwd=str(work_root), env=env, stdin=b"".join(b"./" + path + b"\0" for path in extra))
         if rc not in (0, 1):
             raise Unverifiable("git check-ignore failed")
-        return {path for path in out.split(b"\0") if path}
+        return {path[2:] if path.startswith(b"./") else path for path in out.split(b"\0") if path}
 
 
 def _compare_tree(project_id, tree, head_tree):
@@ -1197,9 +1204,10 @@ def _compare_tree(project_id, tree, head_tree):
             for path in extra:
                 if path not in ignored:
                     return "different", f"snapshot adds {os.fsdecode(path)}, which Git does not ignore"
-        return "equivalent", "only Git-ignored snapshot files differ" if extra else "same tracked content"
-    except (Unverifiable, OSError, subprocess.TimeoutExpired) as exc:
-        return "unverifiable", str(exc) or type(exc).__name__
+        return "equivalent", "only files ignored by the committed .gitignore files differ" if extra else "same tracked content"
+    except Unverifiable as exc:
+        # Evidence problems only. Timeouts and OSError are infrastructure failures: they propagate and fail the listing.
+        return "unverifiable", str(exc)
 
 
 def oracle_reviews(kind, number, head_tree):

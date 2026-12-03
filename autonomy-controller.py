@@ -2719,7 +2719,7 @@ class ProjectWorker:
         """Return (evidence, reason). Evidence proves a completed native oracle reviewed the head TREE.
 
         A snapshot tree counts as the head tree when it equals it or the wrapper verified it `equivalent`
-        (differs only by Git-ignored files). The newest oracle session covering the head tree decides,
+        (differs only by files the head tree's committed .gitignore files ignore). The newest oracle session covering the head tree decides,
         whatever its status (B3). It must be completed, idle, inactive, with a complete snapshot, and its
         single ORACLE_REVIEW_OUTCOME line (the last non-empty line, finish stop) must name the head tree. A
         newer candidate with an `unverifiable` snapshot tree blocks, since it may be a review of this head.
@@ -2768,22 +2768,21 @@ class ProjectWorker:
             return {tree if other == tree or tree_check(c, other)[0] == "equivalent" else str(other)
                     for other in c["trees"]}
 
+        def non_head_checks(c: dict):
+            """(result, reason) for each snapshot tree of the candidate other than the head tree."""
+            return [tree_check(c, other) for other in c["trees"] if other != tree]
+
         def rank(c: dict) -> tuple:
             still_running = c.get("active") is not False or number_of(c.get("idle")) <= 0
             return (1 if still_running else 0, number_of(c.get("idle")), number_of(c.get("created")))
 
-        covering = [c for c in candidates if isinstance(c, dict) and isinstance(c.get("trees"), list)
-                    and tree in normalized_trees(c)
+        listed = [c for c in candidates if isinstance(c, dict) and isinstance(c.get("trees"), list)]
+        normalized = {id(c): normalized_trees(c) for c in listed}
+        covering = [c for c in listed if tree in normalized[id(c)]
                     and isinstance(c.get("session"), str) and isinstance(c.get("root"), str)]
         if not covering:
-            problems = []
-            for c in candidates:
-                if not isinstance(c, dict) or not isinstance(c.get("trees"), list):
-                    continue
-                for other in c["trees"]:
-                    result, reason = tree_check(c, other) if other != tree else ("equivalent", "")
-                    if result != "equivalent":
-                        problems.append(f"session {c.get('session')}: {reason}")
+            problems = [f"session {c.get('session')}: {reason}" for c in listed
+                        for result, reason in non_head_checks(c) if result != "equivalent"]
             detail = ("; " + "; ".join(problems[:2])) if problems else ""
             return None, (f"no oracle session covers head tree {tree[:12]} "
                           f"({len(candidates)} candidate(s) inspected){detail}")
@@ -2791,11 +2790,10 @@ class ProjectWorker:
         latest = max(covering, key=rank)
         # Fail closed: a newer session with an unverifiable snapshot may be a review of this head, so it must not be
         # silently outranked by an older approve. Its reason routes the task back for a fresh review.
-        for c in candidates:
-            if c is latest or not isinstance(c, dict) or not isinstance(c.get("trees"), list) or rank(c) < rank(latest):
+        for c in listed:
+            if c is latest or rank(c) < rank(latest):
                 continue
-            for other in c["trees"]:
-                result, reason = tree_check(c, other) if other != tree else ("equivalent", "")
+            for result, reason in non_head_checks(c):
                 if result == "unverifiable":
                     return None, (f"newer oracle session {c.get('session')} has an unverifiable snapshot tree "
                                   f"({reason}); not a qualifying review")
@@ -2834,8 +2832,8 @@ class ProjectWorker:
             # A negative result stands even when the session also saw other trees (findings still route to fixer).
             return {"sha": head_sha, "tree": tree, "session": session, "root": root, "outcome": "changes"}, ""
         # An approve is accepted only from a fresh session whose every snapshot is the head tree.
-        if normalized_trees(latest) != {tree}:
-            others = len(normalized_trees(latest) - {tree})
+        if normalized[id(latest)] != {tree}:
+            others = len(normalized[id(latest)] - {tree})
             return None, (f"oracle session {session} was continued across trees (it also saw {others} "
                           f"other tree(s)); start a new oracle session on head tree {tree[:12]}")
         if problem is not None:
@@ -2852,7 +2850,7 @@ class ProjectWorker:
         feedback = (
             f"A completed native OMO `oracle` review of this exact tree is required before merge. Independent "
             f"review evidence is missing for PR head {head[:12]} ({reason}). The controller accepts only a completed `oracle` "
-            "subagent session whose OpenCode snapshot equals the git tree of the exact final PR head (Git-ignored extra files do not count as a difference). "
+            "subagent session whose OpenCode snapshot equals the git tree of the exact final PR head (extra files ignored by the committed .gitignore files do not count as a difference). "
             "The final review must be a NEW `oracle` session started after the last commit; a continued or "
             "resumed session that also saw an earlier tree does not count. The oracle must end its final message with "
             f"`ORACLE_REVIEW_OUTCOME: approve tree=<T>` or `ORACLE_REVIEW_OUTCOME: changes tree=<T>` (T = the head tree); "
