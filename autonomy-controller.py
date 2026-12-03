@@ -1938,6 +1938,15 @@ class ProjectWorker:
         """Choose the exact tag, check collisions, write the coordinator body, then qualify."""
         coord = state["coordinator"]
         base_tag = baseline["tag_name"] if baseline else None
+        prs = self.release_prs_for_notes(baseline)
+        if not prs:
+            # No merged PR is attributed to this release (direct commits only, or no PRs yet): wait before any version
+            # call or write. Placeholder notes are never generated, persisted or published.
+            self.notice(f"release-notes:{coord['number']}",
+                        f"{coord['type']} coordinator #{coord['number']} waits: no merged PR is attributed to "
+                        "the release notes", warning=False, period=7 * 24 * 3600)
+            self.save_release_state(state)
+            return
         # choose_tag reuses the persisted tag only while the version scope is unchanged.
         tag = self.choose_tag(state, baseline, ai_allowed)
         if tag is None:
@@ -2131,7 +2140,8 @@ class ProjectWorker:
             self.notice(f"release-notes:{coord['number']}",
                         f"{coord['type']} coordinator #{coord['number']} has no meaningful release notes; "
                         f"regenerating them before any tag", warning=False, period=7 * 24 * 3600)
-            self.reset_coordinator(coord, phase="prepare")
+            # Not reset_coordinator: the approval is bound to this tag and SHA and stays valid; prepare regenerates notes.
+            coord["phase"] = "prepare"
             self.save_release_state(state)
             return
         if not self.release_workflow_gate(viewer, sha):
@@ -2241,33 +2251,40 @@ class ProjectWorker:
         self.notice("release-published", f"published {tag} at {sha[:12]}", warning=False)
 
     def verify_published_notes(self, state: dict, tag: str, published: dict) -> bool | None:
-        """Published body must carry every meaningful line of the persisted notes. True: matches. None: wait.
+        """True when the published body is complete; None when verify must wait.
 
-        Expected notes that are not meaningful (legacy state) fail closed. A mismatch is repaired once by editing the
-        existing release body (PATCH by id; never a new release, never a tag). The repair is recorded before the write,
-        so a crash or a second mismatch cannot loop.
+        Expected PR numbers come from the persisted controller notes. Legacy (not meaningful) notes fail closed.
+        A body with no meaningful content (empty or placeholder) is repaired once by PATCHing the release body with
+        the notes. A meaningful body is never overwritten: it must reference every expected PR, otherwise verify waits.
+        The PATCH is idempotent, so `notes_reconciled` is recorded only after it succeeds: a failed PATCH is retried.
         """
         coord = state["coordinator"]
-        expected = releases.notes_content(coord.get("notes"))
-        if not expected:
+        if not releases.notes_content(coord.get("notes")):
             self.notice(f"release-notes-legacy:{tag}", f"tag {tag}: persisted release notes are not meaningful; "
-                        "waiting for manual inspection", warning=True, period=7 * 24 * 3600)
+                        "waiting for manual inspection", warning=True, period=86400)
             return None
-        body = releases.normalize_notes_text(published.get("body"))
-        missing = [line for line in expected if releases.normalize_notes_text(line) not in body]
-        if not missing:
-            return True
+        body = published.get("body")
+        if releases.notes_content(body):
+            expected = releases.notes_pr_numbers(coord["notes"])
+            missing = expected - releases.body_references_prs(body, expected)
+            if not missing:
+                return True
+            self.notice(f"release-notes-mismatch:{tag}", f"published body of {tag} is meaningful but does not reference "
+                        f"PRs {sorted(missing)}; waiting (edit the release body to reference them)",
+                        warning=True, period=86400)
+            return None
         release_id = published.get("id")
-        if coord.get("notes_reconciled") == tag or not isinstance(release_id, int) or isinstance(release_id, bool):
-            self.notice(f"release-notes-mismatch:{tag}", f"published body of {tag} does not match the release notes "
-                        f"after one repair; waiting", warning=True)
+        if not isinstance(release_id, int) or isinstance(release_id, bool) or coord.get("notes_reconciled") == tag:
+            # Once a repair was accepted, an empty body that stays empty is refused, never a PATCH loop.
+            self.notice(f"release-notes-mismatch:{tag}", f"published body of {tag} is still empty or a placeholder "
+                        "after the repair; waiting", warning=True, period=86400)
             return None
-        coord["notes_reconciled"] = tag
-        self.save_release_state(state)
         gh_json("api", "--method", "PATCH", f"repos/{self.repo}/releases/{release_id}",
                 "-f", f"body={coord['notes']}")
-        self.notice(f"release-notes-repair:{tag}", f"published body of {tag} did not match the release notes; "
-                    "repaired the release body once", warning=False)
+        coord["notes_reconciled"] = tag
+        self.save_release_state(state)
+        self.notice(f"release-notes-repair:{tag}", f"published body of {tag} was empty or a placeholder; "
+                    "repaired the release body with the notes", warning=False, period=86400)
         return None
 
     QUALIFICATION_MARKER = "<!-- autocontroller-release-qualification sha="

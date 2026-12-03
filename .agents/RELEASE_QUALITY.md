@@ -15,8 +15,9 @@ This file is the release contract. The implemented flow is described in
 - Release notes must have meaningful content (`release_policy.notes_content`): a
   heading, a bare version title or a compare link alone is a placeholder. The
   coordinator waits in prepare when no merged PR gives factual notes. Verify
-  compares the published body with the persisted notes, repairs a mismatch once
-  by editing that release's body, and never completes on a mismatch.
+  completes only when the published body is meaningful and references every PR
+  of the notes (`#N` or `/pull/N`); an empty or placeholder body is repaired once
+  with the notes, and a meaningful body is never overwritten.
 - Release notes come from the annotated tag message that the controller writes
   from the merged scope. No per-version file is kept in the repository, and no
   release file is read from the repository.

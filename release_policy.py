@@ -686,27 +686,33 @@ def notes_content(text: Any) -> list[str]:
     content = []
     for raw in str(text or '').replace('\r\n', '\n').split('\n'):
         line = raw.strip()
-        if not line or line.startswith('#'):
+        if not line or re.match(r'#{1,6}(?:\s|$)', line):
             continue
         if re.fullmatch(r'(?:release\s+)?v?\d+(?:\.\d+)*(?:[-+][0-9A-Za-z.+-]*)?', line, re.IGNORECASE):
             continue
-        if re.match(r'full changelog:', line, re.IGNORECASE) or re.fullmatch(r'https?://\S+/compare/\S+', line):
+        if re.match(r'[*_]*full changelog[*_]*:', line, re.IGNORECASE) or re.fullmatch(r'https?://\S+/compare/\S+', line):
             continue
         content.append(line)
     return content
 
 
-def normalize_notes_text(text: Any) -> str:
-    """One comparable string for a notes line or a whole body: CRLF folded, a leading `- `/`* ` list marker
-    dropped, whitespace collapsed, so a product's bullet style never matters when a body is verified."""
-    lines = []
-    for raw in str(text or '').replace('\r\n', '\n').split('\n'):
-        line = raw.strip()
-        if line[:2] in ('- ', '* '):
-            line = line[2:].strip()
-        if line:
-            lines.append(' '.join(line.split()))
-    return '\n'.join(lines)
+def notes_pr_numbers(text: Any) -> set[int]:
+    """PR numbers the controller-generated notes name: the trailing `(#N)` of each bullet line."""
+    return {int(n) for n in re.findall(r'\(#(\d+)\)\s*$', str(text or ''), re.MULTILINE)}
+
+
+def body_references_prs(text: Any, numbers: set[int]) -> set[int]:
+    """The subset of `numbers` that a free-form body references as `#N` or `/pull/N`.
+
+    Product-neutral: any Markdown style counts (GitHub's generated notes use `/pull/N` links). The trailing
+    word boundary keeps `#1` from matching `#12`.
+    """
+    found = set()
+    body = str(text or '')
+    for number in numbers:
+        if re.search(rf'(?:#|/pull/){number}(?!\d)', body):
+            found.add(number)
+    return found
 
 
 def qualify_release(repo: str, tag: str, sha: str, *, previous_tag: str | None, on_main: bool,

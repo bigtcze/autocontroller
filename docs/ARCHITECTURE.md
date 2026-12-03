@@ -153,7 +153,7 @@ Releases use native, tag-triggered workflows. The controller and the owner publi
 
 The controller enforces the approval, blocker, main-CI and tag gates above. Whether the published assets are correct depends on the release workflow and its checks.
 
-Verification also reads the published release body and completes only when it contains every meaningful line of the tagged notes. A mismatch is repaired once by editing that release's body (never creating or deleting a release, never moving a tag); a second mismatch is noticed and waits. The native publish job refuses a lightweight tag or an empty or placeholder message before creating a draft.
+Verification also reads the published release body. It completes only when the body is meaningful and references every PR of the tagged notes (`#N` or `/pull/N`, so GitHub's generated style and the controller's style both count). An empty or placeholder body is repaired once by writing the notes into that release; a meaningful body is never overwritten, and one that lacks a PR reference waits. Repairs never create or delete a release and never move a tag. The native publish job refuses a lightweight tag or an empty or placeholder message before creating a draft.
 
 ## Where to go next
 

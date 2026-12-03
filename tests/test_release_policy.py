@@ -458,6 +458,18 @@ class ReleasePolicyTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(rp.notes_content(text),[])
 
+    def test_emphasised_changelog_line_is_placeholder_and_a_numbered_heading_text_is_meaningful(self):
+        self.assertEqual(rp.notes_content('**Full Changelog**: https://github.com/o/r/compare/v1.2.2...v1.2.3'),[])
+        self.assertEqual(rp.notes_content('_Full changelog_: https://github.com/o/r/compare/v1.2.2...v1.2.3'),[])
+        self.assertEqual(rp.notes_content('#123 fixed crash'),['#123 fixed crash'])
+
+    def test_pr_numbers_come_from_controller_bullets_and_match_with_word_boundaries(self):
+        notes = '# v1.3.0\n\n## Changes\n- Add the thing (#1)\n- Fix crash (#12)\n\nFull changelog: https://x'
+        self.assertEqual(rp.notes_pr_numbers(notes),{1,12})
+        self.assertEqual(rp.body_references_prs('see https://github.com/o/r/pull/12',{1,12}),{12})
+        self.assertEqual(rp.body_references_prs('fixed in #12 and #1 also',{1,12}),{1,12})
+        self.assertEqual(rp.body_references_prs('issue #123 only',{1,12}),set())
+
     def test_real_notes_have_meaningful_content_in_any_bullet_style(self):
         self.assertEqual(rp.notes_content('Release v1.2.3\n\n- Add the thing (#1)\n'),['- Add the thing (#1)'])
         self.assertEqual(rp.notes_content('Shipped the fix\r\n'),['Shipped the fix'])

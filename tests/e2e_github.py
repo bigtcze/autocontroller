@@ -617,6 +617,10 @@ class FakeGitHub:
             rel = next((x for x in r['releases'].values() if str(x.get('id')) == parts[4]), None)
             if rel is None or 'body' not in body:
                 raise _not_found(argv)
+            if rel.get('fail_body_patches', 0) > 0:
+                # Test hook: a transient failure that leaves the body untouched (the request never applied).
+                rel['fail_body_patches'] -= 1
+                raise ctl.ControllerError('Command rc=1: gh api: HTTP 503 (transient)')
             rel['body'] = body['body']
             return {'id': rel['id'], 'tag_name': rel['tag_name'], 'body': rel['body']}
         if r is None or parts[3:4] != ['issues'] or len(parts) != 5 or parts[4] not in r['issues']:
