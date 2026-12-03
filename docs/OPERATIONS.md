@@ -94,7 +94,7 @@ For `--install-only` from a source checkout, see [INSTALLATION.md](INSTALLATION.
 
 - Service logs: `autocontroller logs`, which follows the user journal.
 - Per-project cycle logs are kept under the installed controller's state. They are pruned by `log_keep_days`, `log_keep_count` and `log_max_bytes`. See [CONFIGURATION.md](CONFIGURATION.md).
-- An agent session that exceeds `cycle_timeout_seconds` gets SIGTERM for its process group, then SIGKILL after 30 seconds.
+- An agent session that exceeds `cycle_timeout_seconds` gets SIGTERM for its process group, then SIGKILL after 30 seconds. The first timeout of a task is recovered in the same root; if that recovery also times out, the next retry verifies the old root inactive (interrupting it if needed; the checkout and checkpoint are kept) and starts a fresh root for the same task.
 
 ## Checking state
 

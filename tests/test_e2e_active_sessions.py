@@ -13,10 +13,12 @@ import json
 import os
 import subprocess
 import sys
+from pathlib import Path
 
 import e2e_world as ew
 from test_e2e_real_wrapper import RealWrapperBase
 from test_e2e_controller import R, SHA_ISSUE
+from e2e_world import git as e2e_git
 
 WRAPPER_RC_BLOCKED = 78
 WRAPPER_RC_REFUSED_CHECKPOINT = 2
@@ -340,6 +342,135 @@ class InterruptOwnedTests(ActiveSessionBase):
         rc, out = self.direct('--interrupt-owned', timeout=60)
         self.assertEqual(rc, 2, out)
         self.assertIn('did not drain', out)
+
+
+class FreshRootAfterRecoveryTimeoutTests(ActiveSessionBase):
+    """Issue #85: a timed-out recovery root is retired (interrupted and proven inactive), then a fresh
+    root starts for the same task. The old root session is kept, never deleted."""
+
+    def fresh_flag(self):
+        return self.world.worker('alpha').pdir / 'fresh-root-due'
+
+    def script_task(self, issue: int):
+        self.world.script('alpha', [
+            {'output': 'AUTOCONTROLLER_SELECT_ISSUE #%d' % issue},
+            # The coding root and a subagent never go inactive: the cycle timeout kills the wrapper.
+            {'root_active_polls': -1, 'output': 'coding handed off',
+             'descendants': [{'title': 'explore', 'active_polls': -1}]},
+            # The fresh root finishes the task.
+            {'output': 'fresh root finished', 'actions': [pr_action(issue)]},
+        ])
+
+    def time_out_initial_and_recovery_runs(self) -> str:
+        """Initial coding run times out (plain retry, no flag), then the recovery run times out too.
+
+        The caller has already run the selection turn (the checkpoint exists)."""
+        self.world.cycle_timeout_seconds = 4
+        self.drive('alpha', 1)  # initial coding run killed by the cycle timeout
+        root = self.marker_doc()['session_id']
+        self.assertFalse(self.fresh_flag().exists(), 'an initial-run timeout is a plain retry')
+        self.expire_retries('alpha')
+        self.drive('alpha', 1)  # recovery run of the same root is killed too
+        self.assertTrue(self.fresh_flag().exists(), 'a recovery-run timeout requests a fresh root')
+        self.assertEqual(self.marker_doc()['session_id'], root)
+        self.assertEqual(self.world.opencode_sessions()[root]['active_polls'], -1, 'the old root is still active')
+        self.expire_retries('alpha')
+        return root
+
+    def test_recovery_timeout_retires_the_old_root_then_starts_a_fresh_root_for_the_same_task(self):
+        issue = self.add_backlog('Feature E')
+        self.script_task(issue)
+
+        # Dirty feature-branch checkout owned by the task: one modified tracked file, uncommitted.
+        self.world.cycle_timeout_seconds = 4
+        self.drive('alpha', 1)  # selection -> In Progress, checkpoint created
+        checkpoint_before = self.checkpoint()
+        e2e_git(['switch', '-q', '-c', 'feature/e-work'], cwd=self.checkout)
+        branch_before = e2e_git(['branch', '--show-current'], cwd=self.checkout).strip()
+        tracked = Path(self.checkout) / 'README.md'
+        dirty_text = 'uncommitted work for issue #85\n'
+        tracked.write_text(dirty_text, encoding='utf-8')
+        self.assertTrue(e2e_git(['status', '--porcelain'], cwd=self.checkout).strip(), 'checkout is dirty')
+
+        old_root = self.time_out_initial_and_recovery_runs()
+        self.world.cycle_timeout_seconds = 60
+        self.drive('alpha', 1)  # retire the old root, then start a fresh root
+
+        # The dirty checkout, its branch and the checkpoint survive the retire and the fresh root.
+        self.assertEqual(tracked.read_text(encoding='utf-8'), dirty_text, 'uncommitted content survives')
+        self.assertEqual(e2e_git(['branch', '--show-current'], cwd=self.checkout).strip(), branch_before)
+        checkpoint_after = self.checkpoint()
+        # The fresh root's scripted step opens the PR, so the same drive advances the phase to 'ci'.
+        # Identity fields must not change; phase is asserted only as the normal code -> ci progression.
+        for field in ('kind', 'number', 'url'):
+            self.assertEqual(checkpoint_after[field], checkpoint_before[field], field)
+        self.assertEqual(checkpoint_before['phase'], 'code')
+        self.assertEqual(checkpoint_after['phase'], 'ci')
+
+        rows = self.log_rows()
+        interrupts = [i for i, r in enumerate(rows) if r.get('kind') == 'interrupt' and r.get('session_id') == old_root]
+        self.assertTrue(interrupts, 'the old root was interrupted')
+        code = self.sessions('code')
+        self.assertEqual(len(code), 2, 'exactly one fresh coding root after the initial and the recovery run')
+        fresh = code[1]
+        self.assertIn('#%d' % issue, fresh['prompt'], 'the fresh root carries the same task')
+        self.assertNotEqual(fresh['session_id'], old_root)
+        self.assertLess(interrupts[-1], [i for i, r in enumerate(rows)
+                                         if r.get('kind') == 'session' and r['session_id'] == fresh['session_id']][0],
+                        'the old root is retired before the fresh root starts')
+        self.assertIn(old_root, self.world.opencode_sessions(), 'the old session is kept, never deleted')
+        self.assertFalse(self.fresh_flag().exists(), 'the flag is consumed by the retire step')
+        self.assertEqual(self.checkpoint()['number'], issue)
+
+    def test_undrained_old_root_blocks_the_fresh_root_until_it_drains(self):
+        issue = self.add_backlog('Feature F')
+        self.script_task(issue)
+
+        self.world.cycle_timeout_seconds = 4
+        self.drive('alpha', 1)  # selection
+        self.drive('alpha', 1)  # initial coding run killed
+        root = self.marker_doc()['session_id']
+        self.world.opencode_store(lambda doc: doc['sessions'][root].__setitem__('ignore_interrupts', True))
+        self.expire_retries('alpha')
+        self.drive('alpha', 1)  # recovery run killed: flag set
+        self.assertTrue(self.fresh_flag().exists())
+        self.expire_retries('alpha')
+
+        self.world.cycle_timeout_seconds = 60
+        self.drive('alpha', 1)  # retire fails: the root ignores interrupts
+        self.assertTrue(self.fresh_flag().exists(), 'flag kept while the old root is not verified inactive')
+        self.assertEqual(self.marker_doc()['session_id'], root, 'marker kept')
+        self.assertEqual(len(self.sessions('code')), 1, 'no fresh root while the old root is active')
+        self.assertEqual(self.world.opencode_sessions()[root]['active_polls'], -1)
+        retry = json.loads(self.world.worker('alpha').retries_file.read_text(encoding='utf-8'))
+        self.assertIn('OpenCode exit 75', retry[f'issue:{issue}']['reason'])
+
+        # The old root becomes drainable: the next attempt retires it and starts the fresh root.
+        self.world.opencode_store(lambda doc: doc['sessions'][root].pop('ignore_interrupts', None))
+        self.expire_retries('alpha')
+        self.drive('alpha', 1)
+        self.assertEqual(len(self.sessions('code')), 2, 'the fresh root starts once the old root drained')
+        self.assertFalse(self.fresh_flag().exists())
+
+    def test_flag_without_a_marker_or_active_root_starts_exactly_one_fresh_root(self):
+        issue = self.add_backlog('Feature G')
+        self.script_task(issue)
+
+        self.world.cycle_timeout_seconds = 4
+        self.drive('alpha', 1)  # selection
+        self.drive('alpha', 1)  # initial coding run killed; marker and checkpoint kept
+        root = self.marker_doc()['session_id']
+        self.world.set_active_polls(root, 0)
+        self.world.set_active_polls(self.world_child_id('explore'), 0)
+        self.pending_marker().unlink()
+        self.fresh_flag().write_text('recovery timeout\n', encoding='utf-8')
+        self.expire_retries('alpha')
+
+        self.world.cycle_timeout_seconds = 60
+        self.drive('alpha', 1)  # no marker to retire: the flag is consumed, one fresh root starts
+        self.assertFalse(self.fresh_flag().exists())
+        self.assertEqual(len(self.sessions('code')), 2)
+        self.assertEqual(len(self.roots('alpha issue #')), 2)
 
 
 class PreviousGuardTests(ActiveSessionBase):
