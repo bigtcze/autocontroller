@@ -564,7 +564,7 @@ def main_ci_state(repo: str, sha: str, workflow_file: str = "required.yml", *, m
                    f"?head_sha={sha}&event=push&per_page=50")
     rows = runs.get("workflow_runs")
     if not isinstance(rows, list):
-        raise ControllerError("Cannot verify required.yml on main")
+        raise ControllerError(f"Cannot verify {workflow_file} on main")
     rows = [r for r in rows if r.get("head_sha") == sha and r.get("event") == "push"]
     if not rows:
         return "failed" if missing_is_failed else "pending"
@@ -866,6 +866,11 @@ class ProjectWorker:
         val=self.retry_map()
         if key in val:
             del val[key];json_atomic(self.retries_file,val)
+
+    @property
+    def required_workflow(self) -> str:
+        """The project's required workflow file: its push run on main gates release, publish and task completion."""
+        return str(self.cfg.get("required_workflow", "required.yml"))
 
     def base_head(self) -> str:
         branch=gh_json("api",f"repos/{self.repo}/branches/{self.base_branch}")
@@ -1653,9 +1658,9 @@ class ProjectWorker:
         main = self.base_head()
         if baseline_sha == main:
             return
-        ci = main_ci_state(self.repo, main)
+        ci = main_ci_state(self.repo, main, self.required_workflow)
         if ci != "passed":
-            self.notice("release-main-ci", f"main {main[:12]} CI is {ci}; release waits for passing main CI", warning=False)
+            self.notice("release-main-ci", f"{self.required_workflow} on main {main[:12]} is {ci}; release waits for it to pass", warning=False)
             return
         facts = self.release_facts(baseline, baseline_sha, main)
         if facts is None:
@@ -1970,9 +1975,9 @@ class ProjectWorker:
     def release_qualify(self, state: dict, viewer: dict, baseline: dict | None, main: str, ai_allowed: bool):
         """Required CI, blockers and product qualification. FEATURE only; technical types go straight to publish."""
         coord = state["coordinator"]
-        ci = main_ci_state(self.repo, coord["candidate"])
+        ci = main_ci_state(self.repo, coord["candidate"], self.required_workflow)
         if ci != "passed":
-            self.notice("release-qualify-ci", f"candidate {coord['candidate'][:12]} CI is {ci}; waiting", warning=False)
+            self.notice("release-qualify-ci", f"{self.required_workflow} on candidate {coord['candidate'][:12]} is {ci}; waiting", warning=False)
             return
         try:
             blockers = self.open_blockers()
@@ -2181,9 +2186,9 @@ class ProjectWorker:
 
     def main_ci_state_or_wait(self, sha: str) -> str:
         """Main CI for the candidate. Pending or failed is a wait, never a publish."""
-        ci = main_ci_state(self.repo, sha)
+        ci = main_ci_state(self.repo, sha, self.required_workflow)
         if ci != "passed":
-            self.notice("release-publish-ci", f"candidate {sha[:12]} CI is {ci}; publish waits", warning=False)
+            self.notice("release-publish-ci", f"{self.required_workflow} on candidate {sha[:12]} is {ci}; publish waits", warning=False)
         return ci
 
     def release_verify(self, state: dict, viewer: dict, baseline: dict | None, main: str, ai_allowed: bool):
@@ -3305,12 +3310,12 @@ class ProjectWorker:
                 if checkpoint.get("bootstrap_main_sha")!=sha:
                     checkpoint.update(bootstrap_main_sha=sha,bootstrap_main_since=time.time())
                     self.save_checkpoint(checkpoint)
-                ci=main_ci_state(self.repo,sha,self.cfg.get("required_workflow","required.yml"),
+                ci=main_ci_state(self.repo,sha,self.required_workflow,
                                  missing_is_failed=time.time()-float(checkpoint["bootstrap_main_since"])>=1200)
             else:
-                ci=main_ci_state(self.repo,sha,self.cfg.get("required_workflow","required.yml"))
+                ci=main_ci_state(self.repo,sha,self.required_workflow)
             if ci=="pending":
-                self.notice(f"main-ci:{key}",f"waiting for green required.yml on merged main commit {sha[:12]}",warning=False)
+                self.notice(f"main-ci:{key}",f"waiting for green {self.required_workflow} on merged main commit {sha[:12]}",warning=False)
                 return
             if ci=="failed":
                 # Keep task ownership; do not mark Done or choose another task.

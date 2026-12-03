@@ -164,6 +164,23 @@ class Regressions(unittest.TestCase):
         child.wait(timeout=4)
         self.assertFalse(self.w.group_alive(child.pid))
 
+    def test_postmerge_gate_uses_the_configured_workflow_and_names_it(self):
+        self.w.cfg['required_workflow']='ci.yml'
+        pr=renovate_pr(8,state='closed',merged_at='2026-11-24T10:00:00Z',merge_commit_sha='b'*40)
+        m.json_atomic(self.w.cycle_state,{'kind':'renovate','number':8,'url':'https://github.com/own/repo/pull/8',
+                                          'phase':'postmerge','pr_number':8,'merge_commit':'b'*40,'reviewed_sha':'a'*40})
+        with patch.object(self.w,'related_pr',return_value=pr),patch.object(m,'main_ci_state',return_value='pending') as ci, \
+             patch.object(self.w.project,'set_status') as status:
+            self.w._cycle('renovate',8,'https://github.com/own/repo/pull/8',None)
+        ci.assert_called_with('own/repo','b'*40,'ci.yml')
+        status.assert_not_called()
+        self.assertIn('ci.yml on merged main commit',m.json_read(self.w.notices_file)['main-ci:renovate:8']['message'])
+
+    def test_main_ci_state_error_names_the_workflow_it_could_not_read(self):
+        with patch.object(m,'gh_json',return_value={'total_count':0}):
+            with self.assertRaisesRegex(m.ControllerError,'Cannot verify ci.yml on main'):
+                m.main_ci_state('own/repo','a'*40,'ci.yml')
+
     def test_controller_state_is_outside_checkout(self):
         self.assertNotIn(self.repo,self.w.pdir.parents)
 
