@@ -61,12 +61,11 @@ These are local runs. The scheduled workflow has run on GitHub (see Status above
 
 ## Release and lifecycle paths
 
-Stable release v1.0.0 is evidence that the release path has run on GitHub. It was published on 2026-12-03 at https://github.com/bigtcze/autocontroller/releases/tag/v1.0.0 by `release.yml` run 47047017628 (qualify, candidate, artifacts and publish all succeeded) for commit a4a44aa. The `required` push run (47017859531) and `vm-lifecycle.yml` run (47017859391) succeeded on that commit. GitHub reports a sha256 digest for each uploaded asset (`autocontroller-v1.0.0.tar.gz` and `SHA256SUMS`).
+Stable release v1.0.0 is evidence that the release path has run on GitHub. It was published on 2026-12-03 at https://github.com/bigtcze/autocontroller/releases/tag/v1.0.0 by `release.yml` run 47047017628 (qualify, candidate, artifacts and publish all succeeded) for commit a4a44aa. The `required` push run (47017859531) and `vm-lifecycle.yml` run (47017859391) succeeded on that commit. GitHub reports a sha256 digest for each uploaded asset (`autocontroller-v1.0.0.tar.gz` and `SHA256SUMS`). This reflects the release workflow at that commit; later changes to the publish path, such as the notes-content rules from #81, are verified offline until a release runs them on GitHub. Renovate digest updates have landed through this repository (for example #68, #69, #78 and #79).
 
 Remaining gaps on these paths:
 
 - Managed `update` and `rollback` between two real published releases have not been run. They have run only against the simulated GitHub API and fake `systemctl`.
-- Container image digests are pinned in `regression.yml` and `release.yml`; Renovate digest updates have landed through this repository (for example #68, #69, #78 and #79).
 
 Release-specific qualification status is tracked in the GitHub release Issues; the requirements are in `.agents/RELEASE_QUALITY.md`. No per-version evidence file is kept in the repository.
 
@@ -96,5 +95,5 @@ Operational guidance for the items above, such as the `PATH` location of the CLI
 - Existing issues are imported once; future issues must be real Issues that a maintainer adds to the Project. Issues are never enrolled automatically (by design). The controller never updates itself by design; `update` and `rollback` are user-invoked. `remove`, `uninstall` and `memory inspect` exist as offline-tested commands, but none has run against a live installation. OS certification is not done.
 - Installed git/gh/mise binaries are reused; Engram updates automatically per boot. OS package updates follow APT. `--install-only` preserves runtime configuration.
 - Onboarding currently assumes repository-owner Project creation rights. It refuses closed/ambiguous bootstrap or Project records. If interrupted with an unexpected dirty checkout, it stops for inspection rather than resetting or discarding user work.
-- New releases use the standard default cadence and empty asset allowlist; exact required artifact names must be established for products that publish assets before their first release.
+- New releases use the standard default cadence and empty asset allowlist; exact required artifact names must be established for products that publish assets before public release qualification.
 - The installer does not check the CPU architecture. amd64 support is documented and tested, but not enforced by install code.

@@ -21,7 +21,7 @@ The controller does not install, modify or upgrade OpenCode or Oh My OpenCode Sl
 
 ## Install from a published release (recommended)
 
-Stable releases are published on the [Releases page](https://github.com/bigtcze/autocontroller/releases). Each one has `autocontroller-<tag>.tar.gz` and `SHA256SUMS`. These commands always fetch the latest stable release and need `curl` beforehand:
+Stable releases are published on the [Releases page](https://github.com/bigtcze/autocontroller/releases/latest). Each one has `autocontroller-<tag>.tar.gz` and `SHA256SUMS`. These commands always fetch the latest stable release and need `curl` beforehand:
 
 ```sh
 base=https://github.com/bigtcze/autocontroller/releases/latest/download

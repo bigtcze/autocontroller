@@ -42,14 +42,13 @@ This file is the release contract. The implemented flow is described in
 - Deterministic fixtures and simulations never substitute for real product
   qualification. Real GitHub and AI live behaviour is not a release gate.
 - Release-specific scope, checklists and readiness status are tracked in GitHub
-  Issues, not in this file. Evidence for published releases is in
-  [docs/VALIDATION.md](../docs/VALIDATION.md).
+  Issues, not in this file. Historical release-path evidence and known limitations
+  are in [docs/VALIDATION.md](../docs/VALIDATION.md).
 - An ordinary engineering Issue authorizes engineering work only. It does not
   authorize a release, release scheduling or version selection. The controller
   generates the release coordinator Issue and the approval request; a feature
   release's approval is the owner's exact tag and SHA comment from the
-  controller's account. Both are separate from engineering Issues. Coding agents
-  never create tags or releases.
+  controller's account. Both are separate from engineering Issues.
 
 ## Implementation
 

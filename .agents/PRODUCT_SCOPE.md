@@ -32,11 +32,11 @@ Status: stable releases are published on GitHub (see the Releases page). Develop
   and `SHA256SUMS` built from a git commit; the tag commit is qualified (green push
   CI, no open `release-blocker` Issues, product qualification for feature releases), built in the
   four supported containers, and published only after asset digest verification.
-- **Lifecycle CLI** (`lifecycle.py`; `update`/`rollback` between published
-  releases not yet exercised, see below): `update` and `rollback` (verified
-  release, drain, one kept previous release, health check, automatic rollback),
-  `remove`, `uninstall`, `status`, `doctor`, `memory inspect`, and the refusal
-  inside agent sessions.
+- **Lifecycle CLI** (`lifecycle.py`; offline-tested; `update`/`rollback` between
+  published releases not yet exercised, see below): `update` and `rollback`
+  (verified release, drain, one kept previous release, health check, automatic
+  rollback), `remove`, `uninstall`, `status`, `doctor`, `memory inspect`, and the
+  refusal inside agent sessions.
 
 ## Non-goals
 
