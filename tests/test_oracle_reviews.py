@@ -1,6 +1,8 @@
 """Read-only `--oracle-reviews` evidence listing in the safe wrapper (stubbed OpenCode API, no network)."""
 import importlib.util
 import os
+import shutil
+import subprocess
 import tempfile
 import unittest
 import urllib.parse
@@ -10,6 +12,7 @@ from unittest.mock import patch
 WRAPPER = Path(__file__).resolve().parents[1] / 'opencode-project-safe.py'
 PROJECT = 'demo'
 ROOT_TITLE = 'demo kind #5 [guard:1-2]'
+HEAD_TREE = 'a' * 40
 
 
 def load_wrapper(tmp):
@@ -83,10 +86,10 @@ class OracleReviewsTests(unittest.TestCase):
         self.tmp = tmp.name
         self.mod = load_wrapper(self.tmp)
 
-    def run_listing(self, api):
+    def run_listing(self, api, head_tree=HEAD_TREE):
         with patch.object(self.mod, 'opencode_api', side_effect=api), \
                 patch.object(self.mod, 'verify_v2_service', return_value=None):
-            return self.mod.oracle_reviews('kind', 5)
+            return self.mod.oracle_reviews('kind', 5, head_tree)
 
     def base_sessions(self, **extra):
         sessions = {'ses_root': root('ses_root', directory=self.tmp)}
@@ -251,11 +254,153 @@ class OracleReviewsTests(unittest.TestCase):
         import sys
         env = {**os.environ, 'AUTONOMY_PROJECT_ROOT': self.tmp, 'AUTONOMY_PROJECT_NAME': PROJECT,
                'AUTONOMY_PENDING_MARKER': self.tmp + '/pending.json', 'AUTONOMY_OPENCODE': '/bin/false'}
-        proc = subprocess.run([sys.executable, str(WRAPPER), '--oracle-reviews', 'kind', '5'],
+        proc = subprocess.run([sys.executable, str(WRAPPER), '--oracle-reviews', 'kind', '5', HEAD_TREE],
                               env=env, cwd=self.tmp, text=True, capture_output=True, timeout=30)
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn('ORACLE REVIEWS UNAVAILABLE', proc.stderr)
         self.assertEqual(proc.stdout, '')
+
+
+def git(*args, cwd=None, env=None):
+    return subprocess.run(['git', *args], cwd=cwd, env=env, check=True, capture_output=True, text=True,
+                          timeout=60).stdout.strip()
+
+
+class SnapshotTreeClassificationTests(unittest.TestCase):
+    """Real temporary Git repos: a checkout (ROOT) and an OpenCode-style snapshot store whose core.worktree is ROOT."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name)
+        self.root = base / 'checkout'
+        self.root.mkdir()
+        self.data_home = base / 'xdg'
+        self.store = self.data_home / 'opencode' / 'snapshot' / 'proj_1' / 'subdir'
+        self.store.mkdir(parents=True)
+        self.env = {**os.environ, 'GIT_CONFIG_NOSYSTEM': '1', 'HOME': str(base),
+                    'GIT_AUTHOR_NAME': 't', 'GIT_AUTHOR_EMAIL': 't@example.invalid',
+                    'GIT_COMMITTER_NAME': 't', 'GIT_COMMITTER_EMAIL': 't@example.invalid'}
+        git('init', '-q', cwd=self.root, env=self.env)
+        (self.root / '.gitignore').write_text('.agent/\n')
+        (self.root / 'app.py').write_text('print(1)\n')
+        git('add', '.gitignore', 'app.py', cwd=self.root, env=self.env)
+        git('commit', '-q', '-m', 'base', cwd=self.root, env=self.env)
+        self.head_tree = git('rev-parse', 'HEAD^{tree}', cwd=self.root, env=self.env)
+        self.head_commit = git('rev-parse', 'HEAD', cwd=self.root, env=self.env)
+        git('init', '-q', '--bare', str(self.store), env=self.env)
+        git('--git-dir', str(self.store), 'config', 'core.worktree', str(self.root), env=self.env)
+        self.patch = patch.dict(os.environ, {'XDG_DATA_HOME': str(self.data_home)})
+        self.patch.start()
+        self.addCleanup(self.patch.stop)
+        self.mod = load_wrapper(str(self.root))
+        self.mod.ROOT = self.root.resolve()
+
+    def snapshot(self, extra=None, change=None, remove=(), gitlink=None, chmod=None):
+        """Snapshot tree of the checkout's files (plus extras), built from the store only; ROOT is never written."""
+        work = Path(tempfile.mkdtemp(dir=self.data_home))
+        self.addCleanup(shutil.rmtree, work, True)
+        shutil.copytree(self.root, work / 'tree', ignore=shutil.ignore_patterns('.git'))
+        for name in remove:
+            (work / 'tree' / name).unlink()
+        for name, text in (extra or {}).items():
+            (work / 'tree' / name).parent.mkdir(parents=True, exist_ok=True)
+            (work / 'tree' / name).write_text(text)
+        for name, text in (change or {}).items():
+            (work / 'tree' / name).write_text(text)
+        for name, mode in (chmod or {}).items():
+            (work / 'tree' / name).chmod(mode)
+        env = {**self.env, 'GIT_DIR': str(self.store), 'GIT_WORK_TREE': str(work / 'tree')}
+        subprocess.run(['git', 'add', '-A', '-f'], env=env, check=True, capture_output=True, timeout=60)
+        if gitlink:
+            subprocess.run(['git', 'update-index', '--add', '--cacheinfo', f'160000,{gitlink},sub'],
+                           env=env, check=True, capture_output=True, timeout=60)
+        return subprocess.run(['git', 'write-tree'], env=env, check=True, capture_output=True,
+                              text=True, timeout=60).stdout.strip()
+
+    def classify(self, tree):
+        return self.mod._compare_tree('proj_1', tree, self.head_tree)
+
+    def test_extra_git_ignored_files_are_equivalent(self):
+        # Reproduces the live case: OpenCode snapshot holds files under the ignored `.agent/`.
+        tree = self.snapshot(extra={'.agent/notes.md': 'x', '.agent/sub/a.json': '{}'})
+        self.assertNotEqual(tree, self.head_tree)
+        self.assertEqual(self.classify(tree)[0], 'equivalent')
+
+    def test_changed_tracked_blob_is_different(self):
+        tree = self.snapshot(change={'app.py': 'print(2)\n'})
+        result, reason = self.classify(tree)
+        self.assertEqual(result, 'different')
+        self.assertIn('app.py', reason)
+
+    def test_mode_only_change_of_a_tracked_file_is_different(self):
+        # Same content, different mode: only the mode comparison can catch this.
+        tree = self.snapshot(chmod={'app.py': 0o755})
+        result, reason = self.classify(tree)
+        self.assertEqual(result, 'different')
+        self.assertIn('app.py', reason)
+
+    def test_non_ignored_addition_is_different(self):
+        tree = self.snapshot(extra={'new.py': 'x'})
+        result, reason = self.classify(tree)
+        self.assertEqual(result, 'different')
+        self.assertIn('new.py', reason)
+
+    def test_missing_snapshot_store_is_unverifiable(self):
+        tree = self.snapshot(extra={'.agent/n.md': 'x'})
+        self.mod.ROOT = Path(self.data_home).resolve()  # no store has this worktree
+        self.assertEqual(self.classify(tree)[0], 'unverifiable')
+
+    def test_wrong_worktree_store_is_unverifiable(self):
+        tree = self.snapshot(extra={'.agent/n.md': 'x'})
+        git('--git-dir', str(self.store), 'config', 'core.worktree', str(self.data_home), env=self.env)
+        self.assertEqual(self.classify(tree)[0], 'unverifiable')
+
+    def test_pathspec_magic_names_are_literal_and_not_ignored(self):
+        # As a pathspec, `:(top)` would match the `.agent/` rule; literally it is a directory named `:(top).agent`.
+        tree = self.snapshot(extra={':(top).agent/x.py': 'x'})
+        result, reason = self.classify(tree)
+        self.assertEqual(result, 'different')
+        self.assertIn(':(top).agent/x.py', reason)
+
+    def test_path_excluded_only_by_checkout_info_exclude_is_different(self):
+        (self.root / '.git' / 'info').mkdir(exist_ok=True)
+        (self.root / '.git' / 'info' / 'exclude').write_text('local.txt\n')
+        tree = self.snapshot(extra={'local.txt': 'x'})
+        result, reason = self.classify(tree)
+        self.assertEqual(result, 'different')
+        self.assertIn('local.txt', reason)
+
+    def test_git_timeout_is_infrastructure_failure_not_evidence(self):
+        tree = self.snapshot(extra={'.agent/n.md': 'x'})
+        with patch.object(self.mod.subprocess, 'run', side_effect=subprocess.TimeoutExpired('git', 60)):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                self.classify(tree)
+
+    def test_missing_tracked_path_is_different_even_with_an_ignored_extra(self):
+        tree = self.snapshot(extra={'.agent/n.md': 'x'}, remove=['app.py'])
+        result, reason = self.classify(tree)
+        self.assertEqual(result, 'different')
+        self.assertIn('app.py', reason)
+
+    def test_non_blob_entry_in_snapshot_is_unverifiable(self):
+        tree = self.snapshot(gitlink=self.head_commit)
+        self.assertEqual(self.classify(tree)[0], 'unverifiable')
+
+    def test_oracle_listing_carries_tree_checks_with_child_project_id(self):
+        tree = self.snapshot(extra={'.agent/n.md': 'x'})
+        sessions = {'ses_root': root('ses_root', directory=str(self.root))}
+        sessions['ses_o'] = dict(child('ses_o'), projectID='proj_1', location={'directory': str(self.root)})
+        api = FakeApi(str(self.root), sessions,
+                      messages={'ses_o': [{'data': [assistant(tree, tree)]}]},
+                      pages={'parentID=null': [{'data': [root('ses_root', directory=str(self.root))],
+                                                'cursor': {'next': None}}],
+                             'parentID=ses_root': [{'data': [sessions['ses_o']], 'cursor': {'next': None}}]})
+        with patch.object(self.mod, 'opencode_api', side_effect=api), \
+                patch.object(self.mod, 'verify_v2_service', return_value=None):
+            cand = self.mod.oracle_reviews('kind', 5, self.head_tree)['candidates'][0]
+        self.assertEqual(cand['tree_checks'][tree]['result'], 'equivalent')
+        self.assertNotIn(self.head_tree, cand['tree_checks'])
 
 
 if __name__ == '__main__':
