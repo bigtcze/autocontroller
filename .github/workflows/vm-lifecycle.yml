@@ -1,11 +1,18 @@
-# Scheduled and manual disposable-VM lifecycle suite (systemd, lingering, reboot, Engram
-# recovery). Runs vmtest/ against pinned official cloud images inside QEMU guests.
+# Disposable-VM lifecycle suite (systemd, lingering, reboot, Engram recovery). Runs vmtest/
+# against pinned official cloud images inside QEMU guests.
 #
-# Not a required check: it is not referenced from required.yml or regression.yml and
-# never runs on pull requests or pushes. It holds no secrets and needs only read access.
+# Push runs only for main (each pushed main head commit, including each release candidate,
+# gets its own run on its exact SHA, unless the push skips CI). Also runs on a weekly
+# schedule and on manual dispatch, which may target any ref. Never on pull requests or tag
+# pushes.
+#
+# Not a required check: it is not referenced from required.yml or regression.yml. It holds no
+# secrets and needs only read access.
 # Results from this workflow are only as good as the last green run; see docs/VM_TESTING.md.
 name: vm-lifecycle
 on:
+  push:
+    branches: [main]
   schedule:
     - cron: '17 3 * * 1'   # weekly, Monday 03:17 UTC
   workflow_dispatch:
@@ -18,8 +25,11 @@ on:
 permissions:
   contents: read
 # Never cancel a running VM suite: a cancelled guest run leaves no conclusive evidence.
+# Runs are keyed per commit, so a newer main push never drops the pending run of an older
+# commit: each release candidate keeps its own exact-SHA run. Runs on the same commit
+# still never cancel each other.
 concurrency:
-  group: vm-lifecycle-${{ github.ref }}
+  group: vm-lifecycle-${{ github.ref }}-${{ github.sha }}
   cancel-in-progress: false
 jobs:
   # The `matrix` context is not available in job-level `if:`, so the single-distro input is

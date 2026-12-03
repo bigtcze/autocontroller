@@ -13,6 +13,7 @@ import tomllib
 import unittest
 
 import bootstrap_policy
+import release_policy
 
 ROOT = Path(__file__).resolve().parents[1]
 SKIP_DIRS = {'.git', '__pycache__', '.pytest_cache'}
@@ -342,14 +343,29 @@ class RepositoryContractTests(unittest.TestCase):
         self.assertTrue(any('${{' in b for b in bodies))
         self.assertEqual(sum('${{' in b for b in bodies), 1)
 
-    def test_vm_lifecycle_triggers_are_schedule_and_manual_only(self):
+    def test_vm_lifecycle_triggers_are_main_push_schedule_and_manual_only(self):
         text = workflow_text('vm-lifecycle.yml')
         triggers = text.split('permissions:', 1)[0].split('on:', 1)[1]
         self.assertIn('schedule:', triggers)
         self.assertIn('workflow_dispatch:', triggers)
-        for trigger in ('pull_request', 'push:', 'pull_request_target', 'workflow_call', 'release'):
+        # push runs only on main: exactly one branch filter, no tags, paths or branches-ignore.
+        push = re.search(r'(?m)^  push:\n((?:    .*\n|\n)*?)(?=^  \S|\Z)', triggers)
+        self.assertIsNotNone(push, 'vm-lifecycle.yml has no push: trigger')
+        self.assertRegex(push.group(1), r'(?m)^    branches: \[main\]$')
+        for key in ('tags', 'paths', 'branches-ignore'):
+            with self.subTest(key=key):
+                self.assertNotRegex(push.group(1), rf'(?m)^\s*{key}:')
+        for trigger in ('pull_request', 'pull_request_target', 'workflow_call', 'release'):
             with self.subTest(trigger=trigger):
                 self.assertNotIn(trigger, triggers)
+
+    def test_vm_lifecycle_concurrency_is_keyed_per_commit_and_never_cancels(self):
+        # A newer main push must not drop the pending run of an older commit (each candidate needs its own run).
+        text = workflow_text('vm-lifecycle.yml')
+        group = re.search(r'(?m)^concurrency:\n  group: (.+)$', text)
+        self.assertIsNotNone(group, 'vm-lifecycle.yml has no top-level concurrency group')
+        self.assertIn('${{ github.sha }}', group.group(1))
+        self.assertRegex(text, r'(?m)^  cancel-in-progress: false$')
 
     def test_every_job_has_a_timeout_within_the_vm_limit(self):
         # Reusable-workflow callers have no timeout of their own; their called jobs carry one.
@@ -375,6 +391,19 @@ class RepositoryContractTests(unittest.TestCase):
         plan_scripts = [body for body in run_bodies(job_block(text, 'plan') or '')]
         listed = re.findall(r'"((?:debian|ubuntu)-[0-9.]+)"', '\n'.join(plan_scripts))
         self.assertEqual(sorted(set(listed)), ['debian-12', 'debian-13', 'ubuntu-24.04', 'ubuntu-26.04'])
+
+    def test_vm_lifecycle_plan_defaults_absent_distro_input_to_all(self):
+        # Push and schedule runs have no inputs.distro; the plan job must map that to the full matrix.
+        block = job_block(workflow_text('vm-lifecycle.yml'), 'plan')
+        self.assertIn("DISTRO: ${{ inputs.distro || 'all' }}", block)
+
+    def test_vm_lifecycle_jobs_match_release_policy_contract(self):
+        text = workflow_text('vm-lifecycle.yml')
+        self.assertIn('    name: vm (${{ matrix.distro }})', job_block(text, 'vm'))
+        listed = re.findall(r'"((?:debian|ubuntu)-[0-9.]+)"', '\n'.join(run_bodies(job_block(text, 'plan') or '')))
+        self.assertEqual({f'vm ({d})' for d in set(listed)}, set(release_policy.VM_JOBS))
+        self.assertEqual(len(release_policy.VM_JOBS), len(set(release_policy.VM_JOBS)))
+        self.assertTrue((WORKFLOWS / release_policy.VM_LIFECYCLE_WORKFLOW).is_file())
 
     def test_vm_lifecycle_run_step_passes_matrix_and_paths_through_env(self):
         block = job_block(workflow_text('vm-lifecycle.yml'), 'vm')

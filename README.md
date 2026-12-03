@@ -119,7 +119,7 @@ Use a dedicated VM or account and trusted repositories only. Agents execute appl
 
 ## Status and validation
 
-No public release exists. Automated evidence is the offline regression suite on every PR, the compatibility smoke in Debian and Ubuntu containers, and a scheduled or manual four-distro VM lifecycle suite. Release gates are in [docs/VALIDATION.md](docs/VALIDATION.md). Live GitHub, OpenCode, provider and Renovate App behaviour is not verified by automated checks, and live acceptance is not a release gate.
+No public release exists. Automated evidence is the offline regression suite on every PR, the compatibility smoke in Debian and Ubuntu containers, and a four-distro VM lifecycle suite that runs on every push to main, on a schedule and on manual dispatch. Release gates are in [docs/VALIDATION.md](docs/VALIDATION.md). Live GitHub, OpenCode, provider and Renovate App behaviour is not verified by automated checks, and live acceptance is not a release gate.
 
 ## License
 

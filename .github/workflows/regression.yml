@@ -9,8 +9,9 @@
 #
 # Clean distribution containers prove OS/Python compatibility only. They do NOT
 # prove systemd, lingering, APT installation of the controller or reboot survival.
-# Those are release-gated through the scheduled VM lifecycle evidence (a successful
-# VM-suite run on the exact candidate, see .agents/RELEASE_QUALITY.md).
+# Those are release-gated through the VM lifecycle workflow evidence (a successful
+# run of the VM lifecycle workflow on the exact candidate: push to main, schedule or
+# dispatch; see .agents/RELEASE_QUALITY.md).
 # Live GitHub and OpenCode behaviour is not verified and is not a release gate
 # (see docs/VALIDATION.md).
 name: regression
