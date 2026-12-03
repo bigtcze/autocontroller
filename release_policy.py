@@ -676,6 +676,39 @@ def release_notes(tag: str, previous_tag: str | None, prs: list[dict], repo: str
     return '\n'.join(lines)
 
 
+def notes_content(text: Any) -> list[str]:
+    """Meaningful lines of release notes text: stripped, non-empty lines that are not Markdown headings,
+    not a bare version title (`Release v1.2.3`, `v1.2.3`) and not a changelog/compare link line.
+
+    Empty means the notes are missing or placeholder text and must not be published (fail closed).
+    Generic on purpose: no bullet or heading format is required.
+    """
+    content = []
+    for raw in str(text or '').replace('\r\n', '\n').split('\n'):
+        line = raw.strip()
+        if not line or line.startswith('#'):
+            continue
+        if re.fullmatch(r'(?:release\s+)?v?\d+(?:\.\d+)*(?:[-+][0-9A-Za-z.+-]*)?', line, re.IGNORECASE):
+            continue
+        if re.match(r'full changelog:', line, re.IGNORECASE) or re.fullmatch(r'https?://\S+/compare/\S+', line):
+            continue
+        content.append(line)
+    return content
+
+
+def normalize_notes_text(text: Any) -> str:
+    """One comparable string for a notes line or a whole body: CRLF folded, a leading `- `/`* ` list marker
+    dropped, whitespace collapsed, so a product's bullet style never matters when a body is verified."""
+    lines = []
+    for raw in str(text or '').replace('\r\n', '\n').split('\n'):
+        line = raw.strip()
+        if line[:2] in ('- ', '* '):
+            line = line[2:].strip()
+        if line:
+            lines.append(' '.join(line.split()))
+    return '\n'.join(lines)
+
+
 def qualify_release(repo: str, tag: str, sha: str, *, previous_tag: str | None, on_main: bool,
                     gh_json: Callable, pages: Callable,
                     qualification: tuple[str, tuple[str, ...]] | None = None) -> list[str]:

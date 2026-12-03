@@ -157,6 +157,11 @@ class CoordinatorHarness(unittest.TestCase):
     def mutations_to(self, fragment: str) -> list[list[str]]:
         return [m['argv'] for m in self.store.mutations() if any(fragment in a for a in m['argv'])]
 
+    def publish_release(self, tag: str, *, assets=(), days_ago: float = 0, body: str | None = None):
+        """The native workflow's release: its body carries the coordinator's persisted notes unless a test says otherwise."""
+        notes = self.coord().get('notes', '') if body is None else body
+        self.store.set_release(REPO, tag, assets=assets, days_ago=days_ago, body=notes)
+
 
 def _sha(*parts: str) -> str:
     return eg._sha(*parts)
@@ -216,7 +221,7 @@ class FirstReleaseScenario(CoordinatorHarness):
         self.run_release()                      # publish pushes the annotated tag
         self.assertEqual(self.tag_commit('v1.3.0'), MAIN_A)
         # The native release workflow, not the controller, publishes the GitHub release for the tag.
-        self.store.set_release(REPO, 'v1.3.0', days_ago=0)
+        self.publish_release('v1.3.0', days_ago=0)
         self.run_release()                      # verify: release visible, coordinator closed
         self.run_release()                      # verify again must not push a second time
         self.assertEqual(len(self.mutations_to('refs')), 1, 'tag ref must be created exactly once')
@@ -744,7 +749,7 @@ class NoPriorReleaseScenario(CoordinatorHarness):
         self.assertEqual(self.tag_commit('v1.0.0'), MAIN_A)
         self.assertEqual(len(self.mutations_to('refs')), 1, 'the first tag is pushed exactly once')
         number = self.coord()['number']
-        self.store.set_release(REPO, 'v1.0.0', days_ago=0)   # the native workflow publishes the release
+        self.publish_release('v1.0.0', days_ago=0)   # the native workflow publishes the release
         self.run_release()                       # verify
         self.assertEqual(self.store.issue(REPO, number)['state'], 'closed')
         self.assertEqual(self.state(), {'decision': None})
@@ -1948,7 +1953,7 @@ class PublishIdempotency(CoordinatorHarness):
         self._to_publish()
         number = self.coord()['number']
         self.store._txn(lambda d: d['repos'][REPO]['tags'].__setitem__('v1.3.0', MAIN_A))
-        self.store.set_release(REPO, 'v1.3.0', days_ago=0)
+        self.publish_release('v1.3.0', days_ago=0)
         self.set_main(MAIN_B)                    # main moved after the candidate was tagged
         self.green_run(MAIN_B)
         ai_before = self.ai_count()
@@ -1971,7 +1976,7 @@ class PublishIdempotency(CoordinatorHarness):
         self.assertEqual(self.coord()['tag'], 'v1.2.5')
         number = self.coord()['number']
         self.store._txn(lambda d: d['repos'][REPO]['tags'].__setitem__('v1.2.5', MAIN_A))
-        self.store.set_release(REPO, 'v1.2.5', days_ago=0)
+        self.publish_release('v1.2.5', days_ago=0)
         self.set_main(MAIN_B)
         self.green_run(MAIN_B)
         ai_before = self.ai_count()
@@ -2330,13 +2335,13 @@ class ReleaseVerifyAndBlockerLabelScenario(CoordinatorHarness):
         self._feature_to_publish()
         number = self.coord()['number']
         self._push_tag()
-        self.store.set_release(REPO, 'v1.3.0', assets=[], days_ago=0)  # published, but the asset is missing
+        self.publish_release('v1.3.0', assets=[], days_ago=0)  # published, but the asset is missing
         self.run_release()
         self.assertEqual(self.coord().get('phase'), 'verify', 'no completion while a required asset is missing')
         self.assertEqual(self.store.issue(REPO, number)['state'], 'open')
         notices = json.loads(self.worker.notices_file.read_text(encoding='utf-8'))
         self.assertIn('app.tar.gz', notices['release-assets:v1.3.0']['message'])
-        self.store.set_release(REPO, 'v1.3.0', assets=['app.tar.gz'], days_ago=0)  # the asset appears
+        self.publish_release('v1.3.0', assets=['app.tar.gz'], days_ago=0)  # the asset appears
         self.run_release()
         self.assertEqual(self.state(), {'decision': None}, 'verification completes once the asset is present')
         self.assertEqual(self.store.issue(REPO, number)['state'], 'closed')
@@ -2345,10 +2350,10 @@ class ReleaseVerifyAndBlockerLabelScenario(CoordinatorHarness):
         self.worker.release_cfg['required_assets'] = ['autocontroller-{tag}.tar.gz', 'SHA256SUMS']
         self._feature_to_publish()
         self._push_tag()
-        self.store.set_release(REPO, 'v1.3.0', assets=['SHA256SUMS'], days_ago=0)  # the archive is still missing
+        self.publish_release('v1.3.0', assets=['SHA256SUMS'], days_ago=0)  # the archive is still missing
         self.run_release()
         self.assertEqual(self.coord().get('phase'), 'verify', 'the per-tag archive is still expected')
-        self.store.set_release(REPO, 'v1.3.0', assets=['autocontroller-v1.3.0.tar.gz', 'SHA256SUMS'], days_ago=0)
+        self.publish_release('v1.3.0', assets=['autocontroller-v1.3.0.tar.gz', 'SHA256SUMS'], days_ago=0)
         self.run_release()
         self.assertEqual(self.state(), {'decision': None}, 'the substituted per-tag asset completes verification')
 
@@ -2391,7 +2396,7 @@ class ReleaseVerifyAndBlockerLabelScenario(CoordinatorHarness):
         self._feature_to_publish()
         number = self.coord()['number']
         self._push_tag()
-        self.store.set_release(REPO, 'v1.3.0', assets=[], days_ago=0)  # published; nothing is required
+        self.publish_release('v1.3.0', assets=[], days_ago=0)  # published; nothing is required
         unrelated = self.store.add_issue(REPO, title='unrelated', body='', project=f'{OWNER}/7', status='In Progress')
         ai_before = self.ai_count()
         self.worker.one_iteration()
@@ -2409,7 +2414,7 @@ class ReleaseVerifyAndBlockerLabelScenario(CoordinatorHarness):
         number = self.coord()['number']
         self._push_tag()
         self.store.set_tag(REPO, 'v1.3.0', MAIN_B)              # the tag now points at another commit
-        self.store.set_release(REPO, 'v1.3.0', assets=[], days_ago=0)
+        self.publish_release('v1.3.0', assets=[], days_ago=0)
         eligible = self.store.add_issue(REPO, title='next feature', body='', project=f'{OWNER}/7', status='Backlog')
         selections = []
 
@@ -2764,3 +2769,120 @@ class RequiredWorkflowGates(CoordinatorHarness):
         self.assertEqual(self.coord()['phase'], 'publish')
         notices = ctl.json_read(self.worker.notices_file, {})
         self.assertIn('ci.yml on candidate', notices['release-publish-ci']['message'])
+
+
+class ReleaseNotesContentScenario(CoordinatorHarness):
+    """Notes must carry meaningful content: no placeholder is persisted, published or verified as complete."""
+
+    def test_prepare_with_commits_but_no_merged_pr_waits_with_no_notes_and_no_tag(self):
+        self.set_baseline()
+        self.set_main(MAIN_A)
+        self.green_run(MAIN_A)
+        self.attribute_main(OLD, MAIN_A, [])          # a direct commit: ahead of the baseline, no PR
+        self.ai_replies.extend(['FEATURE', 'v1.3.0'])
+        self.run_release()                            # decision + version, then prepare must wait
+        self.assertEqual(self.coord()['phase'], 'prepare', 'no notes means no progress past prepare')
+        self.run_release()                            # a later pass with the same scope waits again, with no AI call
+        self.assertEqual(self.ai_count(), 2, 'the persisted version is reused; no second proposal')
+        self.assertEqual(self.coord()['phase'], 'prepare', 'no notes means no progress past prepare')
+        self.assertNotIn('notes', self.coord(), 'no placeholder notes are persisted')
+        number = self.coord()['number']
+        self.assertEqual([a for a in self.mutations_to('issues/%d' % number) if 'PATCH' in a], [],
+                         'the coordinator body is not written with placeholder notes')
+        self.assertIsNone(self.store.tag(REPO, 'v1.3.0'), 'no tag is ever pushed')
+        self.assertEqual(self.mutations_to('refs'), [])
+        notices = ctl.json_read(self.worker.notices_file, {})
+        self.assertIn('no merged PR is attributed', notices['release-notes:%d' % self.coord()['number']]['message'])
+
+    def test_legacy_placeholder_notes_in_publish_push_no_tag_and_return_to_prepare(self):
+        self.set_baseline()
+        self.set_main(MAIN_A)
+        self.green_run(MAIN_A)
+        self.merged_pr(title='feat: thing', renovate=False)
+        self.ai_replies.extend(['FEATURE', 'v1.3.0'])
+        self.run_release()
+        self.run_release()
+        self.run_release()
+        self.approve(self.coord()['number'], 'v1.3.0', MAIN_A)
+        self.run_release()
+        self.assertEqual(self.coord()['phase'], 'publish')
+        number = self.coord()['number']
+        state = self.state()
+        state['coordinator']['notes'] = '# v1.3.0'     # placeholder persisted by an earlier release
+        self.worker.save_release_state(state)
+        self.run_release()
+        self.assertIsNone(self.store.tag(REPO, 'v1.3.0'), 'a placeholder never reaches the tag push')
+        self.assertEqual(self.mutations_to('refs'), [])
+        self.assertEqual(self.coord()['phase'], 'prepare', 'the notes are regenerated in prepare')
+        self.assertEqual(self.store.issue(REPO, number)['state'], 'open')
+
+
+class PublishedBodyVerification(CoordinatorHarness):
+    """Verify checks the published body against the persisted notes; one automatic repair, never a loop."""
+
+    def _to_verify(self):
+        self.set_baseline()
+        self.set_main(MAIN_A)
+        self.green_run(MAIN_A)
+        self.merged_pr(title='feat: thing', renovate=False)
+        self.ai_replies.extend(['FEATURE', 'v1.3.0'])
+        self.run_release()
+        self.run_release()
+        self.run_release()
+        self.approve(self.coord()['number'], 'v1.3.0', MAIN_A)
+        self.run_release()
+        self.run_release()                      # publish pushes the annotated tag
+        self.assertEqual(self.coord()['phase'], 'verify')
+        self.assertIsNotNone(self.coord().get('notes'))
+
+    def _patches(self):
+        return [a for a in self.mutations_to('releases/') if 'PATCH' in a]
+
+    def test_matching_body_completes_verify(self):
+        self._to_verify()
+        number = self.coord()['number']
+        self.publish_release('v1.3.0')
+        self.run_release()
+        self.assertEqual(self.state(), {'decision': None})
+        self.assertEqual(self.store.issue(REPO, number)['state'], 'closed')
+        self.assertEqual(self._patches(), [], 'a matching body is never rewritten')
+
+    def test_placeholder_body_is_repaired_once_then_completes(self):
+        self._to_verify()
+        number = self.coord()['number']
+        expected = self.coord()['notes']
+        self.publish_release('v1.3.0', body='Release v1.3.0')       # the placeholder the issue reported
+        self.run_release()
+        self.assertEqual(len(self._patches()), 1, 'the body is edited once, by release id')
+        self.assertEqual(self.store.issue(REPO, number)['state'], 'open', 'no completion in the repair pass')
+        self.assertEqual(self.store.read()['repos'][REPO]['releases']['v1.3.0']['body'], expected)
+        self.run_release()                      # the next pass re-reads the repaired body
+        self.assertEqual(self.store.issue(REPO, number)['state'], 'closed')
+        self.assertEqual(len(self._patches()), 1, 'no second PATCH once the body matches')
+
+    def test_persistent_mismatch_after_repair_never_patches_again_or_completes(self):
+        self._to_verify()
+        number = self.coord()['number']
+        self.publish_release('v1.3.0', body='Release v1.3.0')
+        self.run_release()                      # one repair
+        self.store._txn(lambda d: d['repos'][REPO]['releases']['v1.3.0'].__setitem__('body', 'Release v1.3.0'))
+        self.run_release()                      # the repair did not stick
+        self.run_release()
+        self.assertEqual(len(self._patches()), 1, 'exactly one automatic repair, no loop')
+        self.assertEqual(self.store.issue(REPO, number)['state'], 'open', 'a mismatch never completes')
+        self.assertEqual(self.coord()['phase'], 'verify')
+        notices = ctl.json_read(self.worker.notices_file, {})
+        self.assertIn('after one repair', notices['release-notes-mismatch:v1.3.0']['message'])
+
+    def test_legacy_placeholder_expectation_fails_closed_without_any_write(self):
+        self._to_verify()
+        number = self.coord()['number']
+        state = self.state()
+        state['coordinator']['notes'] = '# v1.3.0'
+        self.worker.save_release_state(state)
+        self.publish_release('v1.3.0', body='# v1.3.0')
+        before = len(self.store.mutations())
+        self.run_release()
+        self.assertEqual(len(self.store.mutations()), before, 'legacy state: no write of any kind')
+        self.assertEqual(self.store.issue(REPO, number)['state'], 'open')
+        self.assertEqual(self.coord()['phase'], 'verify')

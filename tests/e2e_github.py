@@ -345,12 +345,15 @@ class FakeGitHub:
             return n
         return self._txn(change)
 
-    def set_release(self, repo: str, tag: str, *, assets=(), published: bool = True, days_ago: float = 1):
+    def set_release(self, repo: str, tag: str, *, assets=(), published: bool = True, days_ago: float = 1,
+                    body: str = ''):
         published_at = (datetime.now(timezone.utc) - timedelta(days=days_ago)).strftime('%Y-%m-%dT%H:%M:%SZ')
 
         def change(d):
+            previous = d['repos'][repo]['releases'].get(tag) or {}
+            rid = previous.get('id') or self._id(d)
             d['repos'][repo]['releases'][tag] = {
-                'tag_name': tag, 'draft': False, 'prerelease': False,
+                'id': rid, 'tag_name': tag, 'draft': False, 'prerelease': False, 'body': body,
                 'published_at': published_at if published else None,
                 'assets': [{'name': a} for a in assets]}
         self._txn(change)
@@ -609,6 +612,13 @@ class FakeGitHub:
     def _patch(self, d, parts, body, argv):
         repo = f'{parts[1]}/{parts[2]}'
         r = d['repos'].get(repo)
+        if r is not None and parts[3:4] == ['releases'] and len(parts) == 5:
+            # Edits the body of an existing published release only; never creates, deletes or retags.
+            rel = next((x for x in r['releases'].values() if str(x.get('id')) == parts[4]), None)
+            if rel is None or 'body' not in body:
+                raise _not_found(argv)
+            rel['body'] = body['body']
+            return {'id': rel['id'], 'tag_name': rel['tag_name'], 'body': rel['body']}
         if r is None or parts[3:4] != ['issues'] or len(parts) != 5 or parts[4] not in r['issues']:
             raise _not_found(argv)
         issue = r['issues'][parts[4]]

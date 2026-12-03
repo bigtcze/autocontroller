@@ -12,6 +12,11 @@ This file is the release contract. The implemented flow is described in
 - Versions are stable SemVer tags `vMAJOR.MINOR.PATCH`, chosen by the
   controller. No pre-release tags or releases are published, and no pre-release
   tag triggers publication.
+- Release notes must have meaningful content (`release_policy.notes_content`): a
+  heading, a bare version title or a compare link alone is a placeholder. The
+  coordinator waits in prepare when no merged PR gives factual notes. Verify
+  compares the published body with the persisted notes, repairs a mismatch once
+  by editing that release's body, and never completes on a mismatch.
 - Release notes come from the annotated tag message that the controller writes
   from the merged scope. No per-version file is kept in the repository, and no
   release file is read from the repository.
@@ -58,7 +63,9 @@ This file is the release contract. The implemented flow is described in
     release. A blocker opened after qualification keeps the draft unpublished and
     deletes it.
   - The publish logic lives in `release_artifacts.py publish`. The workflow calls
-    it with `--notes-file` (from the tag message) or `--generate-notes`.
+    it with `--notes-file` (from the tag message). A lightweight tag, or a message
+    with no meaningful content, fails the publish job before any GitHub call:
+    there is no GitHub-generated or placeholder fallback.
 - Controller: blocks tag creation while `release-blocker` Issues are open (label
   from `release.blocker_label`). AutoController's own release must use the
   canonical `release-blocker` label.

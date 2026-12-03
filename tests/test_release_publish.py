@@ -169,6 +169,8 @@ class PublishFixture(unittest.TestCase):
         return json.loads(self.state_path.read_text(encoding='utf-8'))
 
     def calls(self):
+        if not self.log.exists():
+            return []
         return [json.loads(line) for line in self.log.read_text(encoding='utf-8').splitlines()]
 
     def publish_cli(self):
@@ -365,11 +367,26 @@ class PublishRefusalTests(PublishFixture):
         self.assertNotEqual(proc.returncode, 0)
         self.assertFalse(any(a[:2] == ['release', 'create'] for a in self.calls()))
 
-    def test_invalid_tag_and_both_notes_modes_are_refused(self):
+    def test_invalid_tag_is_refused(self):
         with self.assertRaises(ra.ArtifactError):
-            ra.publish(REPO, 'v1.2', self.dist, generate_notes=True)
-        with self.assertRaises(ra.ArtifactError):
-            ra.publish(REPO, TAG, self.dist)
+            ra.publish(REPO, 'v1.2', self.dist, notes_file=str(self.notes))
+
+    def test_placeholder_or_empty_notes_are_refused_before_any_github_call(self):
+        for text in ['', '# v1.2.3\n', 'Release v1.2.3\n']:
+            with self.subTest(text=text):
+                self.notes.write_text(text, encoding='utf-8')
+                proc = self.publish_cli()
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn('no meaningful content', proc.stderr)
+                self.assertEqual(self.calls(), [], 'no gh call at all: not even a listing')
+                self.assertEqual(self.load()['releases'], [])
+
+    def test_unreadable_notes_file_is_refused_before_any_github_call(self):
+        self.notes.unlink()
+        proc = self.publish_cli()
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn('cannot read release notes', proc.stderr)
+        self.assertEqual(self.calls(), [])
 
 
 if __name__ == '__main__':

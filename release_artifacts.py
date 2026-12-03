@@ -507,8 +507,7 @@ def _require_no_blockers(repo: str):
         raise ArtifactError('open release-blocker Issues: ' + ', '.join(f'#{x.get("number")}' for x in blockers))
 
 
-def publish(repo: str, tag: str, dist_dir: str | Path, *, notes_file: str | None = None,
-            generate_notes: bool = False) -> str:
+def publish(repo: str, tag: str, dist_dir: str | Path, *, notes_file: str) -> str:
     """Create a draft by release ID, verify it, re-check blockers, then publish it by ID.
 
     Order: refuse an existing published release; delete stale drafts for the tag; create the
@@ -518,8 +517,13 @@ def publish(repo: str, tag: str, dist_dir: str | Path, *, notes_file: str | None
     """
     if not releases.version(tag):
         raise ArtifactError(f'tag must be stable SemVer vX.Y.Z: {tag!r}')
-    if bool(notes_file) == generate_notes:
-        raise ArtifactError('give exactly one of --notes-file or --generate-notes')
+    # Notes are validated before any GitHub call: an unreadable, empty or placeholder message never publishes.
+    try:
+        notes_text = Path(notes_file).read_text(encoding='utf-8')
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ArtifactError(f'cannot read release notes {notes_file}: {exc}') from exc
+    if not releases.notes_content(notes_text):
+        raise ArtifactError(f'release notes for {tag} have no meaningful content; refusing to publish a placeholder')
     dist = Path(dist_dir)
     archive = ARCHIVE_NAME.format(tag=tag)
     expected: dict[str, str] = {}
@@ -533,8 +537,7 @@ def publish(repo: str, tag: str, dist_dir: str | Path, *, notes_file: str | None
         raise ArtifactError(f'a published release for {tag} already exists; refusing to replace it')
     for row in _tagged(listing, tag, draft=True):
         _discard_draft(repo, _release_id(row))
-    notes = ['--notes-file', str(notes_file)] if notes_file else ['--generate-notes']
-    _gh('release', 'create', tag, '--repo', repo, '--verify-tag', '--draft', *notes,
+    _gh('release', 'create', tag, '--repo', repo, '--verify-tag', '--draft', '--notes-file', str(notes_file),
         str(dist / archive), str(dist / 'SHA256SUMS'))
     drafts = _created_drafts(repo, tag)
     if len(drafts) != 1:
@@ -588,14 +591,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument('--repo', required=True)
     p.add_argument('--tag', required=True)
     p.add_argument('--dist', required=True)
-    group = p.add_mutually_exclusive_group(required=True)
-    group.add_argument('--notes-file')
-    group.add_argument('--generate-notes', action='store_true')
+    p.add_argument('--notes-file', required=True)
     args = parser.parse_args(argv)
     try:
         if args.command == 'publish':
-            print(publish(args.repo, args.tag, args.dist, notes_file=args.notes_file,
-                          generate_notes=args.generate_notes))
+            print(publish(args.repo, args.tag, args.dist, notes_file=args.notes_file))
             return 0
         if args.command == 'build':
             paths = build(args.repo, args.tag, args.commit, args.out)
