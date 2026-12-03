@@ -2088,7 +2088,7 @@ class StaleRetryScheduling(CoordinatorHarness):
         # A non-terminal Project item would hold release on its own, so the item is Done here: only the
         # retry record is under test.
         number = self.store.add_issue(REPO, title='dropped ticket', body='', project=f'{OWNER}/7', status='Done')
-        self.store.set_issue_state(REPO, number, 'closed')
+        self.store.set_issue_state(REPO, number, 'closed', 'not_planned')
         self._retry(f'issue:{number}', blocked={'signature': None, 'reason': 'waiting', 'checked_at': time.time()})
         self.worker.recheck_blockers()   # M-B: pruning is the recheck's job; open_work only reads
         self.assertFalse(self._open_work(), 'a closed Issue no longer holds release')
@@ -2589,6 +2589,16 @@ class ReleaseVerifyAndBlockerLabelScenario(CoordinatorHarness):
         self.assertEqual(self._since(mark, 'state=open'), [], 'completion after publish does not reopen either')
         self.assertEqual(self.store.issue(REPO, number)['state_reason'], 'completed')
         self.assertEqual(self.store.project_status(PROJECT, number), 'Done')
+        self.assertEqual(self.state(), {'decision': None})
+
+    def test_coordinator_closed_as_not_planned_is_reclosed_as_completed_without_reopening(self):
+        number = self._to_published_verify()
+        self.store.set_issue_state(REPO, number, 'closed', 'not_planned')
+        mark = self._mark()
+        self.run_release()
+        self.assertEqual(self._since(mark, 'state=open'), [])
+        self.assertEqual(len(self._since(mark, 'state_reason=completed')), 1)
+        self.assertEqual(self.store.issue(REPO, number)['state_reason'], 'completed')
         self.assertEqual(self.state(), {'decision': None})
 
     def test_absent_project_membership_is_readded_and_set_done_without_reopening_the_coordinator(self):

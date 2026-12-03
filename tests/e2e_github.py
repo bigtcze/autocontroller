@@ -203,6 +203,9 @@ class FakeGitHub:
         return bool(self.read().get('outage'))
 
     def set_issue_state(self, repo: str, n: int, state: str, state_reason: str | None = None):
+        # Like the PATCH path: a close without a reason is completed; an open Issue has no reason.
+        if state_reason is None and state == 'closed':
+            state_reason = 'completed'
         self._txn(lambda d: d['repos'][repo]['issues'][str(n)].update(state=state, state_reason=state_reason))
 
     def fail_next(self, fragment: str, times: int = 1):
