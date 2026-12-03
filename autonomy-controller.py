@@ -2834,8 +2834,10 @@ class ProjectWorker:
         # An approve is accepted only from a fresh session whose every snapshot is the head tree.
         if normalized[id(latest)] != {tree}:
             others = len(normalized[id(latest)] - {tree})
+            blocking = next((reason for result, reason in non_head_checks(latest) if result != "equivalent"), None)
+            detail = f"; {blocking}" if blocking else ""
             return None, (f"oracle session {session} was continued across trees (it also saw {others} "
-                          f"other tree(s)); start a new oracle session on head tree {tree[:12]}")
+                          f"other tree(s){detail}); start a new oracle session on head tree {tree[:12]}")
         if problem is not None:
             return None, problem
         return {"sha": head_sha, "tree": tree, "session": session, "root": root, "outcome": "approve"}, ""

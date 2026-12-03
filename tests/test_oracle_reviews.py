@@ -296,7 +296,7 @@ class SnapshotTreeClassificationTests(unittest.TestCase):
         self.mod = load_wrapper(str(self.root))
         self.mod.ROOT = self.root.resolve()
 
-    def snapshot(self, extra=None, change=None, remove=(), gitlink=None):
+    def snapshot(self, extra=None, change=None, remove=(), gitlink=None, chmod=None):
         """Snapshot tree of the checkout's files (plus extras), built from the store only; ROOT is never written."""
         work = Path(tempfile.mkdtemp(dir=self.data_home))
         self.addCleanup(shutil.rmtree, work, True)
@@ -308,6 +308,8 @@ class SnapshotTreeClassificationTests(unittest.TestCase):
             (work / 'tree' / name).write_text(text)
         for name, text in (change or {}).items():
             (work / 'tree' / name).write_text(text)
+        for name, mode in (chmod or {}).items():
+            (work / 'tree' / name).chmod(mode)
         env = {**self.env, 'GIT_DIR': str(self.store), 'GIT_WORK_TREE': str(work / 'tree')}
         subprocess.run(['git', 'add', '-A', '-f'], env=env, check=True, capture_output=True, timeout=60)
         if gitlink:
@@ -327,6 +329,13 @@ class SnapshotTreeClassificationTests(unittest.TestCase):
 
     def test_changed_tracked_blob_is_different(self):
         tree = self.snapshot(change={'app.py': 'print(2)\n'})
+        result, reason = self.classify(tree)
+        self.assertEqual(result, 'different')
+        self.assertIn('app.py', reason)
+
+    def test_mode_only_change_of_a_tracked_file_is_different(self):
+        # Same content, different mode: only the mode comparison can catch this.
+        tree = self.snapshot(chmod={'app.py': 0o755})
         result, reason = self.classify(tree)
         self.assertEqual(result, 'different')
         self.assertIn('app.py', reason)

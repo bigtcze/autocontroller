@@ -1125,7 +1125,7 @@ def _snapshot_store(project_id):
     stores = sorted(p for p in base.iterdir() if p.is_dir()) if base.is_dir() else []
     matches = []
     for store in stores:
-        rc, out = _git(["--git-dir", str(store), "config", "--get", "core.worktree"])
+        rc, out = _git(["--git-dir", str(store), "config", "--local", "--get", "core.worktree"])
         if rc:
             continue
         worktree = Path(out.decode(errors="replace").strip())
