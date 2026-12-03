@@ -2698,3 +2698,69 @@ class ExistingCoordinatorWorkflowRepair(CoordinatorHarness):
         self.run_release()
         self.assertEqual(self.tag_commit('v1.3.0'), MAIN_B, 'the resumed coordinator publishes B exactly once')
         self.assertEqual(len(self.mutations_to('refs')), 1)
+
+
+class RequiredWorkflowGates(CoordinatorHarness):
+    """Issue #73: a project's configured `required_workflow` gates every main-CI check. Here it is `ci.yml`
+    and the project has NO `required.yml` runs at all, so any check still reading `required.yml` never passes."""
+
+    def setUp(self):
+        super().setUp()
+        self.worker.cfg['required_workflow'] = 'ci.yml'
+
+    def ci_run(self, sha: str, conclusion: str | None, *, status: str = 'completed'):
+        rows = self.store.read()['repos'][REPO].get('wf_runs', {}).get('ci.yml', [])
+        self.store.set_workflow_runs(REPO, 'ci.yml', rows + [
+            {'id': 6000 + len(rows), 'run_number': len(rows) + 1, 'run_attempt': 1, 'head_sha': sha,
+             'event': 'push', 'status': status, 'conclusion': conclusion}])
+
+    def _feature_candidate(self):
+        self.set_baseline()
+        self.set_main(MAIN_A)
+        self.ci_run(MAIN_A, 'success')
+        self.merged_pr(title='feat: thing', renovate=False)
+        self.ai_replies.extend(['FEATURE', 'v1.3.0'])
+
+    def test_decision_qualify_and_publish_gates_follow_the_configured_workflow(self):
+        self._feature_candidate()
+        self.run_release()                                   # release decision gate: ci.yml green
+        self.assertEqual((self.coord().get('type'), self.coord().get('phase')), ('FEATURE', 'qualify'))
+        self.run_release()                                   # qualification gate: ci.yml green, no product check
+        self.assertEqual(self.coord().get('phase'), 'approval')
+        self.run_release()                                   # approval request posted for MAIN_A
+        self.approve(self.coord()['number'], 'v1.3.0', MAIN_A)
+        self.run_release()                                   # approval observed
+        self.assertEqual(self.coord()['phase'], 'publish')
+        self.run_release()                                   # publish gate: ci.yml green on the candidate
+        self.assertEqual(self.tag_commit('v1.3.0'), MAIN_A)
+        self.assertEqual(len(self.mutations_to('refs')), 1)
+
+    def test_a_green_required_yml_does_not_gate_and_a_red_ci_yml_holds_the_release(self):
+        self.set_baseline()
+        self.set_main(MAIN_A)
+        self.green_run(MAIN_A)                               # required.yml is green but is not this project's gate
+        self.ci_run(MAIN_A, 'failure')
+        self.merged_pr(title='feat: thing', renovate=False)
+        self.ai_replies.extend(['FEATURE', 'v1.3.0'])
+        self.run_release()
+        self.assertEqual(self.ai_count(), 0, 'no release decision while the configured ci.yml is red')
+        self.assertFalse(self.coord())
+        notices = ctl.json_read(self.worker.notices_file, {})
+        self.assertIn('ci.yml on main', notices['release-main-ci']['message'])
+
+    def test_a_red_configured_workflow_at_publish_pushes_no_tag_and_names_the_workflow(self):
+        self._feature_candidate()
+        self.run_release()
+        self.run_release()
+        self.run_release()
+        self.assertEqual(self.coord().get('phase'), 'approval')
+        self.approve(self.coord()['number'], 'v1.3.0', MAIN_A)
+        self.run_release()
+        self.assertEqual(self.coord()['phase'], 'publish')
+        self.ci_run(MAIN_A, 'failure')                       # the newest ci.yml run on the candidate is red
+        self.run_release()
+        self.assertIsNone(self.store.tag(REPO, 'v1.3.0'), 'a red ci.yml at publish must never push the tag')
+        self.assertEqual(self.mutations_to('refs'), [])
+        self.assertEqual(self.coord()['phase'], 'publish')
+        notices = ctl.json_read(self.worker.notices_file, {})
+        self.assertIn('ci.yml on candidate', notices['release-publish-ci']['message'])
