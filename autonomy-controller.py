@@ -150,8 +150,8 @@ def is_renovate(pr: dict, repo: str) -> bool:
 # Only objective project membership and terminal state are scheduler concerns.
 # Backlog priority, ticket dependencies and work order belong to OMO.
 TERMINAL_PROJECT_STATUSES = {"done", "completed", "closed", "cancelled", "canceled", "archived"}
-# The statuses ProjectBoard.set_status("Done") may write, so a completed coordinator is confirmed by the same names.
-DONE_PROJECT_STATUSES = {"done", "completed", "closed"}
+# Done-like Project statuses, in the order ProjectBoard.set_status("Done") prefers them.
+DONE_PROJECT_STATUSES = ("done", "completed", "closed")
 SELECT_ISSUE = re.compile(r"^AUTOCONTROLLER_SELECT_ISSUE\s+#?(\d+)\s*$", re.M)
 SELECT_NONE = re.compile(r"^AUTOCONTROLLER_NO_ACTION\s*$", re.M)
 # Emitted by the independent oracle itself as the last line of its final message (issue #48 outcome contract).
@@ -292,7 +292,7 @@ class GitHubProject:
         if not option and status.lower() == "in progress":
             option = next((self.options[x] for x in ("in progress", "doing", "active", "started") if x in self.options), None)
         if not option and status.lower() == "done":
-            option = next((self.options[x] for x in ("done", "completed", "closed") if x in self.options), None)
+            option = next((self.options[x] for x in DONE_PROJECT_STATUSES if x in self.options), None)
         if not option and status.lower()=="backlog":
             option = self.options.get("todo") or self.options.get("to do")
         if not option and status.lower()=="blocked":
@@ -2275,13 +2275,14 @@ class ProjectWorker:
         number = int(coord["number"])
         # Completion is persisted only after both the closed-as-completed Issue and its terminal Project status are
         # confirmed. A crash or failure before that leaves the state in verify, and the next pass repeats both steps.
+        # Persistent until resolved: a daily warning, not an hourly one, while the coordinator stays in verify.
         if not self.close_coordinator_completed(number):
             self.notice(f"release-finalize:{number}", f"tag {tag} published; coordinator #{number} is not confirmed "
-                        "closed as completed; retrying", warning=False)
+                        "closed as completed; retrying", period=86400)
             return
         if not self.mark_coordinator_done(number):
             self.notice(f"release-finalize:{number}", f"tag {tag} published; coordinator #{number} is not confirmed "
-                        "Done on the Project board; retrying", warning=False)
+                        "Done on the Project board; retrying", period=86400)
             return
         self.save_release_state({"decision": None})
         self.notice("release-published", f"published {tag} at {sha[:12]}", warning=False)
@@ -2306,8 +2307,9 @@ class ProjectWorker:
     def mark_coordinator_done(self, number: int) -> bool:
         """Set the coordinator's Project item to Done and re-read it; True only when the board shows a done status."""
         item = self.admit_coordinator_item(number)
-        if item["status"].lower() not in DONE_PROJECT_STATUSES:
-            self.project.set_status(item, "Done")
+        if item["status"].lower() in DONE_PROJECT_STATUSES:
+            return True
+        self.project.set_status(item, "Done")
         confirmed = self.project_item(number)
         return confirmed is not None and confirmed["status"].lower() in DONE_PROJECT_STATUSES
 

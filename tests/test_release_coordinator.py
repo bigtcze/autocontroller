@@ -2530,9 +2530,6 @@ class ReleaseVerifyAndBlockerLabelScenario(CoordinatorHarness):
         self.publish_release('v1.3.0', days_ago=0)          # the native workflow published the release
         return number
 
-    def _board(self, number: int, status: str):
-        self.store._txn(lambda d: d['projects'][PROJECT]['items'][str(number)].__setitem__('status', status))
-
     def _mark(self) -> int:
         return len(self.store.mutations())
 
@@ -2553,7 +2550,7 @@ class ReleaseVerifyAndBlockerLabelScenario(CoordinatorHarness):
     def test_crash_after_board_done_before_persist_is_completed_without_reopening_or_moving_the_board(self):
         number = self._to_published_verify()
         self.store.set_issue_state(REPO, number, 'closed', 'completed')
-        self._board(number, 'Done')                                       # the board update landed, then the crash
+        self.store.set_project_status(PROJECT, number, 'Done')            # the board update landed, then the crash
         mark = self._mark()
         self.run_release()
         self.assertEqual(self._since(mark, 'state=open'), [], 'the Done coordinator is not reopened')
@@ -2570,6 +2567,27 @@ class ReleaseVerifyAndBlockerLabelScenario(CoordinatorHarness):
         mark = self._mark()
         self.run_release()
         self.assertEqual(self._since(mark, 'state=open'), [], 'the retry never reopens the closed coordinator')
+        self.assertEqual(self.store.project_status(PROJECT, number), 'Done')
+        self.assertEqual(self.state(), {'decision': None})
+
+    def test_verify_before_the_release_is_published_never_admits_a_closed_coordinator(self):
+        # The guard in coordinate_release: a verify pass that waits for the published release must not admit the
+        # coordinator. Admission would reopen it and move its Done item back to In Progress.
+        self._feature_to_publish()
+        number = self.coord()['number']
+        self._push_tag()                                                  # tag pushed; the release is not published
+        self.store.set_issue_state(REPO, number, 'closed', 'completed')
+        self.store.set_project_status(PROJECT, number, 'Done')
+        mark = self._mark()
+        self.run_release()
+        self.assertEqual(self.coord().get('phase'), 'verify', 'the pass waits for the published release')
+        self.assertEqual(self._since(mark, 'state=open'), [], 'verify never reopens a closed coordinator')
+        self.assertEqual(self._since(mark, 'item-edit'), [], 'verify never moves the coordinator back to In Progress')
+        self.assertEqual(self.store.issue(REPO, number)['state'], 'closed')
+        self.publish_release('v1.3.0', days_ago=0)
+        self.run_release()
+        self.assertEqual(self._since(mark, 'state=open'), [], 'completion after publish does not reopen either')
+        self.assertEqual(self.store.issue(REPO, number)['state_reason'], 'completed')
         self.assertEqual(self.store.project_status(PROJECT, number), 'Done')
         self.assertEqual(self.state(), {'decision': None})
 
