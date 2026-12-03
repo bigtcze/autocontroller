@@ -202,8 +202,15 @@ class FakeGitHub:
     def _outage_active(self) -> bool:
         return bool(self.read().get('outage'))
 
-    def set_issue_state(self, repo: str, n: int, state: str):
-        self._txn(lambda d: d['repos'][repo]['issues'][str(n)].__setitem__('state', state))
+    def set_issue_state(self, repo: str, n: int, state: str, state_reason: str | None = None):
+        # Like the PATCH path: a close without a reason is completed; an open Issue has no reason.
+        if state_reason is None and state == 'closed':
+            state_reason = 'completed'
+        self._txn(lambda d: d['repos'][repo]['issues'][str(n)].update(state=state, state_reason=state_reason))
+
+    def fail_next(self, fragment: str, times: int = 1):
+        """Test-side: the next `times` mutating gh calls whose argv contains `fragment` fail before applying."""
+        self._txn(lambda d: d.setdefault('faults', []).append({'match': fragment, 'times': times}))
 
     def set_project_status(self, project: str, n: int, status: str):
         self._txn(lambda d: d['projects'][project]['items'][str(n)].__setitem__('status', status))
@@ -423,6 +430,9 @@ class FakeGitHub:
         return False
 
     def _dispatch(self, d: dict, argv: list[str], mutating: bool, actor: str) -> str:
+        if mutating and self._take_fault(d, argv):
+            # A transient failure: the request never applied, so the state is unchanged.
+            raise ctl.ControllerError(f"Command rc=1: {' '.join(argv)}: HTTP 503 (transient)")
         if argv[1:3] == ['project', 'view']:
             return json.dumps({'id': self._project(d, argv)['id']})
         if argv[1:3] == ['project', 'field-list']:
@@ -507,6 +517,15 @@ class FakeGitHub:
             raise ctl.ControllerError(f'Command rc=1: cannot add {url} to project {owner}')
         d['projects'][key]['items'].setdefault(n, {'item_id': f'PVTI_{repo}_{n}', 'status': 'Backlog'})
         return json.dumps({'id': d['projects'][key]['items'][n]['item_id']})
+
+    @staticmethod
+    def _take_fault(d: dict, argv: list[str]) -> bool:
+        joined = ' '.join(argv)
+        for fault in d.get('faults', []):
+            if fault['times'] > 0 and fault['match'] in joined:
+                fault['times'] -= 1
+                return True
+        return False
 
     def _item_edit(self, d: dict, argv: list[str]) -> str:
         item_id = argv[argv.index('--id') + 1]
@@ -639,6 +658,8 @@ class FakeGitHub:
             if body['state'] not in ('open', 'closed'):
                 raise ctl.ControllerError('Command rc=1: invalid state (HTTP 422)')
             issue['state'] = body['state']
+            # Like GitHub: a close records its reason (completed by default); a reopen clears it.
+            issue['state_reason'] = (body.get('state_reason') or 'completed') if body['state'] == 'closed' else None
             if body['state'] == 'open':
                 r.setdefault('reopens', {}).setdefault(parts[4], []).append(self._tick(d))
         if 'body' in body:
