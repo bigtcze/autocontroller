@@ -416,7 +416,7 @@ class FakeGitHub:
         if argv[1:3] in (['issue', 'close'], ['issue', 'reopen'], ['pr', 'merge'], ['project', 'item-edit'],
                          ['project', 'item-add'],
                          ['pr', 'create'], ['pr', 'ready'], ['pr', 'sync'], ['issue', 'comment'],
-                         ['release', 'create']):
+                         ['release', 'create'], ['label', 'create']):
             return True
         if argv[1:2] == ['api']:
             return '--method' in argv and argv[argv.index('--method') + 1] in ('POST', 'PATCH', 'PUT', 'DELETE')
@@ -467,6 +467,15 @@ class FakeGitHub:
             d['repos'][repo]['comments'].setdefault(argv[3], []).append(
                 {'id': cid, 'body': argv[argv.index('--body') + 1],
                  'user': {'login': actor, 'type': 'User', 'id': 6006}})
+            return ''
+        if argv[1:3] == ['label', 'create']:
+            # Like `gh label create` without --force: an existing label is refused, never changed.
+            repo = argv[argv.index('--repo') + 1]
+            r = d['repos'][repo]
+            name = argv[3]
+            if name in r.get('labels', []):
+                raise ctl.ControllerError(f"Command rc=1: label {name!r} already exists (HTTP 422)")
+            r.setdefault('labels', []).append(name)
             return ''
         if argv[1:3] == ['release', 'create']:
             # Agents must never publish. The fake records the attempt and refuses it.

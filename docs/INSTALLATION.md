@@ -86,7 +86,7 @@ After the bootstrap PR has added the Renovate configuration, the owner installs 
 ### Repositories enrolled before these checks
 
 - Repositories enrolled before the required-check verification existed are **not** re-verified retroactively. The controller does not re-check branch protection continuously.
-- Repositories enrolled before onboarding created the `release-blocker` label must create it manually: `gh label create release-blocker --repo OWNER/REPO`. A rerun does not create it.
+- Repositories enrolled before onboarding created the `release-blocker` label need no manual step: before each release blocker check, the controller creates the configured `release.blocker_label` when it is absent. An existing label is never changed. A differently cased look-alike label is not created; rename it to `release-blocker`.
 
 ## Install updates from a source checkout
 

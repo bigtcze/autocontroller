@@ -297,13 +297,8 @@ def warn_if_not_enforced(entry):
 
 
 def ensure_release_blocker_label(repo):
-    """Create the release-blocker label only when absent; an existing label is never modified."""
-    labels=c.gh_api_pages(f'repos/{repo}/labels?per_page=100')
-    if any(isinstance(x,dict) and x.get('name')==releases.RELEASE_BLOCKER_LABEL for x in labels): return
-    # A look-alike label (different case) is not created: the owner must rename it, or the gate would never match.
-    if any(isinstance(x,dict) and str(x.get('name','')).lower()==releases.RELEASE_BLOCKER_LABEL.lower() for x in labels):
-        raise ValueError(f"Label '{releases.RELEASE_BLOCKER_LABEL}' is needed but a differently cased label exists in {repo}; rename it to '{releases.RELEASE_BLOCKER_LABEL}' and rerun onboarding")
-    run('gh','label','create',releases.RELEASE_BLOCKER_LABEL,'--repo',repo,'--color','B60205','--description','Blocks stable release qualification')
+    """Onboarding's use of the shared provisioning in release_policy; the controller uses the same function."""
+    releases.ensure_release_blocker_label(repo, c.gh_api_pages, lambda argv: run(*argv))
 
 
 def ensure_required_check(repo, branch, check, permissions, ask=input):

@@ -157,6 +157,9 @@ class CoordinatorHarness(unittest.TestCase):
     def mutations_to(self, fragment: str) -> list[list[str]]:
         return [m['argv'] for m in self.store.mutations() if any(fragment in a for a in m['argv'])]
 
+    def label_creates(self) -> list[list[str]]:
+        return [m['argv'] for m in self.store.mutations() if m['argv'][1:3] == ['label', 'create']]
+
     def publish_release(self, tag: str, *, assets=(), days_ago: float = 0, body: str | None = None):
         """The native workflow's release: its body carries the coordinator's persisted notes unless a test says otherwise."""
         notes = self.coord().get('notes', '') if body is None else body
@@ -1716,12 +1719,54 @@ class ReleaseBlockerAndCollisionScenario(CoordinatorHarness):
         self.run_release()
         self.assertEqual(self.coord()['phase'], 'qualify')
 
-    def test_missing_blocker_label_fails_closed_and_never_releases(self):
-        # Without the label the coordinator cannot tell "no blockers" from "label missing": refuse.
+    def test_missing_blocker_label_is_created_and_release_advances_to_approval(self):
+        # An already-managed project never got the label from onboarding: the controller creates it itself.
         self._to_qualify()
         self.store.set_labels(REPO, ())            # the release-blocker label does not exist
         self.run_release()
-        self.assertEqual(self.coord()['phase'], 'qualify', 'no approval request without a readable label')
+        self.assertEqual(self.store.read()['repos'][REPO]['labels'], ['release-blocker'])
+        self.assertEqual(self.coord()['phase'], 'approval', 'the release advances once the label exists')
+        self.run_release()                         # approval step posts the request, as in the approval-path tests
+        self.assertEqual(len(self.mutations_to('issues/2/comments')), 1, 'the approval request is posted once')
+        self.assertIsNone(self.store.tag(REPO, 'v1.3.0'), 'approval, not publication, is the next step')
+
+    def test_transient_label_create_failure_keeps_the_gate_closed_then_releases_on_a_later_cycle(self):
+        self._to_qualify()
+        self.store.set_labels(REPO, ())
+        real = self.store.run_gh
+        def fail_label_create(argv, actor='controller'):
+            if argv[1:3] == ['label', 'create']:
+                raise ctl.ControllerError('Command rc=1: label create: HTTP 503 Service Unavailable')
+            return real(argv, actor=actor)
+        with mock.patch.object(self.store, 'run_gh', side_effect=fail_label_create):
+            # The failure is not swallowed: it reaches the worker loop, which backs off and retries later.
+            with self.assertRaises(ctl.ControllerError):
+                self.run_release()
+        self.assertEqual(self.coord()['phase'], 'qualify', 'a failed label create never reads as no blockers')
+        self.assertEqual(self.mutations_to('issues/2/comments'), [], 'no approval request while the label is unverified')
+        self.assertIsNone(self.store.tag(REPO, 'v1.3.0'))
+        self.assertEqual(self.store.read()['repos'][REPO]['labels'], [], 'the failed create left no label')
+        # The next normal cycle, with GitHub healthy again, creates the label and the release advances.
+        self.run_release()
+        self.assertEqual(self.store.read()['repos'][REPO]['labels'], ['release-blocker'])
+        self.assertEqual(self.coord()['phase'], 'approval')
+        self.run_release()
+        self.assertEqual(len(self.mutations_to('issues/2/comments')), 1)
+
+    def test_existing_blocker_label_is_left_unchanged(self):
+        # The exact label already exists: no create call is made and the release is not affected.
+        self._to_qualify()
+        self.run_release()
+        self.assertEqual(self.label_creates(), [], 'an existing label is never created or edited')
+        self.assertEqual(self.coord()['phase'], 'approval')
+
+    def test_look_alike_blocker_label_fails_closed_and_is_never_created_or_edited(self):
+        # A differently cased label is not the configured label: refuse, and never create or edit one.
+        self._to_qualify()
+        self.store.set_labels(REPO, ('Release-Blocker',))
+        self.run_release()
+        self.assertEqual(self.coord()['phase'], 'qualify', 'no approval request without the exact label')
+        self.assertEqual(self.label_creates(), [])
         self.assertEqual(self.mutations_to('issues/2/comments'), [])
         self.assertIsNone(self.store.tag(REPO, 'v1.3.0'))
 
