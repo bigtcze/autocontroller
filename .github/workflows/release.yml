@@ -192,7 +192,7 @@ jobs:
           set -euo pipefail
           dist="$RUNNER_TEMP/publish"
           # Notes come from the annotated tag message (written by the controller from the merged scope),
-          # not from a repository file. An empty message falls back to GitHub-generated notes.
+          # not from a repository file. A lightweight tag or an empty message is refused by publish below.
           git fetch --force --no-tags origin "refs/tags/$TAG:refs/tags/$TAG"
           # Only an annotated tag carries a message; a lightweight tag has no notes to use.
           object_type="$(git for-each-ref "refs/tags/$TAG" --format='%(objecttype)')"
@@ -200,12 +200,8 @@ jobs:
           if [[ "$object_type" == "tag" ]]; then
             git for-each-ref "refs/tags/$TAG" --format='%(contents)' > "$RUNNER_TEMP/notes.md"
           fi
-          # release_artifacts.py publish refuses an existing published release, deletes stale
-          # drafts, creates the draft, verifies its two asset digests and re-checks blockers.
-          if [[ -s "$RUNNER_TEMP/notes.md" ]]; then
-            python3 release_artifacts.py publish --repo "$GH_REPO" --tag "$TAG" --dist "$dist" \
-              --notes-file "$RUNNER_TEMP/notes.md"
-          else
-            python3 release_artifacts.py publish --repo "$GH_REPO" --tag "$TAG" --dist "$dist" \
-              --generate-notes
-          fi
+          # release_artifacts.py publish refuses placeholder or empty notes before any GitHub call, refuses an
+          # existing published release, deletes stale drafts, creates the draft, verifies its two asset digests
+          # and re-checks blockers.
+          python3 release_artifacts.py publish --repo "$GH_REPO" --tag "$TAG" --dist "$dist" \
+            --notes-file "$RUNNER_TEMP/notes.md"

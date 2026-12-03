@@ -1,5 +1,6 @@
 """Offline release tests: human gate is only for feature publication."""
 import importlib.util
+import unittest.mock
 from datetime import datetime, timezone
 from pathlib import Path
 import unittest
@@ -443,6 +444,37 @@ class ReleasePolicyTests(unittest.TestCase):
     def test_release_notes_contain_no_version_pin_or_extra_claims(self):
         text=rp.release_notes('v2.0.0',None,[],REPO)
         self.assertEqual(text.strip(),'# v2.0.0')
+
+    def test_tag_push_refuses_empty_or_placeholder_notes_with_no_api_write(self):
+        for message in ['', '# v1.2.3', 'Release v1.2.3']:
+            with self.subTest(message=message), unittest.mock.patch.object(ctl, 'gh_json') as api:
+                with self.assertRaises(ctl.ControllerError):
+                    ctl.push_annotated_tag(REPO,'v1.2.3',SHA,message)
+                api.assert_not_called()
+
+    def test_placeholder_or_empty_notes_have_no_meaningful_content(self):
+        for text in ['', '  \n', '# v1.2.3', 'Release v1.2.3', 'v1.2.3', 'Release v1.2.3\n\nFull changelog: https://github.com/org/repo/compare/v1.2.2...v1.2.3',
+                     '# Release v1.2.3\nhttps://github.com/org/repo/compare/v1.2.2...v1.2.3',
+                     '<!-- release-notes-config: exclude Renovate -->\n# v1.2.3']:
+            with self.subTest(text=text):
+                self.assertEqual(rp.notes_content(text),[])
+
+    def test_emphasised_changelog_line_is_placeholder_and_a_numbered_heading_text_is_meaningful(self):
+        self.assertEqual(rp.notes_content('**Full Changelog**: https://github.com/o/r/compare/v1.2.2...v1.2.3'),[])
+        self.assertEqual(rp.notes_content('_Full changelog_: https://github.com/o/r/compare/v1.2.2...v1.2.3'),[])
+        self.assertEqual(rp.notes_content('#123 fixed crash'),['#123 fixed crash'])
+
+    def test_pr_numbers_come_from_controller_bullets_and_match_with_word_boundaries(self):
+        notes = '# v1.3.0\n\n## Changes\n- Add the thing (#1)\n- Fix crash (#12)\n\nFull changelog: https://x'
+        self.assertEqual(rp.notes_pr_numbers(notes),{1,12})
+        self.assertEqual(rp.body_references_prs('see https://github.com/o/r/pull/12',{1,12}),{12})
+        self.assertEqual(rp.body_references_prs('fixed in #12 and #1 also',{1,12}),{1,12})
+        self.assertEqual(rp.body_references_prs('issue #123 only',{1,12}),set())
+
+    def test_real_notes_have_meaningful_content_in_any_bullet_style(self):
+        self.assertEqual(rp.notes_content('Release v1.2.3\n\n- Add the thing (#1)\n'),['- Add the thing (#1)'])
+        self.assertEqual(rp.notes_content('Shipped the fix\r\n'),['Shipped the fix'])
+        self.assertTrue(rp.notes_content(rp.release_notes('v2.0.0','v1.2.4',[{'number':1,'title':'x','user':None}],REPO)))
 
 
 if __name__=='__main__':unittest.main()

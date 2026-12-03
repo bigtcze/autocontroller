@@ -520,14 +520,18 @@ def tag_target(repo: str, tag: str) -> str | None:
     raise ControllerError(f"Unexpected remote tag object for {tag}")
 
 
-def push_annotated_tag(repo: str, tag: str, sha: str, message: str = ""):
+def push_annotated_tag(repo: str, tag: str, sha: str, message: str):
+    # Defense in depth: the tag message is the release notes, so an empty or placeholder message never ships.
+    # Checked before any API read or write.
+    if not releases.notes_content(message):
+        raise ControllerError(f"release notes for {tag} have no meaningful content; refusing to push the tag")
     existing=tag_target(repo,tag)
     if existing:
         if existing!=sha:
             raise ControllerError(f"Existing tag {tag} points at {existing}, expected {sha}")
         return  # Retrying after crash; never rewrite or move a tag.
     tag_obj=gh_json("api","--method","POST",f"repos/{repo}/git/tags",
-                    "-f",f"tag={tag}","-f",f"message={message or f'Release {tag}'}",
+                    "-f",f"tag={tag}","-f",f"message={message}",
                     "-f",f"object={sha}","-f","type=commit")
     object_sha=tag_obj.get("sha")
     if not re.fullmatch(r"[a-fA-F0-9]{40}",str(object_sha or "")):
@@ -1934,8 +1938,17 @@ class ProjectWorker:
         """Choose the exact tag, check collisions, write the coordinator body, then qualify."""
         coord = state["coordinator"]
         base_tag = baseline["tag_name"] if baseline else None
+        prs = self.release_prs_for_notes(baseline)
+        if not prs:
+            # No merged PR is attributed to this release (direct commits only, or no PRs yet): wait before any version
+            # call or write. Placeholder notes are never generated, persisted or published.
+            self.notice(f"release-notes:{coord['number']}",
+                        f"{coord['type']} coordinator #{coord['number']} waits: no merged PR is attributed to "
+                        "the release notes", warning=False, period=7 * 24 * 3600)
+            self.save_release_state(state)
+            return
         # choose_tag reuses the persisted tag only while the version scope is unchanged.
-        tag = self.choose_tag(state, baseline, ai_allowed)
+        tag = self.choose_tag(state, baseline, ai_allowed, prs)
         if tag is None:
             return
         coord["tag"] = tag
@@ -1945,8 +1958,14 @@ class ProjectWorker:
             coord["tag"] = None
             self.save_release_state(state)
             return
-        prs = self.release_prs_for_notes(baseline)
         notes = releases.release_notes(tag, base_tag, prs, self.repo)
+        if not releases.notes_content(notes):
+            # Defensive only: a non-empty PR scope always yields at least one `- title (#N)` bullet.
+            self.notice(f"release-notes:{coord['number']}",
+                        f"{coord['type']} coordinator #{coord['number']} waits: no merged PR is attributed to "
+                        f"{tag} for the release notes", warning=False, period=7 * 24 * 3600)
+            self.save_release_state(state)
+            return
         coord["notes"] = notes
         gh_json("api", "--method", "PATCH", f"repos/{self.repo}/issues/{coord['number']}",
                 "-f", f"title=Release coordination: {coord['type']} release",
@@ -2114,8 +2133,15 @@ class ProjectWorker:
         if not self.publish_rechecks_pass(state, viewer, baseline, sha):
             return
         notes = coord.get("notes")
-        if not notes:
-            raise ControllerError("release notes missing from coordinator state; refusing to publish")
+        if not releases.notes_content(notes):
+            # Legacy or corrupt state with no meaningful notes: regenerate them in prepare; no tag is pushed.
+            self.notice(f"release-notes:{coord['number']}",
+                        f"{coord['type']} coordinator #{coord['number']} has no meaningful release notes; "
+                        f"regenerating them before any tag", warning=False, period=7 * 24 * 3600)
+            # Not reset_coordinator: the approval is bound to this tag and SHA and stays valid; prepare regenerates notes.
+            coord["phase"] = "prepare"
+            self.save_release_state(state)
+            return
         if not self.release_workflow_gate(viewer, sha):
             return
         push_annotated_tag(self.repo, tag, sha, message=notes)
@@ -2209,6 +2235,9 @@ class ProjectWorker:
             self.notice(f"release-assets:{tag}", f"waiting for required release assets {sorted(expected - found)}",
                         warning=False)
             return
+        notes_ok = self.verify_published_notes(state, tag, published)
+        if notes_ok is not True:
+            return
         number = int(coord["number"])
         if issue_state(self.repo, number) != "closed":
             gh_json("api", "--method", "PATCH", f"repos/{self.repo}/issues/{number}",
@@ -2218,6 +2247,49 @@ class ProjectWorker:
             self.project.set_status(item, "Done")
         self.save_release_state({"decision": None})
         self.notice("release-published", f"published {tag} at {sha[:12]}", warning=False)
+
+    def verify_published_notes(self, state: dict, tag: str, published: dict) -> bool | None:
+        """True when the published body is complete; None when verify must wait.
+
+        Expected PR numbers come from the persisted controller notes. Legacy (not meaningful) notes fail closed.
+        A body with no meaningful content (empty or placeholder) is repaired once by PATCHing the release body with
+        the notes. A meaningful body is never overwritten: it must reference every expected PR, otherwise verify waits.
+        The PATCH is idempotent, so `notes_reconciled` is recorded only after it succeeds: a failed PATCH is retried.
+        """
+        coord = state["coordinator"]
+        body = published.get("body") or ""
+        body_ok = bool(releases.notes_content(body))
+        expected = releases.notes_pr_numbers(coord.get("notes"))
+        if not releases.notes_content(coord.get("notes")):
+            # Legacy notes cannot say what to repair. A meaningful body is accepted; otherwise wait for an owner.
+            if body_ok:
+                self.notice(f"release-notes-legacy:{tag}", f"tag {tag}: persisted notes are not meaningful, but the "
+                            "published body is; completing with the published body", warning=False, period=86400)
+                return True
+            self.notice(f"release-notes-legacy:{tag}", f"tag {tag}: persisted notes and the published body are not "
+                        "meaningful; waiting for manual inspection", warning=True, period=86400)
+            return None
+        missing = expected - releases.body_references_prs(body, expected) if body_ok else expected
+        if body_ok and not missing:
+            return True
+        release_id = published.get("id")
+        if not isinstance(release_id, int) or isinstance(release_id, bool) or coord.get("notes_reconciled") == tag:
+            # One repair per tag, recorded only after it lands. A body that is still incomplete waits, never loops.
+            self.notice(f"release-notes-mismatch:{tag}", f"published body of {tag} is still incomplete after the repair "
+                        "(missing PRs or placeholder); waiting", warning=True, period=86400)
+            return None
+        if body_ok:
+            # Append-once: the existing text is kept byte-for-byte as the prefix; only the missing note lines follow.
+            new_body = body.rstrip() + "\n\n" + "\n".join(releases.missing_note_lines(coord["notes"], missing)) + "\n"
+        else:
+            new_body = coord["notes"]
+        gh_json("api", "--method", "PATCH", f"repos/{self.repo}/releases/{release_id}", "-f", f"body={new_body}")
+        coord["notes_reconciled"] = tag
+        self.save_release_state(state)
+        self.notice(f"release-notes-repair:{tag}", f"published body of {tag} was "
+                    f"{'incomplete (appended the missing notes)' if body_ok else 'empty or a placeholder (replaced with the notes)'}"
+                    "; repaired once", warning=False, period=86400)
+        return None
 
     QUALIFICATION_MARKER = "<!-- autocontroller-release-qualification sha="
 
@@ -2261,8 +2333,11 @@ class ProjectWorker:
         _, numbers = releases.merged_pr_numbers(self.repo, self.base_branch, published, gh_json)
         return self.fetch_unreleased_prs(published, numbers)
 
-    def choose_tag(self, state: dict, baseline: dict | None, ai_allowed: bool) -> str | None:
-        """Technical: next patch. FEATURE: config target, persisted tag for the same scope, or one AI proposal."""
+    def choose_tag(self, state: dict, baseline: dict | None, ai_allowed: bool, prs: list[dict] | None = None) -> str | None:
+        """Technical: next patch. FEATURE: config target, persisted tag for the same scope, or one AI proposal.
+
+        `prs` is the caller's unreleased PR scope; it is read here only when the caller did not pass one.
+        """
         coord = state["coordinator"]
         base_tag = baseline["tag_name"] if baseline else None
         if coord["type"] != "FEATURE":
@@ -2270,7 +2345,8 @@ class ProjectWorker:
         target = self.release_cfg.get("target_version")
         if target and releases.next_feature_tag_valid(str(target), base_tag):
             return str(target)
-        prs = self.release_prs_for_notes(baseline)
+        if prs is None:
+            prs = self.release_prs_for_notes(baseline)
         scope = sorted(int(p["number"]) for p in prs if not releases.renovate_pr(p, self.repo))
         if coord.get("tag") and coord.get("version_scope") == scope:
             return coord["tag"]

@@ -676,6 +676,55 @@ def release_notes(tag: str, previous_tag: str | None, prs: list[dict], repo: str
     return '\n'.join(lines)
 
 
+def notes_content(text: Any) -> list[str]:
+    """Meaningful lines of release notes text: stripped, non-empty lines that are not Markdown headings,
+    not a bare version title (`Release v1.2.3`, `v1.2.3`) and not a changelog/compare link line.
+
+    Empty means the notes are missing or placeholder text and must not be published (fail closed).
+    Generic on purpose: no bullet or heading format is required.
+    """
+    content = []
+    for raw in str(text or '').replace('\r\n', '\n').split('\n'):
+        line = raw.strip()
+        if not line or re.match(r'#{1,6}(?:\s|$)', line) or re.fullmatch(r'<!--.*-->', line):
+            continue
+        if re.fullmatch(r'(?:release\s+)?v?\d+(?:\.\d+)*(?:[-+][0-9A-Za-z.+-]*)?', line, re.IGNORECASE):
+            continue
+        if re.match(r'[*_]*full changelog[*_]*:', line, re.IGNORECASE) or re.fullmatch(r'https?://\S+/compare/\S+', line):
+            continue
+        content.append(line)
+    return content
+
+
+def notes_pr_numbers(text: Any) -> set[int]:
+    """PR numbers the controller-generated notes name: the trailing `(#N)` of each bullet line."""
+    return {int(n) for n in re.findall(r'\(#(\d+)\)\s*$', str(text or ''), re.MULTILINE)}
+
+
+def missing_note_lines(notes: Any, missing: set[int]) -> list[str]:
+    """The controller note bullets whose trailing `(#N)` is in `missing`, in their original order."""
+    lines = []
+    for line in str(notes or '').replace('\r\n', '\n').split('\n'):
+        match = re.search(r'\(#(\d+)\)\s*$', line)
+        if match and int(match.group(1)) in missing:
+            lines.append(line.rstrip())
+    return lines
+
+
+def body_references_prs(text: Any, numbers: set[int]) -> set[int]:
+    """The subset of `numbers` that a free-form body references as `#N` or `/pull/N`.
+
+    Product-neutral: any Markdown style counts (GitHub's generated notes use `/pull/N` links). The trailing
+    word boundary keeps `#1` from matching `#12`.
+    """
+    found = set()
+    body = str(text or '')
+    for number in numbers:
+        if re.search(rf'(?:#|/pull/){number}(?!\d)', body):
+            found.add(number)
+    return found
+
+
 def qualify_release(repo: str, tag: str, sha: str, *, previous_tag: str | None, on_main: bool,
                     gh_json: Callable, pages: Callable,
                     qualification: tuple[str, tuple[str, ...]] | None = None) -> list[str]:

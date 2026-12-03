@@ -116,7 +116,8 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertIn('git fetch --force --no-tags origin "refs/tags/$TAG:refs/tags/$TAG"', scripts)
         self.assertIn("git for-each-ref \"refs/tags/$TAG\" --format='%(contents)' > \"$RUNNER_TEMP/notes.md\"", scripts)
         self.assertIn('--notes-file "$RUNNER_TEMP/notes.md"', scripts)
-        self.assertIn('--generate-notes', scripts)  # empty tag message falls back to GitHub-generated notes
+        self.assertNotIn('--generate-notes', scripts)  # no GitHub-generated fallback: publish refuses empty notes
+        self.assertEqual(scripts.count('python3 release_artifacts.py publish'), 1)
 
     def test_notes_are_read_from_the_tag_message_only_for_an_annotated_tag(self):
         # Lightweight tags have no message: %(contents) is read only when %(objecttype) is "tag".
