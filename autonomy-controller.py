@@ -1079,6 +1079,18 @@ class ProjectWorker:
         env=self.env()
         env["AUTONOMY_PHASE"]=phase
         self.memory_gate()
+        fresh_due=self.pdir/"fresh-root-due"
+        if fresh_due.exists():
+            # A recovery root timed out earlier: retire it (interrupt + verify) before any fresh root.
+            try:
+                retired=subprocess.run([sys.executable,self.wrapper,"--retire-timed-out-root"],cwd=self.directory,
+                                       env=self.env(),capture_output=True,text=True,timeout=90)
+                if retired.returncode: raise ControllerError("timed-out root not retired")
+            except Exception as exc:
+                LOG.critical("%s: timed-out recovery root not verified inactive; fresh root deferred, checkpoint retained: %s",self.name,exc)
+                return 75,"previous root not verified inactive; fresh root deferred, checkpoint retained"
+            fresh_due.unlink(missing_ok=True)
+        recovering=self.pending.exists()
         if self.global_cfg.get("_memory_runtime") is not None and phase != "selection":
             token=learning.grant(self.state_home,self.pdir,self.repo,kind,number,self.pending.exists())
             instructions=learning.instruction(self.pdir,token)
@@ -1117,6 +1129,12 @@ class ProjectWorker:
                 (self.pdir/"memory-grant.json").unlink(missing_ok=True)
             if stopped:
                 self.prune_logs()
+                if recovering and not self.stop.is_set() and self.pending.exists():
+                    # A recovery execution timed out: the next run starts a fresh root instead of resuming it.
+                    with fresh_due.open("w",encoding="utf-8") as flag:
+                        flag.write("recovery timeout\n")
+                        flag.flush()
+                        os.fsync(flag.fileno())
                 if self.stop.is_set() and self.global_cfg.get("_memory_runtime") is not None:
                     self.interrupt_memory_session()
                 return 124,"terminated or timed out; checkpoint retained"

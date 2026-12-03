@@ -5,6 +5,7 @@ import tempfile
 import threading
 import unittest
 from unittest.mock import patch
+import json
 import subprocess
 import sys
 import time
@@ -194,3 +195,96 @@ class AgentSelectionTests(unittest.TestCase):
                              {**issue(9),'priority':'P0'}])
         self.assertIn('Choose based on engineering judgment',selection)
         self.assertIn('not issue numbers',selection)
+
+
+class FreshRootFlagTests(unittest.TestCase):
+    """Issue #85: only a real recovery-run execution timeout requests a fresh root (rc 124, stop unset)."""
+
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
+        self.repo=Path(self.tmp.name)/'repo'
+        self.repo.mkdir()
+        subprocess.run(['git','init','-q','-b','main',str(self.repo)],check=True)
+        cfg={'name':'example','repo':'own/repo','directory':str(self.repo),'project_owner':'own','project_number':1}
+        global_cfg={'state_dir':str(Path(self.tmp.name)/'state'),'wrapper':str(Path(self.tmp.name)/'wrapper.py'),
+                    'opencode':str(Path(self.tmp.name)/'opencode'),'cycle_timeout_seconds':1}
+        self.stop=threading.Event()
+        self.w=m.ProjectWorker(cfg,global_cfg,self.stop,threading.Lock())
+        self.w.pdir.mkdir(parents=True)
+        self.flag=self.w.pdir/'fresh-root-due'
+        # The fake process pid must never reach a real os.killpg on this host.
+        killpg=patch.object(m.os,'killpg');killpg.start();self.addCleanup(killpg.stop)
+
+    class _Proc:
+        """A fake wrapper process that never exits on its own, so the timeout or stop path runs."""
+        pid=4242
+        def poll(self): return None
+        def wait(self,timeout=None): return -15
+
+    def run_once(self,*,marker,stop_during=False,timeout=1):
+        if marker: self.w.pending.write_text(json.dumps({'status':'running','title':'t'}))
+        if stop_during: self.stop.set()
+        with patch.object(m.subprocess,'Popen',return_value=self._Proc()), \
+             patch.object(m.subprocess,'run') as run, \
+             patch.object(self.w,'drain_group'), patch.object(self.w,'prune_logs'), \
+             patch.object(self.w,'memory_gate'), patch.object(self.w,'env',return_value={}):
+            run.return_value=subprocess.CompletedProcess([],0)
+            rc,_=self.w.run_wrapper('PROMPT','issue',1,timeout_seconds=timeout)
+        return rc
+
+    def test_timeout_of_a_recovery_run_sets_the_flag(self):
+        self.assertEqual(self.run_once(marker=True),124)
+        self.assertTrue(self.flag.exists())
+
+    def test_timeout_of_the_initial_run_does_not_set_the_flag(self):
+        self.assertEqual(self.run_once(marker=False),124)
+        self.assertFalse(self.flag.exists(), 'no recovery marker means a plain retry, not a fresh root')
+
+    def test_stop_during_a_recovery_run_does_not_set_the_flag(self):
+        self.assertEqual(self.run_once(marker=True,stop_during=True),124)
+        self.assertFalse(self.flag.exists(), 'controller shutdown is not a recovery timeout')
+
+    def test_failed_retire_defers_the_fresh_root_and_keeps_the_flag(self):
+        self.flag.write_text('recovery timeout\n')
+        with patch.object(m.subprocess,'run',return_value=subprocess.CompletedProcess([],2,'','not verified')) as run, \
+             patch.object(m.subprocess,'Popen') as popen, patch.object(self.w,'memory_gate'), \
+             patch.object(self.w,'env',return_value={}):
+            rc,tail=self.w.run_wrapper('PROMPT','issue',1)
+        self.assertEqual(rc,75)
+        self.assertIn('fresh root deferred',tail)
+        self.assertFalse(popen.called, 'no fresh root may start while the old root is unverified')
+        self.assertTrue(self.flag.exists())
+        self.assertIn('--retire-timed-out-root',run.call_args.args[0])
+
+    def test_quota_or_other_exit_during_a_recovery_run_returns_its_rc_and_sets_no_flag(self):
+        """A recovery run that exits on its own (quota text in the log) keeps its rc, never the timeout path."""
+        class Exited:
+            pid=4243
+            def __init__(self,rc,output): self.rc=rc; self.output=output
+            def poll(self): return self.rc
+            def wait(self,timeout=None): return self.rc
+        for rc in (1,78):
+            with self.subTest(rc=rc):
+                self.flag.unlink(missing_ok=True)
+                self.w.pending.write_text(json.dumps({'status':'running','title':'t'}))
+                def fake_popen(argv,cwd=None,env=None,stdout=None,stderr=None,start_new_session=None,*,rc=rc,**kw):
+                    stdout.write('HTTP 429 Too Many Requests: quota reached\n')
+                    return Exited(rc,stdout)
+                with patch.object(m.subprocess,'Popen',side_effect=fake_popen), \
+                     patch.object(m.subprocess,'run',return_value=subprocess.CompletedProcess([],0,'','')), \
+                     patch.object(self.w,'drain_group'), patch.object(self.w,'prune_logs'), \
+                     patch.object(self.w,'memory_gate'), patch.object(self.w,'env',return_value={}):
+                    got,tail=self.w.run_wrapper('PROMPT','issue',1,timeout_seconds=60)
+                self.assertEqual(got,rc)
+                self.assertIn('429',tail)
+                self.assertFalse(self.flag.exists(), 'a non-timeout exit never requests a fresh root')
+
+    def test_successful_retire_clears_the_flag_before_the_fresh_root(self):
+        self.flag.write_text('recovery timeout\n')
+        with patch.object(m.subprocess,'run',return_value=subprocess.CompletedProcess([],0,'','')), \
+             patch.object(m.subprocess,'Popen',return_value=self._Proc()) as popen, \
+             patch.object(self.w,'drain_group'), patch.object(self.w,'prune_logs'), \
+             patch.object(self.w,'memory_gate'), patch.object(self.w,'env',return_value={}):
+            self.w.run_wrapper('PROMPT','issue',1,timeout_seconds=1)
+        self.assertFalse(self.flag.exists())
+        self.assertTrue(popen.called)

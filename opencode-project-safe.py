@@ -1069,6 +1069,27 @@ def interrupt_owned():
         time.sleep(1)
 
 
+def retire_timed_out_root():
+    """Retire a timed-out recovery root so the controller may start a fresh root for the same task.
+
+    The old root session is interrupted and must be proven inactive; it is never deleted and
+    the checkout is never touched. The pending marker is removed only after the drain is verified
+    and the checkout is in a safe state. Any ambiguity preserves the marker and fails closed.
+    """
+    verify_v2_service()
+    if not STATE.exists(): return 0
+    marker=load_marker()
+    if previous_guard_alive(marker):
+        raise RuntimeError("Previous guard process is still running: PID " + str(marker.get("pid")))
+    retired=resolve_pending_root(marker)
+    interrupt_owned()
+    if active_sessions(): raise RuntimeError("Project sessions still active after interrupt; marker preserved")
+    if not repo_ready(): raise RuntimeError("Checkout not safe to replace the timed-out root")
+    STATE.unlink()
+    log("Retired timed-out recovery root " + str(retired) + "; fresh root may start for the same task")
+    return 0
+
+
 ORACLE_PAGE_CAP = 20
 
 
@@ -1449,6 +1470,12 @@ def main():
         try: sys.exit(interrupt_owned())
         except Exception as exc:
             log("INTERRUPT NOT VERIFIED: " + str(exc))
+            sys.exit(2)
+
+    if sys.argv[1:] == ["--retire-timed-out-root"]:
+        try: sys.exit(retire_timed_out_root())
+        except Exception as exc:
+            log("TIMED-OUT ROOT NOT VERIFIED; marker PRESERVED: " + str(exc))
             sys.exit(2)
 
     if sys.argv[1:] == ["--release-settled"]:
