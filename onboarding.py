@@ -163,14 +163,11 @@ def project_for(repo, owner, config):
     # Reject contamination by another repository BEFORE linking or any other
     # mutation (ordinary controller filters foreign issues but onboarding never
     # adopts a shared project).
-    raw=gh('project','item-list',str(number),'--owner',owner,'--format','json','--limit','1000')
-    rows=raw.get('items')
-    if not isinstance(rows,list) or raw.get('totalCount',len(rows))>len(rows): raise ValueError('Project item list incomplete')
-    for item in rows:
+    for item in project.all_items():
         content=item.get('content') or {}
         if content.get('type','').lower()=='issue' and not c.normalize_project_item(item,repo):
             raise ValueError('Existing Project contains issues from another repository')
-    run('gh','project','link',str(number),'--owner',owner,'--repo',repo)
+    c.command(['gh','project','link',str(number),'--owner',owner,'--repo',repo],timeout=120)
     project.ensure_metadata()
     return project,p.get('url') or gh('project','view',str(number),'--owner',owner,'--format','json')['url']
 
@@ -265,15 +262,16 @@ def add_required_check_ruleset(repo, branch, check):
           'rules':[{'type':'required_status_checks','parameters':{'strict_required_status_checks_policy':False,
                     'do_not_enforce_on_create':False,
                     'required_status_checks':[{'context':check,'integration_id':GITHUB_ACTIONS_INTEGRATION_ID}]}}]}
-    # c.command is not reused: it has no stdin support, and the JSON body must go through --input -.
+    # The JSON body goes through stdin (--input -) and the shared GitHub budget, like every other gh call.
     try:
-        proc=subprocess.run(['gh','api','--method','POST',f'repos/{repo}/rulesets','--input','-'],
-                            input=json.dumps(body),text=True,capture_output=True,timeout=120)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise ValueError(f"Adding ruleset '{RULESET_NAME}' on '{branch}' did not complete ({_detail(exc)}). If ruleset '{RULESET_NAME}' now exists in GitHub (a lost response), rerun onboarding. Otherwise owner action: enable rulesets for this repository or require status check '{check}' manually, then rerun onboarding.") from exc
-    if proc.returncode:
-        detail=(proc.stderr or '').strip()[:400]
-        raise ValueError(f"GitHub refused to add ruleset '{RULESET_NAME}' on '{branch}' ({detail}). If ruleset '{RULESET_NAME}' now exists in GitHub (a lost response), rerun onboarding. Otherwise owner action: enable rulesets for this repository (plan or visibility may not allow them), or require status check '{check}' manually, then rerun onboarding.")
+        c.command(['gh','api','--method','POST',f'repos/{repo}/rulesets','--input','-'],timeout=120,input=json.dumps(body))
+    except c.GitHubRateLimited:
+        raise  # a throttle is not a refused ruleset: the caller waits and reruns, nothing was decided
+    except c.ControllerError as exc:
+        detail=_detail(exc)
+        if 'timed out' in str(exc).lower() or 'timeout' in str(exc).lower():
+            raise ValueError(f"Adding ruleset '{RULESET_NAME}' on '{branch}' did not complete ({detail}). If ruleset '{RULESET_NAME}' now exists in GitHub (a lost response), rerun onboarding. Otherwise owner action: enable rulesets for this repository or require status check '{check}' manually, then rerun onboarding.") from exc
+        raise ValueError(f"GitHub refused to add ruleset '{RULESET_NAME}' on '{branch}' ({detail[:400]}). If ruleset '{RULESET_NAME}' now exists in GitHub (a lost response), rerun onboarding. Otherwise owner action: enable rulesets for this repository (plan or visibility may not allow them), or require status check '{check}' manually, then rerun onboarding.") from exc
 
 
 def warn_if_not_enforced(entry):
@@ -365,12 +363,12 @@ def import_issues(project):
     Public repositories accept issues from anyone; an outsider's issue must never
     be auto-scheduled. Missing or unknown author_association fails closed.
     """
-    seen={i['number'] for i in project.items()}
+    seen={i['number'] for i in (c.normalize_project_item(r,project.repo) for r in project.all_items()) if i}
     issues=c.gh_api_pages(f'repos/{project.repo}/issues?state=open&per_page=100',max_items=10000)
     for issue in issues:
         if issue.get('pull_request') or issue['number'] in seen or releases.is_renovate_identity(issue.get('user')): continue
         if str(issue.get('author_association') or '').upper() not in TRUSTED_ASSOCIATIONS: continue
-        run('gh','project','item-add',str(project.number),'--owner',project.owner,'--url',issue['html_url'])
+        c.command(['gh','project','item-add',str(project.number),'--owner',project.owner,'--url',issue['html_url']],timeout=120)
 
 
 def onboard(url=None):
@@ -397,10 +395,10 @@ def onboard(url=None):
     bootstrap=find_or_create_bootstrap(repo,project.number,user)
     # Onboarding created or verified this issue itself, so it admits it explicitly
     # instead of depending on the author_association import rule. Idempotent on resume.
-    if not any(i['number']==bootstrap for i in project.items()):
-        run('gh','project','item-add',str(project.number),'--owner',project.owner,'--url',f'https://github.com/{repo}/issues/{bootstrap}')
+    if project.item(bootstrap) is None:
+        c.command(['gh','project','item-add',str(project.number),'--owner',project.owner,'--url',f'https://github.com/{repo}/issues/{bootstrap}'],timeout=120)
     import_issues(project)
-    if not any(i['number']==bootstrap for i in project.items()): raise ValueError('Bootstrap is not present in the dedicated Project')
+    if project.item(bootstrap) is None: raise ValueError('Bootstrap is not present in the dedicated Project')
     # Release gates fail closed on a missing label, so it exists before the repository is configured.
     ensure_release_blocker_label(repo)
     cfg={'name':name,'enabled':True,'repo':repo,'directory':str(directory),'base_branch':branch,

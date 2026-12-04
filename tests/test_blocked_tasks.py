@@ -7,6 +7,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import project_board_lookup
+
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location('blocked_controller', str(ROOT / 'autonomy-controller.py'))
 m = importlib.util.module_from_spec(SPEC)
@@ -68,6 +70,9 @@ class BlockedTaskBase(unittest.TestCase):
         p = patch.object(m, 'renovate_prs', return_value=[])
         p.start()
         self.addCleanup(p.stop)
+        p = patch.object(m.GitHubProject, 'item', new=project_board_lookup.item_from_active)
+        p.start()
+        self.addCleanup(p.stop)
         self.board = [issue(11)]
 
     def fake_gh_json(self, *args, **kw):
@@ -83,7 +88,7 @@ class BlockedTaskBase(unittest.TestCase):
 
     def iterate(self, board=None):
         w = self.worker
-        with patch.object(w.project, 'items', return_value=board if board is not None else self.board):
+        with patch.object(w.project, 'active_items', return_value=board if board is not None else self.board):
             return w.one_iteration()
 
 class BlockedReasonParsing(unittest.TestCase):
@@ -480,7 +485,8 @@ class RestoreCrashAndMaintenance(BlockedTaskBase):
              patch.object(w, 'related_pr', side_effect=lambda *a: dict(renovate)), \
              patch.object(m, 'is_renovate', return_value=True), \
              patch.object(w, 'run_wrapper', side_effect=fake_run), \
-             patch.object(m.time, 'time', return_value=time.time() + w.interval + 5):
+             patch.object(m.time, 'time', return_value=time.time() + w.interval + 5), \
+             patch.object(w.project, 'active_items', return_value=self.board):
             w.recheck_blockers()
             w.one_iteration()
         self.assertEqual(calls, [('renovate', 40)])

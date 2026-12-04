@@ -1328,6 +1328,54 @@ def diagnose(target: Path, *, unit_dir: Path, bin_dir: Path) -> tuple[list[str],
     return failures, warnings
 
 
+GITHUB_API_STALE_SECONDS = 900
+
+
+def _iso_utc(stamp: float) -> str:
+    return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(stamp))
+
+
+def github_api_lines(path: Path, now: float | None = None) -> list[str]:
+    """Read-only GitHub budget view from state/github-api.json. No API call; stale or missing data is said so."""
+    data = _read_json(path)
+    if not isinstance(data, dict):
+        return ['github api: unknown (no state recorded yet)']
+    now = time.time() if now is None else now
+    saved = data.get('saved_at')
+    age = now - float(saved) if isinstance(saved, (int, float)) else None
+    freshness = 'unknown' if age is None else ('stale' if age > GITHUB_API_STALE_SECONDS else 'fresh')
+    lines = [f'github api state: {freshness}' + (f' (saved {int(age)}s ago)' if age is not None else '')]
+    resources = data.get('resources') if isinstance(data.get('resources'), dict) else {}
+    for name in ('core', 'graphql', 'search'):
+        obs = resources.get(name) if isinstance(resources.get(name), dict) else {}
+        reset = obs.get('reset')
+        observed = obs.get('observed_at')
+        seen = _iso_utc(float(observed)) if isinstance(observed, (int, float)) else 'unknown'
+        note = '' if freshness == 'fresh' else ' (stale)'
+        lines.append(f'github {name}{note}: remaining {obs.get("remaining", "unknown")}/{obs.get("limit", "unknown")}'
+                     f', reset {reset if reset is not None else "unknown"}, observed {seen}')
+    cooldowns = data.get('cooldowns') if isinstance(data.get('cooldowns'), dict) else {}
+    for name, entry in sorted(cooldowns.items()):
+        until = float(entry.get('until', 0)) if isinstance(entry, dict) else 0
+        if until > now:
+            lines.append(f'github cooldown {name}: until {time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(until))}')
+    hour = int(now // 3600)
+    counters = data.get('counters') if isinstance(data.get('counters'), dict) else {}
+    for project, buckets in sorted(counters.items()):
+        if not isinstance(buckets, dict):
+            continue
+        cur = [b for b in (buckets.get(str(h)) for h in (hour - 1, hour)) if isinstance(b, dict)]
+        totals = {k: sum(int(b.get(k, 0)) for b in cur) for k in ('cli', 'http', 'no_headers')}
+        # A zero point count is only meaningful once GraphQL points were recorded; before that it is unmeasured.
+        points = ('not measured' if not any('points' in b for b in cur)
+                  else str(sum(int(b.get('points', 0)) for b in cur)))
+        note = '' if freshness == 'fresh' else ' (stale)'
+        lines.append(f'project {project} last 2h{note}: gh CLI invocations {totals["cli"]}; '
+                     f'HTTP requests (measured) {totals["http"]}; invocations without headers {totals["no_headers"]}; '
+                     f'GraphQL points (reported by GitHub for controller queries) {points}')
+    return lines
+
+
 def status_lines(target: Path, *, active: bool | None) -> list[str]:
     """Human-readable status. Read-only: takes the service state from the caller.
 
@@ -1350,6 +1398,7 @@ def status_lines(target: Path, *, active: bool | None) -> list[str]:
         lines.append(f'project {name}: phase {phase}{pending}')
     if not names:
         lines.append('projects: none with state')
+    lines.extend(github_api_lines(target / 'state' / 'github-api.json'))
     drain = [n for n in (DRAIN_REQUEST, DRAIN_READY) if (target / 'state' / n).exists()]
     lines.append(f'drain files: {", ".join(drain) or "none"}')
     failure = target / 'state' / 'memory' / 'failure'

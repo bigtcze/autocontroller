@@ -318,12 +318,12 @@ class InterruptionResumeTests(OnboardingCase):
             'project create': [fault(['project', 'create'], 'after')],
             'project link': [fault(['project', 'link'])],
             'project field-list': [fault(['project', 'field-list'])],
-            'project item-list': [fault(['project', 'item-list'])],
+            'project item-list': [fault(['api', 'graphql'])],
             'issues list': [fault(['GET', f'repos/{repo}/issues'])],
             'POST issue': [fault(['POST', 'repos/'], 'after')],
             'first item-add': [fault(['project', 'item-add'], 'after')],
             'later item-add': [fault(['project', 'item-add'], 'before', skip=1)],
-            'final item-list': [fault(['project', 'item-list'], skip=2)],
+            'final item-list': [fault(['api', 'graphql'], skip=2)],
         }
         if name in gh_faults:
             world.set_gh_faults(gh_faults[name])

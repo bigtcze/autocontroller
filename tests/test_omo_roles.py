@@ -36,6 +36,13 @@ class FollowUpProjectIdentity(unittest.TestCase):
         self.assertNotIn('owner `org`, number 7', other)
         self.assertNotIn('item-add 7 --owner org', other)
 
+    def test_membership_check_is_the_ceiling_free_issue_view(self):
+        p = mod.work_prompt('org/project', 'issue', 42, ISSUE_URL, **PROJECT)
+        self.assertIn('gh issue view <issue-number> --repo org/project --json projectItems', p)
+        self.assertNotIn('item-list', p)
+        self.assertNotIn('--limit 1000', p)
+        self.assertNotIn('totalCount', p)
+
     def test_follow_up_blocker_rule_uses_the_configured_label(self):
         p = mod.work_prompt('org/project', 'issue', 42, ISSUE_URL, blocker_label='ship-blocker', **PROJECT)
         self.assertIn('ship-blocker', p)

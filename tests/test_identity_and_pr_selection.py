@@ -110,7 +110,7 @@ class RenovateCycleRefusalTests(unittest.TestCase):
         # Backoff is in force: the selector must not pick it again.
         with patch.object(self.w,'ensure_unsafe_group_gone'),patch.object(self.w,'quota_until',return_value=0), \
              patch.object(self.w,'checkout_neutral',return_value=True),patch.object(self.w,'bootstrap_gate',return_value=False), \
-             patch.object(m,'renovate_prs',return_value=[spoofed]),patch.object(self.w.project,'items',return_value=[]), \
+             patch.object(m,'renovate_prs',return_value=[spoofed]),patch.object(self.w.project,'active_items',return_value=[]), \
              patch.object(self.w,'_cycle') as cycle:
             self.w.one_iteration()
         cycle.assert_not_called()

@@ -132,8 +132,9 @@ class SelectionTests(unittest.TestCase):
 
     def test_project_list_fails_closed_on_truncation(self):
         gp=m.GitHubProject("example-owner/example-project","example-owner",1)
-        with patch.object(m,"gh_json",return_value={"items":[],"totalCount":100}):
-            with self.assertRaises(m.ControllerError):gp.items()
+        page={"data":{"repositoryOwner":{"projectV2":{"items":{"totalCount":100,"pageInfo":{"hasNextPage":False,"endCursor":None},"nodes":[]}}}}}
+        with patch.object(m,"gh_call",return_value=(0,json.dumps(page),"")):
+            with self.assertRaises(m.ControllerError):gp.active_items()
     def test_pr_completion_url_validation(self):
         self.assertTrue(m.PR_URL.match("https://github.com/example-owner/example-project/pull/14"))
     def test_state_write_is_atomic_and_private(self):
@@ -159,22 +160,40 @@ class WorkerTests(unittest.TestCase):
         self.assertGreater(self.w.retry_map()["issue:3"]["until"],600)
         self.assertEqual(self.w.retry_map()["issue:3"]["failures"],1)
     def test_idle_does_not_spawn_opencode(self):
-        with patch.object(self.w,"quota_until",return_value=0),patch.object(self.w.project,"items",return_value=[]),patch.object(m,"renovate_prs",return_value=[]),patch.object(self.w,"run_wrapper") as wrapper:
-            self.assertEqual(self.w.one_iteration(),300)
+        with patch.object(self.w,"quota_until",return_value=0),patch.object(self.w.project,"active_items",return_value=[]),patch.object(m,"renovate_prs",return_value=[]),patch.object(self.w,"run_wrapper") as wrapper:
+            self.assertEqual(self.w.one_iteration(),self.w.idle_poll_seconds())
             wrapper.assert_not_called()
+
+    def test_idle_polls_are_spread_by_a_stable_per_project_offset(self):
+        offset=m.idle_poll_offset("example-project",300)
+        self.assertTrue(0<=offset<30)
+        self.assertEqual(self.w.idle_poll_seconds(),300+offset)
+        # Stable across restarts, and different projects get different offsets (no lockstep polling).
+        self.assertEqual(m.idle_poll_offset("example-project",300),offset)
+        self.assertEqual({m.idle_poll_offset(n,300) for n in ("alpha","beta","gamma","delta","epsilon")}!={offset},True)
+        self.assertEqual(m.idle_poll_offset("example-project",9),0)     # small intervals get no offset
+
+    def test_only_idle_polls_get_the_offset_not_ci_or_post_cycle(self):
+        # Post-cycle, CI and release delays keep their configured values: the offset is idle-only.
+        self.w.global_cfg={"state_dir":self.tmp.name,"ci_poll_seconds":90,"post_cycle_seconds":15}
+        self.assertEqual(self.w.next_cycle_delay(),15)
+        self.w.cycle_state.parent.mkdir(parents=True,exist_ok=True)
+        self.w.cycle_state.write_text(json.dumps({"kind":"issue","number":1,"phase":"ci"}),encoding="utf-8")
+        self.assertEqual(self.w.next_cycle_delay(),90)
+        self.assertNotEqual(self.w.idle_poll_seconds(),self.w.interval)
     def test_renovate_has_priority_over_backlog(self):
         pr={"number":42,"html_url":"https://github.com/example-owner/example-project/pull/42"}
-        with patch.object(self.w,"quota_until",return_value=0),patch.object(self.w.project,"items") as items,patch.object(m,"renovate_prs",return_value=[pr]),patch.object(self.w,"_cycle") as cycle:
+        with patch.object(self.w,"quota_until",return_value=0),patch.object(self.w.project,"active_items",return_value=[]) as items,patch.object(m,"renovate_prs",return_value=[pr]),patch.object(self.w,"_cycle") as cycle:
             self.w.one_iteration()
             cycle.assert_called_once_with("renovate",42,pr["html_url"],None)
-            items.assert_not_called()
+            items.assert_called_once()  # the board is read before any Renovate decision (S3)
     def test_pending_cycle_recovery_first(self):
         m.json_atomic(self.w.cycle_state,{"kind":"issue","number":3,"url":"https://github.com/example-owner/example-project/issues/3"})
         m.json_atomic(self.w.pending,{'status':'resuming','session_id':'ses-test'})
-        with patch.object(self.w,"quota_until",return_value=0),patch.object(self.w,"_cycle") as cycle,patch.object(self.w.project,"items") as items:
+        with patch.object(self.w,"quota_until",return_value=0),patch.object(self.w,"_cycle") as cycle,patch.object(self.w.project,"active_items",return_value=[]) as items:
             self.w.one_iteration()
             cycle.assert_called_once()
-            items.assert_not_called()
+            items.assert_called_once()  # read before the checkpoint resume starts work (S3)
     def test_quota_survives_restart(self):
         with patch.object(m.time,"time",return_value=100):self.w.quota_pause()
         self.assertGreater(self.w.quota_until(),100)

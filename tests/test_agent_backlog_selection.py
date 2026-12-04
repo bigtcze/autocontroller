@@ -7,6 +7,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import project_board_lookup
+
 ROOT=Path(__file__).resolve().parents[1]
 SPEC=importlib.util.spec_from_file_location('selection_controller',str(ROOT/'autonomy-controller.py'))
 m=importlib.util.module_from_spec(SPEC)
@@ -35,11 +37,14 @@ class AgentBacklogSelection(unittest.TestCase):
             mock.start(); self.addCleanup(mock.stop)
         mock=patch.object(w,'quota_until',return_value=0)
         mock.start();self.addCleanup(mock.stop)
+        # Exact lookups answer from the same fake board as active_items (see tests/project_board_lookup.py).
+        mock=patch.object(m.GitHubProject,'item',new=project_board_lookup.item_from_active)
+        mock.start();self.addCleanup(mock.stop)
 
     def run_one(self,cards):
         w=self.worker
         with patch.object(m,'renovate_prs',return_value=[]), \
-             patch.object(w.project,'items',return_value=cards), \
+             patch.object(w.project,'active_items',return_value=cards), \
              patch.object(w,'quota_until',return_value=0):
             return w.one_iteration()
 
@@ -97,7 +102,7 @@ class AgentBacklogSelection(unittest.TestCase):
             self.run_one([issue(10)])
             self.assertFalse(w.cycle_state.exists())
             self.assertEqual(m.json_read(w.selector_skip)['signature'],'unchanged')
-            self.assertEqual(self.run_one([issue(10)]),300)
+            self.assertEqual(self.run_one([issue(10)]),w.idle_poll_seconds())
         run.assert_called_once()
         self.assertEqual(signature.call_count,2)
 
@@ -116,7 +121,7 @@ class AgentBacklogSelection(unittest.TestCase):
                                     'url':'https://github.com/org/repo'})
         m.json_atomic(w.pending,{'status':'resuming','session_id':'ses-demo'})
         with patch.object(w,'select_next_issue') as select,patch.object(m,'renovate_prs') as prs, \
-             patch.object(w.project,'items',return_value=[issue(77)]):
+             patch.object(w.project,'active_items',return_value=[issue(77)]):
             w.one_iteration()
         self.assertEqual(select.call_args.kwargs['checkpoint']['kind'],'selection')
         prs.assert_not_called()
@@ -134,8 +139,8 @@ class AgentBacklogSelection(unittest.TestCase):
     def test_no_work_no_agent(self):
         w=self.worker
         with patch.object(w,'run_wrapper') as run:
-            self.assertEqual(self.run_one([]),300)
-            self.assertEqual(self.run_one([issue(10,status='Completed')]),300)
+            self.assertEqual(self.run_one([]),w.idle_poll_seconds())
+            self.assertEqual(self.run_one([issue(10,status='Completed')]),w.idle_poll_seconds())
         run.assert_not_called()
 
     def test_readonly_selection_if_dirty_refuses_and_preserves_checkpoint(self):
@@ -219,7 +224,7 @@ class OutsiderCommentWake(unittest.TestCase):
         w=self.worker
         base=[activity_row(10,updated='2026-11-25T08:00:00Z')]
         with patch.object(w,'run_wrapper',return_value=(0,'AUTOCONTROLLER_NO_ACTION')) as run, \
-             patch.object(w.project,'items',return_value=self.board()):
+             patch.object(w.project,'active_items',return_value=self.board()):
             self.run_with_activity(base,None)
             self.assertEqual(run.call_count,1)
             # Outsider comment: updated_at and comments bump; no content change.
@@ -234,7 +239,7 @@ class OutsiderCommentWake(unittest.TestCase):
         w=self.worker
         m.json_atomic(w.selector_skip,{'signature':'legacy-string','review_after':time.time()+86400})
         with patch.object(w,'run_wrapper',return_value=(0,'AUTOCONTROLLER_NO_ACTION')) as run, \
-             patch.object(w.project,'items',return_value=self.board()):
+             patch.object(w.project,'active_items',return_value=self.board()):
             self.run_with_activity([activity_row(10,updated='2026-11-26T08:00:00Z')],None)
             self.assertEqual(run.call_count,1)
             self.run_with_activity([activity_row(10,updated='2026-11-26T09:00:00Z',comments=3)],None)
@@ -244,16 +249,16 @@ class OutsiderCommentWake(unittest.TestCase):
     def test_body_edit_wakes_after_no_action(self):
         w=self.worker
         with patch.object(w,'run_wrapper',return_value=(0,'AUTOCONTROLLER_NO_ACTION')) as run:
-            with patch.object(w.project,'items',return_value=self.board(body='a'*64)):
+            with patch.object(w.project,'active_items',return_value=self.board(body='a'*64)):
                 self.run_with_activity([activity_row(10,updated='2026-11-25T08:00:00Z')],None)
-            with patch.object(w.project,'items',return_value=self.board(body='b'*64)):
+            with patch.object(w.project,'active_items',return_value=self.board(body='b'*64)):
                 self.run_with_activity([activity_row(10,updated='2026-11-25T08:00:00Z')],None)
         self.assertEqual(run.call_count,2)
 
     def test_label_change_wakes_after_no_action(self):
         w=self.worker
         with patch.object(w,'run_wrapper',return_value=(0,'AUTOCONTROLLER_NO_ACTION')) as run, \
-             patch.object(w.project,'items',return_value=self.board()):
+             patch.object(w.project,'active_items',return_value=self.board()):
             self.run_with_activity([activity_row(10,updated='2026-11-25T08:00:00Z')],None)
             self.run_with_activity([activity_row(10,updated='2026-11-25T08:00:00Z',labels=('bug',))],None)
         self.assertEqual(run.call_count,2)
@@ -261,9 +266,9 @@ class OutsiderCommentWake(unittest.TestCase):
     def test_status_change_wakes_after_no_action(self):
         w=self.worker
         with patch.object(w,'run_wrapper',return_value=(0,'AUTOCONTROLLER_NO_ACTION')) as run:
-            with patch.object(w.project,'items',return_value=self.board(status='Backlog')):
+            with patch.object(w.project,'active_items',return_value=self.board(status='Backlog')):
                 self.run_with_activity([activity_row(10,updated='2026-11-25T08:00:00Z')],None)
-            with patch.object(w.project,'items',return_value=self.board(status='Todo')):
+            with patch.object(w.project,'active_items',return_value=self.board(status='Todo')):
                 self.run_with_activity([activity_row(10,updated='2026-11-25T08:00:00Z')],None)
         self.assertEqual(run.call_count,2)
 
@@ -273,7 +278,7 @@ class OutsiderCommentWake(unittest.TestCase):
         w=self.worker
         board=[dict(issue(10),body_sha256='a'*64),dict(issue(11),body_sha256='c'*64)]
         with patch.object(w,'run_wrapper',return_value=(0,'AUTOCONTROLLER_NO_ACTION')) as run, \
-             patch.object(w.project,'items',return_value=board):
+             patch.object(w.project,'active_items',return_value=board):
             self.run_with_activity([activity_row(10,updated='2026-11-25T08:00:00Z')],None)
             self.run_with_activity([activity_row(10,updated='2026-11-25T08:00:00Z'),
                                     activity_row(11,updated='2026-11-26T09:00:00Z',comments=4)],None)
@@ -284,9 +289,9 @@ class OutsiderCommentWake(unittest.TestCase):
     def test_released_board_membership_change_still_wakes(self):
         w=self.worker
         with patch.object(w,'run_wrapper',return_value=(0,'AUTOCONTROLLER_NO_ACTION')) as run:
-            with patch.object(w.project,'items',return_value=self.board()):
+            with patch.object(w.project,'active_items',return_value=self.board()):
                 self.run_with_activity([activity_row(10,updated='2026-11-25T08:00:00Z')],None)
-            with patch.object(w.project,'items',return_value=self.board()+[dict(issue(12),body_sha256='e'*64)]):
+            with patch.object(w.project,'active_items',return_value=self.board()+[dict(issue(12),body_sha256='e'*64)]):
                 self.run_with_activity([activity_row(10,updated='2026-11-25T08:00:00Z')],None)
         self.assertEqual(run.call_count,2)
 
@@ -313,7 +318,7 @@ class SelectionReconcile(unittest.TestCase):
         w=self.w
         with patch.object(w,'checkout_neutral',return_value=True), \
              patch.object(w,'run_wrapper',return_value=(0,'AUTOCONTROLLER_SELECT_ISSUE #18')) as model, \
-             patch.object(w.project,'items',side_effect=[RuntimeError('temporary GitHub failure'),[issue(18)]]), \
+             patch.object(w.project,'item',side_effect=[RuntimeError('temporary GitHub failure'),issue(18)]), \
              patch.object(m,'issue_state',return_value='open'), \
              patch.object(w.project,'set_status'):
             with self.assertRaises(RuntimeError):

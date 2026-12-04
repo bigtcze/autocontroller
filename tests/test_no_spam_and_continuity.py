@@ -48,7 +48,8 @@ class Continuity(unittest.TestCase):
 
     def test_cooldown_short_circuits_github_and_agent(self):
         self.w.quota_pause()
-        with patch.object(m,'renovate_prs') as prs, patch.object(self.w,'run_wrapper') as run:
+        with patch.object(m,'renovate_prs') as prs, patch.object(self.w,'run_wrapper') as run, \
+             patch.object(self.w.project,'active_items',return_value=[]):
             wait=self.w.one_iteration()
             self.assertGreater(wait,1)
             prs.assert_not_called();run.assert_not_called()
@@ -57,7 +58,7 @@ class Continuity(unittest.TestCase):
         # Quota cooldown without an active release coordinator must not touch GitHub at all.
         self.w.quota_pause()
         with patch.object(m,'gh_json') as gh, patch.object(m,'gh_api_pages') as pages, \
-             patch.object(m,'renovate_prs') as prs, patch.object(self.w.project,'items') as items, \
+             patch.object(m,'renovate_prs') as prs, patch.object(self.w.project,'active_items') as items, \
              patch.object(self.w,'release_step') as step, patch.object(self.w,'run_wrapper') as run:
             wait=self.w.one_iteration()
             self.assertGreater(wait,1)
@@ -68,7 +69,7 @@ class Continuity(unittest.TestCase):
         self.w.release_cfg={'enabled':True}
         self.w.quota_pause()
         with patch.object(m,'gh_json') as gh, patch.object(m,'gh_api_pages') as pages, \
-             patch.object(m,'renovate_prs') as prs, patch.object(self.w.project,'items') as items, \
+             patch.object(m,'renovate_prs') as prs, patch.object(self.w.project,'active_items') as items, \
              patch.object(self.w,'release_step') as step, patch.object(self.w,'run_wrapper') as run:
             self.w.one_iteration()
             gh.assert_not_called();pages.assert_not_called();prs.assert_not_called()
@@ -79,6 +80,7 @@ class Continuity(unittest.TestCase):
         m.json_atomic(self.w.cycle_state,checkpoint)
         with patch.object(self.w,'checkout_neutral',return_value=True), \
              patch.object(self.w,'quota_until',return_value=0), \
+             patch.object(self.w.project,'active_items',return_value=[]), \
              patch.object(m,'renovate_prs') as prs, patch.object(self.w,'_cycle') as cycle:
             self.w.one_iteration()
             cycle.assert_called_once_with('issue',28,checkpoint['url'],None)
@@ -95,7 +97,7 @@ class Continuity(unittest.TestCase):
         with patch.object(self.w,'checkout_neutral',return_value=True), \
              patch.object(self.w,'quota_until',return_value=0), \
              patch.object(m,'renovate_prs',return_value=[]), \
-             patch.object(self.w.project,'items',return_value=[
+             patch.object(self.w.project,'active_items',return_value=[
                   {'number':19,'status':'In Progress','url':url,'item_id':'X'},
                   {'number':20,'status':'Backlog','url':'https://github.com/org/app/issues/20','item_id':'Y'}]), \
              patch.object(self.w,'select_next_issue') as select:
@@ -111,6 +113,7 @@ class Continuity(unittest.TestCase):
         self.assertTrue(self.w.cycle_state.exists())
         with patch.object(self.w,'checkout_neutral',return_value=False), \
              patch.object(self.w,'quota_until',return_value=0), \
+             patch.object(self.w.project,'active_items',return_value=[]), \
              patch.object(m,'renovate_prs') as prs, patch.object(self.w,'_cycle') as cycle:
             # The retry is active so there is no new agent call or unrelated PR.
             self.w.one_iteration()
@@ -127,6 +130,7 @@ class Continuity(unittest.TestCase):
         second=self.make_worker()
         with patch.object(second,'quota_until',return_value=0), \
              patch.object(second,'checkout_neutral',return_value=True), \
+             patch.object(second.project,'active_items',return_value=[]), \
              patch.object(second,'_cycle') as cycle, patch.object(m,'renovate_prs') as prs:
             second.one_iteration()
             cycle.assert_called_once_with('issue',23,url,None)
@@ -182,6 +186,7 @@ class Continuity(unittest.TestCase):
             self.w.pending.unlink()
             return ''
         with patch.object(self.w,'quota_until',return_value=0), \
+             patch.object(self.w.project,'active_items',return_value=[]), \
              patch.object(m,'command',side_effect=fake_command), \
              patch.object(self.w,'_cycle') as cycle:
             self.w.one_iteration()

@@ -147,7 +147,7 @@ class CoordinatorHarness(unittest.TestCase):
 
     def run_release(self, ai_allowed: bool = True):
         """One release_step over the current Project items, as one_iteration would call it."""
-        self.worker.release_step(self.worker.project.items(), ai_allowed=ai_allowed)
+        self.worker.release_step(self.worker.project.active_items(), ai_allowed=ai_allowed)
 
     def tag_commit(self, tag: str) -> str | None:
         """The commit a tag resolves to, through annotated tag objects (what GitHub's ref API reports)."""
@@ -1036,8 +1036,8 @@ class RenovateDecisionScenario(CoordinatorHarness):
             for _ in range(3):
                 self.run_release()
         searches = [c for c in gh.call_args_list if any('search/issues' in str(a) for a in c.args)]
-        # The one search per pass is the cache key (it sees PRs the index adds later); PR data is not refetched.
-        self.assertEqual(len(searches), 3, 'one cheap search per poll: it is part of the facts key')
+        # Inside RELEASE_RECHECK_SECONDS an unchanged main reuses the stored search; PR data is not refetched.
+        self.assertEqual(len(searches), 0, 'unchanged polls reuse the stored search until the recheck window ends')
         self.assertEqual(pr.call_count, 0, 'unchanged polls do not fetch PRs (per-PR data is cached by number)')
         self.assertEqual(self.ai_count(), 1, 'the cached decision is still used')
 
@@ -1070,6 +1070,108 @@ class RenovateDecisionScenario(CoordinatorHarness):
 
     def _restart(self):
         return ctl.ProjectWorker(self.worker.cfg, self.worker.global_cfg, threading.Event(), threading.Lock())
+
+
+class IdleReleaseCacheScenario(CoordinatorHarness):
+    """Issue #86 §3: stable release metadata is reused on idle passes for RELEASE_RECHECK_SECONDS only."""
+
+    def _released_with_renovate(self):
+        # Below the maintenance threshold: NO_RELEASE is the decision, so an idle project is quiet.
+        self.set_baseline(tag='v1.2.4', days_ago=1)
+        self.set_main(MAIN_A)
+        self.green_run(MAIN_A)
+        self.merged_pr(title=RENOVATE_TITLE, renovate=True)
+        self.ai_replies.append('NO_RELEASE')
+
+    def _gh_calls(self, passes: int) -> list[str]:
+        """gh API paths of `passes` idle release passes (the facts' search and release reads included)."""
+        seen = []
+        real = ctl.gh_json
+
+        def spy(*args, **kwargs):
+            seen.append(' '.join(str(a) for a in args))
+            return real(*args, **kwargs)
+        with mock.patch.object(ctl, 'gh_json', side_effect=spy):
+            for _ in range(passes):
+                self.run_release()
+        return seen
+
+    def test_idle_pass_after_the_first_reuses_release_and_tag_metadata(self):
+        self._released_with_renovate()
+        self.run_release()                       # first pass fills the cache
+        later = self._gh_calls(1)
+        self.assertFalse([c for c in later if 'releases?' in c or 'git/ref/tags' in c], later)
+        self.assertEqual(self.ai_count(), 1)
+
+    def test_no_release_is_cached_inside_the_window_and_reread_after_it(self):
+        # A repository with no release stores "no release" for the same window: idle passes do not re-read the list.
+        base = 1_000_000.0
+        with mock.patch.object(ctl.ProjectWorker, 'release_latest', autospec=True,
+                               side_effect=ctl.ProjectWorker.release_latest) as latest:
+            with mock.patch.object(ctl.time, 'time', return_value=base):
+                self.assertEqual(self.worker.idle_baseline(), (None, None))
+            with mock.patch.object(ctl.time, 'time', return_value=base + 10):
+                self.assertEqual(self.worker.idle_baseline(), (None, None))
+            self.assertEqual(latest.call_count, 1, 'two idle passes inside the window read the release list once')
+            with mock.patch.object(ctl.time, 'time', return_value=base + ctl.RELEASE_RECHECK_SECONDS + 1):
+                self.assertEqual(self.worker.idle_baseline(), (None, None))
+            self.assertEqual(latest.call_count, 2, 'after the window the release list is read again')
+
+    def test_expiry_rereads_the_release_and_detects_an_external_tag_move(self):
+        self._released_with_renovate()
+        self.run_release()
+        base = time.time()
+        # An external tag move, detected only once the window has expired.
+        self.store._txn(lambda d: d['repos'][REPO]['tags'].__setitem__('v1.2.4', 'e' * 40))
+        self.ai_replies.append('NO_RELEASE')
+        with mock.patch.object(ctl.time, 'time', return_value=base + ctl.RELEASE_RECHECK_SECONDS + 1):
+            later = self._gh_calls(1)
+        self.assertTrue([c for c in later if 'releases?' in c], later)
+        self.assertTrue([c for c in later if 'git/ref/tags' in c], later)
+
+    def test_delayed_search_indexing_is_caught_on_the_recheck(self):
+        self._released_with_renovate()
+        self.run_release()
+        # A merged PR the search index has not shown yet. Inside the window the cached search is reused, so the
+        # PR is not seen. Once the index catches up, the recheck after the window finds it.
+        late = self.store.add_merged_pr(REPO, days_ago=0.1, user=RENOVATE, title=RENOVATE_TITLE)
+        self.store.set_search_lag(REPO, late, True)
+        base = time.time()
+        with mock.patch.object(ctl.time, 'time', return_value=base + 1):
+            self.assertEqual(self._search_passes(1), 0, 'inside the window the cached search is reused')
+        self.store.set_search_lag(REPO, late, False)     # the index catches up
+        self.ai_replies.append('NO_RELEASE')
+        with mock.patch.object(ctl.time, 'time', return_value=base + ctl.RELEASE_RECHECK_SECONDS + 1):
+            self.assertGreater(self._search_passes(1), 0, 'the recheck searches again and sees the new PR')
+        self.assertEqual(self.ai_count(), 2, 'the newly indexed PR changes the facts, so one new decision')
+
+    def _search_passes(self, passes: int) -> int:
+        calls = self._gh_calls(passes)
+        return len([c for c in calls if 'search/issues' in c])
+
+    def test_a_new_coordinator_drops_the_cache_and_its_passes_read_fresh(self):
+        self.set_baseline(tag='v1.2.4', days_ago=20)
+        self.set_main(MAIN_A)
+        self.green_run(MAIN_A)
+        numbers = [self.merged_pr(title=RENOVATE_TITLE, renovate=True) for _ in range(2)]
+        self.attribute_main(OLD, MAIN_A, numbers)
+        self.ai_replies.append('NO_RELEASE')
+        self.run_release()                        # idle pass fills the cache; two PRs are below the threshold
+        self.assertIn('baseline_cache', self.worker.load_facts_snapshot())
+        # A third Renovate PR crosses the maintenance threshold: a MAINTENANCE coordinator opens.
+        self.ai_replies.append('MAINTENANCE')
+        numbers.append(self.merged_pr(title=RENOVATE_TITLE, renovate=True))
+        self.set_main(MAIN_B)
+        self.green_run(MAIN_B)
+        self.attribute_main(OLD, MAIN_B, numbers)
+        self.run_release()
+        self.assertEqual(self.coord().get('type'), 'MAINTENANCE', 'a coordinator was opened')
+        self.assertNotIn('baseline_cache', self.worker.load_facts_snapshot())
+        # Inside the window a coordinator pass still reads the release list and the tag ref live.
+        calls = self._gh_calls(1)
+        self.assertTrue([c for c in calls if 'releases?' in c], calls)
+        self.assertTrue([c for c in calls if 'git/ref/tags' in c], calls)
+
 
 
 class TechnicalReleaseScenario(CoordinatorHarness):
@@ -1106,6 +1208,15 @@ class TechnicalReleaseScenario(CoordinatorHarness):
         self.assertIsNone(self.store.tag(REPO, 'v1.2.5'), 'a direct commit on a technical release is never pushed')
         self.assertEqual(self.mutations_to('refs'), [], 'nothing is pushed on the technical path')
         self.assertEqual(self.coord().get('phase'), 'prepare', 'the refusal goes back to prepare')
+
+    def test_pushing_our_tag_drops_the_idle_cache(self):
+        # The cache is filled directly (idle_baseline), so only the publish path can remove it.
+        self._technical_baseline(renovate_prs=3)
+        self.worker.idle_baseline()
+        self.assertIn('baseline_cache', self.worker.load_facts_snapshot(), 'the cache exists before publish')
+        self._publish_patch('MAINTENANCE')
+        self.assertIsNotNone(self.store.tag(REPO, 'v1.2.5'), 'the coordinator pushed the tag')
+        self.assertNotIn('baseline_cache', self.worker.load_facts_snapshot())
 
     def test_unindexed_feature_pr_is_detected_at_publish_through_commit_attribution(self):
         # Item 1 / oracle Minor 2: the search index has not shown a feature PR (so the facts are clean), but its
@@ -2048,7 +2159,7 @@ class StaleRetryScheduling(CoordinatorHarness):
         ctl.json_atomic(self.worker.retries_file, {key: entry})
 
     def _open_work(self):
-        items = self.worker.project.items()
+        items = self.worker.project.active_items()
         prs = ctl.renovate_prs(REPO)
         return self.worker.open_work(items, prs, self.worker.retry_map())
 
@@ -2124,7 +2235,7 @@ class StaleRetryScheduling(CoordinatorHarness):
         with mock.patch.object(ctl, 'issue_state', side_effect=flaky):
             self.worker.recheck_blockers()              # the error is isolated: no exception escapes
         self.assertIn(f'issue:{number}', self.worker.retry_map(), 'a transient failure keeps the record')
-        items = self.worker.project.items()
+        items = self.worker.project.active_items()
         prs = ctl.renovate_prs(REPO)
         with mock.patch.object(ctl, 'gh_json', side_effect=AssertionError('open_work must not call GitHub')), \
              mock.patch.object(ctl, 'issue_state', side_effect=AssertionError('open_work must not call GitHub')):
@@ -3084,6 +3195,17 @@ class PublishedBodyVerification(CoordinatorHarness):
         self.run_release()
         self.assertEqual(self.store.issue(REPO, number)['state'], 'closed')
         self.assertEqual(len(self._patches()), 1, 'no second PATCH once the body is meaningful')
+
+    def test_editing_our_release_body_drops_the_idle_cache(self):
+        # The PATCH path is a release mutation too: a cached baseline must not survive the edit.
+        self._to_verify()
+        self.publish_release('v1.3.0', body='Release v1.3.0')
+        self.worker.save_baseline_cache({'at': time.time(), 'tag': 'v1.2.4', 'release': {'tag_name': 'v1.2.4'},
+                                         'tag_sha': OLD})
+        self.assertIn('baseline_cache', self.worker.load_facts_snapshot(), 'the cache exists before the edit')
+        self.run_release()
+        self.assertEqual(len(self._patches()), 1, 'the placeholder body was edited by release id')
+        self.assertNotIn('baseline_cache', self.worker.load_facts_snapshot())
 
     def test_failed_repair_patch_is_retried_and_then_completes(self):
         # B1: notes_reconciled is recorded only after the PATCH succeeds, so a transient failure never sticks.
