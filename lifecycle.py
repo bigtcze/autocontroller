@@ -1331,6 +1331,10 @@ def diagnose(target: Path, *, unit_dir: Path, bin_dir: Path) -> tuple[list[str],
 GITHUB_API_STALE_SECONDS = 900
 
 
+def _iso_utc(stamp: float) -> str:
+    return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(stamp))
+
+
 def github_api_lines(path: Path, now: float | None = None) -> list[str]:
     """Read-only GitHub budget view from state/github-api.json. No API call; stale or missing data is said so."""
     data = _read_json(path)
@@ -1345,8 +1349,11 @@ def github_api_lines(path: Path, now: float | None = None) -> list[str]:
     for name in ('core', 'graphql', 'search'):
         obs = resources.get(name) if isinstance(resources.get(name), dict) else {}
         reset = obs.get('reset')
-        lines.append(f'github {name}: remaining {obs.get("remaining", "unknown")}/{obs.get("limit", "unknown")}'
-                     f', reset {reset if reset is not None else "unknown"}')
+        observed = obs.get('observed_at')
+        seen = _iso_utc(float(observed)) if isinstance(observed, (int, float)) else 'unknown'
+        note = '' if freshness == 'fresh' else ' (stale)'
+        lines.append(f'github {name}{note}: remaining {obs.get("remaining", "unknown")}/{obs.get("limit", "unknown")}'
+                     f', reset {reset if reset is not None else "unknown"}, observed {seen}')
     cooldowns = data.get('cooldowns') if isinstance(data.get('cooldowns'), dict) else {}
     for name, entry in sorted(cooldowns.items()):
         until = float(entry.get('until', 0)) if isinstance(entry, dict) else 0
@@ -1357,12 +1364,15 @@ def github_api_lines(path: Path, now: float | None = None) -> list[str]:
     for project, buckets in sorted(counters.items()):
         if not isinstance(buckets, dict):
             continue
-        cur = [buckets.get(str(h)) for h in (hour - 1, hour)]
-        totals = {k: sum(int(b.get(k, 0)) for b in cur if isinstance(b, dict)) for k in ('cli', 'http', 'no_headers', 'points')}
+        cur = [b for b in (buckets.get(str(h)) for h in (hour - 1, hour)) if isinstance(b, dict)]
+        totals = {k: sum(int(b.get(k, 0)) for b in cur) for k in ('cli', 'http', 'no_headers')}
+        # A zero point count is only meaningful once GraphQL points were recorded; before that it is unmeasured.
+        points = ('not measured' if not any('points' in b for b in cur)
+                  else str(sum(int(b.get('points', 0)) for b in cur)))
         note = '' if freshness == 'fresh' else ' (stale)'
         lines.append(f'project {project} last 2h{note}: gh CLI invocations {totals["cli"]}; '
                      f'HTTP requests (measured) {totals["http"]}; invocations without headers {totals["no_headers"]}; '
-                     f'GraphQL points (reported by GitHub for controller queries) {totals["points"]}')
+                     f'GraphQL points (reported by GitHub for controller queries) {points}')
     return lines
 
 

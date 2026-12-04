@@ -38,7 +38,7 @@ A fault is `{"match": [tokens], "mode": "before" | "after", "rc": N, "once": boo
 `tests/onboarding_harness.py` builds one `World` per test:
 
 - **Install root**: a temporary copy of `onboarding.py`, `autonomy-controller.py`,
-  `bootstrap_policy.py`, `release_policy.py`, `memory.py`, `config.example.json`
+  `bootstrap_policy.py`, `github_api.py`, `release_policy.py`, `release_artifacts.py`, `lifecycle.py`, `memory.py`, `config.example.json`
   and `standards/`. Onboarding writes `config.json` and `onboarding.lock` here,
   never in the checkout.
 - **Remotes**: bare git repositories under a temporary directory. A global

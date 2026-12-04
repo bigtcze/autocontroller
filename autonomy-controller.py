@@ -60,12 +60,8 @@ class FatalWorkerError(ControllerError):
     """Unsafe leftover execution: disable this project's worker, never re-dispatch."""
 
 
-class GitHubRateLimited(ControllerError):
+class GitHubRateLimited(github_api.RateLimited, ControllerError):
     """GitHub throttled a call. Not an AI, task or checkpoint failure: the worker waits until `until`."""
-
-    def __init__(self, scope: str, until: float, reason: str = ""):
-        super().__init__(f"GitHub {scope} rate limited until {until:.0f}" + (f" ({reason})" if reason else ""))
-        self.scope, self.until = scope, until
 
 
 def json_atomic(path: Path, value: Any):
@@ -89,31 +85,32 @@ def json_read(path: Path, default=None):
         raise ControllerError(f"Invalid persistent state {path}: {exc}") from exc
 
 
-def command(argv: list[str], *, cwd: Path | None = None, timeout=120, env:dict|None=None) -> str:
+def command(argv: list[str], *, cwd: Path | None = None, timeout=120, env:dict|None=None, input: str | None = None) -> str:
     if argv[:1] != ["gh"]:
         try:
-            p = subprocess.run(argv, cwd=cwd, env=env, text=True, stdout=subprocess.PIPE,
+            p = subprocess.run(argv, cwd=cwd, env=env, text=True, input=input, stdout=subprocess.PIPE,
                                stderr=subprocess.PIPE, timeout=timeout, check=False)
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise ControllerError(f"Command failed: {shlex.join(argv)}: {exc}") from exc
         if p.returncode:
             raise ControllerError(f"Command rc={p.returncode}: {shlex.join(argv)}: {p.stderr.strip()[:1600]}")
         return p.stdout
-    rc, out, error = gh_call(argv, cwd=cwd, timeout=timeout, env=env)
+    rc, out, error = gh_call(argv, cwd=cwd, timeout=timeout, env=env, input=input)
     if rc:
         raise ControllerError(f"Command rc={rc}: {shlex.join(argv)}: {error[:1600]}")
     return out
 
 
-def gh_call(argv: list[str], *, cwd: Path | None = None, timeout=120, env: dict | None = None) -> tuple[int, str, str]:
+def gh_call(argv: list[str], *, cwd: Path | None = None, timeout=120, env: dict | None = None,
+            input: str | None = None) -> tuple[int, str, str]:
     """(rc, stdout, error text) of one gh call through the shared GitHub budget (see github_api.py).
 
     Raises GitHubRateLimited when GitHub throttled it, ControllerError when it could not run at all.
     """
     try:
-        return github_api.API.run(argv, cwd=cwd, timeout=timeout, env=env)
+        return github_api.API.run(argv, cwd=cwd, timeout=timeout, env=env, input=input)
     except github_api.RateLimited as exc:
-        raise GitHubRateLimited(exc.scope, exc.until, str(exc)) from exc
+        raise GitHubRateLimited(exc.scope, exc.until, exc.reason) from exc
     except github_api.CommandError as exc:
         raise ControllerError(str(exc)) from exc
 
@@ -3779,6 +3776,9 @@ class ProjectWorker:
                 # Not a task, AI or checkpoint failure: no backoff file, retry entry or quota change. Wait for the
                 # shared GitHub cooldown (or one interval, whichever is sooner) and resume automatically.
                 seconds=max(1.0,min(exc.until-time.time(),self.interval))
+            except github_api.Stopped:
+                # Shutdown while queued for a GitHub slot: no backoff, failure or checkpoint state.
+                break
             except FatalWorkerError as exc:
                 # Fail closed for unsafe OS process state. Keep retrying the
                 # worker only after the tracked process group is actually gone.
@@ -3953,6 +3953,10 @@ def main():
 
 if __name__=="__main__":
     try:sys.exit(main())
+    except GitHubRateLimited as exc:
+        until=datetime.fromtimestamp(exc.until,timezone.utc).isoformat(timespec="seconds")
+        print(f"[autonomous-dev] GitHub rate limited until {until}: {exc.reason or exc.scope}",file=sys.stderr)
+        sys.exit(75)  # EX_TEMPFAIL: transient, not a configuration error
     except (ControllerError,ValueError,KeyError) as exc:
         print(f"[autonomous-dev] CONFIGURATION ERROR: {exc}",file=sys.stderr)
         sys.exit(2)

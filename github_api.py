@@ -6,6 +6,7 @@ debug output (request headers, bodies) is never logged or persisted. Stdlib only
 """
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import os
@@ -40,10 +41,15 @@ class CommandError(Exception):
     """A gh invocation could not run (spawn failure, timeout or controller stop)."""
 
 
+class Stopped(BaseException):
+    """The controller is stopping while a call waits for a slot. A control exit, not a failure: it is not an
+    Exception, so no `except Exception` turns it into backoff, a retry or a notice."""
+
+
 class RateLimited(CommandError):
     def __init__(self, scope: str, until: float, reason: str = ""):
-        super().__init__(f"GitHub {scope} rate limit until {until:.0f}" + (f" ({reason})" if reason else ""))
-        self.scope, self.until = scope, until
+        super().__init__(f"GitHub {scope} rate limited until {_iso(until)}" + (f" ({reason})" if reason else ""))
+        self.scope, self.until, self.reason = scope, until, reason
 
 
 def scope_for(argv: list[str]) -> str:
@@ -102,6 +108,8 @@ class Budget:
         self._path: Path | None = None
         self._write = None
         self._saved_at: float | None = None
+        self._dirty = False  # set under _cv by _save; _flush writes outside _cv
+        self._io = threading.Lock()  # serialises state-file writes; always taken before _cv, never inside it
         self._last_probe = float("-inf")
         self._tls = threading.local()
         self.obs: dict[str, dict] = {}
@@ -122,7 +130,8 @@ class Budget:
                 self.cooldowns = {k: v for k, v in (data.get("cooldowns") or {}).items()
                                   if isinstance(v, dict) and float(v.get("until", 0)) > now}
                 self.failures = {k: int(v) for k, v in (data.get("failures") or {}).items()}
-                self.counters = {k: v for k, v in (data.get("counters") or {}).items() if isinstance(v, dict)}
+                self.counters = {p: {h: b for h, b in v.items() if str(h).isdigit() and isinstance(b, dict)}
+                                 for p, v in (data.get("counters") or {}).items() if isinstance(v, dict)}
         except Exception as exc:  # malformed state is ignored, never trusted
             LOG.warning("Ignoring malformed GitHub API state %s: %s", self._path, exc)
 
@@ -136,16 +145,19 @@ class Budget:
             self._count("points", int(points))
 
     def run(self, argv: list[str], *, cwd: Path | None = None, timeout=120,
-            env: dict | None = None) -> tuple[int, str, str]:
+            env: dict | None = None, input: str | None = None) -> tuple[int, str, str]:
         """(rc, stdout, gh error text). Raises RateLimited before a call or on a throttled response."""
         scope = scope_for(argv)
-        self._gate(scope)
-        with self._slot():
+        try:
             self._gate(scope)
-            rc, out, raw = self._exec(argv, cwd, timeout, env)
-        blocks, error = parse_debug(raw)
-        self._observe(scope, rc, error, blocks)
-        return rc, out, error
+            with self._slot():
+                self._gate(scope)
+                rc, out, raw = self._exec(argv, cwd, timeout, env, input)
+            blocks, error = parse_debug(raw)
+            self._observe(scope, rc, error, blocks)
+            return rc, out, error
+        finally:
+            self._flush()
 
     @contextmanager
     def _slot(self):
@@ -156,7 +168,7 @@ class Budget:
             try:
                 while not (self._queue[0] is ticket and self._in_flight < MAX_IN_FLIGHT):
                     if self._stop is not None and self._stop.is_set():
-                        raise CommandError("controller stopping; GitHub call not started")
+                        raise Stopped("controller stopping; GitHub call not started")
                     self._cv.wait(1)
                 self._queue.popleft()
                 self._in_flight += 1
@@ -171,12 +183,12 @@ class Budget:
                 self._in_flight -= 1
                 self._cv.notify_all()
 
-    def _exec(self, argv, cwd, timeout, env) -> tuple[int, str, str]:
+    def _exec(self, argv, cwd, timeout, env, input=None) -> tuple[int, str, str]:
         if len(argv) > 1 and argv[1] in DEBUG_SUBCOMMANDS:
             env = {**(os.environ if env is None else env), "GH_DEBUG": "api"}
         run = self._runner or subprocess.run
         try:
-            proc = run(argv, cwd=cwd, env=env, text=True, stdout=subprocess.PIPE,
+            proc = run(argv, cwd=cwd, env=env, text=True, input=input, stdout=subprocess.PIPE,
                        stderr=subprocess.PIPE, timeout=timeout, check=False)
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise CommandError(f"Command failed: {shlex.join(argv)}: {exc}") from exc
@@ -214,17 +226,18 @@ class Budget:
                 self.obs[b.get("resource") or scope] = {"limit": b.get("limit"), "remaining": b["remaining"],
                                                         "reset": b.get("reset"), "observed_at": now}
             retry = [b["retry_after"] for b in blocks if "retry_after" in b]
-            primary_zero = any(b["remaining"] == 0 for b in headered)
+            # Only a 403/429 with an empty quota is a primary limit; any other status with remaining 0 is not.
+            exhausted = [b for b in headered if b["remaining"] == 0 and b.get("reset")
+                         and b.get("status") in (403, 429)]
             # Ordinary 403/404/422 with quota left and no rate-limit text is a normal error, never a limit.
             too_many = any(b.get("status") == 429 for b in blocks)
-            candidate = throttle_text or bool(retry) or primary_zero or too_many
+            candidate = throttle_text or bool(retry) or bool(exhausted) or too_many
             if rc == 0:
                 self.failures.pop(scope, None)
                 self.failures.pop("secondary", None)
             if rc == 0 or not candidate:
                 self._save()
                 return
-            exhausted = [b for b in headered if b["remaining"] == 0 and b.get("reset")]
             if exhausted:
                 b = exhausted[-1]
                 raise self._cooldown_locked(b.get("resource") or scope, float(b["reset"]) + 1, "primary")
@@ -266,7 +279,7 @@ class Budget:
                 if isinstance(entry, dict) and isinstance(entry.get("remaining"), int):
                     self.obs[name] = {"limit": entry.get("limit"), "remaining": entry["remaining"],
                                       "reset": entry.get("reset"), "observed_at": now}
-            self._save()
+            self._save(force=True)
         return True
 
     def _secondary_locked(self, now: float) -> RateLimited:
@@ -288,24 +301,40 @@ class Budget:
         hour = int(self.clock() // HOUR)
         project = getattr(self._tls, "project", None) or "(unbound)"
         bucket = self.counters.setdefault(project, {}).setdefault(
-            str(hour), {"cli": 0, "http": 0, "no_headers": 0, "points": 0})
-        bucket[field] = bucket.get(field, 0) + n
+            str(hour), {"cli": 0, "http": 0, "no_headers": 0})
+        bucket[field] = bucket.get(field, 0) + n  # "points" appears only once GitHub reported a cost
 
-    def _save(self, force: bool = False):  # caller holds _cv
+    def _save(self, force: bool = False):  # caller holds _cv; the write happens later in _flush
+        now = self.clock()
+        hour = int(now // HOUR)
+        # Only the current and previous hour are kept, in memory as well as on disk.
+        pruned = {}
+        for project, buckets in self.counters.items():
+            kept = {h: b for h, b in buckets.items() if int(h) >= hour - 1}
+            if kept:
+                pruned[project] = kept
+        self.counters = pruned
         if self._path is None:
             return
-        now = self.clock()
         if not force and self._saved_at is not None and now - self._saved_at < PERSIST_INTERVAL:
             return
         self._saved_at = now
-        hour = int(now // HOUR)
-        counters = {p: {h: b for h, b in buckets.items() if int(h) >= hour - 1}
-                    for p, buckets in self.counters.items()}
-        try:
-            self._write(self._path, {"saved_at": now, "resources": self.obs, "cooldowns": self.cooldowns,
-                                     "failures": self.failures, "counters": counters})
-        except OSError as exc:
-            LOG.warning("Cannot persist GitHub API state: %s", exc)
+        self._dirty = True
+
+    def _flush(self):
+        """Write the newest snapshot outside _cv, so no lock is held during fsync/IO."""
+        with self._io:
+            with self._cv:
+                if not self._dirty:
+                    return
+                self._dirty = False
+                snapshot = copy.deepcopy({"saved_at": self.clock(), "resources": self.obs,
+                                          "cooldowns": self.cooldowns, "failures": self.failures,
+                                          "counters": self.counters})
+            try:
+                self._write(self._path, snapshot)
+            except OSError as exc:
+                LOG.warning("Cannot persist GitHub API state: %s", exc)
 
 
 API = Budget()

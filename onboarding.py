@@ -265,15 +265,16 @@ def add_required_check_ruleset(repo, branch, check):
           'rules':[{'type':'required_status_checks','parameters':{'strict_required_status_checks_policy':False,
                     'do_not_enforce_on_create':False,
                     'required_status_checks':[{'context':check,'integration_id':GITHUB_ACTIONS_INTEGRATION_ID}]}}]}
-    # c.command is not reused: it has no stdin support, and the JSON body must go through --input -.
+    # The JSON body goes through stdin (--input -) and the shared GitHub budget, like every other gh call.
     try:
-        proc=subprocess.run(['gh','api','--method','POST',f'repos/{repo}/rulesets','--input','-'],
-                            input=json.dumps(body),text=True,capture_output=True,timeout=120)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise ValueError(f"Adding ruleset '{RULESET_NAME}' on '{branch}' did not complete ({_detail(exc)}). If ruleset '{RULESET_NAME}' now exists in GitHub (a lost response), rerun onboarding. Otherwise owner action: enable rulesets for this repository or require status check '{check}' manually, then rerun onboarding.") from exc
-    if proc.returncode:
-        detail=(proc.stderr or '').strip()[:400]
-        raise ValueError(f"GitHub refused to add ruleset '{RULESET_NAME}' on '{branch}' ({detail}). If ruleset '{RULESET_NAME}' now exists in GitHub (a lost response), rerun onboarding. Otherwise owner action: enable rulesets for this repository (plan or visibility may not allow them), or require status check '{check}' manually, then rerun onboarding.")
+        c.command(['gh','api','--method','POST',f'repos/{repo}/rulesets','--input','-'],timeout=120,input=json.dumps(body))
+    except c.GitHubRateLimited:
+        raise  # a throttle is not a refused ruleset: the caller waits and reruns, nothing was decided
+    except c.ControllerError as exc:
+        detail=_detail(exc)
+        if 'timed out' in str(exc).lower() or 'timeout' in str(exc).lower():
+            raise ValueError(f"Adding ruleset '{RULESET_NAME}' on '{branch}' did not complete ({detail}). If ruleset '{RULESET_NAME}' now exists in GitHub (a lost response), rerun onboarding. Otherwise owner action: enable rulesets for this repository or require status check '{check}' manually, then rerun onboarding.") from exc
+        raise ValueError(f"GitHub refused to add ruleset '{RULESET_NAME}' on '{branch}' ({detail[:400]}). If ruleset '{RULESET_NAME}' now exists in GitHub (a lost response), rerun onboarding. Otherwise owner action: enable rulesets for this repository (plan or visibility may not allow them), or require status check '{check}' manually, then rerun onboarding.") from exc
 
 
 def warn_if_not_enforced(entry):
