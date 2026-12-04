@@ -48,7 +48,8 @@ class Continuity(unittest.TestCase):
 
     def test_cooldown_short_circuits_github_and_agent(self):
         self.w.quota_pause()
-        with patch.object(m,'renovate_prs') as prs, patch.object(self.w,'run_wrapper') as run:
+        with patch.object(m,'renovate_prs') as prs, patch.object(self.w,'run_wrapper') as run, \
+             patch.object(self.w.project,'active_items',return_value=[]):
             wait=self.w.one_iteration()
             self.assertGreater(wait,1)
             prs.assert_not_called();run.assert_not_called()
@@ -79,6 +80,7 @@ class Continuity(unittest.TestCase):
         m.json_atomic(self.w.cycle_state,checkpoint)
         with patch.object(self.w,'checkout_neutral',return_value=True), \
              patch.object(self.w,'quota_until',return_value=0), \
+             patch.object(self.w.project,'active_items',return_value=[]), \
              patch.object(m,'renovate_prs') as prs, patch.object(self.w,'_cycle') as cycle:
             self.w.one_iteration()
             cycle.assert_called_once_with('issue',28,checkpoint['url'],None)
@@ -111,6 +113,7 @@ class Continuity(unittest.TestCase):
         self.assertTrue(self.w.cycle_state.exists())
         with patch.object(self.w,'checkout_neutral',return_value=False), \
              patch.object(self.w,'quota_until',return_value=0), \
+             patch.object(self.w.project,'active_items',return_value=[]), \
              patch.object(m,'renovate_prs') as prs, patch.object(self.w,'_cycle') as cycle:
             # The retry is active so there is no new agent call or unrelated PR.
             self.w.one_iteration()
@@ -127,6 +130,7 @@ class Continuity(unittest.TestCase):
         second=self.make_worker()
         with patch.object(second,'quota_until',return_value=0), \
              patch.object(second,'checkout_neutral',return_value=True), \
+             patch.object(second.project,'active_items',return_value=[]), \
              patch.object(second,'_cycle') as cycle, patch.object(m,'renovate_prs') as prs:
             second.one_iteration()
             cycle.assert_called_once_with('issue',23,url,None)
@@ -182,6 +186,7 @@ class Continuity(unittest.TestCase):
             self.w.pending.unlink()
             return ''
         with patch.object(self.w,'quota_until',return_value=0), \
+             patch.object(self.w.project,'active_items',return_value=[]), \
              patch.object(m,'command',side_effect=fake_command), \
              patch.object(self.w,'_cycle') as cycle:
             self.w.one_iteration()

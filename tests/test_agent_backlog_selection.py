@@ -102,7 +102,7 @@ class AgentBacklogSelection(unittest.TestCase):
             self.run_one([issue(10)])
             self.assertFalse(w.cycle_state.exists())
             self.assertEqual(m.json_read(w.selector_skip)['signature'],'unchanged')
-            self.assertEqual(self.run_one([issue(10)]),300)
+            self.assertEqual(self.run_one([issue(10)]),w.idle_poll_seconds())
         run.assert_called_once()
         self.assertEqual(signature.call_count,2)
 
@@ -139,8 +139,8 @@ class AgentBacklogSelection(unittest.TestCase):
     def test_no_work_no_agent(self):
         w=self.worker
         with patch.object(w,'run_wrapper') as run:
-            self.assertEqual(self.run_one([]),300)
-            self.assertEqual(self.run_one([issue(10,status='Completed')]),300)
+            self.assertEqual(self.run_one([]),w.idle_poll_seconds())
+            self.assertEqual(self.run_one([issue(10,status='Completed')]),w.idle_poll_seconds())
         run.assert_not_called()
 
     def test_readonly_selection_if_dirty_refuses_and_preserves_checkpoint(self):

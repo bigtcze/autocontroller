@@ -485,7 +485,8 @@ class RestoreCrashAndMaintenance(BlockedTaskBase):
              patch.object(w, 'related_pr', side_effect=lambda *a: dict(renovate)), \
              patch.object(m, 'is_renovate', return_value=True), \
              patch.object(w, 'run_wrapper', side_effect=fake_run), \
-             patch.object(m.time, 'time', return_value=time.time() + w.interval + 5):
+             patch.object(m.time, 'time', return_value=time.time() + w.interval + 5), \
+             patch.object(w.project, 'active_items', return_value=self.board):
             w.recheck_blockers()
             w.one_iteration()
         self.assertEqual(calls, [('renovate', 40)])
