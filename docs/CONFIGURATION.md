@@ -18,6 +18,8 @@ These apply to the whole installation. A key that is absent uses the default sho
 | `poll_seconds` | `300` | Idle interval between checks when there is nothing to do. |
 | `post_cycle_seconds` | `15` | Delay before the next cycle after a normal cycle. |
 | `ci_poll_seconds` | `90` | Delay between CI status checks while waiting on CI or a merge. Minimum 30 is enforced. |
+
+No new keys were added for GitHub API budgeting. The idle poll spreads each project by a fixed offset of under a tenth of `poll_seconds`, derived from its name; it is not configurable.
 | `log_keep_days` | `30` | Per-project cycle logs older than this are deleted. |
 | `log_keep_count` | `200` | Maximum number of per-project cycle logs kept (the newest is always kept). |
 | `log_max_bytes` | `2147483648` | Total size cap (2 GiB) for per-project cycle logs. |

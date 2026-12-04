@@ -191,6 +191,9 @@ BLOCKED_LINE = re.compile(r"^AUTOCONTROLLER_BLOCKED: (\S.{0,299})$", re.M)
 BLOCKED_RECHECK_SECONDS = 86400
 # The decision prompt carries at most this many unreleased rows; counts and the gate use every row.
 RELEASE_FACTS_ROW_LIMIT = 100
+# Without a coordinator, the baseline release, its tag target and the merged-PR search are reused for at most this long.
+# The search result is rechecked then, so delayed search indexing is still caught.
+RELEASE_RECHECK_SECONDS = 1800
 # A stored attribution refusal keeps at most this many unattributed SHAs. More than this is stored as none, and the
 # refusal is then dropped at the next main move (nothing to re-check), so it never outlives its evidence.
 ATTRIBUTION_REFUSAL_SHA_LIMIT = 20
@@ -241,6 +244,14 @@ If none is safely actionable, emit AUTOCONTROLLER_NO_ACTION with a brief reason.
 
 def sha256_json(value) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def idle_poll_offset(name: str, interval: int) -> int:
+    """Deterministic per-project delay (seconds, under a tenth of the interval) for idle polls.
+
+    Spreads workers that started together so they do not poll GitHub in lockstep. Stable across restarts.
+    """
+    return int(hashlib.sha256(name.encode("utf-8")).hexdigest(), 16) % max(1, int(interval) // 10)
 
 
 def issue_content_digest(issue: dict) -> str:
@@ -1722,7 +1733,7 @@ class ProjectWorker:
         return item is not None and item["status"].lower() not in TERMINAL_PROJECT_STATUSES
 
     def release_facts(self, baseline: dict | None, baseline_sha: str | None, main: str, *,
-                      fresh: bool = False, state: dict | None = None) -> dict | None:
+                      fresh: bool = False, state: dict | None = None, idle: bool = False) -> dict | None:
         """Compact, stable facts for the decision. None (plus a notice) when GitHub data is incomplete.
 
         Fails closed: a truncated PR search, an unreadable comparison, or more than 100 unreleased
@@ -1738,7 +1749,7 @@ class ProjectWorker:
         tag = baseline.get("tag_name") if baseline else None
         published_at = baseline.get("published_at") if baseline else None
         try:
-            total, numbers = releases.merged_pr_numbers(self.repo, self.base_branch, published_at, gh_json)
+            total, numbers = self.merged_search(baseline, main, idle=idle and not fresh)
         except GitHubRateLimited:
             raise
         except (ValueError, ControllerError) as exc:
@@ -1790,6 +1801,26 @@ class ProjectWorker:
                  "security": advisories}
         self.save_facts_snapshot({"pre_key": pre_key, "facts": dict(facts), "advisory_ids": ids})
         return self.with_attribution_flag(self.with_maintenance_flag(facts, baseline), baseline, main, state)
+
+    def merged_search(self, baseline: dict | None, main: str, *, idle: bool) -> tuple[int, list[int]]:
+        """Merged-PR search since the baseline. An idle pass reuses a stored result for RELEASE_RECHECK_SECONDS.
+
+        Only the idle path may reuse it, and only for the same baseline tag. The result is stored with the
+        baseline cache, so a later search (after the window) sees any PR the index has added in the meantime.
+        """
+        tag = baseline.get("tag_name") if baseline else None
+        cache = self.load_facts_snapshot().get("baseline_cache")
+        # A moved main always searches again: the unreleased set is what a new commit can change.
+        if idle and isinstance(cache, dict) and cache.get("tag") == tag and cache.get("search_main") == main \
+                and time.time() - float(cache.get("search_at", 0) or 0) < RELEASE_RECHECK_SECONDS \
+                and isinstance(cache.get("search_numbers"), list) and isinstance(cache.get("search_total"), int):
+            return cache["search_total"], [int(n) for n in cache["search_numbers"]]
+        total, numbers = releases.merged_pr_numbers(self.repo, self.base_branch,
+                                                    baseline.get("published_at") if baseline else None, gh_json)
+        if isinstance(cache, dict) and cache.get("tag") == tag:
+            cache.update(search_at=time.time(), search_main=main, search_total=total, search_numbers=numbers)
+            json_atomic(self.facts_file, {**self.load_facts_snapshot(), "baseline_cache": cache})
+        return total, numbers
 
     def attribution_rows(self, baseline: dict) -> list[dict]:
         """Unreleased merged PRs since the baseline as the attribution check needs them: {"n", "renovate"}.
@@ -1887,7 +1918,40 @@ class ProjectWorker:
         return state if isinstance(state, dict) else {}
 
     def save_facts_snapshot(self, snapshot: dict):
+        # The baseline cache lives in the same file under its own key and survives a facts write.
+        kept = self.load_facts_snapshot().get("baseline_cache")
+        json_atomic(self.facts_file, {**snapshot, "baseline_cache": kept} if kept else snapshot)
+
+    def idle_baseline(self) -> tuple[dict | None, str | None]:
+        """(baseline release, its tag target) for an idle pass without a coordinator.
+
+        The release list and tag target are cached in release-facts.json for RELEASE_RECHECK_SECONDS. Only a
+        coordinator's paths read them fresh: coordinate_release, publish and verify call release_latest directly.
+        """
+        cache = self.load_facts_snapshot().get("baseline_cache")
+        now = time.time()
+        if isinstance(cache, dict) and now - float(cache.get("at", 0) or 0) < RELEASE_RECHECK_SECONDS \
+                and isinstance(cache.get("release"), dict):
+            return cache["release"], cache.get("tag_sha")
+        baseline = self.release_latest()
+        baseline_sha = tag_target(self.repo, baseline["tag_name"]) if baseline else None
+        if baseline:
+            self.save_baseline_cache({"at": now, "tag": baseline["tag_name"], "release": baseline, "tag_sha": baseline_sha})
+        else:
+            self.save_baseline_cache(None)
+        return baseline, baseline_sha
+
+    def save_baseline_cache(self, cache: dict | None):
+        snapshot = self.load_facts_snapshot()
+        if cache is None:
+            snapshot.pop("baseline_cache", None)
+        else:
+            snapshot["baseline_cache"] = cache
         json_atomic(self.facts_file, snapshot)
+
+    def drop_baseline_cache(self):
+        """Forget the cached baseline and its search. Called on every release mutation this controller makes."""
+        self.save_baseline_cache(None)
 
     def release_step(self, items: list[dict], ai_allowed: bool = True):
         """Release coordination. Never runs while a task checkpoint exists (caller guarantees).
@@ -1901,8 +1965,7 @@ class ProjectWorker:
         if isinstance(state.get("coordinator"), dict):
             self.coordinate_release(state, items, ai_allowed)
             return
-        baseline = self.release_latest()
-        baseline_sha = tag_target(self.repo, baseline["tag_name"]) if baseline else None
+        baseline, baseline_sha = self.idle_baseline()
         main = self.base_head()
         if baseline_sha == main:
             return
@@ -1910,7 +1973,7 @@ class ProjectWorker:
         if ci != "passed":
             self.notice("release-main-ci", f"{self.required_workflow} on main {main[:12]} is {ci}; release waits for it to pass", warning=False)
             return
-        facts = self.release_facts(baseline, baseline_sha, main)
+        facts = self.release_facts(baseline, baseline_sha, main, idle=True)
         if facts is None:
             return
         if not facts["unreleased"] and facts["commits_ahead"] <= 0:
@@ -1933,6 +1996,8 @@ class ProjectWorker:
                                 "qualification": {"sha": None, "run_id": None, "dispatched_at": None},
                                 "request": None}
         self.save_release_state(state)
+        # A coordinator now owns the release: its paths read the baseline, tag and search fresh from here on.
+        self.drop_baseline_cache()
         self.coordinate_release(state, items, ai_allowed)
 
     def release_decision_for(self, state: dict, facts: dict, ai_allowed: bool) -> str | None:
@@ -2407,6 +2472,7 @@ class ProjectWorker:
         if not self.release_workflow_gate(viewer, sha):
             return
         push_annotated_tag(self.repo, tag, sha, message=notes)
+        self.drop_baseline_cache()
         coord["phase"] = "verify"
         self.save_release_state(state)
 
@@ -2513,6 +2579,7 @@ class ProjectWorker:
                         "Done on the Project board; retrying", period=86400)
             return
         self.save_release_state({"decision": None})
+        self.drop_baseline_cache()
         self.notice("release-published", f"published {tag} at {sha[:12]}", warning=False)
 
     def close_coordinator_completed(self, number: int) -> bool:
@@ -2577,6 +2644,7 @@ class ProjectWorker:
         else:
             new_body = coord["notes"]
         gh_json("api", "--method", "PATCH", f"repos/{self.repo}/releases/{release_id}", "-f", f"body={new_body}")
+        self.drop_baseline_cache()
         coord["notes_reconciled"] = tag
         self.save_release_state(state)
         self.notice(f"release-notes-repair:{tag}", f"published body of {tag} was "
@@ -3911,11 +3979,16 @@ class ProjectWorker:
                     if merged != idle.get("signature"):
                         json_atomic(self.selector_skip,{**idle,"signature":merged})
                     self.notice("triage-idle","backlog unchanged after OMO no-action decision; polling GitHub only",warning=False)
-                    return self.interval
+                    return self.idle_poll_seconds()
             self.select_next_issue(eligible)
             return self.next_cycle_delay()
-        self.notice("idle",f"idle, polling every {self.interval}s",warning=False)
-        return self.interval
+        seconds=self.idle_poll_seconds()
+        self.notice("idle",f"idle, polling every {seconds}s",warning=False)
+        return seconds
+
+    def idle_poll_seconds(self) -> int:
+        """The idle poll interval plus this project's deterministic offset (see idle_poll_offset)."""
+        return self.interval+idle_poll_offset(self.name,self.interval)
 
     def _idle_wait(self, seconds: float):
         """Sleep up to `seconds`, waking every 5s so a drain request is noticed promptly."""

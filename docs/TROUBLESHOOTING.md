@@ -86,6 +86,7 @@ Repositories that cannot use branch protection or rulesets cannot be onboarded u
 - **Waiting on review evidence.** The controller needs a fresh oracle review of the exact head tree with an `ORACLE_REVIEW_OUTCOME` line. Repeated missing evidence gets an hourly retry. See [ARCHITECTURE.md](ARCHITECTURE.md#review-protocol).
 - **Waiting on CI.** CI waits consume no AI tokens. The required check must pass on the exact head SHA, and push CI must pass on the merged commit.
 - **Empty backlog.** An empty or unchanged backlog produces no AI calls. Add real repository Issues to the dedicated Project. Draft Project cards are not work.
+- **GitHub rate-limit cooldown.** The log shows `GitHub <scope> rate limited until <time>`. Calls for that scope pause until then and resume on their own, logged as `GitHub <scope> rate limit cooldown ended; resuming GitHub calls`. Nothing needs fixing. The persisted counters and cooldowns are in `state/github-api.json`. Only an active release coordinator makes GitHub progress during an AI-quota cooldown.
 
 ## Release is blocked
 

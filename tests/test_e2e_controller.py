@@ -835,6 +835,10 @@ class IdleReadCostTests(E2EBase):
     """Cost of one idle pass does not grow with the Done history on the board (issue #86 budget)."""
 
     def _gh_calls_of_one_idle_pass(self) -> list:
+        return self._gh_calls_of_one_pass()
+
+    def _gh_calls_of_one_pass(self) -> list:
+        """gh CLI invocations of one `one_iteration` pass (the seams used by ProjectWorker)."""
         calls = []
         fake_command, fake_run = ew.ctl.command, ew.ctl.subprocess.run
 
@@ -853,6 +857,40 @@ class IdleReadCostTests(E2EBase):
             self.expire_retries('alpha')
             self.world.worker('alpha').one_iteration()
         return calls
+
+    def _released_project(self, *, renovate_pr: bool = False):
+        self.world.add_project('alpha', R, 1, release={'enabled': True, 'required_assets': []})
+        self.gh.add_done_issues(R, 'example-owner/1', 2500)
+        self.gh.set_release(R, 'v1.2.4', days_ago=1)
+        self.gh.set_tag(R, 'v1.2.4', 'd0' * 20)
+        self.gh._txn(lambda d: d['repos'][R].__setitem__('main_sha', 'a' * 40))
+        self.gh.add_push_run(R, 'a' * 40, 'completed', 'success')
+        if renovate_pr:
+            self.gh.add_merged_pr(R, days_ago=0.2, user=ew.eg.RENOVATE_USER, title='chore(deps): bump')
+
+    def test_idle_released_project_first_pass_makes_eight_gh_calls(self):
+        self._released_project()
+        self.assertEqual(len(self._gh_calls_of_one_pass()), 8)
+
+    def test_idle_released_project_later_pass_makes_four_gh_calls(self):
+        # The release list, tag ref and merged-PR search are reused inside RELEASE_RECHECK_SECONDS. What remains
+        # is what must stay fresh: the active items, the Renovate PR list, main and main's CI run.
+        self._released_project()
+        self._gh_calls_of_one_pass()
+        self.assertEqual(len(self._gh_calls_of_one_pass()), 4)
+
+    def test_release_decision_pass_makes_nine_gh_calls(self):
+        self._released_project(renovate_pr=True)
+        self.assertEqual(len(self._gh_calls_of_one_pass()), 9)
+
+    def test_active_ci_verification_pass_makes_four_gh_calls(self):
+        self.world.add_project('alpha', R, 1)
+        pr = self.gh.add_pr(R, title='Ready', body='', head_sha=SHA_FIX, head_ref='renovate/ready',
+                            user=ew.eg.RENOVATE_USER)
+        self.world.script('alpha', [self._reviewed('renovate verified', pr)])
+        self.step_until('ci')
+        self.gh.set_checks(R, pr, SHA_FIX, [{'name': 'required', 'bucket': 'pending'}])
+        self.assertEqual(len(self._gh_calls_of_one_pass()), 4)
 
     def test_idle_released_pass_on_a_2500_done_board_makes_exactly_five_gh_calls(self):
         self.world.add_project('alpha', R, 1, release={'enabled': True, 'required_assets': []})
