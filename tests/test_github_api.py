@@ -332,7 +332,7 @@ class BudgetTests(unittest.TestCase):
             return subprocess.CompletedProcess(argv, 0, "", OK)
 
         budget = gapi.Budget(clock=self.clock, runner=capture)
-        for argv in (["gh", "api", "repos/x"], ["gh", "project", "item-list", "1"], ["gh", "pr", "checks", "5"]):
+        for argv in (["gh", "api", "repos/x"], ["gh", "project", "item-edit", "1"], ["gh", "pr", "checks", "5"]):
             budget.run(argv)
         budget.run(["gh", "release", "download", "v1", "--pattern", "x.tgz"])
         self.assertEqual(seen[("api",)], "api")

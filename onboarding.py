@@ -163,10 +163,7 @@ def project_for(repo, owner, config):
     # Reject contamination by another repository BEFORE linking or any other
     # mutation (ordinary controller filters foreign issues but onboarding never
     # adopts a shared project).
-    raw=gh('project','item-list',str(number),'--owner',owner,'--format','json','--limit','1000')
-    rows=raw.get('items')
-    if not isinstance(rows,list) or raw.get('totalCount',len(rows))>len(rows): raise ValueError('Project item list incomplete')
-    for item in rows:
+    for item in project.all_items():
         content=item.get('content') or {}
         if content.get('type','').lower()=='issue' and not c.normalize_project_item(item,repo):
             raise ValueError('Existing Project contains issues from another repository')
@@ -366,7 +363,7 @@ def import_issues(project):
     Public repositories accept issues from anyone; an outsider's issue must never
     be auto-scheduled. Missing or unknown author_association fails closed.
     """
-    seen={i['number'] for i in project.items()}
+    seen={i['number'] for i in (c.normalize_project_item(r,project.repo) for r in project.all_items()) if i}
     issues=c.gh_api_pages(f'repos/{project.repo}/issues?state=open&per_page=100',max_items=10000)
     for issue in issues:
         if issue.get('pull_request') or issue['number'] in seen or releases.is_renovate_identity(issue.get('user')): continue
@@ -398,10 +395,10 @@ def onboard(url=None):
     bootstrap=find_or_create_bootstrap(repo,project.number,user)
     # Onboarding created or verified this issue itself, so it admits it explicitly
     # instead of depending on the author_association import rule. Idempotent on resume.
-    if not any(i['number']==bootstrap for i in project.items()):
+    if project.item(bootstrap) is None:
         c.command(['gh','project','item-add',str(project.number),'--owner',project.owner,'--url',f'https://github.com/{repo}/issues/{bootstrap}'],timeout=120)
     import_issues(project)
-    if not any(i['number']==bootstrap for i in project.items()): raise ValueError('Bootstrap is not present in the dedicated Project')
+    if project.item(bootstrap) is None: raise ValueError('Bootstrap is not present in the dedicated Project')
     # Release gates fail closed on a missing label, so it exists before the repository is configured.
     ensure_release_blocker_label(repo)
     cfg={'name':name,'enabled':True,'repo':repo,'directory':str(directory),'base_branch':branch,

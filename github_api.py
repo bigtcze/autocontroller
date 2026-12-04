@@ -144,6 +144,23 @@ class Budget:
         with self._cv:
             self._count("points", int(points))
 
+    def throttled(self, scope: str, reason: str) -> RateLimited:
+        """A throttle that arrived inside a successful (rc 0) response, e.g. a GraphQL RATE_LIMITED error.
+
+        Same decision as the in-flight path: primary until the observed reset when that scope's remaining is 0,
+        otherwise secondary bounded backoff. The cooldown is persisted and logged once; the caller raises the result.
+        """
+        now = self.clock()
+        with self._cv:
+            obs = self.obs.get(scope) or {}
+            reset = obs.get("reset")
+            if obs.get("remaining") == 0 and isinstance(reset, (int, float)) and float(reset) > now:
+                exc = self._cooldown_locked(scope, float(reset) + 1, f"primary: {reason}")
+            else:
+                exc = self._secondary_locked(now)
+        self._flush()
+        return exc
+
     def run(self, argv: list[str], *, cwd: Path | None = None, timeout=120,
             env: dict | None = None, input: str | None = None) -> tuple[int, str, str]:
         """(rc, stdout, gh error text). Raises RateLimited before a call or on a throttled response."""

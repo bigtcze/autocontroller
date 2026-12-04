@@ -439,16 +439,6 @@ class FakeGitHub:
             p = self._project(d, argv)
             return json.dumps({'fields': [{'name': 'Status', 'id': p['field_id'],
                                            'options': [{'name': k, 'id': v} for k, v in p['options'].items()]}]})
-        if argv[1:3] == ['project', 'item-list']:
-            p = self._project(d, argv)
-            repo = d['repos'][p['repo']]
-            items = []
-            for num, row in p['items'].items():
-                issue = repo['issues'][num]
-                items.append({'id': row['item_id'], 'status': row['status'], 'content': {
-                    'type': 'Issue', 'number': issue['number'], 'title': issue['title'],
-                    'url': issue['html_url'], 'body': issue['body']}})
-            return json.dumps({'items': items, 'totalCount': len(items)})
         if argv[1:3] == ['project', 'item-edit']:
             return self._item_edit(d, argv)
         if argv[1:3] == ['project', 'item-add']:
@@ -938,6 +928,11 @@ class FakeGitHub:
         return r['tag_objects'].get(value, value)
 
     def _graphql(self, d: dict, argv: list[str]) -> dict:
+        query = argv[argv.index('-f') + 1]
+        if 'projectV2(' in query:
+            return self._project_items_page(d, argv)
+        if 'projectItems(' in query:
+            return self._issue_project_items(d, argv)
         owner = argv[argv.index('-F') + 1].split('=', 1)[1]
         repo_name = argv[argv.index('-F', argv.index('-F') + 1) + 1].split('=', 1)[1]
         number = int(argv[-1].split('=', 1)[1])
@@ -961,6 +956,63 @@ class FakeGitHub:
         timeline = {'totalCount': len(reopens), 'nodes': [{'createdAt': reopens[-1]}] if reopens else []}
         return {'data': {'repository': {'issue': {'timelineItems': timeline, 'closedByPullRequestsReferences': {
             'nodes': nodes, 'pageInfo': {'hasNextPage': False}}}}}}
+
+    @staticmethod
+    def _gql_arg(argv: list[str], name: str) -> str | None:
+        for flag in ('-f', '-F'):
+            for i, token in enumerate(argv[:-1]):
+                if token == flag and argv[i + 1].startswith(name + '='):
+                    return argv[i + 1].split('=', 1)[1]
+        return None
+
+    @staticmethod
+    def _gql_item(issue: dict, row: dict) -> dict:
+        status = row.get('status') or None
+        return {'id': row['item_id'], 'status': {'name': status} if status else None,
+                'priority': None, 'content': {'__typename': 'Issue', 'number': issue['number'],
+                                              'title': issue['title'], 'url': issue['html_url'],
+                                              'body': issue['body']}}
+
+    def _project_items_page(self, d: dict, argv: list[str]) -> dict:
+        """One page of `repositoryOwner.projectV2.items` (first 100, opaque offset cursor, `-status:` filter only)."""
+        owner, number = self._gql_arg(argv, 'owner'), int(self._gql_arg(argv, 'number'))
+        key = next((k for k, p in d['projects'].items()
+                    if p['owner'].lower() == owner.lower() and p['number'] == number), None)
+        if key is None:
+            return {'data': {'repositoryOwner': {'projectV2': None}, 'rateLimit': {'cost': 1}}}
+        project = d['projects'][key]
+        repo = d['repos'][project['repo']]
+        query = self._gql_arg(argv, 'q') or ''
+        rows = list(project['items'].items())
+        if query:
+            excluded = {s.strip().lower() for s in query.removeprefix('-status:').split(',')}
+            rows = [(n, row) for n, row in rows if (row.get('status') or '').lower() not in excluded]
+        nodes = [self._gql_item(repo['issues'][n], row) for n, row in rows]
+        start = int(self._gql_arg(argv, 'after') or 0)
+        page = nodes[start:start + 100]
+        has_next = start + 100 < len(nodes)
+        return {'data': {'repositoryOwner': {'projectV2': {'items': {
+            'totalCount': len(nodes), 'pageInfo': {'hasNextPage': has_next,
+                                                   'endCursor': str(start + 100) if has_next else None},
+            'nodes': page}}}, 'rateLimit': {'cost': 1 + len(nodes) // 100}}}
+
+    def _issue_project_items(self, d: dict, argv: list[str]) -> dict:
+        """`repository.issue.projectItems` for one Issue, across every project it is on."""
+        full = f"{self._gql_arg(argv, 'owner')}/{self._gql_arg(argv, 'name')}"
+        number = str(self._gql_arg(argv, 'number'))
+        r = d['repos'].get(full)
+        if r is None or number not in r['issues']:
+            return {'data': {'repository': {'issue': None}, 'rateLimit': {'cost': 1}}}
+        nodes = []
+        for p in d['projects'].values():
+            if p['repo'].lower() == full.lower() and number in p['items']:
+                owner = p['owner']
+                item = self._gql_item(r['issues'][number], p['items'][number])
+                item['project'] = {'number': p['number'], 'owner': {'__typename': 'Organization', 'login': owner}}
+                nodes.append(item)
+        return {'data': {'repository': {'issue': {'projectItems': {
+            'totalCount': len(nodes), 'pageInfo': {'hasNextPage': False, 'endCursor': None}, 'nodes': nodes}}},
+            'rateLimit': {'cost': 1}}}
 
     @staticmethod
     def _public_issue(i: dict) -> dict:

@@ -147,7 +147,7 @@ class CoordinatorHarness(unittest.TestCase):
 
     def run_release(self, ai_allowed: bool = True):
         """One release_step over the current Project items, as one_iteration would call it."""
-        self.worker.release_step(self.worker.project.items(), ai_allowed=ai_allowed)
+        self.worker.release_step(self.worker.project.active_items(), ai_allowed=ai_allowed)
 
     def tag_commit(self, tag: str) -> str | None:
         """The commit a tag resolves to, through annotated tag objects (what GitHub's ref API reports)."""
@@ -2048,7 +2048,7 @@ class StaleRetryScheduling(CoordinatorHarness):
         ctl.json_atomic(self.worker.retries_file, {key: entry})
 
     def _open_work(self):
-        items = self.worker.project.items()
+        items = self.worker.project.active_items()
         prs = ctl.renovate_prs(REPO)
         return self.worker.open_work(items, prs, self.worker.retry_map())
 
@@ -2124,7 +2124,7 @@ class StaleRetryScheduling(CoordinatorHarness):
         with mock.patch.object(ctl, 'issue_state', side_effect=flaky):
             self.worker.recheck_blockers()              # the error is isolated: no exception escapes
         self.assertIn(f'issue:{number}', self.worker.retry_map(), 'a transient failure keeps the record')
-        items = self.worker.project.items()
+        items = self.worker.project.active_items()
         prs = ctl.renovate_prs(REPO)
         with mock.patch.object(ctl, 'gh_json', side_effect=AssertionError('open_work must not call GitHub')), \
              mock.patch.object(ctl, 'issue_state', side_effect=AssertionError('open_work must not call GitHub')):

@@ -1,0 +1,298 @@
+"""Project item reads without a total ceiling: filtered scheduler listing, exact lookup, fail-closed paging.
+
+The GraphQL answers come from a small in-file fake installed at `gh_call`, so no real GitHub or gh runs.
+"""
+import copy
+import importlib.util
+import json
+import threading
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+SPEC = importlib.util.spec_from_file_location('pagination_controller', str(ROOT / 'autonomy-controller.py'))
+m = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(m)
+
+OWNER, NUMBER, REPO = 'org', 2, 'org/repo'
+PAGE = 100
+
+
+def issue_url(n):
+    return f'https://github.com/{REPO}/issues/{n}'
+
+
+def node(n, status, *, typename='Issue', repo=REPO):
+    url = f'https://github.com/{repo}/issues/{n}' if typename == 'Issue' else None
+    return {'id': f'PVTI_{n}', 'status': {'name': status} if status else None, 'priority': None,
+            'content': {'__typename': typename, 'number': n, 'title': f'Task {n}', 'url': url, 'body': ''}}
+
+
+def board(done=2500):
+    """2,500 Done items plus active work: blank status, custom status, a reopened Issue still in Todo."""
+    nodes = [node(i, 'Done') for i in range(1, done + 1)]
+    nodes += [node(9001, ''), node(9002, 'Custom Lane'), node(9003, 'Todo'),
+              node(9004, 'Done', typename='DraftIssue')]
+    return nodes
+
+
+def busy_board(done=2500):
+    """Same Done history, but 250 active items so the filtered read itself spans three pages."""
+    active = [node(10000 + i, ('', 'Custom Lane', 'Todo')[i % 3]) for i in range(250)]
+    return [node(i, 'Done') for i in range(1, done + 1)] + active
+
+
+class FakeGraphQL:
+    """`gh_call` double for the two Project reads. Honours first:100, `after` offsets, the `-status:` filter."""
+
+    def __init__(self, nodes, *, reject_filter=False, mutate=None, fail_on=None):
+        self.nodes, self.reject_filter, self.mutate, self.fail_on = nodes, reject_filter, mutate, fail_on
+        self.calls = []
+        self.pages = 0
+
+    @staticmethod
+    def arg(argv, name):
+        for i, token in enumerate(argv[:-1]):
+            if token in ('-f', '-F') and argv[i + 1].startswith(name + '='):
+                return argv[i + 1].split('=', 1)[1]
+        return None
+
+    def __call__(self, argv, **kwargs):
+        self.calls.append(argv)
+        query = self.arg(argv, 'query') or ''
+        if 'projectV2(' in query:
+            return self.project_page(argv)
+        if 'projectItems(' in query:
+            return 0, json.dumps({'data': {'repository': {'issue': None}}}), ''
+        raise AssertionError('unexpected gh call: ' + ' '.join(argv[:4]))
+
+    def project_page(self, argv):
+        q = self.arg(argv, 'q')
+        if q and self.reject_filter:
+            return 1, '', json.dumps({'errors': [{'type': 'argumentNotAccepted',
+                                                  'message': "Field 'items' doesn't accept argument 'query'"}]}) + '\n'
+        rows = self.nodes
+        if q:
+            if not q.startswith('-status:'):
+                raise AssertionError('only the -status: form is modelled')
+            excluded = {s.lower() for s in q[len('-status:'):].split(',')}
+            rows = [r for r in rows if (r['status'] or {}).get('name', '').lower() not in excluded]
+        after = self.arg(argv, 'after') or ''
+        start = int(after) if after.isdigit() else 0  # an unknown cursor restarts the fake, like a repeated page
+        has_next = start + PAGE < len(rows)
+        conn = {'totalCount': len(rows), 'pageInfo': {'hasNextPage': has_next,
+                                                       'endCursor': str(start + PAGE) if has_next else None},
+                'nodes': rows[start:start + PAGE]}
+        self.pages += 1
+        payload = {'data': {'repositoryOwner': {'projectV2': {'items': conn}}}, 'rateLimit': {'cost': 1}}
+        if self.mutate:
+            payload = self.mutate(self.pages, payload)
+        return 0, json.dumps(payload), ''
+
+
+def _failing_call(text: str):
+    """A gh_call double that fails with `text` on stderr (the closure binds `text` at creation, not per loop)."""
+    def call(argv, **kwargs):
+        return 1, '', text + '\n'
+    return call
+
+
+def isolate_shared_budget(test):
+    """Throttles set cooldowns on the process-wide budget; restore it so no other test sees them."""
+    budget = m.github_api.API
+    with budget._cv:
+        saved = (copy.deepcopy(budget.obs), copy.deepcopy(budget.cooldowns),
+                 copy.deepcopy(budget.failures), copy.deepcopy(budget.counters))
+
+    def restore():
+        with budget._cv:
+            budget.obs, budget.cooldowns, budget.failures, budget.counters = saved
+    test.addCleanup(restore)
+
+
+class ProjectReads(unittest.TestCase):
+    def setUp(self):
+        self.saved = m.GitHubProject.filter_supported
+        m.GitHubProject.filter_supported = None
+        self.addCleanup(setattr, m.GitHubProject, 'filter_supported', self.saved)
+        isolate_shared_budget(self)
+        self.project = m.GitHubProject(REPO, OWNER, NUMBER)
+
+    def run_with(self, fake):
+        with patch.object(m, 'gh_call', side_effect=fake):
+            return self.project
+
+    def test_active_listing_is_one_filtered_call_on_a_2500_done_board(self):
+        fake = FakeGraphQL(board())
+        with patch.object(m, 'gh_call', side_effect=fake):
+            active = self.project.active_items()
+        # Only blank, custom and Todo items come back; the server filter kept 2,500 Done items out of the pages.
+        self.assertEqual({i['number'] for i in active}, {9001, 9002, 9003})
+        self.assertEqual({i['status'] for i in active}, {'Backlog', 'Custom Lane', 'Todo'})
+        self.assertEqual(len(fake.calls), 1, 'idle board read must be one filtered GraphQL call')
+        self.assertIn('-status:', ' '.join(fake.calls[0]))
+
+    def test_all_items_pages_through_every_item_without_a_ceiling(self):
+        fake = FakeGraphQL(board())
+        with patch.object(m, 'gh_call', side_effect=fake):
+            raw = self.project.all_items()
+        self.assertEqual(len(raw), 2504)
+        self.assertEqual(fake.pages, 26)  # 2,504 items, first:100 per request
+
+    def test_exact_lookup_finds_a_done_item_and_reports_absence(self):
+        with patch.object(m, 'gh_call', return_value=(0, json.dumps({'data': {'repository': {'issue': {'projectItems': {
+                'totalCount': 1, 'pageInfo': {'hasNextPage': False, 'endCursor': None},
+                'nodes': [dict(node(7, 'Done'), project={'number': NUMBER, 'owner': {'login': 'ORG'}})]}}}}}), '')):
+            item = self.project.item(7)
+        self.assertEqual(item['status'], 'Done')
+        self.assertEqual(item['number'], 7)
+
+    def test_rejected_filter_falls_back_once_then_reads_all_items_locally(self):
+        fake = FakeGraphQL(board(done=250), reject_filter=True)
+        with patch.object(m, 'gh_call', side_effect=fake):
+            first = self.project.active_items()
+            second = self.project.active_items()
+        self.assertEqual({i['number'] for i in first}, {9001, 9002, 9003})
+        self.assertEqual(first, second)
+        self.assertIs(m.GitHubProject.filter_supported, False)
+        filtered = [c for c in fake.calls if '-status:' in ' '.join(c)]
+        self.assertEqual(len(filtered), 1, 'the filter is tried once per process, not on every pass')
+
+    def test_error_that_only_mentions_filter_or_argument_fails_closed(self):
+        for text in ('GraphQL: Something about the filter failed', 'GraphQL: invalid argument to the resolver'):
+            with self.subTest(text=text):
+                with patch.object(m, 'gh_call', side_effect=_failing_call(text)):
+                    with self.assertRaises(m.ControllerError) as caught:
+                        self.project.active_items()
+                self.assertNotIsInstance(caught.exception, m._FilterRejected)
+                self.assertIsNot(m.GitHubProject.filter_supported, False)
+
+    def test_throttle_inside_a_successful_response_uses_the_shared_budget(self):
+        body = json.dumps({'errors': [{'type': 'RATE_LIMITED', 'message': 'API rate limit exceeded'}], 'data': None})
+        budget = m.github_api.API
+        with patch.object(budget, 'throttled', wraps=budget.throttled) as throttled, \
+             patch.object(m, 'command', return_value=body):
+            with self.assertRaises(m.GitHubRateLimited) as caught:
+                self.project.item(3)
+        throttled.assert_called_once()
+        self.assertEqual(throttled.call_args[0][0], 'graphql')
+        self.assertIsInstance(caught.exception, m.ControllerError)
+
+    def test_rate_limit_during_pagination_raises_the_rate_limit_type(self):
+        def second_page_throttled(argv, **kwargs):
+            if FakeGraphQL.arg(argv, 'after'):
+                return 0, json.dumps({'errors': [{'type': 'RATE_LIMITED', 'message': 'API rate limit exceeded'}],
+                                      'data': None}), ''
+            return FakeGraphQL(busy_board())(argv)
+        with patch.object(m, 'gh_call', side_effect=second_page_throttled):
+            with self.assertRaises(m.GitHubRateLimited):
+                self.project.active_items()
+
+    def test_budget_rate_limit_from_gh_call_stays_a_rate_limit(self):
+        with patch.object(m, 'gh_call', side_effect=m.GitHubRateLimited('graphql', 1_900_000_000.0, 'primary')):
+            with self.assertRaises(m.GitHubRateLimited):
+                self.project.item(3)
+
+
+def truncated_last_page(page, payload):
+    conn = payload['data']['repositoryOwner']['projectV2']['items']
+    if not conn['pageInfo']['hasNextPage']:
+        conn['totalCount'] = len(conn['nodes']) + 1  # GitHub says one more item than we received
+    return payload
+
+
+DEFECTS = {
+    'missing pageInfo': lambda p, pl: pl['data']['repositoryOwner']['projectV2']['items'].pop('pageInfo') and pl,
+    'hasNextPage without endCursor': lambda p, pl: _set(pl, 'endCursor', None) if p == 1 else pl,
+    'repeated cursor': lambda p, pl: _set(pl, 'endCursor', 'SAME') if p <= 2 else pl,
+    'malformed node': lambda p, pl: _node_set(pl, 0, 'not-an-object'),
+    'node without id': lambda p, pl: _node_del(pl, 0, 'id'),
+    'more nodes than totalCount': lambda p, pl: _put(pl, 'totalCount', 1) if p == 1 else pl,
+    'count mismatch at the end': truncated_last_page,
+    'missing project': lambda p, pl: {'data': {'repositoryOwner': {'projectV2': None}}, 'rateLimit': {'cost': 1}},
+    'partial data with errors': lambda p, pl: dict(pl, errors=[{'message': 'Something failed on one field'}]),
+}
+
+
+def _conn(pl):
+    return pl['data']['repositoryOwner']['projectV2']['items']
+
+
+def _set(pl, key, value):
+    _conn(pl)['pageInfo'][key] = value
+    return pl
+
+
+def _put(pl, key, value):
+    _conn(pl)[key] = value
+    return pl
+
+
+def _node_set(pl, index, value):
+    _conn(pl)['nodes'][index] = value
+    return pl
+
+
+def _node_del(pl, index, key):
+    del _conn(pl)['nodes'][index][key]
+    return pl
+
+
+class FailClosedPaging(unittest.TestCase):
+    def setUp(self):
+        self.saved = m.GitHubProject.filter_supported
+        m.GitHubProject.filter_supported = None
+        self.addCleanup(setattr, m.GitHubProject, 'filter_supported', self.saved)
+
+    def test_each_defect_raises_controller_error_for_every_read(self):
+        for name, mutate in DEFECTS.items():
+            for reader in ('active_items', 'all_items'):
+                with self.subTest(defect=name, read=reader):
+                    fake = FakeGraphQL(busy_board(done=250), mutate=mutate)
+                    with patch.object(m, 'gh_call', side_effect=fake):
+                        with self.assertRaises(m.ControllerError):
+                            getattr(m.GitHubProject(REPO, OWNER, NUMBER), reader)()
+
+
+class WorkerNeitherStartsNorReleases(unittest.TestCase):
+    """A broken board read stops the pass before any work starts or any release step runs."""
+
+    def setUp(self):
+        self.saved = m.GitHubProject.filter_supported
+        m.GitHubProject.filter_supported = None
+        self.addCleanup(setattr, m.GitHubProject, 'filter_supported', self.saved)
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.worker = m.ProjectWorker({'name': 'demo', 'repo': REPO, 'directory': '/home/example/repositories/repo',
+                                       'project_owner': OWNER, 'project_number': NUMBER, 'release': {'enabled': True}},
+                                      {'state_dir': temp.name, 'poll_seconds': 300,
+                                       'wrapper': '/tmp/guard', 'opencode': '/tmp/opencode'},
+                                      threading.Event(), threading.Lock())
+        for name in ('ensure_unsafe_group_gone', 'checkout_neutral', 'bootstrap_gate'):
+            p = patch.object(self.worker, name, return_value=(True if name == 'checkout_neutral' else False))
+            p.start()
+            self.addCleanup(p.stop)
+        p = patch.object(self.worker, 'quota_until', return_value=0)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_defective_board_starts_no_work_and_releases_nothing(self):
+        for name, mutate in DEFECTS.items():
+            with self.subTest(defect=name):
+                fake = FakeGraphQL(busy_board(done=250), mutate=mutate)
+                with patch.object(m, 'gh_call', side_effect=fake), \
+                     patch.object(m, 'renovate_prs', return_value=[]), \
+                     patch.object(self.worker, '_cycle') as cycle, \
+                     patch.object(self.worker, 'release_step') as release, \
+                     patch.object(self.worker, 'select_next_issue') as select:
+                    with self.assertRaises(m.ControllerError):
+                        self.worker.one_iteration()
+                cycle.assert_not_called()
+                release.assert_not_called()
+                select.assert_not_called()
+
+
+if __name__ == '__main__':
+    unittest.main()

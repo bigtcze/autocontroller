@@ -42,14 +42,17 @@ class Regressions(unittest.TestCase):
         self.assertEqual(item['status'],'Backlog')
 
     def test_pagination_fail_closed(self):
-        with patch.object(m,'gh_json',return_value={'items':[{'status':'Backlog','content':{'type':'Issue','url':'https://github.com/own/repo/issues/1'}}],'totalCount':2}):
-            with self.assertRaises(m.ControllerError):self.w.project.items()
+        node={'id':'1','status':{'name':'Backlog'},'content':{'__typename':'Issue','url':'https://github.com/own/repo/issues/1'}}
+        conn={'totalCount':2,'pageInfo':{'hasNextPage':False,'endCursor':None},'nodes':[node]}
+        page={'data':{'repositoryOwner':{'projectV2':{'items':conn}}}}
+        with patch.object(m,'gh_call',return_value=(0,json.dumps(page),'')):
+            with self.assertRaises(m.ControllerError):self.w.project.active_items()
 
     def test_retry_item_omitted_from_agent_candidates(self):
         m.json_atomic(self.w.retries_file,{'issue:1':{'until':time.time()+500}})
         with patch.object(self.w,'quota_until',return_value=0), \
              patch.object(m,'renovate_prs',return_value=[]), \
-             patch.object(self.w.project,'items',return_value=[issue(1)]), \
+             patch.object(self.w.project,'active_items',return_value=[issue(1)]), \
              patch.object(self.w,'select_next_issue') as select:
             self.w.one_iteration()
             select.assert_not_called()

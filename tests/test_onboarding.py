@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import patch, Mock
 import onboarding as o
 import bootstrap_policy as b
+import project_board_lookup
 
 # The authenticated account onboarding runs as (the shape authorize() returns).
 VIEWER={'login':'example-owner','type':'User','id':1001}
@@ -77,7 +78,8 @@ class OnboardingTests(unittest.TestCase):
             self.assertEqual(o.find_or_create_bootstrap('org/demo',1,VIEWER),8)
         gh.assert_called_once()
     def test_import_skips_pr_and_existing_and_renovate(self):
-        project=Mock(repo='org/demo',number=1,owner='org');project.items.return_value=[{'number':1}]
+        project=Mock(repo='org/demo',number=1,owner='org')
+        project.all_items.return_value=[{'id':'i1','status':'Backlog','content':{'type':'Issue','url':'https://github.com/org/demo/issues/1'}}]
         bot={'login':'renovate[bot]','type':'Bot','id':29139614}
         issues=[{'number':1,'author_association':'OWNER'},
                 {'number':2,'pull_request':{'url':'x'},'html_url':'https://github.com/org/demo/pull/2','author_association':'OWNER'},
@@ -86,7 +88,7 @@ class OnboardingTests(unittest.TestCase):
         with patch.object(o.c,'gh_api_pages',return_value=issues),patch.object(o.c,'command') as run:
             o.import_issues(project);run.assert_called_once_with(['gh','project','item-add','1','--owner','org','--url','https://github.com/org/demo/issues/4'],timeout=120)
     def test_import_never_adds_outsider_or_unverified_issues(self):
-        project=Mock(repo='org/demo',number=1,owner='org');project.items.return_value=[]
+        project=Mock(repo='org/demo',number=1,owner='org');project.all_items.return_value=[]
         fake_bot={'login':'renovate[bot]','type':'User','id':1}
         issues=[{'number':10,'html_url':'https://github.com/org/demo/issues/10','author_association':'NONE'},
                 {'number':11,'html_url':'https://github.com/org/demo/issues/11','author_association':'CONTRIBUTOR'},
@@ -105,9 +107,9 @@ class OnboardingTests(unittest.TestCase):
         run.assert_not_called()
     def test_project_creation_resumes_by_exact_title(self):
         data={'projects':[{'title':'AutoController · org/demo','number':5,'url':'https://github.com/orgs/org/projects/5'}]}
-        with patch.object(o,'gh',side_effect=[data,{'items':[]}]) as gh,patch.object(o.c,'command') as run,patch.object(o.c.GitHubProject,'ensure_metadata'):
+        with patch.object(o,'gh',side_effect=[data]) as gh,patch.object(o.c.GitHubProject,'all_items',return_value=[]),patch.object(o.c,'command') as run,patch.object(o.c.GitHubProject,'ensure_metadata'):
             project,url=o.project_for('org/demo','org',{'projects':[]})
-            self.assertEqual(project.number,5); self.assertEqual(gh.call_count,2)
+            self.assertEqual(project.number,5); self.assertEqual(gh.call_count,1)
             run.assert_called_once_with(['gh','project','link','5','--owner','org','--repo','org/demo'],timeout=120)
     def test_standard_requires_meaningful_files_and_marker(self):
         paths=set(b.REQUIRED)|{'mise.toml','renovate.json'}
@@ -124,9 +126,9 @@ class OnboardingTests(unittest.TestCase):
             cfg={'name':'demo','repo':'org/demo','directory':'/tmp/demo','project_owner':'org','project_number':1,'bootstrap_issue':42,'standard_version':'1'}
             w=o.c.ProjectWorker(cfg,{'state_dir':tmp,'wrapper':'/tmp/wrapper','opencode':'/tmp/opencode'},threading.Event(),threading.Lock())
             item={'number':42,'status':'Todo','url':'https://github.com/org/demo/issues/42','item_id':'1'}
-            with patch.object(w,'checkout_neutral',return_value=True),patch.object(w,'ensure_unsafe_group_gone'),patch.object(w.project,'items',return_value=[item]),patch.object(o.c,'issue_state',return_value='open'),patch.object(w,'_cycle') as cycle,patch.object(o.c,'renovate_prs') as renovate:
+            with patch.object(w,'checkout_neutral',return_value=True),patch.object(w,'ensure_unsafe_group_gone'),patch.object(w.project,'active_items',return_value=[item]),patch.object(o.c.GitHubProject,'item',new=project_board_lookup.item_from_active),patch.object(o.c,'issue_state',return_value='open'),patch.object(w,'_cycle') as cycle,patch.object(o.c,'renovate_prs') as renovate:
                 w.one_iteration();cycle.assert_called_once_with('issue',42,item['url'],item);renovate.assert_not_called()
-            with patch.object(w.project,'items',return_value=[]),patch.object(w,'_cycle') as cycle:
+            with patch.object(w.project,'active_items',return_value=[]),patch.object(o.c.GitHubProject,'item',new=project_board_lookup.item_from_active),patch.object(w,'_cycle') as cycle:
                 self.assertTrue(w.bootstrap_gate());cycle.assert_not_called()
             o.c.json_atomic(w.bootstrap_done,{'issue':42,'version':'1','commit':'a'*40})
             self.assertFalse(w.bootstrap_gate())

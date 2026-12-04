@@ -57,7 +57,7 @@ class Continuity(unittest.TestCase):
         # Quota cooldown without an active release coordinator must not touch GitHub at all.
         self.w.quota_pause()
         with patch.object(m,'gh_json') as gh, patch.object(m,'gh_api_pages') as pages, \
-             patch.object(m,'renovate_prs') as prs, patch.object(self.w.project,'items') as items, \
+             patch.object(m,'renovate_prs') as prs, patch.object(self.w.project,'active_items') as items, \
              patch.object(self.w,'release_step') as step, patch.object(self.w,'run_wrapper') as run:
             wait=self.w.one_iteration()
             self.assertGreater(wait,1)
@@ -68,7 +68,7 @@ class Continuity(unittest.TestCase):
         self.w.release_cfg={'enabled':True}
         self.w.quota_pause()
         with patch.object(m,'gh_json') as gh, patch.object(m,'gh_api_pages') as pages, \
-             patch.object(m,'renovate_prs') as prs, patch.object(self.w.project,'items') as items, \
+             patch.object(m,'renovate_prs') as prs, patch.object(self.w.project,'active_items') as items, \
              patch.object(self.w,'release_step') as step, patch.object(self.w,'run_wrapper') as run:
             self.w.one_iteration()
             gh.assert_not_called();pages.assert_not_called();prs.assert_not_called()
@@ -95,7 +95,7 @@ class Continuity(unittest.TestCase):
         with patch.object(self.w,'checkout_neutral',return_value=True), \
              patch.object(self.w,'quota_until',return_value=0), \
              patch.object(m,'renovate_prs',return_value=[]), \
-             patch.object(self.w.project,'items',return_value=[
+             patch.object(self.w.project,'active_items',return_value=[
                   {'number':19,'status':'In Progress','url':url,'item_id':'X'},
                   {'number':20,'status':'Backlog','url':'https://github.com/org/app/issues/20','item_id':'Y'}]), \
              patch.object(self.w,'select_next_issue') as select:

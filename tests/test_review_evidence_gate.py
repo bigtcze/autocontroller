@@ -16,6 +16,8 @@ from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
+import project_board_lookup
+
 spec = importlib.util.spec_from_file_location('review_gate_controller', str(Path(__file__).resolve().parents[1] / 'autonomy-controller.py'))
 m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
@@ -73,7 +75,8 @@ class ReviewGate(unittest.TestCase):
         stack.enter_context(patch.object(m, 'pr_ci_state', return_value='passed'))
         stack.enter_context(patch.object(m, 'issue_state', return_value='closed'))
         stack.enter_context(patch.object(m, 'main_ci_state', return_value='passed'))
-        stack.enter_context(patch.object(self.w.project, 'items', return_value=[]))
+        stack.enter_context(patch.object(self.w.project, 'active_items', return_value=[]))
+        stack.enter_context(patch.object(m.GitHubProject, 'item', new=project_board_lookup.item_from_active))
         stack.enter_context(patch.object(m, 'gh_json', side_effect=self._gh_json))
         stack.enter_context(patch.object(m.subprocess, 'run', side_effect=self._run))
         stack.enter_context(patch.object(self.w, 'run_wrapper', side_effect=self._agent))
