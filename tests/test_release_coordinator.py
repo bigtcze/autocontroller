@@ -1103,6 +1103,20 @@ class IdleReleaseCacheScenario(CoordinatorHarness):
         self.assertFalse([c for c in later if 'releases?' in c or 'git/ref/tags' in c], later)
         self.assertEqual(self.ai_count(), 1)
 
+    def test_no_release_is_cached_inside_the_window_and_reread_after_it(self):
+        # A repository with no release stores "no release" for the same window: idle passes do not re-read the list.
+        base = 1_000_000.0
+        with mock.patch.object(ctl.ProjectWorker, 'release_latest', autospec=True,
+                               side_effect=ctl.ProjectWorker.release_latest) as latest:
+            with mock.patch.object(ctl.time, 'time', return_value=base):
+                self.assertEqual(self.worker.idle_baseline(), (None, None))
+            with mock.patch.object(ctl.time, 'time', return_value=base + 10):
+                self.assertEqual(self.worker.idle_baseline(), (None, None))
+            self.assertEqual(latest.call_count, 1, 'two idle passes inside the window read the release list once')
+            with mock.patch.object(ctl.time, 'time', return_value=base + ctl.RELEASE_RECHECK_SECONDS + 1):
+                self.assertEqual(self.worker.idle_baseline(), (None, None))
+            self.assertEqual(latest.call_count, 2, 'after the window the release list is read again')
+
     def test_expiry_rereads_the_release_and_detects_an_external_tag_move(self):
         self._released_with_renovate()
         self.run_release()

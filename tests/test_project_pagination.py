@@ -8,6 +8,7 @@ import json
 import re
 import threading
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -192,6 +193,20 @@ class ProjectReads(unittest.TestCase):
         throttled.assert_called_once()
         self.assertEqual(throttled.call_args[0][0], 'graphql')
         self.assertIsInstance(caught.exception, m.ControllerError)
+
+    def test_typed_throttle_on_a_failed_call_is_a_rate_limit_and_sets_a_cooldown(self):
+        # gh exits 1 on a GraphQL error and prints GitHub's JSON on stdout; stderr carries no throttle text.
+        body = json.dumps({'errors': [{'type': 'RATE_LIMITED', 'message': 'API rate limit exceeded'}], 'data': None})
+        budget = m.github_api.API
+        with patch.object(m.github_api.API, '_exec', return_value=(1, body, '')), \
+             patch.object(budget, 'throttled', wraps=budget.throttled) as throttled:
+            with self.assertRaises(m.GitHubRateLimited) as caught:
+                self.project.item(3)
+        throttled.assert_called_once()
+        self.assertIsInstance(caught.exception, m.GitHubRateLimited)
+        # No rate-limit headers here, so the shared budget applies its bounded secondary backoff.
+        self.assertIn('secondary', budget.cooldowns)
+        self.assertGreater(budget.cooldowns['secondary']['until'], time.time())
 
     def test_rate_limit_during_pagination_raises_the_rate_limit_type(self):
         def second_page_throttled(argv, **kwargs):

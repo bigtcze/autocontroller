@@ -519,16 +519,16 @@ class GitHubProject:
             payload = None
         if _is_unknown_issue(payload):
             raise _UnknownIssue()
-        if failure is not None:
-            raise ControllerError(f"GitHub GraphQL failed: {str(failure)[:400]}") from failure
         errors = payload.get("errors") if isinstance(payload, dict) else None
         error_text = json.dumps(errors, ensure_ascii=False) if errors else ""
         if any(isinstance(e, dict) and e.get("type") == "RATE_LIMITED" for e in errors or []) \
                 or github_api.THROTTLE_TEXT.search(error_text):
-            # A throttle inside a successful response (typed or only worded as one): the shared budget decides
-            # and persists the cooldown.
+            # A throttle in GitHub's JSON answer (typed or only worded as one), whether gh exited 0 or 1: the
+            # shared budget decides and persists the cooldown.
             exc = github_api.API.throttled("graphql", "GraphQL RATE_LIMITED")
             raise GitHubRateLimited(exc.scope, exc.until, exc.reason)
+        if failure is not None:
+            raise ControllerError(f"GitHub GraphQL failed: {str(failure)[:400]}") from failure
         if errors or not isinstance(payload, dict) or not isinstance(payload.get("data"), dict):
             text = json.dumps(errors, ensure_ascii=False)[:400] if errors else "no data"
             if variables.get("q") and any(_rejects_query_argument(e) for e in errors or []):
@@ -1954,20 +1954,19 @@ class ProjectWorker:
     def idle_baseline(self) -> tuple[dict | None, str | None]:
         """(baseline release, its tag target) for an idle pass without a coordinator.
 
-        The release list and tag target are cached in release-facts.json for RELEASE_RECHECK_SECONDS. Only a
-        coordinator's paths read them fresh: coordinate_release, publish and verify call release_latest directly.
+        The release list and tag target are cached in release-facts.json for RELEASE_RECHECK_SECONDS, including
+        "no release" (release None). Only a coordinator's paths read them fresh: coordinate_release, publish and
+        verify call release_latest directly.
         """
         cache = self.load_facts_snapshot().get("baseline_cache")
         now = time.time()
         if isinstance(cache, dict) and now - float(cache.get("at", 0) or 0) < RELEASE_RECHECK_SECONDS \
-                and isinstance(cache.get("release"), dict):
+                and "release" in cache and (cache["release"] is None or isinstance(cache["release"], dict)):
             return cache["release"], cache.get("tag_sha")
         baseline = self.release_latest()
         baseline_sha = tag_target(self.repo, baseline["tag_name"]) if baseline else None
-        if baseline:
-            self.save_baseline_cache({"at": now, "tag": baseline["tag_name"], "release": baseline, "tag_sha": baseline_sha})
-        else:
-            self.save_baseline_cache(None)
+        self.save_baseline_cache({"at": now, "tag": baseline["tag_name"] if baseline else None,
+                                  "release": baseline, "tag_sha": baseline_sha})
         return baseline, baseline_sha
 
     def save_baseline_cache(self, cache: dict | None):
@@ -3924,6 +3923,7 @@ class ProjectWorker:
                 if not self.open_work(items,renovate_prs(self.repo),self.retry_map()):
                     self.release_step(items,ai_allowed=False)
             return max(5,min(300,self.quota_until()-time.time()))
+        # Runs before the board read and starts no work: it only re-evaluates parked and blocked tasks.
         self.recheck_blockers()
         # The board is read before any checkpoint resume, Renovate or Issue decision: a pagination or GraphQL
         # failure stops the pass before any work starts.

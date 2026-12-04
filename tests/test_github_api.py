@@ -226,6 +226,21 @@ class BudgetTests(unittest.TestCase):
                 self.assertIn(text, error)
                 self.assertEqual(budget.cooldowns, {})
 
+    def test_throttled_write_raises_once_and_is_never_replayed(self):
+        # A write with unknown outcome must not be re-sent by the layer: one runner call, then only the error.
+        throttled = http(429, remaining=0, reset=1060, error="API rate limit exceeded")
+        budget, runner = self.budget(lambda argv: (1, throttled, "") if "POST" in argv else (0, OK, ""))
+        argv = ["gh", "api", "--method", "POST", "repos/x/issues/1/comments", "-f", "body=hi"]
+        with self.assertRaises(gapi.RateLimited):
+            budget.run(argv)
+        self.assertEqual(runner.calls, [argv])
+        # Later calls are refused by the gate without any gh call; nothing replays the write on its own.
+        with self.assertRaises(gapi.RateLimited):
+            budget.run(["gh", "api", "repos/x"])
+        self.clock.t = 2000.0
+        budget.run(["gh", "api", "repos/x"])
+        self.assertEqual(runner.calls.count(argv), 1)
+
     def test_restart_during_cooldown_keeps_waiting_then_resumes(self):
         path = self.tmp / gapi.STATE_FILE
         first, _ = self.budget(fixed(1, http(403, retry_after=120, error="secondary rate limit")))

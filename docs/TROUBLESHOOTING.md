@@ -65,6 +65,7 @@ Repositories that cannot use branch protection or rulesets cannot be onboarded u
 - **Failed health check.** The command names the failed check and restores the previous release. Read the reason in its output and in `updates/history.json`.
 - **Readiness timeout.** The controller did not publish `state/ready.json` in time. A rollback to a pre-readiness release always times out; reinstall that release instead. See [OPERATIONS.md](OPERATIONS.md#health-checks).
 - **Drain timeout.** Workers did not park in time, so nothing was replaced. Wait for the cycle to finish, or retry with a longer `--drain-timeout`.
+- **`--check failed`.** The new program's `--check` (config, paths and GitHub Project permissions) refused. The restore runs automatically; read the output for the reason.
 - **Digest or downgrade refusal.** The archive or checksum did not match, or the requested tag is older than the installed one. Check the release and do not force it.
 
 ## `doctor` reports a leftover operation
@@ -86,7 +87,7 @@ Repositories that cannot use branch protection or rulesets cannot be onboarded u
 - **Waiting on review evidence.** The controller needs a fresh oracle review of the exact head tree with an `ORACLE_REVIEW_OUTCOME` line. Repeated missing evidence gets an hourly retry. See [ARCHITECTURE.md](ARCHITECTURE.md#review-protocol).
 - **Waiting on CI.** CI waits consume no AI tokens. The required check must pass on the exact head SHA, and push CI must pass on the merged commit.
 - **Empty backlog.** An empty or unchanged backlog produces no AI calls. Add real repository Issues to the dedicated Project. Draft Project cards are not work.
-- **GitHub rate-limit cooldown.** The log shows `GitHub <scope> rate limited until <time>`. Calls for that scope pause until then and resume on their own, logged as `GitHub <scope> rate limit cooldown ended; resuming GitHub calls`. Nothing needs fixing. The persisted counters and cooldowns are in `state/github-api.json`. Only an active release coordinator makes GitHub progress during an AI-quota cooldown.
+- **GitHub rate-limit cooldown.** The controller logs one WARNING when a cooldown starts, in this format: `GitHub <scope> rate limited (<reason>); GitHub calls paused until <time>`. The scope is `core`, `graphql`, `search` or `secondary`. Calls for that scope pause until then and resume on their own. The recovery is logged once at INFO: `GitHub <scope> rate limit cooldown ended; resuming GitHub calls`. Nothing needs fixing. The persisted counters and cooldowns are in `state/github-api.json`; `autocontroller status` shows the last known remaining quota and any active cooldown. Only an active release coordinator makes GitHub progress during an AI-quota cooldown.
 
 ## Release is blocked
 

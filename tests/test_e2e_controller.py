@@ -834,9 +834,6 @@ class IdleBoardTests(E2EBase):
 class IdleReadCostTests(E2EBase):
     """Cost of one idle pass does not grow with the Done history on the board (issue #86 budget)."""
 
-    def _gh_calls_of_one_idle_pass(self) -> list:
-        return self._gh_calls_of_one_pass()
-
     def _gh_calls_of_one_pass(self) -> list:
         """gh CLI invocations of one `one_iteration` pass (the seams used by ProjectWorker)."""
         calls = []
@@ -895,7 +892,7 @@ class IdleReadCostTests(E2EBase):
     def test_idle_released_pass_on_a_2500_done_board_makes_exactly_five_gh_calls(self):
         self.world.add_project('alpha', R, 1, release={'enabled': True, 'required_assets': []})
         self.gh.add_done_issues(R, 'example-owner/1', 2500)
-        calls = self._gh_calls_of_one_idle_pass()
+        calls = self._gh_calls_of_one_pass()
         self.assertEqual(len(calls), 5, [' '.join(c[1:4]) for c in calls])
         self.assertEqual(self.gh.mutations(), [])
         self.assertEqual(self.sessions(), [])
