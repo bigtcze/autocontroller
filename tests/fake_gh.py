@@ -33,6 +33,7 @@ VALUE_OPTIONS = {'--method', '-X', '-f', '-F', '-H', '--owner', '--format', '--l
                  '--id', '--project-id', '--field-id', '--single-select-option-id',
                  '--dir', '--pattern', '--input', '--color', '--description'}
 BOOL_OPTIONS = {'-i', '--paginate', '--slurp', '--closed', '--web'}
+OWNER_PROJECT_FIELD = re.compile(r'\.\.\.\s*on\s+ProjectV2Owner\s*\{\s*projectV2\(')
 
 
 class Fail(Exception):
@@ -360,6 +361,9 @@ def graphql(fields: list[str], state: dict) -> str:
     """The two Project reads the controller sends (`projectV2.items`, `issue.projectItems`); others are unmodelled."""
     query = _field(fields, 'query') or ''
     if 'projectV2(' in query:
+        if not OWNER_PROJECT_FIELD.search(query):
+            # Live GitHub: `projectV2` exists only on ProjectV2Owner, never directly on RepositoryOwner.
+            raise Fail(1, "GraphQL: Field 'projectV2' doesn't exist on type 'RepositoryOwner' (repositoryOwner)")
         owner, number = _field(fields, 'owner'), int(_field(fields, 'number'))
         project_row = next((p for p in state.get('projects', [])
                             if p['number'] == number and find_owner(state, owner) == p['owner']), None)

@@ -77,12 +77,24 @@ case "${1:-}" in
       field-list)
         printf '%s\n' '{"fields":[{"id":"PVTSSF_vmtest_status","name":"Status","options":[{"id":"opt_backlog","name":"Backlog"},{"id":"opt_todo","name":"Todo"},{"id":"opt_inprogress","name":"In progress"},{"id":"opt_done","name":"Done"}]}],"totalCount":1}'
         exit 0 ;;
-      item-list)
-        printf '%s\n' '{"items":[],"totalCount":0}'
-        exit 0 ;;
     esac
     refuse "$@" ;;
   api)
+    if [[ ${2:-} == graphql ]]; then
+      # Read-only Project item queries the idle cycle sends: an empty board and no Issue on it.
+      query=""
+      for arg in "$@"; do [[ $arg == query=* ]] && query=${arg#query=}; done
+      [[ $query != *mutation* ]] || refuse "$@"
+      if [[ $query =~ \.\.\.[[:space:]]*on[[:space:]]+ProjectV2Owner[[:space:]]*\{[[:space:]]*projectV2\( ]]; then
+        printf '%s\n' '{"data":{"repositoryOwner":{"projectV2":{"items":{"totalCount":0,"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]}}}},"rateLimit":{"cost":1}}'
+        exit 0
+      fi
+      if [[ $query == *'projectItems('* ]]; then
+        printf '%s\n' '{"data":{"repository":{"issue":null}},"rateLimit":{"cost":1}}'
+        exit 0
+      fi
+      refuse "$@"
+    fi
     endpoint=$(api_endpoint "$@")
     case "$endpoint" in
       "repos/${OWNER}/${REPO}/pulls?state=open&per_page=100"|\

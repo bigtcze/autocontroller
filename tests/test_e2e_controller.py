@@ -831,6 +831,38 @@ class IdleBoardTests(E2EBase):
         self._assert_fully_idle()
 
 
+class IdleReadCostTests(E2EBase):
+    """Cost of one idle pass does not grow with the Done history on the board (issue #86 budget)."""
+
+    def _gh_calls_of_one_idle_pass(self) -> list:
+        calls = []
+        fake_command, fake_run = ew.ctl.command, ew.ctl.subprocess.run
+
+        def command(argv, **kwargs):
+            if argv[:1] == ['gh']:
+                calls.append(list(argv))
+            return fake_command(argv, **kwargs)
+
+        def run(argv, *args, **kwargs):
+            if list(argv)[:1] == ['gh']:
+                calls.append(list(argv))
+            return fake_run(argv, *args, **kwargs)
+
+        with unittest.mock.patch.object(ew.ctl, 'command', new=command), \
+             unittest.mock.patch.object(ew.ctl.subprocess, 'run', new=run):
+            self.expire_retries('alpha')
+            self.world.worker('alpha').one_iteration()
+        return calls
+
+    def test_idle_released_pass_on_a_2500_done_board_makes_exactly_five_gh_calls(self):
+        self.world.add_project('alpha', R, 1, release={'enabled': True, 'required_assets': []})
+        self.gh.add_done_issues(R, 'example-owner/1', 2500)
+        calls = self._gh_calls_of_one_idle_pass()
+        self.assertEqual(len(calls), 5, [' '.join(c[1:4]) for c in calls])
+        self.assertEqual(self.gh.mutations(), [])
+        self.assertEqual(self.sessions(), [])
+
+
 class ReleaseWhileBugWorkTests(E2EBase):
     """Scenario 3, full claim, through the real `one_iteration` and the scripted work session.
 

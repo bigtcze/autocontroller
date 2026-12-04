@@ -165,17 +165,17 @@ class WorkerTests(unittest.TestCase):
             wrapper.assert_not_called()
     def test_renovate_has_priority_over_backlog(self):
         pr={"number":42,"html_url":"https://github.com/example-owner/example-project/pull/42"}
-        with patch.object(self.w,"quota_until",return_value=0),patch.object(self.w.project,"active_items") as items,patch.object(m,"renovate_prs",return_value=[pr]),patch.object(self.w,"_cycle") as cycle:
+        with patch.object(self.w,"quota_until",return_value=0),patch.object(self.w.project,"active_items",return_value=[]) as items,patch.object(m,"renovate_prs",return_value=[pr]),patch.object(self.w,"_cycle") as cycle:
             self.w.one_iteration()
             cycle.assert_called_once_with("renovate",42,pr["html_url"],None)
-            items.assert_not_called()
+            items.assert_called_once()  # the board is read before any Renovate decision (S3)
     def test_pending_cycle_recovery_first(self):
         m.json_atomic(self.w.cycle_state,{"kind":"issue","number":3,"url":"https://github.com/example-owner/example-project/issues/3"})
         m.json_atomic(self.w.pending,{'status':'resuming','session_id':'ses-test'})
-        with patch.object(self.w,"quota_until",return_value=0),patch.object(self.w,"_cycle") as cycle,patch.object(self.w.project,"active_items") as items:
+        with patch.object(self.w,"quota_until",return_value=0),patch.object(self.w,"_cycle") as cycle,patch.object(self.w.project,"active_items",return_value=[]) as items:
             self.w.one_iteration()
             cycle.assert_called_once()
-            items.assert_not_called()
+            items.assert_called_once()  # read before the checkpoint resume starts work (S3)
     def test_quota_survives_restart(self):
         with patch.object(m.time,"time",return_value=100):self.w.quota_pause()
         self.assertGreater(self.w.quota_until(),100)

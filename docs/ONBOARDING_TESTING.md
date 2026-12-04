@@ -14,7 +14,7 @@ ones.
 
 | Stand-in | File | Models | Refuses / fails closed |
 | --- | --- | --- | --- |
-| `gh` | `tests/fake_gh.py` | The `gh` invocations onboarding and the controller's Project code use: `auth`, `api` (repos, issues, user, branch protection summary `repos/O/R/branches/B`, branch rules `repos/O/R/rules/branches/B`, repository rulesets list, get and POST `repos/O/R/rulesets`, labels list `repos/O/R/labels`), `label create` (refuses an existing label, never `--force`), `project` (list, create, link, view, field-list, item-list, item-add, item-edit). The rulesets POST reads its JSON body from `--input -`. | Exits 4 on any unlisted invocation. Exits 5 if `GH_TOKEN`, `GITHUB_TOKEN` or `GH_ENTERPRISE_TOKEN` is set, and records the refusal in a sidecar `<state>.refused` file without reading or mutating state. |
+| `gh` | `tests/fake_gh.py` | The `gh` invocations onboarding and the controller's Project code use: `auth`, `api` (repos, issues, user, branch protection summary `repos/O/R/branches/B`, branch rules `repos/O/R/rules/branches/B`, repository rulesets list, get and POST `repos/O/R/rulesets`, labels list `repos/O/R/labels`), `label create` (refuses an existing label, never `--force`), `project` (list, create, link, view, field-list, item-add, item-edit), and `api graphql` for the Project item reads (`repositoryOwner … projectV2.items` and `repository … issue.projectItems`). The rulesets POST reads its JSON body from `--input -`. | Exits 4 on any unlisted invocation. Exits 5 if `GH_TOKEN`, `GITHUB_TOKEN` or `GH_ENTERPRISE_TOKEN` is set, and records the refusal in a sidecar `<state>.refused` file without reading or mutating state. |
 | `opencode` | `tests/fake_opencode.py` | The read-only API probe (`api GET /api/info`, `/api/agent/{orchestrator,fixer,oracle}`). Every call is logged. | `run` (a paid model session) always exits 3. Unknown forms exit 4. |
 | `systemctl` | `tests/fake_systemctl.py` | `--user` with `enable`, `disable`, `restart`, `start`, `stop`, `is-active`, `status`, `show`, `daemon-reload`, for `autocontroller.service` only. | Anything else exits 4. Faults fail before any effect. |
 
@@ -75,12 +75,12 @@ successful unit action.
 | `project create` | Create applied, response lost |
 | `project link` | Link fails |
 | `project field-list` | Field listing fails |
-| `project item-list` | Item listing fails |
+| `api graphql` (Project items) | Project item listing fails |
 | `issues list` | Issue listing fails |
 | `POST issue` | Bootstrap issue created, response lost |
 | `first item-add` | Bootstrap item added, response lost |
 | `later item-add` | A later item-add fails before effect |
-| `final item-list` | Final presence check fails |
+| `final api graphql` (Project items) | Final presence check fails |
 | `systemctl enable` | Enable fails |
 | `systemctl restart` | Restart fails |
 | `ruleset POST` (gate, not in the 16-phase loop) | Ruleset created, response lost; the rerun verifies enforcement and adds no second ruleset (`test_lost_ruleset_post_response_resumes_to_one_ruleset_and_no_second_post`) |
@@ -143,7 +143,7 @@ future live check would confirm or correct each one.
 5. Disabled issues on a repository can be enabled by a PATCH with `has_issues=true` for admins, and refused otherwise.
 6. `gh api --method POST repos/O/R/issues` returns the created issue with `author_association` and `user`.
 7. `gh project list --owner … --format json --limit 1000 --closed` shape, and the rule that a personal owner can only create Projects for the authenticated user.
-8. `gh project create` and `link` argument shapes, and the shape of `project item-list` rows (`content.url`, `content.type`, `status`, `totalCount`).
+8. `gh project create` and `link` argument shapes, and the shape of the `repositoryOwner.projectV2.items` GraphQL nodes (`content.url`, `content.type`, `status`, `totalCount`).
 9. `gh project item-add` is idempotent for an Issue already in the Project. The fake treats a repeat as success; live GitHub may instead error.
 10. `gh project item-edit --single-select-option-id` and the status field id.
 11. The `--paginate --slurp` output is a list of pages. The fake returns one page, so pagination truncation is not exercised.
@@ -152,7 +152,7 @@ future live check would confirm or correct each one.
 14. The `opencode api` probe contract (`api GET /api/info`) and the role endpoints.
 15. `systemctl --user enable --now` and `restart` return nonzero on failure, and do not touch any unit other than `autocontroller.service`.
 16. The `selector_signature` activity read (`repos/O/R/issues?state=all&sort=updated`) returns comments-independent fields the decider needs.
-17. `gh project item-list` returns `content.body` for each Issue row. The controller's board digest (`body_sha256`) depends on it; without it, body edits would not wake the selector.
+17. The GraphQL Project items query returns `content.body` for each Issue node. The controller's board digest (`body_sha256`) depends on it; without it, body edits would not wake the selector.
 18. `POST repos/O/R/issues` returns `user.id` for the authenticated account. Bootstrap re-discovery for a non-trusted viewer depends on it (B-1).
 19. `GET repos/O/R/branches/B` returns `protected` and, when protected, `protection.required_status_checks` with `enforcement_level`, `contexts` and `checks`, readable without admin rights. Its `protected`/`protection` shape and `enforcement_level` values (`off`, `non_admins`, `everyone`) are assumed.
 20. `GET repos/O/R/rules/branches/B` lists only active rulesets, each `required_status_checks` rule carrying `ruleset_id`, and paginates as a list of pages. `GET repos/O/R/rulesets/ID` returns `enforcement` and `current_user_can_bypass` (`always`, `pull_requests_only`, `exempt`, `never`). The fake also treats `current_user_can_bypass` as present for every ruleset; live GitHub may omit it, which onboarding refuses.

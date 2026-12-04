@@ -301,8 +301,8 @@ PROJECT_ITEM_FIELDS = """
   priority: fieldValueByName(name:"Priority"){... on ProjectV2ItemFieldSingleSelectValue{name} ... on ProjectV2ItemFieldTextValue{text} ... on ProjectV2ItemFieldNumberValue{number}}
   content{__typename ... on Issue{title url body}}"""
 PROJECT_ITEMS_QUERY = """query($owner:String!,$number:Int!,$after:String,$q:String){
-  repositoryOwner(login:$owner){projectV2(number:$number){
-    items(first:100,after:$after,query:$q){totalCount pageInfo{hasNextPage endCursor} nodes{%s}}}}
+  repositoryOwner(login:$owner){... on ProjectV2Owner{projectV2(number:$number){
+    items(first:100,after:$after,query:$q){totalCount pageInfo{hasNextPage endCursor} nodes{%s}}}}}
   rateLimit{cost}}""" % PROJECT_ITEM_FIELDS
 ISSUE_PROJECT_ITEMS_QUERY = """query($owner:String!,$name:String!,$number:Int!,$after:String){
   repository(owner:$owner,name:$name){issue(number:$number){
@@ -382,10 +382,15 @@ class GitHubProject:
                                               ("repositoryOwner", "projectV2", "items")))
 
     def item(self, number: int) -> dict | None:
-        """This project's item for one Issue, including terminal items. None when the Issue is not on the board."""
+        """This project's item for one Issue, including terminal items.
+
+        Returns None when the Issue is not on this project's board, or when GitHub reports no such Issue (null).
+        Raises ControllerError when the Issue has several items on this project, or when its items do not fit one
+        page (an exact lookup is never partial).
+        """
         owner, name = self.repo.split("/", 1)
         nodes = self._connection(ISSUE_PROJECT_ITEMS_QUERY, {"owner": owner, "name": name, "number": number},
-                                 ("repository", "issue", "projectItems"))
+                                 ("repository", "issue", "projectItems"), single_page=True, absent_ok=True)
         matches = []
         for node in nodes:
             project = node.get("project") if isinstance(node, dict) else None
@@ -411,13 +416,22 @@ class GitHubProject:
         items = (normalize_project_item(record, self.repo) for record in self._records(nodes))
         return [item for item in items if item]
 
-    def _connection(self, query: str, variables: dict, path: tuple) -> list:
-        """Every node of one GraphQL connection. Fails closed on any gap instead of returning a partial list."""
+    def _connection(self, query: str, variables: dict, path: tuple, *, single_page: bool = False,
+                    absent_ok: bool = False) -> list:
+        """Every node of one GraphQL connection. Fails closed on any gap instead of returning a partial list.
+
+        `single_page` refuses any connection that has a next page (an exact lookup must never be partial).
+        `absent_ok` treats a null connection (an Issue that does not exist) as no nodes; otherwise it is an error.
+        """
         nodes: list = []
         seen: set[str] = set()
         after = None
         while True:
             data = self._graphql(query, {**variables, "after": after})
+            owner_of_null = _dig(data, *path[:-2])  # e.g. `repository` for path (repository, issue, projectItems)
+            if absent_ok and isinstance(owner_of_null, dict) and path[-2] in owner_of_null \
+                    and owner_of_null[path[-2]] is None:
+                return []  # an explicit null Issue; a missing key is still malformed below
             conn = _dig(data, *path)
             if not isinstance(conn, dict):
                 raise ControllerError(f"GitHub Project {self.owner}/{self.number} or its Issue is missing")
@@ -425,6 +439,8 @@ class GitHubProject:
             if (not isinstance(page, list) or not isinstance(info, dict) or not isinstance(info.get("hasNextPage"), bool)
                     or not isinstance(total, int) or isinstance(total, bool)):
                 raise ControllerError(f"GitHub Project {self.owner}/{self.number} returned malformed items")
+            if not page and info["hasNextPage"]:
+                raise ControllerError(f"GitHub Project {self.owner}/{self.number} returned an empty page with a next page")
             nodes.extend(page)
             if len(nodes) > total:
                 raise ControllerError(f"GitHub Project {self.owner}/{self.number} returned more items than totalCount")
@@ -432,6 +448,8 @@ class GitHubProject:
                 if len(nodes) != total:
                     raise ControllerError(f"GitHub Project {self.owner}/{self.number} item count {len(nodes)} != {total}")
                 return nodes
+            if single_page:
+                raise ControllerError(f"GitHub Project {self.owner}/{self.number} has more items than one page")
             cursor = info.get("endCursor")
             if not isinstance(cursor, str) or not cursor:
                 raise ControllerError(f"GitHub Project {self.owner}/{self.number} has a next page without a cursor")
@@ -444,8 +462,10 @@ class GitHubProject:
         """The `data` object of one GraphQL call. GitHub rate limits raise GitHubRateLimited, never ControllerError."""
         argv = ["gh", "api", "graphql", "-f", f"query={query}"]
         for key, value in variables.items():
-            if value is not None:  # identifiers are typed (-F); cursor and filter text are raw strings (-f)
-                argv += ["-f" if key in ("after", "q") else "-F", f"{key}={value}"]
+            if value is not None:
+                # Only integers use -F (typed JSON). Strings use -f: -F would turn a numeric or boolean-looking
+                # owner or repo name (e.g. "2024", "true", "null") into a non-string.
+                argv += ["-F" if isinstance(value, int) and not isinstance(value, bool) else "-f", f"{key}={value}"]
         try:
             # `command` (not gh_call) so GraphQL reads take the same route as every other gh call. Throttling
             # arrives as GitHubRateLimited from the shared budget, which is a ControllerError: re-raise it first.
@@ -462,8 +482,11 @@ class GitHubProject:
         except ValueError as exc:
             raise ControllerError("GitHub GraphQL returned invalid JSON") from exc
         errors = payload.get("errors") if isinstance(payload, dict) else None
-        if any(isinstance(e, dict) and e.get("type") == "RATE_LIMITED" for e in errors or []):
-            # A throttle inside a successful response: the shared budget decides and persists the cooldown.
+        error_text = json.dumps(errors, ensure_ascii=False) if errors else ""
+        if any(isinstance(e, dict) and e.get("type") == "RATE_LIMITED" for e in errors or []) \
+                or github_api.THROTTLE_TEXT.search(error_text):
+            # A throttle inside a successful response (typed or only worded as one): the shared budget decides
+            # and persists the cooldown.
             exc = github_api.API.throttled("graphql", "GraphQL RATE_LIMITED")
             raise GitHubRateLimited(exc.scope, exc.until, exc.reason)
         if errors or not isinstance(payload, dict) or not isinstance(payload.get("data"), dict):
@@ -3805,12 +3828,14 @@ class ProjectWorker:
                     self.release_step(items,ai_allowed=False)
             return max(5,min(300,self.quota_until()-time.time()))
         self.recheck_blockers()
+        # The board is read before any checkpoint resume, Renovate or Issue decision: a pagination or GraphQL
+        # failure stops the pass before any work starts.
+        project_items=self.project.active_items()
         if checkpoint and checkpoint.get("kind")=="selection":
             key="selection:0"
             until=float(self.retry_map().get(key,{}).get("until",0))
             if until>time.time():
                 return max(5,min(self.interval,until-time.time()))
-            project_items=self.project.active_items()
             eligible=[i for i in project_items if i["status"].lower() not in TERMINAL_PROJECT_STATUSES
                       and i["number"]!=self.coordinator_number()
                       and float(self.retry_map().get(f"issue:{i['number']}",{}).get("until",0))<=time.time()]
@@ -3852,8 +3877,7 @@ class ProjectWorker:
             return self.next_cycle_delay()
         # Bootstrap is mandatory for newly onboarded repositories, including before Renovate.
         if self.bootstrap_gate(): return self.next_cycle_delay() if self.cycle_state.exists() else self.interval
-        # The Git checkout is neutral. Existing PRs have priority over new
-        # backlog Issues; no need to fetch the board when a bot PR is waiting.
+        # The Git checkout is neutral. Existing PRs have priority over new backlog Issues.
         retries=self.retry_map()
         prs=renovate_prs(self.repo)
         for pr in prs:
@@ -3861,7 +3885,6 @@ class ProjectWorker:
             if float(retries.get(key,{}).get("until",0))<=time.time():
                 self._cycle("renovate",int(pr["number"]),pr["html_url"],None)
                 return self.next_cycle_delay()
-        project_items=self.project.active_items()
         # OMO owns backlog ordering and dependency reasoning. Python only
         # screens out objective terminal, coordinator and retrying items.
         eligible=[i for i in project_items if i["status"].lower() not in TERMINAL_PROJECT_STATUSES

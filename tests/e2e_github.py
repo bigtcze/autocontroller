@@ -28,6 +28,8 @@ ctl = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(ctl)
 
 REQUIRED_WORKFLOW = 'required.yml'
+# Live GitHub: `projectV2` exists only under `... on ProjectV2Owner`, never directly on RepositoryOwner.
+OWNER_PROJECT_FIELD = re.compile(r'\.\.\.\s*on\s+ProjectV2Owner\s*\{\s*projectV2\(')
 RENOVATE_USER = {'login': 'renovate[bot]', 'type': 'Bot', 'id': 29139614}
 # A native release workflow that publishes on a stable tag push (the shape the readiness check accepts).
 TAG_RELEASE_WORKFLOW = 'on:\n  push:\n    tags: ["v*.*.*"]\njobs:\n  release:\n    runs-on: ubuntu-24.04\n'
@@ -194,6 +196,20 @@ class FakeGitHub:
                 p['items'][str(n)] = {'item_id': f'PVTI_{repo}_{n}', 'status': status}
             return n
         return self._txn(change)
+
+    def add_done_issues(self, repo: str, project: str, count: int):
+        """Test-side bulk load: `count` closed Issues, each already Done on `project` (one store write)."""
+        def change(d):
+            r = d['repos'][repo]
+            p = d['projects'][project]
+            for n in range(1, count + 1):
+                r['issues'][str(n)] = {'number': n, 'title': f'Done {n}', 'body': f'done {n}', 'state': 'closed',
+                                       'author_association': 'OWNER',
+                                       'user': {'login': 'example-author', 'type': 'User', 'id': 2002},
+                                       'labels': [], 'milestone': None, 'assignees': [], 'comments': 0,
+                                       'html_url': f'https://github.com/{repo}/issues/{n}'}
+                p['items'][str(n)] = {'item_id': f'PVTI_{repo}_{n}', 'status': 'Done'}
+        self._txn(change)
 
     def set_outage(self, on: bool):
         """Test-side switch read by every gh call (controller and agent alike), persisted in the store."""
@@ -930,6 +946,10 @@ class FakeGitHub:
     def _graphql(self, d: dict, argv: list[str]) -> dict:
         query = argv[argv.index('-f') + 1]
         if 'projectV2(' in query:
+            if not OWNER_PROJECT_FIELD.search(query):
+                # Live GitHub: `projectV2` exists only on ProjectV2Owner, never directly on RepositoryOwner.
+                return {'data': None, 'errors': [{'type': 'undefinedField', 'message':
+                        "Field 'projectV2' doesn't exist on type 'RepositoryOwner'"}]}
             return self._project_items_page(d, argv)
         if 'projectItems(' in query:
             return self._issue_project_items(d, argv)

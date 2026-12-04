@@ -61,7 +61,8 @@ class Regressions(unittest.TestCase):
         m.json_atomic(self.w.cycle_state,{'kind':'issue','number':1,'url':issue(1)['url']})
         m.json_atomic(self.w.retries_file,{'issue:1':{'until':time.time()+500}})
         m.json_atomic(self.w.pending,{'status':'resuming','session_id':'ses-test'})
-        with patch.object(self.w,'quota_until',return_value=0),patch.object(self.w,'_cycle') as cycle:
+        with patch.object(self.w,'quota_until',return_value=0),patch.object(self.w,'_cycle') as cycle, \
+             patch.object(self.w.project,'active_items',return_value=[]):
             value=self.w.one_iteration()
             self.assertGreater(value,100)
             cycle.assert_not_called()
@@ -69,7 +70,8 @@ class Regressions(unittest.TestCase):
     def test_pending_recovers_when_retry_due(self):
         m.json_atomic(self.w.cycle_state,{'kind':'issue','number':1,'url':issue(1)['url']})
         m.json_atomic(self.w.pending,{'status':'resuming','session_id':'ses-test'})
-        with patch.object(self.w,'quota_until',return_value=0),patch.object(self.w,'_cycle') as cycle:
+        with patch.object(self.w,'quota_until',return_value=0),patch.object(self.w,'_cycle') as cycle, \
+             patch.object(self.w.project,'active_items',return_value=[]):
             self.w.one_iteration();cycle.assert_called_once()
 
     def test_dirty_checkout_requires_checkpoint(self):
@@ -81,19 +83,22 @@ class Regressions(unittest.TestCase):
     def test_dirty_checkout_resumes_same_target_only(self):
         (self.repo/'unfinished.txt').write_text('work')
         m.json_atomic(self.w.cycle_state,{'kind':'issue','number':17,'url':issue(17)['url']})
-        with patch.object(self.w,'quota_until',return_value=0),patch.object(self.w,'_cycle') as cycle,patch.object(m,'renovate_prs') as prs:
+        with patch.object(self.w,'quota_until',return_value=0),patch.object(self.w,'_cycle') as cycle,patch.object(m,'renovate_prs') as prs, \
+             patch.object(self.w.project,'active_items',return_value=[]):
             self.w.one_iteration();cycle.assert_called_once_with('issue',17,issue(17)['url'],None)
             prs.assert_not_called()
 
     def test_nondefault_branch_requires_same_checkpoint(self):
         subprocess.run(['git','-C',str(self.repo),'checkout','-q','-b','feature'],check=True)
         m.json_atomic(self.w.cycle_state,{'kind':'renovate','number':2,'url':'https://github.com/own/repo/pull/2'})
-        with patch.object(self.w,'quota_until',return_value=0),patch.object(self.w,'_cycle') as cycle:
+        with patch.object(self.w,'quota_until',return_value=0),patch.object(self.w,'_cycle') as cycle, \
+             patch.object(self.w.project,'active_items',return_value=[]):
             self.w.one_iteration();cycle.assert_called_once_with('renovate',2,'https://github.com/own/repo/pull/2',None)
 
     def test_pre_session_quota_retry_keeps_exact_target(self):
         m.json_atomic(self.w.cycle_state,{'kind':'issue','number':9,'url':issue(9)['url'],'retry_same_task':True})
-        with patch.object(self.w,'quota_until',return_value=0),patch.object(self.w,'_cycle') as cycle,patch.object(m,'renovate_prs') as prs:
+        with patch.object(self.w,'quota_until',return_value=0),patch.object(self.w,'_cycle') as cycle,patch.object(m,'renovate_prs') as prs, \
+             patch.object(self.w.project,'active_items',return_value=[]):
             self.w.one_iteration();cycle.assert_called_once_with('issue',9,issue(9)['url'],None);prs.assert_not_called()
 
     def test_quota_clear_must_preserve_concurrent_newer_pause(self):
