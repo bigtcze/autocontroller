@@ -56,6 +56,14 @@ class ControllerError(Exception):
     pass
 
 
+class GhCommandFailed(ControllerError):
+    """A gh call exited non-zero. `stdout` keeps what gh printed: a GraphQL answer arrives as JSON on stdout."""
+
+    def __init__(self, message: str, stdout: str):
+        super().__init__(message)
+        self.stdout = stdout
+
+
 class FatalWorkerError(ControllerError):
     """Unsafe leftover execution: disable this project's worker, never re-dispatch."""
 
@@ -66,6 +74,22 @@ class GitHubRateLimited(github_api.RateLimited, ControllerError):
 
 class _FilterRejected(Exception):
     """The host rejected the Project item status filter; only then is the unfiltered listing used."""
+
+
+class _UnknownIssue(Exception):
+    """GitHub answered NOT_FOUND for `repository.issue`: the Issue was deleted or transferred away."""
+
+
+def _is_unknown_issue(payload: object) -> bool:
+    """True only for GitHub's answer to a missing Issue: every error is NOT_FOUND on `repository.issue` and that
+    Issue is null. Any other error, or a missing repository, is not this answer and fails closed."""
+    if not isinstance(payload, dict) or not isinstance(payload.get("errors"), list) or not payload["errors"]:
+        return False
+    if not all(isinstance(e, dict) and e.get("type") == "NOT_FOUND" and e.get("path") == ["repository", "issue"]
+               for e in payload["errors"]):
+        return False
+    repository = _dig(payload, "data", "repository")
+    return isinstance(repository, dict) and "issue" in repository and repository["issue"] is None
 
 
 def json_atomic(path: Path, value: Any):
@@ -101,7 +125,7 @@ def command(argv: list[str], *, cwd: Path | None = None, timeout=120, env:dict|N
         return p.stdout
     rc, out, error = gh_call(argv, cwd=cwd, timeout=timeout, env=env, input=input)
     if rc:
-        raise ControllerError(f"Command rc={rc}: {shlex.join(argv)}: {error[:1600]}")
+        raise GhCommandFailed(f"Command rc={rc}: {shlex.join(argv)}: {error[:1600]}", out)
     return out
 
 
@@ -395,13 +419,16 @@ class GitHubProject:
     def item(self, number: int) -> dict | None:
         """This project's item for one Issue, including terminal items.
 
-        Returns None when the Issue is not on this project's board, or when GitHub reports no such Issue (null).
-        Raises ControllerError when the Issue has several items on this project, or when its items do not fit one
-        page (an exact lookup is never partial).
+        Returns None when the Issue is not on this project's board, or when GitHub answers NOT_FOUND for the Issue
+        (deleted or transferred away). Raises ControllerError when the Issue has several items on this project, or
+        when its items do not fit one page (an exact lookup is never partial).
         """
         owner, name = self.repo.split("/", 1)
-        nodes = self._connection(ISSUE_PROJECT_ITEMS_QUERY, {"owner": owner, "name": name, "number": number},
-                                 ("repository", "issue", "projectItems"), single_page=True, absent_ok=True)
+        try:
+            nodes = self._connection(ISSUE_PROJECT_ITEMS_QUERY, {"owner": owner, "name": name, "number": number},
+                                     ("repository", "issue", "projectItems"), single_page=True)
+        except _UnknownIssue:
+            return None
         matches = []
         for node in nodes:
             project = node.get("project") if isinstance(node, dict) else None
@@ -427,22 +454,16 @@ class GitHubProject:
         items = (normalize_project_item(record, self.repo) for record in self._records(nodes))
         return [item for item in items if item]
 
-    def _connection(self, query: str, variables: dict, path: tuple, *, single_page: bool = False,
-                    absent_ok: bool = False) -> list:
+    def _connection(self, query: str, variables: dict, path: tuple, *, single_page: bool = False) -> list:
         """Every node of one GraphQL connection. Fails closed on any gap instead of returning a partial list.
 
         `single_page` refuses any connection that has a next page (an exact lookup must never be partial).
-        `absent_ok` treats a null connection (an Issue that does not exist) as no nodes; otherwise it is an error.
         """
         nodes: list = []
         seen: set[str] = set()
         after = None
         while True:
             data = self._graphql(query, {**variables, "after": after})
-            owner_of_null = _dig(data, *path[:-2])  # e.g. `repository` for path (repository, issue, projectItems)
-            if absent_ok and isinstance(owner_of_null, dict) and path[-2] in owner_of_null \
-                    and owner_of_null[path[-2]] is None:
-                return []  # an explicit null Issue; a missing key is still malformed below
             conn = _dig(data, *path)
             if not isinstance(conn, dict):
                 raise ControllerError(f"GitHub Project {self.owner}/{self.number} or its Issue is missing")
@@ -477,21 +498,29 @@ class GitHubProject:
                 # Only integers use -F (typed JSON). Strings use -f: -F would turn a numeric or boolean-looking
                 # owner or repo name (e.g. "2024", "true", "null") into a non-string.
                 argv += ["-F" if isinstance(value, int) and not isinstance(value, bool) else "-f", f"{key}={value}"]
+        failure: ControllerError | None = None
         try:
             # `command` (not gh_call) so GraphQL reads take the same route as every other gh call. Throttling
             # arrives as GitHubRateLimited from the shared budget, which is a ControllerError: re-raise it first.
             out = command(argv, timeout=240)
         except GitHubRateLimited:
             raise
+        except GhCommandFailed as exc:
+            failure, out = exc, exc.stdout  # gh exits 1 on a GraphQL error but still prints GitHub's JSON answer
         except ControllerError as exc:
-            text = str(exc)
-            if variables.get("q") and _rejects_query_argument(text):
-                raise _FilterRejected(text[:200]) from exc
-            raise ControllerError(f"GitHub GraphQL failed: {text[:400]}") from exc
+            failure, out = exc, ""
+        if failure is not None and variables.get("q") and _rejects_query_argument(str(failure)):
+            raise _FilterRejected(str(failure)[:200]) from failure
         try:
             payload = json.loads(out)
         except ValueError as exc:
-            raise ControllerError("GitHub GraphQL returned invalid JSON") from exc
+            if failure is None:
+                raise ControllerError("GitHub GraphQL returned invalid JSON") from exc
+            payload = None
+        if _is_unknown_issue(payload):
+            raise _UnknownIssue()
+        if failure is not None:
+            raise ControllerError(f"GitHub GraphQL failed: {str(failure)[:400]}") from failure
         errors = payload.get("errors") if isinstance(payload, dict) else None
         error_text = json.dumps(errors, ensure_ascii=False) if errors else ""
         if any(isinstance(e, dict) and e.get("type") == "RATE_LIMITED" for e in errors or []) \
@@ -635,7 +664,7 @@ def linked_issue_pr(repo: str, number: int) -> dict | None:
           nodes{number url state mergedAt headRefOid baseRefName isCrossRepository headRepository{nameWithOwner} mergeCommit{oid}}
           pageInfo{hasNextPage}}}}}"""
     payload = gh_json("api", "graphql", "-f", f"query={query}",
-                      "-F", f"owner={owner}", "-F", f"repo={name}",
+                      "-f", f"owner={owner}", "-f", f"repo={name}",
                       "-F", f"number={number}")
     if payload.get("errors"):
         raise ControllerError(f"Cannot read issue closing PR links: {payload['errors']}")

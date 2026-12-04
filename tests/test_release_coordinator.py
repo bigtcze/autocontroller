@@ -3182,6 +3182,17 @@ class PublishedBodyVerification(CoordinatorHarness):
         self.assertEqual(self.store.issue(REPO, number)['state'], 'closed')
         self.assertEqual(len(self._patches()), 1, 'no second PATCH once the body is meaningful')
 
+    def test_editing_our_release_body_drops_the_idle_cache(self):
+        # The PATCH path is a release mutation too: a cached baseline must not survive the edit.
+        self._to_verify()
+        self.publish_release('v1.3.0', body='Release v1.3.0')
+        self.worker.save_baseline_cache({'at': time.time(), 'tag': 'v1.2.4', 'release': {'tag_name': 'v1.2.4'},
+                                         'tag_sha': OLD})
+        self.assertIn('baseline_cache', self.worker.load_facts_snapshot(), 'the cache exists before the edit')
+        self.run_release()
+        self.assertEqual(len(self._patches()), 1, 'the placeholder body was edited by release id')
+        self.assertNotIn('baseline_cache', self.worker.load_facts_snapshot())
+
     def test_failed_repair_patch_is_retried_and_then_completes(self):
         # B1: notes_reconciled is recorded only after the PATCH succeeds, so a transient failure never sticks.
         self._to_verify()

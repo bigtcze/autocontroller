@@ -39,10 +39,11 @@ OWNER_PROJECT_FIELD = re.compile(r'\.\.\.\s*on\s+ProjectV2Owner\s*\{\s*projectV2
 class Fail(Exception):
     """Expected CLI failure with a real-looking message and exit status."""
 
-    def __init__(self, rc: int, message: str):
+    def __init__(self, rc: int, message: str, stdout: str = ''):
         super().__init__(message)
         self.rc = rc
         self.message = message
+        self.stdout = stdout  # gh still prints a GraphQL answer on stdout when it exits 1
 
 
 class Unsupported(Fail):
@@ -357,6 +358,13 @@ def _field(fields: list[str], name: str):
     return values[-1] if values else None
 
 
+def unknown_issue_payload(number: int) -> dict:
+    """GitHub's answer for a deleted, transferred or never-existing Issue (HTTP 200, errors + null issue)."""
+    return {'data': {'repository': {'issue': None}},
+            'errors': [{'type': 'NOT_FOUND', 'path': ['repository', 'issue'],
+                        'message': f'Could not resolve to an Issue with the number of {number}.'}]}
+
+
 def graphql(fields: list[str], state: dict) -> str:
     """The two Project reads the controller sends (`projectV2.items`, `issue.projectItems`); others are unmodelled."""
     query = _field(fields, 'query') or ''
@@ -392,7 +400,9 @@ def graphql(fields: list[str], state: dict) -> str:
         issue = next((i for i in state.get('issues', {}).get(repo['full_name'].lower(), [])
                       if i['number'] == number), None)
         if issue is None:
-            return json.dumps({'data': {'repository': {'issue': None}, 'rateLimit': {'cost': 1}}}) + '\n'
+            # Live GitHub: a missing Issue is HTTP 200 with a NOT_FOUND error; gh exits 1 and keeps the JSON on stdout.
+            raise Fail(1, f'gh: Could not resolve to an Issue with the number of {number}.',
+                       json.dumps(unknown_issue_payload(number)) + '\n')
         nodes = []
         for project_row in state.get('projects', []):
             for row in project_row['items']:
@@ -526,7 +536,7 @@ def run_invocation(argv: list[str], state: dict, body: str | None = None) -> tup
     try:
         return 0, handle(argv, state, body), ''
     except Fail as exc:
-        return exc.rc, '', exc.message + '\n'
+        return exc.rc, exc.stdout, exc.message + '\n'
     except Exception as exc:  # fail closed: an internal error is never success
         return 4, '', f'fake gh: internal error: {exc}\n'
 

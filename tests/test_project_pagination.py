@@ -68,7 +68,8 @@ class FakeGraphQL:
         if 'projectV2(' in query:
             return self.project_page(argv)
         if 'projectItems(' in query:
-            return 0, json.dumps({'data': {'repository': {'issue': None}}}), ''
+            # Live GitHub: an unknown Issue is NOT_FOUND on repository.issue; gh exits 1 and prints that JSON.
+            return 1, json.dumps(unknown_issue_payload()), 'gh: Could not resolve to an Issue with the number of 1.\n'
         raise AssertionError('unexpected gh call: ' + ' '.join(argv[:4]))
 
     def project_page(self, argv):
@@ -96,6 +97,12 @@ class FakeGraphQL:
         if self.mutate:
             payload = self.mutate(self.pages, payload)
         return 0, json.dumps(payload), ''
+
+
+def unknown_issue_payload():
+    return {'data': {'repository': {'issue': None}},
+            'errors': [{'type': 'NOT_FOUND', 'path': ['repository', 'issue'],
+                        'message': 'Could not resolve to an Issue with the number of 1.'}]}
 
 
 def _failing_call(text: str):
@@ -346,9 +353,35 @@ class ExactLookup(unittest.TestCase):
         item = self.read(self.connection([self.on_project(7, 'Done', owner='org')]))
         self.assertEqual(item['status'], 'Done')
 
-    def test_null_issue_means_not_on_the_board(self):
-        payload = {'data': {'repository': {'issue': None}}}
-        self.assertIsNone(self.read(payload))
+    def test_unknown_issue_not_found_means_no_item(self):
+        # GitHub answers a deleted or transferred Issue with NOT_FOUND on repository.issue; gh exits 1 with that JSON.
+        payload = {'data': {'repository': {'issue': None}}, 'errors': [{
+            'type': 'NOT_FOUND', 'path': ['repository', 'issue'], 'message': 'Could not resolve to an Issue'}]}
+        with patch.object(m, 'gh_call', return_value=(1, json.dumps(payload), 'gh: Could not resolve\n')):
+            self.assertIsNone(self.project.item(7))
+
+    def test_null_issue_without_not_found_error_fails_closed(self):
+        # A bare null Issue is not GitHub's unknown-Issue answer: it is malformed and must not read as absent.
+        with self.assertRaises(m.ControllerError):
+            self.read({'data': {'repository': {'issue': None}}})
+
+    def test_other_error_on_the_issue_fails_closed_even_with_a_null_issue(self):
+        for errors in ([{'type': 'FORBIDDEN', 'path': ['repository', 'issue'], 'message': 'no access'}],
+                       [{'type': 'NOT_FOUND', 'path': ['repository'], 'message': 'Could not resolve'}],
+                       [{'type': 'NOT_FOUND', 'path': ['repository', 'issue'], 'message': 'x'},
+                        {'type': 'FORBIDDEN', 'path': ['rateLimit'], 'message': 'y'}]):
+            with self.subTest(errors=errors):
+                payload = {'data': {'repository': {'issue': None}}, 'errors': errors}
+                with patch.object(m, 'gh_call', return_value=(1, json.dumps(payload), 'gh: failed\n')):
+                    with self.assertRaises(m.ControllerError) as caught:
+                        self.project.item(7)
+                self.assertNotIsInstance(caught.exception, m.GitHubRateLimited)
+
+    def test_missing_repository_fails_closed(self):
+        payload = {'data': None, 'errors': [{'type': 'NOT_FOUND', 'path': ['repository', 'issue'], 'message': 'x'}]}
+        with patch.object(m, 'gh_call', return_value=(1, json.dumps(payload), 'gh: failed\n')):
+            with self.assertRaises(m.ControllerError):
+                self.project.item(7)
 
     def test_missing_issue_key_is_malformed_not_absent(self):
         with self.assertRaises(m.ControllerError):

@@ -39,6 +39,14 @@ class UnmodelledCall(AssertionError):
     """A GitHub invocation the fake does not model. Always a test-visible failure."""
 
 
+class _GhFailure(ctl.ControllerError):
+    """A modelled gh rc=1 failure that keeps gh's stdout (the GraphQL JSON answer)."""
+
+    def __init__(self, message: str, stdout: str):
+        super().__init__(message)
+        self.message, self.stdout = message, stdout
+
+
 def _sha(*parts: str) -> str:
     return hashlib.sha1('|'.join(parts).encode()).hexdigest()
 
@@ -419,11 +427,13 @@ class FakeGitHub:
             except ctl.ControllerError as exc:
                 if mutating:
                     d['mutations'][-1]['refused'] = True
-                return ('error', str(exc))
+                return ('error', exc)
 
         status, value = self._txn(change)
         if status == 'error':
-            raise ctl.ControllerError(value)
+            if isinstance(value, _GhFailure):
+                raise ctl.GhCommandFailed(value.message, value.stdout)
+            raise ctl.ControllerError(str(value))
         if self._lose_responses and self._is_mutating(argv) and self._lose_responses[0] in ' '.join(argv):
             # The write committed on GitHub, but the HTTP response never reached the controller.
             self._lose_responses.pop(0)
@@ -953,9 +963,8 @@ class FakeGitHub:
             return self._project_items_page(d, argv)
         if 'projectItems(' in query:
             return self._issue_project_items(d, argv)
-        owner = argv[argv.index('-F') + 1].split('=', 1)[1]
-        repo_name = argv[argv.index('-F', argv.index('-F') + 1) + 1].split('=', 1)[1]
-        number = int(argv[-1].split('=', 1)[1])
+        owner, repo_name = self._gql_arg(argv, 'owner'), self._gql_arg(argv, 'repo')
+        number = int(self._gql_arg(argv, 'number'))
         full = f'{owner}/{repo_name}'
         r = d['repos'].get(full)
         if r is None or str(number) not in r['issues']:
@@ -1022,7 +1031,11 @@ class FakeGitHub:
         number = str(self._gql_arg(argv, 'number'))
         r = d['repos'].get(full)
         if r is None or number not in r['issues']:
-            return {'data': {'repository': {'issue': None}, 'rateLimit': {'cost': 1}}}
+            # Live GitHub: gh exits 1 for a missing Issue and still prints the NOT_FOUND answer on stdout.
+            payload = {'data': {'repository': {'issue': None}}, 'errors': [{
+                'type': 'NOT_FOUND', 'path': ['repository', 'issue'],
+                'message': f'Could not resolve to an Issue with the number of {number}.'}]}
+            raise _GhFailure(f"Command rc=1: gh api graphql: {payload['errors'][0]['message']}", json.dumps(payload))
         nodes = []
         for p in d['projects'].values():
             if p['repo'].lower() == full.lower() and number in p['items']:
