@@ -33,6 +33,7 @@ from typing import Any
 import release_policy as releases
 import memory as learning
 import bootstrap_policy as bootstrap
+import github_api
 
 LOG = logging.getLogger("autonomous-dev")
 DEFAULT_HOME = Path.home()
@@ -59,6 +60,14 @@ class FatalWorkerError(ControllerError):
     """Unsafe leftover execution: disable this project's worker, never re-dispatch."""
 
 
+class GitHubRateLimited(ControllerError):
+    """GitHub throttled a call. Not an AI, task or checkpoint failure: the worker waits until `until`."""
+
+    def __init__(self, scope: str, until: float, reason: str = ""):
+        super().__init__(f"GitHub {scope} rate limited until {until:.0f}" + (f" ({reason})" if reason else ""))
+        self.scope, self.until = scope, until
+
+
 def json_atomic(path: Path, value: Any):
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     tmp = path.with_name(f".{path.name}.{os.getpid()}-{threading.get_ident()}.tmp")
@@ -81,14 +90,32 @@ def json_read(path: Path, default=None):
 
 
 def command(argv: list[str], *, cwd: Path | None = None, timeout=120, env:dict|None=None) -> str:
+    if argv[:1] != ["gh"]:
+        try:
+            p = subprocess.run(argv, cwd=cwd, env=env, text=True, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, timeout=timeout, check=False)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise ControllerError(f"Command failed: {shlex.join(argv)}: {exc}") from exc
+        if p.returncode:
+            raise ControllerError(f"Command rc={p.returncode}: {shlex.join(argv)}: {p.stderr.strip()[:1600]}")
+        return p.stdout
+    rc, out, error = gh_call(argv, cwd=cwd, timeout=timeout, env=env)
+    if rc:
+        raise ControllerError(f"Command rc={rc}: {shlex.join(argv)}: {error[:1600]}")
+    return out
+
+
+def gh_call(argv: list[str], *, cwd: Path | None = None, timeout=120, env: dict | None = None) -> tuple[int, str, str]:
+    """(rc, stdout, error text) of one gh call through the shared GitHub budget (see github_api.py).
+
+    Raises GitHubRateLimited when GitHub throttled it, ControllerError when it could not run at all.
+    """
     try:
-        p = subprocess.run(argv, cwd=cwd, env=env, text=True, stdout=subprocess.PIPE,
-                           stderr=subprocess.PIPE, timeout=timeout, check=False)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise ControllerError(f"Command failed: {shlex.join(argv)}: {exc}") from exc
-    if p.returncode:
-        raise ControllerError(f"Command rc={p.returncode}: {shlex.join(argv)}: {p.stderr.strip()[:1600]}")
-    return p.stdout
+        return github_api.API.run(argv, cwd=cwd, timeout=timeout, env=env)
+    except github_api.RateLimited as exc:
+        raise GitHubRateLimited(exc.scope, exc.until, str(exc)) from exc
+    except github_api.CommandError as exc:
+        raise ControllerError(str(exc)) from exc
 
 
 _GONE = re.compile(r"HTTP (404|410)\b|\b(404|410) Not Found\b|Not Found \(HTTP 404\)", re.I)
@@ -459,17 +486,16 @@ def linked_issue_pr(repo: str, number: int) -> dict | None:
 
 def pr_ci_state(repo: str, number: int, required_check: str = "required", *, missing_is_failed=False) -> str:
     """Inspect real GitHub check results. gh exits 8 while checks are pending."""
-    p = subprocess.run(["gh", "pr", "checks", str(number), "--repo", repo,
-                        "--json", "name,bucket,workflow"], text=True,
-                       capture_output=True, timeout=120, check=False)
-    if p.returncode not in (0, 1, 8):
-        raise ControllerError(f"Cannot inspect PR #{number} CI: {p.stderr.strip()[:400]}")
-    if not p.stdout.strip():
-        if "no checks" in p.stderr.lower():
+    rc, out, error = gh_call(["gh", "pr", "checks", str(number), "--repo", repo,
+                              "--json", "name,bucket,workflow"], timeout=120)
+    if rc not in (0, 1, 8):
+        raise ControllerError(f"Cannot inspect PR #{number} CI: {error[:400]}")
+    if not out.strip():
+        if "no checks" in error.lower():
             return "failed" if missing_is_failed else "pending"
-        raise ControllerError(f"PR #{number} checks unavailable: {p.stderr.strip()[:400]}")
+        raise ControllerError(f"PR #{number} checks unavailable: {error[:400]}")
     try:
-        rows = json.loads(p.stdout)
+        rows = json.loads(out)
     except json.JSONDecodeError as exc:
         raise ControllerError(f"Invalid PR #{number} check results") from exc
     if not isinstance(rows, list):
@@ -940,6 +966,8 @@ class ProjectWorker:
         self.notice(f"blocked:{key}",f"{key} blocked by an objective prerequisite, {state}: {reason[:160]}",warning=True)
         try:
             entry["blocked"]["signature"]=self.blocker_conditions(kind,number,snapshot_checkpoint)
+        except GitHubRateLimited:
+            raise  # the wait is already recorded above; the baseline is taken on a later pass
         except Exception as exc:
             self.notice(f"blocked-baseline:{key}",f"{key}: blocker baseline unavailable, will record it on recheck ({str(exc)[:160]})")
             return
@@ -1523,6 +1551,8 @@ class ProjectWorker:
         published_at = baseline.get("published_at") if baseline else None
         try:
             total, numbers = releases.merged_pr_numbers(self.repo, self.base_branch, published_at, gh_json)
+        except GitHubRateLimited:
+            raise
         except (ValueError, ControllerError) as exc:
             self.notice("release-facts", f"release facts unavailable; no release decision ({exc})")
             return None
@@ -1534,6 +1564,8 @@ class ProjectWorker:
             ids = cached.get("advisory_ids") if isinstance(cached.get("advisory_ids"), list) else None
             try:
                 advisories = releases.verified_high_severity(ids, gh_json) if ids is not None else None
+            except GitHubRateLimited:
+                raise
             except (ValueError, ControllerError) as exc:
                 self.notice("release-facts", f"release facts unavailable; no release decision ({exc})")
                 return None
@@ -1552,6 +1584,8 @@ class ProjectWorker:
             ids = sorted({ident for p in prs if releases.renovate_pr(p, self.repo)
                           for ident in releases.security_advisory_ids(p.get("body") or "")})
             advisories = releases.verified_high_severity(ids, gh_json)
+        except GitHubRateLimited:
+            raise
         except (ValueError, ControllerError) as exc:
             self.notice("release-facts", f"release facts unavailable; no release decision ({exc})")
             return None
@@ -1590,6 +1624,8 @@ class ProjectWorker:
             rows = self.attribution_rows(baseline)
             shas = releases.compare_commit_shas(self.repo, baseline["tag_name"], sha, gh_json)
             bad = releases.unattributed_commits(self.repo, self.base_branch, shas, rows, gh_json)
+        except GitHubRateLimited:
+            raise
         except (ValueError, ControllerError) as exc:
             return f"commit attribution unavailable ({exc})", []
         if bad:
@@ -1722,6 +1758,8 @@ class ProjectWorker:
             return None
         try:
             outcome = self.release_decision(facts)
+        except GitHubRateLimited:
+            raise
         except ControllerError as exc:
             # ai_text already paused shared quota on QUOTA_ERROR; any failure backs off, no replay.
             self.retry("release:0", f"release decision call failed: {exc}")
@@ -1869,6 +1907,8 @@ class ProjectWorker:
                 return False
             rows = self.attribution_rows(baseline)
             still = releases.unattributed_commits(self.repo, self.base_branch, stored, rows, gh_json)
+        except GitHubRateLimited:
+            raise
         except (ValueError, ControllerError):
             return False
         if not still:
@@ -2421,6 +2461,8 @@ class ProjectWorker:
         titles = [str(p.get("title") or "") for p in prs]
         try:
             reply = self.ai_text(releases.version_prompt(base_tag, titles), "version proposal")
+        except GitHubRateLimited:
+            raise
         except ControllerError as exc:
             self.retry("release:0", f"version proposal call failed: {exc}")
             return None
@@ -2548,6 +2590,8 @@ class ProjectWorker:
             raise ControllerError("Invalid release.workflow filename")
         try:
             data=gh_json("api",f"repos/{self.repo}/actions/workflows/{wf}")
+        except GitHubRateLimited:
+            raise
         except ControllerError as exc:
             if _is_gone(exc) and self.repo_readable():
                 return "broken", f"workflow {wf} is missing on the default branch"
@@ -2568,6 +2612,8 @@ class ProjectWorker:
             return "broken", f"workflow {wf} is missing on the default branch"
         try:
             content=gh_json("api",f"repos/{self.repo}/contents/.github/workflows/{wf}?ref={main}")
+        except GitHubRateLimited:
+            raise
         except ControllerError as exc:
             if _is_gone(exc) and self.repo_readable():
                 return "broken", f"workflow file {wf} is missing at {main[:12]}"
@@ -3062,6 +3108,8 @@ class ProjectWorker:
                 else:
                     closed = pull_request_state(self.repo, number) != "open"
             except ControllerError as exc:
+                if isinstance(exc, GitHubRateLimited):
+                    raise
                 if not _is_gone(exc):
                     self.notice(f"hold-prune:{key}", f"{key}: closed-work check failed, keeping the hold ({str(exc)[:160]})",
                                 period=86400)
@@ -3095,6 +3143,8 @@ class ProjectWorker:
         """One read of the repository itself: True only when GitHub answers for it. Any error reads as unreadable."""
         try:
             return isinstance(gh_json("api", f"repos/{self.repo}"), dict)
+        except GitHubRateLimited:
+            raise
         except Exception:
             return False
 
@@ -3123,6 +3173,8 @@ class ProjectWorker:
                 if base is None:
                     base=self.base_head()
                 current=self.blocker_conditions(kind,number,checkpoint,base=base)
+            except GitHubRateLimited:
+                raise
             except Exception as exc:
                 # Fail closed for THIS task only: the wait stays, unrelated work keeps running.
                 self.notice(f"blocked-recheck:{key}",f"{key}: blocker recheck failed, keeping the wait ({str(exc)[:160]})")
@@ -3446,6 +3498,8 @@ class ProjectWorker:
             try:
                 command(["gh","pr","merge",str(pr["number"]),"--repo",self.repo,
                          f"--{method}","--match-head-commit",sha],timeout=180)
+            except GitHubRateLimited:
+                raise
             except ControllerError as exc:
                 # The base or head may have moved after the pre-merge read.
                 # Re-read before deciding; otherwise keep the ordinary backoff.
@@ -3453,6 +3507,8 @@ class ProjectWorker:
                 # to the merged-PR recovery on the next cycle.
                 try:
                     live=pr_data(self.repo,pr["number"])
+                except GitHubRateLimited:
+                    raise
                 except ControllerError as reread:
                     raise ControllerError(
                         f"merge of PR #{pr['number']} failed ({exc}); re-read also failed ({reread})"
@@ -3654,6 +3710,8 @@ class ProjectWorker:
             # Verification failures must not stop development: the coordinator stays in verify and is retried.
             try:
                 self.release_step(project_items,ai_allowed=False)
+            except GitHubRateLimited:
+                raise
             except ControllerError as exc:
                 self.notice("release-verify",f"release verification failed; development continues ({exc})")
         if eligible:
@@ -3681,6 +3739,7 @@ class ProjectWorker:
 
     def run(self):
         """Continuous worker; recover from temporary errors instead of exiting."""
+        github_api.API.bind_project(self.name)
         while not self.stop.is_set():
             try:
                 # Clear first, then check: a request that appears mid-check is caught on the next pass.
@@ -3716,6 +3775,10 @@ class ProjectWorker:
                     self.notice("validated","GitHub Project and checkout validated",warning=False)
                 seconds=self.one_iteration()
                 self.worker_success()
+            except GitHubRateLimited as exc:
+                # Not a task, AI or checkpoint failure: no backoff file, retry entry or quota change. Wait for the
+                # shared GitHub cooldown (or one interval, whichever is sooner) and resume automatically.
+                seconds=max(1.0,min(exc.until-time.time(),self.interval))
             except FatalWorkerError as exc:
                 # Fail closed for unsafe OS process state. Keep retrying the
                 # worker only after the tracked process group is actually gone.
@@ -3825,6 +3888,7 @@ def main():
     try: fcntl.flock(lockfile.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
     except BlockingIOError: raise ControllerError("Another autonomous-dev controller is already running") from None
     stop=threading.Event(); quota_lock=threading.Lock()
+    github_api.API.configure(state_dir/github_api.STATE_FILE,stop=stop,write=json_atomic,read=json_read)
     def stop_signal(signum,frame):
         LOG.warning("received signal %s; stopping workers and preserving checkpoints",signum)
         stop.set()

@@ -170,7 +170,7 @@ def project_for(repo, owner, config):
         content=item.get('content') or {}
         if content.get('type','').lower()=='issue' and not c.normalize_project_item(item,repo):
             raise ValueError('Existing Project contains issues from another repository')
-    run('gh','project','link',str(number),'--owner',owner,'--repo',repo)
+    c.command(['gh','project','link',str(number),'--owner',owner,'--repo',repo],timeout=120)
     project.ensure_metadata()
     return project,p.get('url') or gh('project','view',str(number),'--owner',owner,'--format','json')['url']
 
@@ -370,7 +370,7 @@ def import_issues(project):
     for issue in issues:
         if issue.get('pull_request') or issue['number'] in seen or releases.is_renovate_identity(issue.get('user')): continue
         if str(issue.get('author_association') or '').upper() not in TRUSTED_ASSOCIATIONS: continue
-        run('gh','project','item-add',str(project.number),'--owner',project.owner,'--url',issue['html_url'])
+        c.command(['gh','project','item-add',str(project.number),'--owner',project.owner,'--url',issue['html_url']],timeout=120)
 
 
 def onboard(url=None):
@@ -398,7 +398,7 @@ def onboard(url=None):
     # Onboarding created or verified this issue itself, so it admits it explicitly
     # instead of depending on the author_association import rule. Idempotent on resume.
     if not any(i['number']==bootstrap for i in project.items()):
-        run('gh','project','item-add',str(project.number),'--owner',project.owner,'--url',f'https://github.com/{repo}/issues/{bootstrap}')
+        c.command(['gh','project','item-add',str(project.number),'--owner',project.owner,'--url',f'https://github.com/{repo}/issues/{bootstrap}'],timeout=120)
     import_issues(project)
     if not any(i['number']==bootstrap for i in project.items()): raise ValueError('Bootstrap is not present in the dedicated Project')
     # Release gates fail closed on a missing label, so it exists before the repository is configured.
