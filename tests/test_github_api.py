@@ -682,6 +682,95 @@ class BudgetTests(unittest.TestCase):
             budget.run(["gh", "api", "repos/x"])
         self.assertEqual(len(runner.calls), 5)
 
+    def test_late_success_does_not_clear_secondary_failure_streak_during_cooldown(self):
+        entered, release = threading.Event(), threading.Event()
+        budget, _runner = self.budget(lambda argv: self._late_success_reply(argv, entered, release))
+        late = threading.Thread(target=lambda: budget.run(["gh", "api", "repos/x", "late"]))
+        late.start()
+        self.assertTrue(entered.wait(3))
+        with self.assertRaises(gapi.RateLimited):
+            budget.run(["gh", "api", "repos/x", "throttle"])
+        failures = budget.failures["secondary"]
+        release.set()
+        late.join(3)
+        self.assertFalse(late.is_alive())
+        self.assertEqual(budget.failures["secondary"], failures)
+        self.assertGreater(budget.cooldowns["secondary"]["until"], self.clock())
+
+    @staticmethod
+    def _late_success_reply(argv, entered, release):
+        if argv[-1] == "late":
+            entered.set()
+            release.wait(5)
+            return 0, OK, "late success"
+        return 1, http(429, remaining=None), ""
+
+    def test_headerless_429_probe_preserves_secondary_backoff_streak(self):
+        probe = json.dumps({"resources": {"core": {"remaining": 100, "reset": 2000}}})
+
+        def reply(argv):
+            if argv[1:3] == ["api", "rate_limit"]:
+                return 0, http(200), probe
+            return 1, http(429, remaining=None), ""
+
+        budget, runner = self.budget(reply)
+        budget.configure(self.tmp / gapi.STATE_FILE, stop=threading.Event(), write=_write, read=_read)
+        delays = []
+        with mock.patch.object(gapi.random, "random", return_value=0):
+            for _ in range(3):
+                with self.assertRaises(gapi.RateLimited) as caught:
+                    budget.run(["gh", "api", "repos/x"])
+                delays.append(caught.exception.until - self.clock())
+                self.clock.t = caught.exception.until
+        self.assertEqual(delays, [60, 120, 240])
+        probes = [call for call in runner.calls if call[1:3] == ["api", "rate_limit"]]
+        self.assertEqual(len(probes), 3)
+
+    def test_concurrent_headerless_throttles_share_probe_interval(self):
+        probe = json.dumps({"resources": {"core": {"remaining": 100, "reset": 2000}}})
+        dispatched = threading.Barrier(2)
+
+        def reply(argv):
+            if argv[1:3] == ["api", "rate_limit"]:
+                return 0, http(200), probe
+            dispatched.wait(3)
+            return 1, http(429, remaining=None), ""
+
+        budget, runner = self.budget(reply)
+        failures = []
+
+        def invoke(path):
+            try:
+                budget.run(["gh", "api", path])
+            except gapi.RateLimited as exc:
+                failures.append(exc)
+
+        threads = [threading.Thread(target=invoke, args=(f"repos/x/{n}",)) for n in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(5)
+        self.assertTrue(all(not thread.is_alive() for thread in threads))
+        self.assertEqual(len(failures), 2)
+        probes = [call for call in runner.calls if call[1:3] == ["api", "rate_limit"]]
+        self.assertEqual(len(probes), 1)
+
+    def test_headerless_paginated_final_429_triggers_probe(self):
+        probe = json.dumps({"resources": {"core": {"remaining": 100, "reset": 2000}}})
+        first = http(200, remaining=4000)
+        final = http(429, remaining=None)
+
+        def reply(argv):
+            if argv[1:3] == ["api", "rate_limit"]:
+                return 0, http(200), probe
+            return 1, first + final, ""
+
+        budget, runner = self.budget(reply)
+        with self.assertRaises(gapi.RateLimited):
+            budget.run(["gh", "api", "--paginate", "repos/x"])
+        self.assertEqual(len(runner.calls), 2)
+        self.assertEqual(runner.calls[1][1:3], ["api", "rate_limit"])
+
     def test_probe_retry_after_strengthens_headerless_throttle_cooldown(self):
         probe_debug = http(429, remaining=None, retry_after=600, error="secondary rate limit")
 

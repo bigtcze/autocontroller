@@ -78,10 +78,10 @@ Measured gh CLI invocations of one `one_iteration` pass. These are CLI invocatio
 |---|---|---|---|---|
 | Idle released, first pass | 8 | stalls: refuses with "item-list truncated" every pass | 8 | 8 |
 | Idle released, later pass | 7 | stalls | 4 | 4 |
-| Release NO_RELEASE decision | 9 | stalls | 9 | 9 |
+| Release-decision preflight refused (blocked `opencode` executable, rc=97) | 9 | stalls | 9 | 9 |
 | Active CI verification | 3 | 3 | 3 | 3 |
 
-The NO_RELEASE row has a release present, so the cached "no release" answer does not apply to it and the numbers are unchanged. `autocontroller status` also reports HTTP responses the CLI exposed and GraphQL costs GitHub reported for instrumented queries. These are partial observations, not estimates of total account usage.
+The nine-call row measures the release-decision preparation/preflight path only: hermetic execution blocks the `opencode` executable with rc=97 before a `NO_RELEASE` decision runs. It is not a measurement of an actual `NO_RELEASE` decision. `autocontroller status` also reports HTTP responses the CLI exposed and GraphQL costs GitHub reported for instrumented queries. These are partial observations, not estimates of total account usage; measured CLI invocations exclude optional quota probes and do not measure HTTP quota.
 
 ## Not verified against live services (not a release gate)
 

@@ -2061,6 +2061,28 @@ class QualificationRepairScenario(CoordinatorHarness):
         self.assertEqual(self.ai_count(), before_ai)
         self.assertEqual(self.worker.retry_map(), before_retries)
 
+    def test_drain_before_dispatch_restores_previous_qualification_and_resumes(self):
+        self._to_qualify_on_controller_repo()
+        state = self.state()
+        previous = {'sha': OLD, 'run_id': 123, 'dispatched_at': 1}
+        state['coordinator']['qualification'] = previous.copy()
+        self.worker.save_release_state(state)
+        real = ctl.command
+
+        def drain_before_dispatch(argv, **kwargs):
+            if any('/dispatches' in a for a in argv):
+                raise ctl.github_api.Stopped('controller draining; call not started')
+            return real(argv, **kwargs)
+
+        with mock.patch.object(ctl, 'command', side_effect=drain_before_dispatch):
+            with self.assertRaises(ctl.github_api.Stopped):
+                self.run_release()
+        self.assertEqual(self.coord()['qualification'], previous)
+        self.assertEqual(self.mutations_to('dispatches'), [])
+        self.run_release()
+        self.assertEqual(len(self.mutations_to('dispatches')), 1)
+        self.assertEqual(self.coord()['qualification']['sha'], MAIN_A)
+
     def test_sent_throttle_keeps_dispatch_marker_and_reconciles_without_second_post(self):
         self._to_qualify_on_controller_repo()
         real = ctl.command

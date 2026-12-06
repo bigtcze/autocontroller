@@ -275,10 +275,24 @@ class ProjectReads(unittest.TestCase):
                 self.project.item(3)
 
 
+def _conn(pl):
+    return pl['data']['repositoryOwner']['projectV2']['items']
+
+
 def truncated_last_page(page, payload):
     conn = payload['data']['repositoryOwner']['projectV2']['items']
     if not conn['pageInfo']['hasNextPage']:
         conn['totalCount'] = len(conn['nodes']) + 1  # GitHub says one more item than we received
+    return payload
+
+
+def changed_total_matching_cumulative(page, payload):
+    conn = _conn(payload)
+    if page == 2:
+        conn['nodes'] = [node(i, 'Done') for i in range(101, 200)]
+        conn['totalCount'] = 199  # changed total equals the cumulative node count
+        conn['pageInfo']['hasNextPage'] = False
+        conn['pageInfo']['endCursor'] = None
     return payload
 
 
@@ -293,6 +307,7 @@ DEFECTS = {
     'node without id': lambda p, pl: _node_del(pl, 0, 'id'),
     'more nodes than totalCount': lambda p, pl: _put(pl, 'totalCount', 1) if p == 1 else pl,
     'count mismatch at the end': truncated_last_page,
+    'totalCount drifts during pagination': changed_total_matching_cumulative,
     'missing project': lambda p, pl: {'data': {'repositoryOwner': {'projectV2': None}}, 'rateLimit': {'cost': 1}},
     'partial data with errors': lambda p, pl: dict(pl, errors=[{'message': 'Something failed on one field'}]),
     'Issue missing URL': lambda p, pl: _node_content_set(pl, 0, 'url', None),
@@ -301,10 +316,6 @@ DEFECTS = {
     'empty non-null content': lambda p, pl: _node_set(pl, 0, {'id': 'PVTI_bad', 'type': 'ISSUE', 'status': None,
         'priority': None, 'content': {}}),
 }
-
-
-def _conn(pl):
-    return pl['data']['repositoryOwner']['projectV2']['items']
 
 
 def _set(pl, key, value):

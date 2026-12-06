@@ -876,7 +876,8 @@ class IdleReadCostTests(E2EBase):
         self._gh_calls_of_one_pass()
         self.assertEqual(len(self._gh_calls_of_one_pass()), 4)
 
-    def test_release_decision_pass_makes_nine_gh_calls(self):
+    def test_release_decision_preflight_refusal_makes_nine_gh_calls(self):
+        # Hermetic setup blocks opencode before a NO_RELEASE decision executes; count only preparation.
         self._released_project(renovate_pr=True)
         self.assertEqual(len(self._gh_calls_of_one_pass()), 9)
 
@@ -1239,6 +1240,10 @@ class CrashRecoveryTests(E2EBase):
         api = ew.ctl.github_api
 
         def runner(argv, **kwargs):
+            if argv[:3] == ['gh', 'api', 'rate_limit']:
+                return ew.ctl.subprocess.CompletedProcess(argv, 0,
+                    '{"resources":{"core":{"limit":5000,"remaining":4000,"reset":2000},'
+                    '"graphql":{"limit":5000,"remaining":4000,"reset":2000}}}', '')
             if argv[:3] != ['gh', 'pr', 'merge']:
                 return ew.ctl.subprocess.run(argv, **kwargs)
             attempts.append(argv)

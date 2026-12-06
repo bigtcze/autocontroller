@@ -514,6 +514,7 @@ class GitHubProject:
         nodes: list[dict] = []
         seen_cursors: set[str] = set()
         seen_ids: set[str] = set()
+        expected_total = None
         after = None
         while True:
             try:
@@ -529,6 +530,10 @@ class GitHubProject:
             if (not isinstance(page, list) or not isinstance(info, dict) or not isinstance(info.get("hasNextPage"), bool)
                     or not isinstance(total, int) or isinstance(total, bool)):
                 raise ControllerError(f"GitHub Project {self.owner}/{self.number} returned malformed items")
+            if expected_total is None:
+                expected_total = total
+            elif total != expected_total:
+                raise ControllerError(f"GitHub Project {self.owner}/{self.number} item count changed during pagination")
             if not page and info["hasNextPage"]:
                 raise ControllerError(f"GitHub Project {self.owner}/{self.number} returned an empty page with a next page")
             for node in page:
@@ -2480,8 +2485,8 @@ class ProjectWorker:
             try:
                 gh_json("api", "--method", "POST",
                         f"repos/{self.repo}/actions/workflows/{workflow}/dispatches", "-f", f"ref={self.base_branch}")
-            except GitHubRateLimited as exc:
-                if not exc.dispatched:  # the budget refused the call before starting gh
+            except (GitHubRateLimited, github_api.Stopped) as exc:
+                if isinstance(exc, github_api.Stopped) or not exc.dispatched:
                     coord["qualification"] = previous
                     self.save_release_state(state)
                 raise

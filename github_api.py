@@ -353,14 +353,18 @@ class Budget:
             for b in headered:
                 self._record_observation(b.get("resource") or scope, b, now)
             if not evidence:
-                if rc == 0:
-                    self.failures.pop(scope, None)
-                    self.failures.pop("secondary", None)
+                if rc == 0 and count_cli:
+                    if not any(float(self.cooldowns.get(name, {}).get("until", 0)) > now
+                               for name in (scope, "secondary")):
+                        self.failures.pop(scope, None)
+                        self.failures.pop("secondary", None)
                 self._save()
-                if (allow_probe and self._path is not None and not headered and rc == 0
-                        and self._should_probe()):
+                if (allow_probe and self._path is not None and rc == 0 and self._should_probe() and
+                        (not headered or not any("remaining" in block for block in blocks[-1:]))):
                     return None, True
                 return None, False
+            throttle_blocks = [b for b in blocks if b.get("status") in (403, 429)]
+            relevant = throttle_blocks[-1] if throttle_blocks else (blocks[-1] if blocks else {})
             deadlines = []
             for b in headered:
                 if b["remaining"] == 0 and b.get("reset", 0) > now and \
@@ -371,7 +375,8 @@ class Budget:
                 deadlines.append(self._cooldown_locked("secondary", now + max(1, max(retry)), "Retry-After"))
             if not deadlines:
                 deadlines.append(self._secondary_locked(now))
-            return max(deadlines, key=lambda exc: exc.until), not headered and not retry
+            probe = allow_probe and not retry and "remaining" not in relevant
+            return max(deadlines, key=lambda exc: exc.until), probe
 
     def _should_probe(self, *, force: bool = False) -> bool:
         now = self.clock()
