@@ -18,7 +18,7 @@ It does **not**:
 
 ## Key capabilities
 
-- **Native GitHub workflow:** Issues, one dedicated Project per repository, draft pull requests and merges. There is no separate tracker.
+- **Native GitHub workflow:** Issues, one dedicated Project per repository, draft pull requests and merges. Project polling handles boards beyond 1,000 items and shares a [GitHub API budget](docs/ARCHITECTURE.md) across the controller’s workers.
 - **Gated merges and completion:** the required check must pass on the exact head commit, the merged commit must pass push CI, and an independent oracle review must cover the exact head tree.
 - **Resumable work:** checkpoints, retries and rate-limit backoff survive restarts. Waiting on CI uses no AI tokens.
 - **Renovate first:** pull requests from the verified `renovate[bot]` identity in the same repository take priority.

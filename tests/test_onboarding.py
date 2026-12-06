@@ -142,26 +142,91 @@ def _rule(ruleset_id, context='required'):
 
 class ReleaseBlockerLabelTests(unittest.TestCase):
     def test_absent_label_is_created_with_the_fixed_definition(self):
-        with patch.object(o.c,'gh_api_pages',return_value=[{'name':'bug'}]) as pages,patch.object(o,'run') as run:
+        with patch.object(o.c,'gh_api_pages',return_value=[{'name':'bug'}]) as pages,patch.object(o.c,'command') as run:
             o.ensure_release_blocker_label('org/demo')
         pages.assert_called_once_with('repos/org/demo/labels?per_page=100')
-        run.assert_called_once_with('gh','label','create','release-blocker','--repo','org/demo',
-                                    '--color','B60205','--description','Blocks stable release qualification')
+        run.assert_called_once_with(['gh','label','create','release-blocker','--repo','org/demo',
+                                     '--color','B60205','--description','Blocks stable release qualification'])
 
     def test_case_variant_label_is_refused_not_created_or_edited(self):
-        with patch.object(o.c,'gh_api_pages',return_value=[{'name':'Release-Blocker'}]),patch.object(o,'run') as run:
+        with patch.object(o.c,'gh_api_pages',return_value=[{'name':'Release-Blocker'}]),patch.object(o.c,'command') as run:
             with self.assertRaisesRegex(ValueError,"rename it to 'release-blocker'"):o.ensure_release_blocker_label('org/demo')
         run.assert_not_called()
 
     def test_similar_label_name_does_not_count_as_existing(self):
-        with patch.object(o.c,'gh_api_pages',return_value=[{'name':'release-blockers'}]),patch.object(o,'run') as run:
+        with patch.object(o.c,'gh_api_pages',return_value=[{'name':'release-blockers'}]),patch.object(o.c,'command') as run:
             o.ensure_release_blocker_label('org/demo')
         run.assert_called_once()
 
     def test_unreadable_listing_fails_closed_without_create(self):
-        with patch.object(o.c,'gh_api_pages',side_effect=o.c.ControllerError('rc=1: API error')),patch.object(o,'run') as run:
+        with patch.object(o.c,'gh_api_pages',side_effect=o.c.ControllerError('rc=1: API error')),patch.object(o.c,'command') as run:
             with self.assertRaises(o.c.ControllerError):o.ensure_release_blocker_label('org/demo')
         run.assert_not_called()
+
+
+class OnboardingThrottleTests(unittest.TestCase):
+    def test_auth_status_throttle_stays_typed_and_noninteractive_git_setup_is_budgeted(self):
+        throttle = o.c.GitHubRateLimited('core', 2000000000, 'test')
+        with patch.dict(o.os.environ, {}, clear=True), patch.object(o.c, 'gh_call', side_effect=throttle), \
+             patch.object(o, 'run') as run, patch.object(o.c, 'command') as command:
+            with self.assertRaises(o.c.GitHubRateLimited):
+                o.authorize()
+        run.assert_not_called()
+        command.assert_not_called()
+
+        with patch.dict(o.os.environ, {}, clear=True), patch.object(o.c, 'gh_call', return_value=(0, '', '')) as status, \
+             patch.object(o.c, 'command', side_effect=['X-OAuth-Scopes: repo, project, workflow', '',
+                                                        '{"login":"example-owner","id":1}']) as command, \
+             patch.object(o, 'run') as run:
+            self.assertEqual(o.authorize()['id'], 1)
+        status.assert_called_once_with(['gh', 'auth', 'status', '--hostname', 'github.com'], timeout=30)
+        self.assertIn(['gh', 'auth', 'setup-git', '--hostname', 'github.com'],
+                      [call.args[0] for call in command.call_args_list])
+        run.assert_not_called()
+
+    def test_protection_reads_preserve_throttle_without_prompt_or_write(self):
+        throttle = o.c.GitHubRateLimited('core', 2000000000, 'test')
+        rule = _rule(7)
+        cases = ('branch', 'rules', 'ruleset', 'owned')
+        for case in cases:
+            with self.subTest(case=case):
+                def gh(*args, scenario=case):
+                    if '/branches/' in args[1]:
+                        if scenario == 'branch': raise throttle
+                        return {'protected': False}
+                    if scenario == 'ruleset': raise throttle
+                    raise AssertionError(args)
+                def pages(path, *, scenario=case, **kwargs):
+                    if scenario == 'rules' and '/rules/branches/' in path: raise throttle
+                    if scenario == 'owned' and '/rulesets?' in path: raise throttle
+                    return [rule] if scenario == 'ruleset' else []
+                ask = Mock()
+                with patch.object(o, 'gh', side_effect=gh), patch.object(o.c, 'gh_api_pages', side_effect=pages), \
+                     patch.object(o.c, 'command') as command:
+                    with self.assertRaises(o.c.GitHubRateLimited) as caught:
+                        o.ensure_required_check('org/demo', 'main', 'required', {'admin': True}, ask=ask)
+                self.assertIs(caught.exception, throttle)
+                ask.assert_not_called()
+                command.assert_not_called()
+
+    def test_resume_throttle_is_not_a_protection_warning_or_service_restart(self):
+        import io
+        from contextlib import redirect_stderr
+        err = io.StringIO()
+        entry = {'repo': 'org/demo', 'base_branch': 'main'}
+        throttle = o.c.GitHubRateLimited('core', 2000000000, 'test')
+        with patch.object(o, 'gh', side_effect=throttle), redirect_stderr(err):
+            with self.assertRaises(o.c.GitHubRateLimited):
+                o.warn_if_not_enforced(entry)
+        self.assertEqual(err.getvalue(), '')
+
+    def test_label_creation_throttle_propagates_from_budgeted_command(self):
+        throttle = o.c.GitHubRateLimited('core', 2000000000, 'test')
+        with patch.object(o.c, 'gh_api_pages', return_value=[]), \
+             patch.object(o.c, 'command', side_effect=throttle) as command:
+            with self.assertRaises(o.c.GitHubRateLimited):
+                o.ensure_release_blocker_label('org/demo')
+        self.assertEqual(command.call_args.args[0][:3], ['gh', 'label', 'create'])
 
 
 class ProtectionStateTests(unittest.TestCase):

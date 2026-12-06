@@ -372,6 +372,10 @@ def graphql(fields: list[str], state: dict) -> str:
         if not OWNER_PROJECT_FIELD.search(query):
             # Live GitHub: `projectV2` exists only on ProjectV2Owner, never directly on RepositoryOwner.
             raise Fail(1, "GraphQL: Field 'projectV2' doesn't exist on type 'RepositoryOwner' (repositoryOwner)")
+        if state.get('reject_project_items_query') and re.search(r'\bitems\s*\([^)]*\bquery\s*:', query):
+            error = {'data': None, 'errors': [{'type': 'argumentNotAccepted',
+                                              'message': "Field 'items' doesn't accept argument 'query'"}]}
+            raise Fail(1, 'gh: GraphQL validation error', json.dumps(error))
         owner, number = _field(fields, 'owner'), int(_field(fields, 'number'))
         project_row = next((p for p in state.get('projects', [])
                             if p['number'] == number and find_owner(state, owner) == p['owner']), None)
@@ -411,7 +415,11 @@ def graphql(fields: list[str], state: dict) -> str:
                     item['project'] = {'number': project_row['number'],
                                        'owner': {'__typename': 'Organization', 'login': project_row['owner']}}
                     nodes.append(item)
-        conn = {'totalCount': len(nodes), 'pageInfo': {'hasNextPage': False, 'endCursor': None}, 'nodes': nodes}
+        start = int(_field(fields, 'after') or 0)
+        has_next = start + 100 < len(nodes)
+        conn = {'totalCount': len(nodes), 'pageInfo': {'hasNextPage': has_next,
+                                                       'endCursor': str(start + 100) if has_next else None},
+                'nodes': nodes[start:start + 100]}
         return json.dumps({'data': {'repository': {'issue': {'projectItems': conn}}},
                            'rateLimit': {'cost': 1}}) + '\n'
     raise Unsupported('graphql query')

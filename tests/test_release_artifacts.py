@@ -12,6 +12,7 @@ import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import release_artifacts as ra
 
@@ -404,6 +405,63 @@ class ProgramJsonTests(ArchiveFixture):
         ra.program_lists_from_source(body)
         self.assertFalse(marker.exists(), 'the installed source must be parsed, never executed')
 
+
+
+class PublishThrottleTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dist = Path(tmp.name)
+        (self.dist / ra.ARCHIVE_NAME.format(tag=TAG)).write_bytes(b'archive')
+        (self.dist / 'SHA256SUMS').write_bytes(b'sums')
+        self.notes = self.dist / 'notes'
+        self.notes.write_text('Meaningful release notes', encoding='utf-8')
+        self.throttle = ra.github_api.RateLimited('core', 2000000000, 'test')
+
+    def publish(self):
+        return ra.publish('example-owner/repo', TAG, self.dist, notes_file=str(self.notes))
+
+    def test_verify_throttle_leaves_draft_untouched(self):
+        with mock.patch.object(ra, '_gh_pages', return_value=[]), \
+             mock.patch.object(ra, '_gh') as gh, \
+             mock.patch.object(ra, '_created_drafts', return_value=[{'id': 42}]), \
+             mock.patch.object(ra, '_verify_draft', side_effect=self.throttle), \
+             mock.patch.object(ra, '_is_still_draft') as read, \
+             mock.patch.object(ra, '_discard_draft') as delete:
+            with self.assertRaises(ra.github_api.RateLimited) as caught:
+                self.publish()
+        self.assertIs(caught.exception, self.throttle)
+        read.assert_not_called()
+        delete.assert_not_called()
+        self.assertEqual(gh.call_count, 1)  # create only, no undraft
+
+    def test_throttle_during_cleanup_read_or_delete_escapes(self):
+        for phase in ('read', 'delete'):
+            with self.subTest(phase=phase), mock.patch.object(ra, '_gh_pages', return_value=[]), \
+                 mock.patch.object(ra, '_gh'), \
+                 mock.patch.object(ra, '_created_drafts', return_value=[{'id': 42}]), \
+                 mock.patch.object(ra, '_verify_draft', side_effect=ra.ArtifactError('bad digest')), \
+                 mock.patch.object(ra, '_is_still_draft', side_effect=self.throttle if phase == 'read' else None,
+                                   return_value=True), \
+                 mock.patch.object(ra, '_discard_draft', side_effect=self.throttle if phase == 'delete' else None) as delete:
+                with self.assertRaises(ra.github_api.RateLimited) as caught:
+                    self.publish()
+                self.assertIs(caught.exception, self.throttle)
+                if phase == 'read': delete.assert_not_called()
+
+    def test_gh_wrapper_uses_budget_and_cli_handles_throttle(self):
+        with mock.patch.object(ra.github_api.API, 'run', side_effect=self.throttle) as run:
+            with self.assertRaises(ra.github_api.RateLimited):
+                ra._gh_json('api', 'repos/example-owner/repo')
+        run.assert_called_once_with(['gh', 'api', 'repos/example-owner/repo'], timeout=ra.GH_TIMEOUT)
+        err = io.StringIO()
+        with mock.patch.object(ra, 'publish', side_effect=self.throttle), mock.patch('sys.stderr', err):
+            rc = ra.main(['publish', '--repo', 'example-owner/repo', '--tag', TAG,
+                          '--dist', str(self.dist), '--notes-file', str(self.notes)])
+        self.assertEqual(rc, 1)
+        self.assertIn('temporary GitHub failure', err.getvalue())
+        self.assertIn('inspect the release before retrying', err.getvalue())
+        self.assertNotIn('Traceback', err.getvalue())
 
 
 if __name__ == '__main__':

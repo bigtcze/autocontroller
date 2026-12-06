@@ -72,16 +72,16 @@ Release-specific qualification status is tracked in the GitHub release Issues; t
 
 ### gh CLI invocations per pass
 
-Measured gh CLI invocations of one `one_iteration` pass. These are CLI invocations, not HTTP requests or quota points. `IdleReadCostTests` pins the branch numbers at the Done counts its fixtures use (2,500 for the released cases, 0 for active CI). The remaining cells come from a one-off run of the same scenarios against base 627af4d and this branch, using the same fake world, with the Done count varied. The base fake returns the whole board in one `item-list`, so the one-off run caps it at 1000 items with `totalCount` unchanged, as live GitHub does. Base then refuses with `item-list truncated` on every idle pass at 2,500 Done.
+Measured gh CLI invocations of one `one_iteration` pass. These are CLI invocations, not HTTP requests or quota points. `IdleReadCostTests` pins the branch numbers at 2,500 Done items for the released cases and at both board sizes for active CI. The remaining cells come from a one-off run of the same scenarios against base 627af4d and this branch, using the same fake world, with the Done count varied. The base fake returns the whole board in one `item-list`, so the one-off run caps it at 1000 items with `totalCount` unchanged, as live GitHub does. Base then refuses with `item-list truncated` on every idle pass at 2,500 Done.
 
 | Case | Base 627af4d, 0 Done | Base, 2,500 Done | This branch, 0 Done | This branch, 2,500 Done |
 |---|---|---|---|---|
 | Idle released, first pass | 8 | stalls: refuses with "item-list truncated" every pass | 8 | 8 |
 | Idle released, later pass | 7 | stalls | 4 | 4 |
 | Release NO_RELEASE decision | 9 | stalls | 9 | 9 |
-| Active CI verification | 3 | 3 | 4 | 4 |
+| Active CI verification | 3 | 3 | 3 | 3 |
 
-The NO_RELEASE row has a release present, so the cached "no release" answer does not apply to it and the numbers are unchanged. HTTP requests per gh invocation and GraphQL points are recorded at runtime and shown by `autocontroller status`; the offline suite does not measure them.
+The NO_RELEASE row has a release present, so the cached "no release" answer does not apply to it and the numbers are unchanged. `autocontroller status` also reports HTTP responses the CLI exposed and GraphQL costs GitHub reported for instrumented queries. These are partial observations, not estimates of total account usage.
 
 ## Not verified against live services (not a release gate)
 

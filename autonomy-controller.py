@@ -138,7 +138,7 @@ def gh_call(argv: list[str], *, cwd: Path | None = None, timeout=120, env: dict 
     try:
         return github_api.API.run(argv, cwd=cwd, timeout=timeout, env=env, input=input)
     except github_api.RateLimited as exc:
-        raise GitHubRateLimited(exc.scope, exc.until, exc.reason) from exc
+        raise GitHubRateLimited(exc.scope, exc.until, exc.reason, dispatched=exc.dispatched) from exc
     except github_api.CommandError as exc:
         raise ControllerError(str(exc)) from exc
 
@@ -315,30 +315,32 @@ def selector_wake(stored, current) -> tuple[bool, Any]:
 
 # Server-side filter for the scheduler: exactly the controller's terminal statuses (no-status items stay).
 ACTIVE_PROJECT_FILTER = "-status:" + ",".join(sorted(TERMINAL_PROJECT_STATUSES))
-# A query/filter argument the host rejects. Only then is the unfiltered complete listing used instead.
-# The `query` argument of `items` is named in the message. Other errors, including any that merely
-# mention "filter" or "argument", fail closed. Only this matcher triggers the unfiltered fallback.
-QUERY_ARGUMENT = re.compile(r"\bargument\s+['\"`]?query['\"`]?(?!\w)", re.I)
+def _rejects_query_argument(error: dict) -> bool:
+    """Only a schema validation error for this field and argument permits fallback."""
+    declared_type = error.get("type")
+    if declared_type is not None and declared_type != "argumentNotAccepted":
+        return False
+    code = _dig(error, "extensions", "code")
+    if code not in (None, "argumentNotAccepted"):
+        return False
+    if (code == "argumentNotAccepted" and _dig(error, "extensions", "name") == "items"
+            and _dig(error, "extensions", "argumentName") == "query"):
+        return True
+    return error.get("message") in ("Field 'items' doesn't accept argument 'query'",
+                                    'Unknown argument "query" on field "ProjectV2.items".')
 
 
-def _rejects_query_argument(error: object) -> bool:
-    """True for one GraphQL error (object or text) that clearly rejects the `query` argument of `items`."""
-    if isinstance(error, dict):
-        kind, message = str(error.get("type") or ""), str(error.get("message") or "")
-    else:
-        kind, message = "", str(error)
-    if kind == "argumentNotAccepted":
-        return bool(re.search(r"\bquery\b", message, re.I))
-    return bool(re.search(r"\bitems\b", message) and QUERY_ARGUMENT.search(message))
 PROJECT_ITEM_FIELDS = """
   id
   status: fieldValueByName(name:"Status"){... on ProjectV2ItemFieldSingleSelectValue{name}}
   priority: fieldValueByName(name:"Priority"){... on ProjectV2ItemFieldSingleSelectValue{name} ... on ProjectV2ItemFieldTextValue{text} ... on ProjectV2ItemFieldNumberValue{number}}
   content{__typename ... on Issue{title url body}}"""
-PROJECT_ITEMS_QUERY = """query($owner:String!,$number:Int!,$after:String,$q:String){
+_PROJECT_ITEMS_QUERY = """query($owner:String!,$number:Int!,$after:String%s){
   repositoryOwner(login:$owner){... on ProjectV2Owner{projectV2(number:$number){
-    items(first:100,after:$after,query:$q){totalCount pageInfo{hasNextPage endCursor} nodes{%s}}}}}
-  rateLimit{cost}}""" % PROJECT_ITEM_FIELDS
+    items(first:100,after:$after%s){totalCount pageInfo{hasNextPage endCursor} nodes{%s}}}}}
+  rateLimit{cost}}"""
+PROJECT_ITEMS_QUERY = _PROJECT_ITEMS_QUERY % ("", "", PROJECT_ITEM_FIELDS)
+FILTERED_PROJECT_ITEMS_QUERY = _PROJECT_ITEMS_QUERY % (",$q:String", ",query:$q", PROJECT_ITEM_FIELDS)
 ISSUE_PROJECT_ITEMS_QUERY = """query($owner:String!,$name:String!,$number:Int!,$after:String){
   repository(owner:$owner,name:$name){issue(number:$number){
     projectItems(first:100,includeArchived:false,after:$after){totalCount pageInfo{hasNextPage endCursor}
@@ -363,6 +365,13 @@ def project_item_record(node: dict) -> dict:
     if any(value is not None and not isinstance(value, dict) for value in (status, priority, content)):
         raise ControllerError("malformed GitHub Project item")
     status, priority, content = status or {}, priority or {}, content or {}
+    if (status.get("name") is not None and not isinstance(status["name"], str)):
+        raise ControllerError("malformed GitHub Project item status")
+    if any(value is not None and not isinstance(value, str) for value in (priority.get("name"), priority.get("text"))):
+        raise ControllerError("malformed GitHub Project item priority")
+    if priority.get("number") is not None and (isinstance(priority["number"], bool)
+                                                or not isinstance(priority["number"], (int, float))):
+        raise ControllerError("malformed GitHub Project item priority")
     return {"id": node["id"], "status": status.get("name") or "",
             "priority": str(priority.get("name") or priority.get("text") or priority.get("number") or ""),
             "content": {"type": content.get("__typename") or "", "title": content.get("title"),
@@ -395,16 +404,17 @@ class GitHubProject:
         """Non-terminal items for scheduling. The server filters terminal statuses when the host supports it."""
         if self.filter_supported is not False:
             try:
-                items = self._items(self._connection(PROJECT_ITEMS_QUERY, {"owner": self.owner, "number": self.number,
-                                                                           "q": ACTIVE_PROJECT_FILTER},
+                items = self._items(self._connection(FILTERED_PROJECT_ITEMS_QUERY,
+                                                     {"owner": self.owner, "number": self.number,
+                                                      "q": ACTIVE_PROJECT_FILTER},
                                                      ("repositoryOwner", "projectV2", "items")))
                 GitHubProject.filter_supported = True
                 return items
-            except _FilterRejected as exc:
+            except _FilterRejected:
                 GitHubProject.filter_supported = False
-                LOG.info("GitHub Project %s/%s rejected the status filter (%s); reading all items locally",
-                         self.owner, self.number, exc)
-        nodes = self._connection(PROJECT_ITEMS_QUERY, {"owner": self.owner, "number": self.number, "q": None},
+                LOG.info("GitHub Project %s/%s schema does not accept the items query argument; reading all items locally",
+                         self.owner, self.number)
+        nodes = self._connection(PROJECT_ITEMS_QUERY, {"owner": self.owner, "number": self.number},
                                  ("repositoryOwner", "projectV2", "items"))
         return [i for i in self._items(nodes) if i["status"].lower() not in TERMINAL_PROJECT_STATUSES]
 
@@ -413,34 +423,46 @@ class GitHubProject:
 
         Records keep the shape `normalize_project_item` reads, so callers can still judge repository identity.
         """
-        return self._records(self._connection(PROJECT_ITEMS_QUERY, {"owner": self.owner, "number": self.number, "q": None},
+        return self._records(self._connection(PROJECT_ITEMS_QUERY, {"owner": self.owner, "number": self.number},
                                               ("repositoryOwner", "projectV2", "items")))
 
     def item(self, number: int) -> dict | None:
         """This project's item for one Issue, including terminal items.
 
-        Returns None when the Issue is not on this project's board, or when GitHub answers NOT_FOUND for the Issue
-        (deleted or transferred away). Raises ControllerError when the Issue has several items on this project, or
-        when its items do not fit one page (an exact lookup is never partial).
+        Returns None when a complete read finds no item on this board or when GitHub reports the Issue as
+        NOT_FOUND (deleted or transferred away). Ambiguous or malformed membership raises ControllerError.
         """
         owner, name = self.repo.split("/", 1)
         try:
             nodes = self._connection(ISSUE_PROJECT_ITEMS_QUERY, {"owner": owner, "name": name, "number": number},
-                                     ("repository", "issue", "projectItems"), single_page=True)
+                                     ("repository", "issue", "projectItems"))
         except _UnknownIssue:
             return None
         matches = []
         for node in nodes:
-            project = node.get("project") if isinstance(node, dict) else None
-            if not isinstance(project, dict):
-                raise ControllerError("malformed GitHub Project item")
+            project = node.get("project")
+            project_number = _dig(project, "number")
             login = _dig(project, "owner", "login")
-            if project.get("number") == self.number and isinstance(login, str) and login.lower() == self.owner.lower():
+            if (type(project_number) is not int or project_number <= 0
+                    or _dig(project, "owner", "__typename") not in ("User", "Organization")
+                    or not isinstance(login, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", login)):
+                raise ControllerError("GitHub Issue Project item has malformed project identity")
+            if project_number == self.number and login.lower() == self.owner.lower():
                 matches.append(node)
+        if not matches:
+            return None
         if len(matches) > 1:
             raise ControllerError(f"Issue #{number} has several items in GitHub Project {self.owner}/{self.number}")
-        items = self._items(matches)
-        return items[0] if items else None
+        record = project_item_record(matches[0])
+        content = record["content"]
+        if (content["type"] != "Issue" or not isinstance(content["title"], str)
+                or not isinstance(content["url"], str) or content["body"] is not None
+                and not isinstance(content["body"], str)):
+            raise ControllerError("GitHub Project item has malformed Issue content")
+        item = normalize_project_item(record, self.repo)
+        if item is None or item["number"] != number:
+            raise ControllerError("GitHub Project item does not identify the requested Issue")
+        return item
 
     def _records(self, nodes: list) -> list[dict]:
         records = []
@@ -454,16 +476,19 @@ class GitHubProject:
         items = (normalize_project_item(record, self.repo) for record in self._records(nodes))
         return [item for item in items if item]
 
-    def _connection(self, query: str, variables: dict, path: tuple, *, single_page: bool = False) -> list:
-        """Every node of one GraphQL connection. Fails closed on any gap instead of returning a partial list.
-
-        `single_page` refuses any connection that has a next page (an exact lookup must never be partial).
-        """
-        nodes: list = []
-        seen: set[str] = set()
+    def _connection(self, query: str, variables: dict, path: tuple) -> list:
+        """Every distinct node of one GraphQL connection, or an error instead of partial data."""
+        nodes: list[dict] = []
+        seen_cursors: set[str] = set()
+        seen_ids: set[str] = set()
         after = None
         while True:
-            data = self._graphql(query, {**variables, "after": after})
+            try:
+                data = self._graphql(query, {**variables, "after": after})
+            except _UnknownIssue:
+                if nodes or after is not None:
+                    raise ControllerError("GitHub Issue became unavailable during Project item pagination") from None
+                raise
             conn = _dig(data, *path)
             if not isinstance(conn, dict):
                 raise ControllerError(f"GitHub Project {self.owner}/{self.number} or its Issue is missing")
@@ -473,21 +498,26 @@ class GitHubProject:
                 raise ControllerError(f"GitHub Project {self.owner}/{self.number} returned malformed items")
             if not page and info["hasNextPage"]:
                 raise ControllerError(f"GitHub Project {self.owner}/{self.number} returned an empty page with a next page")
-            nodes.extend(page)
-            if len(nodes) > total:
-                raise ControllerError(f"GitHub Project {self.owner}/{self.number} returned more items than totalCount")
+            for node in page:
+                node_id = _dig(node, "id")
+                if not isinstance(node_id, str) or not node_id.strip():
+                    raise ControllerError("GitHub Project returned a malformed item ID")
+                if node_id in seen_ids:
+                    raise ControllerError(f"GitHub Project {self.owner}/{self.number} repeated a Project item ID")
+                seen_ids.add(node_id)
+                nodes.append(node)
+            if len(nodes) > total or (info["hasNextPage"] and len(nodes) == total):
+                raise ControllerError(f"GitHub Project {self.owner}/{self.number} item count disagrees with pagination")
             if not info["hasNextPage"]:
                 if len(nodes) != total:
                     raise ControllerError(f"GitHub Project {self.owner}/{self.number} item count {len(nodes)} != {total}")
                 return nodes
-            if single_page:
-                raise ControllerError(f"GitHub Project {self.owner}/{self.number} has more items than one page")
             cursor = info.get("endCursor")
             if not isinstance(cursor, str) or not cursor:
                 raise ControllerError(f"GitHub Project {self.owner}/{self.number} has a next page without a cursor")
-            if cursor in seen:
+            if cursor in seen_cursors:
                 raise ControllerError(f"GitHub Project {self.owner}/{self.number} repeated a pagination cursor")
-            seen.add(cursor)
+            seen_cursors.add(cursor)
             after = cursor
 
     def _graphql(self, query: str, variables: dict) -> dict:
@@ -509,31 +539,23 @@ class GitHubProject:
             failure, out = exc, exc.stdout  # gh exits 1 on a GraphQL error but still prints GitHub's JSON answer
         except ControllerError as exc:
             failure, out = exc, ""
-        if failure is not None and variables.get("q") and _rejects_query_argument(str(failure)):
-            raise _FilterRejected(str(failure)[:200]) from failure
         try:
             payload = json.loads(out)
-        except ValueError as exc:
-            if failure is None:
-                raise ControllerError("GitHub GraphQL returned invalid JSON") from exc
-            payload = None
+        except ValueError:
+            if failure is not None:
+                raise ControllerError("GitHub GraphQL command failed without a valid response") from None
+            raise ControllerError("GitHub GraphQL returned invalid JSON") from None
         if _is_unknown_issue(payload):
             raise _UnknownIssue()
         errors = payload.get("errors") if isinstance(payload, dict) else None
-        error_text = json.dumps(errors, ensure_ascii=False) if errors else ""
-        if any(isinstance(e, dict) and e.get("type") == "RATE_LIMITED" for e in errors or []) \
-                or github_api.THROTTLE_TEXT.search(error_text):
-            # A throttle in GitHub's JSON answer (typed or only worded as one), whether gh exited 0 or 1: the
-            # shared budget decides and persists the cooldown.
-            exc = github_api.API.throttled("graphql", "GraphQL RATE_LIMITED")
-            raise GitHubRateLimited(exc.scope, exc.until, exc.reason)
+        error_list = errors if isinstance(errors, list) else []
+        if (query == FILTERED_PROJECT_ITEMS_QUERY and error_list
+                and all(isinstance(e, dict) and _rejects_query_argument(e) for e in error_list)):
+            raise _FilterRejected() from None
         if failure is not None:
-            raise ControllerError(f"GitHub GraphQL failed: {str(failure)[:400]}") from failure
+            raise ControllerError("GitHub GraphQL command failed") from None
         if errors or not isinstance(payload, dict) or not isinstance(payload.get("data"), dict):
-            text = json.dumps(errors, ensure_ascii=False)[:400] if errors else "no data"
-            if variables.get("q") and any(_rejects_query_argument(e) for e in errors or []):
-                raise _FilterRejected(text[:200])
-            raise ControllerError(f"GitHub GraphQL failed: {text}")
+            raise ControllerError("GitHub GraphQL returned errors or missing data") from None
         cost = _dig(payload, "data", "rateLimit", "cost")
         if isinstance(cost, int) and not isinstance(cost, bool):
             github_api.API.add_points(cost)
@@ -666,8 +688,8 @@ def linked_issue_pr(repo: str, number: int) -> dict | None:
     payload = gh_json("api", "graphql", "-f", f"query={query}",
                       "-f", f"owner={owner}", "-f", f"repo={name}",
                       "-F", f"number={number}")
-    if payload.get("errors"):
-        raise ControllerError(f"Cannot read issue closing PR links: {payload['errors']}")
+    if not isinstance(payload, dict) or payload.get("errors"):
+        raise ControllerError(f"GitHub could not verify closing PR links for Issue #{number}")
     issue = ((payload.get("data") or {}).get("repository") or {}).get("issue")
     if not isinstance(issue, dict):
         raise ControllerError(f"Issue #{number} has no verifiable GitHub PR linkage")
@@ -1773,7 +1795,8 @@ class ProjectWorker:
         in the index later always changes the key. Only the per-PR data is cached (by number), and advisory
         verdicts are always looked up again from the advisory IDs named in Renovate PRs.
 
-        `fresh=True` (the publish gate) bypasses both caches: every PR is read again and the snapshot is replaced.
+        `fresh=True` (before coordinator creation or publishing) bypasses both caches: every PR is read again
+        and the snapshot is replaced.
         """
         tag = baseline.get("tag_name") if baseline else None
         published_at = baseline.get("published_at") if baseline else None
@@ -1944,28 +1967,36 @@ class ProjectWorker:
 
     def load_facts_snapshot(self) -> dict:
         state = json_read(self.facts_file, {}) or {}
-        return state if isinstance(state, dict) else {}
+        if not isinstance(state, dict):
+            return {}
+        cache = state.get("baseline_cache")
+        if cache is not None:
+            release = cache.get("release") if isinstance(cache, dict) else None
+            valid = isinstance(cache, dict) and cache.get("version") == 1 and "release" in cache \
+                and (release is None or (isinstance(release, dict)
+                     and set(release) == {"tag_name", "published_at"}))
+            if not valid:
+                state.pop("baseline_cache", None)
+                json_atomic(self.facts_file, state)
+        return state
 
     def save_facts_snapshot(self, snapshot: dict):
         # The baseline cache lives in the same file under its own key and survives a facts write.
         kept = self.load_facts_snapshot().get("baseline_cache")
         json_atomic(self.facts_file, {**snapshot, "baseline_cache": kept} if kept else snapshot)
 
-    def idle_baseline(self) -> tuple[dict | None, str | None]:
-        """(baseline release, its tag target) for an idle pass without a coordinator.
-
-        The release list and tag target are cached in release-facts.json for RELEASE_RECHECK_SECONDS, including
-        "no release" (release None). Only a coordinator's paths read them fresh: coordinate_release, publish and
-        verify call release_latest directly.
-        """
+    def idle_baseline(self, *, fresh: bool = False) -> tuple[dict | None, str | None]:
+        """(scheduling fields of the latest release, its tag target), cached unless fresh is requested."""
         cache = self.load_facts_snapshot().get("baseline_cache")
         now = time.time()
-        if isinstance(cache, dict) and now - float(cache.get("at", 0) or 0) < RELEASE_RECHECK_SECONDS \
-                and "release" in cache and (cache["release"] is None or isinstance(cache["release"], dict)):
+        if not fresh and isinstance(cache, dict) and now - float(cache.get("at", 0) or 0) < RELEASE_RECHECK_SECONDS:
             return cache["release"], cache.get("tag_sha")
-        baseline = self.release_latest()
+        release = self.release_latest()
+        baseline = {key: release[key] for key in ("tag_name", "published_at")} if release else None
         baseline_sha = tag_target(self.repo, baseline["tag_name"]) if baseline else None
-        self.save_baseline_cache({"at": now, "tag": baseline["tag_name"] if baseline else None,
+        if baseline and not baseline_sha:
+            raise ControllerError(f"Release {baseline['tag_name']} has no resolvable tag")
+        self.save_baseline_cache({"version": 1, "at": now, "tag": baseline["tag_name"] if baseline else None,
                                   "release": baseline, "tag_sha": baseline_sha})
         return baseline, baseline_sha
 
@@ -2005,6 +2036,26 @@ class ProjectWorker:
         if facts is None:
             return
         if not facts["unreleased"] and facts["commits_ahead"] <= 0:
+            return
+        outcome = self.release_decision_for(state, facts, ai_allowed)
+        if outcome is None:
+            return
+        error = releases.gate_decision(outcome, facts)
+        if error:
+            self.notice("release-gate", f"release decision {outcome} rejected by policy gate: {error}")
+            return
+        if outcome == "NO_RELEASE":
+            return
+        # Cached idle facts may have been superseded by an external release or a changed main. Refresh every
+        # decision input before persisting a coordinator; reusing the decision is safe only when its key matches.
+        baseline, baseline_sha = self.idle_baseline(fresh=True)
+        main = self.base_head()
+        if baseline_sha == main:
+            return
+        if main_ci_state(self.repo, main, self.required_workflow) != "passed":
+            return
+        facts = self.release_facts(baseline, baseline_sha, main, fresh=True)
+        if facts is None or (not facts["unreleased"] and facts["commits_ahead"] <= 0):
             return
         outcome = self.release_decision_for(state, facts, ai_allowed)
         if outcome is None:
@@ -2388,10 +2439,17 @@ class ProjectWorker:
             dispatched = q.get("dispatched_at") if q.get("sha") == coord["candidate"] else None
             if dispatched and time.time() - float(dispatched) < 6 * 3600:
                 return
+            previous = q.copy()
             q.update(sha=coord["candidate"], run_id=None, dispatched_at=time.time())
             self.save_release_state(state)  # persist before the API write
-            gh_json("api", "--method", "POST",
-                    f"repos/{self.repo}/actions/workflows/{workflow}/dispatches", "-f", f"ref={self.base_branch}")
+            try:
+                gh_json("api", "--method", "POST",
+                        f"repos/{self.repo}/actions/workflows/{workflow}/dispatches", "-f", f"ref={self.base_branch}")
+            except GitHubRateLimited as exc:
+                if not exc.dispatched:  # the budget refused the call before starting gh
+                    coord["qualification"] = previous
+                    self.save_release_state(state)
+                raise
             self.notice("release-qualify-dispatch", f"dispatched {workflow} for {coord['candidate'][:12]}", warning=False)
             return
         q.update(sha=coord["candidate"], run_id=run_id)
@@ -3923,17 +3981,14 @@ class ProjectWorker:
                 if not self.open_work(items,renovate_prs(self.repo),self.retry_map()):
                     self.release_step(items,ai_allowed=False)
             return max(5,min(300,self.quota_until()-time.time()))
-        # Runs before the board read and starts no work: it only re-evaluates parked and blocked tasks.
+        # Re-evaluates parked and blocked tasks; starts no work.
         self.recheck_blockers()
-        # The board is read before any checkpoint resume, Renovate or Issue decision: a pagination or GraphQL
-        # failure stops the pass before any work starts.
-        project_items=self.project.active_items()
         if checkpoint and checkpoint.get("kind")=="selection":
             key="selection:0"
             until=float(self.retry_map().get(key,{}).get("until",0))
             if until>time.time():
                 return max(5,min(self.interval,until-time.time()))
-            eligible=[i for i in project_items if i["status"].lower() not in TERMINAL_PROJECT_STATUSES
+            eligible=[i for i in self.project.active_items() if i["status"].lower() not in TERMINAL_PROJECT_STATUSES
                       and i["number"]!=self.coordinator_number()
                       and float(self.retry_map().get(f"issue:{i['number']}",{}).get("until",0))<=time.time()]
             self.select_next_issue(eligible,checkpoint=checkpoint)
@@ -3982,6 +4037,8 @@ class ProjectWorker:
             if float(retries.get(key,{}).get("until",0))<=time.time():
                 self._cycle("renovate",int(pr["number"]),pr["html_url"],None)
                 return self.next_cycle_delay()
+        # Require a complete board for backlog selection and release, not to reconcile an existing task or PR.
+        project_items=self.project.active_items()
         # OMO owns backlog ordering and dependency reasoning. Python only
         # screens out objective terminal, coordinator and retrying items.
         eligible=[i for i in project_items if i["status"].lower() not in TERMINAL_PROJECT_STATUSES

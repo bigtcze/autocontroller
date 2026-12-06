@@ -1096,6 +1096,52 @@ class IdleReleaseCacheScenario(CoordinatorHarness):
                 self.run_release()
         return seen
 
+    def test_cache_omits_release_body_and_discards_legacy_raw_entry(self):
+        self.set_baseline()
+        self.store._txn(lambda d: d['repos'][REPO]['releases']['v1.2.4'].__setitem__('body', 'SECRET RELEASE BODY'))
+        baseline, _ = self.worker.idle_baseline()
+        self.assertEqual(set(baseline), {'tag_name', 'published_at'})
+        self.assertNotIn('SECRET RELEASE BODY', self.worker.facts_file.read_text())
+        raw = self.store.read()['repos'][REPO]['releases']['v1.2.4']
+        ctl.json_atomic(self.worker.facts_file, {'baseline_cache': {'at': time.time(), 'tag': 'v1.2.4',
+                                                                    'release': raw, 'tag_sha': OLD}})
+        self.worker.save_facts_snapshot({'facts': {}})
+        self.assertNotIn('SECRET RELEASE BODY', self.worker.facts_file.read_text())
+        self.assertNotIn('baseline_cache', self.worker.load_facts_snapshot())
+        refreshed, _ = self.worker.idle_baseline()
+        self.assertEqual(set(refreshed), {'tag_name', 'published_at'})
+        self.assertNotIn('SECRET RELEASE BODY', self.worker.facts_file.read_text())
+
+    def test_external_release_within_ttl_prevents_stale_coordinator_then_new_work_releases(self):
+        self.set_baseline(days_ago=20)
+        self.set_main(MAIN_A)
+        self.green_run(MAIN_A)
+        self.merged_pr(title='feat: earlier', renovate=False)
+        self.ai_replies.append('FEATURE')
+        with mock.patch.object(self.worker, 'release_workflow_gate', return_value=False):
+            self.run_release()  # save positive decision, but readiness gate prevents a coordinator
+        self.assertFalse(self.coord())
+        fresh_main = 'd' * 40
+        self.set_baseline(tag='v1.2.5', days_ago=0, sha=MAIN_A)
+        self.assertEqual(self.worker.release_latest()['tag_name'], 'v1.2.5')
+        # External release has caught up with current main, before the cached baseline expires. The cached positive
+        # decision must be revalidated against this fresh baseline and must not create a coordinator.
+        self.run_release()
+        self.assertFalse(self.coord(), 'fresh baseline is already at main')
+        self.assertEqual(self.worker.load_facts_snapshot()['baseline_cache']['tag'], 'v1.2.5')
+        count = self.ai_count()
+        self.run_release()
+        self.assertEqual(self.ai_count(), count, 'refreshed idle cache prevents stale decision replay')
+        number = self.merged_pr(title='feat: later', renovate=False, days_ago=-0.01)
+        self.ai_replies.extend(['FEATURE', 'v1.3.0'])
+        self.set_main(fresh_main)
+        self.attribute_main(MAIN_A, fresh_main, [number])
+        self.green_run(fresh_main)
+        self.run_release()
+        self.assertEqual(self.coord().get('type'), 'FEATURE')
+        self.assertEqual(self.coord().get('baseline'), 'v1.2.5')
+        self.assertEqual(self.coord().get('candidate'), fresh_main)
+
     def test_idle_pass_after_the_first_reuses_release_and_tag_metadata(self):
         self._released_with_renovate()
         self.run_release()                       # first pass fills the cache
@@ -1989,6 +2035,56 @@ class QualificationRepairScenario(CoordinatorHarness):
         self.assertEqual(self.worker.qualification_config()[0], ctl.releases.VM_LIFECYCLE_WORKFLOW)
         self.worker.update_repository = 'example-owner/controller'
         self.assertIsNone(self.worker.qualification_config(), 'other repositories get no product qualification')
+
+    def test_unsent_throttle_restores_previous_qualification_and_next_pass_dispatches(self):
+        self._to_qualify_on_controller_repo()
+        state = self.state()
+        previous = {'sha': OLD, 'run_id': 123, 'dispatched_at': 1}
+        state['coordinator']['qualification'] = previous.copy()
+        self.worker.save_release_state(state)
+        real = ctl.command
+
+        def reject(argv, **kwargs):
+            if any('/dispatches' in a for a in argv):
+                raise ctl.GitHubRateLimited('graphql', time.time() + 60, 'gate', dispatched=False)
+            return real(argv, **kwargs)
+
+        before_ai, before_retries = self.ai_count(), self.worker.retry_map()
+        with mock.patch.object(ctl, 'command', side_effect=reject):
+            with self.assertRaises(ctl.GitHubRateLimited):
+                self.run_release()
+        self.assertEqual(self.coord()['qualification'], previous)
+        self.assertEqual(self.mutations_to('dispatches'), [])
+        self.run_release()
+        self.assertEqual(len(self.mutations_to('dispatches')), 1)
+        self.assertEqual(self.coord()['qualification']['sha'], MAIN_A)
+        self.assertEqual(self.ai_count(), before_ai)
+        self.assertEqual(self.worker.retry_map(), before_retries)
+
+    def test_sent_throttle_keeps_dispatch_marker_and_reconciles_without_second_post(self):
+        self._to_qualify_on_controller_repo()
+        real = ctl.command
+
+        def sent_then_throttled(argv, **kwargs):
+            result = real(argv, **kwargs)
+            if any('/dispatches' in a for a in argv):
+                raise ctl.GitHubRateLimited('graphql', time.time() + 60, 'response unknown', dispatched=True)
+            return result
+
+        before_ai, before_retries = self.ai_count(), self.worker.retry_map()
+        with mock.patch.object(ctl, 'command', side_effect=sent_then_throttled):
+            with self.assertRaises(ctl.GitHubRateLimited):
+                self.run_release()
+        self.assertEqual(len(self.mutations_to('dispatches')), 1)
+        self.assertEqual(self.coord()['qualification']['sha'], MAIN_A)
+        self.assertIsNotNone(self.coord()['qualification']['dispatched_at'])
+        self.vm_run(MAIN_A, run_id=9009)
+        self.run_release()
+        self.assertEqual(self.coord()['qualification']['run_id'], 9009)
+        self.assertEqual(self.coord()['phase'], 'approval')
+        self.assertEqual(len(self.mutations_to('dispatches')), 1)
+        self.assertEqual(self.ai_count(), before_ai)
+        self.assertEqual(self.worker.retry_map(), before_retries)
 
     def test_failed_qualification_run_creates_one_repair_issue_and_never_redispatches(self):
         self._to_qualify_on_controller_repo()
@@ -3200,7 +3296,8 @@ class PublishedBodyVerification(CoordinatorHarness):
         # The PATCH path is a release mutation too: a cached baseline must not survive the edit.
         self._to_verify()
         self.publish_release('v1.3.0', body='Release v1.3.0')
-        self.worker.save_baseline_cache({'at': time.time(), 'tag': 'v1.2.4', 'release': {'tag_name': 'v1.2.4'},
+        self.worker.save_baseline_cache({'version': 1, 'at': time.time(), 'tag': 'v1.2.4',
+                                         'release': {'tag_name': 'v1.2.4', 'published_at': '2026-11-16T00:00:00Z'},
                                          'tag_sha': OLD})
         self.assertIn('baseline_cache', self.worker.load_facts_snapshot(), 'the cache exists before the edit')
         self.run_release()

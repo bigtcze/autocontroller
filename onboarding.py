@@ -74,7 +74,9 @@ def runtime_preflight(binary):
 def authorize():
     if os.environ.get('GH_TOKEN') or os.environ.get('GITHUB_TOKEN'):
         raise ValueError('Unset temporary GH_TOKEN/GITHUB_TOKEN; onboarding needs persistent gh login for the background service.')
-    if subprocess.run(['gh','auth','status','--hostname','github.com'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode:
+    rc, _, _ = c.gh_call(['gh','auth','status','--hostname','github.com'],timeout=30)
+    if rc:
+        # Login and scope refresh keep the terminal for interactive authorization.
         run('gh','auth','login','--hostname','github.com','--git-protocol','https','--web','--scopes','project,workflow')
     # Scope header contains only scope names. Never read/print the token.
     headers=c.command(['gh','api','-i','user'],timeout=30)
@@ -82,7 +84,7 @@ def authorize():
     scopes={v.strip() for v in scope_line.partition(':')[2].split(',')}
     if not {'repo','project','workflow'}.issubset(scopes):
         run('gh','auth','refresh','--hostname','github.com','--scopes','repo,project,workflow')
-    run('gh','auth','setup-git','--hostname','github.com')
+    c.command(['gh','auth','setup-git','--hostname','github.com'],timeout=30)
     identity=gh('api','user')
     if not identity.get('login') or not identity.get('id'): raise ValueError('Could not resolve GitHub account')
     return identity
@@ -212,6 +214,8 @@ def _rulesets_enforce(repo, branch, check, enc):
     enforcing=False
     try:
         rules=c.gh_api_pages(f'repos/{repo}/rules/branches/{enc}?per_page=100',max_items=1000)
+    except c.GitHubRateLimited:
+        raise
     except c.ControllerError as exc:
         raise _unverified(branch,check,_detail(exc)) from exc
     for rule in rules:
@@ -230,6 +234,8 @@ def _rulesets_enforce(repo, branch, check, enc):
         if check not in names: continue
         try:
             rs=gh('api',f'repos/{repo}/rulesets/{rid}')
+        except c.GitHubRateLimited:
+            raise
         except c.ControllerError as exc:
             raise _unverified(branch,check,_detail(exc)) from exc
         bypass=rs.get('current_user_can_bypass') if isinstance(rs,dict) else None
@@ -248,6 +254,8 @@ def protection_state(repo, branch, check, admin):
     enc=quote(branch,safe='')
     try:
         summary=gh('api',f'repos/{repo}/branches/{enc}')
+    except c.GitHubRateLimited:
+        raise
     except c.ControllerError as exc:
         raise _unverified(branch,check,_detail(exc)) from exc
     if not isinstance(summary,dict) or not isinstance(summary.get('protected'),bool): raise _unverified(branch,check)
@@ -277,8 +285,8 @@ def add_required_check_ruleset(repo, branch, check):
 def warn_if_not_enforced(entry):
     """Read-only check for an already enrolled repository on resume. Never prompts and never writes.
 
-    Warns on stderr and returns, so the resume path keeps its behaviour and exit code. Enrolled repositories
-    are otherwise not re-verified; this only reports what onboarding can see right now.
+    Ordinary verification failures warn on stderr. A throttle interrupts resume so the operator can
+    retry after cooldown, without treating it as evidence that protection is missing.
     """
     repo=entry['repo']; check=entry.get('required_check',REQUIRED_CHECK)
     try:
@@ -287,6 +295,8 @@ def warn_if_not_enforced(entry):
         if not isinstance(info,dict): raise _unverified(branch,check)
         admin=bool((info.get('permissions') or {}).get('admin'))
         state=protection_state(repo,branch,check,admin)
+    except c.GitHubRateLimited:
+        raise
     except (ValueError,c.ControllerError,lifecycle.LifecycleError) as exc:
         print(f"WARNING: could not verify that '{repo}' still requires status check '{check}': {_detail(exc)}. Rerunning onboarding will not add protection to an enrolled repository; check branch protection in GitHub.",file=sys.stderr)
         return
@@ -296,7 +306,7 @@ def warn_if_not_enforced(entry):
 
 def ensure_release_blocker_label(repo):
     """Onboarding's use of the shared provisioning in release_policy; the controller uses the same function."""
-    releases.ensure_release_blocker_label(repo, c.gh_api_pages, lambda argv: run(*argv))
+    releases.ensure_release_blocker_label(repo, c.gh_api_pages, c.command)
 
 
 def ensure_required_check(repo, branch, check, permissions, ask=input):
@@ -310,6 +320,8 @@ def ensure_required_check(repo, branch, check, permissions, ask=input):
     # A same-named ruleset that is not enforcing was disabled or changed by the owner; never edit it.
     try:
         listed=c.gh_api_pages(f'repos/{repo}/rulesets?includes_parents=false&per_page=100')
+    except c.GitHubRateLimited:
+        raise
     except c.ControllerError as exc:
         raise _unverified(branch,check,_detail(exc)) from exc
     owned=[r for r in listed if isinstance(r,dict) and r.get('name')==RULESET_NAME]
@@ -545,5 +557,7 @@ def main():
 
 if __name__=='__main__':
     try: main()
+    except c.GitHubRateLimited as exc:
+        print(f'AutoController: {exc}. Wait until the cooldown ends, then rerun the same command.',file=sys.stderr);sys.exit(1)
     except (ValueError, OSError, RuntimeError, c.ControllerError, subprocess.CalledProcessError, lifecycle.LifecycleError) as exc:
         print(f'AutoController: {exc}',file=sys.stderr);sys.exit(1)

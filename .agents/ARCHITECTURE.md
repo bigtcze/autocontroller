@@ -13,7 +13,6 @@
 | `release_artifacts.py` | Reproducible `autocontroller-<tag>.tar.gz` and `SHA256SUMS` from a git commit; validated extraction and verification; `qualify` CLI for the release workflow |
 | `lifecycle.py` | Installed-controller lifecycle: agent guard, locks, drain handshake, verified update and rollback, remove, uninstall, status, doctor and memory inspect helpers |
 | `bootstrap_policy.py` | Golden Standard prompt and exact-commit contract verification |
-| `github_api.py` | Shared GitHub CLI budget: bounded in-flight calls, rate-limit cooldowns and per-project call counters |
 | `memory.py` | Engram runtime manager and agent-facing learning adapter |
 | `standards/`, `skills/` | Packaged trusted prompts/contracts |
 | `tests/` | Offline unittest suite with simulated GitHub/OpenCode/Engram |

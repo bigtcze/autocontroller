@@ -184,6 +184,99 @@ class BudgetTests(unittest.TestCase):
         self.assertEqual(len(errors), 20)
         self.assertEqual(budget.cooldowns["core"]["until"], 1061)
 
+    def test_dispatched_marker_distinguishes_gate_refusal_from_observed_response(self):
+        direct = gapi.RateLimited("core", 2000, "legacy")
+        self.assertTrue(direct.dispatched, "existing call sites default conservatively")
+
+        budget, runner = self.budget(fixed(0, OK))
+        budget.obs["core"] = {"remaining": 0, "reset": 1100}
+        with self.assertRaises(gapi.RateLimited) as caught:
+            budget.run(["gh", "api", "repos/x"])
+        self.assertFalse(caught.exception.dispatched)
+        self.assertEqual(runner.calls, [], "gate refusal did not dispatch a command")
+
+    def test_gate_refuses_a_free_slot_after_stop(self):
+        stop = threading.Event()
+        budget, runner = self.budget(fixed(0, OK))
+        budget.configure(self.tmp / gapi.STATE_FILE, stop=stop, write=_write, read=_read)
+        stop.set()
+        with self.assertRaises(gapi.Stopped):
+            budget.run(["gh", "api", "repos/x"])
+        self.assertEqual(runner.calls, [])
+
+    def test_throttle_publishes_cooldown_before_releasing_slot_to_queued_calls(self):
+        holders_in = threading.Event()
+        permit_throttle = threading.Event()
+        cooldown_published = threading.Event()
+        arrivals = 0
+        arrivals_lock = threading.Lock()
+
+        def reply(argv):
+            nonlocal arrivals
+            with arrivals_lock:
+                arrivals += 1
+                current = arrivals
+                if current == gapi.MAX_IN_FLIGHT:
+                    holders_in.set()
+            if argv[-1] == "throttle":
+                self.assertTrue(holders_in.is_set())
+                permit_throttle.wait(5)
+                return 1, http(429, remaining=0, reset=1100, error="rate limit exceeded"), ""
+            cooldown_published.wait(5)
+            return 0, OK, ""
+
+        budget, runner = self.budget(reply)
+        cooldown = budget._cooldown_locked
+
+        def publish(*args, **kwargs):
+            result = cooldown(*args, **kwargs)
+            cooldown_published.set()
+            return result
+
+        errors = []
+        calls = [["gh", "api", "repos/x", f"holder-{n}"] for n in range(gapi.MAX_IN_FLIGHT - 1)]
+        calls.append(["gh", "api", "repos/x", "throttle"])
+        calls += [["gh", "api", "repos/x", f"waiter-{n}"] for n in range(3)]
+
+        def invoke(argv):
+            try:
+                budget.run(argv)
+            except gapi.RateLimited as exc:
+                errors.append(exc)
+
+        with mock.patch.object(budget, "_cooldown_locked", side_effect=publish):
+            threads = [threading.Thread(target=invoke, args=(argv,)) for argv in calls]
+            for thread in threads:
+                thread.start()
+            self.assertTrue(holders_in.wait(5))
+            deadline = time.monotonic() + 5
+            while len(budget._queue) < 3 and time.monotonic() < deadline:
+                time.sleep(0.001)
+            self.assertEqual(len(budget._queue), 3)
+            permit_throttle.set()
+            for thread in threads:
+                thread.join(5)
+        self.assertFalse(any(thread.is_alive() for thread in threads))
+        self.assertEqual(arrivals, gapi.MAX_IN_FLIGHT)
+        self.assertEqual(len(runner.calls), gapi.MAX_IN_FLIGHT)
+        self.assertEqual(len(errors), 4, "only the throttle and three gated waiters get rate-limit errors")
+        self.assertTrue(all(isinstance(exc, gapi.RateLimited) for exc in errors))
+        self.assertEqual(budget.cooldowns["core"]["until"], 1101)
+
+    @staticmethod
+    def _run_collect(budget, errors):
+        try:
+            budget.run(["gh", "api", "repos/x"])
+        except gapi.RateLimited as exc:
+            errors.append(exc)
+
+    def test_release_cli_canonical_http_429_without_debug_is_throttled(self):
+        budget, _runner = self.budget(fixed(1, "gh: Resource unavailable (HTTP 429)\n"))
+        with self.assertRaises(gapi.RateLimited) as caught:
+            budget.run(["gh", "release", "download", "v1", "--pattern", "release.tgz"])
+        self.assertEqual(caught.exception.scope, "secondary")
+        self.assertTrue(caught.exception.dispatched)
+
     def test_primary_limits_throttle_only_their_scope(self):
         cases = {
             "core": (["gh", "api", "repos/x"], "core"),
@@ -202,6 +295,98 @@ class BudgetTests(unittest.TestCase):
                     budget.run(argv)
                 self.assertEqual(len(runner.calls), calls, "the gate refuses before any gh call")
 
+    def test_retry_after_on_403_with_generic_error_establishes_cooldown(self):
+        budget, _ = self.budget(fixed(1, http(403, retry_after=120, error="Forbidden")))
+        with self.assertRaises(gapi.RateLimited) as caught:
+            budget.run(["gh", "api", "repos/x"])
+        self.assertEqual((caught.exception.scope, caught.exception.until), ("secondary", 1120))
+
+    def test_graphql_extensions_rate_limit_code_is_structured_throttle_evidence(self):
+        body = json.dumps({"data": None, "errors": [{"message": "denied",
+                                                           "extensions": {"code": "RATE_LIMITED"}}]})
+        budget, _runner = self.budget(fixed(0, OK, stdout=body))
+        with self.assertRaises(gapi.RateLimited):
+            budget.run(["gh", "api", "graphql", "-f", "query=query { viewer { login } }"])
+
+    def test_graphql_stdout_rate_limit_body_not_retained_in_debug_error(self):
+        marker = "PRIVATE-ISSUE-AND-TOKEN-BODY"
+        body = json.dumps({"errors": [{"type": "RATE_LIMITED", "message": marker}]})
+        budget, _runner = self.budget(fixed(1, "gh: GraphQL query failed\n", stdout=body))
+        with self.assertRaises(gapi.RateLimited) as caught:
+            budget.run(["gh", "api", "graphql", "-f", "query=query { viewer { login } }"])
+        self.assertNotIn(marker, str(caught.exception))
+        self.assertNotIn(marker, caught.exception.reason)
+
+    def test_graphql_structured_rate_limit_errors_classify_success_and_failure_responses(self):
+        for rc in (0, 1):
+            with self.subTest(rc=rc):
+                debug = ("* Request to https://api.github.com/graphql\n< HTTP/2.0 200 OK\n"
+                         "< X-Ratelimit-Remaining: 0\n< X-Ratelimit-Reset: 1100\n"
+                         "< X-Ratelimit-Resource: graphql\n* Request took 3ms\n")
+                body = json.dumps({"data": None, "errors": [{"type": "RATE_LIMITED", "message": "limit"}]})
+                budget, runner = self.budget(fixed(rc, debug, stdout=body))
+                with self.assertRaises(gapi.RateLimited) as caught:
+                    budget.run(["gh", "api", "graphql", "-f", "query=query { viewer { login } }"])
+                self.assertEqual(len(runner.calls), 1)
+                self.assertTrue(caught.exception.dispatched)
+                self.assertEqual((caught.exception.scope, caught.exception.until), ("graphql", 1101))
+
+    def test_non_graphql_response_body_rate_limit_words_are_ignored(self):
+        debug = ("* Request to https://api.github.com/repos/example-owner/app/releases/1\n"
+                 "< HTTP/2.0 200 OK\n< X-Ratelimit-Remaining: 4000\n"
+                 "< X-Ratelimit-Resource: core\n* Request took 3ms\n"
+                 '{"body":"API rate limit already exceeded is an issue title"}\n')
+        budget, _runner = self.budget(fixed(0, debug))
+        rc, _out, _error = budget.run(["gh", "release", "view", "v1", "--repo", "example-owner/app"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(budget.cooldowns, {})
+
+    def test_debug_graphql_body_is_parsed_without_leaking_into_errors(self):
+        marker = "PRIVATE-ISSUE-AND-TOKEN-BODY"
+        debug = ("* Request to https://api.github.com/graphql\n< HTTP/2.0 200 OK\n"
+                 "< X-Ratelimit-Remaining: 4000\n< X-Ratelimit-Resource: graphql\n"
+                 f'{{"errors":[{{"message":"API rate limit exceeded {marker}"}}]}}\n'
+                 "* Request took 3ms\n")
+        blocks, error = gapi.parse_debug(debug)
+        self.assertTrue(gapi._debug_graphql_throttle(debug))
+        self.assertEqual(blocks[0]["status"], 200)
+        self.assertNotIn(marker, error)
+
+    def test_headerless_429_status_with_generic_stderr_is_throttled(self):
+        debug = ("* Request to https://api.github.com/repos/example-owner/app\n"
+                 "< HTTP/2.0 429 Too Many Requests\n* Request took 3ms\n"
+                 "gh: Request failed (HTTP 429)\n")
+        budget, _runner = self.budget(fixed(1, debug))
+        with self.assertRaises(gapi.RateLimited) as caught:
+            budget.run(["gh", "api", "repos/x"])
+        self.assertEqual(caught.exception.scope, "secondary")
+
+    def test_headerless_429_response_wording_survives_without_request_end_marker(self):
+        debug = ("* Request to https://api.github.com/repos/example-owner/app\n"
+                 "< HTTP/2.0 429 Too Many Requests\n< Retry-After: 120\n"
+                 "gh: API rate limit already exceeded\n")
+        blocks, error = gapi.parse_debug(debug)
+        self.assertEqual(blocks[0]["status"], 429)
+        self.assertEqual(blocks[0]["retry_after"], 120)
+        self.assertEqual(error, "gh: API rate limit already exceeded")
+        budget, _ = self.budget(fixed(1, debug))
+        with self.assertRaises(gapi.RateLimited) as caught:
+            budget.run(["gh", "api", "repos/x"])
+        self.assertEqual(caught.exception.until, 1120)
+
+    def test_first_pr_checks_argv_throttles_from_primary_200_debug_error(self):
+        debug = ("* Request to https://api.github.com/graphql\n< HTTP/2.0 200 OK\n"
+                 "< X-Ratelimit-Remaining: 0\n< X-Ratelimit-Reset: 1100\n"
+                 "< X-Ratelimit-Resource: graphql\n* Request took 3ms\n"
+                 "gh: API rate limit already exceeded\n")
+        budget, runner = self.budget(fixed(0, debug))
+        argv = ["gh", "pr", "checks", "5", "--repo", "example-owner/app", "--json", "name,bucket,workflow"]
+        with self.assertRaises(gapi.RateLimited) as caught:
+            budget.run(argv, timeout=120)
+        self.assertEqual(runner.calls, [argv])
+        self.assertEqual((caught.exception.scope, caught.exception.until), ("graphql", 1101))
+        self.assertTrue(caught.exception.dispatched)
+
     def test_secondary_limit_uses_retry_after_or_bounded_backoff(self):
         budget, _ = self.budget(fixed(1, http(403, retry_after=120, error="secondary rate limit")))
         with self.assertRaises(gapi.RateLimited) as caught:
@@ -214,6 +399,16 @@ class BudgetTests(unittest.TestCase):
         self.assertEqual(caught.exception.scope, "secondary")
         self.assertTrue(60 <= caught.exception.until - 1000 <= gapi.SECONDARY_MIN * 1.25)
 
+    def test_primary_and_retry_after_both_pause_until_the_later_deadline(self):
+        debug = http(429, remaining=0, resource="graphql", reset=1100, retry_after=120,
+                     error="API rate limit exceeded")
+        budget, _runner = self.budget(fixed(1, debug))
+        with self.assertRaises(gapi.RateLimited) as caught:
+            budget.run(["gh", "pr", "checks", "5"])
+        self.assertEqual(budget.cooldowns["graphql"]["until"], 1101)
+        self.assertEqual(budget.cooldowns["secondary"]["until"], 1120)
+        self.assertEqual((caught.exception.scope, caught.exception.until), ("secondary", 1120))
+
     def test_ordinary_403_and_404_are_not_rate_limits(self):
         cases = [(403, "gh: Must have admin rights to Repository (HTTP 403)"),
                  (404, "gh: Not Found (HTTP 404)"),
@@ -225,6 +420,21 @@ class BudgetTests(unittest.TestCase):
                 self.assertEqual(rc, 1)
                 self.assertIn(text, error)
                 self.assertEqual(budget.cooldowns, {})
+
+    def test_permission_403_with_zero_quota_does_not_establish_a_cooldown(self):
+        debug = http(403, remaining=0, resource="core", reset=1100,
+                     error="Must have admin rights to Repository")
+        budget, runner = self.budget(fixed(1, debug))
+        rc, _out, error = budget.run(["gh", "api", "repos/x"])
+        self.assertEqual(rc, 1)
+        self.assertIn("Must have admin rights", error)
+        self.assertEqual(budget.cooldowns, {}, "empty quota on ordinary permission failure is not throttle evidence")
+        self.assertEqual(len(runner.calls), 1)
+        # A later call can be refused by the independently authoritative zero-remaining observation.
+        with self.assertRaises(gapi.RateLimited) as caught:
+            budget.run(["gh", "api", "repos/x"])
+        self.assertFalse(caught.exception.dispatched)
+        self.assertEqual(len(runner.calls), 1)
 
     def test_throttled_write_raises_once_and_is_never_replayed(self):
         # A write with unknown outcome must not be re-sent by the layer: one runner call, then only the error.
@@ -323,13 +533,56 @@ class BudgetTests(unittest.TestCase):
         self.assertEqual(len(runner.calls), 2)
         self.assertEqual(budget.obs["core"]["remaining"], 10)
 
+    def test_worded_404_and_retry_after_do_not_create_cooldown_without_throttle_evidence(self):
+        debug = http(404, remaining=4000, retry_after=120, error="Resource not found")
+        budget, _runner = self.budget(fixed(1, debug))
+        rc, _out, error = budget.run(["gh", "api", "repos/x"])
+        self.assertEqual(rc, 1)
+        self.assertIn("Resource not found", error)
+        self.assertEqual(budget.cooldowns, {})
+
+    def test_headerless_429_positive_probe_keeps_published_secondary_cooldown(self):
+        probe = json.dumps({"resources": {"core": {"limit": 5000, "remaining": 100, "reset": 2000}}})
+
+        def reply(argv):
+            if argv[1:3] == ["api", "rate_limit"]:
+                return 0, http(200, remaining=4000), probe
+            return 1, http(429, remaining=None, error=""), ""
+
+        budget, runner = self.budget(reply)
+        with self.assertRaises(gapi.RateLimited) as caught:
+            budget.run(["gh", "api", "repos/x"])
+        self.assertEqual(caught.exception.scope, "secondary")
+        self.assertGreaterEqual(caught.exception.until, 1060)
+        self.assertEqual(sum(call[1:3] == ["api", "rate_limit"] for call in runner.calls), 1)
+        calls = len(runner.calls)
+        with self.assertRaises(gapi.RateLimited):
+            budget.run(["gh", "api", "repos/x"])
+        self.assertEqual(len(runner.calls), calls, "positive probe cannot erase the observed 429 cooldown")
+
+    def test_conservative_cooldown_is_saved_before_probe_dispatch(self):
+        path = self.tmp / gapi.STATE_FILE
+
+        def reply(argv):
+            if argv[1:3] == ["api", "rate_limit"]:
+                self.assertGreaterEqual(_read(path, {})["cooldowns"]["secondary"]["until"], 1060)
+                return 0, OK, '{"resources": {}}'
+            return 1, http(429, remaining=None), ""
+
+        budget, _ = self.budget(reply)
+        budget.configure(path, stop=threading.Event(), write=_write, read=_read)
+        with self.assertRaises(gapi.RateLimited):
+            budget.run(["gh", "api", "repos/x"])
+        counters = budget.counters["(unbound)"]["0"]
+        self.assertEqual((counters["cli"], counters["http"], counters["no_headers"]), (2, 2, 1))
+
     def test_headerless_throttle_is_decided_by_the_probe(self):
         # No X-RateLimit headers on the throttled response: the single central probe reports the real quota.
         probe = json.dumps({"resources": {"core": {"limit": 5000, "remaining": 0, "reset": 2000}}})
 
         def reply(argv):  # (rc, stderr, stdout)
             if argv[1:3] == ["api", "rate_limit"]:
-                return 0, "", probe
+                return 0, http(200, remaining=4000), probe
             return 1, "gh: API rate limit exceeded (HTTP 403)\n", ""
 
         budget, runner = self.budget(reply)

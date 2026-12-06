@@ -1351,7 +1351,9 @@ def github_api_lines(path: Path, now: float | None = None) -> list[str]:
         reset = obs.get('reset')
         observed = obs.get('observed_at')
         seen = _iso_utc(float(observed)) if isinstance(observed, (int, float)) else 'unknown'
-        note = '' if freshness == 'fresh' else ' (stale)'
+        resource_age = now - float(observed) if isinstance(observed, (int, float)) else None
+        note = ' (unknown freshness)' if resource_age is None else (
+            ' (stale)' if resource_age > GITHUB_API_STALE_SECONDS else '')
         lines.append(f'github {name}{note}: remaining {obs.get("remaining", "unknown")}/{obs.get("limit", "unknown")}'
                      f', reset {reset if reset is not None else "unknown"}, observed {seen}')
     cooldowns = data.get('cooldowns') if isinstance(data.get('cooldowns'), dict) else {}
@@ -1370,9 +1372,9 @@ def github_api_lines(path: Path, now: float | None = None) -> list[str]:
         points = ('not measured' if not any('points' in b for b in cur)
                   else str(sum(int(b.get('points', 0)) for b in cur)))
         note = '' if freshness == 'fresh' else ' (stale)'
-        lines.append(f'project {project} last 2h{note}: gh CLI invocations {totals["cli"]}; '
-                     f'HTTP requests (measured) {totals["http"]}; invocations without headers {totals["no_headers"]}; '
-                     f'GraphQL points (reported by GitHub for controller queries) {points}')
+        lines.append(f'project {project} current and previous UTC hour{note}: gh CLI invocations {totals["cli"]}; '
+                     f'HTTP requests (measured) {totals["http"]} (partial); invocations without headers {totals["no_headers"]}; '
+                     f'GraphQL points (reported by GitHub for controller queries) {points} (partial)')
     return lines
 
 

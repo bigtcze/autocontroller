@@ -960,6 +960,9 @@ class FakeGitHub:
                 # Live GitHub: `projectV2` exists only on ProjectV2Owner, never directly on RepositoryOwner.
                 return {'data': None, 'errors': [{'type': 'undefinedField', 'message':
                         "Field 'projectV2' doesn't exist on type 'RepositoryOwner'"}]}
+            if d.get('reject_project_items_query') and re.search(r'\bitems\s*\([^)]*\bquery\s*:', query):
+                return {'data': None, 'errors': [{'type': 'argumentNotAccepted',
+                        'message': "Field 'items' doesn't accept argument 'query'"}]}
             return self._project_items_page(d, argv)
         if 'projectItems(' in query:
             return self._issue_project_items(d, argv)
@@ -1043,9 +1046,12 @@ class FakeGitHub:
                 item = self._gql_item(r['issues'][number], p['items'][number])
                 item['project'] = {'number': p['number'], 'owner': {'__typename': 'Organization', 'login': owner}}
                 nodes.append(item)
+        start = int(self._gql_arg(argv, 'after') or 0)
+        has_next = start + 100 < len(nodes)
         return {'data': {'repository': {'issue': {'projectItems': {
-            'totalCount': len(nodes), 'pageInfo': {'hasNextPage': False, 'endCursor': None}, 'nodes': nodes}}},
-            'rateLimit': {'cost': 1}}}
+            'totalCount': len(nodes), 'pageInfo': {'hasNextPage': has_next,
+                                                   'endCursor': str(start + 100) if has_next else None},
+            'nodes': nodes[start:start + 100]}}}, 'rateLimit': {'cost': 1}}}
 
     @staticmethod
     def _public_issue(i: dict) -> dict:

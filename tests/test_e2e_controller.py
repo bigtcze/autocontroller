@@ -880,14 +880,20 @@ class IdleReadCostTests(E2EBase):
         self._released_project(renovate_pr=True)
         self.assertEqual(len(self._gh_calls_of_one_pass()), 9)
 
-    def test_active_ci_verification_pass_makes_four_gh_calls(self):
+    def test_active_ci_verification_pass_makes_three_gh_calls(self):
         self.world.add_project('alpha', R, 1)
         pr = self.gh.add_pr(R, title='Ready', body='', head_sha=SHA_FIX, head_ref='renovate/ready',
                             user=ew.eg.RENOVATE_USER)
         self.world.script('alpha', [self._reviewed('renovate verified', pr)])
         self.step_until('ci')
         self.gh.set_checks(R, pr, SHA_FIX, [{'name': 'required', 'bucket': 'pending'}])
-        self.assertEqual(len(self._gh_calls_of_one_pass()), 4)
+        worker = self.world.worker('alpha')
+        before = worker.cycle_state.read_bytes()
+        self.assertEqual(len(self._gh_calls_of_one_pass()), 3)
+        # Compare the same checkpoint: the first pass records review evidence that saves a later lookup.
+        worker.cycle_state.write_bytes(before)
+        self.gh.add_done_issues(R, 'example-owner/1', 2500)
+        self.assertEqual(len(self._gh_calls_of_one_pass()), 3)
 
     def test_idle_released_pass_on_a_2500_done_board_makes_exactly_five_gh_calls(self):
         self.world.add_project('alpha', R, 1, release={'enabled': True, 'required_assets': []})
@@ -1219,6 +1225,61 @@ class CrashRecoveryTests(E2EBase):
         self.assertIsNone(self.checkpoint())
         self.assertEqual(len(self.merges()), 1, 'exactly one successful merge in total')
         self.assertEqual(len(self.sessions()), 1, 'no extra AI session after the lost response')
+
+    def test_throttled_merge_response_preserves_checkpoint_and_reconciles_once(self):
+        pr = self._ready_pr()
+        self.gh.set_checks(R, pr, SHA_FIX, [{'name': 'required', 'bucket': 'pass'}])
+        self.world.script('alpha', [self._reviewed('renovate verified', pr)])
+        self.step_until('merge')
+        checkpoint = self.checkpoint()
+        worker = self.restart()
+        clock = [1_000.0]
+        attempts = []
+        fake_command = ew.ctl.command
+        api = ew.ctl.github_api
+
+        def runner(argv, **kwargs):
+            if argv[:3] != ['gh', 'pr', 'merge']:
+                return ew.ctl.subprocess.run(argv, **kwargs)
+            attempts.append(argv)
+            fake_command(argv)  # GitHub applied the write, but gh did not confirm it.
+            return ew.ctl.subprocess.CompletedProcess(argv, 1, '',
+                '* Request to https://api.github.com/graphql\n< HTTP/2.0 429 Too Many Requests\n'
+                '< Retry-After: 60\n* Request took 2ms\n')
+
+        def command(argv, **kwargs):
+            if argv[:3] == ['gh', 'pr', 'merge']:
+                rc, out, error = ew.ctl.gh_call(argv, **kwargs)
+                self.fail(f'expected a typed GitHub throttle, got rc={rc}: {out} {error}')
+            return fake_command(argv, **kwargs)
+
+        budget = api.Budget(clock=lambda: clock[0], runner=runner)
+        state = self.world.state / api.STATE_FILE
+        budget.configure(state, stop=worker.stop, write=ew.ctl.json_atomic, read=ew.ctl.json_read)
+        with unittest.mock.patch.object(api, 'API', budget), unittest.mock.patch.object(ew.ctl, 'command', command):
+            with self.assertRaises(ew.ctl.GitHubRateLimited) as caught:
+                worker.one_iteration()
+        self.assertTrue(caught.exception.dispatched)
+        self.assertEqual(self.checkpoint(), checkpoint)
+        self.assertFalse(worker.retries_file.exists())
+        self.assertFalse(worker.worker_backoff.exists())
+        self.assertFalse((worker.state_home / ew.ctl.SHARED_QUOTA_FILE).exists())
+
+        worker = self.restart()
+        restored = api.Budget(clock=lambda: clock[0], runner=runner)
+        restored.configure(state, stop=worker.stop, write=ew.ctl.json_atomic, read=ew.ctl.json_read)
+        self.assertEqual(restored.cooldowns['secondary']['until'], 1_060.0)
+        clock[0] = 1_061.0
+        merge_sha = self.gh.pr(R, pr)['merge_commit_sha']
+        self.gh.set_run(R, merge_sha, 'completed', 'success')
+        with unittest.mock.patch.object(api, 'API', restored), unittest.mock.patch.object(ew.ctl, 'command', command):
+            worker.one_iteration()
+            self.assertEqual(self.checkpoint()['phase'], 'postmerge')
+            worker.one_iteration()
+        self.assertIsNone(self.checkpoint())
+        self.assertEqual(len(attempts), 1)
+        self.assertEqual(len(self.merges()), 1)
+        self.assertEqual(len(self.sessions()), 1)
 
     def test_restart_at_ci_and_postmerge_never_duplicates_ai_or_merge(self):
         pr = self._ready_pr()

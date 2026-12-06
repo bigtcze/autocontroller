@@ -1,8 +1,8 @@
 """Process-wide GitHub CLI budget: bounded in-flight calls, throttling cooldowns and per-project counters.
 
 Every controller-owned `gh` call goes through `API.run`. Quota facts come from authoritative response headers
-(GH_DEBUG=api on stderr), never from counting subprocesses. Only status and rate-limit headers are kept; raw
-debug output (request headers, bodies) is never logged or persisted. Stdlib only.
+(GH_DEBUG=api on stderr), never from counting subprocesses. Only status, rate-limit headers and recognized
+throttle signals are kept; raw debug output (request headers, bodies) is never logged or persisted. Stdlib only.
 """
 from __future__ import annotations
 
@@ -33,7 +33,7 @@ HOUR = 3600
 SCOPES = ("core", "graphql", "search")
 # Subcommands whose requests are logged by GH_DEBUG=api (not `release download`: binary bodies).
 DEBUG_SUBCOMMANDS = ("api", "project", "pr", "issue", "label")
-THROTTLE_TEXT = re.compile(r"RATE_LIMITED|rate limit exceeded|secondary rate limit|abuse detection", re.I)
+THROTTLE_TEXT = re.compile(r"RATE_LIMITED|rate limit (?:already )?exceeded|secondary rate limit|abuse detection", re.I)
 DEBUG_PREFIXES = ("* ", "> ", "< ")
 
 
@@ -47,9 +47,9 @@ class Stopped(BaseException):
 
 
 class RateLimited(CommandError):
-    def __init__(self, scope: str, until: float, reason: str = ""):
+    def __init__(self, scope: str, until: float, reason: str = "", *, dispatched: bool = True):
         super().__init__(f"GitHub {scope} rate limited until {_iso(until)}" + (f" ({reason})" if reason else ""))
-        self.scope, self.until, self.reason = scope, until, reason
+        self.scope, self.until, self.reason, self.dispatched = scope, until, reason, dispatched
 
 
 def scope_for(argv: list[str]) -> str:
@@ -64,23 +64,70 @@ def scope_for(argv: list[str]) -> str:
     return "core"
 
 
+def _graphql_throttle(body: str) -> bool:
+    """Inspect only the top-level GraphQL errors array, never arbitrary returned data."""
+    try:
+        payload = json.loads(body)
+    except (ValueError, RecursionError):
+        return False
+    errors = payload.get("errors") if isinstance(payload, dict) else None
+    if not isinstance(errors, list):
+        return False
+    return any(isinstance(error, dict) and (error.get("type") == "RATE_LIMITED" or
+               (isinstance(error.get("message"), str) and THROTTLE_TEXT.search(error["message"])) or
+               _graphql_rate_limit_extension(error.get("extensions")))
+               for error in errors)
+
+
+def _graphql_rate_limit_extension(extensions: object) -> bool:
+    """Only recognize the structured GraphQL error code, not arbitrary response fields."""
+    return isinstance(extensions, dict) and extensions.get("code") == "RATE_LIMITED"
+
+
+def _debug_graphql_throttle(stderr: str) -> bool:
+    """Inspect JSON response bodies from traced GraphQL requests; discard the body immediately."""
+    graphql = False
+    response = False
+    body: list[str] = []
+    for line in stderr.splitlines():
+        if line.startswith("* Request to "):
+            if response and _graphql_throttle("\n".join(body)):
+                return True
+            url = line[len("* Request to "):].split("?", 1)[0].rstrip("/")
+            graphql = url.endswith("/graphql")
+            response, body = False, []
+        elif line.startswith("< HTTP/"):
+            response, body = graphql, []
+        elif line.startswith("* Request took"):
+            if response and _graphql_throttle("\n".join(body)):
+                return True
+            response, body = False, []
+        elif response and not line.startswith(DEBUG_PREFIXES):
+            body.append(line)
+    return response and _graphql_throttle("\n".join(body))
+
+
 def parse_debug(stderr: str) -> tuple[list[dict], str]:
-    """(responses, gh error text) from GH_DEBUG=api stderr. The error text is what follows the last request."""
+    """Extract response headers and CLI error text, excluding all response bodies."""
     lines = stderr.splitlines()
-    took = [i for i, line in enumerate(lines) if line.startswith("* Request took")]
-    start = took[-1] + 1 if took else 0
-    error = "\n".join(line for line in lines[start:] if not line.startswith(DEBUG_PREFIXES)).strip()
     blocks: list[dict] = []
     cur = None
+    in_headers = False
+    in_response = False
+    errors: list[str] = []
     for line in lines:
         if line.startswith("* Request to "):
             cur = {}
             blocks.append(cur)
-        elif cur is not None and line.startswith("< HTTP/"):
+            in_headers, in_response = False, False
+        elif line.startswith("* Request took"):
+            in_headers, in_response = False, False
+        elif line.startswith("< HTTP/"):
+            in_headers, in_response = True, True
             match = re.match(r"< HTTP/\S+ (\d{3})", line)
-            if match:
+            if cur is not None and match:
                 cur["status"] = int(match[1])
-        elif cur is not None and line.startswith("< "):
+        elif in_headers and cur is not None and line.startswith("< ") and line != "<":
             name, _, value = line[2:].partition(":")
             name, value = name.strip().lower(), value.strip()
             if name == "x-ratelimit-resource":
@@ -90,7 +137,16 @@ def parse_debug(stderr: str) -> tuple[list[dict], str]:
                     key = {"x-ratelimit-limit": "limit", "x-ratelimit-remaining": "remaining",
                            "x-ratelimit-reset": "reset", "retry-after": "retry_after"}[name]
                     cur[key] = int(value)
-    return blocks, error
+        elif in_headers and line == "<":
+            in_headers = False
+        elif line.startswith("gh:"):
+            # Preserve gh's sanitized CLI error even if debug output was truncated before its end marker.
+            errors.append(line)
+        elif in_response or line.startswith(DEBUG_PREFIXES):
+            continue
+        elif line.strip():
+            errors.append(line)
+    return blocks, "\n".join(errors).strip()
 
 
 def _iso(stamp: float) -> str:
@@ -144,23 +200,6 @@ class Budget:
         with self._cv:
             self._count("points", int(points))
 
-    def throttled(self, scope: str, reason: str) -> RateLimited:
-        """A throttle that arrived inside a successful (rc 0) response, e.g. a GraphQL RATE_LIMITED error.
-
-        Same decision as the in-flight path: primary until the observed reset when that scope's remaining is 0,
-        otherwise secondary bounded backoff. The cooldown is persisted and logged once; the caller raises the result.
-        """
-        now = self.clock()
-        with self._cv:
-            obs = self.obs.get(scope) or {}
-            reset = obs.get("reset")
-            if obs.get("remaining") == 0 and isinstance(reset, (int, float)) and float(reset) > now:
-                exc = self._cooldown_locked(scope, float(reset) + 1, f"primary: {reason}")
-            else:
-                exc = self._secondary_locked(now)
-        self._flush()
-        return exc
-
     def run(self, argv: list[str], *, cwd: Path | None = None, timeout=120,
             env: dict | None = None, input: str | None = None) -> tuple[int, str, str]:
         """(rc, stdout, gh error text). Raises RateLimited before a call or on a throttled response."""
@@ -170,8 +209,29 @@ class Budget:
             with self._slot():
                 self._gate(scope)
                 rc, out, raw = self._exec(argv, cwd, timeout, env, input)
-            blocks, error = parse_debug(raw)
-            self._observe(scope, rc, error, blocks)
+                try:
+                    blocks, error = parse_debug(raw)
+                    graphql_error = ((argv[1:2] == ["api"] and "graphql" in argv[2:] and _graphql_throttle(out))
+                             or _debug_graphql_throttle(raw))
+                finally:
+                    # Even parse errors must not leave captured debug/request bodies in a traceback.
+                    del raw
+                throttle, probe = self._observe(scope, rc, error, blocks, graphql_error)
+            if throttle:
+                # No captured command output should be retained by the raised exception's traceback.
+                del out, error
+                # Probe only after publishing the conservative cooldown and releasing the original slot.
+                if probe:
+                    self._flush()  # a slow probe must not delay restart-safe persistence
+                if probe and self._probe():
+                    with self._cv:
+                        obs = self.obs.get(scope) or {}
+                        reset = obs.get("reset")
+                        if obs.get("remaining") == 0 and isinstance(reset, (int, float)) and reset > self.clock():
+                            primary = self._cooldown_locked(scope, float(reset) + 1, "primary (probe)")
+                            if primary.until > throttle.until:
+                                throttle = primary
+                raise throttle
             return rc, out, error
         finally:
             self._flush()
@@ -183,9 +243,11 @@ class Budget:
         with self._cv:
             self._queue.append(ticket)
             try:
-                while not (self._queue[0] is ticket and self._in_flight < MAX_IN_FLIGHT):
+                while True:
                     if self._stop is not None and self._stop.is_set():
                         raise Stopped("controller stopping; GitHub call not started")
+                    if self._queue[0] is ticket and self._in_flight < MAX_IN_FLIGHT:
+                        break
                     self._cv.wait(1)
                 self._queue.popleft()
                 self._in_flight += 1
@@ -209,31 +271,48 @@ class Budget:
                        stderr=subprocess.PIPE, timeout=timeout, check=False)
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise CommandError(f"Command failed: {shlex.join(argv)}: {exc}") from exc
-        return proc.returncode, proc.stdout or "", proc.stderr or ""
+        result = proc.returncode, proc.stdout or "", proc.stderr or ""
+        del proc
+        return result
 
     def _gate(self, scope: str):
         now = self.clock()
         with self._cv:
+            active = []
             for name in (scope, "secondary"):
                 entry = self.cooldowns.get(name)
                 if entry is None:
                     continue
                 until = float(entry.get("until", 0))
                 if until > now:
-                    raise RateLimited(name, until, str(entry.get("reason", "")))
+                    active.append((until, name, str(entry.get("reason", ""))))
+                    continue
                 del self.cooldowns[name]
                 self._save(force=True)
                 LOG.info("GitHub %s rate limit cooldown ended; resuming GitHub calls", name)
             obs = self.obs.get(scope) or {}
             reset = float(obs.get("reset") or 0)
             if obs.get("remaining") == 0 and reset > now:
-                raise RateLimited(scope, reset + 1, "remaining 0")
+                active.append((reset + 1, scope, "remaining 0"))
+            if active:
+                until, name, reason = max(active, key=lambda item: item[0])
+                raise RateLimited(name, until, reason, dispatched=False)
 
-    def _observe(self, scope: str, rc: int, error: str, blocks: list[dict]):
-        """Update counters and observations from every response; raise RateLimited only on real throttling."""
+    def _observe(self, scope: str, rc: int, error: str, blocks: list[dict], graphql_error: bool):
+        """Publish observations and any cooldown under the slot; return (throttle, probe needed)."""
         now = self.clock()
-        throttle_text = bool(THROTTLE_TEXT.search(error))
         headered = [b for b in blocks if "remaining" in b]
+        retry = [b["retry_after"] for b in blocks if "retry_after" in b]
+        statuses = [b["status"] for b in blocks if "status" in b]
+        status_evidence = any(b.get("status") == 429 or (b.get("status") == 403 and "retry_after" in b)
+                              for b in blocks)
+        # Some gh subcommands have no debug trace, e.g. release downloads with binary responses.
+        canonical_http = rc != 0 and not statuses and bool(re.search(r"\(HTTP 429\)\s*$", error))
+        empty_quota = any(b["remaining"] == 0 for b in headered)
+        worded = bool(THROTTLE_TEXT.search(error)) and (
+            (not statuses and rc != 0) or any(status in (403, 429) for status in statuses)
+            or (200 in statuses and empty_quota))
+        evidence = graphql_error or worded or status_evidence or canonical_http
         with self._cv:
             self._count("cli")
             self._count("http", sum(1 for b in blocks if "status" in b))
@@ -242,36 +321,23 @@ class Budget:
             for b in headered:
                 self.obs[b.get("resource") or scope] = {"limit": b.get("limit"), "remaining": b["remaining"],
                                                         "reset": b.get("reset"), "observed_at": now}
-            retry = [b["retry_after"] for b in blocks if "retry_after" in b]
-            # Only a 403/429 with an empty quota is a primary limit; any other status with remaining 0 is not.
-            exhausted = [b for b in headered if b["remaining"] == 0 and b.get("reset")
-                         and b.get("status") in (403, 429)]
-            # Ordinary 403/404/422 with quota left and no rate-limit text is a normal error, never a limit.
-            too_many = any(b.get("status") == 429 for b in blocks)
-            candidate = throttle_text or bool(retry) or bool(exhausted) or too_many
-            if rc == 0:
-                self.failures.pop(scope, None)
-                self.failures.pop("secondary", None)
-            if rc == 0 or not candidate:
+            if not evidence:
+                if rc == 0:
+                    self.failures.pop(scope, None)
+                    self.failures.pop("secondary", None)
                 self._save()
-                return
-            if exhausted:
-                b = exhausted[-1]
-                raise self._cooldown_locked(b.get("resource") or scope, float(b["reset"]) + 1, "primary")
-            if retry:
-                raise self._cooldown_locked("secondary", now + max(1, retry[-1]), "Retry-After")
-            if headered:
-                raise self._secondary_locked(now)
-        # Throttling without headers: one central probe (bounded), then decide from its answer.
-        if self._probe():
-            with self._cv:
-                obs = self.obs.get(scope) or {}
-                if obs.get("remaining") == 0 and obs.get("reset"):
-                    raise self._cooldown_locked(scope, float(obs["reset"]) + 1, "primary (probe)")
-                if isinstance(obs.get("remaining"), int) and obs["remaining"] > 0 and not throttle_text:
-                    return
-        with self._cv:
-            raise self._secondary_locked(now)
+                return None, False
+            deadlines = []
+            for b in headered:
+                if b["remaining"] == 0 and b.get("reset", 0) > now and \
+                        (b.get("status") == 429 or THROTTLE_TEXT.search(error) or graphql_error):
+                    deadlines.append(self._cooldown_locked(b.get("resource") or scope, float(b["reset"]) + 1,
+                                                           "primary"))
+            if retry and evidence:
+                deadlines.append(self._cooldown_locked("secondary", now + max(1, max(retry)), "Retry-After"))
+            if not deadlines:
+                deadlines.append(self._secondary_locked(now))
+            return max(deadlines, key=lambda exc: exc.until), not headered and not retry
 
     def _probe(self) -> bool:
         """`gh api rate_limit`: at most one per PROBE_INTERVAL for the whole process. True when it answered."""
@@ -283,21 +349,31 @@ class Budget:
             self._count("cli")
         try:
             with self._slot():
-                rc, out, _ = self._exec(["gh", "api", "rate_limit"], None, 60, None)
+                rc, out, raw = self._exec(["gh", "api", "rate_limit"], None, 60, None)
+            blocks, _error = parse_debug(raw)
+            del raw
             data = json.loads(out) if rc == 0 else {}
+            del out
         except (CommandError, ValueError):
             return False
         resources = data.get("resources") if isinstance(data, dict) else None
-        if not isinstance(resources, dict):
-            return False
         with self._cv:
-            for name in SCOPES:
-                entry = resources.get(name)
-                if isinstance(entry, dict) and isinstance(entry.get("remaining"), int):
-                    self.obs[name] = {"limit": entry.get("limit"), "remaining": entry["remaining"],
-                                      "reset": entry.get("reset"), "observed_at": now}
+            self._count("http", sum(1 for block in blocks if "status" in block))
+            if not any("remaining" in block for block in blocks):
+                self._count("no_headers")
+            for block in blocks:
+                if "remaining" in block:
+                    name = block.get("resource") or "core"
+                    self.obs[name] = {"limit": block.get("limit"), "remaining": block["remaining"],
+                                      "reset": block.get("reset"), "observed_at": now}
+            if isinstance(resources, dict):
+                for name in SCOPES:
+                    entry = resources.get(name)
+                    if isinstance(entry, dict) and isinstance(entry.get("remaining"), int):
+                        self.obs[name] = {"limit": entry.get("limit"), "remaining": entry["remaining"],
+                                          "reset": entry.get("reset"), "observed_at": now}
             self._save(force=True)
-        return True
+        return isinstance(resources, dict)
 
     def _secondary_locked(self, now: float) -> RateLimited:
         n = min(SECONDARY_FAILURE_CAP, self.failures.get("secondary", 0) + 1)
