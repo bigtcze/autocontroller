@@ -256,13 +256,15 @@ class ProjectReads(unittest.TestCase):
     def test_typed_graphql_throttle_uses_the_central_budget_path(self):
         # Budget probes once after an unheadered throttle; the first subprocess call is the GraphQL response.
         body = json.dumps({'errors': [{'type': 'RATE_LIMITED', 'message': 'API rate limit exceeded'}], 'data': None})
-        with patch.object(m.github_api.API, '_exec', side_effect=[(0, body, ''), (0, '{}', '')]) as execute:
+        budget = m.github_api.Budget()
+        with patch.object(m.github_api, 'API', budget), \
+             patch.object(budget, '_exec', side_effect=[(0, body, ''), (0, '{}', '')]) as execute:
             with self.assertRaises(m.GitHubRateLimited):
                 self.project._graphql(m.ISSUE_PROJECT_ITEMS_QUERY,
                                       {'owner': 'org', 'name': 'repo', 'number': 7})
         self.assertEqual(execute.call_count, 2)
         self.assertEqual(execute.call_args_list[0].args[0][2], 'graphql')
-        self.assertIn('secondary', m.github_api.API.cooldowns)
+        self.assertIn('secondary', budget.cooldowns)
 
     def test_budget_rate_limit_from_gh_call_stays_a_rate_limit(self):
         with patch.object(m, 'gh_call', side_effect=m.GitHubRateLimited('graphql', 1_900_000_000.0, 'primary')):

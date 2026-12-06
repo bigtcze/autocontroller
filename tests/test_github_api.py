@@ -205,62 +205,73 @@ class BudgetTests(unittest.TestCase):
         self.assertEqual(runner.calls, [])
 
     def test_throttle_publishes_cooldown_before_releasing_slot_to_queued_calls(self):
-        holders_in = threading.Event()
+        slots_full = threading.Barrier(gapi.MAX_IN_FLIGHT + 1, timeout=10)
+        waiters_queued = threading.Event()
         permit_throttle = threading.Event()
-        cooldown_published = threading.Event()
-        arrivals = 0
-        arrivals_lock = threading.Lock()
+        release_holders = threading.Event()
 
         def reply(argv):
-            nonlocal arrivals
-            with arrivals_lock:
-                arrivals += 1
-                current = arrivals
-                if current == gapi.MAX_IN_FLIGHT:
-                    holders_in.set()
+            if argv[-1].startswith("waiter-"):
+                raise AssertionError("queued call reached gh after the throttle")
+            slots_full.wait()
             if argv[-1] == "throttle":
-                self.assertTrue(holders_in.is_set())
-                permit_throttle.wait(5)
+                self.assertTrue(permit_throttle.wait(10))
                 return 1, http(429, remaining=0, reset=1100, error="rate limit exceeded"), ""
-            cooldown_published.wait(5)
+            self.assertTrue(release_holders.wait(10))
             return 0, OK, ""
 
-        budget, runner = self.budget(reply)
-        cooldown = budget._cooldown_locked
+        class SignallingQueue(collections.deque):
+            def append(self, ticket):
+                super().append(ticket)
+                if len(self) == 3:
+                    waiters_queued.set()
 
-        def publish(*args, **kwargs):
-            result = cooldown(*args, **kwargs)
-            cooldown_published.set()
+        budget, runner = self.budget(reply)
+        budget._queue = SignallingQueue()
+        publish = budget._cooldown_locked
+
+        def check_publication(*args, **kwargs):
+            # The other holders cannot finish yet, so all slots must still be occupied here.
+            self.assertEqual(budget._in_flight, gapi.MAX_IN_FLIGHT)
+            result = publish(*args, **kwargs)
+            release_holders.set()
             return result
 
-        errors = []
-        calls = [["gh", "api", "repos/x", f"holder-{n}"] for n in range(gapi.MAX_IN_FLIGHT - 1)]
-        calls.append(["gh", "api", "repos/x", "throttle"])
-        calls += [["gh", "api", "repos/x", f"waiter-{n}"] for n in range(3)]
+        errors = {}
 
-        def invoke(argv):
+        def invoke(name):
             try:
-                budget.run(argv)
-            except gapi.RateLimited as exc:
-                errors.append(exc)
+                budget.run(["gh", "api", "repos/x", name])
+            except Exception as exc:
+                errors[name] = exc
 
-        with mock.patch.object(budget, "_cooldown_locked", side_effect=publish):
-            threads = [threading.Thread(target=invoke, args=(argv,)) for argv in calls]
-            for thread in threads:
+        def start(names, threads):
+            for name in names:
+                thread = threading.Thread(target=invoke, args=(name,))
                 thread.start()
-            self.assertTrue(holders_in.wait(5))
-            deadline = time.monotonic() + 5
-            while len(budget._queue) < 3 and time.monotonic() < deadline:
-                time.sleep(0.001)
-            self.assertEqual(len(budget._queue), 3)
-            permit_throttle.set()
-            for thread in threads:
-                thread.join(5)
+                threads.append(thread)
+
+        threads = []
+        waiters = [f"waiter-{n}" for n in range(3)]
+        with mock.patch.object(budget, "_cooldown_locked", side_effect=check_publication):
+            try:
+                start(["throttle", *(f"holder-{n}" for n in range(gapi.MAX_IN_FLIGHT - 1))], threads)
+                slots_full.wait()
+                start(waiters, threads)
+                self.assertTrue(waiters_queued.wait(10), "all waiters must queue before the throttle")
+                permit_throttle.set()
+                self.assertTrue(release_holders.wait(10), f"cooldown was not published: {errors}")
+            finally:
+                permit_throttle.set()
+                release_holders.set()
+                for thread in threads:
+                    thread.join(10)
         self.assertFalse(any(thread.is_alive() for thread in threads))
-        self.assertEqual(arrivals, gapi.MAX_IN_FLIGHT)
         self.assertEqual(len(runner.calls), gapi.MAX_IN_FLIGHT)
-        self.assertEqual(len(errors), 4, "only the throttle and three gated waiters get rate-limit errors")
-        self.assertTrue(all(isinstance(exc, gapi.RateLimited) for exc in errors))
+        self.assertEqual(set(errors), {"throttle", *waiters})
+        for name, exc in errors.items():
+            self.assertIsInstance(exc, gapi.RateLimited)
+            self.assertEqual(exc.dispatched, name == "throttle")
         self.assertEqual(budget.cooldowns["core"]["until"], 1101)
 
     @staticmethod
