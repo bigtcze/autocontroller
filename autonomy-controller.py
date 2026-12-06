@@ -241,11 +241,10 @@ def remember_agent_completion(checkpoint: dict, phase: str, tail: str):
         checkpoint.pop("agent_blocked_reason", None)
 
 
-def clear_agent_completion(checkpoint: dict) -> bool:
+def clear_agent_completion(checkpoint: dict):
     """Drop the throttle-retry marker when normal phase evidence requires same-root reconciliation."""
-    had_marker = checkpoint.pop("agent_completed_phase", None) is not None
+    checkpoint.pop("agent_completed_phase", None)
     checkpoint.pop("agent_blocked_reason", None)
-    return had_marker
 
 
 def selection_verdict(output: str) -> int | None:
@@ -349,6 +348,7 @@ def _rejects_query_argument(error: dict) -> bool:
 
 PROJECT_ITEM_FIELDS = """
   id
+  type
   status: fieldValueByName(name:"Status"){... on ProjectV2ItemFieldSingleSelectValue{name}}
   priority: fieldValueByName(name:"Priority"){... on ProjectV2ItemFieldSingleSelectValue{name} ... on ProjectV2ItemFieldTextValue{text} ... on ProjectV2ItemFieldNumberValue{number}}
   content{__typename ... on Issue{title url body}}"""
@@ -379,16 +379,20 @@ def project_item_record(node: dict) -> dict:
     if not all(key in node for key in ("status", "priority", "content")):
         raise ControllerError("malformed GitHub Project item")
     status, priority, content = node["status"], node["priority"], node["content"]
-    if any(value is not None and not isinstance(value, dict) for value in (status, priority, content)):
+    item_type = node.get("type")
+    if (item_type not in ("ISSUE", "PULL_REQUEST", "DRAFT_ISSUE", "REDACTED")
+            or any(value is not None and not isinstance(value, dict) for value in (status, priority, content))):
         raise ControllerError("malformed GitHub Project item")
     if content is not None:
         typename = content.get("__typename")
         if not isinstance(typename, str) or not typename:
             raise ControllerError("malformed GitHub Project item content type")
+        expected_type = {"Issue": "ISSUE", "PullRequest": "PULL_REQUEST", "DraftIssue": "DRAFT_ISSUE"}.get(typename)
+        if expected_type is None or expected_type != item_type:
+            raise ControllerError("GitHub Project item type does not match its content")
     else:
-        typename = None
+        raise ControllerError("GitHub Project item content is unavailable")
     status, priority = status or {}, priority or {}
-    content = content or {}
     if typename == "Issue":
         url, title, body = content.get("url"), content.get("title"), content.get("body")
         match = ISSUE_URL.fullmatch(url) if isinstance(url, str) else None
@@ -403,9 +407,9 @@ def project_item_record(node: dict) -> dict:
     if priority.get("number") is not None and (isinstance(priority["number"], bool)
                                                 or not isinstance(priority["number"], (int, float))):
         raise ControllerError("malformed GitHub Project item priority")
-    return {"id": node["id"], "status": status.get("name") or "",
+    return {"id": node["id"], "type": item_type, "status": status.get("name") or "",
             "priority": str(priority.get("name") or priority.get("text") or priority.get("number") or ""),
-            "content": {"type": content.get("__typename") or "", "title": content.get("title"),
+            "content": {"type": content["__typename"], "title": content.get("title"),
                         "url": content.get("url"), "body": content.get("body")}}
 
 
@@ -3717,40 +3721,42 @@ class ProjectWorker:
                             "previous reviewer session reconciled; starting fresh OMO task",
                             warning=False)
                 return
-            try:
-                pr=self.related_pr(kind,number,checkpoint)
-                if self.settled_pending():
-                    complete=self.code_evidence_complete(kind,number,pr,tail)
-                    if not self.resolve_settled(lambda: complete):
-                        if resuming_agent:
-                            clear_agent_completion(checkpoint)
-                            self.save_checkpoint(checkpoint)
-                        return
-            except GitHubRateLimited:
+            if not resuming_agent:
                 remember_agent_completion(checkpoint,"code",tail)
                 self.save_checkpoint(checkpoint)
-                raise
-            if clear_agent_completion(checkpoint):
-                self.save_checkpoint(checkpoint)
-            # Objective external prerequisite: park (or keep) instead of a paid retry. A non-draft
-            # open PR still proceeds to CI; the marker never advances the gate.
+            pr=self.related_pr(kind,number,checkpoint)
+            if self.settled_pending():
+                complete=self.code_evidence_complete(kind,number,pr,tail)
+                if not self.resolve_settled(lambda: complete):
+                    clear_agent_completion(checkpoint)
+                    self.save_checkpoint(checkpoint)
+                    return
+            # Objective external prerequisite: persist its disposition before dropping the completion
+            # marker; a non-draft open PR proceeds directly to the CI checkpoint.
             reason=blocked_reason(tail)
             if reason and (not pr or pr.get("state") != "open" or pr.get("draft")):
+                clear_agent_completion(checkpoint)
                 self.record_blocker(kind,number,checkpoint,reason)
+                if self.cycle_state.exists():
+                    self.save_checkpoint(checkpoint)
                 return
             if not pr or pr.get("state") != "open":
+                clear_agent_completion(checkpoint)
                 self.retry(key,"No open linked PR ready for verification (closing an Issue alone is insufficient)",min_seconds=600)
+                self.save_checkpoint(checkpoint)
                 # A repair checkpoint carries the main-is-red obligation: never discard it.
                 if not checkpoint.get("repairing") and not self.pending.exists() and self.checkout_neutral():
                     self.cycle_state.unlink(missing_ok=True)
                 return
             if pr.get("draft"):
+                clear_agent_completion(checkpoint)
                 checkpoint["review_feedback"]=(
                     "The PR remains draft: finish implementation and independent "
                     "OMO `oracle` review before marking it ready for merge.")
                 self.save_checkpoint(checkpoint)
                 self.retry(key,"PR is draft / review not complete",min_seconds=600)
                 return
+            clear_agent_completion(checkpoint)
             checkpoint.update(phase="ci",pr_number=pr["number"],retry_same_task=True)
             checkpoint.pop("review_feedback",None)
             self.save_checkpoint(checkpoint)
@@ -3980,30 +3986,29 @@ class ProjectWorker:
                 self.quota_clear(started)
             # Repair PRs have an explicit reference to the failed merge,
             # including when the original Issue has already auto-closed.
-            try:
-                candidate=repair_pr(self.repo,int(checkpoint["pr_number"]))
-                repair_candidate=candidate if candidate and candidate.get("state")=="open" and candidate.get("number")!=checkpoint.get("pr_number") else None
-                if self.settled_pending():
-                    complete=self.code_evidence_complete(kind,number,repair_candidate,tail)
-                    if not self.resolve_settled(lambda: complete):
-                        if resuming_agent:
-                            clear_agent_completion(checkpoint)
-                            self.save_checkpoint(checkpoint)
-                        return
-            except GitHubRateLimited:
+            if not resuming_agent:
                 remember_agent_completion(checkpoint,"repair",tail)
                 self.save_checkpoint(checkpoint)
-                raise
-            if clear_agent_completion(checkpoint):
-                self.save_checkpoint(checkpoint)
+            candidate=repair_pr(self.repo,int(checkpoint["pr_number"]))
+            repair_candidate=candidate if candidate and candidate.get("state")=="open" and candidate.get("number")!=checkpoint.get("pr_number") else None
+            if self.settled_pending():
+                complete=self.code_evidence_complete(kind,number,repair_candidate,tail)
+                if not self.resolve_settled(lambda: complete):
+                    clear_agent_completion(checkpoint)
+                    self.save_checkpoint(checkpoint)
+                    return
             if not repair_candidate:
                 reason=blocked_reason(tail)
+                clear_agent_completion(checkpoint)
                 if reason:
                     # A red-main repair is never parked: record and keep the checkpoint.
                     self.record_blocker(kind,number,checkpoint,reason)
+                    self.save_checkpoint(checkpoint)
                     return
                 self.retry(key,"No new linked repair PR was found",min_seconds=900)
+                self.save_checkpoint(checkpoint)
                 return
+            clear_agent_completion(checkpoint)
             checkpoint.update(phase="ci",pr_number=candidate["number"],repairing=True)
             checkpoint.pop("ready_sha",None)
             checkpoint.pop("reviewed_sha",None)
@@ -4196,8 +4201,10 @@ class ProjectWorker:
                 # shared GitHub cooldown (or one interval, whichever is sooner) and resume automatically.
                 seconds=max(1.0,min(exc.until-time.time(),self.interval))
             except github_api.Stopped:
-                # Shutdown while queued for a GitHub slot: no backoff, failure or checkpoint state.
-                break
+                # Drain is temporary: return to the park handshake; stop is terminal.
+                if self.stop.is_set():
+                    break
+                seconds=0
             except FatalWorkerError as exc:
                 # Fail closed for unsafe OS process state. Keep retrying the
                 # worker only after the tracked process group is actually gone.
@@ -4307,7 +4314,8 @@ def main():
     try: fcntl.flock(lockfile.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
     except BlockingIOError: raise ControllerError("Another autonomous-dev controller is already running") from None
     stop=threading.Event(); quota_lock=threading.Lock()
-    github_api.API.configure(state_dir/github_api.STATE_FILE,stop=stop,write=json_atomic,read=json_read)
+    github_api.API.configure(state_dir/github_api.STATE_FILE,stop=stop,write=json_atomic,read=json_read,
+                             admission=lambda: drain_requested(state_dir, INSTALL_ROOT_LOCK))
     def stop_signal(signum,frame):
         LOG.warning("received signal %s; stopping workers and preserving checkpoints",signum)
         stop.set()

@@ -29,7 +29,8 @@ def issue_url(n):
 
 def node(n, status, *, typename='Issue', repo=REPO):
     url = f'https://github.com/{repo}/issues/{n}' if typename == 'Issue' else None
-    return {'id': f'PVTI_{n}', 'status': {'name': status} if status else None, 'priority': None,
+    item_type = {'Issue': 'ISSUE', 'PullRequest': 'PULL_REQUEST', 'DraftIssue': 'DRAFT_ISSUE'}[typename]
+    return {'id': f'PVTI_{n}', 'type': item_type, 'status': {'name': status} if status else None, 'priority': None,
             'content': {'__typename': typename, 'number': n, 'title': f'Task {n}', 'url': url, 'body': ''}}
 
 
@@ -257,6 +258,8 @@ class ProjectReads(unittest.TestCase):
         # Budget probes once after an unheadered throttle; the first subprocess call is the GraphQL response.
         body = json.dumps({'errors': [{'type': 'RATE_LIMITED', 'message': 'API rate limit exceeded'}], 'data': None})
         budget = m.github_api.Budget()
+        budget.configure(Path(tempfile.gettempdir()) / 'test-github-api.json', stop=threading.Event(),
+                         write=lambda *_: None, read=lambda *_: None)
         with patch.object(m.github_api, 'API', budget), \
              patch.object(budget, '_exec', side_effect=[(0, body, ''), (0, '{}', '')]) as execute:
             with self.assertRaises(m.GitHubRateLimited):
@@ -285,15 +288,17 @@ DEFECTS = {
     'repeated cursor': lambda p, pl: _set(pl, 'endCursor', 'SAME') if p <= 2 else pl,
     'repeated node ID with distinct cursor': lambda p, pl: _duplicate_node_id(pl) if p in (1, 2) else pl,
     'malformed node': lambda p, pl: _node_set(pl, 0, 'not-an-object'),
+    'content type mismatch': lambda p, pl: pl['data']['repositoryOwner']['projectV2']['items']['nodes'][0].update(type='PULL_REQUEST') or pl,
+    'unreadable Issue content': lambda p, pl: pl['data']['repositoryOwner']['projectV2']['items']['nodes'][0].update(content=None) or pl,
     'node without id': lambda p, pl: _node_del(pl, 0, 'id'),
     'more nodes than totalCount': lambda p, pl: _put(pl, 'totalCount', 1) if p == 1 else pl,
     'count mismatch at the end': truncated_last_page,
     'missing project': lambda p, pl: {'data': {'repositoryOwner': {'projectV2': None}}, 'rateLimit': {'cost': 1}},
     'partial data with errors': lambda p, pl: dict(pl, errors=[{'message': 'Something failed on one field'}]),
     'Issue missing URL': lambda p, pl: _node_content_set(pl, 0, 'url', None),
-    'malformed non-null content': lambda p, pl: _node_set(pl, 0, {'id': 'PVTI_bad', 'status': None,
+    'malformed non-null content': lambda p, pl: _node_set(pl, 0, {'id': 'PVTI_bad', 'type': 'ISSUE', 'status': None,
         'priority': None, 'content': {'title': 'no typename', 'url': 'https://github.com/org/repo/issues/1'}}),
-    'empty non-null content': lambda p, pl: _node_set(pl, 0, {'id': 'PVTI_bad', 'status': None,
+    'empty non-null content': lambda p, pl: _node_set(pl, 0, {'id': 'PVTI_bad', 'type': 'ISSUE', 'status': None,
         'priority': None, 'content': {}}),
 }
 

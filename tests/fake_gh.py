@@ -428,7 +428,7 @@ def graphql(fields: list[str], state: dict) -> str:
 def _graphql_item(state: dict, row: dict) -> dict:
     issue = issue_by_url(state, row['url'])
     status = row.get('status') or None
-    return {'id': row['id'], 'status': {'name': status} if status else None, 'priority': None,
+    return {'id': row['id'], 'type': 'ISSUE', 'status': {'name': status} if status else None, 'priority': None,
             'content': {'__typename': 'Issue', 'number': issue['number'], 'title': issue['title'],
                         'url': row['url'], 'body': issue.get('body', '')}}
 

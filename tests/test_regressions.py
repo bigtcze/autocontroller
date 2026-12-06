@@ -38,11 +38,11 @@ class Regressions(unittest.TestCase):
         self.w.pdir.mkdir(parents=True)
 
     def test_unset_project_status_is_automatic_backlog(self):
-        item=m.normalize_project_item({'content':{'type':'Issue','url':'https://github.com/own/repo/issues/1'}},'own/repo')
+        item=m.normalize_project_item({'type':'ISSUE','content':{'type':'Issue','url':'https://github.com/own/repo/issues/1'}},'own/repo')
         self.assertEqual(item['status'],'Backlog')
 
     def test_pagination_fail_closed(self):
-        node={'id':'1','status':{'name':'Backlog'},'content':{'__typename':'Issue','title':'ticket','url':'https://github.com/own/repo/issues/1'}}
+        node={'id':'1','type':'ISSUE','status':{'name':'Backlog'},'content':{'__typename':'Issue','title':'ticket','url':'https://github.com/own/repo/issues/1'}}
         conn={'totalCount':2,'pageInfo':{'hasNextPage':False,'endCursor':None},'nodes':[node]}
         page={'data':{'repositoryOwner':{'projectV2':{'items':conn}}}}
         with patch.object(m,'gh_call',return_value=(0,json.dumps(page),'')):

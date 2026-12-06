@@ -1000,7 +1000,7 @@ class FakeGitHub:
     @staticmethod
     def _gql_item(issue: dict, row: dict) -> dict:
         status = row.get('status') or None
-        return {'id': row['item_id'], 'status': {'name': status} if status else None,
+        return {'id': row['item_id'], 'type': 'ISSUE', 'status': {'name': status} if status else None,
                 'priority': None, 'content': {'__typename': 'Issue', 'number': issue['number'],
                                               'title': issue['title'], 'url': issue['html_url'],
                                               'body': issue['body']}}

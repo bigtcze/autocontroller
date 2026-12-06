@@ -299,7 +299,9 @@ class AdmissionWithoutReady(ControllerCase):
             content = {'__typename': typ, 'title': title}
             if url:
                 content['url'] = url
-            return {'id': i, 'status': {'name': status} if status else None, 'priority': None, 'content': content}
+            item_type = {'Issue': 'ISSUE', 'PullRequest': 'PULL_REQUEST', 'DraftIssue': 'DRAFT_ISSUE'}[typ]
+            return {'id': i, 'type': item_type, 'status': {'name': status} if status else None,
+                    'priority': None, 'content': content}
         nodes = [
             node('i1', None, 'Issue', issue_url(10), 'Unset'),
             node('i2', '', 'Issue', issue_url(11), 'Blank'),

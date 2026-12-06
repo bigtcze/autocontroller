@@ -44,6 +44,31 @@ class SettledBase(ActiveSessionBase):
 
 
 class NormalCompletionTests(SettledBase):
+    def test_crash_before_ci_checkpoint_keeps_completed_phase_evidence(self):
+        from unittest.mock import patch
+
+        issue = self.add_backlog('Feature checkpoint crash window')
+        self.selection_then_code(issue, self.finish_pr_code(issue), resume_plans=[{}])
+        self.drive('alpha', 1)
+        save = ew.ctl.ProjectWorker.save_checkpoint
+
+        def fail_ci(worker, checkpoint):
+            if checkpoint.get('phase') == 'ci':
+                raise RuntimeError('simulated crash before CI checkpoint')
+            save(worker, checkpoint)
+
+        with patch.object(ew.ctl.ProjectWorker, 'save_checkpoint', fail_ci):
+            with self.assertRaisesRegex(RuntimeError, 'simulated crash'):
+                self.drive('alpha', 1)
+        checkpoint = self.checkpoint()
+        self.assertEqual(checkpoint.get('agent_completed_phase'), 'code')
+        self.assertEqual(checkpoint.get('phase'), 'code')
+        self.assertFalse(self.pending_marker().exists(), 'the wrapper marker was released before the crash')
+
+        self.drive('alpha', 1)
+        self.assertEqual(len(self.sessions('code')), 1, 'completion evidence avoids a second wrapper run')
+        self.assertEqual(self.checkpoint().get('phase'), 'ci')
+
     def test_clean_code_run_skips_the_recovery_turn_and_merges_after_verified_evidence(self):
         issue = self.add_backlog('Feature S1')
         self.selection_then_code(issue, self.finish_pr_code(issue))
@@ -126,9 +151,20 @@ class ReconciliationFallbackTests(SettledBase):
         self.selection_then_code(issue, self.finish_pr_code(issue, pr=False), resume_plans=[{}])
         self.drive('alpha', 1)  # selection
         throttle = ew.ctl.GitHubRateLimited('core', time.time() + 60, 'primary')
-        with patch.object(ew.ctl.ProjectWorker, 'related_pr', side_effect=throttle):
+        related_pr = ew.ctl.ProjectWorker.related_pr
+        calls = 0
+
+        def throttle_after_wrapper(worker, *args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise throttle
+            return related_pr(worker, *args, **kwargs)
+
+        with patch.object(ew.ctl.ProjectWorker, 'related_pr', throttle_after_wrapper):
             with self.assertRaises(ew.ctl.GitHubRateLimited):
-                self.drive('alpha', 1)  # wrapper settles, evidence lookup throttles
+                self.drive('alpha', 1)  # pre-wrapper lookup succeeds; settled evidence lookup throttles
+        self.assertEqual(calls, 2)
         self.assertEqual(self.checkpoint().get('agent_completed_phase'), 'code')
         self.drive('alpha', 1)  # incomplete evidence clears marker, normal retry is scheduled
         self.assertNotIn('agent_completed_phase', self.checkpoint())
@@ -456,7 +492,8 @@ class EvidenceFaultTests(SettledBase):
                                 side_effect=ew.ctl.ControllerError('GitHub commit read failed'))
         r = self._evidence_fault_pass(patch_target=fault)
         self.assertEqual(r['marker'], 'settled', 'the settled marker is kept')
-        self.assertEqual(r['cp_after'], r['cp_before'], 'the checkpoint is unchanged')
+        self.assertEqual(r['cp_after'].get('agent_completed_phase'), 'code', 'completed wrapper phase is retained')
+        self.assertEqual({k: v for k, v in r['cp_after'].items() if k != 'agent_completed_phase'}, r['cp_before'])
         self.assertEqual(r['new_resumes'], 0, 'no resume or reconciliation turn started in that pass')
         self.assertEqual(r['new_sessions'], 1, 'only the scripted coding session ran; no extra session')
 
@@ -502,7 +539,8 @@ class EvidenceFaultTests(SettledBase):
             return patch.object(ew.ctl.subprocess, 'run', side_effect=fake_run)
         r = self._evidence_fault_pass(patch_target=fault)
         self.assertEqual(r['marker'], 'settled', 'the settled marker is kept')
-        self.assertEqual(r['cp_after'], r['cp_before'], 'the checkpoint is unchanged')
+        self.assertEqual(r['cp_after'].get('agent_completed_phase'), 'code', 'completed wrapper phase is retained')
+        self.assertEqual({k: v for k, v in r['cp_after'].items() if k != 'agent_completed_phase'}, r['cp_before'])
         self.assertEqual(r['new_resumes'], 0, 'no resume or reconciliation turn started in that pass')
         self.assertEqual(r['new_sessions'], 1, 'only the scripted coding session ran; no extra session')
 

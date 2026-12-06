@@ -161,6 +161,7 @@ class Budget:
         self._queue: deque[object] = deque()
         self._in_flight = 0
         self._stop: threading.Event | None = None
+        self._admission = None
         self._path: Path | None = None
         self._write = None
         self._saved_at: float | None = None
@@ -173,9 +174,9 @@ class Budget:
         self.failures: dict[str, int] = {}
         self.counters: dict[str, dict] = {}
 
-    def configure(self, path: Path, *, stop: threading.Event, write, read):
-        """Persist to `path` and restore it. `write`/`read` are the controller's json_atomic/json_read."""
-        self._stop, self._path, self._write = stop, Path(path), write
+    def configure(self, path: Path, *, stop: threading.Event, write, read, admission=None):
+        """Persist state and install stop/drain admission checks."""
+        self._stop, self._admission, self._path, self._write = stop, admission, Path(path), write
         try:
             data = read(self._path, None)
             if not isinstance(data, dict):
@@ -205,25 +206,28 @@ class Budget:
         """(rc, stdout, gh error text). Raises RateLimited before a call or on a throttled response."""
         scope = scope_for(argv)
         try:
+            self._check_admission()
             self._gate(scope)
             with self._slot():
+                self._check_admission()
                 self._gate(scope)
                 rc, out, raw = self._exec(argv, cwd, timeout, env, input)
                 try:
                     blocks, error = parse_debug(raw)
                     graphql_error = ((argv[1:2] == ["api"] and "graphql" in argv[2:] and _graphql_throttle(out))
-                             or _debug_graphql_throttle(raw))
+                                     or _debug_graphql_throttle(raw))
                 finally:
                     # Even parse errors must not leave captured debug/request bodies in a traceback.
                     del raw
-                throttle, probe = self._observe(scope, rc, error, blocks, graphql_error)
+                throttle, probe = self._observe(scope, rc, error, blocks, graphql_error,
+                                                allow_probe=self._reconcilable(argv))
             if throttle:
                 # No captured command output should be retained by the raised exception's traceback.
                 del out, error
                 # Probe only after publishing the conservative cooldown and releasing the original slot.
                 if probe:
                     self._flush()  # a slow probe must not delay restart-safe persistence
-                if probe and self._probe():
+                if probe and self._probe(force=True):
                     with self._cv:
                         obs = self.obs.get(scope) or {}
                         reset = obs.get("reset")
@@ -231,7 +235,13 @@ class Budget:
                             primary = self._cooldown_locked(scope, float(reset) + 1, "primary (probe)")
                             if primary.until > throttle.until:
                                 throttle = primary
+                        for name in (scope, "secondary"):
+                            active = self.cooldowns.get(name)
+                            if active and float(active.get("until", 0)) > throttle.until:
+                                throttle = RateLimited(name, float(active["until"]), str(active.get("reason", "probe")))
                 raise throttle
+            if probe:
+                self._probe()  # telemetry failure never replaces a successful original command
             return rc, out, error
         finally:
             self._flush()
@@ -244,8 +254,7 @@ class Budget:
             self._queue.append(ticket)
             try:
                 while True:
-                    if self._stop is not None and self._stop.is_set():
-                        raise Stopped("controller stopping; GitHub call not started")
+                    self._check_admission()
                     if self._queue[0] is ticket and self._in_flight < MAX_IN_FLIGHT:
                         break
                     self._cv.wait(1)
@@ -275,6 +284,15 @@ class Budget:
         del proc
         return result
 
+    def _draining(self) -> bool:
+        return self._admission is not None and self._admission()
+
+    def _check_admission(self):
+        if self._stop is not None and self._stop.is_set():
+            raise Stopped("controller stopping; GitHub call not started")
+        if self._draining():
+            raise Stopped("controller draining; GitHub call not started")
+
     def _gate(self, scope: str):
         now = self.clock()
         with self._cv:
@@ -298,7 +316,20 @@ class Budget:
                 until, name, reason = max(active, key=lambda item: item[0])
                 raise RateLimited(name, until, reason, dispatched=False)
 
-    def _observe(self, scope: str, rc: int, error: str, blocks: list[dict], graphql_error: bool):
+    @staticmethod
+    def _reconcilable(argv: list[str]) -> bool:
+        """Only probe successful API operations, never interactive/auth commands."""
+        if len(argv) < 3 or argv[0] != "gh":
+            return False
+        if argv[1] == "api":
+            endpoints = [arg.lstrip("/") for arg in argv[2:] if not arg.startswith("-")]
+            return bool(endpoints) and endpoints[0] not in {"user", "app", "installation"}
+        if argv[1] == "release":
+            return len(argv) > 2 and argv[2] in {"create", "delete", "edit", "upload", "view"}
+        return argv[1] in {"project", "pr", "issue", "label"}
+
+    def _observe(self, scope: str, rc: int, error: str, blocks: list[dict], graphql_error: bool,
+                 *, count_cli: bool = True, allow_probe: bool = False, count_no_headers: bool = True):
         """Publish observations and any cooldown under the slot; return (throttle, probe needed)."""
         now = self.clock()
         headered = [b for b in blocks if "remaining" in b]
@@ -314,9 +345,10 @@ class Budget:
             or (200 in statuses and empty_quota))
         evidence = graphql_error or worded or status_evidence or canonical_http
         with self._cv:
-            self._count("cli")
+            if count_cli:
+                self._count("cli")
             self._count("http", sum(1 for b in blocks if "status" in b))
-            if not headered:
+            if not headered and count_no_headers:
                 self._count("no_headers")
             for b in headered:
                 self._record_observation(b.get("resource") or scope, b, now)
@@ -325,6 +357,9 @@ class Budget:
                     self.failures.pop(scope, None)
                     self.failures.pop("secondary", None)
                 self._save()
+                if (allow_probe and self._path is not None and not headered and rc == 0
+                        and self._should_probe()):
+                    return None, True
                 return None, False
             deadlines = []
             for b in headered:
@@ -338,38 +373,42 @@ class Budget:
                 deadlines.append(self._secondary_locked(now))
             return max(deadlines, key=lambda exc: exc.until), not headered and not retry
 
-    def _probe(self) -> bool:
-        """`gh api rate_limit`: at most one per PROBE_INTERVAL for the whole process. True when it answered."""
+    def _should_probe(self, *, force: bool = False) -> bool:
+        now = self.clock()
+        if now - self._last_probe < PROBE_INTERVAL:
+            return False
+        return force or not any(float(entry.get("until", 0)) > now
+                                for entry in self.cooldowns.values())
+
+    def _probe(self, *, force: bool = False) -> bool:
+        """`gh api rate_limit` under a GitHub slot; true when quota facts were reconciled."""
         now = self.clock()
         with self._cv:
-            if now - self._last_probe < PROBE_INTERVAL:
+            if not self._should_probe(force=force):
                 return False
             self._last_probe = now
-            self._count("cli")
         try:
             with self._slot():
+                self._check_admission()
+                self._count_probe_cli()
                 rc, out, raw = self._exec(["gh", "api", "rate_limit"], None, 60, None)
-            blocks, _error = parse_debug(raw)
-            del raw
-            data = json.loads(out) if rc == 0 else {}
-            del out
-        except (CommandError, ValueError):
+                blocks, error = parse_debug(raw)
+                del raw
+                throttle, _ = self._observe("core", rc, error, blocks, False, count_cli=False,
+                                            count_no_headers=False)
+                data = json.loads(out) if rc == 0 else {}
+                del out
+                resources = data.get("resources") if isinstance(data, dict) else None
+                with self._cv:
+                    if isinstance(resources, dict):
+                        for name in SCOPES:
+                            entry = resources.get(name)
+                            if isinstance(entry, dict) and isinstance(entry.get("remaining"), int):
+                                self._record_observation(name, entry, self.clock())
+                    self._save(force=True)
+            return isinstance(resources, dict) or throttle is not None
+        except (CommandError, ValueError, Stopped):
             return False
-        resources = data.get("resources") if isinstance(data, dict) else None
-        with self._cv:
-            self._count("http", sum(1 for block in blocks if "status" in block))
-            if not any("remaining" in block for block in blocks):
-                self._count("no_headers")
-            for block in blocks:
-                if "remaining" in block:
-                    self._record_observation(block.get("resource") or "core", block, now)
-            if isinstance(resources, dict):
-                for name in SCOPES:
-                    entry = resources.get(name)
-                    if isinstance(entry, dict) and isinstance(entry.get("remaining"), int):
-                        self._record_observation(name, entry, now)
-            self._save(force=True)
-        return isinstance(resources, dict)
 
     def _record_observation(self, name: str, entry: dict, observed_at: float):
         """Keep the newest window, never erasing known exhaustion within an active window."""
@@ -403,6 +442,10 @@ class Budget:
         self.cooldowns[name] = {"until": until, "reason": reason}
         self._save(force=True)
         return RateLimited(name, until, reason)
+
+    def _count_probe_cli(self):
+        with self._cv:
+            self._count("cli")
 
     def _count(self, field: str, n: int = 1):  # caller holds _cv
         hour = int(self.clock() // HOUR)
