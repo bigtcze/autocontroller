@@ -319,8 +319,7 @@ class Budget:
             if not headered:
                 self._count("no_headers")
             for b in headered:
-                self.obs[b.get("resource") or scope] = {"limit": b.get("limit"), "remaining": b["remaining"],
-                                                        "reset": b.get("reset"), "observed_at": now}
+                self._record_observation(b.get("resource") or scope, b, now)
             if not evidence:
                 if rc == 0:
                     self.failures.pop(scope, None)
@@ -363,17 +362,32 @@ class Budget:
                 self._count("no_headers")
             for block in blocks:
                 if "remaining" in block:
-                    name = block.get("resource") or "core"
-                    self.obs[name] = {"limit": block.get("limit"), "remaining": block["remaining"],
-                                      "reset": block.get("reset"), "observed_at": now}
+                    self._record_observation(block.get("resource") or "core", block, now)
             if isinstance(resources, dict):
                 for name in SCOPES:
                     entry = resources.get(name)
                     if isinstance(entry, dict) and isinstance(entry.get("remaining"), int):
-                        self.obs[name] = {"limit": entry.get("limit"), "remaining": entry["remaining"],
-                                          "reset": entry.get("reset"), "observed_at": now}
+                        self._record_observation(name, entry, now)
             self._save(force=True)
         return isinstance(resources, dict)
+
+    def _record_observation(self, name: str, entry: dict, observed_at: float):
+        """Keep the newest window, never erasing known exhaustion within an active window."""
+        reset = entry.get("reset")
+        previous = self.obs.get(name)
+        prev_reset = previous.get("reset") if isinstance(previous, dict) else None
+        prev_zero_active = (isinstance(previous, dict) and previous.get("remaining") == 0
+                            and isinstance(prev_reset, (int, float)) and prev_reset > observed_at)
+        if isinstance(prev_reset, (int, float)):
+            if isinstance(reset, (int, float)) and reset < prev_reset:
+                return
+            if prev_zero_active and (not isinstance(reset, (int, float))
+                                     or reset == prev_reset and entry["remaining"] > 0):
+                return
+        self.obs[name] = {"limit": entry.get("limit"), "remaining": entry["remaining"],
+                          "reset": reset, "observed_at": observed_at}
+        if entry["remaining"] == 0:
+            self._save(force=True)
 
     def _secondary_locked(self, now: float) -> RateLimited:
         n = min(SECONDARY_FAILURE_CAP, self.failures.get("secondary", 0) + 1)

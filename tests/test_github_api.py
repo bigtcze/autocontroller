@@ -533,6 +533,57 @@ class BudgetTests(unittest.TestCase):
         bucket = budget.counters["app"][str(int(self.clock.t // 3600))]
         self.assertEqual((bucket["cli"], bucket["http"]), (1, 3))
 
+    def test_late_call_response_cannot_replace_zero_or_newer_window(self):
+        clock = Clock()
+        first_started, release_first = threading.Event(), threading.Event()
+        old = http(200, remaining=40, reset=1100)
+        zero = http(200, remaining=0, reset=1100)
+        older = http(200, remaining=500, reset=1090)
+
+        def reply(argv):
+            if argv[-1] == "late":
+                first_started.set()
+                release_first.wait(5)
+                return 0, old, ""
+            if argv[-1] == "zero":
+                return 0, zero, ""
+            return 0, older, ""
+
+        budget, runner = self.budget(reply, clock=clock)
+        late = threading.Thread(target=lambda: budget.run(["gh", "api", "repos/x", "late"]))
+        late.start()
+        self.assertTrue(first_started.wait(3))
+        clock.t += 1
+        budget.run(["gh", "api", "repos/x", "zero"])
+        clock.t += 1
+        release_first.set()
+        late.join(5)
+        self.assertFalse(late.is_alive())
+        clock.t = 1102
+        with budget._cv:
+            budget.cooldowns.clear()  # allow the deliberately out-of-order probe call through the gate
+        budget.run(["gh", "api", "repos/x", "older"])
+        self.assertEqual((budget.obs["core"]["remaining"], budget.obs["core"]["reset"]), (0, 1100))
+        self.assertEqual(len(runner.calls), 3)
+
+    def test_successful_zero_quota_is_persisted_before_restart(self):
+        path = self.tmp / gapi.STATE_FILE
+        budget, _ = self.budget(lambda argv: (0, http(200, remaining=20 if argv[-1] == "positive" else 0,
+                                                    reset=1200), ""))
+        budget.configure(path, stop=threading.Event(), write=_write, read=_read)
+        budget.run(["gh", "api", "repos/x", "positive"])
+        self.clock.t += 10  # before telemetry persistence interval expires
+        budget.run(["gh", "api", "repos/x", "zero"])
+        restarted, runner = self.budget(fixed(0, OK), clock=self.clock)
+        restarted.configure(path, stop=threading.Event(), write=_write, read=_read)
+        with self.assertRaises(gapi.RateLimited) as caught:
+            restarted.run(["gh", "api", "repos/x"])
+        self.assertFalse(caught.exception.dispatched)
+        self.assertEqual(runner.calls, [], "restart honors the persisted zero quota")
+        self.clock.t = 1201
+        restarted.run(["gh", "api", "repos/x"])
+        self.assertEqual(len(runner.calls), 1, "dispatch resumes only after reset")
+
     def test_probe_runs_at_most_once_per_interval(self):
         probe = json.dumps({"resources": {"core": {"limit": 5000, "remaining": 10, "reset": 2000}}})
         budget, runner = self.budget(fixed(0, "", probe))

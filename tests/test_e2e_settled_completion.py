@@ -8,6 +8,7 @@ Simulated only: the fake OpenCode store and its message/time fields (tests/e2e_o
 OpenCode V2 completion semantics are not verified here (not verified live).
 """
 import json
+import time
 
 import e2e_world as ew
 from test_e2e_active_sessions import ActiveSessionBase, WRAPPER_RC_BLOCKED, pr_action
@@ -117,6 +118,24 @@ class ReconciliationFallbackTests(SettledBase):
         self.drive('alpha', 2)
         root = self.sessions('code')[0]['session_id']
         self.assertEqual(len(self.resumes_into(root)), 1)
+
+    def test_incomplete_evidence_retry_clears_completion_marker_before_reconciliation(self):
+        from unittest.mock import patch
+
+        issue = self.add_backlog('Feature retry incomplete evidence')
+        self.selection_then_code(issue, self.finish_pr_code(issue, pr=False), resume_plans=[{}])
+        self.drive('alpha', 1)  # selection
+        throttle = ew.ctl.GitHubRateLimited('core', time.time() + 60, 'primary')
+        with patch.object(ew.ctl.ProjectWorker, 'related_pr', side_effect=throttle):
+            with self.assertRaises(ew.ctl.GitHubRateLimited):
+                self.drive('alpha', 1)  # wrapper settles, evidence lookup throttles
+        self.assertEqual(self.checkpoint().get('agent_completed_phase'), 'code')
+        self.drive('alpha', 1)  # incomplete evidence clears marker, normal retry is scheduled
+        self.assertNotIn('agent_completed_phase', self.checkpoint())
+        self.drive('alpha', 1)  # same-root reconciliation, not evidence-only retry forever
+        code = self.sessions('code')
+        self.assertEqual(len(code), 1)
+        self.assertEqual(len(self.resumes_into(code[0]['session_id'])), 1)
 
     def test_code_run_without_pr_keeps_the_marker_and_resumes_the_same_root_once(self):
         issue = self.add_backlog('Feature R5')
@@ -284,6 +303,32 @@ class RepairFastPathTests(SettledBase):
         cp = self.checkpoint()
         self.assertEqual((cp['phase'], cp['pr_number'], cp['repairing']), ('ci', repair_pr['number'], True))
 
+    def test_throttled_repair_evidence_resumes_without_a_second_wrapper(self):
+        from unittest.mock import patch
+
+        original = self.gh.add_pr(R, title='Bump dep', body='', head_sha=SHA_ISSUE, head_ref='renovate/dep',
+                                  user={'login': 'renovate[bot]', 'type': 'Bot', 'id': 1}, draft=False)
+        self.gh.set_pr_merged(R, original)
+        self.seed_repair_checkpoint(original)
+        repair_sha = 'a4' * 20
+        self.world.script('alpha', [{'actions': [{'gh': ['gh', 'pr', 'create', '--repo', R, '--title', 'Repair main',
+                                                       '--body', f'Autocontroller-Repair-For: #{original}',
+                                                       '--head-sha', repair_sha]}],
+                                    'root_final': {'outcome': 'succeeded', 'finish': 'stop'},
+                                    'descendants': [ORACLE_APPROVE], 'output': 'repair opened'}])
+        throttle = ew.ctl.GitHubRateLimited('core', time.time() + 60, 'primary')
+        with patch.object(ew.ctl, 'repair_pr', side_effect=throttle):
+            with self.assertRaises(ew.ctl.GitHubRateLimited):
+                self.drive('alpha', 1)
+        cp = self.checkpoint()
+        self.assertEqual(cp.get('agent_completed_phase'), 'repair')
+        self.assertNotIn('agent_completed_tail', cp, 'arbitrary wrapper output is not persisted')
+        sessions = len(self.sessions())
+        self.drive('alpha', 1)
+        self.assertEqual(len(self.sessions()), sessions, 'repair evidence retry does not relaunch the wrapper')
+        self.assertFalse(self.pending_marker().exists(), 'settled repair marker is released after evidence')
+        self.assertEqual(self.checkpoint()['phase'], 'ci')
+
     def test_repair_objective_blocker_without_a_repair_pr_is_released_and_recorded(self):
         original = self.gh.add_pr(R, title='Bump dep', body='', head_sha=SHA_ISSUE, head_ref='renovate/dep',
                                   user={'login': 'renovate[bot]', 'type': 'Bot', 'id': 1}, draft=False)
@@ -414,6 +459,31 @@ class EvidenceFaultTests(SettledBase):
         self.assertEqual(r['cp_after'], r['cp_before'], 'the checkpoint is unchanged')
         self.assertEqual(r['new_resumes'], 0, 'no resume or reconciliation turn started in that pass')
         self.assertEqual(r['new_sessions'], 1, 'only the scripted coding session ran; no extra session')
+
+    def test_throttled_evidence_read_resumes_without_relaunching_completed_wrapper(self):
+        from unittest.mock import patch
+
+        issue = self.add_backlog('Feature EF retry')
+        self.selection_then_code(issue, self.finish_pr_code(issue), resume_plans=[{}])
+        self.drive('alpha', 1)
+        sessions_before = len(self.sessions())
+        resumes_before = len([r for r in self.log_rows() if r.get('kind') == 'resume'])
+        throttle = ew.ctl.GitHubRateLimited('core', time.time() + 60, 'primary')
+        with patch.object(ew.ctl.ProjectWorker, 'review_evidence', side_effect=throttle):
+            with self.assertRaises(ew.ctl.GitHubRateLimited):
+                self.drive('alpha', 1)
+        self.assertEqual(len(self.sessions()), sessions_before + 1, 'one wrapper run completed')
+        checkpoint = self.checkpoint()
+        self.assertEqual(checkpoint.get('agent_completed_phase'), 'code')
+        self.assertEqual(self.marker_doc().get('status'), 'settled')
+        self.pending_marker().unlink()  # crash window after release, before checkpoint flush
+
+        self.drive('alpha', 1)
+        self.assertEqual(len(self.sessions()), sessions_before + 1, 'resumption must not start another wrapper')
+        self.assertEqual(len([r for r in self.log_rows() if r.get('kind') == 'resume']),
+                         resumes_before, 'no paid recovery turn is needed')
+        self.assertEqual(self.checkpoint()['phase'], 'ci', 'evidence reconciles on resumption')
+        self.assertFalse(self.pending_marker().exists(), 'the reconciled settled marker is released')
 
     def test_oracle_review_listing_failure_keeps_the_settled_marker_and_no_resume(self):
         # End to end: the `--oracle-reviews` subprocess fails (the OpenCode listing seam), with the real `_cycle`

@@ -290,6 +290,11 @@ DEFECTS = {
     'count mismatch at the end': truncated_last_page,
     'missing project': lambda p, pl: {'data': {'repositoryOwner': {'projectV2': None}}, 'rateLimit': {'cost': 1}},
     'partial data with errors': lambda p, pl: dict(pl, errors=[{'message': 'Something failed on one field'}]),
+    'Issue missing URL': lambda p, pl: _node_content_set(pl, 0, 'url', None),
+    'malformed non-null content': lambda p, pl: _node_set(pl, 0, {'id': 'PVTI_bad', 'status': None,
+        'priority': None, 'content': {'title': 'no typename', 'url': 'https://github.com/org/repo/issues/1'}}),
+    'empty non-null content': lambda p, pl: _node_set(pl, 0, {'id': 'PVTI_bad', 'status': None,
+        'priority': None, 'content': {}}),
 }
 
 
@@ -314,6 +319,11 @@ def _node_set(pl, index, value):
 
 def _node_del(pl, index, key):
     del _conn(pl)['nodes'][index][key]
+    return pl
+
+
+def _node_content_set(pl, index, key, value):
+    _conn(pl)['nodes'][index]['content'][key] = value
     return pl
 
 
