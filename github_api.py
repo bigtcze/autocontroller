@@ -108,41 +108,41 @@ def _debug_graphql_throttle(stderr: str) -> bool:
 
 
 def parse_debug(stderr: str) -> tuple[list[dict], str]:
-    """Extract response headers and CLI error text, excluding all response bodies."""
+    """Extract response headers and CLI error text, excluding HTTP request and response bodies."""
     lines = stderr.splitlines()
     blocks: list[dict] = []
     cur = None
+    in_trace = False
     in_headers = False
-    in_response = False
     errors: list[str] = []
     for line in lines:
         if line.startswith("* Request to "):
             cur = {}
             blocks.append(cur)
-            in_headers, in_response = False, False
+            in_trace, in_headers = True, False
         elif line.startswith("* Request took"):
-            in_headers, in_response = False, False
-        elif line.startswith("< HTTP/"):
-            in_headers, in_response = True, True
-            match = re.match(r"< HTTP/\S+ (\d{3})", line)
-            if cur is not None and match:
-                cur["status"] = int(match[1])
-        elif in_headers and cur is not None and line.startswith("< ") and line != "<":
-            name, _, value = line[2:].partition(":")
-            name, value = name.strip().lower(), value.strip()
-            if name == "x-ratelimit-resource":
-                cur["resource"] = value.lower()
-            elif name in ("x-ratelimit-limit", "x-ratelimit-remaining", "x-ratelimit-reset", "retry-after"):
-                if value.isdigit():
-                    key = {"x-ratelimit-limit": "limit", "x-ratelimit-remaining": "remaining",
-                           "x-ratelimit-reset": "reset", "retry-after": "retry_after"}[name]
-                    cur[key] = int(value)
-        elif in_headers and line == "<":
-            in_headers = False
-        elif line.startswith("gh:"):
-            # Preserve gh's sanitized CLI error even if debug output was truncated before its end marker.
-            errors.append(line)
-        elif in_response or line.startswith(DEBUG_PREFIXES):
+            in_trace, in_headers = False, False
+        elif in_trace:
+            if line.startswith("< HTTP/"):
+                in_headers = True
+                match = re.match(r"< HTTP/\S+ (\d{3})", line)
+                if cur is not None and match:
+                    cur["status"] = int(match[1])
+            elif in_headers and cur is not None and line.startswith("< ") and line != "<":
+                name, _, value = line[2:].partition(":")
+                name, value = name.strip().lower(), value.strip()
+                if name == "x-ratelimit-resource":
+                    cur["resource"] = value.lower()
+                elif name in ("x-ratelimit-limit", "x-ratelimit-remaining", "x-ratelimit-reset", "retry-after"):
+                    if value.isdigit():
+                        key = {"x-ratelimit-limit": "limit", "x-ratelimit-remaining": "remaining",
+                               "x-ratelimit-reset": "reset", "retry-after": "retry_after"}[name]
+                        cur[key] = int(value)
+            elif in_headers and line == "<":
+                in_headers = False
+            else:
+                in_headers = False
+        elif line.startswith(DEBUG_PREFIXES):
             continue
         elif line.strip():
             errors.append(line)

@@ -426,14 +426,40 @@ class BudgetTests(unittest.TestCase):
             budget.run(["gh", "api", "repos/x"])
         self.assertEqual(caught.exception.scope, "secondary")
 
-    def test_headerless_429_response_wording_survives_without_request_end_marker(self):
+    def test_write_trace_bodies_cannot_create_throttle_or_leak_data(self):
+        marker = "PRIVATE-PATCH-MARKER"
+        request = json.dumps({"body": f"secondary rate limit {marker}"}, indent=2)
+        response = f"{{\"message\":\"gh: API rate limit exceeded {marker}\"}}\n"
+        after_headers = "gh: API rate limit exceeded inside response\n"
+        external_error = "gh: Resource not accessible by integration (HTTP 403)"
+        trace = ("* Request to https://api.github.com/repos/example-owner/app/issues/1\n"
+                 + request + "\n"
+                 + "< HTTP/2.0 403 Forbidden\n< X-Ratelimit-Remaining: 4000\n"
+                 + "< X-Ratelimit-Resource: core\n"
+                 + response + after_headers + "* Request took 3ms\n")
+        path = self.tmp / gapi.STATE_FILE
+        for label, debug in (("request body only", trace.replace(response + after_headers, "")),
+                             ("response mimic", trace)):
+            with self.subTest(label=label):
+                budget, _runner = self.budget(fixed(1, debug + external_error + "\n"))
+                budget.configure(path, stop=threading.Event(), write=_write, read=_read)
+                rc, _out, error = budget.run(
+                    ["gh", "api", "--method", "PATCH", "repos/example-owner/app/issues/1"])
+                self.assertEqual(rc, 1)
+                self.assertEqual(error, external_error)
+                self.assertEqual(budget.cooldowns, {})
+                persisted = path.read_text()
+                self.assertNotIn(marker, persisted)
+                self.assertNotIn("secondary rate limit", persisted)
+
+    def test_headerless_429_metadata_survives_but_body_does_not(self):
         debug = ("* Request to https://api.github.com/repos/example-owner/app\n"
                  "< HTTP/2.0 429 Too Many Requests\n< Retry-After: 120\n"
                  "gh: API rate limit already exceeded\n")
         blocks, error = gapi.parse_debug(debug)
         self.assertEqual(blocks[0]["status"], 429)
         self.assertEqual(blocks[0]["retry_after"], 120)
-        self.assertEqual(error, "gh: API rate limit already exceeded")
+        self.assertEqual(error, "")
         budget, _ = self.budget(fixed(1, debug))
         with self.assertRaises(gapi.RateLimited) as caught:
             budget.run(["gh", "api", "repos/x"])
