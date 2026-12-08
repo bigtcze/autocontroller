@@ -184,6 +184,24 @@ class RealWrapperNativeQuotaTests(RealWrapperBase):
         self.assertEqual(resumes[-1]['session_id'], self.sessions('code')[0]['session_id'])
         self.assertEqual(self.gh.project_status('example-owner/1', issue), 'In Progress')
 
+    def test_non_default_native_variant_is_sticky_and_default_probe_cannot_recover(self):
+        issue = self._select_and_trip_quota(terminal_model={"providerID": "fixture-provider",
+                                                           "id": "fixture-model", "variant": "high"})
+        worker = self.world.worker('alpha')
+        self.assertTrue(worker.quota_blocked())
+        state = json.loads((self.world.state / 'ai-cooldown.json').read_text())
+        source = state['sources']['project:alpha']
+        self.assertTrue(source['unverified_routes'])
+        self.assertIn('ses_', source['unverified_routes'][0])
+        probe = self.Probe(('fixture-provider', 'fixture-model'), 'turn-default', terminal=True)
+        self.assertEqual(worker.quota.tick(probe), 'unverified route blocked')
+        self.assertEqual(probe.submits, [], 'an unverified variant cannot be cleared by a default probe')
+        restarted = self.world.worker('alpha')
+        self.assertTrue(restarted.quota_blocked())
+        self.assertEqual(restarted.quota.tick(probe), 'unverified route blocked')
+        self.assertFalse([row for row in self.rows('resume') if row['phase'] == 'code'])
+        self.assertEqual(self.gh.project_status('example-owner/1', issue), 'In Progress')
+
     def test_model_less_native_quota_probe_resolves_then_real_wrapper_recovers_once(self):
         issue = self._select_and_trip_quota(terminal_model={})
         worker = self.world.worker('alpha')
@@ -382,6 +400,16 @@ class PreAdmissionEvidenceRereadTests(RealWrapperBase):
         observed = {'ses_a/msg_1': None}
         self.assertFalse(mod._quota_evidence_unchanged(observed, [self._row('ses_a', 'msg_1', 'p', 'm')]))
         self.assertTrue(mod._quota_evidence_unchanged(observed, [self._row('ses_a', 'msg_1')]))
+
+    def test_late_native_model_or_variant_change_fails_closed(self):
+        mod = self._wrapper()
+        observed = {'ses_a/msg_1': {'model': ('p', 'm'), 'unverified_route': False}}
+        self.assertFalse(mod._quota_evidence_unchanged(
+            observed, [{**self._row('ses_a', 'msg_1', 'p', 'm'), 'variant': 'high'}]))
+        self.assertFalse(mod._quota_evidence_unchanged(
+            observed, [{**self._row('ses_a', 'msg_1', 'p', 'm'), 'variant': 17}]))
+        self.assertFalse(mod._quota_evidence_unchanged(
+            observed, [{**self._row('ses_a', 'msg_1', 'p', 'other')}]))
 
     def test_gate_attributed_identity_with_model_less_native_rows_is_still_unchanged(self):
         mod = self._wrapper()

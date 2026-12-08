@@ -76,28 +76,75 @@ class QuotaTests(unittest.TestCase):
         self.adapter = Adapter()
         self.model = ("provider", "model-a")
 
-    def test_fresh_submit_intent_captures_latest_model_generation(self):
-        self.coordinator.report_failures("project:one", [{"model": self.model, "terminal_id": "idle-1"}])
+    def test_preflight_generation_change_retries_without_post_then_checks_new_scope(self):
+        self.coordinator.report_failures("project:alpha", [{"model": self.model, "terminal_id": "idle-1"}])
         coordinator = self.coordinator
+
         class ReportingAdapter(Adapter):
             reported = False
+            scopes = []
+
+            def ensure_session(inner, model, session_id):
+                # Capture the route scope actually read by the adapter before preflight runs.
+                inner.scopes.append(coordinator.evidence_sources(model))
+
             def preflight(inner, model, session_id, turn_id):
+                # New beta evidence arrives after route reads but before intent persistence.
                 if not inner.reported:
                     inner.reported = True
-                    coordinator.report_failures("project:two", [
+                    coordinator.report_failures("project:beta", [
                         {"model": model, "terminal_id": "idle-2"}])
+
         adapter = ReportingAdapter()
-        self.assertEqual(self.coordinator.tick(adapter), "submitted")
+        self.assertEqual(self.coordinator.tick(adapter), "retry-ready")
+        self.assertEqual(adapter.submissions, [], "unchecked generation must not be posted")
         state = self.store.read(self.path)
         key = json.dumps(list(self.model), separators=(",", ":"))
         self.assertEqual(state["models"][key]["generation"], 2)
-        self.assertEqual(state["probe"]["generation"], 2,
-                         "the fresh intent captures the latest model generation")
+        self.assertEqual(state["probe"]["generation"], 1,
+                         "fresh generation is not adopted by the stale preflight")
+        self.assertEqual(state["probe"]["turn_id"], "msg_2",
+                         "retry preserves the deterministic turn")
+        self.assertEqual(adapter.scopes, [["project:alpha"]],
+                         "the first preflight sees only the scope it actually read")
+
+        self.assertEqual(self.coordinator.tick(adapter), "submitted")
+        self.assertEqual(adapter.scopes[-1], ["project:alpha", "project:beta"])
         sub = adapter.submissions[-1]
         adapter.finish(sub, "succeeded", response_provider=self.model[0],
                        response_model=self.model[1], response_turn_id=sub[2])
         self.assertEqual(self.coordinator.tick(adapter), "cleared")
         self.assertFalse(self.coordinator.blocked())
+
+    def test_unmatchable_pending_source_uses_unknown_scope_and_cannot_clear_stale_probe(self):
+        self.coordinator.report_failures("project:alpha", [{"model": self.model, "terminal_id": "idle-1"}])
+        coordinator = self.coordinator
+
+        class ReportingAdapter(Adapter):
+            reported = False
+
+            def ensure_session(inner, model, session_id):
+                if not inner.reported:
+                    inner.reported = True
+                    coordinator.report_failures("unknown-slot", [
+                        {"model": model, "terminal_id": "idle-unknown"}])
+
+        class FailUnknownScopeAdapter(ReportingAdapter):
+            def preflight(inner, model, session_id, turn_id):
+                scope = coordinator.evidence_sources(model)
+                if scope is None or "__unknown_scope__" in scope:
+                    raise RuntimeError("unknown pending route scope")
+
+        adapter = FailUnknownScopeAdapter()
+        self.assertEqual(self.coordinator.tick(adapter), "uncertain")
+        self.assertEqual(adapter.submissions, [])
+        scope = self.coordinator.evidence_sources(self.model)
+        self.assertEqual(scope, ["project:alpha", "__unknown_scope__"],
+                         "unknown marker must retain known pending project obligations")
+        self.now[0] += 60
+        self.assertEqual(self.coordinator.tick(adapter), "uncertain")
+        self.assertEqual(adapter.submissions, [], "unknown route scope is not submitted")
+        self.assertTrue(self.coordinator.blocked(), "an unmatchable source cannot be cleared")
 
     def test_submit_restart_adopts_persisted_session_and_turn(self):
         self.coordinator.report_failures("project:one", [{"model": self.model, "terminal_id": "idle-1"}])
@@ -338,6 +385,8 @@ class QuotaTests(unittest.TestCase):
                                  turn_id_factory=self.turn_id, legacy_model_resolver=resolver)
         self.assertEqual(coord.tick(self.adapter), "submitted")
         self.assertEqual(seen, [True])
+        self.assertIsNone(coord.evidence_sources(self.model),
+                          "legacy fallback has unknown scope and uses the all-enabled fallback")
         self.assertEqual(self.adapter.submissions[-1][0], self.model)
         self.assertTrue(coord.blocked())
         self.assertFalse(self._admission())
@@ -424,6 +473,85 @@ class QuotaTests(unittest.TestCase):
         self.assertEqual(self.adapter.submissions, [], "no probe for the development model")
         self.assertEqual(self.adapter.ensure_calls, [])
 
+    def test_project_observation_and_resolver_record_pending_source_scope(self):
+        self.coordinator.report_project_observation("project:observe", "ses_root", [], ["idle"])
+        coord = QuotaCoordinator(self.path, self.lock, self.store.read, self.store.write,
+                                 clock=lambda: self.now[0], session_id_factory=self.session_id,
+                                 turn_id_factory=self.turn_id, legacy_model_resolver=lambda: self.model)
+        self.assertEqual(coord.tick(self.adapter), "submitted")
+        self.assertEqual(coord.evidence_sources(self.model), ["project:observe"])
+
+        release = ("decision-provider", "model-b")
+        release_path = self.path.parent / "release-quota.json"
+        release_coord = QuotaCoordinator(release_path, self.lock, self.store.read, self.store.write,
+                                         clock=lambda: self.now[0], session_id_factory=self.session_id,
+                                         turn_id_factory=self.turn_id,
+                                         release_model_resolver=lambda: release)
+        release_coord.report_unresolved("release-decision:alpha", "ses_1", ["ses_1"])
+        release_adapter = Adapter()
+        self.assertEqual(release_coord.tick(release_adapter), "submitted")
+        self.assertEqual(release_coord.evidence_sources(release), [])
+
+    def test_unverified_variant_cannot_be_attributed_by_paid_or_release_resolver(self):
+        identity = "ses_variant/msg_rate_limit"
+        self.coordinator.report_project_observation(
+            "project:alpha", "ses_variant", [], [], unverified_routes=[identity])
+        resolver = QuotaCoordinator(self.path, threading.Lock(), self.store.read, self.store.write,
+                                   clock=lambda: self.now[0], session_id_factory=self.session_id,
+                                   turn_id_factory=self.turn_id,
+                                   legacy_model_resolver=lambda: self.model,
+                                   release_model_resolver=lambda: self.model)
+        resolver._resolve_legacy()
+        state = self.store.read(self.path)
+        self.assertIn(identity, state["sources"]["project:alpha"]["unverified_routes"])
+        self.assertIn(identity, state["unresolved"]["project:alpha"])
+        self.assertTrue(resolver.blocked())
+
+    def test_unverified_scope_marker_retains_legacy_known_project_slots(self):
+        self.coordinator.report_failures("project:disabled", [{"model": self.model, "terminal_id": "idle-known"}])
+        key = json.dumps(list(self.model), separators=(",", ":"))
+        state = self.store.read(self.path)
+        state["models"][key].pop("pending_sources")
+        self.store.write(self.path, state)
+        # A later known source bump on a pre-feature pending record marks old scope unknown.
+        self.coordinator.report_failures("project:beta", [{"model": self.model, "terminal_id": "idle-beta"}])
+        self.assertEqual(self.coordinator.evidence_sources(self.model),
+                         ["project:beta", "__unknown_scope__"])
+        self.assertNotEqual(self.coordinator.evidence_sources(self.model), ["project:beta"],
+                            "the historical alpha obligation must not be silently forgotten")
+
+    def test_mixed_unknown_and_known_pending_scope_preserves_known_slot(self):
+        self.coordinator.report_failures("project:disabled", [{"model": self.model, "terminal_id": "idle-known"}])
+        self.coordinator.report_failures("unrecognized-slot", [{"model": self.model, "terminal_id": "idle-unknown"}])
+        self.assertEqual(self.coordinator.evidence_sources(self.model),
+                         ["project:disabled", "__unknown_scope__"])
+        class RouteAdapter(Adapter):
+            def ensure_session(inner, model, session_id):
+                pass
+            def preflight(inner, model, session_id, turn_id):
+                roots = {"project:enabled": Path("/enabled")}
+                scope = self.coordinator.evidence_sources(model)
+                slots = [slot for slot in scope if slot != "__unknown_scope__"]
+                if any(slot not in roots for slot in slots):
+                    raise RuntimeError("Provider route scope is unavailable")
+        self.assertEqual(self.coordinator.tick(RouteAdapter()), "uncertain")
+        self.assertTrue(self.coordinator.blocked())
+
+    def test_unverified_variant_obligation_survives_default_generation_probe_and_restart(self):
+        identity = "ses_variant/msg_rate_limit"
+        self.coordinator.report_project_observation(
+            "project:alpha", "ses_variant", [], [], unverified_routes=[identity])
+        self.assertTrue(self.coordinator.blocked())
+        restarted = QuotaCoordinator(self.path, threading.Lock(), self.store.read, self.store.write,
+                                     clock=lambda: self.now[0], session_id_factory=self.session_id,
+                                     turn_id_factory=self.turn_id,
+                                     legacy_model_resolver=lambda: self.model)
+        self.assertEqual(restarted.tick(self.adapter), "unverified route blocked")
+        self.assertTrue(restarted.blocked(), "default-model fallback cannot attribute variant evidence")
+        self.assertFalse(self._admission())
+        restarted.report_project_observation("project:alpha", "ses_variant", [], [])
+        self.assertTrue(restarted.blocked(), "later omission cannot erase sticky variant evidence")
+
     def test_release_resolver_model_B_is_probed_and_paid_model_A_never_is(self):
         # Paid/development model A (self.model) must never be probed for a release identity;
         # the release resolver's own decision model B is the only one that may clear it.
@@ -461,6 +589,64 @@ class QuotaTests(unittest.TestCase):
         self.coordinator.report_failures("project:alpha", [{"model": other, "terminal_id": "idle-a"}])
         self.assertEqual(self.coordinator.evidence_sources(self.model), ["project:beta"])
         self.assertEqual(self.coordinator.evidence_sources(other), ["project:alpha"])
+
+    def test_historical_cleared_project_does_not_pollute_later_pending_scope_after_reload(self):
+        self.coordinator.report_failures("project:alpha", [{"model": self.model, "terminal_id": "idle-alpha"}])
+        self.assertEqual(self.coordinator.tick(self.adapter), "submitted")
+        first = self.adapter.submissions[-1]
+        self.adapter.finish(first, "succeeded", response_provider=self.model[0],
+                            response_model=self.model[1], response_turn_id=first[2])
+        self.assertEqual(self.coordinator.tick(self.adapter), "cleared")
+        key = json.dumps(list(self.model), separators=(",", ":"))
+        self.assertEqual(self.store.read(self.path)["models"][key]["pending_sources"], [])
+
+        # Restart against the same persisted state; a later generation is owned only by beta.
+        restarted = QuotaCoordinator(self.path, threading.Lock(), self.store.read, self.store.write,
+                                     clock=lambda: self.now[0], session_id_factory=self.session_id,
+                                     turn_id_factory=self.turn_id)
+        restarted.report_failures("project:beta", [{"model": self.model, "terminal_id": "idle-beta"}])
+        self.assertEqual(restarted.evidence_sources(self.model), ["project:beta"])
+        self.assertEqual(restarted.tick(self.adapter), "submitted")
+        second = self.adapter.submissions[-1]
+        self.adapter.finish(second, "succeeded", response_provider=self.model[0],
+                            response_model=self.model[1], response_turn_id=second[2])
+        self.assertEqual(restarted.tick(self.adapter), "cleared")
+        self.assertFalse(restarted.blocked())
+
+    def test_same_project_can_remain_pending_for_two_models(self):
+        model_b = ("provider", "model-b")
+        self.coordinator.report_failures("project:alpha", [{"model": self.model, "terminal_id": "idle-a"}])
+        self.coordinator.report_failures("project:alpha", [{"model": model_b, "terminal_id": "idle-b"}])
+        self.assertEqual(self.coordinator.evidence_sources(self.model), ["project:alpha"])
+        self.assertEqual(self.coordinator.evidence_sources(model_b), ["project:alpha"])
+
+    def test_legacy_fallback_keeps_unknown_scope_when_release_unresolved_exists(self):
+        self.store.write(self.path, {
+            "schema": 1, "models": {}, "sources": {},
+            "unresolved": {"release-decision:alpha": ["ses_decision"]},
+            "probe": None, "legacy_blocked": True, "legacy": {"until": 1},
+        })
+        coord = QuotaCoordinator(self.path, self.lock, self.store.read, self.store.write,
+                                 clock=lambda: self.now[0], session_id_factory=self.session_id,
+                                 turn_id_factory=self.turn_id, legacy_model_resolver=lambda: self.model,
+                                 release_model_resolver=lambda: None)
+        self.assertEqual(coord.tick(self.adapter), "submitted")
+        self.assertIsNone(coord.evidence_sources(self.model),
+                          "legacy fallback is unknown even with a separate release unresolved slot")
+        state = self.store.read(self.path)
+        self.assertFalse(state["legacy_blocked"])
+        self.assertEqual(state["unresolved"], {"release-decision:alpha": ["ses_decision"]})
+
+    def test_multiple_pending_project_sources_are_retained_until_success(self):
+        self.coordinator.report_failures("project:alpha", [{"model": self.model, "terminal_id": "idle-alpha"}])
+        self.coordinator.report_failures("project:beta", [{"model": self.model, "terminal_id": "idle-beta"}])
+        self.assertEqual(self.coordinator.evidence_sources(self.model), ["project:alpha", "project:beta"])
+        self.assertEqual(self.coordinator.tick(self.adapter), "submitted")
+        sub = self.adapter.submissions[-1]
+        self.adapter.finish(sub, "succeeded", response_provider=self.model[0],
+                            response_model=self.model[1], response_turn_id=sub[2])
+        self.assertEqual(self.coordinator.tick(self.adapter), "cleared")
+        self.assertEqual(self.coordinator.evidence_sources(self.model), None)
 
     def test_evidence_sources_is_unscoped_when_the_model_has_no_proven_slot(self):
         self.assertIsNone(self.coordinator.evidence_sources(self.model))
@@ -514,6 +700,8 @@ class QuotaTests(unittest.TestCase):
         self.adapter.finish(older, "succeeded", response_provider=self.model[0],
                             response_model=self.model[1], response_turn_id=older[2])
         resolver_coord.tick(self.adapter)
+        self.assertEqual(resolver_coord.evidence_sources(self.model), [
+            "project:alpha", "project:beta"], "stale success preserves all pending scope")
         self.assertTrue(resolver_coord.blocked(),
                         "a stale success must not clear the newer unresolved failure")
         self.assertFalse(self._admission())

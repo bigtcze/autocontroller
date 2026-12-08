@@ -16,7 +16,7 @@ import urllib.parse
 from pathlib import Path
 from typing import Any
 
-from ai_quota import QUOTA_ERROR_TYPES
+from ai_quota import QUOTA_ERROR_TYPES, UNKNOWN_PENDING_SOURCE
 
 PROBE_AGENT = "autocontroller-probe"
 PROBE_TITLE = "AutoController availability probe"
@@ -111,8 +111,11 @@ class ProbeAdapter:
 
     @staticmethod
     def _model_matches(actual: Any, model: tuple[str, str]) -> bool:
+        variant = actual.get("variant") if isinstance(actual, dict) else None
+        allowed_variant = ("variant" not in actual or
+                           (isinstance(variant, str) and bool(variant.strip()) and variant == "default")) if isinstance(actual, dict) else False
         return (isinstance(actual, dict) and actual.get("providerID") == model[0]
-                and actual.get("id") == model[1])
+                and actual.get("id") == model[1] and allowed_variant)
 
     def _location_query(self) -> str:
         return urllib.parse.urlencode({"location[directory]": str(self._location())})
@@ -210,6 +213,10 @@ class ProbeAdapter:
         # Model.Info also carries modelID; a disagreement is ambiguous identity.
         if "modelID" in value and value.get("modelID") != model:
             return None
+        variant = value.get("variant")
+        if "variant" in value and (not isinstance(variant, str) or not variant.strip()
+                                   or variant != "default"):
+            return None
         return provider, model
 
     def paid_agent_model(self, agent: Any, directories: list[Path]) -> tuple[str, str] | None:
@@ -297,7 +304,36 @@ class ProbeAdapter:
         overlays = {key: row.get(key) for key in ("settings", "headers", "body")}
         digest = hashlib.sha256(json.dumps(overlays, sort_keys=True, separators=(",", ":"),
                                            default=str).encode("utf-8")).hexdigest()
-        return {"package": row.get("package"), "overlays": digest}
+        model_id = row.get("modelID")
+        if not isinstance(model_id, str) or not model_id.strip():
+            raise RuntimeError("Model route identity cannot be verified")
+        return {"modelID": model_id, "package": row.get("package"), "overlays": digest}
+
+    def _integration_connection_fingerprint(self, integration_id: str, query: str, target: str) -> tuple:
+        """Return only the selected connection's non-secret identity for a location."""
+        data = self._location_read(
+            f"/api/integration/{urllib.parse.quote(integration_id, safe='')}", query, target)
+        connections = data.get("connections") if isinstance(data, dict) else None
+        if (not isinstance(data, dict) or data.get("id") != integration_id
+                or not isinstance(connections, list)):
+            raise RuntimeError("Integration connection identity cannot be verified")
+        if not connections:
+            return ("none",)
+        selected = connections[0]
+        if not isinstance(selected, dict):
+            raise RuntimeError("Integration connection identity cannot be verified")
+        connection_type = selected.get("type")
+        if connection_type == "credential":
+            credential_id = selected.get("id")
+            if not isinstance(credential_id, str) or not credential_id.strip():
+                raise RuntimeError("Integration connection identity cannot be verified")
+            return ("credential", credential_id)
+        if connection_type == "env":
+            name = selected.get("name")
+            if not isinstance(name, str) or not name.strip():
+                raise RuntimeError("Integration connection identity cannot be verified")
+            return ("env", name)
+        raise RuntimeError("Integration connection identity cannot be verified")
 
     def _verify_provider_route(self, model: tuple[str, str]) -> None:
         """The probe's effective route must equal the route of each project that produced evidence.
@@ -313,28 +349,49 @@ class ProbeAdapter:
         probe's own context; that its route equals the standalone decision run's route is not
         verified.
 
-        Residual limitation: credential rotation within the same connection is indistinguishable,
-        because no secret is compared, and neither the provider nor the model entry exposes a
-        connection or credential ID.
+        Credential rotation within the same saved connection is indistinguishable because secret
+        values are never compared. The selected connection identity is checked separately through
+        the location-scoped integration endpoint; release-decision standalone route equivalence
+        remains intentionally out of scope.
         """
         provider_id = model[0]
         path = f"/api/provider/{urllib.parse.quote(provider_id, safe='')}"
-        probe_provider = self._route_fingerprint(self._location_data(path), provider_id)
+        probe_provider_data = self._location_data(path)
+        probe_provider = self._route_fingerprint(probe_provider_data, provider_id)
         probe_model = self._model_route_fingerprint(self._location_data("/api/model"), model)
+        integration_id = (probe_provider_data.get("integrationID", provider_id)
+                          if isinstance(probe_provider_data, dict) else None)
+        if not isinstance(integration_id, str) or not integration_id.strip():
+            raise RuntimeError("Integration connection identity cannot be verified")
+        query = self._location_query()
+        probe_connection = self._integration_connection_fingerprint(
+            integration_id, query, str(self._location()))
         scope = self.route_scope(model) if self.route_scope else None
         if scope is None:
             roots = self.project_roots
         else:
-            roots = [self.project_sources[slot] for slot in scope if slot in self.project_sources]
-            if len(roots) != len(scope):
+            slots = [slot for slot in scope if slot != UNKNOWN_PENDING_SOURCE]
+            roots = [self.project_sources[slot] for slot in slots if slot in self.project_sources]
+            if len(roots) != len(slots):
                 raise RuntimeError("Provider route scope is unavailable")
+            if UNKNOWN_PENDING_SOURCE in scope:
+                # Explicit slots have been verified; compare all enabled roots for the unknown portion.
+                roots = list(dict.fromkeys([*roots, *self.project_roots]))
         for root in roots:
             target = str(root)
             query = urllib.parse.urlencode({"location[directory]": target})
-            project_provider = self._route_fingerprint(self._location_read(path, query, target), provider_id)
+            project_provider_data = self._location_read(path, query, target)
+            project_provider = self._route_fingerprint(project_provider_data, provider_id)
             project_model = self._model_route_fingerprint(
                 self._location_read("/api/model", query, target), model)
-            if project_provider != probe_provider or project_model != probe_model:
+            project_integration_id = (project_provider_data.get("integrationID", provider_id)
+                                      if isinstance(project_provider_data, dict) else None)
+            if not isinstance(project_integration_id, str) or not project_integration_id.strip():
+                raise RuntimeError("Integration connection identity cannot be verified")
+            project_connection = self._integration_connection_fingerprint(
+                project_integration_id, query, target)
+            if (project_provider != probe_provider or project_model != probe_model
+                    or project_connection != probe_connection):
                 raise RuntimeError("Provider route differs from a project location")
 
     def _verify_runtime_isolation(self, model: tuple[str, str]) -> None:
@@ -496,6 +553,11 @@ class ProbeAdapter:
         if (len(matched) != 1 or matched[0] != delivery[-1][0] or not terminal
                 or outcome != session.get("outcome") or not self._model_matches(session.get("model"), model)):
             return observation("uncertain")
+        session_variant = session.get("model", {}).get("variant") if isinstance(session.get("model"), dict) else None
+        if (session_variant is not None and
+                (not isinstance(session_variant, str) or not session_variant.strip()
+                 or session_variant != "default")):
+            return observation("uncertain")
         # On restart there may be more starts for the same claim. A released execution before
         # the last terminal must nevertheless predate the delivered prompt.
         boundary = max((i for i, event in executions[:-1] if event["type"] in terminal_types
@@ -520,6 +582,12 @@ class ProbeAdapter:
                 return observation("uncertain")
             return observation("terminal", "quota" if error["type"] in QUOTA_ERROR_TYPES else "other")
         assistant = next((row for row in messages[1:user] if row.get("type") == "assistant"), None)
+        assistant_model = assistant.get("model") if isinstance(assistant, dict) else None
+        assistant_variant = assistant_model.get("variant") if isinstance(assistant_model, dict) else None
+        if (assistant_variant is not None and
+                (not isinstance(assistant_variant, str) or not assistant_variant.strip()
+                 or assistant_variant != "default")):
+            return observation("uncertain")
         if (not assistant or not self._model_matches(assistant.get("model"), model)
                 or assistant.get("finish") != "stop" or not isinstance(assistant.get("time"), dict)
                 or type(assistant["time"].get("completed")) not in (int, float)

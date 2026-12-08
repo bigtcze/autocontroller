@@ -426,10 +426,8 @@ def model_arg_from_session(session):
         return None
 
     value = f"{provider}/{model_id}"
-
     if variant:
         value += f"#{variant}"
-
     return value
 
 
@@ -662,17 +660,26 @@ Only once reconciliation is complete, emit this as the final line:
 
 
 def _quota_evidence_unchanged(observed, current_rows):
-    """True when fresh native rows name exactly the observed identities, with no new model.
+    """True when fresh native rows preserve exact model and route-variant classification.
 
-    ``observed`` maps identity -> (provider, model) or None (unresolved). Gate attribution may
-    have resolved an observed identity since; native rows are model-less then, so they still match.
+    ``observed`` maps each identity to its expected native (provider, model) pair or
+    ``None`` for an unresolved model-less row. Native model/variant changes fail closed.
     """
     current = {f"{row['session_id']}/{row['turn_id']}": row for row in current_rows}
     if set(current) != set(observed):
         return False
     for identity, row in current.items():
+        variant = row.get("variant")
+        malformed = ("variant" in row and
+                     (not isinstance(variant, str) or not variant.strip()))
+        current_unverified = malformed or (variant is not None and variant != "default")
         native = (row["provider_id"], row["model_id"]) if row.get("provider_id") and row.get("model_id") else None
-        if native is not None and observed.get(identity) is None:
+        old_model = observed[identity]
+        if native is not None and old_model is None:
+            return False
+        if native is not None and old_model is not None and native != tuple(old_model):
+            return False
+        if current_unverified or row.get("unverified_route"):
             return False
     return True
 
@@ -724,6 +731,9 @@ def resume_turn(session_id, marker, quota_context=None):
     evidence = quota_context.get("evidence") if quota_context else None
     attempt_id = quota_context.get("attempt_id") if quota_context else None
     if quota_context:
+        if quota_context.get("unverified_routes"):
+            log("quota evidence uses an unverified model route variant; paid recovery remains blocked")
+            raise RuntimeError("Quota evidence route is unverified; paid recovery is blocked")
         evidence = {identity: model for identity, model in evidence.items()
                     if identity in quota_context.get("unresolved", set()) or model is not None}
         # Late native re-read, outside the flock: any structured quota identity or
@@ -774,6 +784,9 @@ def resume_turn(session_id, marker, quota_context=None):
 def finish_recovery(session_id, marker, quota_context=None):
     first_turn = True
     observed_ids = set(quota_context.get("evidence", {})) if quota_context else set()
+    if quota_context and quota_context.get("unverified_routes"):
+        log("quota evidence uses an unverified model route variant; paid recovery remains blocked")
+        raise RuntimeError("Quota evidence route is unverified; paid recovery is blocked")
     while True:
         # A controller-supplied open quota gate authorizes same-root continuation
         # past the already-reported failures; new terminal failures still stop it.
@@ -979,10 +992,13 @@ def recover_pending_cycle():
                 ((row["provider_id"], row["model_id"])
                  if row.get("provider_id") and row.get("model_id") else None)
                 for row in observation["evidence"]
+                if not row.get("unverified_route")
             },
-            "unresolved": set(observation.get("unresolved_identities", []))
+            "unresolved": set(observation.get("unresolved_identities", [])),
+            "unverified_routes": set(observation.get("unverified_route_identities", []))
         }
-        quota_context["evidence"].update({identity: None for identity in observation.get("unresolved_identities", [])})
+        quota_context["evidence"].update({identity: None
+                                          for identity in observation.get("unresolved_identities", [])})
 
     active = active_sessions()
 
@@ -1668,7 +1684,10 @@ def observe_pending():
     if active and not set(active).issubset({sid for sid, _ in tree}):
         raise RuntimeError("Foreign active project session prevents pending observation")
     evidence = quota_evidence(root_id, marker)
-    native_unresolved = [f"{row['session_id']}/{row['turn_id']}" for row in evidence if row.get("unresolved")]
+    native_unresolved = [f"{row['session_id']}/{row['turn_id']}" for row in evidence
+                         if row.get("unresolved") and not row.get("unverified_route")]
+    unverified_route_ids = [f"{row['session_id']}/{row['turn_id']}" for row in evidence
+                            if row.get("unverified_route")]
     state_path = os.environ.get("AUTONOMY_QUOTA_STATE")
     # An explicit gate attribution for this exact attempt resolves a model-less native terminal.
     attributed = (project_attribution(Path(state_path), f"project:{PROJECT_NAME}", root_id, native_unresolved)
@@ -1681,7 +1700,8 @@ def observe_pending():
     unresolved_ids = [identity for identity in native_unresolved if identity not in attributed]
     base = {"evidence": evidence, "text": "", "head_before": marker.get("head_before"),
             "attempt_id": root_id, "complete": True,
-            "unresolved_identities": unresolved_ids}
+            "unresolved_identities": unresolved_ids,
+            "unverified_route_identities": unverified_route_ids}
     if jobs or inboxes:
         return {"state": "unresolved", **base}
     if active_owned:
@@ -1795,9 +1815,17 @@ def quota_evidence(session_id, marker=None):
         if not _structured_quota_error(error):
             continue
         model = assistant.get("model") if assistant else None
-        model = model or session.get("model")
+        # An empty/malformed assistant ref must not mask a session-level explicit variant.
+        if not isinstance(model, dict) or not model:
+            model = session.get("model")
         provider_id = model.get("providerID") if isinstance(model, dict) else None
         model_id = model.get("id") if isinstance(model, dict) else None
+        variant = model.get("variant") if isinstance(model, dict) else None
+        malformed_model_ref = isinstance(model, dict) and (
+            not isinstance(provider_id, str) or not provider_id or
+            not isinstance(model_id, str) or not model_id or
+            ("variant" in model and (not isinstance(variant, str) or not variant.strip())))
+        unverified_route = malformed_model_ref or (variant is not None and variant != "default")
         if not isinstance(provider_id, str) or not provider_id:
             provider_id = None
         if not isinstance(model_id, str) or not model_id:
@@ -1805,7 +1833,8 @@ def quota_evidence(session_id, marker=None):
         evidence.append({"session_id": current, "provider_id": provider_id,
                          "model_id": model_id, "error_type": error["type"],
                          "turn_id": turn_id, "terminal_at": terminal_time,
-                         "unresolved": provider_id is None or model_id is None})
+                         "unresolved": provider_id is None or model_id is None,
+                         "unverified_route": unverified_route})
     return evidence
 
 

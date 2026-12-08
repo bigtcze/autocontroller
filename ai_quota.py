@@ -96,11 +96,17 @@ def paid_admission(path, *, project_source=None, attempt_id=None, evidence=None)
             rows = record.get("identities", {}) if isinstance(record, dict) else {}
             allowed = record.get("attempt") == attempt_id
             for identity, model in (evidence or {}).items():
+                if isinstance(model, dict):
+                    if model.get("unverified_route"):
+                        allowed = False
+                    model = model.get("model")
                 reported = rows.get(identity, "missing")
                 if model is None:
                     allowed = allowed and reported != "missing"
                 else:
                     allowed = allowed and reported == list(model)
+            if record.get("unverified_routes"):
+                allowed = False
         yield allowed
 
 
@@ -148,16 +154,25 @@ def _validate_state(raw: Any, *, legacy_ok: bool = True) -> dict:
                 any(not isinstance(identity, str) or not identity or
                     (model is not None and (not isinstance(model, list) or len(model) != 2 or
                      not all(isinstance(part, str) and part for part in model)))
-                    for identity, model in value.get("identities", {}).items())
+                    for identity, model in value.get("identities", {}).items()) or
+                not isinstance(value.get("unverified_routes", []), list) or
+                any(not isinstance(identity, str) or not identity
+                    for identity in value.get("unverified_routes", []))
                 for value in project_sources.values())):
         raise ValueError("invalid unresolved quota state")
 
     for key, record in models.items():
         _parse_model(key)
-        if (not isinstance(record, dict) or
+        if (not isinstance(record, dict) or set(record) - {"generation", "cleared", "pending_sources"} or
                 type(record.get("generation")) is not int or
                 type(record.get("cleared")) is not int):
             raise ValueError("invalid model quota record")
+        if "pending_sources" in record:
+            pending_sources = record["pending_sources"]
+            if (not isinstance(pending_sources, list) or
+                    any(not isinstance(source, str) or not source for source in pending_sources) or
+                    pending_sources != sorted(set(pending_sources))):
+                raise ValueError("invalid pending quota source scope")
     probe = raw.get("probe")
     if probe is not None and (not isinstance(probe, dict) or
             not isinstance(probe.get("model"), list) or len(probe["model"]) != 2 or
@@ -173,7 +188,8 @@ def _state_allows_admission(raw: Any) -> bool:
     except (TypeError, ValueError):
         return False
     if state.get("legacy_blocked") or state.get("unresolved") or any(
-            any(model is None for model in source.get("identities", {}).values())
+            any(model is None for model in source.get("identities", {}).values()) or
+            bool(source.get("unverified_routes"))
             for source in state.get("sources", {}).values() if isinstance(source, dict)):
         return False
     return not any(record["generation"] > record["cleared"]
@@ -183,6 +199,40 @@ def _state_allows_admission(raw: Any) -> bool:
 def _pending(record: Any) -> bool:
     return (isinstance(record, dict) and
             int(record.get("generation", 0)) > int(record.get("cleared", 0)))
+
+
+UNKNOWN_PENDING_SOURCE = "__unknown_scope__"
+
+
+def _bump_generation(state: dict, model: Model, source_id: str | None = None,
+                     *, unknown_scope: bool = False) -> dict:
+    """Bump model quota and retain only the source scope responsible for pending evidence.
+
+    The reserved unknown marker is kept alongside any known slots. A marker-only scope uses
+    the all-enabled fallback; marker plus known slots is refused by the adapter if any known
+    slot is unavailable, rather than losing that obligation during fallback.
+    """
+    if source_id is not None and not source_id.startswith(("project:", "release-decision:")):
+        unknown_scope = True
+        source_id = None
+    key = _model_key(model)
+    models = state.setdefault("models", {})
+    record = models.setdefault(key, {"generation": 0, "cleared": 0, "pending_sources": []})
+    pending = int(record.get("generation", 0)) > int(record.get("cleared", 0))
+    if pending and "pending_sources" not in record:
+        # Pre-feature pending records have no trustworthy source scope; fail closed.
+        record["pending_sources"] = [UNKNOWN_PENDING_SOURCE]
+    elif not pending:
+        record["pending_sources"] = []
+    raw_sources = record["pending_sources"]
+    sources = {UNKNOWN_PENDING_SOURCE} if raw_sources is None else set(raw_sources)
+    if unknown_scope:
+        sources.add(UNKNOWN_PENDING_SOURCE)
+    elif source_id is not None:
+        sources.add(source_id)
+    record["pending_sources"] = sorted(sources)
+    record["generation"] = int(record.get("generation", 0)) + 1
+    return record
 
 
 def _attribute_legacy(state: dict, snapshot: list[dict]) -> bool:
@@ -295,11 +345,8 @@ class QuotaCoordinator:
                         if (_model_key(tuple(row["model"])), row["terminal_id"]) not in was_seen]
             if not new_rows and snapshot == old:
                 return False
-            models = state.setdefault("models", {})
             for row in new_rows:
-                key = _model_key(tuple(row["model"]))
-                record = models.setdefault(key, {"generation": 0, "cleared": 0})
-                record["generation"] += 1
+                _bump_generation(state, tuple(row["model"]), source_id)
             # New owned evidence made the model's probe pending; only then may it
             # attribute the legacy block. The normal probe still has to succeed.
             if resolves_legacy and new_rows:
@@ -336,8 +383,10 @@ class QuotaCoordinator:
             if not additions:
                 return False
             # Same-attempt identities keep any model already attributed; a new attempt replaces them.
+            prior_unverified = set(old.get("unverified_routes", [])) if same_attempt else set()
             sources[source_id] = {"attempt": attempt_id,
-                                  "identities": {**kept, **{identity: None for identity in additions}}}
+                                  "identities": {**kept, **{identity: None for identity in additions}},
+                                  "unverified_routes": sorted(prior_unverified)}
             previous = set(unresolved.get(source_id, [])) if same_attempt else set()
             unresolved[source_id] = sorted(previous | additions)
 
@@ -345,36 +394,49 @@ class QuotaCoordinator:
             return True
 
     def report_project_observation(self, source_id: str, attempt_id: str, reports,
-                                   unresolved, *, resolves_legacy=False) -> bool:
+                                   unresolved, *, unverified_routes=(), resolves_legacy=False) -> bool:
         """Merge complete quota evidence for the wrapper-owned current attempt."""
         if not isinstance(source_id, str) or not source_id or not isinstance(attempt_id, str) or not attempt_id:
             raise ValueError("source and attempt identities are required")
         known = self._normalize_reports(reports)
         unknown = sorted(set(unresolved))
-        if any(not isinstance(identity, str) or not identity for identity in unknown):
-            raise ValueError("unresolved identities must be non-empty strings")
+        unverified = sorted(set(unverified_routes))
+        if (any(not isinstance(identity, str) or not identity for identity in unknown + unverified) or
+                set(unknown) & set(unverified)):
+            raise ValueError("invalid unresolved or unverified route identities")
         rows = {row["terminal_id"]: tuple(row["model"]) for row in known}
-        if set(rows) & set(unknown):
-            raise ValueError("one terminal identity cannot be both attributed and unresolved")
-        observed = {**rows, **{identity: None for identity in unknown}}
+        if set(rows) & (set(unknown) | set(unverified)):
+            raise ValueError("one terminal identity cannot have multiple classifications")
+        observed = {**rows, **{identity: None for identity in unknown},
+                    **{identity: "unverified" for identity in unverified}}
         with self.lock, _file_lock(self.path):
             state = self._read()
             sources = state.setdefault("sources", {})
             old = sources.get(source_id, {})
             identities = (dict(old.get("identities", {}))
                           if old.get("attempt") == attempt_id else {})
+            previous_unverified = (set(old.get("unverified_routes", []))
+                                   if old.get("attempt") == attempt_id else set())
             current_unresolved = set(state.setdefault("unresolved", {}).get(source_id, []))
             previous_unresolved = set(current_unresolved)
-            models = state.setdefault("models", {})
+            current_unverified = previous_unverified | set(unverified)
+            if set(unverified) & set(unknown):
+                raise ValueError("identity cannot be unresolved and unverified")
             if old.get("attempt") != attempt_id:
                 current_unresolved.clear()
                 state["unresolved"].pop(source_id, None)
             changed = old.get("attempt") != attempt_id
             for identity, model in observed.items():
+                if model == "unverified":
+                    current_unverified.add(identity)
+                    identities[identity] = None
+                    changed = changed or identity not in previous_unverified
+                    continue
+                if identity in current_unverified:
+                    continue
                 prior_model = identities.get(identity, "missing")
                 if model is not None and prior_model not in ("missing", None, list(model)):
-                    key = _model_key(model)
-                    models.setdefault(key, {"generation": 0, "cleared": 0})["generation"] += 1
+                    _bump_generation(state, model, source_id)
                     identities[identity] = list(model)
                     current_unresolved.discard(identity)
                     changed = True
@@ -385,16 +447,19 @@ class QuotaCoordinator:
                         current_unresolved.add(identity)
                     else:
                         current_unresolved.discard(identity)
-                        key = _model_key(model)
-                        models.setdefault(key, {"generation": 0, "cleared": 0})["generation"] += 1
+                        _bump_generation(state, model, source_id)
                     changed = True
-            sources[source_id] = {"attempt": attempt_id, "identities": identities}
+            sources[source_id] = {"attempt": attempt_id, "identities": identities,
+                                  "unverified_routes": sorted(current_unverified)}
             if current_unresolved:
                 state["unresolved"][source_id] = sorted(current_unresolved)
             else:
                 state["unresolved"].pop(source_id, None)
+            if current_unverified:
+                current_unresolved.update(current_unverified)
+                state["unresolved"][source_id] = sorted(current_unresolved)
             attributed = resolves_legacy and known and _attribute_legacy(state, known)
-            if changed or attributed or current_unresolved != previous_unresolved:
+            if changed or attributed or current_unresolved != previous_unresolved or current_unverified != previous_unverified:
                 self._write(state)
             return changed or bool(attributed)
 
@@ -402,6 +467,8 @@ class QuotaCoordinator:
         with self.lock, _file_lock(self.path):
             state = self._read()
             return bool(state.get("legacy_blocked") or state.get("unresolved") or any(
+                bool(source.get("unverified_routes"))
+                for source in state.get("sources", {}).values() if isinstance(source, dict)) or any(
                 int(record.get("generation", 0)) > int(record.get("cleared", 0))
                 for record in state.get("models", {}).values()))
 
@@ -459,16 +526,21 @@ class QuotaCoordinator:
             model = resolve()
             if model is None:
                 continue
-            key = _model_key(model)
+            _model_key(model)
             with self.lock, _file_lock(self.path):
                 state = self._read()
                 current = dict(state.get("unresolved") or {})
                 owned = {s: ids for s, ids in current.items() if s in sources}
-                if not owned and not (legacy_pending and sources is project_sources
-                                      and state.get("legacy_blocked")):
-                    continue
-                record = state.setdefault("models", {}).setdefault(key, {"generation": 0, "cleared": 0})
+                resolvable = {}
                 for source_id, identities in owned.items():
+                    source = state.get("sources", {}).get(source_id, {})
+                    unverified = set(source.get("unverified_routes", [])) if isinstance(source, dict) else set()
+                    resolvable[source_id] = [identity for identity in identities if identity not in unverified]
+                resolvable = {s: ids for s, ids in resolvable.items() if ids}
+                if not resolvable and not (legacy_pending and sources is project_sources
+                                           and state.get("legacy_blocked")):
+                    continue
+                for source_id, identities in resolvable.items():
                     source = state.get("sources", {}).get(source_id, {})
                     attempt = source.get("attempt") if isinstance(source, dict) else None
                     rows = source.get("identities", {}) if isinstance(source, dict) else {}
@@ -477,9 +549,21 @@ class QuotaCoordinator:
                             rows[identity] = list(model)
                     if isinstance(source, dict) and attempt is not None:
                         source["identities"] = rows
-                if owned or record["generation"] == record["cleared"]:
-                    record["generation"] += 1
-                state["unresolved"] = {s: ids for s, ids in current.items() if s not in sources}
+                if resolvable:
+                    for source_id in resolvable:
+                        _bump_generation(state, model, source_id)
+                elif state.get("legacy_blocked") and sources is project_sources:
+                    # The true legacy obligation is independent of release unresolved slots.
+                    # It gets its own unknown-scope generation before the legacy flag is lifted.
+                    _bump_generation(state, model, unknown_scope=True)
+                remaining = {s: ids for s, ids in current.items() if s not in sources}
+                for source_id, identities in owned.items():
+                    source = state.get("sources", {}).get(source_id, {})
+                    unverified = set(source.get("unverified_routes", [])) if isinstance(source, dict) else set()
+                    retained = sorted(set(identities) & unverified)
+                    if retained:
+                        remaining[source_id] = retained
+                state["unresolved"] = remaining
                 if sources is project_sources and not any(
                         not s.startswith("release-decision:") for s in state["unresolved"]):
                     state["legacy_blocked"] = False
@@ -493,38 +577,44 @@ class QuotaCoordinator:
         self._write(state)
 
     def evidence_sources(self, model) -> list[str] | None:
-        """Source slots whose evidence is attributed to ``model`` (for the route check).
+        """Return source slots for this model's pending generation, not historical evidence.
 
-        Returns the matching ``project:<name>`` slots; an empty list when only
-        release-decision slots match (they use no project route). Returns ``None``
-        when the scope cannot be proven (no matching slot, legacy evidence, or an
-        unrecognised slot), and the caller must then compare every enabled project.
+        ``None`` means unknown scope and requires the caller's all-enabled-project fallback;
+        an empty list means the pending generation is release-only and has no project route.
+        Fail closed if model or pending state is malformed.
         """
-        _model_key(model)  # Validates an explicit, non-empty (provider, model) pair.
-        wanted = [model[0], model[1]]
-        with self.lock, _file_lock(self.path):
-            state = self._read()
-        if state.get("legacy_blocked"):
+        try:
+            key = _model_key(model)
+            with self.lock, _file_lock(self.path):
+                state = self._read()
+                record = state.get("models", {}).get(key)
+                if not _pending(record) or state.get("legacy_blocked"):
+                    return None
+                sources = record.get("pending_sources")
+                if not isinstance(sources, list):
+                    return None
+                projects: list[str] = []
+                release_matched = False
+                unknown = UNKNOWN_PENDING_SOURCE in sources
+                for source_id in sources:
+                    if source_id == UNKNOWN_PENDING_SOURCE:
+                        continue
+                    if source_id.startswith("release-decision:"):
+                        release_matched = True
+                    elif source_id.startswith("project:"):
+                        projects.append(source_id)
+                    else:
+                        return None
+                if not projects and not release_matched:
+                    return None
+                # The adapter verifies every explicit slot first, then adds every enabled
+                # root for the unknown portion. Returning the marker with known slots preserves
+                # disabled-project obligations without making mixed scope permanently uncleareable.
+                if unknown:
+                    return [*projects, UNKNOWN_PENDING_SOURCE]
+                return projects
+        except (TypeError, ValueError, KeyError):
             return None
-        projects: list[str] = []
-        release_matched = False
-        for source_id, source in (state.get("sources") or {}).items():
-            if not isinstance(source, dict):
-                continue
-            # Attributed terminal rows (report_failures) and per-identity rows (observations).
-            models = [row.get("model") for row in source.get("reports", []) if isinstance(row, dict)]
-            models += [row for row in source.get("identities", {}).values()]
-            if not any(model == wanted for model in models):
-                continue
-            if source_id.startswith("release-decision:"):
-                release_matched = True
-            elif source_id.startswith("project:"):
-                projects.append(source_id)
-            else:
-                return None
-        if not projects and not release_matched:
-            return None
-        return projects
 
     def tick(self, adapter, *, allow_mutation: Callable[[], bool] = lambda: True) -> str:
         """Perform one bounded step; return fixed non-sensitive status tokens only."""
@@ -536,6 +626,9 @@ class QuotaCoordinator:
                        if int(rec.get("generation", 0)) > int(rec.get("cleared", 0))]
             if probe is None:
                 if not pending:
+                    if any(source.get("unverified_routes") for source in state.get("sources", {}).values()
+                           if isinstance(source, dict)):
+                        return "unverified route blocked"
                     return "blocked" if state.get("legacy_blocked") or state.get("unresolved") else "clear"
                 key, record = pending[0]
                 probe = {"model": json.loads(key), "generation": int(record["generation"]),
@@ -545,6 +638,9 @@ class QuotaCoordinator:
                 self._persist_probe(state, probe)
             elif probe.get("phase") == "idle":
                 if not pending:
+                    if any(source.get("unverified_routes") for source in state.get("sources", {}).values()
+                           if isinstance(source, dict)):
+                        return "unverified route blocked"
                     return "blocked" if state.get("legacy_blocked") or state.get("unresolved") else "clear"
                 key, record = pending[0]
                 probe["model"] = json.loads(key)
@@ -607,6 +703,7 @@ class QuotaCoordinator:
                     current_is_latest = (record.get("generation", 0) == current.get("generation", 0))
                     if current_is_latest:
                         record["cleared"] = int(current.get("generation", 0))
+                        record["pending_sources"] = []
                     pending = [(key, item) for key, item in state.get("models", {}).items()
                                if int(item.get("generation", 0)) > int(item.get("cleared", 0))]
                     if pending:
@@ -677,6 +774,12 @@ class QuotaCoordinator:
             return "retry-wait"
         if not allow_mutation():
             return "draining"
+        # Snapshot the generation immediately before any route/session preflight reads. A report
+        # that arrives during those reads must not be adopted by this unchecked probe.
+        with self.lock, _file_lock(self.path):
+            state = self._read()
+            record = state.get("models", {}).get(_model_key(model), {})
+            preflight_generation = int(record.get("generation", 0))
         try:
             # Session lookup/creation (read-or-create) precedes any intent.
             adapter.ensure_session(model, session_id)
@@ -695,7 +798,14 @@ class QuotaCoordinator:
                     return "stale"
                 if not current.get("submit_intent"):
                     record = state.get("models", {}).get(_model_key(model), {})
-                    current["generation"] = int(record.get("generation", current.get("generation", 0)))
+                    if int(record.get("generation", 0)) != preflight_generation:
+                        # Evidence changed after the route snapshot. Do not POST against the
+                        # stale checked scope; retry next tick with the same deterministic turn.
+                        current["due_at"] = 0.0
+                        current["phase"] = "observe"
+                        self._write(state)
+                        return "retry-ready"
+                    current["generation"] = preflight_generation
                 current["phase"] = "pending-submit"
                 current["submit_intent"] = True
                 self._write(state)

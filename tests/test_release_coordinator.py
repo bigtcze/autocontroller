@@ -18,6 +18,7 @@ from pathlib import Path
 from unittest import mock
 
 import e2e_github as eg
+import ai_quota
 
 # The same controller module object the fake raises from, so ControllerError classes match.
 ctl = eg.ctl
@@ -2381,6 +2382,57 @@ class DecisionQuotaEvidence(DecisionCallIsToolless):
     def test_non_quota_error_type_does_not_trip_quota(self):
         records = [{'type': 'error', 'sessionID': 'ses_1', 'error': {'type': 'provider.auth'}}]
         self.assertIsNone(ctl.ProjectWorker._decision_quota_error(records))
+
+    def test_ai_text_persists_unverified_variant_and_resolver_cannot_clear_it(self):
+        source = f'release-decision:{self.cfg["name"]}'
+        def api(scratch, path):
+            if path.endswith('/message'):
+                return {'data': [{'id': 'msg_idle', 'type': 'idle', 'outcome': 'failed',
+                                  'error': {'type': 'provider.rate-limit'}}]}
+            return {'data': {'id': 'ses_1', 'location': {'directory': str(scratch)},
+                             'model': {'providerID': 'acme', 'id': 'model-x', 'variant': 'high'}}}
+
+        with mock.patch.object(ctl.ProjectWorker, '_decision_api', side_effect=api):
+            self._quota_run()
+        state = self._state()
+        self.assertIn('ses_1', state['sources'][source]['unverified_routes'])
+        self.assertIn('ses_1', state['unresolved'][source])
+
+        resolver = ai_quota.QuotaCoordinator(
+            self.state / ctl.SHARED_QUOTA_FILE, threading.Lock(),
+            lambda path: json.loads(path.read_text(encoding='utf-8')),
+            lambda path, value: ctl.json_atomic(path, value),
+            release_model_resolver=lambda: ('acme', 'model-x'))
+        resolver._resolve_legacy()
+        self.assertTrue(resolver.blocked())
+        self.assertEqual(resolver.models(), [])
+        self.assertEqual(resolver.tick(object()), 'unverified route blocked')
+        with ai_quota.paid_admission(self.state / ctl.SHARED_QUOTA_FILE) as admitted:
+            self.assertFalse(admitted)
+        restarted = ai_quota.QuotaCoordinator(
+            self.state / ctl.SHARED_QUOTA_FILE, threading.Lock(),
+            lambda path: json.loads(path.read_text(encoding='utf-8')),
+            lambda path, value: ctl.json_atomic(path, value),
+            release_model_resolver=lambda: ('acme', 'model-x'))
+        restarted._resolve_legacy()
+        self.assertTrue(restarted.blocked())
+        self.assertEqual(restarted.models(), [])
+
+    def test_non_default_native_variant_is_not_attributed_to_configured_default(self):
+        messages = [{'id': 'msg_idle', 'type': 'idle', 'outcome': 'failed',
+                     'error': {'type': 'provider.rate-limit'}},
+                    {'id': 'msg_assistant', 'type': 'assistant',
+                     'model': {'providerID': 'acme', 'id': 'model-x', 'variant': 'high'}}]
+        scratch = self.tmp / 'scratch'
+        scratch.mkdir()
+        def api(directory, path):
+            if path.endswith('/message'):
+                return {'data': messages}
+            return {'data': {'id': 'ses_1', 'location': {'directory': str(scratch)}}}
+        with mock.patch.object(ctl.ProjectWorker, '_decision_api', side_effect=api):
+            self.assertIs(ctl.ProjectWorker._decision_native_quota(
+                self.worker, scratch, 'ses_1', 'provider.rate-limit', 'acme/model-x'),
+                ctl._UNVERIFIED_QUOTA_ROUTE)
 
     def test_session_directory_mismatch_is_unresolved_with_no_model(self):
         # Native session location differs from the scratch directory: verification returns None.

@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
+from ai_quota import UNKNOWN_PENDING_SOURCE
 from opencode_probe import DENY_ALL, PROBE_AGENT, PROBE_METADATA_KEY, PROBE_SYSTEM, PROBE_TEXT, PROBE_TITLE, ProbeAdapter
 
 
@@ -35,13 +36,16 @@ class ProbeAdapterTests(unittest.TestCase):
         self.plugin_override = None
         self.mcp = []
         self.error_session = SESSION_ID
-        self.model = {'providerID': MODEL[0], 'id': MODEL[1]}
+        self.model = {'providerID': MODEL[0], 'id': MODEL[1], 'modelID': 'provider-model-y'}
         # Effective provider route per location directory; absent directories use the probe route.
         self.probe_provider = {'id': 'openai', 'name': 'OpenAI', 'activation': 'auto', 'package': 'openai',
                                'integrationID': 'openai', 'settings': {}, 'headers': {}, 'body': {}}
         self.project_providers = {}
         # Effective model rows per project directory (merged provider + model overlays, as OpenCode lists them).
         self.project_models = {}
+        self.probe_integrations = {
+            'openai': {'id': 'openai', 'connections': [{'type': 'credential', 'id': 'cred-example'}]}}
+        self.project_integrations = {}
         p = patch('opencode_probe.subprocess.run', side_effect=self.cli)
         p.start()
         self.addCleanup(p.stop)
@@ -57,6 +61,14 @@ class ProbeAdapterTests(unittest.TestCase):
             # A project location: its own effective route; no override means the same route as the probe.
             provider = self.project_providers.get(directory, self.probe_provider)
             response = {'location': {'directory': directory}, 'data': provider}
+            return subprocess.CompletedProcess(argv, 0, json.dumps(response), '')
+        if path.startswith('/api/integration/'):
+            integration_id = path.rsplit('/', 1)[-1]
+            integrations = (self.probe_integrations if directory == self.location['directory']
+                            else self.project_integrations.get(directory, self.probe_integrations))
+            if integration_id not in integrations:
+                self.fail(f'unmodelled integration request: {integration_id}')
+            response = {'location': {'directory': directory}, 'data': integrations[integration_id]}
             return subprocess.CompletedProcess(argv, 0, json.dumps(response), '')
         if path == '/api/model' and directory != self.location['directory']:
             # A project location: its effective model rows; no model overlay means the probe's own row.
@@ -301,6 +313,38 @@ class ProbeAdapterTests(unittest.TestCase):
         self.assertIsNotNone(self.session)
         self.assertIsNone(self.adapter.diagnostic)
 
+    def test_project_different_selected_credential_is_refused(self):
+        alpha = self._project_route('alpha')
+        self.project_integrations[alpha] = {
+            'openai': {'id': 'openai', 'connections': [{'type': 'credential', 'id': 'another-credential'}]}}
+        self.adapter.route_scope = None
+        with self.assertRaises(RuntimeError):
+            self.ensure()
+        self.assertEqual(self.adapter.diagnostic, 'Provider route differs from a project location')
+        self.assertIsNone(self.session)
+
+    def test_selected_env_connection_identity_includes_name_and_type(self):
+        alpha = self._project_route('alpha')
+        self.probe_integrations = {'openai': {'id': 'openai', 'connections': [
+            {'type': 'env', 'name': 'OPENAI_KEY'}, {'type': 'env', 'name': 'OPENAI_FALLBACK'}]}}
+        self.project_integrations[alpha] = {'openai': {'id': 'openai', 'connections': [
+            {'type': 'env', 'name': 'OPENAI_FALLBACK'}, {'type': 'env', 'name': 'OPENAI_KEY'}]}}
+        self.adapter.route_scope = None
+        with self.assertRaises(RuntimeError):
+            self.ensure()
+        self.assertEqual(self.adapter.diagnostic, 'Provider route differs from a project location')
+        self.assertIsNone(self.session)
+
+    def test_missing_or_invalid_selected_connection_identity_is_refused(self):
+        alpha = self._project_route('alpha')
+        for connections in (None, [{}], [{'type': 'credential'}], [{'type': 'unknown'}]):
+            with self.subTest(connections=connections):
+                self.project_integrations[alpha] = {'openai': {'id': 'openai', 'connections': connections}}
+                with self.assertRaises(RuntimeError):
+                    self.ensure()
+                self.assertEqual(self.adapter.diagnostic, 'Integration connection identity cannot be verified')
+                self.assertIsNone(self.session)
+
     def test_project_base_url_override_with_same_provider_id_is_refused(self):
         # Same provider/model ID, but the project routes it to another endpoint: never clear through it.
         self._project_route('alpha', settings={'baseURL': 'https://example.invalid/v1'})
@@ -309,6 +353,50 @@ class ProbeAdapterTests(unittest.TestCase):
             self.ensure()
         self.assertEqual(self.adapter.diagnostic, 'Provider route differs from a project location')
         self.assertIsNone(self.session, 'no probe session is created on a differing route')
+
+    def test_project_provider_model_id_override_with_same_catalog_id_is_refused(self):
+        alpha = self._project_route('alpha')
+        self.project_models[alpha] = [{**self.model, 'modelID': 'different-provider-model'}]
+        self.adapter.route_scope = None
+        with self.assertRaises(RuntimeError):
+            self.ensure()
+        self.assertEqual(self.adapter.diagnostic, 'Provider route differs from a project location')
+        self.assertIsNone(self.session)
+
+    def test_project_model_route_requires_nonempty_model_id(self):
+        alpha = self._project_route('alpha')
+        self.project_models[alpha] = [{key: value for key, value in self.model.items() if key != 'modelID'}]
+        self.adapter.route_scope = None
+        with self.assertRaises(RuntimeError):
+            self.ensure()
+        self.assertEqual(self.adapter.diagnostic, 'Model route identity cannot be verified')
+        self.assertIsNone(self.session)
+
+    def test_probe_success_with_non_default_response_variant_is_uncertain(self):
+        self.finish()
+        self.messages[1]['model'] = {**self.model, 'variant': 'high'}
+        result = self.reconcile()
+        self.assertEqual(result['state'], 'uncertain')
+        self.assertIsNone(result['response_turn_id'])
+
+    def test_explicit_default_probe_response_variant_is_accepted(self):
+        self.finish()
+        self.messages[1]['model'] = {**self.model, 'variant': 'default'}
+        result = self.reconcile()
+        self.assertEqual(result['state'], 'terminal')
+        self.assertEqual(result['outcome'], 'succeeded')
+
+    def test_probe_model_identity_rejects_non_default_or_malformed_variant(self):
+        self.assertFalse(self.adapter._model_matches({**self.model, 'variant': 'high'}, MODEL))
+        self.assertFalse(self.adapter._model_matches({**self.model, 'variant': 17}, MODEL))
+        self.assertTrue(self.adapter._model_matches({**self.model, 'variant': 'default'}, MODEL))
+        self.assertTrue(self.adapter._model_matches(self.model, MODEL))
+
+    def test_paid_agent_model_rejects_non_default_or_malformed_variant(self):
+        self.assertIsNone(self.adapter._explicit_model({'providerID': 'openai', 'id': 'model-y', 'variant': 'high'}))
+        self.assertIsNone(self.adapter._explicit_model({'providerID': 'openai', 'id': 'model-y', 'variant': 7}))
+        self.assertEqual(self.adapter._explicit_model({'providerID': 'openai', 'id': 'model-y', 'variant': 'default'}), MODEL)
+        self.assertEqual(self.adapter._explicit_model({'providerID': 'openai', 'id': 'model-y'}), MODEL)
 
     def test_project_model_level_base_url_override_with_same_provider_id_is_refused(self):
         # Provider route identical; the project's model entry alone routes model-y to another endpoint.
@@ -398,8 +486,27 @@ class ProbeAdapterTests(unittest.TestCase):
         self.ensure()
         self.assertIsNotNone(self.session)
 
+    def test_mixed_unknown_and_known_scope_refuses_missing_disabled_project(self):
+        beta = self._project_route('beta')
+        self.adapter.project_sources = {'project:beta': Path(beta)}
+        self.adapter.route_scope = lambda model: ['project:alpha', UNKNOWN_PENDING_SOURCE]
+        with self.assertRaises(RuntimeError):
+            self.ensure()
+        self.assertEqual(self.adapter.diagnostic, 'Provider route scope is unavailable')
+        self.assertIsNone(self.session)
+
+    def test_mixed_unknown_and_known_scope_probes_known_and_enabled_roots(self):
+        alpha = self._project_route('alpha')
+        beta = self._project_route('beta')
+        self.adapter.project_sources = {'project:alpha': Path(alpha)}
+        self.adapter.project_roots.append(Path(beta))
+        self.adapter.route_scope = lambda model: ['project:alpha', UNKNOWN_PENDING_SOURCE]
+        self.ensure()
+        self.assertIsNotNone(self.session)
+        self.assertIsNone(self.adapter.diagnostic)
+
     def test_release_only_evidence_needs_no_project_comparison(self):
-        # Release-decision evidence has no project scope: the scratch context is the probe's own.
+        # Release-decision evidence has no project scope; the standalone route is not compared.
         self._project_route('alpha', settings={'baseURL': 'https://example.invalid/v1'})
         self.adapter.route_scope = lambda model: []
         self.ensure()
