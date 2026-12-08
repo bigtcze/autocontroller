@@ -217,8 +217,7 @@ class RealWrapperNativeQuotaTests(RealWrapperBase):
         self.world.seed_opencode_session(child, title='worker', directory=str(self.world.checkout('alpha')),
                                          parent=root, active_polls=-1)
         op._execution(self.world.e2e, child, 'started')
-        self.world.worker('alpha').quota.report_failure(('fixture-provider', 'fixture-model'),
-                                                        'project:beta', 'ses_beta/msg_idle')
+        self.world.worker('alpha').quota.report_failures('project:beta', [{"model": ('fixture-provider', 'fixture-model'), "terminal_id": 'ses_beta/msg_idle'}])
         self.drive('alpha', 1)
         self.assertTrue(self.pending_marker().exists(), 'active descendant prevents recovery admission')
         self.assertEqual(self.rows('resume'), [])

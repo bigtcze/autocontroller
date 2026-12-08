@@ -248,12 +248,6 @@ class QuotaCoordinator:
                         if (_model_key(tuple(row["model"])), row["terminal_id"]) not in was_seen]
             if not new_rows and snapshot == old:
                 return False
-            # Exact source+terminal identity is the only safe resolution of an
-            # unresolved model report; unrelated later evidence cannot clear it.
-            unresolved = state.get("unresolved", {})
-            for row in snapshot:
-                if unresolved.get(source_id) == row["terminal_id"]:
-                    del unresolved[source_id]
             models = state.setdefault("models", {})
             for row in new_rows:
                 key = _model_key(tuple(row["model"]))
@@ -268,10 +262,6 @@ class QuotaCoordinator:
                 _attribute_legacy(state, new_rows)
             self._write(state)
             return bool(new_rows)
-
-    # Convenient singular entry point for callers with exactly one terminal error.
-    def report_failure(self, model: Model, source_id: str, terminal_id: str) -> bool:
-        return self.report_failures(source_id, [{"model": model, "terminal_id": terminal_id}])
 
     def report_unresolved(self, source_id: str, terminal_id: str) -> bool:
         """Record owned terminal evidence whose model identity is unavailable.
@@ -325,20 +315,21 @@ class QuotaCoordinator:
         """
         with self.lock, _file_lock(self.path):
             state = self._read()
-            needs_resolution = bool(state.get("legacy_blocked"))
+            needs_resolution = bool(state.get("legacy_blocked") or state.get("unresolved"))
         if needs_resolution:
             model = self._resolver_model()
             if model is not None:
                 key = _model_key(model)
                 with self.lock, _file_lock(self.path):
                     state = self._read()
-                    if state.get("legacy_blocked"):
+                    if state.get("legacy_blocked") or state.get("unresolved"):
                         record = state.setdefault("models", {}).setdefault(
                             key, {"generation": 0, "cleared": 0, "sources": {}, "evidence": {}})
                         if record["generation"] == record["cleared"]:
                             record["generation"] += 1
                         state["legacy_blocked"] = False
                         state.pop("legacy", None)
+                        state["unresolved"] = {}
                         self._write(state)
         with self.lock, _file_lock(self.path):
             return self._read()

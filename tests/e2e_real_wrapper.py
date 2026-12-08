@@ -3,13 +3,13 @@
 
 The controller's `run_wrapper` starts this file exactly where it would start the installed
 wrapper: `python3 <this launcher> run --auto [--agent A] --title T PROMPT`, or
-`--clear-unstarted-quota`, `--interrupt-owned`, `--checkpoint`. The launcher then loads
+`--clear-unstarted`, `--interrupt-owned`, `--checkpoint`. The launcher then loads
 `opencode-project-safe.py` by path and calls its `main()` with the same argv.
 
 Every wrapper code path runs unchanged: OpenCode API discovery and V2 checks, the guard
 marker, the unique `[guard:...]` title, session checkpointing, the recovery turn
 (`finish_recovery` -> `resume_turn`, which requires the nonce in the output), the
-`--clear-unstarted-quota` verification and the exit codes (78 when blocked).
+`--clear-unstarted` verification and the exit codes (78 when blocked).
 
 Only settle timing is shortened, and only inside this subprocess:
 

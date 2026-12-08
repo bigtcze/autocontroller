@@ -77,7 +77,7 @@ class QuotaTests(unittest.TestCase):
         self.model = ("provider", "model-a")
 
     def test_submit_restart_adopts_persisted_session_and_turn(self):
-        self.coordinator.report_failure(self.model, "project:one", "idle-1")
+        self.coordinator.report_failures("project:one", [{"model": self.model, "terminal_id": "idle-1"}])
         self.assertEqual(self.coordinator.tick(self.adapter), "submitted")
         first = self.adapter.submissions[-1]
         restarted = QuotaCoordinator(self.path, threading.Lock(), self.store.read,
@@ -88,7 +88,7 @@ class QuotaTests(unittest.TestCase):
         self.assertEqual(self.adapter.submissions, [first])
 
     def test_uncertain_observation_does_not_duplicate_submission(self):
-        self.coordinator.report_failure(self.model, "project:one", "idle-1")
+        self.coordinator.report_failures("project:one", [{"model": self.model, "terminal_id": "idle-1"}])
         class Uncertain(Adapter):
             def reconcile(inner, model, session, turn):
                 return {"state": "uncertain"}
@@ -99,7 +99,7 @@ class QuotaTests(unittest.TestCase):
     def test_absent_after_persisted_submit_intent_resends_same_turn_id(self):
         # Idempotent prompt POST by explicit id: absent + no admitted evidence resends
         # the SAME turn_id, never a new one.
-        self.coordinator.report_failure(self.model, "project:one", "idle-1")
+        self.coordinator.report_failures("project:one", [{"model": self.model, "terminal_id": "idle-1"}])
         self.assertEqual(self.coordinator.tick(self.adapter), "submitted")
         first = self.adapter.submissions[-1]
         self.adapter.sessions.clear()  # POST may have been lost; reconcile sees absent.
@@ -116,7 +116,7 @@ class QuotaTests(unittest.TestCase):
                     raise OSError("transport lost before POST")
                 super().submit(model, session, turn)
         flaky = FlakySubmit()
-        self.coordinator.report_failure(self.model, "project:one", "idle-1")
+        self.coordinator.report_failures("project:one", [{"model": self.model, "terminal_id": "idle-1"}])
         self.assertEqual(self.coordinator.tick(flaky), "uncertain")
         first_turn = self.store.read(self.path)["probe"]["turn_id"]
         self.assertEqual(self.coordinator.tick(flaky), "retry-wait")
@@ -126,7 +126,7 @@ class QuotaTests(unittest.TestCase):
         self.assertEqual(len(flaky.submissions), 1)
 
     def test_absent_while_inbox_shows_turn_does_not_resubmit(self):
-        self.coordinator.report_failure(self.model, "project:one", "idle-1")
+        self.coordinator.report_failures("project:one", [{"model": self.model, "terminal_id": "idle-1"}])
         self.assertEqual(self.coordinator.tick(self.adapter), "submitted")
         sub = self.adapter.submissions[-1]
         class InboxHasTurn(Adapter):
@@ -137,7 +137,7 @@ class QuotaTests(unittest.TestCase):
         self.assertEqual(self.adapter.submissions, [sub])
 
     def test_vanished_session_uses_existing_missing_handling(self):
-        self.coordinator.report_failure(self.model, "project:one", "idle-1")
+        self.coordinator.report_failures("project:one", [{"model": self.model, "terminal_id": "idle-1"}])
         self.assertEqual(self.coordinator.tick(self.adapter), "submitted")
         class Vanished(Adapter):
             def reconcile(inner, model, session, turn):
@@ -149,7 +149,7 @@ class QuotaTests(unittest.TestCase):
             def reconcile(inner, model, session, turn):
                 return {"state": "missing"}
         native = NativeNotFound()
-        self.coordinator.report_failure(self.model, "project:one", "idle-1")
+        self.coordinator.report_failures("project:one", [{"model": self.model, "terminal_id": "idle-1"}])
         self.assertEqual(self.coordinator.tick(native), "submitted")
         self.assertEqual(native.ensure_calls[0][1], native.submissions[0][1])
         self.assertEqual(native.submissions[0][1], "ses_1")
@@ -162,7 +162,7 @@ class QuotaTests(unittest.TestCase):
                     return {"state": "missing"}
                 return super().reconcile(model, session, turn)
         native = Native()
-        self.coordinator.report_failure(self.model, "project:one", "idle-1")
+        self.coordinator.report_failures("project:one", [{"model": self.model, "terminal_id": "idle-1"}])
         self.assertEqual(self.coordinator.tick(native), "submitted")
         old_session = native.submissions[-1][1]
         native.missing = True
@@ -175,7 +175,7 @@ class QuotaTests(unittest.TestCase):
         self.assertEqual(len(native.submissions), 2)
 
     def test_ensure_failure_and_drain_do_not_set_submit_intent(self):
-        self.coordinator.report_failure(self.model, "project:one", "idle-1")
+        self.coordinator.report_failures("project:one", [{"model": self.model, "terminal_id": "idle-1"}])
         class EnsureFailure(Adapter):
             def ensure_session(inner, model, session):
                 raise OSError("read-only ensure failed")
@@ -197,17 +197,17 @@ class QuotaTests(unittest.TestCase):
         self.assertEqual(gate.submissions, [])
 
     def test_different_sources_report_during_probe_stay_pending(self):
-        self.coordinator.report_failure(self.model, "project:one", "idle-1")
+        self.coordinator.report_failures("project:one", [{"model": self.model, "terminal_id": "idle-1"}])
         self.coordinator.tick(self.adapter)
         first = self.adapter.submissions[-1]
-        self.coordinator.report_failure(self.model, "project:two", "idle-2")
+        self.coordinator.report_failures("project:two", [{"model": self.model, "terminal_id": "idle-2"}])
         self.adapter.finish(first, "succeeded", response_provider=self.model[0],
                             response_model=self.model[1], response_turn_id=first[2])
         self.assertEqual(self.coordinator.tick(self.adapter), "cleared")
         self.assertTrue(self.coordinator.blocked())
 
     def test_repeated_quota_reuses_session_with_new_id_after_60_seconds(self):
-        self.coordinator.report_failure(self.model, "project:one", "idle-1")
+        self.coordinator.report_failures("project:one", [{"model": self.model, "terminal_id": "idle-1"}])
         self.assertEqual(self.coordinator.tick(self.adapter), "submitted")
         original = self.adapter.submissions[-1]
         self.adapter.finish(original, "quota")
@@ -221,7 +221,7 @@ class QuotaTests(unittest.TestCase):
         self.assertNotEqual(retried[2], original[2])
 
     def test_technical_terminal_uses_bounded_delay_same_session(self):
-        self.coordinator.report_failure(self.model, "project:one", "idle-1")
+        self.coordinator.report_failures("project:one", [{"model": self.model, "terminal_id": "idle-1"}])
         self.coordinator.tick(self.adapter)
         original = self.adapter.submissions[-1]
         self.adapter.finish(original, "other")
@@ -250,23 +250,23 @@ class QuotaTests(unittest.TestCase):
         self.assertEqual(self.adapter.submissions[-1][0], ("provider", "model-b"))
 
     def test_stale_success_does_not_clear_newer_failure(self):
-        self.coordinator.report_failure(self.model, "project:one", "idle-1")
+        self.coordinator.report_failures("project:one", [{"model": self.model, "terminal_id": "idle-1"}])
         self.coordinator.tick(self.adapter)
         old = self.adapter.submissions[-1]
         self.adapter.finish(old, "succeeded", response_provider=self.model[0],
                             response_model=self.model[1], response_turn_id=old[2])
-        self.coordinator.report_failure(self.model, "project:two", "idle-2")
+        self.coordinator.report_failures("project:two", [{"model": self.model, "terminal_id": "idle-2"}])
         self.assertEqual(self.coordinator.tick(self.adapter), "cleared")
         self.assertTrue(self.coordinator.blocked())
 
     def test_repeated_terminal_report_after_clear_does_not_reblock(self):
-        self.coordinator.report_failure(self.model, "project:one", "idle-1")
+        self.coordinator.report_failures("project:one", [{"model": self.model, "terminal_id": "idle-1"}])
         self.coordinator.tick(self.adapter)
         sub = self.adapter.submissions[-1]
         self.adapter.finish(sub, "succeeded", response_provider=self.model[0],
                             response_model=self.model[1], response_turn_id=sub[2])
         self.coordinator.tick(self.adapter)
-        self.assertFalse(self.coordinator.report_failure(self.model, "project:one", "idle-1"))
+        self.assertFalse(self.coordinator.report_failures("project:one", [{"model": self.model, "terminal_id": "idle-1"}]))
         self.assertFalse(self.coordinator.blocked())
 
     def test_legacy_is_fail_closed_until_explicitly_attributed_report(self):
@@ -372,8 +372,37 @@ class QuotaTests(unittest.TestCase):
         self.coordinator.report_unresolved("release", "idle-no-model")
         self.assertFalse(self._admission())
 
+    def test_unresolved_block_clears_only_through_resolver_model_probe(self):
+        self.coordinator.report_unresolved("release-decision:alpha", "ses_1")
+        self.assertFalse(self._admission())
+        coord = QuotaCoordinator(self.path, self.lock, self.store.read, self.store.write,
+                                 clock=lambda: self.now[0], session_id_factory=self.session_id,
+                                 turn_id_factory=self.turn_id, legacy_model_resolver=lambda: self.model)
+        self.assertEqual(coord.tick(self.adapter), "submitted")
+        self.assertEqual(self.adapter.submissions[-1][0], self.model)
+        self.assertFalse(self._admission(), "admission stays closed until the probe succeeds")
+        sub = self.adapter.submissions[-1]
+        self.adapter.finish(sub, "succeeded", response_provider=self.model[0],
+                            response_model=self.model[1], response_turn_id=sub[2])
+        self.assertEqual(coord.tick(self.adapter), "cleared")
+        self.assertFalse(coord.blocked())
+        self.assertTrue(self._admission())
+
+    def test_unresolved_block_without_resolver_model_stays_and_never_probes(self):
+        self.coordinator.report_unresolved("release-decision:alpha", "ses_1")
+        for resolver in (lambda: None, lambda: 1 / 0):
+            with self.subTest(resolver=resolver):
+                coord = QuotaCoordinator(self.path, self.lock, self.store.read, self.store.write,
+                                         clock=lambda: self.now[0], session_id_factory=self.session_id,
+                                         turn_id_factory=self.turn_id, legacy_model_resolver=resolver)
+                self.assertEqual(coord.tick(self.adapter), "blocked")
+                self.assertTrue(coord.blocked())
+                self.assertFalse(self._admission())
+        self.assertEqual(self.adapter.submissions, [])
+        self.assertEqual(self.adapter.ensure_calls, [])
+
     def test_drain_skips_probe_mutation(self):
-        self.coordinator.report_failure(self.model, "project:one", "idle-1")
+        self.coordinator.report_failures("project:one", [{"model": self.model, "terminal_id": "idle-1"}])
         self.assertEqual(self.coordinator.tick(self.adapter, allow_mutation=lambda: False), "draining")
         self.assertEqual(self.adapter.submissions, [])
 

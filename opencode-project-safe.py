@@ -1876,21 +1876,6 @@ def main():
             log("Pending observation unresolved; marker preserved: " + str(exc))
             sys.exit(2)
 
-    if sys.argv[1:] == ["--quota-evidence"]:
-        try:
-            marker = load_marker()
-            session_id = marker.get("session_id")
-            if not isinstance(session_id, str) or not session_id:
-                raise RuntimeError("Pending marker has no owned root session")
-            evidence = quota_evidence(session_id, marker)
-            if any(row.get("unresolved") for row in evidence):
-                raise RuntimeError("Structured quota error has unverified model identity")
-            print(json.dumps({"session_id": session_id, "evidence": evidence}, sort_keys=True))
-            sys.exit(0)
-        except Exception as exc:
-            log("Quota evidence unresolved; pending marker preserved: " + str(exc))
-            sys.exit(2)
-
     if sys.argv[1:] == ["--clear-unstarted"]:
         try:
             sys.exit(clear_unstarted())

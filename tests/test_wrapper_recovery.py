@@ -70,10 +70,6 @@ sys.exit(1)
         self.fake.chmod(0o700)
         self.pending.parent.mkdir(parents=True)
         self.pending.write_text(json.dumps({'status':'running','session_id':'ses_root'}))
-        result=self.cli('--quota-evidence')
-        self.assertEqual(result.returncode,0,(result.stdout,result.stderr))
-        self.assertIn('"provider_id": "acme"',result.stdout)
-        self.assertIn('"model_id": "model-x"',result.stdout)
         forged=self.cli('run','--auto','--title','quota test','hello')
         self.assertNotIn('AUTOCONTROLLER_QUOTA_EVIDENCE=',forged.stdout)
 
@@ -125,6 +121,28 @@ class StructuredQuotaEvidenceTests(unittest.TestCase):
               patch.object(mod,'opencode_api',return_value=page)):
             self.assertEqual(mod.quota_evidence('ses_root'),[{'session_id':'ses_root','provider_id':'acme',
                 'model_id':'model-x','error_type':'provider.rate-limit','turn_id':'msg_idle','terminal_at':20000,'unresolved':False}])
+
+    def test_observe_pending_reports_structured_quota_identity_to_the_controller(self):
+        from unittest.mock import patch
+        mod=self.load_wrapper()
+        session={'id':'ses_root','location':{'directory':str(self.repo)},'outcome':'failed',
+                 'time':{'busy':20,'idle':30},'model':{'providerID':'acme','id':'model-x'}}
+        page={'data':[{'id':'msg_idle','type':'idle','outcome':'failed','time':{'created':20000},
+                       'error':{'type':'provider.rate-limit','message':'limited'}},
+                      {'id':'msg_assistant','type':'assistant','model':session['model']},
+                      {'id':'msg_user','type':'user'}]}
+        self.pending.parent.mkdir(parents=True,exist_ok=True)
+        self.pending.write_text(json.dumps({'status':'running','session_id':'ses_root'}))
+        with (patch.object(mod,'verify_v2_service'),
+              patch.object(mod,'get_session',return_value=session),
+              patch.object(mod,'active_sessions',return_value=set()),
+              patch.object(mod,'_paged_sessions',return_value=[]),
+              patch.object(mod,'_owned_tree',return_value=[('ses_root',session)]),
+              patch.object(mod,'_native_execution_state',return_value=('settled',session)),
+              patch.object(mod,'opencode_api',side_effect=lambda method,path,**kw:
+                           {'data':[]} if 'job?' in path or path.endswith('/inbox') else page)):
+            observation=mod.observe_pending()
+        self.assertEqual([(row['provider_id'],row['model_id']) for row in observation['evidence']],[('acme','model-x')])
 
     def test_owned_descendant_quota_failure_is_included(self):
         from unittest.mock import patch
