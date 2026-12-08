@@ -72,7 +72,8 @@ class LegacyQuotaMigrationTests(unittest.TestCase):
 
     def test_owned_observed_quota_evidence_attributes_legacy_block_to_its_model(self):
         w = self.worker()
-        observation = {'state': 'stopped', 'text': '', 'evidence': [{
+        observation = {'state': 'stopped', 'text': '', 'attempt_id': 'ses_1', 'complete': True,
+                       'evidence': [{
             'session_id': 'ses_1', 'turn_id': 'msg_1', 'provider_id': MODEL[0],
             'model_id': MODEL[1], 'error_type': 'provider.rate-limit', 'unresolved': False}]}
         with patch.object(m, 'command', return_value=json.dumps(observation)):
@@ -108,7 +109,10 @@ class LegacyQuotaMigrationTests(unittest.TestCase):
             # Reconstruct the worker/coordinator each poll against the same durable state.
             w = self.worker(resolver=lambda: MODEL)
             observed_rows = rows if poll % 2 == 0 else list(reversed(rows))
-            observation = {'state': 'unresolved', 'text': '', 'evidence': observed_rows}
+            identities = [f"{row['session_id']}/{row['turn_id']}" for row in observed_rows]
+            observation = {'state': 'unresolved', 'text': '', 'evidence': observed_rows,
+                           'attempt_id': 'ses_root', 'complete': True,
+                           'unresolved_identities': identities}
             with patch.object(m, 'command', return_value=json.dumps(observation)):
                 w.observe_pending()
             w.quota.tick(adapter)
@@ -119,8 +123,8 @@ class LegacyQuotaMigrationTests(unittest.TestCase):
                     self.assertFalse(allowed)
         self.assertEqual(len(adapter.submissions), 1)
         state = m.json_read(self.path)
-        self.assertEqual(state['unresolved_seen']['project:app'], [sorted(
-            f'ses_child_{i}/msg_{i}' for i in range(40))])
+        self.assertEqual(len(state['sources']['project:app']['identities']), 40)
+        self.assertFalse(state.get('unresolved'))
         self.assertFalse(w.quota_blocked())
         with paid_admission(self.path) as allowed:
             self.assertTrue(allowed)

@@ -73,9 +73,10 @@ def _file_lock(path):
 
 
 @contextmanager
-def paid_admission(path):
+def paid_admission(path, *, project_source=None, attempt_id=None, evidence=None):
     """Yield whether a new paid CLI turn is allowed, under the shared lock.
 
+    Optional project evidence is checked under this same lock before recovery.
     Callers must hold this context only through the CLI process spawn. Missing
     state means open; malformed/unknown state fails closed. The lock path is
     exactly the same one used by :class:`QuotaCoordinator`.
@@ -90,7 +91,33 @@ def paid_admission(path):
         except (OSError, UnicodeError, json.JSONDecodeError):
             raw = None
         allowed = missing or _state_allows_admission(raw)
+        if allowed and project_source is not None:
+            record = raw.get("sources", {}).get(project_source, {}) if isinstance(raw, dict) else {}
+            rows = record.get("identities", {}) if isinstance(record, dict) else {}
+            allowed = record.get("attempt") == attempt_id
+            for identity, model in (evidence or {}).items():
+                reported = rows.get(identity, "missing")
+                if model is None:
+                    allowed = allowed and reported != "missing"
+                else:
+                    allowed = allowed and reported == list(model)
         yield allowed
+
+
+def project_attribution(path, source_id: str, attempt_id: str, identities) -> dict:
+    """Return the gate's explicit model attribution for this attempt's identities (read-only, locked)."""
+    with _file_lock(path):
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            return {}
+    record = raw.get("sources", {}).get(source_id, {}) if isinstance(raw, dict) else {}
+    if not isinstance(record, dict) or record.get("attempt") != attempt_id:
+        return {}
+    rows = record.get("identities", {})
+    return {identity: (rows[identity][0], rows[identity][1]) for identity in identities
+            if isinstance(rows.get(identity), list) and len(rows[identity]) == 2
+            and all(isinstance(part, str) and part for part in rows[identity])}
 
 
 def _validate_state(raw: Any, *, legacy_ok: bool = True) -> dict:
@@ -101,28 +128,30 @@ def _validate_state(raw: Any, *, legacy_ok: bool = True) -> dict:
             return {"schema": 1, "models": {}, "sources": {}, "unresolved": {},
                     "probe": None, "legacy_blocked": True, "legacy": raw}
         raise ValueError("unknown quota state schema")
-    if (set(raw) - {"schema", "models", "sources", "unresolved", "unresolved_seen", "probe",
+    if (set(raw) - {"schema", "models", "sources", "unresolved", "probe",
                     "legacy_blocked", "legacy"}):
         raise ValueError("unknown quota state fields")
     models, sources = raw.get("models"), raw.get("sources")
     if not isinstance(models, dict) or not isinstance(sources, dict):
         raise ValueError("invalid quota state shape")
     unresolved = raw.get("unresolved", {})
-    if (not isinstance(unresolved, dict) or
+    sources = raw.get("sources", {})
+    project_sources = ({key: value for key, value in sources.items()
+                        if isinstance(value, dict) and "attempt" in value}
+                       if isinstance(sources, dict) else {})
+    if (not isinstance(unresolved, dict) or not isinstance(sources, dict) or
             any(not isinstance(identities, list) or
                 any(not isinstance(identity, str) or not identity for identity in identities) or
                 identities != sorted(set(identities))
-                for identities in unresolved.values())):
+                for identities in unresolved.values()) or
+            any(not isinstance(value.get("identities"), dict) or
+                any(not isinstance(identity, str) or not identity or
+                    (model is not None and (not isinstance(model, list) or len(model) != 2 or
+                     not all(isinstance(part, str) and part for part in model)))
+                    for identity, model in value.get("identities", {}).items())
+                for value in project_sources.values())):
         raise ValueError("invalid unresolved quota state")
-    unresolved_seen = raw.get("unresolved_seen", {})
-    if (not isinstance(unresolved_seen, dict) or
-            any(not isinstance(history, list) or
-                any(not isinstance(snapshot, list) or
-                    any(not isinstance(identity, str) or not identity for identity in snapshot) or
-                    snapshot != sorted(set(snapshot))
-                    for snapshot in history)
-                for history in unresolved_seen.values())):
-        raise ValueError("invalid unresolved quota snapshot history")
+
     for key, record in models.items():
         _parse_model(key)
         if (not isinstance(record, dict) or
@@ -143,7 +172,9 @@ def _state_allows_admission(raw: Any) -> bool:
         state = _validate_state(raw, legacy_ok=False)
     except (TypeError, ValueError):
         return False
-    if state.get("legacy_blocked") or state.get("unresolved"):
+    if state.get("legacy_blocked") or state.get("unresolved") or any(
+            any(model is None for model in source.get("identities", {}).values())
+            for source in state.get("sources", {}).values() if isinstance(source, dict)):
         return False
     return not any(record["generation"] > record["cleared"]
                    for record in state["models"].values())
@@ -272,14 +303,14 @@ class QuotaCoordinator:
             self._write(state)
             return bool(new_rows)
 
-    def report_unresolved(self, source_id: str, identities) -> bool:
-        """Record a canonical source snapshot of model-less terminal identities.
+    def report_unresolved(self, source_id: str, attempt_id: str, identities) -> bool:
+        """Record a release caller's unresolved identities for one attempt, without eviction.
 
-        A string remains accepted for singleton callers such as release decisions.
-        Project callers pass the complete observation batch atomically.
+        Identities are retained per attempt exactly like project observations: a new
+        attempt replaces the previous set, so state is bounded by the current attempt.
         """
-        if not isinstance(source_id, str) or not source_id:
-            raise ValueError("source_id is required")
+        if not isinstance(source_id, str) or not source_id or not isinstance(attempt_id, str) or not attempt_id:
+            raise ValueError("source and attempt identities are required")
         if isinstance(identities, str):
             identities = [identities]
         if not isinstance(identities, (list, tuple, set, frozenset)):
@@ -292,19 +323,76 @@ class QuotaCoordinator:
             return False
         with self.lock, _file_lock(self.path):
             state = self._read()
-            history = state.setdefault("unresolved_seen", {}).setdefault(source_id, [])
-            if snapshot in history:
-                return False
-            previous = set().union(*(set(prior) for prior in history)) if history else set()
-            additions = set(snapshot) - previous
+            sources = state.setdefault("sources", {})
+            unresolved = state.setdefault("unresolved", {})
+            old = sources.get(source_id, {})
+            same_attempt = isinstance(old, dict) and old.get("attempt") == attempt_id
+            kept = dict(old.get("identities", {})) if same_attempt else {}
+            additions = set(snapshot) - set(kept)
             if not additions:
                 return False
-            history.append(snapshot)
-            del history[:-32]
-            unresolved = state.setdefault("unresolved", {})
-            unresolved[source_id] = sorted(set(unresolved.get(source_id, [])) | additions)
+            # Same-attempt identities keep any model already attributed; a new attempt replaces them.
+            sources[source_id] = {"attempt": attempt_id,
+                                  "identities": {**kept, **{identity: None for identity in additions}}}
+            previous = set(unresolved.get(source_id, [])) if same_attempt else set()
+            unresolved[source_id] = sorted(previous | additions)
+
             self._write(state)
             return True
+
+    def report_project_observation(self, source_id: str, attempt_id: str, reports,
+                                   unresolved, *, resolves_legacy=False) -> bool:
+        """Merge complete quota evidence for the wrapper-owned current attempt."""
+        if not isinstance(source_id, str) or not source_id or not isinstance(attempt_id, str) or not attempt_id:
+            raise ValueError("source and attempt identities are required")
+        known = self._normalize_reports(reports)
+        unknown = sorted(set(unresolved))
+        if any(not isinstance(identity, str) or not identity for identity in unknown):
+            raise ValueError("unresolved identities must be non-empty strings")
+        rows = {row["terminal_id"]: tuple(row["model"]) for row in known}
+        if set(rows) & set(unknown):
+            raise ValueError("one terminal identity cannot be both attributed and unresolved")
+        observed = {**rows, **{identity: None for identity in unknown}}
+        with self.lock, _file_lock(self.path):
+            state = self._read()
+            sources = state.setdefault("sources", {})
+            old = sources.get(source_id, {})
+            identities = (dict(old.get("identities", {}))
+                          if old.get("attempt") == attempt_id else {})
+            current_unresolved = set(state.setdefault("unresolved", {}).get(source_id, []))
+            previous_unresolved = set(current_unresolved)
+            models = state.setdefault("models", {})
+            if old.get("attempt") != attempt_id:
+                current_unresolved.clear()
+                state["unresolved"].pop(source_id, None)
+            changed = old.get("attempt") != attempt_id
+            for identity, model in observed.items():
+                prior_model = identities.get(identity, "missing")
+                if model is not None and prior_model not in ("missing", None, list(model)):
+                    key = _model_key(model)
+                    models.setdefault(key, {"generation": 0, "cleared": 0})["generation"] += 1
+                    identities[identity] = list(model)
+                    current_unresolved.discard(identity)
+                    changed = True
+                    continue
+                if prior_model == "missing" or (prior_model is None and model is not None):
+                    identities[identity] = None if model is None else list(model)
+                    if model is None:
+                        current_unresolved.add(identity)
+                    else:
+                        current_unresolved.discard(identity)
+                        key = _model_key(model)
+                        models.setdefault(key, {"generation": 0, "cleared": 0})["generation"] += 1
+                    changed = True
+            sources[source_id] = {"attempt": attempt_id, "identities": identities}
+            if current_unresolved:
+                state["unresolved"][source_id] = sorted(current_unresolved)
+            else:
+                state["unresolved"].pop(source_id, None)
+            attributed = resolves_legacy and known and _attribute_legacy(state, known)
+            if changed or attributed or current_unresolved != previous_unresolved:
+                self._write(state)
+            return changed or bool(attributed)
 
     def blocked(self) -> bool:
         with self.lock, _file_lock(self.path):
@@ -353,9 +441,17 @@ class QuotaCoordinator:
                             key, {"generation": 0, "cleared": 0})
                         unresolved = state.get("unresolved") or {}
                         if unresolved:
-                            # The whole batch becomes one pending model generation.
-                            # Repeated snapshot rows were removed by the caller/coordinator.
+                            for source_id, identities in unresolved.items():
+                                source = state.get("sources", {}).get(source_id, {})
+                                attempt = source.get("attempt") if isinstance(source, dict) else None
+                                rows = source.get("identities", {}) if isinstance(source, dict) else {}
+                                for identity in identities:
+                                    if rows.get(identity) is None:
+                                        rows[identity] = list(model)
+                                if isinstance(source, dict) and attempt is not None:
+                                    source["identities"] = rows
                             record["generation"] += 1
+                            state["unresolved"] = {}
                         elif record["generation"] == record["cleared"]:
                             record["generation"] += 1
                         state["legacy_blocked"] = False
@@ -536,6 +632,9 @@ class QuotaCoordinator:
                 current = state.get("probe")
                 if not current or current.get("session_id") != session_id or current.get("turn_id") != turn_id:
                     return "stale"
+                if not current.get("submit_intent"):
+                    record = state.get("models", {}).get(_model_key(model), {})
+                    current["generation"] = int(record.get("generation", current.get("generation", 0)))
                 current["phase"] = "pending-submit"
                 current["submit_intent"] = True
                 self._write(state)

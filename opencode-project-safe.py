@@ -12,7 +12,7 @@ import urllib.parse
 from contextlib import nullcontext
 from pathlib import Path, PurePosixPath
 
-from ai_quota import QUOTA_ERROR_TYPES, paid_admission
+from ai_quota import QUOTA_ERROR_TYPES, paid_admission, project_attribution
 
 ROOT = Path(os.environ["AUTONOMY_PROJECT_ROOT"]).expanduser().resolve()
 PROJECT_NAME = os.environ["AUTONOMY_PROJECT_NAME"]
@@ -661,7 +661,23 @@ Only once reconciliation is complete, emit this as the final line:
 """
 
 
-def resume_turn(session_id, marker):
+def _quota_evidence_unchanged(observed, current_rows):
+    """True when fresh native rows name exactly the observed identities, with no new model.
+
+    ``observed`` maps identity -> (provider, model) or None (unresolved). Gate attribution may
+    have resolved an observed identity since; native rows are model-less then, so they still match.
+    """
+    current = {f"{row['session_id']}/{row['turn_id']}": row for row in current_rows}
+    if set(current) != set(observed):
+        return False
+    for identity, row in current.items():
+        native = (row["provider_id"], row["model_id"]) if row.get("provider_id") and row.get("model_id") else None
+        if native is not None and observed.get(identity) is None:
+            return False
+    return True
+
+
+def resume_turn(session_id, marker, quota_context=None):
     if get_session_optional(
         session_id
     ) is None:
@@ -705,7 +721,19 @@ def resume_turn(session_id, marker):
         + session_id
     )
 
-    with _paid_admission() as allowed:
+    evidence = quota_context.get("evidence") if quota_context else None
+    attempt_id = quota_context.get("attempt_id") if quota_context else None
+    if quota_context:
+        evidence = {identity: model for identity, model in evidence.items()
+                    if identity in quota_context.get("unresolved", set()) or model is not None}
+        # Late native re-read, outside the flock: any structured quota identity or
+        # active work that differs from the observed set fails closed before spawn.
+        # Residual window: a client starting a turn after this read is still caught by
+        # the post-spawn quota_evidence check in finish_recovery.
+        if not _quota_evidence_unchanged(evidence, quota_evidence(session_id, marker)) or active_sessions():
+            raise RuntimeError("Native quota evidence changed before admission; no recovery spawned")
+    admission = _paid_admission(marker if quota_context else None, evidence, attempt_id)
+    with admission as allowed:
         if not allowed:
             raise RuntimeError("Shared AI quota state blocks paid recovery admission")
         marker["pid"] = os.getpid()
@@ -743,18 +771,24 @@ def resume_turn(session_id, marker):
     )
 
 
-def finish_recovery(session_id, marker):
+def finish_recovery(session_id, marker, quota_context=None):
+    first_turn = True
+    observed_ids = set(quota_context.get("evidence", {})) if quota_context else set()
     while True:
         # A controller-supplied open quota gate authorizes same-root continuation
-        # past an already-reported failure; fresh failures below still stop it.
-        if not os.environ.get("AUTONOMY_QUOTA_STATE") and quota_evidence(session_id, marker):
-            raise RuntimeError("Structured quota failure in owned session tree; pending cycle preserved")
+        # past the already-reported failures; new terminal failures still stop it.
+        current = quota_evidence(session_id, marker)
+        if any(f"{row['session_id']}/{row['turn_id']}" not in observed_ids for row in current):
+            raise RuntimeError("New structured quota failure in owned session tree; pending cycle preserved")
         saw_descendant = resume_turn(
             session_id,
             marker,
+            quota_context if first_turn else None,
         )
-        if quota_evidence(session_id, marker):
-            raise RuntimeError("Structured quota failure in owned session tree; pending cycle preserved")
+        first_turn = False
+        current = quota_evidence(session_id, marker)
+        if any(f"{row['session_id']}/{row['turn_id']}" not in observed_ids for row in current):
+            raise RuntimeError("New structured quota failure in owned session tree; pending cycle preserved")
 
         if not saw_descendant:
             break
@@ -873,32 +907,21 @@ def _recover_unallocated_session(marker):
     """Recover a quota-mode marker committed before native session allocation."""
     session_id = marker.get("session_id")
     title = marker.get("title")
-    if (marker.get("session_allocated") is not False or marker.get("status") != "starting"
+    if (marker.get("status") != "starting"
             or not isinstance(session_id, str) or not session_id
             or not isinstance(title, str) or not title or previous_guard_alive(marker)):
+        return
+    if marker.get("session_allocated") is not False:
         return
     existing = get_session_optional(session_id)
     if existing is None:
         if active_sessions() or find_root_session_by_title(title):
             raise RuntimeError("Unallocated pending session is ambiguous; marker preserved")
-        payload = {
-            "id": session_id, "title": title, "location": {"directory": str(ROOT)},
-            **({"agent": marker["agent"]} if marker.get("agent") else {}),
-            "metadata": {"autocontroller": {"project": PROJECT_NAME, "root": True}},
-        }
-        try:
-            opencode_api("POST", "/api/session", payload=payload)
-        except RuntimeError:
-            # POST may have committed even when its response was lost. Re-read only
-            # this exact ID; any uncertainty preserves the pending marker.
-            existing = get_session_optional(session_id)
-            if existing is None:
-                raise
-        if existing is None:
-            existing = get_session_optional(session_id)
+        return
     _verify_preallocated_session(existing, session_id, title)
-    marker["session_allocated"] = True
-    save_marker(marker)
+    if marker.get("session_allocated") is False:
+        marker["session_allocated"] = True
+        save_marker(marker)
 
 
 def recover_pending_cycle():
@@ -913,25 +936,53 @@ def recover_pending_cycle():
             + str(marker.get("pid"))
         )
 
-    _recover_unallocated_session(marker)
-    marker = load_marker()
-    session_id = resolve_pending_root(
-        marker
-    )
+    session_id = marker.get("session_id")
+    if (marker.get("status") == "starting" and marker.get("session_allocated") is False
+            and isinstance(session_id, str) and session_id and os.environ.get("AUTONOMY_QUOTA_STATE")):
+        # A committed allocation is retained for exact-ID recovery; a conclusive
+        # not-found result lets normal scheduling retry without a duplicate root.
+        if previous_guard_alive(marker):
+            raise RuntimeError("Previous guard process is still running; marker preserved")
+        title = marker.get("title")
+        if not isinstance(title, str) or not title:
+            raise RuntimeError("Unallocated marker lacks unique title; marker preserved")
+        exact = get_session_optional(session_id)
+        if exact is None:
+            if previous_guard_alive(marker) or active_sessions() or not repo_ready():
+                raise RuntimeError("Unallocated pending root is not safely retryable; marker preserved")
+            if find_root_session_by_title(title) is not None:
+                raise RuntimeError("Unallocated root title is ambiguous; marker preserved")
+            return "absent"
+        _verify_preallocated_session(exact, session_id, title)
+        if previous_guard_alive(marker) or active_sessions() or not repo_ready():
+            raise RuntimeError("Exact allocated root is not safely unstarted; marker preserved")
+        if find_root_session_by_title(title) != session_id:
+            raise RuntimeError("Exact allocated root title is ambiguous; marker preserved")
+        return "allocated"
+    session_id = resolve_pending_root(marker)
 
     observation = None
+    quota_context = None
     if os.environ.get("AUTONOMY_QUOTA_STATE"):
         observation = observe_pending()
         # The controller asks for a paid continuation only when deterministic
-        # evidence did not release this settled root.
+        # evidence did not release this settled root. Exact evidence is rechecked
+        # under the admission flock immediately around the recovery spawn.
         if observation["state"] not in {"settled", "stopped", "unstarted"}:
             raise RuntimeError("Pending root is not positively stopped; no recovery prompt admitted")
-        if any(row.get("unresolved") for row in observation.get("evidence", [])):
-            raise RuntimeError("Unresolved quota identity in owned session tree; pending cycle preserved")
-        if observation.get("evidence"):
-            with _paid_admission() as allowed:
-                if not allowed:
-                    raise RuntimeError("Shared quota gate still blocked; recovery not admitted")
+        if not observation.get("complete"):
+            raise RuntimeError("Incomplete observation cannot authorize a recovery turn")
+        quota_context = {
+            "attempt_id": observation.get("attempt_id"),
+            "evidence": {
+                f"{row['session_id']}/{row['turn_id']}":
+                ((row["provider_id"], row["model_id"])
+                 if row.get("provider_id") and row.get("model_id") else None)
+                for row in observation["evidence"]
+            },
+            "unresolved": set(observation.get("unresolved_identities", []))
+        }
+        quota_context["evidence"].update({identity: None for identity in observation.get("unresolved_identities", [])})
 
     active = active_sessions()
 
@@ -998,6 +1049,7 @@ def recover_pending_cycle():
     finish_recovery(
         session_id,
         marker,
+        quota_context,
     )
 
     return True
@@ -1154,13 +1206,23 @@ def clear_unstarted():
     if not STATE.exists():
         raise RuntimeError("No quota marker to clear")
     marker=load_marker()
-    if marker.get("session_id") or marker.get("status")!="starting" or previous_guard_alive(marker):
-        raise RuntimeError("Marker may belong to a real session; refusing removal")
+    if marker.get("status")!="starting" or previous_guard_alive(marker):
+        raise RuntimeError("Marker may belong to a live/committed session; refusing removal")
+    session_id=marker.get("session_id")
     title=marker.get("title")
     if not isinstance(title,str) or not title:
         raise RuntimeError("Marker lacks its unique title")
     if active_sessions() or find_root_session_by_title(title):
         raise RuntimeError("Session may exist; refusing marker removal")
+    if session_id:
+        existing=get_session_optional(session_id)
+        if existing is not None:
+            _verify_preallocated_session(existing,session_id,title)
+            if not repo_ready():
+                raise RuntimeError("Checkout not safe to retry")
+            STATE.unlink()
+            log("Cleared exact owned but unstarted session marker; same task may retry")
+            return 0
     if not repo_ready():
         raise RuntimeError("Checkout not safe to retry")
     STATE.unlink()
@@ -1466,9 +1528,16 @@ def _structured_quota_error(error):
     return error.get("type") in QUOTA_ERROR_TYPES if isinstance(error, dict) else False
 
 
-def _paid_admission():
+def _paid_admission(marker=None, evidence=None, attempt_id=None):
     path = os.environ.get("AUTONOMY_QUOTA_STATE")
-    return paid_admission(Path(path)) if path else nullcontext(True)
+    if not path:
+        return nullcontext(True)
+    # Only reported quota evidence needs exact attempt-scoped checks; a root with none keeps the
+    # global gate check (which still fails closed on any open quota state).
+    project_source = f"project:{PROJECT_NAME}" if marker and evidence else None
+    attempt_id = attempt_id if project_source else None
+    return paid_admission(Path(path), project_source=project_source,
+                          attempt_id=attempt_id, evidence=evidence)
 
 
 def _owned_tree(root_id):
@@ -1555,6 +1624,15 @@ def observe_pending():
         return {"state": "unstarted", "evidence": [], "text": "", "head_before": None}
     marker = load_marker()
     root_id = marker.get("session_id")
+    if (root_id and marker.get("status") == "starting" and marker.get("session_allocated") is False
+            and os.environ.get("AUTONOMY_QUOTA_STATE")):
+        # Exact preallocated ID never created: conclusively unstarted only when nothing owns it.
+        title = marker.get("title")
+        if (get_session_optional(root_id) is None and isinstance(title, str) and title
+                and not previous_guard_alive(marker) and not active_sessions() and repo_ready()
+                and find_root_session_by_title(title) is None):
+            return {"state": "unstarted", "evidence": [], "text": "", "head_before": marker.get("head_before"),
+                    "attempt_id": root_id, "complete": True, "unresolved_identities": []}
     if not root_id:
         title = marker.get("title")
         matches = find_root_session_by_title(title) if isinstance(title, str) and title else None
@@ -1590,9 +1668,20 @@ def observe_pending():
     if active and not set(active).issubset({sid for sid, _ in tree}):
         raise RuntimeError("Foreign active project session prevents pending observation")
     evidence = quota_evidence(root_id, marker)
-    if any(item.get("unresolved") for item in evidence):
-        return {"state": "unresolved", "evidence": evidence, "text": "", "head_before": marker.get("head_before")}
-    base = {"evidence": evidence, "text": "", "head_before": marker.get("head_before")}
+    native_unresolved = [f"{row['session_id']}/{row['turn_id']}" for row in evidence if row.get("unresolved")]
+    state_path = os.environ.get("AUTONOMY_QUOTA_STATE")
+    # An explicit gate attribution for this exact attempt resolves a model-less native terminal.
+    attributed = (project_attribution(Path(state_path), f"project:{PROJECT_NAME}", root_id, native_unresolved)
+                  if state_path and native_unresolved else {})
+    for row in evidence:
+        identity = f"{row['session_id']}/{row['turn_id']}"
+        if identity in attributed:
+            row["provider_id"], row["model_id"] = attributed[identity]
+            row["unresolved"] = False
+    unresolved_ids = [identity for identity in native_unresolved if identity not in attributed]
+    base = {"evidence": evidence, "text": "", "head_before": marker.get("head_before"),
+            "attempt_id": root_id, "complete": True,
+            "unresolved_identities": unresolved_ids}
     if jobs or inboxes:
         return {"state": "unresolved", **base}
     if active_owned:
@@ -1603,6 +1692,8 @@ def observe_pending():
         return {"state": "active", **base}
     if states[0][0] == "unstarted":
         return {"state": "unstarted", **base}
+    if unresolved_ids:
+        return {"state": "unresolved", **base}
     if any(state == "unstarted" for state, _ in states[1:]):
         return {"state": "unresolved", **base}
     root_session = tree[0][1]
@@ -1896,9 +1987,10 @@ def main():
         reuse_session = None
         if STATE.exists():
             recovery_result = recover_pending_cycle()
-            if recovery_result is not False:
+            if recovery_result is True:
                 sys.exit(0)
-            reuse_session = load_marker().get("session_id")
+            reuse_session = (load_marker().get("session_id")
+                             if STATE.exists() and recovery_result != "absent" else None)
 
         if not repo_ready():
             raise RuntimeError(
@@ -1951,8 +2043,12 @@ def main():
             "--title",
         )
 
+        retry_marker = load_marker() if STATE.exists() and os.environ.get("AUTONOMY_QUOTA_STATE") else {}
+        retry_preallocation = (retry_marker.get("status") == "starting"
+                               and retry_marker.get("session_allocated") is False)
         unique_title = (
             load_marker().get("title") if reuse_session else
+            retry_marker.get("title") if retry_preallocation else
             requested_title + " [guard:" + str(int(time.time())) + "-" + str(os.getpid()) + "]"
         )
 
@@ -1968,8 +2064,8 @@ def main():
         )
 
         quota_managed = bool(os.environ.get("AUTONOMY_QUOTA_STATE"))
-        session_id = reuse_session or ("ses_" + secrets.token_hex(16) if quota_managed else None)
-        marker = load_marker() if reuse_session else {
+        session_id = reuse_session or (load_marker().get("session_id") if STATE.exists() and quota_managed else None) or ("ses_" + secrets.token_hex(16) if quota_managed else None)
+        marker = load_marker() if reuse_session or retry_preallocation else {
             "started": time.time(),
             "pid": os.getpid(),
             "boot_id": current_boot_id(),
@@ -1980,6 +2076,10 @@ def main():
             "session_id": session_id,
             "session_allocated": False,
         }
+        if quota_managed and retry_preallocation:
+            marker.update(retry_marker)
+            marker.update(status="starting", pid=os.getpid(), boot_id=current_boot_id())
+            session_id = marker.get("session_id")
 
         if agent and not marker.get("agent"):
             marker["agent"] = agent
@@ -2000,9 +2100,11 @@ def main():
             + unique_title
         )
 
-        if not reuse_session:
+        if not reuse_session and not retry_preallocation:
             save_marker(marker, exclusive=True)
-        if quota_managed and not reuse_session:
+        elif retry_preallocation:
+            save_marker(marker)
+        if quota_managed and marker.get("session_allocated") is False:
             created = opencode_api("POST", "/api/session", payload={
                 "id": session_id, "title": unique_title, "location": {"directory": str(ROOT)},
                 **({"agent": agent} if agent else {}),
@@ -2011,6 +2113,9 @@ def main():
             _verify_preallocated_session(created, session_id, unique_title)
             marker["session_allocated"] = True
             save_marker(marker)
+        elif quota_managed and marker.get("session_allocated"):
+            created = get_session_optional(session_id)
+            _verify_preallocated_session(created, session_id, unique_title)
         with _paid_admission() as allowed:
             if not allowed:
                 raise RuntimeError("Shared AI quota state blocks paid project admission")

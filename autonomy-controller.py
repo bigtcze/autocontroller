@@ -996,7 +996,15 @@ class ProjectWorker:
             evidence=observation["evidence"]
             if not isinstance(evidence,list) or not isinstance(observation.get("text",""),str):
                 raise ValueError("bad payload")
+            attempt_id=observation.get("attempt_id")
             reports,unresolved=[],[]
+            unresolved_ids=observation.get("unresolved_identities", [])
+            if (not isinstance(unresolved_ids,list) or
+                    any(not isinstance(identity,str) or not identity for identity in unresolved_ids)):
+                raise ValueError("bad unresolved identities")
+            unresolved.extend(unresolved_ids)
+            if (evidence or unresolved) and (not isinstance(attempt_id,str) or not attempt_id):
+                raise ValueError("quota observation is not attempt-scoped")
             for row in evidence:
                 session,turn=row["session_id"],row["turn_id"]
                 if (not all(isinstance(part,str) and part for part in (session,turn)) or
@@ -1011,10 +1019,11 @@ class ProjectWorker:
         except (ValueError,TypeError,KeyError) as exc:
             raise ControllerError("Invalid OpenCode pending observation; checkpoint retained") from exc
         source=f"project:{self.name}"
-        changed=self.quota.report_unresolved(source,unresolved)
-        if reports:
-            # Owned, structured evidence with a provider/model attributes a legacy
-            # block to that model. The model's normal probe must still succeed.
+        changed=False
+        if evidence or unresolved:
+            changed=self.quota.report_project_observation(source,attempt_id,reports,unresolved,
+                                                           resolves_legacy=True)
+        elif reports:
             changed=self.quota.report_failures(source,reports,resolves_legacy=True) or changed
         if evidence:
             checkpoint=json_read(self.cycle_state,None)
@@ -2544,7 +2553,7 @@ class ProjectWorker:
                     if evidence is None:
                         # The CLI supplied typed quota evidence and a unique current session, but model
                         # attribution could not be verified. Preserve the gate rather than downgrade it.
-                        self.quota.report_unresolved(source_id,session_id)
+                        self.quota.report_unresolved(source_id,session_id,[session_id])
                     else:
                         provider_id,model_id,terminal_id=evidence
                         self.quota.report_failures(source_id,[{"model":(provider_id,model_id),

@@ -76,6 +76,29 @@ class QuotaTests(unittest.TestCase):
         self.adapter = Adapter()
         self.model = ("provider", "model-a")
 
+    def test_fresh_submit_intent_captures_latest_model_generation(self):
+        self.coordinator.report_failures("project:one", [{"model": self.model, "terminal_id": "idle-1"}])
+        coordinator = self.coordinator
+        class ReportingAdapter(Adapter):
+            reported = False
+            def preflight(inner, model, session_id, turn_id):
+                if not inner.reported:
+                    inner.reported = True
+                    coordinator.report_failures("project:two", [
+                        {"model": model, "terminal_id": "idle-2"}])
+        adapter = ReportingAdapter()
+        self.assertEqual(self.coordinator.tick(adapter), "submitted")
+        state = self.store.read(self.path)
+        key = json.dumps(list(self.model), separators=(",", ":"))
+        self.assertEqual(state["models"][key]["generation"], 2)
+        self.assertEqual(state["probe"]["generation"], 2,
+                         "the fresh intent captures the latest model generation")
+        sub = adapter.submissions[-1]
+        adapter.finish(sub, "succeeded", response_provider=self.model[0],
+                       response_model=self.model[1], response_turn_id=sub[2])
+        self.assertEqual(self.coordinator.tick(adapter), "cleared")
+        self.assertFalse(self.coordinator.blocked())
+
     def test_submit_restart_adopts_persisted_session_and_turn(self):
         self.coordinator.report_failures("project:one", [{"model": self.model, "terminal_id": "idle-1"}])
         self.assertEqual(self.coordinator.tick(self.adapter), "submitted")
@@ -369,11 +392,11 @@ class QuotaTests(unittest.TestCase):
 
     def test_unknown_model_report_blocks_admission(self):
         self.assertTrue(self._admission())
-        self.coordinator.report_unresolved("release", "idle-no-model")
+        self.coordinator.report_unresolved("release", "attempt-1", ["idle-no-model"])
         self.assertFalse(self._admission())
 
     def test_unresolved_block_clears_only_through_resolver_model_probe(self):
-        self.coordinator.report_unresolved("release-decision:alpha", "ses_1")
+        self.coordinator.report_unresolved("release-decision:alpha", "ses_1", ["ses_1"])
         self.assertFalse(self._admission())
         coord = QuotaCoordinator(self.path, self.lock, self.store.read, self.store.write,
                                  clock=lambda: self.now[0], session_id_factory=self.session_id,
@@ -389,7 +412,7 @@ class QuotaTests(unittest.TestCase):
         self.assertTrue(self._admission())
 
     def test_unresolved_block_without_resolver_model_stays_and_never_probes(self):
-        self.coordinator.report_unresolved("release-decision:alpha", "ses_1")
+        self.coordinator.report_unresolved("release-decision:alpha", "ses_1", ["ses_1"])
         for resolver in (lambda: None, lambda: 1 / 0):
             with self.subTest(resolver=resolver):
                 coord = QuotaCoordinator(self.path, self.lock, self.store.read, self.store.write,
@@ -402,14 +425,14 @@ class QuotaTests(unittest.TestCase):
         self.assertEqual(self.adapter.ensure_calls, [])
 
     def test_unresolved_report_during_in_flight_probe_is_not_cleared_by_its_success(self):
-        self.coordinator.report_unresolved("release-decision:alpha", "ses_A")
+        self.coordinator.report_unresolved("release-decision:alpha", "ses_A", ["ses_A"])
         resolver_coord = QuotaCoordinator(self.path, self.lock, self.store.read, self.store.write,
                                           clock=lambda: self.now[0], session_id_factory=self.session_id,
                                           turn_id_factory=self.turn_id, legacy_model_resolver=lambda: self.model)
         self.assertEqual(resolver_coord.tick(self.adapter), "submitted")
         older = self.adapter.submissions[-1]
         # A newer unresolved failure arrives while the probe for the older one is in flight.
-        self.coordinator.report_unresolved("project:beta", "ses_B/msg_idle")
+        self.coordinator.report_unresolved("project:beta", "ses_B", ["ses_B/msg_idle"])
         self.adapter.finish(older, "succeeded", response_provider=self.model[0],
                             response_model=self.model[1], response_turn_id=older[2])
         resolver_coord.tick(self.adapter)
@@ -426,12 +449,63 @@ class QuotaTests(unittest.TestCase):
         self.assertEqual(resolver_coord.tick(self.adapter), "cleared")
         self.assertFalse(resolver_coord.blocked())
 
+    def test_project_identity_return_after_many_changes_remains_deduplicated(self):
+        source, attempt = "project:app", "ses_root"
+        self.coordinator.report_project_observation(source, attempt, [], ["old/msg"])
+        coord = QuotaCoordinator(self.path, self.lock, self.store.read, self.store.write,
+                                 clock=lambda: self.now[0], session_id_factory=self.session_id,
+                                 turn_id_factory=self.turn_id, legacy_model_resolver=lambda: self.model)
+        for index in range(40):
+            coord.report_project_observation(source, attempt, [], [f"child-{index}/msg"])
+        before = self.store.read(self.path)["models"]
+        self.coordinator.report_project_observation(source, attempt, [], ["old/msg"])
+        self.assertEqual(self.store.read(self.path)["models"], before)
+        self.assertIn("old/msg", self.store.read(self.path)["unresolved"][source])
+
+    def test_project_complete_observations_retain_evidence_across_many_changes(self):
+        source, attempt = "project:app", "ses_root"
+        coord = self.coordinator
+        coord.report_project_observation(source, attempt, [], ["old/msg"])
+        for index in range(40):
+            coord.report_project_observation(source, attempt, [], [f"child-{index}/msg"])
+        coord.report_project_observation(source, attempt, [], ["old/msg"])
+        state = self.store.read(self.path)
+        self.assertIn("old/msg", state["unresolved"][source])
+        self.assertIn("old/msg", state["sources"][source]["identities"])
+        self.assertEqual(len(state["sources"][source]["identities"]), 41)
+
+    def test_project_identity_is_attributed_when_model_becomes_available(self):
+        source, attempt, identity = "project:app", "ses_root", "child/msg"
+        self.coordinator.report_project_observation(source, attempt, [], [identity])
+        self.assertFalse(self._admission())
+        self.coordinator.report_project_observation(
+            source, attempt, [{"model": self.model, "terminal_id": identity}], [])
+        state = self.store.read(self.path)
+        self.assertEqual(state["sources"][source]["identities"][identity], list(self.model))
+        self.assertNotIn(source, state["unresolved"])
+        self.assertFalse(self._admission(), "model attribution creates a pending probe")
+
+    def test_project_unresolved_attribution_is_attempt_scoped_and_current_probe_clears(self):
+        source, attempt = "project:app", "ses_root"
+        self.coordinator.report_project_observation(source, attempt, [], ["child/msg"])
+        coord = QuotaCoordinator(self.path, self.lock, self.store.read, self.store.write,
+                                 clock=lambda: self.now[0], session_id_factory=self.session_id,
+                                 turn_id_factory=self.turn_id, legacy_model_resolver=lambda: self.model)
+        self.assertEqual(coord.tick(self.adapter), "submitted")
+        state = self.store.read(self.path)
+        self.assertEqual(state["sources"][source]["identities"]["child/msg"], list(self.model))
+        sub = self.adapter.submissions[-1]
+        self.adapter.finish(sub, "succeeded", response_provider=self.model[0],
+                            response_model=self.model[1], response_turn_id=sub[2])
+        self.assertEqual(coord.tick(self.adapter), "cleared")
+        self.assertTrue(self._admission())
+
     def test_repeated_unresolved_rereports_start_exactly_one_probe(self):
         resolver_coord = QuotaCoordinator(self.path, self.lock, self.store.read, self.store.write,
                                           clock=lambda: self.now[0], session_id_factory=self.session_id,
                                           turn_id_factory=self.turn_id, legacy_model_resolver=lambda: self.model)
         for _ in range(10):
-            self.coordinator.report_unresolved("project:alpha", "ses_root/msg_idle")
+            self.coordinator.report_unresolved("project:alpha", "ses_root", ["ses_root/msg_idle"])
             resolver_coord.tick(self.adapter)
             if self.adapter.submissions:
                 sub = self.adapter.submissions[-1]
@@ -442,8 +516,30 @@ class QuotaTests(unittest.TestCase):
         self.assertFalse(resolver_coord.blocked())
         self.assertTrue(self._admission())
         state_before = self.store.read(self.path)
-        self.assertFalse(self.coordinator.report_unresolved("project:alpha", "ses_root/msg_idle"))
+        self.assertFalse(self.coordinator.report_unresolved("project:alpha", "ses_root", ["ses_root/msg_idle"]))
         self.assertEqual(self.store.read(self.path), state_before, "a re-report changes no state")
+
+    def test_release_unresolved_is_per_attempt_and_bounded_without_fifo(self):
+        resolver_coord = QuotaCoordinator(self.path, self.lock, self.store.read, self.store.write,
+                                          clock=lambda: self.now[0], session_id_factory=self.session_id,
+                                          turn_id_factory=self.turn_id, legacy_model_resolver=lambda: self.model)
+        source = "release-decision:alpha"
+        self.coordinator.report_unresolved(source, "ses_attempt_0", ["ses_attempt_0"])
+        for _ in range(10):
+            self.coordinator.report_unresolved(source, "ses_attempt_0", ["ses_attempt_0"])
+            resolver_coord.tick(self.adapter)
+        # Repeated reports for one attempt start no re-probe and change no state.
+        self.assertEqual(len(self.adapter.submissions), 1)
+        before = self.store.read(self.path)
+        self.assertFalse(self.coordinator.report_unresolved(source, "ses_attempt_0", ["ses_attempt_0"]))
+        self.assertEqual(self.store.read(self.path), before)
+        # Many new attempts never grow the retained identities beyond the current attempt.
+        for index in range(1, 501):
+            self.coordinator.report_unresolved(source, f"ses_attempt_{index}", [f"ses_attempt_{index}"])
+        state = self.store.read(self.path)
+        self.assertEqual(list(state["sources"][source]["identities"]), ["ses_attempt_500"])
+        self.assertEqual(state["unresolved"][source], ["ses_attempt_500"])
+        self.assertNotIn("unresolved_seen", state)
 
     def test_drain_skips_probe_mutation(self):
         self.coordinator.report_failures("project:one", [{"model": self.model, "terminal_id": "idle-1"}])
