@@ -273,6 +273,11 @@ class QuotaCoordinator:
             raise ValueError("source_id and terminal_id are required")
         with self.lock, _file_lock(self.path):
             state = self._read()
+            # Evidence already attributed to a model (by this or a later probe) is not new:
+            # re-reporting it must not re-block or start another probe.
+            if any(record.get("evidence", {}).get(source_id) == terminal_id
+                   for record in state.get("models", {}).values()):
+                return False
             unresolved = state.setdefault("unresolved", {})
             if unresolved.get(source_id) == terminal_id:
                 return False
@@ -325,7 +330,16 @@ class QuotaCoordinator:
                     if state.get("legacy_blocked") or state.get("unresolved"):
                         record = state.setdefault("models", {}).setdefault(
                             key, {"generation": 0, "cleared": 0, "sources": {}, "evidence": {}})
-                        if record["generation"] == record["cleared"]:
+                        unresolved = state.get("unresolved") or {}
+                        if unresolved:
+                            # Attribute the unresolved evidence as this model's latest
+                            # evidence. Always bump the generation, even when a probe is
+                            # already pending, so an in-flight probe cannot clear it.
+                            for source_id, terminal_id in unresolved.items():
+                                record.setdefault("sources", {})[source_id] = terminal_id
+                                record.setdefault("evidence", {})[source_id] = terminal_id
+                            record["generation"] += 1
+                        elif record["generation"] == record["cleared"]:
                             record["generation"] += 1
                         state["legacy_blocked"] = False
                         state.pop("legacy", None)

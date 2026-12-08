@@ -72,7 +72,6 @@ class CoordinatorHarness(unittest.TestCase):
         self.worker.project.options = {'backlog': 'OPT_7_0', 'in progress': 'OPT_7_1',
                                        'review': 'OPT_7_2', 'done': 'OPT_7_3'}
         # Quota and checkpoints are clean; no task checkpoint unless a test creates one.
-        self.worker.quota_clear = lambda started: None
 
     # --- AI seam ------------------------------------------------------------
     def _fake_ai(self, worker, prompt, title):
@@ -2289,7 +2288,6 @@ class DevelopmentFirstScheduling(CoordinatorHarness):
         self.worker.project.status_field_id = 'FLD_7'
         self.worker.project.options = {'backlog': 'OPT_7_0', 'in progress': 'OPT_7_1',
                                        'review': 'OPT_7_2', 'done': 'OPT_7_3'}
-        self.worker.quota_clear = lambda started: None
 
     def _stub_gates(self):
         # Checkout, bootstrap, memory and the selector are not under test. Queued tickets stay queued.

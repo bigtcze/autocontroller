@@ -401,6 +401,50 @@ class QuotaTests(unittest.TestCase):
         self.assertEqual(self.adapter.submissions, [])
         self.assertEqual(self.adapter.ensure_calls, [])
 
+    def test_unresolved_report_during_in_flight_probe_is_not_cleared_by_its_success(self):
+        self.coordinator.report_unresolved("release-decision:alpha", "ses_A")
+        resolver_coord = QuotaCoordinator(self.path, self.lock, self.store.read, self.store.write,
+                                          clock=lambda: self.now[0], session_id_factory=self.session_id,
+                                          turn_id_factory=self.turn_id, legacy_model_resolver=lambda: self.model)
+        self.assertEqual(resolver_coord.tick(self.adapter), "submitted")
+        older = self.adapter.submissions[-1]
+        # A newer unresolved failure arrives while the probe for the older one is in flight.
+        self.coordinator.report_unresolved("project:beta", "ses_B/msg_idle")
+        self.adapter.finish(older, "succeeded", response_provider=self.model[0],
+                            response_model=self.model[1], response_turn_id=older[2])
+        resolver_coord.tick(self.adapter)
+        self.assertTrue(resolver_coord.blocked(),
+                        "a stale success must not clear the newer unresolved failure")
+        self.assertFalse(self._admission())
+        # The newer evidence gets its own probe, and only that successful probe clears it.
+        self.assertEqual(resolver_coord.tick(self.adapter), "submitted")
+        newer = self.adapter.submissions[-1]
+        self.assertNotEqual(newer[2], older[2])
+        self.assertFalse(self._admission())
+        self.adapter.finish(newer, "succeeded", response_provider=self.model[0],
+                            response_model=self.model[1], response_turn_id=newer[2])
+        self.assertEqual(resolver_coord.tick(self.adapter), "cleared")
+        self.assertFalse(resolver_coord.blocked())
+
+    def test_repeated_unresolved_rereports_start_exactly_one_probe(self):
+        resolver_coord = QuotaCoordinator(self.path, self.lock, self.store.read, self.store.write,
+                                          clock=lambda: self.now[0], session_id_factory=self.session_id,
+                                          turn_id_factory=self.turn_id, legacy_model_resolver=lambda: self.model)
+        for _ in range(10):
+            self.coordinator.report_unresolved("project:alpha", "ses_root/msg_idle")
+            resolver_coord.tick(self.adapter)
+            if self.adapter.submissions:
+                sub = self.adapter.submissions[-1]
+                if self.adapter.sessions[sub[1]][sub[2]]["state"] == "active":
+                    self.adapter.finish(sub, "succeeded", response_provider=self.model[0],
+                                        response_model=self.model[1], response_turn_id=sub[2])
+        self.assertEqual(len(self.adapter.submissions), 1, "the same evidence starts exactly one probe")
+        self.assertFalse(resolver_coord.blocked())
+        self.assertTrue(self._admission())
+        state_before = self.store.read(self.path)
+        self.assertFalse(self.coordinator.report_unresolved("project:alpha", "ses_root/msg_idle"))
+        self.assertEqual(self.store.read(self.path), state_before, "a re-report changes no state")
+
     def test_drain_skips_probe_mutation(self):
         self.coordinator.report_failures("project:one", [{"model": self.model, "terminal_id": "idle-1"}])
         self.assertEqual(self.coordinator.tick(self.adapter, allow_mutation=lambda: False), "draining")

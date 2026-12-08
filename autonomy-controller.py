@@ -1792,7 +1792,7 @@ class ProjectWorker:
         try:
             outcome = self.release_decision(facts)
         except ControllerError as exc:
-            # ai_text already paused shared quota on QUOTA_ERROR; any failure backs off, no replay.
+            # ai_text already recorded any typed quota block; any failure backs off, no replay.
             self.retry("release:0", f"release decision call failed: {exc}")
             return None
         if outcome is None:
