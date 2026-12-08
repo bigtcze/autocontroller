@@ -33,6 +33,8 @@ INTERRUPT_DRAIN_SECONDS_E2E = 2
 
 
 def load_wrapper():
+    # Match the import path of the installed wrapper when launched by filename.
+    sys.path.insert(0, str(WRAPPER.parent))
     spec = importlib.util.spec_from_file_location('opencode_project_safe_e2e', str(WRAPPER))
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)  # reads AUTONOMY_* from the environment at import

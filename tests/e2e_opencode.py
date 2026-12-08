@@ -29,10 +29,12 @@ talks to it exactly as it would talk to OpenCode V2:
   the root, same directory). The run itself is not delayed: a test that needs the controller to
   kill the wrapper mid-settle scripts `active_polls: -1` instead, so the wrapper's own settle loop
   is the thing that is running when the cycle timeout fires.
-- `run --session ID [--agent A] [--model M] PROMPT` -> recovery turn: logs a `resume` record,
-  applies the next scripted resume plan for (project, phase) (`descendants` spawned under the same
-  root, `actions` as GitHub mutations), and prints the completion nonce found in the prompt (exactly
-  one must be present). With no plan the behaviour is unchanged.
+- `run --session ID [--agent A] [--model M] PROMPT` -> recovery turn normally: logs a `resume` record,
+  applies the next scripted resume plan for (project, phase), and prints the completion nonce. With
+  `AUTONOMY_QUOTA_STATE`, a preallocated session with no native execution log is instead a fresh
+  stable root (`session` record); any session with execution history remains a true recovery turn.
+- Opt-in `native_terminal` step/descendant fixture rows model native execution terminal state, typed
+  assistant/idle messages and errors. Legacy successful roots continue to have no synthetic rows.
 
 Every invocation is logged in `<state>/e2e/invocations.jsonl` (sessions with kind `session`,
 recovery turns with kind `resume`, active polls with kind `active_poll`, interrupts with kind
@@ -140,9 +142,17 @@ def _active_poll(root: Path) -> dict:
 
 
 def api(root: Path, args: list[str]) -> int:
-    if len(args) != 3:
+    if len(args) < 3:
         raise Unmodelled(f'api form {args}')
     method, path = args[1], args[2]
+    payload = None
+    if len(args) > 3:
+        if len(args) != 5 or args[3] != '--data':
+            raise Unmodelled(f'api form {args}')
+        try:
+            payload = json.loads(args[4])
+        except json.JSONDecodeError as exc:
+            raise Unmodelled('invalid api --data JSON') from exc
     if _consume_api_fault(root, path):
         print(f'fake OpenCode V2: API unavailable: {method} {path}', file=sys.stderr)
         return 1
@@ -152,6 +162,47 @@ def api(root: Path, args: list[str]) -> int:
         return emit(_active_poll(root))
     if (method, path) == ('GET', '/api/session'):
         return emit(list(_locked(root)['sessions'].values()))
+    if method == 'POST' and path == '/api/session':
+        if not isinstance(payload, dict) or not isinstance(payload.get('id'), str):
+            raise Unmodelled('POST /api/session requires an allocated id')
+        sid = payload['id']
+        if sid in _locked(root)['sessions']:
+            print(f'session {sid} already exists: 409', file=sys.stderr)
+            return 1
+        location = payload.get('location') or {}
+        directory = location.get('directory') if isinstance(location, dict) else None
+        if not isinstance(directory, str):
+            raise Unmodelled('POST /api/session requires location.directory')
+        _new_session(root, sid, str(payload.get('title', '')), None, directory, 0)
+        def update(doc):
+            session = doc['sessions'][sid]
+            for key in ('agent', 'model', 'metadata', 'permissions'):
+                if key in payload:
+                    session[key] = payload[key]
+        _locked(root, update)
+        return emit(_locked(root)['sessions'][sid])
+    match = re.fullmatch(r'/api/experimental/job\?sessionID=([^&]+)&descendants=true', path)
+    if method == 'GET' and match:
+        sid = unquote(match.group(1))
+        sessions = _locked(root)['sessions']
+        if sid not in sessions:
+            print(f'session {sid} not found: 404', file=sys.stderr)
+            return 1
+        return emit(_locked(root).get('jobs', {}).get(sid, []))
+    match = re.fullmatch(r'/api/session/([^/]+)/inbox', path)
+    if method == 'GET' and match:
+        sid = unquote(match.group(1))
+        if sid not in _locked(root)['sessions']:
+            print(f'session {sid} not found: 404', file=sys.stderr)
+            return 1
+        return emit(_locked(root).get('inbox', {}).get(sid, []))
+    match = re.fullmatch(r'/api/experimental/session/([^/]+)/log\?follow=false', path)
+    if method == 'GET' and match:
+        sid = unquote(match.group(1))
+        if sid not in _locked(root)['sessions']:
+            print(f'session {sid} not found: 404', file=sys.stderr)
+            return 1
+        return _session_log(root, sid)
     if method == 'GET' and path.startswith('/api/session?'):
         return _list_page(root, path)
     match = re.fullmatch(r'/api/session/([^/?]+)/message(?:\?(\S+))?', path)
@@ -213,6 +264,17 @@ def learning_present(prompt: str) -> bool:
     return bool(text) and text in prompt
 
 
+def _append_event(folder: Path, sid: str, typ: str, data: dict | None = None) -> None:
+    def change(doc):
+        rows = doc.setdefault('event_logs', {}).setdefault(sid, [])
+        rows.append({'type': typ, 'data': data or {}, 'seq': len(rows) + 1, 'version': 1})
+    _locked(folder, change)
+
+
+def _execution(folder: Path, sid: str, state: str, **data) -> None:
+    _append_event(folder, sid, f'session.execution.{state}', {'sessionID': sid, **data})
+
+
 def _new_session(folder: Path, sid: str, title: str, parent: str | None, directory: str,
                  active_polls: int, ignore_interrupts: bool = False) -> None:
     """The one owner of the session record format in the store (tests seed through this too)."""
@@ -260,6 +322,12 @@ def _spawn(folder: Path, directory: str, parent: str, specs: list[dict]) -> None
                     message['content'] = [{'type': 'text', 'text': text}]
                 doc.setdefault('messages', {})[sid] = [message]
         _locked(folder, change)
+        if spec.get('native_terminal'):
+            _execution(folder, sid, 'started')
+            _finish_native_execution(folder, sid, {'native_terminal': spec['native_terminal']})
+        elif spec.get('outcome'):
+            _execution(folder, sid, 'started')
+            _execution(folder, sid, spec['outcome'])
         _spawn(folder, directory, sid, spec.get('children', []))
 
 
@@ -308,6 +376,28 @@ def _envelope(data, *, cursor) -> int:
     return 0
 
 
+def _session_log(root: Path, sid: str) -> int:
+    """Finite durable SSE snapshot: ordered events followed by their synced watermark."""
+    doc = _locked(root)
+    rows = doc.get('event_logs', {}).get(sid, [])
+    events = []
+    for index, row in enumerate(rows, 1):
+        event = dict(row)
+        event.setdefault('aggregateID', sid)
+        event.setdefault('seq', index)
+        event.setdefault('version', 1)
+        events.append(event)
+    events = [{'type': event.get('type'), 'data': event.get('data'),
+               'durable': {'aggregateID': sid, 'seq': event['seq'], 'version': event['version']}}
+              for event in events]
+    last = events[-1]['durable'] if events else {'seq': 0, 'version': 1}
+    events.append({'type': 'log.synced', 'aggregateID': sid, 'seq': last['seq'],
+                   'version': last['version']})
+    output = ''.join('data: ' + json.dumps(event, separators=(',', ':')) + '\n\n' for event in events)
+    print(output, end='')
+    return 0
+
+
 def session_dir(session: dict) -> str | None:
     return (session.get('location') or {}).get('directory')
 
@@ -340,7 +430,7 @@ MESSAGE_TYPES = frozenset({'agent-switched', 'model-switched', 'location-switche
                            'skill', 'shell', 'assistant', 'compaction', 'idle'})
 
 
-def run_new(folder: Path, opts: dict, prompt: str) -> int:
+def run_new(folder: Path, opts: dict, prompt: str, allocated_sid: str | None = None) -> int:
     title = opts['title']
     if not title:
         raise Unmodelled('run without --title')
@@ -352,18 +442,27 @@ def run_new(folder: Path, opts: dict, prompt: str) -> int:
         print(f'UNSCRIPTED AI SESSION for project {project} phase {phase}', file=sys.stderr)
         return UNMODELLED_RC
     if step.get('unstarted_quota'):
-        # Quota is hit before OpenCode creates a session: no session record is written.
+        # Quota is hit before execution starts. Legacy calls have no session; quota-state mode
+        # leaves its already allocated stable root with no execution log for observe-pending.
         agent.log_invocation(folder, {'kind': 'attempt', 'via': 'real_wrapper', 'project': project,
                                       'phase': phase, 'title': title})
         print(step.get('output', 'HTTP 429: quota reached'))
         return int(step.get('rc', 1))
-    sid = 'ses_' + secrets.token_hex(12)
+    sid = allocated_sid or 'ses_' + secrets.token_hex(12)
     directory = str(Path.cwd().resolve())
-    _new_session(folder, sid, title, None, directory, int(step.get('root_active_polls', 0)))
+    if sid not in _locked(folder)['sessions']:
+        _new_session(folder, sid, title, None, directory, int(step.get('root_active_polls', 0)))
+    else:
+        def update(doc):
+            doc['sessions'][sid]['active_polls'] = int(step.get('root_active_polls', 0))
+            doc['sessions'][sid]['title'] = title
+        _locked(folder, update)
     # _new_session stores agent None; keep the requested agent on the root record as before.
     _locked(folder, lambda doc: doc['sessions'][sid].__setitem__('agent', opts['agent']))
     # Descendants that carry a snapshot_tree review the head the step itself creates, so they
     # are spawned after the step's GitHub actions (a real subagent runs after the PR exists).
+    if os.environ.get('AUTONOMY_QUOTA_STATE') or step.get('native_terminal'):
+        _execution(folder, sid, 'started')
     early, late = _split_descendants(step.get('descendants', []))
     _spawn(folder, directory, sid, early)
     agent.log_invocation(folder, {
@@ -376,7 +475,37 @@ def run_new(folder: Path, opts: dict, prompt: str) -> int:
     _spawn(folder, directory, sid, late)
     if step.get('root_final'):
         _finish_root(folder, sid, step)
+        if os.environ.get('AUTONOMY_QUOTA_STATE'):
+            _execution(folder, sid, 'succeeded')
+    elif step.get('native_terminal'):
+        _finish_native_execution(folder, sid, step)
+    elif os.environ.get('AUTONOMY_QUOTA_STATE'):
+        _execution(folder, sid, 'failed' if rc else 'succeeded', reason='scripted-exit')
     return rc
+
+
+def _finish_native_execution(folder: Path, sid: str, step: dict) -> None:
+    """Opt-in realistic native terminal fixture; ordinary legacy roots remain event-free."""
+    terminal = step['native_terminal']
+    now = time.time()
+    error = terminal.get('error', {'type': 'provider.rate-limit', 'message': 'fixture quota'})
+    terminal_at_ms = int(now * 1000)
+    if terminal.get('stale'):
+        terminal_at_ms = int((now - 3600) * 1000)
+    model = terminal.get('model', {'providerID': 'fixture-provider', 'id': 'fixture-model'})
+    _execution(folder, sid, 'failed' if terminal.get('outcome') == 'failed' else 'succeeded',
+               reason=terminal.get('reason'), error=error)
+    message = {'id': 'msg_native_' + sid, 'type': 'assistant', 'model': model, 'finish': 'error',
+               'time': {'created': now - 0.001, 'completed': now}, 'content': [], 'error': error}
+    idle = {'id': 'msg_idle_' + sid, 'type': 'idle', 'outcome': terminal.get('outcome', 'failed'),
+            'error': error, 'time': {'created': terminal_at_ms}}
+    def change(doc):
+        session = doc['sessions'][sid]
+        session['outcome'] = terminal.get('outcome', 'failed')
+        session['time'] = {'created': now - 1, 'busy': now - 0.5, 'idle': now}
+        # API order is newest first: idle marker followed by assistant turn content.
+        doc.setdefault('messages', {})[sid] = [message, idle]
+    _locked(folder, change)
 
 
 def _finish_root(folder: Path, sid: str, step: dict) -> None:
@@ -432,6 +561,10 @@ def run_resume(folder: Path, opts: dict, prompt: str) -> int:
         'phase': phase, 'learning_instructions': learning_present(prompt), 'at': time.time(),
     })
     plan = _pop_resume_plan(folder, project, phase)
+    if 'root_active_polls' in plan:
+        lifetime = int(plan['root_active_polls'])
+        _execution(folder, sid, 'started')
+        _locked(folder, lambda doc: doc['sessions'][sid].update(active_polls=lifetime))
     # Descendants spawned during this recovery turn belong to the SAME root session. Specs with a
     # snapshot_tree review the head this turn creates, so they are spawned after its actions.
     early, late = _split_descendants(plan.get('descendants', []))
@@ -455,6 +588,13 @@ def main(argv: list[str]) -> int:
         if argv[:1] == ['run']:
             opts, prompt = parse_run(argv[1:])
             if opts['session']:
+                sid = opts['session']
+                session = _locked(folder)['sessions'].get(sid)
+                # AUTONOMY_QUOTA_STATE opts into preallocated stable-root dispatch. Legacy tests
+                # retain their historic resume behavior and rows.
+                if (os.environ.get('AUTONOMY_QUOTA_STATE') and session is not None
+                        and not _locked(folder).get('event_logs', {}).get(sid)):
+                    return run_new(folder, opts, prompt, allocated_sid=sid)
                 return run_resume(folder, opts, prompt)
             return run_new(folder, opts, prompt)
         raise Unmodelled(f'top-level form {argv[:3]}')

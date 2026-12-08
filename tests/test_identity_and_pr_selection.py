@@ -46,9 +46,9 @@ class RenovateCycleRefusalTests(unittest.TestCase):
         fork=renovate_pr(8,head={'ref':'renovate/pkg-8','sha':SHA,'repo':{'full_name':'attacker/repo'}})
         m.json_atomic(self.w.cycle_state,{'kind':'renovate','number':8,'url':URL,'phase':'code','started':0})
         with patch.object(self.w,'related_pr',return_value=fork),patch.object(self.w,'run_wrapper') as run, \
-             patch.object(self.w,'quota_clear') as clear:
+             patch.object(self.w,'quota_blocked',return_value=False):
             self.w._cycle('renovate',8,URL,None)
-        run.assert_not_called();clear.assert_not_called()
+        run.assert_not_called()
         # Code phase, no pending marker, neutral checkout: the checkpoint is cleared.
         self.assertFalse(self.w.cycle_state.exists())
         self.assertGreater(self.w.retry_map()['renovate:8']['until'],0)
@@ -97,7 +97,7 @@ class RenovateCycleRefusalTests(unittest.TestCase):
 
     def test_verified_renovate_pr_still_reaches_agent_phase(self):
         with patch.object(self.w,'related_pr',return_value=renovate_pr(8)),patch.object(self.w,'run_wrapper',return_value=(0,'')) as run, \
-             patch.object(self.w,'quota_clear'):
+             patch.object(self.w,'quota_blocked',return_value=False):
             self.w._cycle('renovate',8,URL,None)
         run.assert_called_once()
         self.assertEqual(m.json_read(self.w.cycle_state)['phase'],'ci')
@@ -108,7 +108,7 @@ class RenovateCycleRefusalTests(unittest.TestCase):
             self.w._cycle('renovate',9,URL,None)
         run.assert_not_called()
         # Backoff is in force: the selector must not pick it again.
-        with patch.object(self.w,'ensure_unsafe_group_gone'),patch.object(self.w,'quota_until',return_value=0), \
+        with patch.object(self.w,'ensure_unsafe_group_gone'),patch.object(self.w,'quota_blocked',return_value=False), \
              patch.object(self.w,'checkout_neutral',return_value=True),patch.object(self.w,'bootstrap_gate',return_value=False), \
              patch.object(m,'renovate_prs',return_value=[spoofed]),patch.object(self.w.project,'items',return_value=[]), \
              patch.object(self.w,'_cycle') as cycle:

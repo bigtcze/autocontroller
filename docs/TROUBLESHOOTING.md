@@ -87,6 +87,12 @@ Repositories that cannot use branch protection or rulesets cannot be onboarded u
 - **Waiting on CI.** CI waits consume no AI tokens. The required check must pass on the exact head SHA, and push CI must pass on the merged commit.
 - **Empty backlog.** An empty or unchanged backlog produces no AI calls. Add real repository Issues to the dedicated Project. Draft Project cards are not work.
 
+## AI work is blocked by quota
+
+Quota pauses are coordinated across repositories using private controller state. Check `autocontroller logs` for the wait notice; workers recheck on a bounded 60-second interval. A quota result from the neutral availability probe is retried in its same native session after 60 seconds.
+
+The controller clears a model-specific quota only after native evidence confirms a successful neutral probe for that exact provider/model and turn. It reconciles the durable OpenCode session, queued inbox and execution log before retrying. If state is unreadable or ambiguous, the controller intentionally stays blocked to avoid duplicating a possibly queued paid request. A legacy cooldown record without a model identity is migrated on the next quota tick. The controller attributes it to the model that owned quota evidence names, or else to the model the paid `orchestrator` agent resolves to in OpenCode, read-only. That model then gets the normal probe, and the block lifts only after the probe succeeds. If OpenCode cannot provide one unambiguous model (unreadable state, or projects that disagree), the legacy record stays blocked and no probe is sent. Failures with missing model identity also stay blocked. Elapsed time alone never clears any of these. Do not edit private state or manually launch a paid probe; this behavior has no live paid validation.
+
 ## Release is blocked
 
 - An open Issue with the `release-blocker` label blocks a release.

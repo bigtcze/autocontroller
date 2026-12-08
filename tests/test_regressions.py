@@ -47,7 +47,7 @@ class Regressions(unittest.TestCase):
 
     def test_retry_item_omitted_from_agent_candidates(self):
         m.json_atomic(self.w.retries_file,{'issue:1':{'until':time.time()+500}})
-        with patch.object(self.w,'quota_until',return_value=0), \
+        with patch.object(self.w,'quota_blocked',return_value=False), \
              patch.object(m,'renovate_prs',return_value=[]), \
              patch.object(self.w.project,'items',return_value=[issue(1)]), \
              patch.object(self.w,'select_next_issue') as select:
@@ -58,7 +58,7 @@ class Regressions(unittest.TestCase):
         m.json_atomic(self.w.cycle_state,{'kind':'issue','number':1,'url':issue(1)['url']})
         m.json_atomic(self.w.retries_file,{'issue:1':{'until':time.time()+500}})
         m.json_atomic(self.w.pending,{'status':'resuming','session_id':'ses-test'})
-        with patch.object(self.w,'quota_until',return_value=0),patch.object(self.w,'_cycle') as cycle:
+        with patch.object(self.w,'quota_blocked',return_value=False),patch.object(self.w,'observe_pending',return_value={'state':'stopped','evidence':[],'text':''}),patch.object(self.w,'_cycle') as cycle:
             value=self.w.one_iteration()
             self.assertGreater(value,100)
             cycle.assert_not_called()
@@ -66,44 +66,32 @@ class Regressions(unittest.TestCase):
     def test_pending_recovers_when_retry_due(self):
         m.json_atomic(self.w.cycle_state,{'kind':'issue','number':1,'url':issue(1)['url']})
         m.json_atomic(self.w.pending,{'status':'resuming','session_id':'ses-test'})
-        with patch.object(self.w,'quota_until',return_value=0),patch.object(self.w,'_cycle') as cycle:
+        with patch.object(self.w,'quota_blocked',return_value=False),patch.object(self.w,'observe_pending',return_value={'state':'settled','evidence':[],'text':''}),patch.object(self.w,'_cycle') as cycle:
             self.w.one_iteration();cycle.assert_called_once()
 
     def test_dirty_checkout_requires_checkpoint(self):
         (self.repo/'unfinished.txt').write_text('work')
-        with patch.object(self.w,'quota_until',return_value=0),patch.object(m,'renovate_prs') as prs:
+        with patch.object(self.w,'quota_blocked',return_value=False),patch.object(m,'renovate_prs') as prs:
             with self.assertRaises(m.ControllerError):self.w.one_iteration()
             prs.assert_not_called()
 
     def test_dirty_checkout_resumes_same_target_only(self):
         (self.repo/'unfinished.txt').write_text('work')
         m.json_atomic(self.w.cycle_state,{'kind':'issue','number':17,'url':issue(17)['url']})
-        with patch.object(self.w,'quota_until',return_value=0),patch.object(self.w,'_cycle') as cycle,patch.object(m,'renovate_prs') as prs:
+        with patch.object(self.w,'quota_blocked',return_value=False),patch.object(self.w,'_cycle') as cycle,patch.object(m,'renovate_prs') as prs:
             self.w.one_iteration();cycle.assert_called_once_with('issue',17,issue(17)['url'],None)
             prs.assert_not_called()
 
     def test_nondefault_branch_requires_same_checkpoint(self):
         subprocess.run(['git','-C',str(self.repo),'checkout','-q','-b','feature'],check=True)
         m.json_atomic(self.w.cycle_state,{'kind':'renovate','number':2,'url':'https://github.com/own/repo/pull/2'})
-        with patch.object(self.w,'quota_until',return_value=0),patch.object(self.w,'_cycle') as cycle:
+        with patch.object(self.w,'quota_blocked',return_value=False),patch.object(self.w,'_cycle') as cycle:
             self.w.one_iteration();cycle.assert_called_once_with('renovate',2,'https://github.com/own/repo/pull/2',None)
 
     def test_pre_session_quota_retry_keeps_exact_target(self):
         m.json_atomic(self.w.cycle_state,{'kind':'issue','number':9,'url':issue(9)['url'],'retry_same_task':True})
-        with patch.object(self.w,'quota_until',return_value=0),patch.object(self.w,'_cycle') as cycle,patch.object(m,'renovate_prs') as prs:
+        with patch.object(self.w,'quota_blocked',return_value=False),patch.object(self.w,'_cycle') as cycle,patch.object(m,'renovate_prs') as prs:
             self.w.one_iteration();cycle.assert_called_once_with('issue',9,issue(9)['url'],None);prs.assert_not_called()
-
-    def test_quota_clear_must_preserve_concurrent_newer_pause(self):
-        p=self.w.state_home/m.SHARED_QUOTA_FILE
-        m.json_atomic(p,{'recorded_at':400,'until':1000})
-        self.w.quota_clear(started=300)
-        self.assertTrue(p.exists())
-
-    def test_quota_clear_can_clear_old_pause_on_success(self):
-        p=self.w.state_home/m.SHARED_QUOTA_FILE
-        m.json_atomic(p,{'recorded_at':100,'until':1000})
-        self.w.quota_clear(started=300)
-        self.assertFalse(p.exists())
 
     def test_pr_open_vs_closed_unmerged_vs_merged(self):
         for response,expected in [({'state':'open','merged_at':None},'open'),({'state':'closed','merged_at':None},'closed_unmerged'),({'state':'closed','merged_at':'2026-11-23T15:00:00Z'},'merged')]:
@@ -117,19 +105,18 @@ class Regressions(unittest.TestCase):
     def test_closed_unmerged_pr_is_dismissed_not_successfully_merged(self):
         pr=renovate_pr(8,state='closed')
         with patch.object(self.w,'related_pr',return_value=pr),patch.object(self.w,'run_wrapper') as run, \
-             patch.object(self.w,'quota_clear') as clear,self.assertLogs('autonomous-dev',level='INFO') as logs:
+             self.assertLogs('autonomous-dev',level='INFO') as logs:
             self.w._cycle('renovate',8,'https://github.com/own/repo/pull/8',None)
         self.assertIn('WITHOUT merge',' '.join(logs.output))
         self.assertFalse(self.w.cycle_state.exists())
-        run.assert_not_called();clear.assert_not_called()
+        run.assert_not_called()
 
     def test_open_pr_proceeds_to_review_but_not_done(self):
         pr=renovate_pr(8)
         with patch.object(self.w,'related_pr',return_value=pr),patch.object(self.w,'run_wrapper',return_value=(0,'')), \
-             patch.object(self.w,'quota_clear') as clear:
+             patch.object(self.w,'quota_blocked',return_value=False):
             self.w._cycle('renovate',8,'https://github.com/own/repo/pull/8',None)
         self.assertEqual(m.json_read(self.w.cycle_state)['phase'],'ci')
-        clear.assert_called_once()
 
     def test_dirty_checkout_after_verified_merge_prevents_done(self):
         pr=renovate_pr(8,state='closed',merged_at='2026-11-24T10:00:00Z',merge_commit_sha='b'*40)
@@ -145,18 +132,18 @@ class Regressions(unittest.TestCase):
 
     def test_nonquota_error_preserves_pending_and_defers_retry(self):
         m.json_atomic(self.w.pending,{'status':'resuming','session_id':'ses-test'})
-        with patch.object(self.w,'related_pr',return_value=renovate_pr(5)),patch.object(self.w,'run_wrapper',return_value=(78,'Agent not found: orchestrator')),patch.object(self.w,'quota_pause') as quota:
+        with patch.object(self.w,'related_pr',return_value=renovate_pr(5)), \
+             patch.object(self.w,'observe_pending',return_value={'state':'stopped','evidence':[],'text':''}), \
+             patch.object(self.w,'run_wrapper',return_value=(78,'Agent not found: orchestrator')):
             self.w._cycle('renovate',5,'https://github.com/own/repo/pull/5',None)
             self.assertTrue(self.w.pending.exists())
             self.assertGreater(self.w.retry_map()['renovate:5']['until'],time.time()+500)
-            quota.assert_not_called()
+            self.assertFalse(self.w.quota_blocked())
 
-    def test_failed_before_session_quota_marker_retry_same_task(self):
-        m.json_atomic(self.w.pending,{'status':'resuming','session_id':'ses-test'})
-        with patch.object(self.w,'related_pr',return_value=None),patch.object(m,'issue_state',return_value='open'),patch.object(self.w,'run_wrapper',return_value=(78,'HTTP 429 rate limit exceeded')),patch.object(m,'command',return_value=''),patch.object(self.w,'checkout_neutral',return_value=True),patch.object(self.w,'quota_pause') as quota:
+    def test_quota_text_without_native_observation_does_not_block(self):
+        with patch.object(self.w,'related_pr',return_value=None),patch.object(m,'issue_state',return_value='open'),patch.object(self.w,'run_wrapper',return_value=(78,'HTTP 429 rate limit exceeded')),patch.object(m,'command',return_value=''),patch.object(self.w,'checkout_neutral',return_value=True):
             self.w._cycle('issue',9,issue(9)['url'],None)
-            self.assertTrue(m.json_read(self.w.cycle_state)['retry_same_task'])
-            quota.assert_called_once()
+            self.assertFalse(self.w.quota_blocked())
 
     def test_process_group_liveness_ignores_ended_process(self):
         child=subprocess.Popen([sys.executable,'-c','import time;time.sleep(0.2)'],start_new_session=True)
@@ -223,8 +210,10 @@ class FreshRootFlagTests(unittest.TestCase):
 
     def run_once(self,*,marker,stop_during=False,timeout=1):
         if marker: self.w.pending.write_text(json.dumps({'status':'running','title':'t'}))
-        if stop_during: self.stop.set()
-        with patch.object(m.subprocess,'Popen',return_value=self._Proc()), \
+        def launch(*args, **kwargs):
+            if stop_during: self.stop.set()
+            return self._Proc()
+        with patch.object(m.subprocess,'Popen',side_effect=launch), \
              patch.object(m.subprocess,'run') as run, \
              patch.object(self.w,'drain_group'), patch.object(self.w,'prune_logs'), \
              patch.object(self.w,'memory_gate'), patch.object(self.w,'env',return_value={}):

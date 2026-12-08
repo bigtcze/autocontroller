@@ -59,6 +59,11 @@ class ActiveSessionBase(RealWrapperBase):
                 out.append(session)
         return out
 
+    def finish_explore_execution(self):
+        from e2e_opencode import _execution
+
+        _execution(self.world.e2e, self.world_child_id('explore'), 'succeeded')
+
     def world_child_id(self, title: str) -> str:
         """The id of the one fake session with this title (descendant titles are unique per test)."""
         matches = [s['id'] for s in self.world.opencode_sessions().values() if s.get('title') == title]
@@ -215,10 +220,13 @@ class InterruptionRestartTests(ActiveSessionBase):
         self.world.set_active_polls(root, 2)
         self.world.set_active_polls(self.world_child_id('explore'), 3)
 
-        # A restarted worker adopts the SAME active root, waits for the subagent, resumes it once.
+        # A restarted worker only observes the existing native execution until the subagent drains.
         self.expire_retries('alpha')
         self.drive('alpha', 1)
-        self.assertIn('Adopted interrupted active cycle: root ' + root, self.wrapper_log_text())
+        self.assertFalse([r for r in self.log_rows() if r.get('kind') == 'resume' and r['session_id'] == root])
+        self.finish_explore_execution()
+        self.drive('alpha', 3)
+        self.assertIn('Resuming interrupted root session: ' + root, self.wrapper_log_text())
         self.assertEqual(len(self.roots('alpha issue #')), 1, 'no duplicate root')
         self.assertEqual(len(self.sessions('code')), 1, 'no second coding session')
         resumes = [i for i, r in enumerate(self.log_rows()) if r.get('kind') == 'resume' and r['session_id'] == root]
@@ -362,20 +370,31 @@ class FreshRootAfterRecoveryTimeoutTests(ActiveSessionBase):
         ])
 
     def time_out_initial_and_recovery_runs(self) -> str:
-        """Initial coding run times out (plain retry, no flag), then the recovery run times out too.
-
-        The caller has already run the selection turn (the checkpoint exists)."""
+        """A timeout only requests retirement once a recovery turn was actually admitted."""
         self.world.cycle_timeout_seconds = 4
-        self.drive('alpha', 1)  # initial coding run killed by the cycle timeout
+        self.drive('alpha', 1)
         root = self.marker_doc()['session_id']
         self.assertFalse(self.fresh_flag().exists(), 'an initial-run timeout is a plain retry')
         self.expire_retries('alpha')
-        self.drive('alpha', 1)  # recovery run of the same root is killed too
-        self.assertTrue(self.fresh_flag().exists(), 'a recovery-run timeout requests a fresh root')
+        self.drive('alpha', 1)
+        self.assertFalse(self.fresh_flag().exists(), 'restored active work is observed, not retried')
+        self.assertFalse(any(row.get('kind') == 'resume' and row['session_id'] == root for row in self.log_rows()))
+        self.world.set_active_polls(root, 0)
+        self.world.set_active_polls(self.world_child_id('explore'), 0)
+        self.finish_explore_execution()
+        self.world.script_resume('alpha', 'code', [{'root_active_polls': -1}])
+        self.drive('alpha', 1)
+        self.assertTrue(self.fresh_flag().exists(), 'an admitted recovery timeout requests a fresh root')
         self.assertEqual(self.marker_doc()['session_id'], root)
-        self.assertEqual(self.world.opencode_sessions()[root]['active_polls'], -1, 'the old root is still active')
+        self.assertEqual(self.world.opencode_sessions()[root]['active_polls'], -1)
         self.expire_retries('alpha')
         return root
+
+    def terminal_recovery(self, root):
+        import e2e_opencode as op
+
+        self.world.set_active_polls(root, 0)
+        op._execution(self.world.e2e, root, 'interrupted', reason='user')
 
     def test_recovery_timeout_retires_the_old_root_then_starts_a_fresh_root_for_the_same_task(self):
         issue = self.add_backlog('Feature E')
@@ -393,8 +412,11 @@ class FreshRootAfterRecoveryTimeoutTests(ActiveSessionBase):
         self.assertTrue(e2e_git(['status', '--porcelain'], cwd=self.checkout).strip(), 'checkout is dirty')
 
         old_root = self.time_out_initial_and_recovery_runs()
+        self.terminal_recovery(old_root)
         self.world.cycle_timeout_seconds = 60
-        self.drive('alpha', 1)  # retire the old root, then start a fresh root
+        with self.assertLogs('autonomous-dev', level='INFO') as logs:
+            self.drive('alpha', 1)  # retire the positively stopped root, then start a fresh root
+        self.assertIn('timed-out project recovery marker retired before fresh admission', '\n'.join(logs.output))
 
         # The dirty checkout, its branch and the checkpoint survive the retire and the fresh root.
         self.assertEqual(tracked.read_text(encoding='utf-8'), dirty_text, 'uncommitted content survives')
@@ -408,16 +430,16 @@ class FreshRootAfterRecoveryTimeoutTests(ActiveSessionBase):
         self.assertEqual(checkpoint_after['phase'], 'ci')
 
         rows = self.log_rows()
-        interrupts = [i for i, r in enumerate(rows) if r.get('kind') == 'interrupt' and r.get('session_id') == old_root]
-        self.assertTrue(interrupts, 'the old root was interrupted')
+        interrupts = [r for r in rows if r.get('kind') == 'interrupt']
+        self.assertFalse(interrupts, 'a positively stopped root needs no controller interruption')
         code = self.sessions('code')
         self.assertEqual(len(code), 2, 'exactly one fresh coding root after the initial and the recovery run')
         fresh = code[1]
         self.assertIn('#%d' % issue, fresh['prompt'], 'the fresh root carries the same task')
         self.assertNotEqual(fresh['session_id'], old_root)
-        self.assertLess(interrupts[-1], [i for i, r in enumerate(rows)
-                                         if r.get('kind') == 'session' and r['session_id'] == fresh['session_id']][0],
-                        'the old root is retired before the fresh root starts')
+        fresh_index = next(i for i, row in enumerate(rows) if row.get('kind') == 'session'
+                           and row['session_id'] == fresh['session_id'])
+        self.assertNotIn(old_root, rows[fresh_index - 1].get('ids', []), 'old root is inactive before fresh admission')
         self.assertIn(old_root, self.world.opencode_sessions(), 'the old session is kept, never deleted')
         self.assertFalse(self.fresh_flag().exists(), 'the flag is consumed by the retire step')
         self.assertEqual(self.checkpoint()['number'], issue)
@@ -426,27 +448,22 @@ class FreshRootAfterRecoveryTimeoutTests(ActiveSessionBase):
         issue = self.add_backlog('Feature F')
         self.script_task(issue)
 
-        self.world.cycle_timeout_seconds = 4
         self.drive('alpha', 1)  # selection
-        self.drive('alpha', 1)  # initial coding run killed
-        root = self.marker_doc()['session_id']
-        self.world.opencode_store(lambda doc: doc['sessions'][root].__setitem__('ignore_interrupts', True))
-        self.expire_retries('alpha')
-        self.drive('alpha', 1)  # recovery run killed: flag set
-        self.assertTrue(self.fresh_flag().exists())
-        self.expire_retries('alpha')
-
+        root = self.time_out_initial_and_recovery_runs()
         self.world.cycle_timeout_seconds = 60
-        self.drive('alpha', 1)  # retire fails: the root ignores interrupts
+        self.drive('alpha', 1)  # observation defers retirement while the root is active
         self.assertTrue(self.fresh_flag().exists(), 'flag kept while the old root is not verified inactive')
         self.assertEqual(self.marker_doc()['session_id'], root, 'marker kept')
         self.assertEqual(len(self.sessions('code')), 1, 'no fresh root while the old root is active')
         self.assertEqual(self.world.opencode_sessions()[root]['active_polls'], -1)
-        retry = json.loads(self.world.worker('alpha').retries_file.read_text(encoding='utf-8'))
-        self.assertIn('OpenCode exit 75', retry[f'issue:{issue}']['reason'])
+        self.assertFalse(any(row.get('kind') == 'interrupt' for row in self.log_rows()))
 
-        # The old root becomes drainable: the next attempt retires it and starts the fresh root.
-        self.world.opencode_store(lambda doc: doc['sessions'][root].pop('ignore_interrupts', None))
+        # An empty active snapshot still cannot prove the previously started recovery turn stopped.
+        self.world.set_active_polls(root, 0)
+        self.drive('alpha', 1)
+        self.assertTrue(self.fresh_flag().exists())
+        self.assertEqual(len(self.sessions('code')), 1)
+        self.terminal_recovery(root)
         self.expire_retries('alpha')
         self.drive('alpha', 1)
         self.assertEqual(len(self.sessions('code')), 2, 'the fresh root starts once the old root drained')

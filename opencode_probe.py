@@ -1,0 +1,473 @@
+"""Fail-closed adapter for the controller-owned OpenCode quota probe.
+
+This module deliberately uses OpenCode's authenticated ``opencode api`` CLI
+rather than connecting to a provider or to an inferred service URL.
+"""
+from __future__ import annotations
+
+import json
+import os
+import stat
+import subprocess
+import time
+import urllib.parse
+from pathlib import Path
+from typing import Any
+
+from ai_quota import QUOTA_ERROR_TYPES
+
+PROBE_AGENT = "autocontroller-probe"
+PROBE_TITLE = "AutoController availability probe"
+PROBE_SYSTEM = "You are an isolated availability probe. Follow only the user's exact request."
+PROBE_TEXT = "Reply OK."
+PROBE_METADATA_KEY = "autocontroller_probe"
+DENY_ALL = [{"action": "*", "resource": "*", "effect": "deny"}]
+
+
+class ProbeAdapter:
+    """Reconcile, create and submit to one neutral, controller-owned session."""
+
+    def __init__(self, opencode: str, state_home: Path, project_roots: list[Path]):
+        self.opencode = str(opencode)
+        self.state_home = Path(state_home)
+        self.project_roots = [Path(p).resolve() for p in project_roots]
+        self.location = self.state_home / "quota-probe"
+
+    def _request(self, method: str, path: str, body: dict[str, Any] | None = None):
+        remaining = getattr(self, "_deadline", time.monotonic() + 3) - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError("Probe API operation budget exceeded")
+        argv = [self.opencode, "api", method, path]
+        if body is not None:
+            argv += ["--data", json.dumps(body, separators=(",", ":"))]
+        try:
+            return subprocess.run(argv, cwd=self._location(), text=True, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, timeout=min(3.0, remaining), check=False)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise RuntimeError("OpenCode probe API unavailable") from exc
+
+    def _api(self, method: str, path: str, body: dict[str, Any] | None = None,
+             *, empty: bool = False) -> Any:
+        result = self._request(method, path, body)
+        if result.returncode:
+            # Native API output can contain private config or credentials.
+            raise RuntimeError("OpenCode probe API request failed")
+        if empty and not result.stdout.strip():
+            return None
+        try:
+            return json.loads(result.stdout)
+        except ValueError as exc:
+            raise RuntimeError("Malformed OpenCode probe API response") from exc
+
+    def _location(self) -> Path:
+        # State storage must already exist and must be private; never repair or
+        # follow a symlink into an arbitrary path.
+        if self.state_home.is_symlink() or not self.state_home.is_dir():
+            raise RuntimeError("Probe state location is unavailable")
+        if stat.S_IMODE(self.state_home.stat().st_mode) & 0o077:
+            raise RuntimeError("Probe state location is not private")
+        if self.location.is_symlink():
+            raise RuntimeError("Probe location must not be a symlink")
+        resolved = self.location.resolve()
+        if any(resolved == root or root in resolved.parents or resolved in root.parents
+               for root in self.project_roots):
+            raise RuntimeError("Probe location overlaps a managed checkout")
+        self.location.mkdir(mode=0o700, exist_ok=True)
+        os.chmod(self.location, 0o700)
+        return resolved
+
+    @staticmethod
+    def _model_ref(model: tuple[str, str]) -> dict[str, str]:
+        if (not isinstance(model, tuple) or len(model) != 2
+                or not all(isinstance(part, str) and part for part in model)):
+            raise RuntimeError("Invalid probe model")
+        return {"providerID": model[0], "id": model[1]}
+
+    @staticmethod
+    def _model_matches(actual: Any, model: tuple[str, str]) -> bool:
+        return (isinstance(actual, dict) and actual.get("providerID") == model[0]
+                and actual.get("id") == model[1])
+
+    def _location_query(self) -> str:
+        return urllib.parse.urlencode({"location[directory]": str(self._location())})
+
+    def _active(self) -> dict:
+        response = self._api("GET", "/api/session/active")
+        data = response.get("data") if isinstance(response, dict) else None
+        if not isinstance(data, dict):
+            raise RuntimeError("Malformed active session snapshot")
+        return data
+
+    def _config_preflight(self, model: tuple[str, str]) -> None:
+        target = self._location()
+        local_info = {
+            "agents": {PROBE_AGENT: {"mode": "primary", "hidden": True,
+                       "description": "Isolated quota availability probe", "system": PROBE_SYSTEM,
+                       "steps": 1, "permissions": DENY_ALL}},
+            "plugins": ["-*", "opencode.config.agent", "opencode.models.dev",
+                        "opencode.config.provider", "opencode.provider.dynamic",
+                        "opencode.config.compaction", "opencode.config.policy"],
+            "compaction": {"auto": False, "background": False},
+            "instructions": [], "references": {}, "mcp": {}, "skills": [], "commands": {},
+            "permissions": DENY_ALL,
+        }
+        local_info["plugins"].extend(sorted(self._provider_plugins(model)))
+        config_path = target / "opencode.json"
+        if config_path.is_symlink():
+            raise RuntimeError("Probe configuration must not be a symlink")
+        content = json.dumps(local_info, separators=(",", ":")) + "\n"
+        if not config_path.exists() or config_path.read_text(encoding="utf-8") != content:
+            config_path.write_text(content, encoding="utf-8")
+        os.chmod(config_path, 0o600)
+        entries = self._api("GET", f"/api/config?{self._location_query()}")
+        if not isinstance(entries, list):
+            raise RuntimeError("Cannot verify probe configuration")
+        found_config = False
+        for entry in entries:
+            if not isinstance(entry, dict) or entry.get("type") not in {"document", "directory"}:
+                raise RuntimeError("Cannot verify probe configuration source")
+            path = entry.get("path")
+            if not isinstance(path, str) or not Path(path).is_absolute():
+                raise RuntimeError("Cannot verify probe configuration path")
+            resolved = Path(path).resolve()
+            if resolved == target or target in resolved.parents:
+                if entry.get("type") == "document":
+                    if resolved != config_path or entry.get("info") != local_info:
+                        raise RuntimeError("Unexpected configuration inside probe location")
+                    found_config = True
+                continue
+            # A source beneath a checkout can affect this session only if its
+            # location is discovered; reject any checkout source rather than
+            # infer how OpenCode discovers or merges it.
+            if any(resolved == root or root in resolved.parents for root in self.project_roots):
+                raise RuntimeError("Managed checkout configuration cannot be excluded")
+            if entry.get("type") == "document":
+                info = entry.get("info")
+                if not isinstance(info, dict):
+                    raise RuntimeError("Malformed OpenCode configuration")
+                # Global/managed overlays may provide tools, instructions, MCP,
+                # memory or policies. Require the exact probe overrides below.
+                for key in ("instructions", "references", "mcp", "skills", "commands", "policies"):
+                    if info.get(key):
+                        raise RuntimeError("Ambient OpenCode configuration is not isolated")
+                if isinstance(info.get("console"), dict) and info["console"].get("instructions"):
+                    raise RuntimeError("Provider console instructions cannot be isolated")
+                agents = info.get("agents", {})
+                if agents and not isinstance(agents, dict):
+                    raise RuntimeError("Cannot verify OpenCode agents")
+                if isinstance(agents, dict) and any(
+                    name != PROBE_AGENT and value for name, value in agents.items()
+                ):
+                    raise RuntimeError("Additional OpenCode agents cannot be excluded")
+                if info.get("permissions") and info.get("permissions") != DENY_ALL:
+                    raise RuntimeError("OpenCode permissions cannot be verified")
+                plugins = info.get("plugins", [])
+                if plugins and (not isinstance(plugins, list) or "-*" not in plugins):
+                    raise RuntimeError("OpenCode plugins cannot be excluded")
+                if isinstance(agents, dict) and PROBE_AGENT in agents:
+                    raise RuntimeError("Ambient configuration overrides the probe agent")
+        if not found_config:
+            raise RuntimeError("OpenCode did not load the probe configuration")
+
+    @staticmethod
+    def _provider_plugins(model: tuple[str, str]) -> set[str]:
+        if model[0] == "openai":
+            # Both integrations may supply credentials under this provider ID.
+            return {"opencode.provider.openai", "opencode.provider.chatgpt"}
+        if model[0] == "claude-agent":
+            raise RuntimeError("Claude local-agent provider cannot be isolated")
+        return set()
+
+    @staticmethod
+    def _explicit_model(value: Any) -> tuple[str, str] | None:
+        if not isinstance(value, dict):
+            return None
+        provider, model = value.get("providerID"), value.get("id")
+        if not (isinstance(provider, str) and provider and isinstance(model, str) and model):
+            return None
+        # Model.Info also carries modelID; a disagreement is ambiguous identity.
+        if "modelID" in value and value.get("modelID") != model:
+            return None
+        return provider, model
+
+    def paid_agent_model(self, agent: Any, directories: list[Path]) -> tuple[str, str] | None:
+        """Read-only identity of the model that paid controller work resolves to.
+
+        The wrapper runs ``opencode run --agent <agent>`` without ``--model``, so
+        OpenCode resolves the model per project location: the agent's explicit
+        model, else the location's default model. Every enabled project must agree
+        on one explicit identity; any unreadable, missing or differing answer
+        returns None so the legacy block stays in place. No paid call is made.
+        """
+        if not isinstance(agent, str) or not agent or not directories:
+            return None
+        found = set()
+        try:
+            for directory in directories:
+                target = str(Path(directory).expanduser().resolve())
+                self._deadline = time.monotonic() + 10
+                query = urllib.parse.urlencode({"location[directory]": target})
+                agent_data = self._location_read(
+                    f"/api/agent/{urllib.parse.quote(agent, safe='')}", query, target)
+                if not isinstance(agent_data, dict):
+                    return None
+                # An agent's explicit model wins; OpenCode's default model applies only
+                # when the agent has none. A present but malformed agent model is ambiguous.
+                if agent_data.get("model") is not None:
+                    model = self._explicit_model(agent_data["model"])
+                else:
+                    default = self._location_read("/api/model/default", query, target)
+                    model = self._explicit_model(default) if default is not None else None
+                if model is None:
+                    return None
+                found.add(model)
+        except (OSError, RuntimeError, ValueError):
+            # Unreadable, mismatched or malformed OpenCode state: no identity, stay blocked.
+            return None
+        return found.pop() if len(found) == 1 else None
+
+    def _location_read(self, path: str, query: str, target: str) -> Any:
+        response = self._api("GET", f"{path}?{query}")
+        location = response.get("location") if isinstance(response, dict) else None
+        directory = location.get("directory") if isinstance(location, dict) else None
+        if (not isinstance(directory, str) or Path(directory).resolve() != Path(target)
+                or "data" not in response):
+            raise RuntimeError("Paid model location mismatch")
+        return response["data"]
+
+    def _location_data(self, path: str) -> Any:
+        response = self._api("GET", f"{path}?{self._location_query()}")
+        if (not isinstance(response, dict)
+                or response.get("location") != {"directory": str(self._location())}
+                or "data" not in response):
+            raise RuntimeError("Probe API response location mismatch")
+        return response["data"]
+
+    def _verify_runtime_isolation(self, model: tuple[str, str]) -> None:
+        plugins = self._rows(self._location_data("/api/plugin"))
+        required = {"opencode.config.agent", "opencode.models.dev", "opencode.config.provider",
+                    "opencode.provider.dynamic", "opencode.config.compaction", "opencode.config.policy"}
+        required.update(self._provider_plugins(model))
+        # OpenCode's built-in Console integration cannot be disabled by per-location directives.
+        allowed = required | {"opencode.provider.opencode"}
+        if any(plugin.get("source") != {"type": "builtin"} or plugin.get("state") != {"status": "active"}
+               or not isinstance(plugin.get("id"), str) for plugin in plugins):
+            raise RuntimeError("Unexpected or non-active probe plugin")
+        if not required <= {plugin["id"] for plugin in plugins} <= allowed:
+            raise RuntimeError("Probe plugin inventory does not match the allowlist")
+        if self._location_data("/api/mcp") != []:
+            raise RuntimeError("Probe MCP inventory is not empty")
+        agents = self._rows(self._location_data("/api/agent"))
+        matching = [agent for agent in agents if agent.get("id") == PROBE_AGENT]
+        if len(matching) != 1:
+            raise RuntimeError("Probe agent identity cannot be verified")
+        agent = matching[0]
+        permissions = agent.get("permissions")
+        if (agent.get("mode") != "primary" or agent.get("system") != PROBE_SYSTEM
+                or agent.get("instructions") or agent.get("steps") != 1
+                or not isinstance(permissions, list) or permissions[-1:] != DENY_ALL):
+            raise RuntimeError("Probe agent configuration does not match expected system and permissions")
+        if not any(self._model_matches(row, model) for row in self._rows(self._location_data("/api/model"))):
+            raise RuntimeError("Selected probe model is unavailable")
+        provider = self._location_data(f"/api/provider/{urllib.parse.quote(model[0], safe='')}")
+        if not isinstance(provider, dict) or provider.get("id") != model[0]:
+            raise RuntimeError("Selected provider identity cannot be verified")
+
+    @staticmethod
+    def _rows(response: Any) -> list[dict[str, Any]]:
+        value = response.get("data") if isinstance(response, dict) else response
+        if not isinstance(value, list) or any(not isinstance(row, dict) for row in value):
+            raise RuntimeError("Malformed probe API list")
+        return value
+
+    def _session_optional(self, session_id: str) -> dict[str, Any] | None:
+        path = f"/api/session/{urllib.parse.quote(session_id, safe='')}"
+        result = self._request("GET", path)
+        try:
+            response = json.loads(result.stdout)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError("Malformed OpenCode probe API response") from exc
+        if result.returncode:
+            # A native not-found response naming this exact session is required.
+            if (isinstance(response, dict) and response.get("_tag") == "SessionNotFoundError"
+                    and response.get("sessionID") == session_id):
+                return None
+            raise RuntimeError("OpenCode probe API request failed")
+        session = response.get("data") if isinstance(response, dict) else None
+        if not isinstance(session, dict):
+            raise RuntimeError("Malformed probe session")
+        return session
+
+    def _session(self, session_id: str) -> dict[str, Any]:
+        session = self._session_optional(session_id)
+        if session is None:
+            raise RuntimeError("Owned probe session is missing")
+        return session
+
+    def _verify_session(self, session: dict[str, Any], session_id: str) -> None:
+        location = session.get("location")
+        directory = location.get("directory") if isinstance(location, dict) else None
+        if (session.get("id") != session_id or session.get("parentID")
+                or session.get("title") != PROBE_TITLE
+                or not isinstance(directory, str)
+                or Path(directory).resolve() != self._location()):
+            raise RuntimeError("Probe session ownership or location is ambiguous")
+        if session.get("agent") != PROBE_AGENT:
+            raise RuntimeError("Probe session agent is ambiguous")
+        metadata = session.get("metadata")
+        if not isinstance(metadata, dict) or metadata.get(PROBE_METADATA_KEY) is not True:
+            raise RuntimeError("Probe session ownership metadata is missing")
+        if session.get("permissions") != DENY_ALL:
+            raise RuntimeError("Probe session permissions are not deny-all")
+
+    def _messages(self, session_id: str) -> list[dict[str, Any]]:
+        page = self._api("GET", f"/api/session/{urllib.parse.quote(session_id, safe='')}/message?order=desc&limit=100")
+        return self._rows(page)  # API returns newest first.
+
+    def _inbox(self, session_id: str) -> list[dict[str, Any]]:
+        inbox = self._api("GET", f"/api/session/{urllib.parse.quote(session_id, safe='')}/inbox")
+        return self._rows(inbox)
+
+    @staticmethod
+    def _synced_events(raw: str, session_id: str) -> list[dict[str, Any]]:
+        """Decode the native finite replay and verify its aggregate and watermark."""
+        events = []
+        synced = False
+        sequence = -1
+        for block in raw.replace("\r\n", "\n").split("\n\n"):
+            data = "\n".join(line[5:].lstrip() for line in block.splitlines() if line.startswith("data:"))
+            if not data:
+                continue
+            item = json.loads(data)
+            if not isinstance(item, dict) or synced or not isinstance(item.get("type"), str):
+                raise RuntimeError("Malformed durable probe log")
+            if item["type"] == "log.synced":
+                watermark = item.get("seq", -1)
+                if (item.get("aggregateID") != session_id or type(watermark) is not int
+                        or watermark < sequence):
+                    raise RuntimeError("Invalid probe replay watermark")
+                synced = True
+                continue
+            durable, payload = item.get("durable"), item.get("data")
+            if (not isinstance(durable, dict) or durable.get("aggregateID") != session_id
+                    or type(durable.get("seq")) is not int or durable["seq"] <= sequence
+                    or not isinstance(payload, dict) or payload.get("sessionID") != session_id):
+                raise RuntimeError("Unscoped or unordered durable probe log event")
+            sequence = durable["seq"]
+            events.append(item)
+        if not synced:
+            raise RuntimeError("Probe durable log did not synchronize")
+        return events
+
+    def _log(self, session_id: str) -> list[dict[str, Any]]:
+        path = f"/api/experimental/session/{urllib.parse.quote(session_id, safe='')}/log?follow=false"
+        result = self._request("GET", path)
+        if result.returncode:
+            raise RuntimeError("Probe durable log request failed")
+        return self._synced_events(result.stdout, session_id)
+
+    def reconcile(self, model: tuple[str, str], session_id: str, turn_id: str) -> dict[str, Any]:
+        self._deadline = time.monotonic() + 10
+        self._model_ref(model)
+        observation = self._observation
+        active = self._active()
+        session = self._session_optional(session_id)
+        if session is None:
+            return observation("uncertain" if session_id in active else "missing")
+        self._verify_session(session, session_id)
+        if session_id in active:
+            return observation("active")
+        messages = self._messages(session_id)
+        inbox = self._inbox(session_id)
+        events = self._log(session_id)
+        if inbox:
+            return observation("active" if any(row.get("id") == turn_id for row in inbox) else "uncertain")
+        terminal_types = {f"session.execution.{outcome}": outcome
+                          for outcome in ("succeeded", "failed", "interrupted")}
+        executions = [(i, event) for i, event in enumerate(events) if event["type"].startswith("session.execution.")]
+        terminal_index, terminal = executions[-1] if executions else (-1, None)
+        outcome = terminal_types.get(terminal["type"]) if terminal else None
+        if terminal and (outcome is None or (outcome == "interrupted" and terminal["data"].get("reason") == "shutdown")):
+            return observation("active")
+        delivery = [(i, event) for i, event in enumerate(events) if event["type"] == "session.inbox.delivered"]
+        matched = [i for i, event in delivery if event["data"].get("inboxID") == turn_id]
+        if not matched:
+            # A clean log with no accepted input allows initial admission, not replay of a persisted intent.
+            if (any(event["data"].get("inboxID") == turn_id for event in events)
+                    or any(row.get("id") == turn_id for row in messages)
+                    or (executions and outcome != session.get("outcome"))):
+                return observation("uncertain")
+            return observation("absent")
+        if (len(matched) != 1 or matched[0] != delivery[-1][0] or not terminal
+                or outcome != session.get("outcome") or not self._model_matches(session.get("model"), model)):
+            return observation("uncertain")
+        # On restart there may be more starts for the same claim. A released execution before
+        # the last terminal must nevertheless predate the delivered prompt.
+        boundary = max((i for i, event in executions[:-1] if event["type"] in terminal_types
+                        and event["data"].get("reason") != "shutdown"), default=-1)
+        if not boundary < matched[0] < terminal_index or not any(
+            boundary < i < matched[0] and event["type"] == "session.execution.started" for i, event in executions
+        ):
+            return observation("uncertain")
+        if any(event["type"] == "session.inbox.enqueued" for event in events[matched[0] + 1:]):
+            return observation("uncertain")
+        if outcome == "interrupted":
+            return observation("terminal", "interrupted")
+        user = next((i for i, row in enumerate(messages) if row.get("type") == "user"), None)
+        if (user is None or messages[user].get("id") != turn_id or messages[user].get("text") != PROBE_TEXT
+                or not user or messages[0].get("type") != "idle" or messages[0].get("outcome") != outcome):
+            return observation("uncertain")
+        if any(row.get("type") == "idle" for row in messages[1:user]):
+            return observation("uncertain")
+        if outcome == "failed":
+            error = terminal["data"].get("error")
+            if not isinstance(error, dict) or not isinstance(error.get("type"), str):
+                return observation("uncertain")
+            return observation("terminal", "quota" if error["type"] in QUOTA_ERROR_TYPES else "other")
+        assistant = next((row for row in messages[1:user] if row.get("type") == "assistant"), None)
+        if (not assistant or not self._model_matches(assistant.get("model"), model)
+                or assistant.get("finish") != "stop" or not isinstance(assistant.get("time"), dict)
+                or type(assistant["time"].get("completed")) not in (int, float)
+                or not isinstance(assistant.get("content"), list)
+                or not any(isinstance(c, dict) and c.get("type") == "text"
+                           and isinstance(c.get("text"), str) and c["text"].strip() for c in assistant["content"])):
+            return observation("uncertain")
+        return observation("terminal", "succeeded", model[1], model[0], turn_id)
+
+    @staticmethod
+    def _observation(state: str, outcome: str | None = None, response_model: str | None = None,
+                     response_provider: str | None = None, response_turn_id: str | None = None) -> dict[str, Any]:
+        return {"state": state, "outcome": outcome, "response_model": response_model,
+                "response_provider": response_provider, "response_turn_id": response_turn_id}
+
+    def ensure_session(self, model: tuple[str, str], session_id: str) -> None:
+        self._deadline = time.monotonic() + 15
+        self._config_preflight(model)
+        self._verify_runtime_isolation(model)
+        existing = self._session_optional(session_id)
+        if existing is None:
+            body = {"id": session_id, "title": PROBE_TITLE, "location": {"directory": str(self._location())},
+                    "agent": PROBE_AGENT, "model": self._model_ref(model),
+                    "metadata": {PROBE_METADATA_KEY: True}, "permissions": DENY_ALL}
+            response = self._api("POST", "/api/session", body)
+            existing = response.get("data") if isinstance(response, dict) else None
+        if not isinstance(existing, dict):
+            raise RuntimeError("Malformed probe session creation response")
+        self._verify_session(existing, session_id)
+
+    def submit(self, model: tuple[str, str], session_id: str, turn_id: str) -> None:
+        if self.reconcile(model, session_id, turn_id)["state"] != "absent":
+            raise RuntimeError("Probe turn may already exist; refusing submission")
+        path = f"/api/session/{urllib.parse.quote(session_id, safe='')}"
+        if not self._model_matches(self._session(session_id).get("model"), model):
+            self._api("POST", f"{path}/model", {"model": self._model_ref(model)}, empty=True)
+        session = self._session(session_id)
+        self._verify_session(session, session_id)
+        if not self._model_matches(session.get("model"), model):
+            raise RuntimeError("Probe model switch not verified")
+        body = {"id": turn_id, "text": PROBE_TEXT, "delivery": "queue", "resume": True}
+        response = self._api("POST", f"{path}/prompt", body)
+        item = response.get("data") if isinstance(response, dict) else None
+        if (not isinstance(item, dict) or item.get("id") != turn_id or item.get("type") != "user"
+                or item.get("sessionID") != session_id):
+            raise RuntimeError("Probe submission could not be verified")

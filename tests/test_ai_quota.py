@@ -1,0 +1,341 @@
+"""Offline tests for shared AI quota coordination and paid-admission locking."""
+import json
+from pathlib import Path
+import tempfile
+import threading
+import unittest
+
+from ai_quota import QuotaCoordinator, paid_admission
+
+
+class Store:
+    def __init__(self, path):
+        self.path = path
+
+    def read(self, path, default=None):
+        try:
+            return json.loads(Path(path).read_text())
+        except FileNotFoundError:
+            return default
+
+    def write(self, path, value):
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(value))
+
+
+class Adapter:
+    def __init__(self):
+        self.sessions = {}
+        self.submissions = []
+        self.ensure_calls = []
+
+    def ensure_session(self, model, session_id):
+        self.ensure_calls.append((model, session_id))
+        self.sessions.setdefault(session_id, {})
+
+    def reconcile(self, model, session_id, turn_id):
+        return self.sessions.get(session_id, {}).get(
+            turn_id, {"state": "absent"})
+
+    def submit(self, model, session_id, turn_id):
+        self.submissions.append((model, session_id, turn_id))
+        self.sessions.setdefault(session_id, {})[turn_id] = {"state": "active"}
+
+    def finish(self, submission, outcome, **evidence):
+        model, session_id, turn_id = submission
+        self.sessions[session_id][turn_id] = {
+            "state": "terminal", "outcome": outcome, **evidence}
+
+
+class QuotaTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / "state" / "ai-cooldown.json"
+        self.store = Store(self.path)
+        self.lock = threading.Lock()
+        self.now = [1000.0]
+        self.ids = iter(range(1, 100))
+
+        def session_id():
+            return "ses_" + str(next(self.ids))
+
+        def turn_id():
+            return "msg_" + str(next(self.ids))
+
+        self.session_id = session_id
+        self.turn_id = turn_id
+        self.coordinator = QuotaCoordinator(
+            self.path, self.lock, self.store.read, self.store.write,
+            clock=lambda: self.now[0], session_id_factory=session_id,
+            turn_id_factory=turn_id)
+        self.adapter = Adapter()
+        self.model = ("provider", "model-a")
+
+    def test_submit_restart_adopts_persisted_session_and_turn(self):
+        self.coordinator.report_failure(self.model, "project:one", "idle-1")
+        self.assertEqual(self.coordinator.tick(self.adapter), "submitted")
+        first = self.adapter.submissions[-1]
+        restarted = QuotaCoordinator(self.path, threading.Lock(), self.store.read,
+                                     self.store.write, clock=lambda: self.now[0],
+                                     session_id_factory=lambda: "ses-new",
+                                     turn_id_factory=lambda: "msg-new")
+        self.assertEqual(restarted.tick(self.adapter), "active")
+        self.assertEqual(self.adapter.submissions, [first])
+
+    def test_uncertain_observation_does_not_duplicate_submission(self):
+        self.coordinator.report_failure(self.model, "project:one", "idle-1")
+        class Uncertain(Adapter):
+            def reconcile(inner, model, session, turn):
+                return {"state": "uncertain"}
+        uncertain = Uncertain()
+        self.assertEqual(self.coordinator.tick(uncertain), "uncertain")
+        self.assertEqual(uncertain.submissions, [])
+
+    def test_absent_after_persisted_submit_intent_never_reposts(self):
+        self.coordinator.report_failure(self.model, "project:one", "idle-1")
+        self.assertEqual(self.coordinator.tick(self.adapter), "submitted")
+        self.adapter.sessions.clear()  # POST may have been lost; lookup is ambiguous.
+        self.assertEqual(self.coordinator.tick(self.adapter), "uncertain")
+        self.assertEqual(len(self.adapter.submissions), 1)
+
+    def test_first_native_missing_ensures_the_persisted_session_id(self):
+        class NativeNotFound(Adapter):
+            def reconcile(inner, model, session, turn):
+                return {"state": "missing"}
+        native = NativeNotFound()
+        self.coordinator.report_failure(self.model, "project:one", "idle-1")
+        self.assertEqual(self.coordinator.tick(native), "submitted")
+        self.assertEqual(native.ensure_calls[0][1], native.submissions[0][1])
+        self.assertEqual(native.submissions[0][1], "ses_1")
+
+    def test_confirmed_lost_session_rotates_once_then_re_admits(self):
+        class Native(Adapter):
+            missing = False
+            def reconcile(inner, model, session, turn):
+                if inner.missing:
+                    return {"state": "missing"}
+                return super().reconcile(model, session, turn)
+        native = Native()
+        self.coordinator.report_failure(self.model, "project:one", "idle-1")
+        self.assertEqual(self.coordinator.tick(native), "submitted")
+        old_session = native.submissions[-1][1]
+        native.missing = True
+        self.assertEqual(self.coordinator.tick(native), "recreated")
+        rotated = self.store.read(self.path)["probe"]["session_id"]
+        self.assertNotEqual(rotated, old_session)
+        native.missing = False
+        self.assertEqual(self.coordinator.tick(native), "submitted")
+        self.assertEqual(native.submissions[-1][1], rotated)
+        self.assertEqual(len(native.submissions), 2)
+
+    def test_ensure_failure_and_drain_do_not_set_submit_intent(self):
+        self.coordinator.report_failure(self.model, "project:one", "idle-1")
+        class EnsureFailure(Adapter):
+            def ensure_session(inner, model, session):
+                raise OSError("read-only ensure failed")
+        self.assertEqual(self.coordinator.tick(EnsureFailure()), "uncertain")
+        state = self.store.read(self.path)
+        self.assertFalse(state["probe"].get("submit_intent", False))
+
+        class DrainAfterEnsure(Adapter):
+            def ensure_session(inner, model, session):
+                inner.allowed = False
+        gate = DrainAfterEnsure()
+        gate.allowed = True
+        def allowed():
+            return gate.allowed
+        # First check allows; ensure flips drain; second check prevents POST.
+        self.assertEqual(self.coordinator.tick(gate, allow_mutation=allowed), "draining")
+        self.assertFalse(self.store.read(self.path)["probe"].get("submit_intent", False))
+        self.assertEqual(gate.submissions, [])
+
+    def test_different_sources_report_during_probe_stay_pending(self):
+        self.coordinator.report_failure(self.model, "project:one", "idle-1")
+        self.coordinator.tick(self.adapter)
+        first = self.adapter.submissions[-1]
+        self.coordinator.report_failure(self.model, "project:two", "idle-2")
+        self.adapter.finish(first, "succeeded", response_provider=self.model[0],
+                            response_model=self.model[1], response_turn_id=first[2])
+        self.assertEqual(self.coordinator.tick(self.adapter), "cleared")
+        self.assertTrue(self.coordinator.blocked())
+
+    def test_repeated_quota_reuses_session_with_new_id_after_60_seconds(self):
+        self.coordinator.report_failure(self.model, "project:one", "idle-1")
+        self.assertEqual(self.coordinator.tick(self.adapter), "submitted")
+        original = self.adapter.submissions[-1]
+        self.adapter.finish(original, "quota")
+        self.assertEqual(self.coordinator.tick(self.adapter), "quota-wait")
+        self.assertEqual(self.coordinator.tick(self.adapter), "retry-wait")
+        self.now[0] += 60
+        self.assertEqual(self.coordinator.tick(self.adapter), "retry-ready")
+        self.assertEqual(self.coordinator.tick(self.adapter), "submitted")
+        retried = self.adapter.submissions[-1]
+        self.assertEqual(retried[1], original[1])
+        self.assertNotEqual(retried[2], original[2])
+
+    def test_technical_terminal_uses_bounded_delay_same_session(self):
+        self.coordinator.report_failure(self.model, "project:one", "idle-1")
+        self.coordinator.tick(self.adapter)
+        original = self.adapter.submissions[-1]
+        self.adapter.finish(original, "other")
+        self.assertEqual(self.coordinator.tick(self.adapter), "technical-wait")
+        self.assertEqual(self.coordinator.tick(self.adapter), "technical-wait")
+        self.now[0] += 60
+        self.assertEqual(self.coordinator.tick(self.adapter), "retry-ready")
+        self.assertEqual(self.coordinator.tick(self.adapter), "submitted")
+        retry = self.adapter.submissions[-1]
+        self.assertEqual(retry[1], original[1])
+        self.assertNotEqual(retry[2], original[2])
+
+    def test_coalesces_same_model_serializes_distinct_models(self):
+        self.coordinator.report_failures("project:one", [
+            {"model": self.model, "terminal_id": "idle-1"},
+            {"model": self.model, "terminal_id": "idle-2"},
+            {"model": ("provider", "model-b"), "terminal_id": "idle-3"},
+        ])
+        self.assertEqual(self.coordinator.models(), [self.model, ("provider", "model-b")])
+        self.assertEqual(self.coordinator.tick(self.adapter), "submitted")
+        first = self.adapter.submissions[-1]
+        self.adapter.finish(first, "succeeded", response_provider=self.model[0],
+                            response_model=self.model[1], response_turn_id=first[2])
+        self.assertEqual(self.coordinator.tick(self.adapter), "cleared")
+        self.assertEqual(self.coordinator.tick(self.adapter), "submitted")
+        self.assertEqual(self.adapter.submissions[-1][0], ("provider", "model-b"))
+
+    def test_stale_success_does_not_clear_newer_failure(self):
+        self.coordinator.report_failure(self.model, "project:one", "idle-1")
+        self.coordinator.tick(self.adapter)
+        old = self.adapter.submissions[-1]
+        self.adapter.finish(old, "succeeded", response_provider=self.model[0],
+                            response_model=self.model[1], response_turn_id=old[2])
+        self.coordinator.report_failure(self.model, "project:two", "idle-2")
+        self.assertEqual(self.coordinator.tick(self.adapter), "cleared")
+        self.assertTrue(self.coordinator.blocked())
+
+    def test_repeated_terminal_report_after_clear_does_not_reblock(self):
+        self.coordinator.report_failure(self.model, "project:one", "idle-1")
+        self.coordinator.tick(self.adapter)
+        sub = self.adapter.submissions[-1]
+        self.adapter.finish(sub, "succeeded", response_provider=self.model[0],
+                            response_model=self.model[1], response_turn_id=sub[2])
+        self.coordinator.tick(self.adapter)
+        self.assertFalse(self.coordinator.report_failure(self.model, "project:one", "idle-1"))
+        self.assertFalse(self.coordinator.blocked())
+
+    def test_legacy_is_fail_closed_until_explicitly_attributed_report(self):
+        self.store.write(self.path, {"until": 1, "recorded_at": 10})
+        coord = QuotaCoordinator(self.path, self.lock, self.store.read, self.store.write,
+                                 clock=lambda: 10000)
+        self.assertFalse(self._admission())
+        self.assertEqual(coord.tick(self.adapter), "blocked")
+        coord.report_failures("project:one", [
+            {"model": self.model, "terminal_id": "idle-legacy"}], resolves_legacy=True)
+        self.assertTrue(coord.blocked())
+        self.assertEqual(coord.tick(self.adapter), "submitted")
+
+    def _legacy_store(self, now=10000):
+        self.store.write(self.path, {"until": 1, "recorded_at": 10, "failures": 2})
+        return QuotaCoordinator(self.path, self.lock, self.store.read, self.store.write,
+                                clock=lambda: now, session_id_factory=self.session_id,
+                                turn_id_factory=self.turn_id)
+
+    def test_legacy_owned_evidence_attributes_block_then_probe_must_succeed(self):
+        coord = self._legacy_store()
+        self.assertFalse(self._admission())
+        self.assertTrue(coord.report_failures("project:one", [
+            {"model": self.model, "terminal_id": "idle-legacy"}], resolves_legacy=True))
+        # Evidence attributed the legacy block to this model; the probe is still pending.
+        self.assertEqual(coord.models(), [self.model])
+        self.assertFalse(self._admission())
+        self.assertEqual(coord.tick(self.adapter), "submitted")
+        self.assertEqual(self.adapter.submissions[-1][0], self.model)
+        self.assertFalse(self._admission())
+        sub = self.adapter.submissions[-1]
+        self.adapter.finish(sub, "succeeded", response_provider=self.model[0],
+                            response_model=self.model[1], response_turn_id=sub[2])
+        self.assertEqual(coord.tick(self.adapter), "cleared")
+        self.assertFalse(coord.blocked())
+        self.assertTrue(self._admission())
+
+    def test_legacy_resolver_model_is_probed_and_cleared_only_after_success(self):
+        seen = []
+        def resolver():
+            seen.append(True)
+            return self.model
+        self.store.write(self.path, {"until": 1, "recorded_at": 10})
+        coord = QuotaCoordinator(self.path, self.lock, self.store.read, self.store.write,
+                                 clock=lambda: 10000, session_id_factory=self.session_id,
+                                 turn_id_factory=self.turn_id, legacy_model_resolver=resolver)
+        self.assertEqual(coord.tick(self.adapter), "submitted")
+        self.assertEqual(seen, [True])
+        self.assertEqual(self.adapter.submissions[-1][0], self.model)
+        self.assertTrue(coord.blocked())
+        self.assertFalse(self._admission())
+        self.adapter.finish(self.adapter.submissions[-1], "quota")
+        self.assertEqual(coord.tick(self.adapter), "quota-wait")
+        self.assertTrue(coord.blocked())
+        sub = self.adapter.submissions[-1]
+        self.adapter.finish(sub, "succeeded", response_provider=self.model[0],
+                            response_model=self.model[1], response_turn_id=sub[2])
+        self.assertEqual(coord.tick(self.adapter), "cleared")
+        self.assertFalse(coord.blocked())
+
+    def test_legacy_resolver_none_or_raising_stays_blocked_without_probe(self):
+        def raising():
+            raise RuntimeError("OpenCode unreadable")
+        for name, resolver in (("none", lambda: None), ("raise", raising),
+                               ("malformed", lambda: ("only-one",)),
+                               ("empty", lambda: ("", "model-a"))):
+            with self.subTest(resolver=name):
+                self.store.write(self.path, {"until": 1, "recorded_at": 10})
+                self.adapter.submissions.clear()
+                coord = QuotaCoordinator(self.path, self.lock, self.store.read, self.store.write,
+                                         clock=lambda: 10000, session_id_factory=self.session_id,
+                                         turn_id_factory=self.turn_id, legacy_model_resolver=resolver)
+                self.assertEqual(coord.tick(self.adapter), "blocked")
+                self.assertEqual(self.adapter.submissions, [])
+                self.assertEqual(self.adapter.ensure_calls, [])
+                self.assertTrue(coord.blocked())
+                self.assertFalse(self._admission())
+
+    def test_expired_legacy_deadline_alone_never_admits(self):
+        self.store.write(self.path, {"until": 1, "recorded_at": 10})
+        coord = self._legacy_store(now=10 ** 12)
+        self.assertEqual(coord.tick(self.adapter), "blocked")
+        self.assertTrue(coord.blocked())
+        self.assertFalse(self._admission())
+        self.assertEqual(self.adapter.submissions, [])
+        self.assertEqual(self.adapter.ensure_calls, [])
+
+    def test_empty_legacy_evidence_never_attributes_the_block(self):
+        coord = self._legacy_store()
+        self.assertFalse(coord.report_failures("project:one", [], resolves_legacy=True))
+        self.assertTrue(coord.blocked())
+        self.assertFalse(self._admission())
+
+    def test_legacy_evidence_before_any_probe_does_not_clear_without_probe(self):
+        coord = self._legacy_store()
+        coord.report_failures("project:one", [
+            {"model": self.model, "terminal_id": "idle-legacy"}], resolves_legacy=True)
+        self.assertEqual(self.adapter.submissions, [])
+        self.assertFalse(self._admission())
+
+    def test_unknown_model_report_blocks_admission(self):
+        self.assertTrue(self._admission())
+        self.coordinator.report_unresolved("release", "idle-no-model")
+        self.assertFalse(self._admission())
+
+    def test_drain_skips_probe_mutation(self):
+        self.coordinator.report_failure(self.model, "project:one", "idle-1")
+        self.assertEqual(self.coordinator.tick(self.adapter, allow_mutation=lambda: False), "draining")
+        self.assertEqual(self.adapter.submissions, [])
+
+    def _admission(self):
+        with paid_admission(self.path) as allowed:
+            return allowed
+
+
+if __name__ == "__main__":
+    unittest.main()

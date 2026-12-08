@@ -50,7 +50,7 @@ class BlockedTaskBase(unittest.TestCase):
             p = patch.object(w, name, return_value=True)
             p.start()
             self.addCleanup(p.stop)
-        for name, value in (('checkout_neutral', True), ('quota_until', 0)):
+        for name, value in (('checkout_neutral', True), ('quota_blocked', False)):
             p = patch.object(w, name, return_value=value)
             p.start()
             self.addCleanup(p.stop)
@@ -256,7 +256,8 @@ class UnsafeCheckout(BlockedTaskBase):
         with patch.object(w, 'run_wrapper', return_value=(0, BLOCKED_OUT)):
             w._cycle('issue', 11, self.board[0]['url'], None)
         self.assertEqual(m.json_read(w.cycle_state)['number'], 11)
-        self.assertNotIn('parked', w.retry_map()['issue:11'])
+        self.assertTrue(w.pending.exists())
+        self.assertNotIn('parked', w.retry_map().get('issue:11', {}))
 
     def test_unsafe_task_resumes_agent_after_change(self):
         w = self.worker

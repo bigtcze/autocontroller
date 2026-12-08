@@ -30,9 +30,11 @@ from datetime import datetime, timezone
 from typing import Any
 
 # Lives alongside the controller, never inside a repository checkout.
+import ai_quota
 import release_policy as releases
 import memory as learning
 import bootstrap_policy as bootstrap
+from opencode_probe import ProbeAdapter
 
 LOG = logging.getLogger("autonomous-dev")
 DEFAULT_HOME = Path.home()
@@ -41,8 +43,9 @@ INSTALL_ROOT = DEFAULT_HOME / "scripts/autocontroller"
 DEFAULT_STATE = INSTALL_ROOT / "state"
 ISSUE_URL = re.compile(r"^https://github\.com/([^/]+)/([^/]+)/issues/(\d+)(?:$|[?#])")
 PR_URL = re.compile(r"^https://github\.com/([^/]+)/([^/]+)/pull/(\d+)(?:$|[?#])")
-QUOTA_ERROR = re.compile(r"(?:\b429\b|quota(?:\s|_)*(?:exhausted|exceeded|reached)|usage limit|too many requests|rate.?limit exceeded)", re.I)
+# Retain the installed path so an old cooldown can never be mistaken for an open gate.
 SHARED_QUOTA_FILE = "ai-cooldown.json"
+QUOTA_POLL_SECONDS = 60
 # Graceful drain handshake, written by the user-invoked updater (request) and the main loop (ready).
 DRAIN_REQUEST = "drain.request"
 DRAIN_READY = "drain.ready"
@@ -78,6 +81,29 @@ def json_read(path: Path, default=None):
         return json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise ControllerError(f"Invalid persistent state {path}: {exc}") from exc
+
+
+def quota_coordinator(state_home: Path, lock: threading.Lock,
+                      legacy_model_resolver=None) -> ai_quota.QuotaCoordinator:
+    return ai_quota.QuotaCoordinator(state_home/SHARED_QUOTA_FILE,lock,json_read,json_atomic,
+                                     legacy_model_resolver=legacy_model_resolver)
+
+
+def quota_gate(state_home: Path, config: dict, workers: list, lock: threading.Lock):
+    """Production shared quota gate and its native probe adapter.
+
+    A legacy block without owned evidence is attributed only to the model the paid
+    agent resolves to in OpenCode (read-only, see ProbeAdapter.paid_agent_model).
+    Unreadable or ambiguous identity resolves to None, which keeps the block.
+    """
+    probe_adapter=ProbeAdapter(config["opencode"],state_home,[Path(p["directory"]).expanduser()
+                                for p in config["projects"] if p.get("directory")])
+    paid_agent=config.get("agent","orchestrator")
+    paid_directories=[Path(p["directory"]).expanduser() for p in workers if p.get("directory")]
+    quota=quota_coordinator(state_home,lock,
+                            legacy_model_resolver=lambda: probe_adapter.paid_agent_model(
+                                paid_agent,paid_directories))
+    return quota,probe_adapter
 
 
 def command(argv: list[str], *, cwd: Path | None = None, timeout=120, env:dict|None=None) -> str:
@@ -755,8 +781,8 @@ class ProjectWorker:
         self.cfg=cfg
         self.global_cfg=global_cfg
         self.stop=stop
-        self.quota_lock=quota_lock
         self.state_home=Path(global_cfg["state_dir"]).expanduser().resolve()
+        self.quota=quota_coordinator(self.state_home,quota_lock)
         # The install's lifecycle.lock; tests point it at a temp lock they hold.
         self.lock_path=INSTALL_ROOT_LOCK
         self.park_poll=PARK_POLL_SECONDS
@@ -851,7 +877,7 @@ class ProjectWorker:
     def env(self)->dict:
         return {**os.environ,"AUTONOMY_PROJECT_ROOT":str(self.directory),
                 "AUTONOMY_PROJECT_NAME":self.name,"AUTONOMY_PENDING_MARKER":str(self.pending),
-                "AUTONOMY_OPENCODE":self.openc}
+                "AUTONOMY_OPENCODE":self.openc,"AUTONOMY_QUOTA_STATE":str(self.state_home/SHARED_QUOTA_FILE)}
 
     def retry_map(self)->dict:
         val=json_read(self.retries_file,{})
@@ -955,29 +981,62 @@ class ProjectWorker:
             val[key].pop("parked")
             json_atomic(self.retries_file,val)
 
-    def quota_until(self)->float:
-        with self.quota_lock:
-            return float((json_read(self.state_home/SHARED_QUOTA_FILE,{}) or {}).get("until",0))
+    def quota_blocked(self) -> bool:
+        return self.quota.blocked()
 
-    def quota_pause(self):
-        with self.quota_lock:
-            p=self.state_home/SHARED_QUOTA_FILE
-            old=json_read(p,{}) or {}
-            n=min(10,int(old.get("failures",0))+1)
-            wait=min(14400,300*(2**(n-1)))
-            now=time.time()
-            json_atomic(p,{"until":max(float(old.get("until",0)),now+wait),
-                           "recorded_at":now,"failures":n,"reason":"OpenCode/API quota error"})
-        self.notice("quota","AI quota exhausted; persistent shared cooldown active, will retry automatically")
+    def observe_pending(self) -> dict:
+        """Reconcile only wrapper-owned native state, never ordinary agent output."""
+        raw=command([sys.executable,self.wrapper,"--observe-pending"],cwd=self.directory,
+                    env=self.env(),timeout=90)
+        try:
+            observation=json.loads(raw)
+            if not isinstance(observation,dict) or observation.get("state") not in {
+                    "active","unresolved","stopped","settled","unstarted"}:
+                raise ValueError("bad state")
+            evidence=observation["evidence"]
+            if not isinstance(evidence,list) or not isinstance(observation.get("text",""),str):
+                raise ValueError("bad payload")
+            reports,unresolved=[],[]
+            for row in evidence:
+                session,turn=row["session_id"],row["turn_id"]
+                if (not all(isinstance(part,str) and part for part in (session,turn)) or
+                        row.get("error_type") not in ai_quota.QUOTA_ERROR_TYPES):
+                    raise ValueError("bad native quota evidence")
+                identity=f"{session}/{turn}"
+                provider,model=row.get("provider_id"),row.get("model_id")
+                if not all(isinstance(part,str) and part for part in (provider,model)):
+                    unresolved.append(identity)
+                else:
+                    reports.append({"model":(provider,model),"terminal_id":identity})
+        except (ValueError,TypeError,KeyError) as exc:
+            raise ControllerError("Invalid OpenCode pending observation; checkpoint retained") from exc
+        source=f"project:{self.name}"
+        changed=False
+        for identity in unresolved:
+            changed=self.quota.report_unresolved(source,identity) or changed
+        if reports:
+            # Owned, structured evidence with a provider/model attributes a legacy
+            # block to that model. The model's normal probe must still succeed.
+            changed=self.quota.report_failures(source,reports,resolves_legacy=True) or changed
+        if evidence:
+            checkpoint=json_read(self.cycle_state,None)
+            if checkpoint and not checkpoint.get("retry_same_task"):
+                checkpoint["retry_same_task"]=True
+                self.save_checkpoint(checkpoint)
+        if changed:
+            LOG.warning("%s: owned OpenCode quota failure; new AI work paused",self.name)
+        return observation
 
-    def quota_clear(self, started:float):
-        # A concurrent worker may have reported quota exhaustion since this
-        # cycle started. Its cooldown must not be removed by our success.
-        with self.quota_lock:
-            p=self.state_home/SHARED_QUOTA_FILE
-            cooldown=json_read(p,{}) or {}
-            if p.exists() and float(cooldown.get("recorded_at",0)) < started:
-                p.unlink()
+    def wrapper_failed(self) -> bool:
+        """Return whether failure handling must defer to the already-owned execution."""
+        if not self.pending.exists():
+            return self.quota_blocked() or drain_requested(self.state_home,self.lock_path)
+        try:
+            observation=self.observe_pending()
+        except ControllerError:
+            self.notice("pending-observation","OpenCode pending execution could not be verified; checkpoint retained")
+            return True
+        return self.quota_blocked() or observation["state"] in {"active","settled","unresolved"}
 
     def prune_logs(self):
         """Bound persistent cycle logs by age, count and total bytes."""
@@ -1074,6 +1133,8 @@ class ProjectWorker:
 
     def run_wrapper(self,prompt:str,kind:str,number:int,phase:str="code",timeout_seconds:int|None=None)->tuple[int,str]:
         """One process group per cycle. Preserve wrapper checkpoint on termination."""
+        if self.quota_blocked() or self.stop.is_set() or drain_requested(self.state_home,self.lock_path):
+            return 75,"paid project dispatch deferred"
         logdir=self.pdir/"logs"
         logdir.mkdir(parents=True,exist_ok=True,mode=0o700)
         name=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")+f"-{kind}-{number}-{time.time_ns()}.log"
@@ -1088,6 +1149,7 @@ class ProjectWorker:
                 retired=subprocess.run([sys.executable,self.wrapper,"--retire-timed-out-root"],cwd=self.directory,
                                        env=self.env(),capture_output=True,text=True,timeout=90)
                 if retired.returncode: raise ControllerError("timed-out root not retired")
+                LOG.info("%s: timed-out project recovery marker retired before fresh admission",self.name)
             except Exception as exc:
                 LOG.critical("%s: timed-out recovery root not verified inactive; fresh root deferred, checkpoint retained: %s",self.name,exc)
                 return 75,"previous root not verified inactive; fresh root deferred, checkpoint retained"
@@ -1171,7 +1233,8 @@ class ProjectWorker:
                 if isinstance(i,dict) and i.get("number") in ids and "pull_request" not in i}
         return {"board":sha256_json(rows),"issues":issues}
 
-    def select_next_issue(self, board: list[dict], *, checkpoint: dict | None = None):
+    def select_next_issue(self, board: list[dict], *, checkpoint: dict | None = None,
+                          observed: dict | None = None):
         """One OMO triage session, with durable recovery before any model call.
 
         A selected Issue is validated against the LIVE Project and Issue state;
@@ -1184,46 +1247,42 @@ class ProjectWorker:
             self.save_checkpoint(checkpoint)
         key="selection:0"
         retries=self.retry_map()
-        if float(retries.get(key,{}).get("until",0))>time.time():
+        retry_due=float(retries.get(key,{}).get("until",0))<=time.time()
+        if not retry_due and not (observed and observed["state"]=="settled"):
             return
         # On resume use the current board (not a stale pre-reboot snapshot).
-        if not self.checkout_neutral():
+        if not self.pending.exists() and not self.checkout_neutral():
             raise ControllerError("Cannot select a new task with a dirty/non-main checkout")
         if "decision" not in checkpoint:
-            prompt=selection_prompt(self.repo,board)
-            previous=str(retries.get(key,{}).get("reason") or "").strip()
-            if previous:
-                prompt += ("\nPrevious selection attempt could not be applied: "
-                           + previous[:250] + "\nRecheck live state and choose a valid alternative or NO_ACTION.\n")
-            began=time.time()
-            head_before=self.checkout_head()
-            rc,tail=self.run_wrapper(prompt,"selection",0,phase="selection",
-                                     timeout_seconds=int(self.global_cfg.get("selection_timeout_seconds",900)))
-            if rc:
-                if self.stop.is_set():
-                    return  # preserve checkpoint and wrapper session
-                if QUOTA_ERROR.search(tail):
-                    self.quota_pause()
-                else:
-                    self.retry(key,f"OMO selection exited {rc}",min_seconds=900)
-                return
-            self.quota_clear(began)
-            if self.settled_pending() and not self.resolve_settled(
-                    lambda: self.selection_evidence_complete(tail,head_before)):
-                return  # the next pass reconciles the same root; no retry here
-            if self.pending.exists():
-                raise ControllerError("OMO selector returned success with an unresolved wrapper session")
+            tail=self.observed_answer(observed,lambda text: self.selection_evidence_complete(
+                text,checkpoint.get("selection_head")))
+            if tail is None:
+                if self.quota_blocked() or not retry_due:
+                    return
+                prompt=selection_prompt(self.repo,board)
+                previous=str(retries.get(key,{}).get("reason") or "").strip()
+                if previous:
+                    prompt += ("\nPrevious selection attempt could not be applied: "
+                               + previous[:250] + "\nRecheck live state and choose a valid alternative or NO_ACTION.\n")
+                if not self.pending.exists():
+                    checkpoint["selection_head"]=self.checkout_head()
+                    self.save_checkpoint(checkpoint)
+                rc,tail=self.run_wrapper(prompt,"selection",0,phase="selection",
+                                         timeout_seconds=int(self.global_cfg.get("selection_timeout_seconds",900)))
+                if rc:
+                    if not self.stop.is_set() and not self.wrapper_failed():
+                        self.retry(key,f"OMO selection exited {rc}",min_seconds=900)
+                    return
+            if self.pending.exists() and (not self.settled_pending() or not self.selection_evidence_complete(
+                    tail,checkpoint.get("selection_head"))):
+                return  # the next pass can reconcile the same root
             try:
-                chosen=selection_verdict(tail)
+                self.save_selection_decision(checkpoint,tail)
             except ControllerError as exc:
                 self.retry(key,str(exc),min_seconds=900)
                 return
-            # Persist the model decision before consulting GitHub again.
-            # A GitHub/API outage must never cause another paid selection call.
-            checkpoint["decision"]=("none" if chosen is None else "issue")
-            if chosen is not None:
-                checkpoint["chosen_issue"]=chosen
-            self.save_checkpoint(checkpoint)
+        if self.pending.exists() and not self.release_settled():
+            return
         if checkpoint["decision"]=="none":
             signature=self.selector_signature(board)
             json_atomic(self.selector_skip,{"signature":signature,
@@ -1259,20 +1318,31 @@ class ProjectWorker:
         self.drop_parked(f"issue:{chosen}")
         self.notice("triage-selected",f"OMO selected Issue #{chosen}: {selected.get('title','')[:110]}",warning=False)
 
-    def clear_verified_unstarted_marker(self) -> bool:
-        """Recover from a quota hit before OpenCode created a session.
+    def save_selection_decision(self, checkpoint: dict, tail: str):
+        chosen=selection_verdict(tail)
+        checkpoint["decision"]=("none" if chosen is None else "issue")
+        if chosen is not None:
+            checkpoint["chosen_issue"]=chosen
+        # Make release of the wrapper marker and reapplication of this decision restart-safe.
+        self.save_checkpoint(checkpoint)
 
-        Never delete a possible real session: only the wrapper can decide,
-        after querying its live session API, whether it is safe to clear.
-        A failed probe merely delays this task; it does not delete work.
-        """
+    @staticmethod
+    def observed_answer(observed: dict | None, complete) -> str | None:
+        if observed and observed["state"]=="settled" and not observed["evidence"]:
+            text=observed.get("text","")
+            if complete(text):
+                return text
+        return None
+
+    def clear_verified_unstarted_marker(self) -> bool:
+        """Retry the same task only after the guard proves no turn was admitted."""
         if not self.pending.exists():
             return False
         marker=json_read(self.pending,{}) or {}
         if marker.get("status")!="starting" or marker.get("session_id"):
             return False
         try:
-            command([sys.executable,self.wrapper,"--clear-unstarted-quota"],
+            command([sys.executable,self.wrapper,"--clear-unstarted"],
                     cwd=self.directory,env=self.env(),timeout=90)
         except ControllerError as exc:
             self.notice("unstarted-marker",f"pre-session recovery probe deferred: {str(exc)[:200]}")
@@ -1294,17 +1364,16 @@ class ProjectWorker:
             (self.pdir/"memory-grant.json").unlink(missing_ok=True)
         return True
 
-    def resolve_settled(self, complete) -> bool:
-        """Fast path after a clean wrapper run: release the settled marker only when phase evidence is complete.
-
-        Callers check `settled_pending()` first. Incomplete evidence returns False; the next pass
-        reconciles the same root. Exceptions from `complete` (GitHub/OpenCode unavailable) propagate:
-        the marker is kept, fail closed.
-        """
-        if not complete():
-            self.notice("settled-incomplete","normal completion not verified by phase evidence; reconciling in the same root session")
-            return False
-        return self.release_settled()
+    def record_settled_blocker(self, kind: str, number: int, checkpoint: dict, reason: str):
+        if self.pending.exists():
+            checkpoint["settled_blocker"]=reason
+            self.save_checkpoint(checkpoint)
+            if not self.release_settled():
+                return
+        checkpoint.pop("settled_blocker",None)
+        self.record_blocker(kind,number,checkpoint,reason)
+        if self.cycle_state.exists():
+            self.save_checkpoint(checkpoint)
 
     def checkout_head(self) -> str | None:
         """HEAD of the checkout, or None when it cannot be read (the evidence gate then fails closed)."""
@@ -1718,7 +1787,7 @@ class ProjectWorker:
         if isinstance(cached, dict) and cached.get("key") == key and cached.get("outcome") in releases.RELEASE_TYPES:
             return cached["outcome"]
         backoff = float(self.retry_map().get("release:0", {}).get("until", 0))
-        if not ai_allowed or self.quota_until() > time.time() or backoff > time.time():
+        if not ai_allowed or self.quota_blocked() or backoff > time.time():
             return None
         try:
             outcome = self.release_decision(facts)
@@ -2415,7 +2484,7 @@ class ProjectWorker:
         scope = sorted(int(p["number"]) for p in prs if not releases.renovate_pr(p, self.repo))
         if coord.get("tag") and coord.get("version_scope") == scope:
             return coord["tag"]
-        if not ai_allowed or self.quota_until() > time.time() \
+        if not ai_allowed or self.quota_blocked() \
            or float(self.retry_map().get("release:0", {}).get("until", 0)) > time.time():
             return None
         titles = [str(p.get("title") or "") for p in prs]
@@ -2435,41 +2504,161 @@ class ProjectWorker:
         return releases.latest_release(self.repo,gh_api_pages)
 
     def ai_text(self, prompt: str, title: str) -> str:
-        """Tiny one-shot OpenCode call for release decisions/version proposals.
+        """Run the tool-less release decision call and consume OpenCode's structured JSONL output.
 
-        No safe wrapper, checkout, AGENTS.md, memory or --auto. Fresh temp cwd and a scrubbed
-        environment. QUOTA_ERROR pauses the shared quota; other failures raise ControllerError.
+        New paid calls take the same cross-process admission lock as coordinator writes, through Popen only.
+        Quota classification requires a typed CLI error and current-session native evidence; prose and stderr
+        are never interpreted as failures.
         """
-        # The agent is controller-owned and tool-less (see release_policy.DECISION_AGENT_CONFIG). The call
-        # cannot be pointed at a tool-bearing agent by configuration.
         timeout=int(self.global_cfg.get("release_decision_timeout_seconds",300))
-        # --standalone: a private server is started as a child of this call, so its inline agent config is
-        # visible and the process-group kill also stops the server. A shared service would not see it.
-        argv=[self.openc,"run","--standalone","--archived","--agent",releases.DECISION_AGENT]
-        model=self.global_cfg.get("release_decision_model")
-        if model:
-            argv+=["--model",str(model)]
+        argv=[self.openc,"run","--standalone","--archived","--format","json",
+              "--agent",releases.DECISION_AGENT]
+        configured_model=self.global_cfg.get("release_decision_model")
+        if configured_model:
+            argv+=["--model",str(configured_model)]
         argv+=["--title",f"{self.name} {title}",prompt]
         with self.decision_scratch() as scratch:
             gh_config=scratch/"gh-config"
             gh_config.mkdir()
             env=releases.decision_environment(dict(os.environ),str(gh_config))
             self.ensure_decision_agent_preflight(scratch)
-            # Own process group, so a timeout kills the call and everything it started.
-            proc=subprocess.Popen(argv,cwd=str(scratch),env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
-                                  text=True,start_new_session=True)
+            # Hold the shared lock only across admission and process creation. Never wait for the CLI under it.
+            with ai_quota.paid_admission(self.state_home/SHARED_QUOTA_FILE) as admitted:
+                if not admitted or self.stop.is_set() or drain_requested(self.state_home,self.lock_path):
+                    raise ControllerError("release decision call refused by shared quota or shutdown drain")
+                try:
+                    proc=subprocess.Popen(argv,cwd=str(scratch),env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
+                                          text=True,start_new_session=True)
+                except OSError as exc:
+                    raise ControllerError(f"release decision call could not start: {exc}") from exc
             try:
                 out,err=proc.communicate(timeout=timeout)
             except subprocess.TimeoutExpired:
                 self._kill_decision_group(proc)
                 raise ControllerError(f"release decision call timed out after {timeout}s") from None
-        output=(out or "")+(err or "")
-        if proc.returncode!=0:
-            if QUOTA_ERROR.search(output):
-                self.quota_pause()
-                raise ControllerError("release decision call hit shared quota")
-            raise ControllerError(f"release decision call failed rc={proc.returncode}")
-        return out or ""
+            records=self._decision_jsonl(out or "")
+            if proc.returncode!=0:
+                quota_error=self._decision_quota_error(records)
+                if quota_error:
+                    session_id=quota_error["session_id"]
+                    evidence=self._decision_native_quota(scratch,session_id,quota_error["error_type"],configured_model)
+                    source_id=f"release-decision:{self.name}"
+                    if evidence is None:
+                        # The CLI supplied typed quota evidence and a unique current session, but model
+                        # attribution could not be verified. Preserve the gate rather than downgrade it.
+                        self.quota.report_unresolved(source_id,session_id)
+                    else:
+                        provider_id,model_id,terminal_id=evidence
+                        self.quota.report_failures(source_id,[{"model":(provider_id,model_id),
+                                                               "terminal_id":terminal_id}],
+                                                   resolves_legacy=True)
+                    raise ControllerError("release decision call hit structured provider quota")
+                raise ControllerError(f"release decision call failed rc={proc.returncode}")
+            # stdout is JSONL; reconstruct only native text parts, preserving their exact text.
+            text=self._decision_text(records)
+            if text is None:
+                raise ControllerError("release decision call returned malformed structured output")
+            return text
+
+    @staticmethod
+    def _decision_jsonl(output: str) -> list[dict]:
+        """Parse complete OpenCode JSONL records; ignore blank lines, fail closed on malformed records."""
+        records=[]
+        for line in output.splitlines():
+            if not line.strip():
+                continue
+            try:
+                row=json.loads(line)
+            except (TypeError,ValueError):
+                return []
+            if not isinstance(row,dict):
+                return []
+            records.append(row)
+        return records
+
+    @staticmethod
+    def _decision_text(records: list[dict]) -> str | None:
+        parts=[]
+        for row in records:
+            part=row.get("part")
+            if row.get("type")=="text" and isinstance(part,dict) and part.get("type")=="text":
+                text=part.get("text")
+                if not isinstance(text,str):
+                    return None
+                parts.append(text)
+        return "".join(parts) if parts else None
+
+    @staticmethod
+    def _decision_quota_error(records: list[dict]) -> dict | None:
+        """Return a typed quota error tied to a single native CLI session, never text/stderr matches."""
+        errors=[]
+        for row in records:
+            error=row.get("error")
+            session_id=row.get("sessionID")
+            error_type=error.get("type") if isinstance(error,dict) else None
+            if (row.get("type")=="error" and isinstance(session_id,str) and session_id
+                    and isinstance(error_type,str) and error_type in ai_quota.QUOTA_ERROR_TYPES):
+                errors.append({"session_id":session_id,"error_type":error_type})
+        identities={(row["session_id"],row["error_type"]) for row in errors}
+        return errors[-1] if len(identities)==1 and errors else None
+
+    def _decision_native_quota(self, scratch: Path, session_id: str, error_type: str,
+                               configured_model: str | None) -> tuple[str,str,str] | None:
+        """Verify exact standalone scratch/session and retrieve the failed turn's native model evidence."""
+        try:
+            quoted=urllib.parse.quote(session_id,safe="")
+            response=self._decision_api(scratch,f"/api/session/{quoted}")
+            session=response.get("data") if isinstance(response,dict) else None
+            if not isinstance(session,dict) or session.get("id")!=session_id:
+                return None
+            location=session.get("location")
+            directory=location.get("directory") if isinstance(location,dict) else None
+            if not isinstance(directory,str) or Path(directory).resolve()!=scratch.resolve():
+                return None
+            page=self._decision_api(scratch,f"/api/session/{quoted}/message")
+            messages=page.get("data") if isinstance(page,dict) else page
+            if not isinstance(messages,list) or any(not isinstance(row,dict) for row in messages):
+                return None
+            # Messages are newest-first. The archived terminal idle record must itself carry this exact
+            # CLI failure type, and its immediately preceding turn segment supplies the assistant identity.
+            idle_index=next((i for i,row in enumerate(messages) if row.get("type")=="idle"),None)
+            if idle_index is None:
+                return None
+            idle=messages[idle_index]
+            native_error=idle.get("error")
+            if not isinstance(native_error,dict) or native_error.get("type")!=error_type:
+                return None
+            older_idle=next((i for i in range(idle_index+1,len(messages))
+                             if messages[i].get("type")=="idle"),len(messages))
+            assistant=next((row for row in messages[idle_index+1:older_idle]
+                            if row.get("type")=="assistant" and isinstance(row.get("model"),dict)),None)
+            model_ref=assistant.get("model") if assistant else None
+            provider_id=model_ref.get("providerID") if isinstance(model_ref,dict) else None
+            model_id=model_ref.get("id") if isinstance(model_ref,dict) else None
+            if not (isinstance(provider_id,str) and provider_id and isinstance(model_id,str) and model_id):
+                # Explicit --model pins this run, but only accept it after native session ownership is proven.
+                if not isinstance(configured_model,str) or configured_model.count("/")!=1:
+                    return None
+                provider_id,model_id=configured_model.split("/",1)
+                if not provider_id or not model_id:
+                    return None
+                session_model=session.get("model")
+                if isinstance(session_model,dict) and (session_model.get("providerID"),session_model.get("id")) != (provider_id,model_id):
+                    return None
+            turn_id=idle.get("id")
+            if not isinstance(turn_id,str) or not turn_id:
+                return None
+            return provider_id,model_id,f"{session_id}/{turn_id}/{error_type}"
+        except (OSError,ValueError,TypeError,RuntimeError,subprocess.SubprocessError):
+            return None
+
+    def _decision_api(self, scratch: Path, path: str):
+        """Read only the native archived session through OpenCode's CLI API, in its exact call cwd."""
+        result=subprocess.run([self.openc,"api","GET",path],cwd=str(scratch),
+                              stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,timeout=30,check=False)
+        if result.returncode:
+            raise RuntimeError("OpenCode native session evidence unavailable")
+        return json.loads(result.stdout)
 
     @contextlib.contextmanager
     def decision_scratch(self):
@@ -3162,7 +3351,10 @@ class ProjectWorker:
             "report it again with the final AUTOCONTROLLER_BLOCKED: <reason> line."))
         return restored
 
-    def _cycle(self, kind: str, number: int, url: str, item: dict | None):
+    def project_retry_due(self, key: str) -> bool:
+        return float(self.retry_map().get(key,{}).get("until",0))<=time.time()
+
+    def _cycle(self, kind: str, number: int, url: str, item: dict | None, *, observed: dict | None = None):
         self.memory_gate()
         key=f"{kind}:{number}"
         checkpoint=self.migrate_legacy_review(json_read(self.cycle_state,None))
@@ -3181,7 +3373,12 @@ class ProjectWorker:
         if item is not None and item["status"].lower() not in ("in progress", "review"):
             self.project.set_status(item,"In Progress")
         phase=checkpoint.get("phase","code")
-        if self.quota_until()>time.time():
+        if checkpoint.get("settled_blocker"):
+            self.record_settled_blocker(kind,number,checkpoint,checkpoint["settled_blocker"])
+            return
+        if phase=="ci" and self.pending.exists() and not self.release_settled():
+            return
+        if self.quota_blocked() and (not observed or observed["state"]!="settled"):
             return
         pr=self.related_pr(kind,number,checkpoint)
         if pr and pr.get("base",{}).get("ref") != self.base_branch:
@@ -3246,36 +3443,30 @@ class ProjectWorker:
                 if not checkpoint.get("repairing") and self.checkout_neutral() and not self.pending.exists():
                     self.cycle_state.unlink(missing_ok=True)
                 return
-            started=time.time()
-            prompt=work_prompt(self.repo,kind,number,url,checkpoint.get("review_feedback",""),
-                               project_owner=self.project.owner,project_number=self.project.number,
-                               blocker_label=str(self.release_cfg.get("blocker_label",releases.RELEASE_BLOCKER_LABEL)),
-                               resume_repair=checkpoint.get("pr_number") if checkpoint.get("repairing") else None)
-            if self.is_bootstrap(kind,number):
-                prompt+=bootstrap.prompt(self.base_branch,self.standard_version)
-            # Stored evidence is trusted only across cycles in which no agent ran (restart, merge->ci pending).
-            # An agent pass can create a newer oracle session, so the stored approve must not outlive it (B1).
-            if checkpoint.pop("review_evidence",None) is not None:
-                self.save_checkpoint(checkpoint)
-            rc,tail=self.run_wrapper(prompt,kind,number)
-            if self.stop.is_set(): return
-            if rc:
-                if QUOTA_ERROR.search(tail):
-                    if self.pending.exists() and self.checkout_neutral():
-                        self.clear_verified_unstarted_marker()
-                    self.quota_pause()
-                    checkpoint["retry_same_task"]=True
+            tail=self.observed_answer(observed,lambda text: self.code_evidence_complete(kind,number,pr,text))
+            if tail is None:
+                if self.quota_blocked() or (observed and not self.project_retry_due(key)):
+                    return
+                prompt=work_prompt(self.repo,kind,number,url,checkpoint.get("review_feedback",""),
+                                   project_owner=self.project.owner,project_number=self.project.number,
+                                   blocker_label=str(self.release_cfg.get("blocker_label",releases.RELEASE_BLOCKER_LABEL)),
+                                   resume_repair=checkpoint.get("pr_number") if checkpoint.get("repairing") else None)
+                if self.is_bootstrap(kind,number):
+                    prompt+=bootstrap.prompt(self.base_branch,self.standard_version)
+                # A new agent pass may invalidate the stored Oracle evidence (B1).
+                if checkpoint.pop("review_evidence",None) is not None:
                     self.save_checkpoint(checkpoint)
-                else:
-                    self.retry(key,f"OpenCode exit {rc}",min_seconds=900)
-                    # A repair checkpoint carries the main-is-red obligation: never discard it.
-                    if not checkpoint.get("repairing") and not self.pending.exists() and self.checkout_neutral():
-                        self.cycle_state.unlink(missing_ok=True)
-                return
-            # A successful OpenCode process is NOT a provider quota failure.
-            # Agent output may legitimately discuss HTTP 429 (e.g. OAuth rate-
-            # limit tests). Never scan successful model text for quota keywords.
-            self.quota_clear(started)
+                rc,tail=self.run_wrapper(prompt,kind,number)
+                if self.stop.is_set(): return
+                if rc:
+                    defer=self.wrapper_failed()
+                    if not defer or (rc==124 and not self.quota_blocked()):
+                        self.retry(key,f"OpenCode exit {rc}",min_seconds=900)
+                        # Only an ordinary, marker-less failure on a neutral checkout can hand off.
+                        if (not checkpoint.get("retry_same_task") and not checkpoint.get("repairing")
+                                and not self.pending.exists() and self.checkout_neutral()):
+                            self.cycle_state.unlink(missing_ok=True)
+                    return
             if checkpoint.pop("legacy_review_resume",False):
                 # Wrapper resumed the former standalone reviewer, not a fresh
                 # orchestrator capable of doing code+review. Never merge based
@@ -3286,13 +3477,13 @@ class ProjectWorker:
                             warning=False)
                 return
             pr=self.related_pr(kind,number,checkpoint)
-            if self.settled_pending() and not self.resolve_settled(lambda: self.code_evidence_complete(kind,number,pr,tail)):
+            if self.pending.exists() and (not self.settled_pending() or not self.code_evidence_complete(kind,number,pr,tail)):
                 return
             # Objective external prerequisite: park (or keep) instead of a paid retry. A non-draft
             # open PR still proceeds to CI; the marker never advances the gate.
             reason=blocked_reason(tail)
             if reason and (not pr or pr.get("state") != "open" or pr.get("draft")):
-                self.record_blocker(kind,number,checkpoint,reason)
+                self.record_settled_blocker(kind,number,checkpoint,reason)
                 return
             if not pr or pr.get("state") != "open":
                 self.retry(key,"No open linked PR ready for verification (closing an Issue alone is insufficient)",min_seconds=600)
@@ -3310,6 +3501,8 @@ class ProjectWorker:
             checkpoint.update(phase="ci",pr_number=pr["number"],retry_same_task=True)
             checkpoint.pop("review_feedback",None)
             self.save_checkpoint(checkpoint)
+            if self.pending.exists() and not self.release_settled():
+                return
             self.clear_retry(key)
             return
 
@@ -3508,42 +3701,53 @@ class ProjectWorker:
         if phase == "repair":
             # Re-run coding agent for root-cause repair. Never treat the
             # original failed-main merge as done. Track the repair PR explicitly.
-            started=time.time()
-            prompt=work_prompt(self.repo,kind,number,url,checkpoint.get("review_feedback",""),repair_for=checkpoint.get("pr_number"),
-                               project_owner=self.project.owner,project_number=self.project.number,
-                               blocker_label=str(self.release_cfg.get("blocker_label",releases.RELEASE_BLOCKER_LABEL)))
-            if self.is_bootstrap(kind,number): prompt+=bootstrap.prompt(self.base_branch,self.standard_version)
-            # Same rule as the code phase (B1): an agent pass may create newer oracle sessions.
-            if checkpoint.pop("review_evidence",None) is not None:
-                self.save_checkpoint(checkpoint)
-            rc,tail=self.run_wrapper(prompt,kind,number,phase="repair")
-            if self.stop.is_set(): return
-            if rc:
-                if QUOTA_ERROR.search(tail):self.quota_pause()
-                self.retry(key,f"Main CI repair exited {rc}",min_seconds=900)
-                return
-            self.quota_clear(started)
-            # Repair PRs have an explicit reference to the failed merge,
-            # including when the original Issue has already auto-closed.
-            candidate=repair_pr(self.repo,int(checkpoint["pr_number"]))
-            repair_candidate=candidate if candidate and candidate.get("state")=="open" and candidate.get("number")!=checkpoint.get("pr_number") else None
-            if self.settled_pending() and not self.resolve_settled(lambda: self.code_evidence_complete(kind,number,repair_candidate,tail)):
+            repair_candidate=None
+            if observed and observed["state"]=="settled":
+                repair_candidate=self.open_repair_candidate(checkpoint)
+            tail=self.observed_answer(observed,lambda text: self.code_evidence_complete(kind,number,repair_candidate,text))
+            if tail is None:
+                if self.quota_blocked() or (observed and not self.project_retry_due(key)):
+                    return
+                prompt=work_prompt(self.repo,kind,number,url,checkpoint.get("review_feedback",""),repair_for=checkpoint.get("pr_number"),
+                                   project_owner=self.project.owner,project_number=self.project.number,
+                                   blocker_label=str(self.release_cfg.get("blocker_label",releases.RELEASE_BLOCKER_LABEL)))
+                if self.is_bootstrap(kind,number): prompt+=bootstrap.prompt(self.base_branch,self.standard_version)
+                # Same rule as the code phase (B1): a new agent pass may create newer Oracle sessions.
+                if checkpoint.pop("review_evidence",None) is not None:
+                    self.save_checkpoint(checkpoint)
+                rc,tail=self.run_wrapper(prompt,kind,number,phase="repair")
+                if self.stop.is_set(): return
+                if rc:
+                    if not self.wrapper_failed():
+                        self.retry(key,f"Main CI repair exited {rc}",min_seconds=900)
+                    return
+                repair_candidate=self.open_repair_candidate(checkpoint)
+            if self.pending.exists() and (not self.settled_pending() or not self.code_evidence_complete(
+                    kind,number,repair_candidate,tail)):
                 return
             if not repair_candidate:
                 reason=blocked_reason(tail)
                 if reason:
                     # A red-main repair is never parked: record and keep the checkpoint.
-                    self.record_blocker(kind,number,checkpoint,reason)
+                    self.record_settled_blocker(kind,number,checkpoint,reason)
                     return
                 self.retry(key,"No new linked repair PR was found",min_seconds=900)
                 return
-            checkpoint.update(phase="ci",pr_number=candidate["number"],repairing=True)
+            checkpoint.update(phase="ci",pr_number=repair_candidate["number"],repairing=True)
             checkpoint.pop("ready_sha",None)
             checkpoint.pop("reviewed_sha",None)
             checkpoint.pop("review_evidence",None)
             self.save_checkpoint(checkpoint)
+            if self.pending.exists() and not self.release_settled():
+                return
             return
         raise ControllerError(f"Unsupported checkpoint phase {phase!r}")
+
+    def open_repair_candidate(self, checkpoint: dict) -> dict | None:
+        candidate=repair_pr(self.repo,int(checkpoint["pr_number"]))
+        if candidate and candidate.get("state")=="open" and candidate.get("number")!=checkpoint.get("pr_number"):
+            return candidate
+        return None
 
     def next_cycle_delay(self):
         cp=json_read(self.cycle_state,None) or {}
@@ -3575,39 +3779,50 @@ class ProjectWorker:
                 self.notice("legacy:"+path,f"legacy checkpoint {path} exists; work deferred")
                 return self.interval
         checkpoint=self.migrate_legacy_review(json_read(self.cycle_state,None))
-        if self.quota_until()>time.time():
-            # Only an active release coordinator makes GitHub progress during cooldown
-            # (approval, publish, verify). Without one, cooldown makes no GitHub calls.
+        observed=None
+        if self.pending.exists():
+            if not checkpoint:
+                raise ControllerError(f"{self.name}: pending wrapper marker but no task checkpoint; refusing new task")
+            try:
+                observed=self.observe_pending()
+            except ControllerError:
+                self.notice("pending-observation","OpenCode pending execution could not be verified; checkpoint retained")
+                return QUOTA_POLL_SECONDS
+            if observed["state"] in {"active","unresolved"}:
+                return QUOTA_POLL_SECONDS
+        blocked=self.quota_blocked()
+        if blocked and (not observed or observed["state"]!="settled"):
+            # Keep the pre-existing allowance for deterministic release coordination.
             if not checkpoint and self.release_enabled() and isinstance(self.load_release_state().get("coordinator"),dict):
                 items=self.project.items()
                 if not self.open_work(items,renovate_prs(self.repo),self.retry_map()):
                     self.release_step(items,ai_allowed=False)
-            return max(5,min(300,self.quota_until()-time.time()))
-        self.recheck_blockers()
+            return QUOTA_POLL_SECONDS
+        if not blocked:
+            if (observed and observed["state"]=="unstarted" and
+                    not (json_read(self.pending,{}) or {}).get("session_id")):
+                if not self.clear_verified_unstarted_marker():
+                    return QUOTA_POLL_SECONDS
+                observed=None
+            self.recheck_blockers()
         if checkpoint and checkpoint.get("kind")=="selection":
             key="selection:0"
             until=float(self.retry_map().get(key,{}).get("until",0))
-            if until>time.time():
+            if until>time.time() and not (observed and observed["state"]=="settled"):
                 return max(5,min(self.interval,until-time.time()))
             project_items=self.project.items()
             eligible=[i for i in project_items if i["status"].lower() not in TERMINAL_PROJECT_STATUSES
                       and i["number"]!=self.coordinator_number()
                       and float(self.retry_map().get(f"issue:{i['number']}",{}).get("until",0))<=time.time()]
-            self.select_next_issue(eligible,checkpoint=checkpoint)
-            return self.next_cycle_delay()
-        if self.pending.exists():
-            if not checkpoint:
-                raise ControllerError(f"{self.name}: pending wrapper marker but no task checkpoint; refusing new task")
+            self.select_next_issue(eligible,checkpoint=checkpoint,observed=observed)
+            return QUOTA_POLL_SECONDS if blocked else self.next_cycle_delay()
+        if observed:
             kind,number=checkpoint["kind"],int(checkpoint["number"])
             until=float(self.retry_map().get(f"{kind}:{number}",{}).get("until",0))
-            if until>time.time():
+            if until>time.time() and observed["state"]!="settled":
                 return max(5,min(self.interval,until-time.time()))
-            # May have been quota-rejected before the OpenCode V2 session was
-            # created. Probe the wrapper on EVERY due retry, not only once at
-            # the initial failure (the API could have been down at that time).
-            self.clear_verified_unstarted_marker()
-            self._cycle(kind,number,checkpoint["url"],None)
-            return self.next_cycle_delay()
+            self._cycle(kind,number,checkpoint["url"],None,observed=observed)
+            return QUOTA_POLL_SECONDS if blocked else self.next_cycle_delay()
         # Any checkpoint must be reconciled before selecting unrelated work.
         # This covers a restart during quota cooldown and a crash between
         # persisting a new task and actually spawning OpenCode.
@@ -3825,6 +4040,11 @@ def main():
     try: fcntl.flock(lockfile.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
     except BlockingIOError: raise ControllerError("Another autonomous-dev controller is already running") from None
     stop=threading.Event(); quota_lock=threading.Lock()
+    quota,probe_adapter=quota_gate(state_dir,config,workers,quota_lock)
+
+    def probe_mutation_allowed():
+        return not stop.is_set() and not drain_requested(state_dir)
+
     def stop_signal(signum,frame):
         LOG.warning("received signal %s; stopping workers and preserving checkpoints",signum)
         stop.set()
@@ -3845,7 +4065,9 @@ def main():
             running.append(worker)
             thread=threading.Thread(target=worker.run,name=worker.name,daemon=False)
             threads.append(thread);thread.start()
-        next_probe=time.monotonic()+30
+        next_memory_check=time.monotonic()+30
+        next_quota_check=0.0
+        previous_quota_status="clear"
         published=False
         while not stop.is_set():
             # Startup readiness, once per process: reaching this loop means Engram started. The flag is set
@@ -3856,9 +4078,20 @@ def main():
             if stop.is_set(): break
             # Publish drain.ready only after every worker has parked (see ProjectWorker.run).
             sync_drain_ready(state_dir,running)
-            full=time.monotonic()>=next_probe
+            full=time.monotonic()>=next_memory_check
             runtime.check(full=full)
-            if full: next_probe=time.monotonic()+30
+            if stop.is_set(): break
+            if full: next_memory_check=time.monotonic()+30
+            if time.monotonic()>=next_quota_check:
+                next_quota_check=time.monotonic()+QUOTA_POLL_SECONDS
+                try:
+                    quota_status=quota.tick(probe_adapter,allow_mutation=probe_mutation_allowed)
+                except (OSError,ValueError,ControllerError):
+                    # The gate is independently fail-closed in every admission path.
+                    quota_status="state unavailable"
+                if quota_status!=previous_quota_status:
+                    LOG.info("shared OpenCode quota: %s",quota_status)
+                    previous_quota_status=quota_status
             if any(not t.is_alive() for t in threads):
                 raise ControllerError("A worker exited unexpectedly")
     except Exception as exc:

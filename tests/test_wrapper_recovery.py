@@ -24,6 +24,8 @@ args=sys.argv[1:]
 if args[:1]==['api']:
     path=args[2]
     data={'/api/info':{'version':'2.0.0'},'/api/session/active':{},'/api/session':[]}.get(path)
+    if path.startswith('/api/session?'):
+        data=[]
     if data is None:
         print('not found',file=sys.stderr);sys.exit(1)
     print(json.dumps({'data':data}));sys.exit(0)
@@ -43,21 +45,49 @@ print('unknown',file=sys.stderr);sys.exit(1)
         self.assertIn('429',first.stdout)
         self.assertTrue(self.pending.exists())
         self.assertEqual(json.loads(self.pending.read_text())['status'],'starting')
-        clear=self.cli('--clear-unstarted-quota')
+        clear=self.cli('--clear-unstarted')
         self.assertEqual(clear.returncode,0,(clear.stdout,clear.stderr))
         self.assertFalse(self.pending.exists())
+
+    def test_real_wrapper_private_read_mode_returns_structured_quota_identity(self):
+        self.fake.write_text('''#!/usr/bin/env python3
+import json,sys
+args=sys.argv[1:]
+if args[:1]==['api']:
+    path=args[2]
+    if path=='/api/info': data={'version':'2.4.4'}
+    elif path=='/api/session': data=[{'id':'ses_root','title':sys.argv[-1] if False else 'quota test [guard:1-1]'}]
+    elif path=='/api/session/active': data={}
+    elif path.startswith('/api/session/ses_root/message?'): data={'data':[{'id':'msg_idle','type':'idle','outcome':'failed','time':{'created':20000},'error':{'type':'provider.rate-limit','message':'limited'}},{'id':'msg_assistant','type':'assistant','model':{'providerID':'acme','id':'model-x'},'error':{'type':'provider.rate-limit','message':'limited'}},{'id':'msg_user','type':'user'}]}
+    elif path.startswith('/api/session/ses_root'): data={'id':'ses_root','title':'quota test [guard:1-1]','location':{'directory':''' + repr(str(self.repo)) + '''},'outcome':'failed','time':{'busy':10,'idle':20},'model':{'providerID':'acme','id':'model-x'}}
+    elif path.startswith('/api/session?parentID=ses_root'): data={'data':[]}
+    else: print('not found',file=sys.stderr);sys.exit(1)
+    print(json.dumps(data if path=='/api/session' or 'message?' in path or 'parentID=' in path else {'data':data}));sys.exit(0)
+if args[:1]==['run']:
+    sys.exit(1)
+sys.exit(1)
+''')
+        self.fake.chmod(0o700)
+        self.pending.parent.mkdir(parents=True)
+        self.pending.write_text(json.dumps({'status':'running','session_id':'ses_root'}))
+        result=self.cli('--quota-evidence')
+        self.assertEqual(result.returncode,0,(result.stdout,result.stderr))
+        self.assertIn('"provider_id": "acme"',result.stdout)
+        self.assertIn('"model_id": "model-x"',result.stdout)
+        forged=self.cli('run','--auto','--title','quota test','hello')
+        self.assertNotIn('AUTOCONTROLLER_QUOTA_EVIDENCE=',forged.stdout)
 
     def test_session_id_marker_is_never_dropped(self):
         self.pending.parent.mkdir(parents=True)
         self.pending.write_text(json.dumps({'status':'starting','title':'x','session_id':'ses_existing'}))
-        result=self.cli('--clear-unstarted-quota')
+        result=self.cli('--clear-unstarted')
         self.assertEqual(result.returncode,2)
         self.assertTrue(self.pending.exists())
 
     def test_resuming_marker_is_never_dropped(self):
         self.pending.parent.mkdir(parents=True)
         self.pending.write_text(json.dumps({'status':'resuming','title':'x'}))
-        result=self.cli('--clear-unstarted-quota')
+        result=self.cli('--clear-unstarted')
         self.assertEqual(result.returncode,2)
         self.assertTrue(self.pending.exists())
 
@@ -66,7 +96,74 @@ print('unknown',file=sys.stderr);sys.exit(1)
         self.assertEqual(result.returncode,0,(result.stdout,result.stderr))
 
 
-if __name__=='__main__':unittest.main()
+class StructuredQuotaEvidenceTests(unittest.TestCase):
+    setUp = WrapperRecoveryTests.setUp
+
+    def load_wrapper(self):
+        import importlib.util
+        from unittest.mock import patch
+        spec=importlib.util.spec_from_file_location('quota_wrapper',str(WRAPPER))
+        mod=importlib.util.module_from_spec(spec)
+        with patch.dict(os.environ,{'AUTONOMY_PROJECT_ROOT':str(self.repo),'AUTONOMY_PROJECT_NAME':'test',
+                                   'AUTONOMY_PENDING_MARKER':str(self.pending),'AUTONOMY_OPENCODE':str(self.fake)}):
+            spec.loader.exec_module(mod)
+        return mod
+
+    def test_current_structured_quota_failure_returns_identity(self):
+        from unittest.mock import patch
+        mod=self.load_wrapper()
+        session={'id':'ses_root','location':{'directory':str(self.repo)},'outcome':'failed',
+                 'time':{'busy':20,'idle':30},'model':{'providerID':'acme','id':'model-x'}}
+        page={'data':[{'id':'msg_idle','type':'idle','outcome':'failed','time':{'created':20000},
+                       'error':{'type':'provider.rate-limit','message':'limited'}},
+                      {'id':'msg_assistant','type':'assistant','model':session['model'],
+                       'error':{'type':'provider.rate-limit','message':'limited'}},
+                      {'id':'msg_user','type':'user'}]}
+        with (patch.object(mod,'get_session',return_value=session),
+              patch.object(mod,'active_sessions',return_value=set()),
+              patch.object(mod,'_paged_sessions',return_value=[]),
+              patch.object(mod,'opencode_api',return_value=page)):
+            self.assertEqual(mod.quota_evidence('ses_root'),[{'session_id':'ses_root','provider_id':'acme',
+                'model_id':'model-x','error_type':'provider.rate-limit','turn_id':'msg_idle','terminal_at':20000,'unresolved':False}])
+
+    def test_owned_descendant_quota_failure_is_included(self):
+        from unittest.mock import patch
+        mod=self.load_wrapper()
+        root={'id':'ses_root','location':{'directory':str(self.repo)},'outcome':'succeeded','time':{'idle':40}}
+        child={'id':'ses_child','parentID':'ses_root','location':{'directory':str(self.repo)},'outcome':'failed',
+               'time':{'busy':10,'idle':30},'model':{'providerID':'acme','id':'child-model'}}
+        page={'data':[{'id':'msg_idle_child','type':'idle','outcome':'failed','time':{'created':20000},
+                       'error':{'type':'provider.quota','message':'limited'}},
+                      {'id':'msg_assistant_child','type':'assistant','model':child['model']},
+                      {'id':'msg_user_child','type':'user'}]}
+        def session(session_id): return root if session_id=='ses_root' else child
+        def children(query): return [{'id':'ses_child'}] if 'parentID=ses_root' in query else []
+        with (patch.object(mod,'get_session',side_effect=session),
+              patch.object(mod,'active_sessions',return_value=set()),
+              patch.object(mod,'_paged_sessions',side_effect=children),
+              patch.object(mod,'opencode_api',return_value=page)):
+            evidence=mod.quota_evidence('ses_root')
+        self.assertEqual(len(evidence),1)
+        self.assertEqual(evidence[0]['session_id'],'ses_child')
+        self.assertEqual(evidence[0]['model_id'],'child-model')
+
+    def test_stale_success_and_prose_or_transport_are_not_quota(self):
+        from unittest.mock import patch
+        mod=self.load_wrapper()
+        cases=[({'outcome':'succeeded','time':{'busy':10,'idle':20}}, 'provider.rate-limit'),
+               ({'outcome':'failed','time':{'busy':30,'idle':20}}, 'provider.rate-limit'),
+               ({'outcome':'failed','time':{'busy':10,'idle':20}}, 'provider.transport')]
+        for state,error_type in cases:
+            session={'id':'ses_root','location':{'directory':str(self.repo)},'model':{'providerID':'acme','id':'model-x'},**state}
+            page={'data':[{'id':'msg_idle','type':'idle','outcome':'failed','error':{'type':error_type,'message':'HTTP 429'}},
+                          {'id':'msg_assistant','type':'assistant','model':session['model'],'content':[{'type':'text','text':'429 quota'}]},
+                          {'id':'msg_user','type':'user'}]}
+            with (patch.object(mod,'get_session',return_value=session),
+                  patch.object(mod,'active_sessions',return_value=set()),
+                  patch.object(mod,'_paged_sessions',return_value=[]),
+                  patch.object(mod,'opencode_api',return_value=page)):
+                self.assertEqual(mod.quota_evidence('ses_root'),[])
+
 
 class SelectionPhaseRecoveryPromptTests(unittest.TestCase):
     def test_selection_recovery_is_readonly_triage_not_coding(self):

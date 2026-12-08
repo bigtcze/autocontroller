@@ -9,7 +9,10 @@ import sys
 import tempfile
 import time
 import urllib.parse
+from contextlib import nullcontext
 from pathlib import Path, PurePosixPath
+
+from ai_quota import QUOTA_ERROR_TYPES, paid_admission
 
 ROOT = Path(os.environ["AUTONOMY_PROJECT_ROOT"]).expanduser().resolve()
 PROJECT_NAME = os.environ["AUTONOMY_PROJECT_NAME"]
@@ -25,14 +28,17 @@ def log(message):
     print("[autonomy-guard]", message, flush=True)
 
 
-def opencode_api(method, path, *, envelope=False):
+def opencode_api(method, path, *, envelope=False, payload=None):
     """
     Use OpenCode V2's own CLI for service discovery/authentication.
     Returns the unwrapped `data` payload when present, or the whole
     envelope (needed for `cursor` pagination) when envelope=True.
     """
+    command = [REAL, "api", method, path]
+    if payload is not None:
+        command += ["--data", json.dumps(payload, separators=(",", ":"))]
     result = subprocess.run(
-        [REAL, "api", method, path],
+        command,
         text=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -45,20 +51,43 @@ def opencode_api(method, path, *, envelope=False):
             f"OpenCode API failed: {method} {path}: {detail}"
         )
 
+    if method == "GET" and path.startswith("/api/experimental/session/") and path.endswith("/log?follow=false"):
+        return _parse_sse(result.stdout)
     try:
-        payload = json.loads(result.stdout)
+        response_payload = json.loads(result.stdout)
     except json.JSONDecodeError as exc:
         raise RuntimeError(
             f"Invalid JSON from OpenCode API: {method} {path}"
         ) from exc
 
     if envelope:
-        return payload
+        return response_payload
 
-    if isinstance(payload, dict) and "data" in payload:
-        return payload["data"]
+    if isinstance(response_payload, dict) and "data" in response_payload:
+        return response_payload["data"]
 
-    return payload
+    return response_payload
+
+
+def _parse_sse(text):
+    events = []
+    current = {}
+    for line in text.splitlines():
+        if not line:
+            if current.get("data"):
+                try:
+                    events.append(json.loads(current["data"]))
+                except json.JSONDecodeError as exc:
+                    raise RuntimeError("Invalid JSON in OpenCode session log") from exc
+            current = {}
+        elif line.startswith("data:"):
+            current["data"] = line[5:].lstrip()
+    if current.get("data"):
+        try:
+            events.append(json.loads(current["data"]))
+        except json.JSONDecodeError as exc:
+            raise RuntimeError("Invalid JSON in OpenCode session log") from exc
+    return events
 
 
 def verify_v2_service():
@@ -414,14 +443,18 @@ def enrich_marker(marker, session_id):
     return marker
 
 
-def find_root_session_by_title(title):
+def find_root_session_by_title(title, *, created_after=None):
     matches = []
+    sessions = _paged_sessions(f"parentID=null&directory={urllib.parse.quote(str(ROOT), safe='')}&limit=100")
 
-    for item in list_sessions():
+    for item in sessions:
         if not isinstance(item, dict):
             continue
 
         if item.get("title") != title:
+            continue
+        created = (item.get("time") or {}).get("created") if isinstance(item.get("time"), dict) else None
+        if created_after is not None and (not isinstance(created, (int, float)) or created < created_after):
             continue
 
         if item.get("parentID"):
@@ -560,15 +593,15 @@ def wait_for_sessions_to_settle(root_id=None):
 
 
 def run_capture(command):
-    process = subprocess.Popen(
-        command,
-        cwd=ROOT,
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        bufsize=1,
-    )
+    with _paid_admission() as allowed:
+        if not allowed:
+            raise RuntimeError("Shared AI quota state blocks paid recovery admission")
+        process = subprocess.Popen(command, cwd=ROOT, text=True, stdout=subprocess.PIPE,
+                                   stderr=subprocess.STDOUT, bufsize=1)
+    return _capture_process(process)
 
+
+def _capture_process(process):
     output = []
     output_length = 0
 
@@ -627,21 +660,7 @@ def resume_turn(session_id, marker):
         + secrets.token_hex(12)
     )
 
-    marker["pid"] = os.getpid()
-    marker["boot_id"] = current_boot_id()
-    marker["status"] = "resuming"
-    marker["resume_attempts"] = (
-        int(
-            marker.get(
-                "resume_attempts",
-                0,
-            )
-        )
-        + 1
-    )
-    marker["last_resume"] = time.time()
-
-    save_marker(marker)
+    previous_attempts = int(marker.get("resume_attempts", 0))
 
     command = [
         REAL,
@@ -671,9 +690,18 @@ def resume_turn(session_id, marker):
         + session_id
     )
 
-    rc, output = run_capture(
-        command
-    )
+    with _paid_admission() as allowed:
+        if not allowed:
+            raise RuntimeError("Shared AI quota state blocks paid recovery admission")
+        marker["pid"] = os.getpid()
+        marker["boot_id"] = current_boot_id()
+        marker["status"] = "resuming"
+        marker["resume_attempts"] = previous_attempts + 1
+        marker["last_resume"] = time.time()
+        save_marker(marker)
+        process = subprocess.Popen(command, cwd=ROOT, text=True, stdout=subprocess.PIPE,
+                                   stderr=subprocess.STDOUT, bufsize=1)
+    rc, output = _capture_process(process)
 
     if rc:
         raise RuntimeError(
@@ -688,6 +716,8 @@ def resume_turn(session_id, marker):
             "pending cycle preserved"
         )
 
+    if quota_evidence(session_id, marker):
+        raise RuntimeError("Structured quota failure in owned session tree; pending cycle preserved")
     log(
         "Recovery turn returned; waiting "
         "for project sessions to settle"
@@ -700,10 +730,16 @@ def resume_turn(session_id, marker):
 
 def finish_recovery(session_id, marker):
     while True:
+        # A controller-supplied open quota gate authorizes same-root continuation
+        # past an already-reported failure; fresh failures below still stop it.
+        if not os.environ.get("AUTONOMY_QUOTA_STATE") and quota_evidence(session_id, marker):
+            raise RuntimeError("Structured quota failure in owned session tree; pending cycle preserved")
         saw_descendant = resume_turn(
             session_id,
             marker,
         )
+        if quota_evidence(session_id, marker):
+            raise RuntimeError("Structured quota failure in owned session tree; pending cycle preserved")
 
         if not saw_descendant:
             break
@@ -822,6 +858,20 @@ def recover_pending_cycle():
         marker
     )
 
+    observation = None
+    if os.environ.get("AUTONOMY_QUOTA_STATE"):
+        observation = observe_pending()
+        # The controller asks for a paid continuation only when deterministic
+        # evidence did not release this settled root.
+        if observation["state"] not in {"settled", "stopped", "unstarted"}:
+            raise RuntimeError("Pending root is not positively stopped; no recovery prompt admitted")
+        if any(row.get("unresolved") for row in observation.get("evidence", [])):
+            raise RuntimeError("Unresolved quota identity in owned session tree; pending cycle preserved")
+        if observation.get("evidence"):
+            with _paid_admission() as allowed:
+                if not allowed:
+                    raise RuntimeError("Shared quota gate still blocked; recovery not admitted")
+
     active = active_sessions()
 
     if active:
@@ -860,6 +910,9 @@ def recover_pending_cycle():
             + session_id
         )
 
+        if os.environ.get("AUTONOMY_QUOTA_STATE"):
+            return True
+
         log(
             "Waiting for surviving execution "
             "before reconciliation"
@@ -875,6 +928,11 @@ def recover_pending_cycle():
             "session cannot be resolved; "
             "marker preserved"
         )
+
+    if observation and observation["state"] == "unstarted":
+        # The allocated native root is proven untouched; run's exact --session
+        # target admits the original task prompt without creating another root.
+        return False
 
     finish_recovery(
         session_id,
@@ -1025,7 +1083,7 @@ def guard_check():
     return 0
 
 
-def clear_unstarted_quota():
+def clear_unstarted():
     """Remove only a pre-session marker after the controller observed quota.
 
     A missing API response or an ambiguous session ALWAYS preserves the marker.
@@ -1035,7 +1093,7 @@ def clear_unstarted_quota():
     if not STATE.exists():
         raise RuntimeError("No quota marker to clear")
     marker=load_marker()
-    if marker.get("session_id") or marker.get("status")!="starting":
+    if marker.get("session_id") or marker.get("status")!="starting" or previous_guard_alive(marker):
         raise RuntimeError("Marker may belong to a real session; refusing removal")
     title=marker.get("title")
     if not isinstance(title,str) or not title:
@@ -1045,7 +1103,7 @@ def clear_unstarted_quota():
     if not repo_ready():
         raise RuntimeError("Checkout not safe to retry")
     STATE.unlink()
-    log("Cleared verified unstarted quota marker; same task can retry after cooldown")
+    log("Cleared verified pre-session marker; same task may retry")
     return 0
 
 
@@ -1082,6 +1140,10 @@ def retire_timed_out_root():
     if previous_guard_alive(marker):
         raise RuntimeError("Previous guard process is still running: PID " + str(marker.get("pid")))
     retired=resolve_pending_root(marker)
+    if os.environ.get("AUTONOMY_QUOTA_STATE"):
+        observation=observe_pending()
+        if observation["state"] not in {"stopped", "settled"}:
+            raise RuntimeError("Pending root is not positively stopped; refusing retirement")
     interrupt_owned()
     if active_sessions(): raise RuntimeError("Project sessions still active after interrupt; marker preserved")
     if not repo_ready(): raise RuntimeError("Checkout not safe to replace the timed-out root")
@@ -1339,6 +1401,256 @@ def oracle_reviews(kind, number, head_tree):
     return {"kind": kind, "number": int(number), "candidates": candidates}
 
 
+def _structured_quota_error(error):
+    return error.get("type") in QUOTA_ERROR_TYPES if isinstance(error, dict) else False
+
+
+def _paid_admission():
+    path = os.environ.get("AUTONOMY_QUOTA_STATE")
+    return paid_admission(Path(path)) if path else nullcontext(True)
+
+
+def _owned_tree(root_id):
+    """Return a validated root-first tree; every listed child must match its actual parent and checkout."""
+    result = []
+    queue = [(root_id, None)]
+    seen = set()
+    while queue:
+        session_id, parent_id = queue.pop(0)
+        if session_id in seen:
+            raise RuntimeError("Session parent cycle in owned tree")
+        seen.add(session_id)
+        session = get_session(session_id)
+        if session.get("parentID") != parent_id:
+            raise RuntimeError("Owned session parent chain mismatch")
+        directory = session_directory(session)
+        if not isinstance(directory, str) or str(Path(directory).resolve()) != str(ROOT):
+            raise RuntimeError("Owned session is outside the managed checkout")
+        result.append((session_id, session))
+        for child in _paged_sessions(f"parentID={urllib.parse.quote(session_id, safe='')}&limit=100"):
+            child_id = child.get("id")
+            if not isinstance(child_id, str) or not child_id:
+                raise RuntimeError("Invalid owned descendant ID")
+            queue.append((child_id, session_id))
+    return result
+
+
+def _session_log(session_id):
+    return opencode_api("GET", f"/api/experimental/session/{urllib.parse.quote(session_id, safe='')}/log?follow=false")
+
+
+def _native_execution_state(session_id):
+    events = _session_log(session_id)
+    if not isinstance(events, list):
+        raise RuntimeError("Invalid durable session log")
+    watermark = None
+    executions = []
+    pending_execution = None
+    for event in events:
+        if not isinstance(event, dict):
+            raise RuntimeError("Malformed durable session event")
+        if event.get("type") == "log.synced":
+            if event.get("aggregateID") != session_id:
+                raise RuntimeError("Session log watermark aggregate mismatch")
+            watermark = event.get("seq")
+            continue
+        durable = event.get("durable")
+        if not isinstance(durable, dict) or durable.get("aggregateID") != session_id:
+            continue
+        seq = durable.get("seq")
+        if not isinstance(seq, int) or isinstance(seq, bool):
+            raise RuntimeError("Invalid durable session sequence")
+        typ = event.get("type")
+        if typ in {"session.execution.started", "session.execution.succeeded",
+                   "session.execution.failed", "session.execution.interrupted"}:
+            executions.append((seq, typ, event.get("data")))
+            if typ == "session.execution.started":
+                pending_execution = seq
+            else:
+                pending_execution = None
+    if watermark is None or any(seq > watermark for seq, _, _ in executions):
+        raise RuntimeError("Session log lacks a valid synchronized watermark")
+    latest = max((row for row in executions if row[0] <= watermark), default=None)
+    if latest is None:
+        return "unstarted", None
+    _, typ, data = latest
+    if pending_execution is not None:
+        return "active", None
+    if typ == "session.execution.started":
+        return "active", None
+    if typ == "session.execution.interrupted" and isinstance(data, dict) and data.get("reason") == "shutdown":
+        return "active", None
+    return ("stopped", typ)
+
+
+def observe_pending():
+    verify_v2_service()
+    if not STATE.exists():
+        return {"state": "unstarted", "evidence": [], "text": "", "head_before": None}
+    marker = load_marker()
+    root_id = marker.get("session_id")
+    if not root_id:
+        title = marker.get("title")
+        matches = find_root_session_by_title(title) if isinstance(title, str) and title else None
+        if matches is None:
+            if (isinstance(title, str) and title and marker.get("status") == "starting"
+                    and not previous_guard_alive(marker) and not active_sessions()):
+                return {"state": "unstarted", "evidence": [], "text": "", "head_before": marker.get("head_before")}
+            return {"state": "unresolved", "evidence": [], "text": "", "head_before": marker.get("head_before")}
+        root_id = matches
+        marker = enrich_marker(marker, root_id)
+        save_marker(marker)
+    root_info = get_session(root_id)
+    if root_info.get("parentID") or session_directory(root_info) is None or str(Path(session_directory(root_info)).resolve()) != str(ROOT):
+        raise RuntimeError("Pending root ownership/path validation failed")
+    if marker.get("title") and root_info.get("title") != marker.get("title"):
+        raise RuntimeError("Pending root title does not match marker")
+    tree = _owned_tree(root_id)
+    # Required observation order: jobs, inboxes, then active snapshot.
+    jobs = []
+    inboxes = []
+    for session_id, _ in tree:
+        result = opencode_api("GET", f"/api/experimental/job?sessionID={urllib.parse.quote(session_id, safe='')}&descendants=true", envelope=True)
+        if not isinstance(result, dict) or not isinstance(result.get("data"), list):
+            raise RuntimeError("Invalid OpenCode background job response")
+        jobs.extend(result["data"])
+    for session_id, _ in tree:
+        result = opencode_api("GET", f"/api/session/{urllib.parse.quote(session_id, safe='')}/inbox", envelope=True)
+        if not isinstance(result, dict) or not isinstance(result.get("data"), list):
+            raise RuntimeError("Invalid OpenCode inbox response")
+        inboxes.extend(result["data"])
+    active = active_sessions()
+    active_owned = {sid for sid, _ in tree} & set(active)
+    if active and not set(active).issubset({sid for sid, _ in tree}):
+        raise RuntimeError("Foreign active project session prevents pending observation")
+    evidence = quota_evidence(root_id, marker)
+    if any(item.get("unresolved") for item in evidence):
+        return {"state": "unresolved", "evidence": evidence, "text": "", "head_before": marker.get("head_before")}
+    base = {"evidence": evidence, "text": "", "head_before": marker.get("head_before")}
+    if jobs or inboxes:
+        return {"state": "unresolved", **base}
+    if active_owned:
+        return {"state": "active", **base}
+    states = [_native_execution_state(sid) for sid, _ in tree]
+    if any(state == "active" for state, _ in states):
+        return {"state": "active", **base}
+    if states[0][0] == "unstarted":
+        return {"state": "unstarted", **base}
+    if any(state == "unstarted" for state, _ in states[1:]):
+        return {"state": "unresolved", **base}
+    root_session = tree[0][1]
+    if root_session.get("outcome") == "succeeded":
+        final = final_assistant(root_id)
+        accepted_message = marker.get("settled_message") if marker.get("status") == "settled" else None
+        if accepted_message and final is not None and final[0] != accepted_message:
+            return {"state": "stopped", **base}
+        if final is not None and not evidence and normal_completion(root_id, False) is not None:
+            page = opencode_api("GET", f"/api/session/{urllib.parse.quote(root_id, safe='')}/message?limit=20", envelope=True)
+            rows = page.get("data") if isinstance(page, dict) else None
+            assistant = next((row for row in rows or [] if isinstance(row, dict) and row.get("id") == final[0]), None)
+            text = "".join(part.get("text", "") for part in (assistant or {}).get("content", [])
+                           if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str))
+            if assistant is None:
+                raise RuntimeError("Final assistant message not present in bounded page")
+            marker.update(status="settled", settled_message=final[0], settled_at=time.time())
+            save_marker(marker)
+            return {"state": "settled", **base, "text": text, "settled_message": final[0]}
+    return {"state": "stopped", **base}
+
+
+def quota_evidence(session_id, marker=None):
+    """Return current-attempt structured quota evidence from an owned root/descendant, including terminal native time."""
+    queue = [session_id]
+    seen = set()
+    active = active_sessions()
+    evidence = []
+    threshold = marker.get("last_resume", marker.get("started")) if isinstance(marker, dict) else None
+    threshold_ms = threshold * 1000 if isinstance(threshold, (int, float)) and not isinstance(threshold, bool) else None
+    while queue:
+        current = queue.pop(0)
+        if current in seen:
+            raise RuntimeError("Session parent cycle in quota evidence")
+        seen.add(current)
+        session = get_session(current)
+        directory = session_directory(session)
+        if not isinstance(directory, str) or str(Path(directory).resolve()) != str(ROOT):
+            raise RuntimeError("Quota evidence session is outside the managed project")
+        if current != session_id and session.get("parentID") not in seen:
+            raise RuntimeError("Quota evidence descendant has an unexpected parent")
+        children = _paged_sessions(f"parentID={urllib.parse.quote(current, safe='')}&limit=100")
+        for child in children:
+            child_id = child.get("id")
+            if not isinstance(child_id, str) or not child_id:
+                raise RuntimeError("Invalid quota evidence descendant")
+            queue.append(child_id)
+
+        if current in active or session.get("outcome") != "failed":
+            continue
+        times = session.get("time")
+        idle = times.get("idle") if isinstance(times, dict) else None
+        busy = times.get("busy") if isinstance(times, dict) else None
+        if (not isinstance(idle, (int, float)) or isinstance(idle, bool) or idle <= 0
+                or (busy is not None and (not isinstance(busy, (int, float)) or isinstance(busy, bool) or busy > idle))):
+            continue
+        page = opencode_api("GET", f"/api/session/{urllib.parse.quote(current, safe='')}/message?limit=20", envelope=True)
+        if not isinstance(page, dict) or not isinstance(page.get("data"), list):
+            raise RuntimeError("Invalid message page for quota evidence")
+        rows = page["data"]
+        if any(not isinstance(row, dict) for row in rows):
+            raise RuntimeError("Invalid message row for quota evidence")
+        cursor = page.get("cursor")
+        older = cursor.get("next") if isinstance(cursor, dict) else None
+        pages = [rows]
+        for _ in range(20):
+            if not older:
+                break
+            if not isinstance(older, str):
+                raise RuntimeError("Invalid quota message cursor")
+            older_page = opencode_api("GET", f"/api/session/{urllib.parse.quote(current, safe='')}/message?limit=100&cursor={urllib.parse.quote(older, safe='')}", envelope=True)
+            if not isinstance(older_page, dict) or not isinstance(older_page.get("data"), list):
+                raise RuntimeError("Invalid paged quota message response")
+            rows = older_page["data"]
+            if any(not isinstance(row, dict) for row in rows):
+                raise RuntimeError("Invalid paged quota message row")
+            pages.append(rows)
+            info = older_page.get("cursor")
+            nxt = info.get("next") if isinstance(info, dict) else None
+            if nxt == older:
+                raise RuntimeError("Repeated quota message cursor")
+            older = nxt
+        flattened = [row for group in pages for row in group]
+        idles = [index for index, row in enumerate(flattened) if row.get("type") == "idle"]
+        if not idles:
+            continue
+        idle_index = idles[0]
+        terminal = flattened[idle_index]
+        turn_id = terminal.get("id")
+        if terminal.get("outcome") != "failed" or not isinstance(turn_id, str) or not turn_id:
+            continue
+        terminal_time = (terminal.get("time") or {}).get("created") if isinstance(terminal.get("time"), dict) else None
+        if threshold_ms is not None and (not isinstance(terminal_time, (int, float)) or terminal_time < threshold_ms):
+            continue
+        prior_idle = idles[1] if len(idles) > 1 else len(flattened)
+        turn_rows = flattened[idle_index + 1:prior_idle]
+        assistant = next((row for row in turn_rows if row.get("type") == "assistant"), None)
+        error = terminal.get("error") or (assistant.get("error") if assistant else None)
+        if not _structured_quota_error(error):
+            continue
+        model = assistant.get("model") if assistant else None
+        model = model or session.get("model")
+        provider_id = model.get("providerID") if isinstance(model, dict) else None
+        model_id = model.get("id") if isinstance(model, dict) else None
+        if not isinstance(provider_id, str) or not provider_id:
+            provider_id = None
+        if not isinstance(model_id, str) or not model_id:
+            model_id = None
+        evidence.append({"session_id": current, "provider_id": provider_id,
+                         "model_id": model_id, "error_type": error["type"],
+                         "turn_id": turn_id, "terminal_at": terminal_time,
+                         "unresolved": provider_id is None or model_id is None})
+    return evidence
+
+
 def final_assistant(session_id):
     """(message_id, completed) when the root finished cleanly and its last answer stopped, else None.
 
@@ -1428,6 +1740,10 @@ def release_settled():
     final = final_assistant(session_id)
     if final is None or final[0] != marker.get("settled_message"):
         raise RuntimeError("Root session changed since settle; refusing release")
+    if os.environ.get("AUTONOMY_QUOTA_STATE"):
+        observation = observe_pending()
+        if observation.get("state") != "settled" or observation.get("settled_message", marker.get("settled_message")) != marker.get("settled_message"):
+            raise RuntimeError("Durable settlement no longer matches accepted message")
     if not repo_ready():
         raise RuntimeError("Checkout not safe to release")
     STATE.unlink()
@@ -1485,9 +1801,32 @@ def main():
             print("SETTLED MARKER PRESERVED:", exc)
             sys.exit(2)
 
-    if sys.argv[1:] == ["--clear-unstarted-quota"]:
+    if sys.argv[1:] == ["--observe-pending"]:
         try:
-            sys.exit(clear_unstarted_quota())
+            print(json.dumps(observe_pending(), sort_keys=True))
+            sys.exit(0)
+        except Exception as exc:
+            log("Pending observation unresolved; marker preserved: " + str(exc))
+            sys.exit(2)
+
+    if sys.argv[1:] == ["--quota-evidence"]:
+        try:
+            marker = load_marker()
+            session_id = marker.get("session_id")
+            if not isinstance(session_id, str) or not session_id:
+                raise RuntimeError("Pending marker has no owned root session")
+            evidence = quota_evidence(session_id, marker)
+            if any(row.get("unresolved") for row in evidence):
+                raise RuntimeError("Structured quota error has unverified model identity")
+            print(json.dumps({"session_id": session_id, "evidence": evidence}, sort_keys=True))
+            sys.exit(0)
+        except Exception as exc:
+            log("Quota evidence unresolved; pending marker preserved: " + str(exc))
+            sys.exit(2)
+
+    if sys.argv[1:] == ["--clear-unstarted"]:
+        try:
+            sys.exit(clear_unstarted())
         except Exception as exc:
             print("UNSTARTED QUOTA MARKER PRESERVED:",exc)
             sys.exit(2)
@@ -1502,9 +1841,12 @@ def main():
         verify_v2_service()
 
         # A previous cycle always wins over fresh roadmap work.
+        reuse_session = None
         if STATE.exists():
-            recover_pending_cycle()
-            sys.exit(0)
+            recovery_result = recover_pending_cycle()
+            if recovery_result is not False:
+                sys.exit(0)
+            reuse_session = load_marker().get("session_id")
 
         if not repo_ready():
             raise RuntimeError(
@@ -1558,12 +1900,8 @@ def main():
         )
 
         unique_title = (
-            requested_title
-            + " [guard:"
-            + str(int(time.time()))
-            + "-"
-            + str(os.getpid())
-            + "]"
+            load_marker().get("title") if reuse_session else
+            requested_title + " [guard:" + str(int(time.time())) + "-" + str(os.getpid()) + "]"
         )
 
         agent = extract_option(
@@ -1577,7 +1915,9 @@ def main():
             "-m",
         )
 
-        marker = {
+        quota_managed = bool(os.environ.get("AUTONOMY_QUOTA_STATE"))
+        session_id = reuse_session or ("ses_" + secrets.token_hex(16) if quota_managed else None)
+        marker = load_marker() if reuse_session else {
             "started": time.time(),
             "pid": os.getpid(),
             "boot_id": current_boot_id(),
@@ -1585,22 +1925,20 @@ def main():
             "status": "starting",
             "title": unique_title,
             "requested_title": requested_title,
+            "session_id": session_id,
+            "session_allocated": False,
         }
 
-        if agent:
+        if agent and not marker.get("agent"):
             marker["agent"] = agent
 
-        if model:
+        if model and not marker.get("model"):
             marker["model"] = model
-
-        save_marker(
-            marker,
-            exclusive=True,
-        )
 
         command = [
             REAL,
             "run",
+            *(["--session", session_id] if session_id else []),
             "--title",
             unique_title,
         ] + run_args
@@ -1610,10 +1948,22 @@ def main():
             + unique_title
         )
 
-        process = subprocess.Popen(
-            command,
-            cwd=ROOT,
-        )
+        if not reuse_session:
+            save_marker(marker, exclusive=True)
+        if quota_managed and not reuse_session:
+            created = opencode_api("POST", "/api/session", payload={
+                "id": session_id, "title": unique_title, "location": {"directory": str(ROOT)},
+                **({"agent": agent} if agent else {}),
+                "metadata": {"autocontroller": {"project": PROJECT_NAME, "root": True}},
+            })
+            if not isinstance(created, dict) or created.get("id") != session_id or created.get("parentID"):
+                raise RuntimeError("Native OpenCode session allocation could not be verified")
+            marker["session_allocated"] = True
+            save_marker(marker)
+        with _paid_admission() as allowed:
+            if not allowed:
+                raise RuntimeError("Shared AI quota state blocks paid project admission")
+            process = subprocess.Popen(command, cwd=ROOT)
 
         session_id = None
         lookup_error = None
@@ -1626,23 +1976,13 @@ def main():
             and session_id is None
         ):
             try:
-                session_id = (
-                    find_root_session_by_title(
-                        unique_title
-                    )
-                )
+                session_id = (load_marker().get("session_id") if reuse_session else
+                              find_root_session_by_title(unique_title))
 
                 if session_id:
-                    enrich_marker(
-                        marker,
-                        session_id,
-                    )
-                    marker["status"] = (
-                        "running"
-                    )
-                    marker[
-                        "session_checkpointed_at"
-                    ] = time.time()
+                    enrich_marker(marker, session_id)
+                    marker["status"] = "running"
+                    marker["session_checkpointed_at"] = time.time()
                     save_marker(marker)
 
                     log(
@@ -1660,11 +2000,8 @@ def main():
 
         if session_id is None:
             try:
-                session_id = (
-                    find_root_session_by_title(
-                        unique_title
-                    )
-                )
+                session_id = (load_marker().get("session_id") if reuse_session else
+                              find_root_session_by_title(unique_title))
 
                 if session_id:
                     enrich_marker(
@@ -1709,6 +2046,10 @@ def main():
             "project V2 sessions to settle"
         )
         saw_descendant = wait_for_sessions_to_settle(session_id)
+        # A successful CLI exit or root outcome does not erase a failed owned child.
+        # Leave the marker available to the controller before any reconciliation turn.
+        if quota_evidence(session_id, marker):
+            raise RuntimeError("Structured quota failure in owned session tree; pending cycle preserved")
 
         message_id = normal_completion(session_id, saw_descendant)
         if message_id:

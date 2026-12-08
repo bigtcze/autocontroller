@@ -487,6 +487,19 @@ class DecisionCallIsToolless(unittest.TestCase):
     FAKE = '''#!/usr/bin/env python3
 import json, os, subprocess, sys, time
 argv = sys.argv[1:]
+if argv[:2] == ["api", "GET"]:
+    path = argv[2]
+    if path.startswith("/api/session/ses_1/message"):
+        data = [{"id":"msg_idle", "type":"idle", "outcome":"failed",
+                 "error":{"type":"provider.rate-limit"}},
+                {"id":"msg_assistant", "type":"assistant",
+                 "model":{"providerID":"acme", "id":"model-x"}}]
+    elif path == "/api/session/ses_1":
+        data = {"id":"ses_1", "location":{"directory":os.getcwd()}}
+    else:
+        sys.exit(2)
+    sys.stdout.write(json.dumps({"data": data}))
+    sys.exit(0)
 if argv[:2] == ["debug", "agents"]:
     with open(os.environ["FAKE_AGENTS_RECORD"], "w", encoding="utf-8") as fh:
         json.dump({"argv": argv, "cwd": os.getcwd(), "env": dict(os.environ)}, fh)
@@ -506,7 +519,12 @@ if os.environ.get("FAKE_MODE") == "sleep":
     with open(os.environ["FAKE_RECORD"] + ".child", "w", encoding="utf-8") as fh:
         fh.write(str(child.pid))
     time.sleep(600)
-sys.stdout.write("NO_RELEASE\\n")
+if os.environ.get("FAKE_MODE") == "quota":
+    sys.stdout.write(json.dumps({"type":"error", "sessionID":"ses_1",
+                                 "error":{"type":"provider.rate-limit"}}) + "\\n")
+    sys.exit(1)
+sys.stdout.write(json.dumps({"type":"text", "sessionID":"ses_1",
+                            "part":{"type":"text", "text":"NO_RELEASE\\n"}}) + "\\n")
 '''
 
     @staticmethod
@@ -958,7 +976,7 @@ class QuotaCooldownScenario(CoordinatorHarness):
         self.assertEqual(self.coord()['phase'], 'approval')
         ai_before = self.ai_count()
         # Quota exhausted: the shared cooldown is active and no checkpoint is in flight.
-        with mock.patch.object(ctl.ProjectWorker, 'quota_until', lambda self: float('inf')):
+        with mock.patch.object(ctl.ProjectWorker, 'quota_blocked', return_value=True):
             self.worker.one_iteration()
             self.assertIsNotNone(self.coord()['request'], 'the request is posted with zero AI during cooldown')
             number = self.coord()['number']
@@ -977,7 +995,7 @@ class QuotaCooldownScenario(CoordinatorHarness):
         self.green_run(MAIN_A)
         self.merged_pr(title='feat: thing', renovate=False)
         ai_before = self.ai_count()
-        with mock.patch.object(ctl.ProjectWorker, 'quota_until', lambda self: float('inf')):
+        with mock.patch.object(ctl.ProjectWorker, 'quota_blocked', return_value=True):
             self.worker.one_iteration()
         self.assertEqual(self.ai_count(), ai_before, 'a due decision must wait out the quota cooldown')
         self.assertEqual(self.state(), {}, 'nothing is decided or persisted during cooldown')
@@ -2141,7 +2159,7 @@ class StaleRetryScheduling(CoordinatorHarness):
                                    d['projects'][f'{OWNER}/7']['items'].pop(str(number))))
         self.worker.release_cfg = dict(self.worker.release_cfg, enabled=False)
         with mock.patch.object(self.worker, 'ensure_unsafe_group_gone', return_value=True), \
-             mock.patch.object(self.worker, 'quota_until', return_value=0), \
+             mock.patch.object(self.worker, 'quota_blocked', return_value=False), \
              mock.patch.object(self.worker, 'checkout_neutral', return_value=True), \
              mock.patch.object(self.worker, 'bootstrap_gate', return_value=False), \
              mock.patch.object(self.worker, 'migrate_legacy_review', return_value=None):

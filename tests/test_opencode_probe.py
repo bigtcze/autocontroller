@@ -1,0 +1,237 @@
+import json
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
+
+from opencode_probe import DENY_ALL, PROBE_AGENT, PROBE_METADATA_KEY, PROBE_SYSTEM, PROBE_TEXT, PROBE_TITLE, ProbeAdapter
+
+
+MODEL = ('openai', 'model-y')
+SESSION_ID = 'ses_probe'
+TURN_ID = 'msg_probe'
+
+
+class ProbeAdapterTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name)
+        self.home = base / 'state'
+        self.home.mkdir(mode=0o700)
+        self.root = base / 'project'
+        self.root.mkdir()
+        self.adapter = ProbeAdapter('opencode', self.home, [self.root])
+        self.location = {'directory': str(self.adapter.location)}
+        self.session = None
+        self.active = {}
+        self.messages = []
+        self.inbox = []
+        self.events = []
+        self.prompts = []
+        self.config_overlays = []
+        self.plugin_override = None
+        self.mcp = []
+        self.error_session = SESSION_ID
+        self.model = {'providerID': MODEL[0], 'id': MODEL[1]}
+        p = patch('opencode_probe.subprocess.run', side_effect=self.cli)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def cli(self, argv, **kwargs):
+        self.assertEqual(argv[:2], ['opencode', 'api'])
+        self.assertEqual(kwargs['cwd'], self.adapter.location)
+        method, url = argv[2:4]
+        payload = json.loads(argv[5]) if len(argv) == 6 else None
+        path = urlsplit(url).path
+        if path in {'/api/config', '/api/plugin', '/api/mcp', '/api/agent', '/api/model', '/api/provider/openai'}:
+            self.assertEqual(parse_qs(urlsplit(url).query), {'location[directory]': [self.location['directory']]})
+            config_path = self.adapter.location / 'opencode.json'
+            conf = json.loads(config_path.read_text())
+            plugins = [{'id': name, 'source': {'type': 'builtin'}, 'state': {'status': 'active'}, 'features': {}}
+                       for name in conf['plugins'] if name != '-*']
+            if self.plugin_override is not None:
+                plugins.append(self.plugin_override)
+            result = {
+                '/api/config': [*self.config_overlays, {'type': 'document', 'path': str(config_path), 'info': conf}],
+                '/api/plugin': plugins,
+                '/api/mcp': self.mcp,
+                '/api/agent': [{'id': PROBE_AGENT, 'name': PROBE_AGENT, 'system': PROBE_SYSTEM, 'mode': 'primary',
+                                'steps': 1, 'permissions': [{'action': '*', 'resource': '*', 'effect': 'allow'}, *DENY_ALL]}],
+                '/api/model': [self.model],
+                '/api/provider/openai': {'id': 'openai', 'name': 'OpenAI', 'activation': 'auto', 'package': 'openai'},
+            }[path]
+            response = result if path == '/api/config' else {'location': self.location, 'data': result}
+        elif path == '/api/session/active':
+            response = {'data': self.active}
+        elif path == '/api/session' and method == 'POST':
+            self.assertIsNone(self.session, 'existing session is reused')
+            self.session = dict(payload)
+            response = {'data': self.session}
+        elif path == f'/api/session/{SESSION_ID}':
+            if self.session is None:
+                return subprocess.CompletedProcess(argv, 1, json.dumps({'_tag': 'SessionNotFoundError',
+                                                                         'sessionID': self.error_session}), 'HTTP 404')
+            response = {'data': self.session}
+        elif path == f'/api/session/{SESSION_ID}/message':
+            response = {'data': self.messages, 'cursor': {}}
+        elif path == f'/api/session/{SESSION_ID}/inbox':
+            response = {'data': self.inbox}
+        elif path == f'/api/experimental/session/{SESSION_ID}/log':
+            self.assertEqual(parse_qs(urlsplit(url).query), {'follow': ['false']})
+            marker = {'type': 'log.synced', 'aggregateID': SESSION_ID}
+            if self.events:
+                marker['seq'] = self.events[-1]['durable']['seq']
+            sse = ''.join(f'data: {json.dumps(row)}\n\n' for row in [*self.events, marker])
+            return subprocess.CompletedProcess(argv, 0, sse, '')
+        elif path == f'/api/session/{SESSION_ID}/model' and method == 'POST':
+            self.session['model'] = payload['model']
+            return subprocess.CompletedProcess(argv, 0, '', '')
+        elif path == f'/api/session/{SESSION_ID}/prompt' and method == 'POST':
+            self.prompts.append(payload)
+            self.inbox.append({'type': 'user', 'id': payload['id'], 'sessionID': SESSION_ID,
+                               'delivery': payload['delivery'], 'payload': {'text': payload['text']}})
+            response = {'data': self.inbox[-1]}
+        else:
+            self.fail(f'unmodelled API request: {method} {url}')
+        return subprocess.CompletedProcess(argv, 0, json.dumps(response), '')
+
+    def ensure(self):
+        self.adapter.ensure_session(MODEL, SESSION_ID)
+
+    def reconcile(self, turn=TURN_ID):
+        return self.adapter.reconcile(MODEL, SESSION_ID, turn)
+
+    def event(self, kind, **payload):
+        self.events.append({'type': f'session.{kind}', 'data': {'sessionID': SESSION_ID, **payload},
+                            'durable': {'aggregateID': SESSION_ID, 'seq': len(self.events) + 1}})
+
+    def finish(self, outcome='succeeded', error=None):
+        self.ensure()
+        self.event('inbox.enqueued', inboxID=TURN_ID)
+        self.event('execution.started')
+        self.event('inbox.delivered', inboxID=TURN_ID)
+        self.event(f'execution.{outcome}', **({'error': error} if error else {}))
+        self.session['outcome'] = outcome
+        self.messages = [{'id': 'msg_idle', 'type': 'idle', 'outcome': outcome},
+                         {'id': 'msg_answer', 'type': 'assistant', 'model': self.model, 'finish': 'stop',
+                          'time': {'completed': 2}, 'content': [{'type': 'text', 'text': 'OK'}]},
+                         {'id': TURN_ID, 'type': 'user', 'text': PROBE_TEXT}]
+
+    def test_create_and_submit_one_neutral_turn_with_native_envelopes(self):
+        self.assertEqual(self.reconcile()['state'], 'missing')
+        self.ensure()
+        self.ensure()
+        self.assertEqual(self.session['title'], PROBE_TITLE)
+        self.assertEqual(self.session['agent'], PROBE_AGENT)
+        self.assertEqual(self.session['metadata'], {PROBE_METADATA_KEY: True})
+        self.assertEqual(self.session['permissions'], DENY_ALL)
+        self.assertEqual(self.reconcile()['state'], 'absent')
+        self.adapter.submit(MODEL, SESSION_ID, TURN_ID)
+        self.assertEqual(self.prompts, [{'id': TURN_ID, 'text': 'Reply OK.', 'delivery': 'queue', 'resume': True}])
+        self.assertEqual(self.reconcile()['state'], 'active')
+        with self.assertRaises(RuntimeError):
+            self.adapter.submit(MODEL, SESSION_ID, TURN_ID)
+        self.assertEqual(len(self.prompts), 1)
+
+    def test_active_retry_wins_over_stale_succeeded_outcome(self):
+        self.finish()
+        self.active = {SESSION_ID: {'type': 'running'}}
+        self.assertEqual(self.reconcile()['state'], 'active')
+        self.assertIsNone(self.reconcile()['response_turn_id'])
+
+    def test_empty_active_list_does_not_override_an_unreleased_claim(self):
+        self.finish()
+        self.event('execution.started')
+        self.assertEqual(self.reconcile()['state'], 'active')
+        self.event('execution.interrupted', reason='shutdown')
+        self.assertEqual(self.reconcile()['state'], 'active')
+
+    def test_missing_current_user_message_is_uncertain_not_recreated(self):
+        self.finish()
+        self.messages.pop()
+        self.assertEqual(self.reconcile()['state'], 'uncertain')
+
+    def test_newest_turn_quota_error_is_terminal_quota(self):
+        self.finish('failed', {'type': 'provider.rate-limit', 'status': 429})
+        got = self.reconcile()
+        self.assertEqual((got['state'], got['outcome']), ('terminal', 'quota'))
+
+    def test_old_quota_message_does_not_classify_current_failure(self):
+        self.finish('failed', {'type': 'transport', 'status': 503})
+        self.messages.append({'type': 'idle', 'id': 'msg_old', 'outcome': 'failed',
+                              'error': {'type': 'provider.rate-limit'}})
+        self.assertEqual(self.reconcile()['outcome'], 'other')
+
+    def test_success_requires_current_model_and_fresh_text(self):
+        self.finish()
+        got = self.reconcile()
+        self.assertEqual(got, {'state': 'terminal', 'outcome': 'succeeded', 'response_model': MODEL[1],
+                               'response_provider': MODEL[0], 'response_turn_id': TURN_ID})
+        self.messages[1]['content'] = []
+        self.assertEqual(self.reconcile()['state'], 'uncertain')
+
+    def test_unrelated_model_or_missing_completion_never_succeeds(self):
+        self.finish()
+        self.messages[1]['model'] = {'providerID': 'other', 'id': MODEL[1]}
+        self.assertEqual(self.reconcile()['state'], 'uncertain')
+        self.messages[1]['model'] = self.model
+        self.messages[1].pop('time')
+        self.assertEqual(self.reconcile()['state'], 'uncertain')
+
+    def test_stale_success_does_not_settle_a_later_turn(self):
+        self.finish()
+        self.event('inbox.enqueued', inboxID='msg_later')
+        self.assertEqual(self.reconcile()['state'], 'uncertain')
+        self.assertEqual(self.reconcile('msg_later')['state'], 'uncertain')
+        self.event('execution.started')
+        self.event('inbox.delivered', inboxID='msg_later')
+        self.event('execution.succeeded')
+        self.assertEqual(self.reconcile()['state'], 'uncertain')
+        self.assertEqual(self.reconcile('msg_later')['state'], 'uncertain')
+
+    def test_missing_requires_exact_native_not_found_identity(self):
+        self.error_session = 'ses_other'
+        with self.assertRaises(RuntimeError):
+            self.reconcile()
+
+    def test_session_outside_private_location_is_rejected(self):
+        self.ensure()
+        self.session['location'] = {'directory': str(self.root)}
+        with self.assertRaises(RuntimeError):
+            self.reconcile()
+
+    def test_symlink_probe_location_is_rejected(self):
+        self.adapter.location.symlink_to(self.root, target_is_directory=True)
+        with self.assertRaises(RuntimeError):
+            self.reconcile()
+
+    def test_config_preflight_writes_private_neutral_config_and_rejects_checkout_sources(self):
+        self.ensure()
+        path = self.adapter.location / 'opencode.json'
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(json.loads(path.read_text())['agents'][PROBE_AGENT]['permissions'], DENY_ALL)
+        self.config_overlays = [{'type': 'document', 'path': str(self.root / 'opencode.json'), 'info': {}}]
+        with self.assertRaises(RuntimeError):
+            self.ensure()
+
+    def test_runtime_plugin_inventory_rejects_external_plugin_and_mcp(self):
+        self.plugin_override = {'id': 'external', 'source': {'type': 'package'}, 'state': {'status': 'active'}}
+        with self.assertRaises(RuntimeError):
+            self.ensure()
+        self.plugin_override = None
+        self.mcp = [{'id': 'external'}]
+        with self.assertRaises(RuntimeError):
+            self.ensure()
+
+    def test_existing_durable_turn_cannot_be_submitted_again(self):
+        self.finish()
+        with self.assertRaises(RuntimeError):
+            self.adapter.submit(MODEL, SESSION_ID, TURN_ID)
+        self.assertEqual(self.prompts, [])
+
+
+if __name__ == '__main__':
+    unittest.main()
