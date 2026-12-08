@@ -167,8 +167,8 @@ def api(root: Path, args: list[str]) -> int:
             raise Unmodelled('POST /api/session requires an allocated id')
         sid = payload['id']
         if sid in _locked(root)['sessions']:
-            print(f'session {sid} already exists: 409', file=sys.stderr)
-            return 1
+            # Native Session.create is idempotent for a caller-supplied ID.
+            return emit(_locked(root)['sessions'][sid])
         location = payload.get('location') or {}
         directory = location.get('directory') if isinstance(location, dict) else None
         if not isinstance(directory, str):
@@ -180,6 +180,9 @@ def api(root: Path, args: list[str]) -> int:
                 if key in payload:
                     session[key] = payload[key]
         _locked(root, update)
+        if _locked(root).get('faults', {}).get('post_commit_response'):
+            print('fake OpenCode V2: response lost after session commit', file=sys.stderr)
+            return 1
         return emit(_locked(root)['sessions'][sid])
     match = re.fullmatch(r'/api/experimental/job\?sessionID=([^&]+)&descendants=true', path)
     if method == 'GET' and match:
@@ -213,7 +216,9 @@ def api(root: Path, args: list[str]) -> int:
         sid = unquote(match.group(1))
         session = _locked(root)['sessions'].get(sid)
         if session is None:
-            print(f'session {sid} not found: 404', file=sys.stderr)
+            fault = _locked(root).get('faults', {}).get('not_found_response')
+            response = fault if isinstance(fault, dict) else {'_tag': 'SessionNotFoundError', 'sessionID': sid}
+            print(json.dumps(response))
             return 1
         return emit(session)
     match = re.fullmatch(r'/api/session/([^/]+)/interrupt', path)

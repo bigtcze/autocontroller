@@ -222,12 +222,27 @@ def get_session(session_id):
 
 
 def get_session_optional(session_id):
+    """Return None only for OpenCode's tagged not-found error for this exact ID."""
+    quoted = urllib.parse.quote(session_id, safe="")
+    path = f"/api/session/{quoted}"
+    result = subprocess.run(
+        [REAL, "api", "GET", path], text=True, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, timeout=30,
+    )
     try:
-        return get_session(session_id)
-    except RuntimeError as exc:
-        if "404" in str(exc):
+        response = json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"Invalid JSON from OpenCode API: GET {path}") from exc
+    if result.returncode:
+        if (isinstance(response, dict) and response.get("_tag") == "SessionNotFoundError"
+                and response.get("sessionID") == session_id):
             return None
-        raise
+        detail = result.stderr.strip() or result.stdout.strip()
+        raise RuntimeError(f"OpenCode API failed: GET {path}: {detail}")
+    session = response.get("data") if isinstance(response, dict) and "data" in response else response
+    if not isinstance(session, dict):
+        raise RuntimeError(f"Invalid session response for {session_id}")
+    return session
 
 
 def list_sessions():
@@ -842,6 +857,50 @@ def resolve_pending_root(marker):
     return None
 
 
+def _verify_preallocated_session(session, session_id, title):
+    metadata = session.get("metadata") if isinstance(session, dict) else None
+    owner = metadata.get("autocontroller") if isinstance(metadata, dict) else None
+    directory = session_directory(session) if isinstance(session, dict) else None
+    if (not isinstance(session, dict) or session.get("id") != session_id
+            or session.get("parentID") or session.get("title") != title
+            or not isinstance(directory, str) or not directory
+            or str(Path(directory).resolve()) != str(ROOT)
+            or not isinstance(owner, dict) or owner.get("project") != PROJECT_NAME or owner.get("root") is not True):
+        raise RuntimeError("Native OpenCode session allocation could not be verified; marker preserved")
+
+
+def _recover_unallocated_session(marker):
+    """Recover a quota-mode marker committed before native session allocation."""
+    session_id = marker.get("session_id")
+    title = marker.get("title")
+    if (marker.get("session_allocated") is not False or marker.get("status") != "starting"
+            or not isinstance(session_id, str) or not session_id
+            or not isinstance(title, str) or not title or previous_guard_alive(marker)):
+        return
+    existing = get_session_optional(session_id)
+    if existing is None:
+        if active_sessions() or find_root_session_by_title(title):
+            raise RuntimeError("Unallocated pending session is ambiguous; marker preserved")
+        payload = {
+            "id": session_id, "title": title, "location": {"directory": str(ROOT)},
+            **({"agent": marker["agent"]} if marker.get("agent") else {}),
+            "metadata": {"autocontroller": {"project": PROJECT_NAME, "root": True}},
+        }
+        try:
+            opencode_api("POST", "/api/session", payload=payload)
+        except RuntimeError:
+            # POST may have committed even when its response was lost. Re-read only
+            # this exact ID; any uncertainty preserves the pending marker.
+            existing = get_session_optional(session_id)
+            if existing is None:
+                raise
+        if existing is None:
+            existing = get_session_optional(session_id)
+    _verify_preallocated_session(existing, session_id, title)
+    marker["session_allocated"] = True
+    save_marker(marker)
+
+
 def recover_pending_cycle():
     marker = load_marker()
 
@@ -854,6 +913,8 @@ def recover_pending_cycle():
             + str(marker.get("pid"))
         )
 
+    _recover_unallocated_session(marker)
+    marker = load_marker()
     session_id = resolve_pending_root(
         marker
     )
@@ -1439,7 +1500,7 @@ def _session_log(session_id):
     return opencode_api("GET", f"/api/experimental/session/{urllib.parse.quote(session_id, safe='')}/log?follow=false")
 
 
-def _native_execution_state(session_id):
+def _native_execution_state(session_id, session=None, *, allow_closed_worker=False):
     events = _session_log(session_id)
     if not isinstance(events, list):
         raise RuntimeError("Invalid durable session log")
@@ -1474,12 +1535,17 @@ def _native_execution_state(session_id):
     if latest is None:
         return "unstarted", None
     _, typ, data = latest
+    metadata = session.get("metadata") if isinstance(session, dict) else None
+    marker = metadata.get("codemodeAgent") if isinstance(metadata, dict) else None
+    closed_worker = (allow_closed_worker and isinstance(marker, dict)
+                     and marker.get("childID") == session_id and marker.get("structured") is False
+                     and marker.get("closed") is True)
     if pending_execution is not None:
-        return "active", None
+        return ("stopped", typ) if closed_worker else ("active", None)
     if typ == "session.execution.started":
-        return "active", None
+        return ("stopped", typ) if closed_worker else ("active", None)
     if typ == "session.execution.interrupted" and isinstance(data, dict) and data.get("reason") == "shutdown":
-        return "active", None
+        return ("stopped", typ) if closed_worker else ("active", None)
     return ("stopped", typ)
 
 
@@ -1531,7 +1597,8 @@ def observe_pending():
         return {"state": "unresolved", **base}
     if active_owned:
         return {"state": "active", **base}
-    states = [_native_execution_state(sid) for sid, _ in tree]
+    states = [_native_execution_state(sid, session, allow_closed_worker=index > 0)
+              for index, (sid, session) in enumerate(tree)]
     if any(state == "active" for state, _ in states):
         return {"state": "active", **base}
     if states[0][0] == "unstarted":
@@ -1956,8 +2023,7 @@ def main():
                 **({"agent": agent} if agent else {}),
                 "metadata": {"autocontroller": {"project": PROJECT_NAME, "root": True}},
             })
-            if not isinstance(created, dict) or created.get("id") != session_id or created.get("parentID"):
-                raise RuntimeError("Native OpenCode session allocation could not be verified")
+            _verify_preallocated_session(created, session_id, unique_title)
             marker["session_allocated"] = True
             save_marker(marker)
         with _paid_admission() as allowed:
