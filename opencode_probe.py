@@ -280,19 +280,47 @@ class ProbeAdapter:
         return {"package": provider.get("package"), "integrationID": provider.get("integrationID"),
                 "overlays": digest}
 
-    def _verify_provider_route(self, model: tuple[str, str]) -> None:
-        """The probe's provider route must equal the route of each project that produced evidence.
+    @staticmethod
+    def _model_route_fingerprint(rows: Any, model: tuple[str, str]) -> dict[str, Any]:
+        """Effective route of one model entry from the merged ``GET /api/model`` list.
 
-        Scope: the project slots the coordinator holds evidence for, for this model. When the scope
-        cannot be proven, every enabled project is compared. A difference or an unreadable answer
-        refuses the probe with a fixed reason. Release-decision evidence has no project scope: the
-        decision runs in its own scratch context, which this probe location already matches.
+        OpenCode v2.4.4 applies provider-level and model-level overlays into each returned
+        ``Model.Info``, so ``package``, ``settings``, ``headers`` and ``body`` are the effective
+        values. Exactly one row must match ``providerID``/``id``; zero or several is ambiguous.
+        """
+        if not isinstance(rows, list):
+            raise RuntimeError("Model route identity cannot be verified")
+        matches = [row for row in rows if ProbeAdapter._model_matches(row, model)]
+        if len(matches) != 1 or not isinstance(matches[0], dict):
+            raise RuntimeError("Model route identity cannot be verified")
+        row = matches[0]
+        overlays = {key: row.get(key) for key in ("settings", "headers", "body")}
+        digest = hashlib.sha256(json.dumps(overlays, sort_keys=True, separators=(",", ":"),
+                                           default=str).encode("utf-8")).hexdigest()
+        return {"package": row.get("package"), "overlays": digest}
+
+    def _verify_provider_route(self, model: tuple[str, str]) -> None:
+        """The probe's effective route must equal the route of each project that produced evidence.
+
+        The route has two layers: the provider (``GET /api/provider/<id>``: package, integrationID,
+        provider overlays) and the exact model entry (``GET /api/model``: the effective package,
+        settings, headers and body after provider and model overlays). Both are compared. Scope:
+        the project slots holding evidence for this model; when the scope cannot be proven, every
+        enabled project is compared. A difference, a missing or ambiguous model entry, or an
+        unreadable answer refuses the probe with a fixed reason.
+
+        Release-decision evidence has no project scope (an empty scope). It is probed in this
+        probe's own context; that its route equals the standalone decision run's route is not
+        verified.
+
         Residual limitation: credential rotation within the same connection is indistinguishable,
-        because no secret is compared and the provider route identity does not expose a connection ID.
+        because no secret is compared, and neither the provider nor the model entry exposes a
+        connection or credential ID.
         """
         provider_id = model[0]
         path = f"/api/provider/{urllib.parse.quote(provider_id, safe='')}"
-        probe_route = self._route_fingerprint(self._location_data(path), provider_id)
+        probe_provider = self._route_fingerprint(self._location_data(path), provider_id)
+        probe_model = self._model_route_fingerprint(self._location_data("/api/model"), model)
         scope = self.route_scope(model) if self.route_scope else None
         if scope is None:
             roots = self.project_roots
@@ -303,8 +331,10 @@ class ProbeAdapter:
         for root in roots:
             target = str(root)
             query = urllib.parse.urlencode({"location[directory]": target})
-            project_route = self._route_fingerprint(self._location_read(path, query, target), provider_id)
-            if project_route != probe_route:
+            project_provider = self._route_fingerprint(self._location_read(path, query, target), provider_id)
+            project_model = self._model_route_fingerprint(
+                self._location_read("/api/model", query, target), model)
+            if project_provider != probe_provider or project_model != probe_model:
                 raise RuntimeError("Provider route differs from a project location")
 
     def _verify_runtime_isolation(self, model: tuple[str, str]) -> None:

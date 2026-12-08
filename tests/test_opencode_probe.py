@@ -40,6 +40,8 @@ class ProbeAdapterTests(unittest.TestCase):
         self.probe_provider = {'id': 'openai', 'name': 'OpenAI', 'activation': 'auto', 'package': 'openai',
                                'integrationID': 'openai', 'settings': {}, 'headers': {}, 'body': {}}
         self.project_providers = {}
+        # Effective model rows per project directory (merged provider + model overlays, as OpenCode lists them).
+        self.project_models = {}
         p = patch('opencode_probe.subprocess.run', side_effect=self.cli)
         p.start()
         self.addCleanup(p.stop)
@@ -55,6 +57,11 @@ class ProbeAdapterTests(unittest.TestCase):
             # A project location: its own effective route; no override means the same route as the probe.
             provider = self.project_providers.get(directory, self.probe_provider)
             response = {'location': {'directory': directory}, 'data': provider}
+            return subprocess.CompletedProcess(argv, 0, json.dumps(response), '')
+        if path == '/api/model' and directory != self.location['directory']:
+            # A project location: its effective model rows; no model overlay means the probe's own row.
+            rows = self.project_models.get(directory, [self.model])
+            response = {'location': {'directory': directory}, 'data': rows}
             return subprocess.CompletedProcess(argv, 0, json.dumps(response), '')
         if path in {'/api/config', '/api/plugin', '/api/mcp', '/api/agent', '/api/model', '/api/provider/openai'}:
             self.assertEqual(parse_qs(urlsplit(url).query), {'location[directory]': [self.location['directory']]})
@@ -303,6 +310,44 @@ class ProbeAdapterTests(unittest.TestCase):
         self.assertEqual(self.adapter.diagnostic, 'Provider route differs from a project location')
         self.assertIsNone(self.session, 'no probe session is created on a differing route')
 
+    def test_project_model_level_base_url_override_with_same_provider_id_is_refused(self):
+        # Provider route identical; the project's model entry alone routes model-y to another endpoint.
+        # Previously accepted: only GET /api/provider was compared (oracle B1).
+        alpha = self._project_route('alpha')
+        self.project_models[alpha] = [{**self.model, 'package': 'openai',
+                                       'settings': {'baseURL': 'https://example.invalid/v1'},
+                                       'headers': {}, 'body': {}}]
+        self.adapter.route_scope = None
+        with self.assertRaises(RuntimeError):
+            self.ensure()
+        self.assertEqual(self.adapter.diagnostic, 'Provider route differs from a project location')
+        self.assertIsNone(self.session)
+
+    def test_identical_project_model_entry_is_not_refused(self):
+        alpha = self._project_route('alpha')
+        self.project_models[alpha] = [dict(self.model)]
+        self.adapter.route_scope = None
+        self.ensure()
+        self.assertIsNotNone(self.session)
+
+    def test_missing_project_model_entry_is_refused(self):
+        alpha = self._project_route('alpha')
+        self.project_models[alpha] = []
+        self.adapter.route_scope = None
+        with self.assertRaises(RuntimeError):
+            self.ensure()
+        self.assertEqual(self.adapter.diagnostic, 'Model route identity cannot be verified')
+        self.assertIsNone(self.session)
+
+    def test_ambiguous_project_model_entry_is_refused(self):
+        alpha = self._project_route('alpha')
+        self.project_models[alpha] = [dict(self.model), dict(self.model)]
+        self.adapter.route_scope = None
+        with self.assertRaises(RuntimeError):
+            self.ensure()
+        self.assertEqual(self.adapter.diagnostic, 'Model route identity cannot be verified')
+        self.assertIsNone(self.session)
+
     def test_unreadable_project_route_is_refused(self):
         alpha = self._project_route('alpha')
         real = self.cli
@@ -339,6 +384,19 @@ class ProbeAdapterTests(unittest.TestCase):
             self.ensure()
         self.assertEqual(self.adapter.diagnostic, 'Provider route differs from a project location')
         self.assertIsNone(self.session)
+
+    def test_evidence_from_a_project_no_longer_enabled_is_refused_until_reenabled(self):
+        # The slot's project has no root (removed or disabled): the probe refuses, and re-enabling it restores the root.
+        self.adapter.route_scope = lambda model: ['project:gone']
+        self.adapter.project_sources = {}
+        with self.assertRaises(RuntimeError):
+            self.ensure()
+        self.assertEqual(self.adapter.diagnostic, 'Provider route scope is unavailable')
+        self.assertIsNone(self.session)
+        beta = self._project_route('gone')
+        self.adapter.project_sources = {'project:gone': Path(beta)}
+        self.ensure()
+        self.assertIsNotNone(self.session)
 
     def test_release_only_evidence_needs_no_project_comparison(self):
         # Release-decision evidence has no project scope: the scratch context is the probe's own.

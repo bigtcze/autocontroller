@@ -106,10 +106,12 @@ def quota_gate(state_home: Path, config: dict, workers: list, lock: threading.Lo
     agent resolves to in OpenCode (read-only, see ProbeAdapter.paid_agent_model).
     Unreadable or ambiguous identity resolves to None, which keeps the block.
     """
+    # Only enabled projects (``workers``) are route roots. An evidence slot whose project is not
+    # enabled has no root, so the probe refuses to clear it until that project is enabled again.
     project_sources={f"project:{p['name']}":Path(p["directory"]).expanduser()
-                     for p in config["projects"] if p.get("directory") and p.get("name")}
+                     for p in workers if p.get("directory") and p.get("name")}
     probe_adapter=ProbeAdapter(config["opencode"],state_home,[Path(p["directory"]).expanduser()
-                                for p in config["projects"] if p.get("directory")],
+                                for p in workers if p.get("directory")],
                                project_sources=project_sources)
     paid_agent=config.get("agent","orchestrator")
     paid_directories=[Path(p["directory"]).expanduser() for p in workers if p.get("directory")]
@@ -2568,12 +2570,6 @@ class ProjectWorker:
                 if quota_error:
                     session_id=quota_error["session_id"]
                     evidence=self._decision_native_quota(scratch,session_id,quota_error["error_type"],configured_model)
-                    if evidence is None and not configured_model:
-                        # Context-resolved, not native: with no configured --model the decision ran the agent's
-                        # own model in this exact scratch directory. Ambiguity keeps the identity unresolved.
-                        context=self._decision_context_model(scratch)
-                        if context is not None:
-                            evidence=(context[0],context[1],f"{session_id}/{quota_error['error_type']}/context")
                     source_id=f"release-decision:{self.name}"
                     if evidence is None:
                         # The CLI supplied typed quota evidence and a unique current session, but model
@@ -2681,37 +2677,6 @@ class ProjectWorker:
             if not isinstance(turn_id,str) or not turn_id:
                 return None
             return provider_id,model_id,f"{session_id}/{turn_id}/{error_type}"
-        except (OSError,ValueError,TypeError,RuntimeError,subprocess.SubprocessError):
-            return None
-
-    def _decision_read(self, scratch: Path, path: str):
-        """Read-only data from the exact decision scratch context; the reported location must be that directory."""
-        response=self._decision_api(scratch,path)
-        location=response.get("location") if isinstance(response,dict) else None
-        directory=location.get("directory") if isinstance(location,dict) else None
-        if not isinstance(directory,str) or Path(directory).resolve()!=scratch.resolve() or "data" not in response:
-            raise RuntimeError("decision context location mismatch")
-        return response["data"]
-
-    def _decision_context_model(self, scratch: Path) -> tuple[str,str] | None:
-        """The model the decision agent resolves to in its own scratch context, read without any paid call.
-
-        Context-resolved, not native: used only when native proof and a configured model are both absent.
-        Explicit agent model first, else the location default. Any ambiguous or unreadable answer is None.
-        """
-        try:
-            agent=self._decision_read(scratch,f"/api/agent/{urllib.parse.quote(releases.DECISION_AGENT,safe='')}")
-            model=agent.get("model") if isinstance(agent,dict) else None
-            if model is None:
-                model=self._decision_read(scratch,"/api/model/default")
-            if not isinstance(model,dict):
-                return None
-            provider_id,model_id=model.get("providerID"),model.get("id")
-            if "modelID" in model and model.get("modelID")!=model_id:
-                return None
-            if isinstance(provider_id,str) and provider_id and isinstance(model_id,str) and model_id:
-                return provider_id,model_id
-            return None
         except (OSError,ValueError,TypeError,RuntimeError,subprocess.SubprocessError):
             return None
 
