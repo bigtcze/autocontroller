@@ -120,7 +120,8 @@ class StructuredQuotaEvidenceTests(unittest.TestCase):
               patch.object(mod,'_paged_sessions',return_value=[]),
               patch.object(mod,'opencode_api',return_value=page)):
             self.assertEqual(mod.quota_evidence('ses_root'),[{'session_id':'ses_root','provider_id':'acme',
-                'model_id':'model-x','error_type':'provider.rate-limit','turn_id':'msg_idle','terminal_at':20000,'unresolved':False}])
+                'model_id':'model-x','error_type':'provider.rate-limit','turn_id':'msg_idle','terminal_at':20000,'unresolved':False,
+                'unverified_route':False}])
 
     def test_observe_pending_reports_structured_quota_identity_to_the_controller(self):
         from unittest.mock import patch
