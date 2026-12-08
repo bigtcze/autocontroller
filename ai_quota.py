@@ -101,7 +101,7 @@ def _validate_state(raw: Any, *, legacy_ok: bool = True) -> dict:
             return {"schema": 1, "models": {}, "sources": {}, "unresolved": {},
                     "probe": None, "legacy_blocked": True, "legacy": raw}
         raise ValueError("unknown quota state schema")
-    if (set(raw) - {"schema", "models", "sources", "unresolved", "probe",
+    if (set(raw) - {"schema", "models", "sources", "unresolved", "unresolved_seen", "probe",
                     "legacy_blocked", "legacy"}):
         raise ValueError("unknown quota state fields")
     models, sources = raw.get("models"), raw.get("sources")
@@ -110,6 +110,8 @@ def _validate_state(raw: Any, *, legacy_ok: bool = True) -> dict:
     unresolved = raw.get("unresolved", {})
     if not isinstance(unresolved, dict):
         raise ValueError("invalid unresolved quota state")
+    if not isinstance(raw.get("unresolved_seen", {}), dict):
+        raise ValueError("invalid unresolved quota identity state")
     for key, record in models.items():
         _parse_model(key)
         if (not isinstance(record, dict) or
@@ -252,9 +254,8 @@ class QuotaCoordinator:
             for row in new_rows:
                 key = _model_key(tuple(row["model"]))
                 record = models.setdefault(key, {"generation": 0, "cleared": 0,
-                                                  "sources": {}, "evidence": {}})
+                                                  "evidence": {}})
                 record["generation"] += 1
-                record.setdefault("sources", {})[source_id] = row["terminal_id"]
                 record.setdefault("evidence", {})[source_id] = row["terminal_id"]
             # New owned evidence made the model's probe pending; only then may it
             # attribute the legacy block. The normal probe still has to succeed.
@@ -273,14 +274,16 @@ class QuotaCoordinator:
             raise ValueError("source_id and terminal_id are required")
         with self.lock, _file_lock(self.path):
             state = self._read()
-            # Evidence already attributed to a model (by this or a later probe) is not new:
-            # re-reporting it must not re-block or start another probe.
-            if any(record.get("evidence", {}).get(source_id) == terminal_id
-                   for record in state.get("models", {}).values()):
+            # Every identity ever reported for this source (pending or attributed) is
+            # remembered, so a re-report of any of them, including one that was
+            # overwritten by a later identity from the same source, is not new.
+            seen = state.setdefault("unresolved_seen", {}).setdefault(source_id, [])
+            if terminal_id in seen:
                 return False
+            seen.append(terminal_id)
+            del seen[:-32]
             unresolved = state.setdefault("unresolved", {})
-            if unresolved.get(source_id) == terminal_id:
-                return False
+            # Only the one pending slot per source is kept; the seen list is what stops repeats.
             unresolved[source_id] = terminal_id
             self._write(state)
             return True
@@ -329,14 +332,13 @@ class QuotaCoordinator:
                     state = self._read()
                     if state.get("legacy_blocked") or state.get("unresolved"):
                         record = state.setdefault("models", {}).setdefault(
-                            key, {"generation": 0, "cleared": 0, "sources": {}, "evidence": {}})
+                            key, {"generation": 0, "cleared": 0, "evidence": {}})
                         unresolved = state.get("unresolved") or {}
                         if unresolved:
                             # Attribute the unresolved evidence as this model's latest
                             # evidence. Always bump the generation, even when a probe is
                             # already pending, so an in-flight probe cannot clear it.
                             for source_id, terminal_id in unresolved.items():
-                                record.setdefault("sources", {})[source_id] = terminal_id
                                 record.setdefault("evidence", {})[source_id] = terminal_id
                             record["generation"] += 1
                         elif record["generation"] == record["cleared"]:
