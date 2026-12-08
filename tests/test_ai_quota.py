@@ -38,6 +38,9 @@ class Adapter:
         return self.sessions.get(session_id, {}).get(
             turn_id, {"state": "absent"})
 
+    def preflight(self, model, session_id, turn_id):
+        return None
+
     def submit(self, model, session_id, turn_id):
         self.submissions.append((model, session_id, turn_id))
         self.sessions.setdefault(session_id, {})[turn_id] = {"state": "active"}
@@ -93,12 +96,53 @@ class QuotaTests(unittest.TestCase):
         self.assertEqual(self.coordinator.tick(uncertain), "uncertain")
         self.assertEqual(uncertain.submissions, [])
 
-    def test_absent_after_persisted_submit_intent_never_reposts(self):
+    def test_absent_after_persisted_submit_intent_resends_same_turn_id(self):
+        # Idempotent prompt POST by explicit id: absent + no admitted evidence resends
+        # the SAME turn_id, never a new one.
         self.coordinator.report_failure(self.model, "project:one", "idle-1")
         self.assertEqual(self.coordinator.tick(self.adapter), "submitted")
-        self.adapter.sessions.clear()  # POST may have been lost; lookup is ambiguous.
-        self.assertEqual(self.coordinator.tick(self.adapter), "uncertain")
-        self.assertEqual(len(self.adapter.submissions), 1)
+        first = self.adapter.submissions[-1]
+        self.adapter.sessions.clear()  # POST may have been lost; reconcile sees absent.
+        self.now[0] += 60
+        self.assertEqual(self.coordinator.tick(self.adapter), "submitted")
+        self.assertEqual(self.adapter.submissions[-1], first)
+
+    def test_submit_that_raised_once_resubmits_same_turn_after_pacing(self):
+        class FlakySubmit(Adapter):
+            failures = 1
+            def submit(inner, model, session, turn):
+                if inner.failures:
+                    inner.failures -= 1
+                    raise OSError("transport lost before POST")
+                super().submit(model, session, turn)
+        flaky = FlakySubmit()
+        self.coordinator.report_failure(self.model, "project:one", "idle-1")
+        self.assertEqual(self.coordinator.tick(flaky), "uncertain")
+        first_turn = self.store.read(self.path)["probe"]["turn_id"]
+        self.assertEqual(self.coordinator.tick(flaky), "retry-wait")
+        self.now[0] += 60
+        self.assertEqual(self.coordinator.tick(flaky), "submitted")
+        self.assertEqual(flaky.submissions[-1][2], first_turn)
+        self.assertEqual(len(flaky.submissions), 1)
+
+    def test_absent_while_inbox_shows_turn_does_not_resubmit(self):
+        self.coordinator.report_failure(self.model, "project:one", "idle-1")
+        self.assertEqual(self.coordinator.tick(self.adapter), "submitted")
+        sub = self.adapter.submissions[-1]
+        class InboxHasTurn(Adapter):
+            def reconcile(inner, model, session, turn):
+                return {"state": "uncertain"}
+        self.now[0] += 60
+        self.assertEqual(self.coordinator.tick(InboxHasTurn()), "uncertain")
+        self.assertEqual(self.adapter.submissions, [sub])
+
+    def test_vanished_session_uses_existing_missing_handling(self):
+        self.coordinator.report_failure(self.model, "project:one", "idle-1")
+        self.assertEqual(self.coordinator.tick(self.adapter), "submitted")
+        class Vanished(Adapter):
+            def reconcile(inner, model, session, turn):
+                return {"state": "missing"}
+        self.assertEqual(self.coordinator.tick(Vanished()), "recreated")
 
     def test_first_native_missing_ensures_the_persisted_session_id(self):
         class NativeNotFound(Adapter):
@@ -147,6 +191,7 @@ class QuotaTests(unittest.TestCase):
         def allowed():
             return gate.allowed
         # First check allows; ensure flips drain; second check prevents POST.
+        self.now[0] += 60  # the earlier failed ensure paced the retry by 60 s
         self.assertEqual(self.coordinator.tick(gate, allow_mutation=allowed), "draining")
         self.assertFalse(self.store.read(self.path)["probe"].get("submit_intent", False))
         self.assertEqual(gate.submissions, [])

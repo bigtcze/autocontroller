@@ -123,6 +123,9 @@ class RealWrapperNativeQuotaTests(RealWrapperBase):
         def ensure_session(self, model, session_id):
             self.ensure_calls.append((model, session_id))
 
+        def preflight(self, model, session_id, turn_id):
+            return None
+
         def submit(self, model, session_id, turn_id):
             self.submits.append((model, session_id, turn_id))
 

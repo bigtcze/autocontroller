@@ -2352,6 +2352,58 @@ class DevelopmentFirstScheduling(CoordinatorHarness):
         self.assertEqual(len(self._release_decisions()), 1, 'polls and restart make no further decision call')
 
 
+class DecisionQuotaEvidence(DecisionCallIsToolless):
+    """Release-decision quota path: typed evidence only, fail closed otherwise."""
+
+    def _quota_run(self):
+        with self.assertRaises(ctl.ControllerError) as raised:
+            self._run('quota')
+        return raised.exception
+
+    def _state(self) -> dict:
+        path = self.state / ctl.SHARED_QUOTA_FILE
+        return json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
+
+    def test_typed_quota_evidence_records_model_and_release_source(self):
+        with mock.patch.object(ctl.ProjectWorker, '_decision_native_quota',
+                               return_value=('acme', 'model-x', 'ses_1/msg_1/provider.rate-limit')):
+            self._quota_run()
+        state = self._state()
+        source = f'release-decision:{self.cfg["name"]}'
+        self.assertIn(source, state.get('sources', {}))
+        self.assertEqual(state['sources'][source]['reports'][0]['model'], ['acme', 'model-x'])
+        self.assertTrue(self.worker.quota_blocked())
+
+    def test_prose_containing_429_does_not_trip_quota(self):
+        # Prose only, no typed error record: the path must not treat it as quota.
+        self.assertFalse(ctl.ProjectWorker._decision_quota_error(
+            [{'type': 'text', 'part': {'type': 'text', 'text': 'HTTP 429 rate limit'}}]))
+        self.assertFalse(self.worker.quota_blocked())
+
+    def test_non_quota_error_type_does_not_trip_quota(self):
+        records = [{'type': 'error', 'sessionID': 'ses_1', 'error': {'type': 'provider.auth'}}]
+        self.assertIsNone(ctl.ProjectWorker._decision_quota_error(records))
+
+    def test_session_directory_mismatch_is_unresolved_with_no_model(self):
+        # Native session location differs from the scratch directory: verification returns None.
+        # A well-formed archived turn, so only the directory check can reject it.
+        messages = [{'id': 'msg_idle', 'type': 'idle', 'outcome': 'failed', 'error': {'type': 'provider.rate-limit'}},
+                    {'id': 'msg_assistant', 'type': 'assistant', 'model': {'providerID': 'acme', 'id': 'model-x'}}]
+        def api(scratch, path):
+            if path.endswith('/message'):
+                return {'data': messages}
+            return {'data': {'id': 'ses_1', 'location': {'directory': '/nonexistent/other'}}}
+        with mock.patch.object(ctl.ProjectWorker, '_decision_api', side_effect=api):
+            self.assertIsNone(self.worker._decision_native_quota(
+                self.tmp / 'scratch', 'ses_1', 'provider.rate-limit', None))
+        with mock.patch.object(ctl.ProjectWorker, '_decision_native_quota', return_value=None):
+            self._quota_run()
+        state = self._state()
+        self.assertFalse(state.get('models'), 'no model is inferred on a directory mismatch')
+        self.assertIn(f'release-decision:{self.cfg["name"]}', state.get('unresolved', {}))
+        self.assertTrue(self.worker.quota_blocked())
+
+
 class DecisionAgentMode(unittest.TestCase):
     """The decision agent is run with `opencode run --agent`, so it must be a primary agent, hidden from pickers."""
 

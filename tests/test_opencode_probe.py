@@ -226,6 +226,40 @@ class ProbeAdapterTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.ensure()
 
+    def _omo_slim_global(self):
+        # Example OMO Slim global overlay: inherited plugin, agents, MCP, policies and permissions.
+        return {'type': 'document', 'path': '/home/example/.config/opencode/opencode.json', 'info': {
+            'plugins': ['oh-my-opencode-slim'],
+            'agents': {'orchestrator': {'model': 'openai/model-y'}, 'builder': {'steps': 20}},
+            'mcp': {'context7': {'type': 'remote', 'url': 'https://example.invalid/mcp'}},
+            'policies': [{'id': 'example-policy'}],
+            'permissions': [{'action': 'read', 'resource': '*', 'effect': 'allow'}],
+            'instructions': ['example instructions'],
+        }}
+
+    def test_omo_slim_global_overlay_proceeds_when_effective_runtime_is_isolated(self):
+        # The probe's own config removes inherited plugins; the effective runtime
+        # (not the outer file) decides isolation. Example data only.
+        self.config_overlays = [self._omo_slim_global()]
+        self.ensure()
+        self.assertIsNotNone(self.session)
+        self.assertEqual(self.reconcile()['state'], 'absent')
+
+    def test_omo_slim_global_overlay_is_refused_when_effective_runtime_is_not_isolated(self):
+        self.config_overlays = [self._omo_slim_global()]
+        self.plugin_override = {'id': 'oh-my-opencode-slim', 'source': {'type': 'package'},
+                                'state': {'status': 'active'}}
+        with self.assertRaises(RuntimeError):
+            self.ensure()
+        self.assertIsNotNone(self.adapter.diagnostic)
+        self.assertNotIn('oh-my-opencode-slim', self.adapter.diagnostic)
+
+    def test_non_overridable_console_instructions_are_still_refused(self):
+        self.config_overlays = [{'type': 'document', 'path': '/home/example/.config/opencode/opencode.json',
+                                 'info': {'console': {'instructions': ['x']}}}]
+        with self.assertRaises(RuntimeError):
+            self.ensure()
+
     def test_existing_durable_turn_cannot_be_submitted_again(self):
         self.finish()
         with self.assertRaises(RuntimeError):

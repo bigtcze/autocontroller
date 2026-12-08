@@ -37,6 +37,9 @@ class FakeAdapter:
     def ensure_session(self, model, session_id):
         self.calls.append(('ensure', model))
 
+    def preflight(self, model, session_id, turn_id):
+        self.calls.append(('preflight', model))
+
     def submit(self, model, session_id, turn_id):
         self.calls.append(('submit', model))
         self.submissions.append((model, session_id, turn_id))

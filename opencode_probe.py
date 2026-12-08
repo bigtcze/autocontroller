@@ -5,6 +5,7 @@ rather than connecting to a provider or to an inferred service URL.
 """
 from __future__ import annotations
 
+import functools
 import json
 import os
 import stat
@@ -24,6 +25,24 @@ PROBE_METADATA_KEY = "autocontroller_probe"
 DENY_ALL = [{"action": "*", "resource": "*", "effect": "deny"}]
 
 
+def _recorded(method):
+    """Keep a sanitized reason for the latest failed adapter operation.
+
+    Messages are fixed strings from this module (never raw OpenCode output), so the
+    controller can log one line per state transition without leaking config.
+    """
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        try:
+            result = method(self, *args, **kwargs)
+        except Exception as exc:
+            self.diagnostic = str(exc)[:200] if isinstance(exc, RuntimeError) else type(exc).__name__
+            raise
+        self.diagnostic = None
+        return result
+    return wrapper
+
+
 class ProbeAdapter:
     """Reconcile, create and submit to one neutral, controller-owned session."""
 
@@ -32,6 +51,7 @@ class ProbeAdapter:
         self.state_home = Path(state_home)
         self.project_roots = [Path(p).resolve() for p in project_roots]
         self.location = self.state_home / "quota-probe"
+        self.diagnostic: str | None = None
 
     def _request(self, method: str, path: str, body: dict[str, Any] | None = None):
         remaining = getattr(self, "_deadline", time.monotonic() + 3) - time.monotonic()
@@ -145,27 +165,23 @@ class ProbeAdapter:
                 info = entry.get("info")
                 if not isinstance(info, dict):
                     raise RuntimeError("Malformed OpenCode configuration")
-                # Global/managed overlays may provide tools, instructions, MCP,
-                # memory or policies. Require the exact probe overrides below.
-                for key in ("instructions", "references", "mcp", "skills", "commands", "policies"):
-                    if info.get(key):
-                        raise RuntimeError("Ambient OpenCode configuration is not isolated")
+                # OpenCode merges outer files and applies the probe's own config last.
+                # Keys the probe config overrides (plugins, agents, mcp, permissions,
+                # policies, instructions, ...) are judged by the effective runtime
+                # inventory in _verify_runtime_isolation, not per outer file. Only keys
+                # the probe cannot override stay rejected here, each justified below.
+                # Instructions/references/skills/commands are overridden by the probe
+                # config too, so they are left to the runtime check as well.
+                agents = info.get("agents", {})
+                if agents is not None and not isinstance(agents, dict):
+                    raise RuntimeError("Cannot verify OpenCode agents")
+                # A console instruction block is applied by the provider integration,
+                # which the probe config cannot disable per location.
                 if isinstance(info.get("console"), dict) and info["console"].get("instructions"):
                     raise RuntimeError("Provider console instructions cannot be isolated")
-                agents = info.get("agents", {})
-                if agents and not isinstance(agents, dict):
-                    raise RuntimeError("Cannot verify OpenCode agents")
-                if isinstance(agents, dict) and any(
-                    name != PROBE_AGENT and value for name, value in agents.items()
-                ):
-                    raise RuntimeError("Additional OpenCode agents cannot be excluded")
-                if info.get("permissions") and info.get("permissions") != DENY_ALL:
-                    raise RuntimeError("OpenCode permissions cannot be verified")
-                plugins = info.get("plugins", [])
-                if plugins and (not isinstance(plugins, list) or "-*" not in plugins):
-                    raise RuntimeError("OpenCode plugins cannot be excluded")
-                if isinstance(agents, dict) and PROBE_AGENT in agents:
-                    raise RuntimeError("Ambient configuration overrides the probe agent")
+                plugins = info.get("plugins")
+                if plugins is not None and not isinstance(plugins, list):
+                    raise RuntimeError("Cannot verify OpenCode plugins")
         if not found_config:
             raise RuntimeError("OpenCode did not load the probe configuration")
 
@@ -366,6 +382,7 @@ class ProbeAdapter:
             raise RuntimeError("Probe durable log request failed")
         return self._synced_events(result.stdout, session_id)
 
+    @_recorded
     def reconcile(self, model: tuple[str, str], session_id: str, turn_id: str) -> dict[str, Any]:
         self._deadline = time.monotonic() + 10
         self._model_ref(model)
@@ -440,6 +457,7 @@ class ProbeAdapter:
         return {"state": state, "outcome": outcome, "response_model": response_model,
                 "response_provider": response_provider, "response_turn_id": response_turn_id}
 
+    @_recorded
     def ensure_session(self, model: tuple[str, str], session_id: str) -> None:
         self._deadline = time.monotonic() + 15
         self._config_preflight(model)
@@ -455,7 +473,13 @@ class ProbeAdapter:
             raise RuntimeError("Malformed probe session creation response")
         self._verify_session(existing, session_id)
 
-    def submit(self, model: tuple[str, str], session_id: str, turn_id: str) -> None:
+    @_recorded
+    def preflight(self, model: tuple[str, str], session_id: str, turn_id: str) -> None:
+        """Every read and model switch that precedes the prompt POST.
+
+        Runs before the controller persists a submit intent. Failure here means no
+        prompt was sent, so the caller may safely retry the same turn later.
+        """
         if self.reconcile(model, session_id, turn_id)["state"] != "absent":
             raise RuntimeError("Probe turn may already exist; refusing submission")
         path = f"/api/session/{urllib.parse.quote(session_id, safe='')}"
@@ -465,6 +489,13 @@ class ProbeAdapter:
         self._verify_session(session, session_id)
         if not self._model_matches(session.get("model"), model):
             raise RuntimeError("Probe model switch not verified")
+
+    @_recorded
+    def submit(self, model: tuple[str, str], session_id: str, turn_id: str) -> None:
+        # Re-verify without a fresh model switch; the POST itself is idempotent by turn_id.
+        if self.reconcile(model, session_id, turn_id)["state"] != "absent":
+            raise RuntimeError("Probe turn may already exist; refusing submission")
+        path = f"/api/session/{urllib.parse.quote(session_id, safe='')}"
         body = {"id": turn_id, "text": PROBE_TEXT, "delivery": "queue", "resume": True}
         response = self._api("POST", f"{path}/prompt", body)
         item = response.get("data") if isinstance(response, dict) else None

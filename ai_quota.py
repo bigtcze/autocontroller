@@ -494,22 +494,22 @@ class QuotaCoordinator:
                 return "technical-wait"
             return "terminal-uncertain"
 
-        # An absent state with a durable POST intent is ambiguous after restart or
-        # a lost API response. Never replay that POST without adapter proof.
-        if status == "absent" and submit_intent:
-            return "uncertain"
-        # absent means no current execution exists for this persisted turn; submit
-        # only after the short post-quota delay and only while mutations are allowed.
+        # absent means reconcile found no inbox, message or execution evidence for
+        # this exact turn. A persisted submit intent therefore does not block the
+        # retry: the same turn_id is resent, because the prompt POST is idempotent
+        # for an explicit message id. A new turn_id is never minted here.
         if due_at > self.clock():
             return "retry-wait"
         if not allow_mutation():
             return "draining"
         try:
+            # Session lookup/creation (read-or-create) precedes any intent.
+            adapter.ensure_session(model, session_id)
             if not allow_mutation():
                 return "draining"
-            # Session lookup/creation is separate from the prompt POST. If it
-            # fails, no submit intent is left behind and a later tick may retry.
-            adapter.ensure_session(model, session_id)
+            # Every read and model switch before the POST happens before intent is
+            # persisted. If one fails, no prompt was sent and no intent is saved.
+            adapter.preflight(model, session_id, turn_id)
             if not allow_mutation():
                 return "draining"
             # Persist the deterministic pending identity immediately before POST.
@@ -523,5 +523,15 @@ class QuotaCoordinator:
                 self._write(state)
             adapter.submit(model, session_id, turn_id)
         except Exception:
+            # Keep the bounded 60 s pacing before the next attempt, with the same identities.
+            self._pace_retry(session_id, turn_id)
             return "uncertain"
         return "submitted"
+
+    def _pace_retry(self, session_id: str, turn_id: str) -> None:
+        with self.lock, _file_lock(self.path):
+            state = self._read()
+            current = state.get("probe")
+            if current and current.get("session_id") == session_id and current.get("turn_id") == turn_id:
+                current["due_at"] = self.clock() + self.RETRY_SECONDS
+                self._write(state)

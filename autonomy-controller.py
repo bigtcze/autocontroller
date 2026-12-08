@@ -4090,7 +4090,9 @@ def main():
                     # The gate is independently fail-closed in every admission path.
                     quota_status="state unavailable"
                 if quota_status!=previous_quota_status:
-                    LOG.info("shared OpenCode quota: %s",quota_status)
+                    # One line per transition; the adapter diagnostic is a fixed, sanitized reason.
+                    reason=getattr(probe_adapter,"diagnostic",None)
+                    LOG.info("shared OpenCode quota: %s%s",quota_status,f" ({reason})" if reason else "")
                     previous_quota_status=quota_status
             if any(not t.is_alive() for t in threads):
                 raise ControllerError("A worker exited unexpectedly")
