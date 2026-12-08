@@ -18,6 +18,7 @@ m = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(m)
 
 from opencode_probe import ProbeAdapter  # noqa: E402
+from ai_quota import paid_admission  # noqa: E402
 
 MODEL = ('acme', 'model-x')
 LEGACY = {'until': 1, 'recorded_at': 10, 'failures': 2}
@@ -80,6 +81,49 @@ class LegacyQuotaMigrationTests(unittest.TestCase):
         self.assertFalse(state.get('legacy_blocked'), 'evidence attributes the legacy block')
         self.assertEqual(w.quota.models(), [MODEL], 'and makes that model the only pending probe')
         self.assertTrue(w.quota_blocked(), 'admission stays closed until the probe succeeds')
+
+    def test_large_unresolved_owned_tree_snapshot_repeats_across_worker_restarts_with_one_probe(self):
+        rows = [{'session_id': f'ses_child_{i}', 'turn_id': f'msg_{i}',
+                 'provider_id': None, 'model_id': None,
+                 'error_type': 'provider.rate-limit', 'unresolved': True}
+                for i in range(40)]
+        class CompletingAdapter(FakeAdapter):
+            def __init__(self):
+                super().__init__()
+                self.completed = set()
+
+            def reconcile(self, model, session_id, turn_id):
+                if (session_id, turn_id) in self.completed:
+                    return {'state': 'terminal', 'outcome': 'succeeded',
+                            'response_provider': model[0], 'response_model': model[1],
+                            'response_turn_id': turn_id}
+                return {'state': 'absent'}
+
+            def submit(self, model, session_id, turn_id):
+                super().submit(model, session_id, turn_id)
+                self.completed.add((session_id, turn_id))
+
+        adapter = CompletingAdapter()
+        for poll in range(6):
+            # Reconstruct the worker/coordinator each poll against the same durable state.
+            w = self.worker(resolver=lambda: MODEL)
+            observed_rows = rows if poll % 2 == 0 else list(reversed(rows))
+            observation = {'state': 'unresolved', 'text': '', 'evidence': observed_rows}
+            with patch.object(m, 'command', return_value=json.dumps(observation)):
+                w.observe_pending()
+            w.quota.tick(adapter)
+            if poll == 0:
+                self.assertEqual(len(adapter.submissions), 1)
+                self.assertTrue(w.quota_blocked())
+                with paid_admission(self.path) as allowed:
+                    self.assertFalse(allowed)
+        self.assertEqual(len(adapter.submissions), 1)
+        state = m.json_read(self.path)
+        self.assertEqual(state['unresolved_seen']['project:app'], [sorted(
+            f'ses_child_{i}/msg_{i}' for i in range(40))])
+        self.assertFalse(w.quota_blocked())
+        with paid_admission(self.path) as allowed:
+            self.assertTrue(allowed)
 
     def test_legacy_block_with_resolver_model_probes_that_model_then_clears_on_success(self):
         adapter = FakeAdapter()

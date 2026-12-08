@@ -445,59 +445,6 @@ class QuotaTests(unittest.TestCase):
         self.assertFalse(self.coordinator.report_unresolved("project:alpha", "ses_root/msg_idle"))
         self.assertEqual(self.store.read(self.path), state_before, "a re-report changes no state")
 
-    def _poll_until_settled(self, coord, polls, report):
-        for _ in range(polls):
-            report()
-            coord.tick(self.adapter)
-            if self.adapter.submissions:
-                sub = self.adapter.submissions[-1]
-                if self.adapter.sessions[sub[1]][sub[2]]["state"] == "active":
-                    self.adapter.finish(sub, "succeeded", response_provider=self.model[0],
-                                        response_model=self.model[1], response_turn_id=sub[2])
-
-    def test_two_unresolved_identities_from_one_source_start_exactly_one_probe(self):
-        resolver_coord = QuotaCoordinator(self.path, self.lock, self.store.read, self.store.write,
-                                          clock=lambda: self.now[0], session_id_factory=self.session_id,
-                                          turn_id_factory=self.turn_id, legacy_model_resolver=lambda: self.model)
-
-        def report():
-            self.coordinator.report_unresolved("project:alpha", "ses_root/msg_1")
-            self.coordinator.report_unresolved("project:alpha", "ses_child/msg_2")
-
-        self._poll_until_settled(resolver_coord, 10, report)
-        self.assertEqual(len(self.adapter.submissions), 1,
-                         "two unresolved identities from one source must not restart probes on re-report")
-        self.assertFalse(resolver_coord.blocked())
-        self.assertTrue(self._admission())
-        state_before = self.store.read(self.path)
-        self.assertFalse(self.coordinator.report_unresolved("project:alpha", "ses_root/msg_1"))
-        self.assertFalse(self.coordinator.report_unresolved("project:alpha", "ses_child/msg_2"))
-        self.assertEqual(self.store.read(self.path), state_before, "re-reports change no state")
-        self._poll_until_settled(resolver_coord, 3, report)
-        self.assertEqual(len(self.adapter.submissions), 1)
-
-    def test_unresolved_root_and_attributed_child_from_one_source_probe_only_as_needed(self):
-        resolver_coord = QuotaCoordinator(self.path, self.lock, self.store.read, self.store.write,
-                                          clock=lambda: self.now[0], session_id_factory=self.session_id,
-                                          turn_id_factory=self.turn_id, legacy_model_resolver=lambda: self.model)
-
-        polls = iter(range(100))
-
-        def report():
-            poll = next(polls)
-            self.coordinator.report_unresolved("project:alpha", "ses_root/msg_1")
-            # The child's owned failure appears on the second poll, after the root's probe.
-            self.coordinator.report_failures("project:alpha",
-                [{"model": self.model, "terminal_id": "ses_child/msg_2"}] if poll >= 1 else [],
-                resolves_legacy=True)
-
-        self._poll_until_settled(resolver_coord, 8, report)
-        # One probe attributes the unresolved root; one more covers the child's genuinely
-        # new owned failure on the same model. Repeated polls of both start nothing more.
-        self.assertEqual(len(self.adapter.submissions), 2)
-        self.assertFalse(resolver_coord.blocked())
-        self.assertTrue(self._admission())
-
     def test_drain_skips_probe_mutation(self):
         self.coordinator.report_failures("project:one", [{"model": self.model, "terminal_id": "idle-1"}])
         self.assertEqual(self.coordinator.tick(self.adapter, allow_mutation=lambda: False), "draining")

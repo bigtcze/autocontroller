@@ -1011,9 +1011,7 @@ class ProjectWorker:
         except (ValueError,TypeError,KeyError) as exc:
             raise ControllerError("Invalid OpenCode pending observation; checkpoint retained") from exc
         source=f"project:{self.name}"
-        changed=False
-        for identity in unresolved:
-            changed=self.quota.report_unresolved(source,identity) or changed
+        changed=self.quota.report_unresolved(source,unresolved)
         if reports:
             # Owned, structured evidence with a provider/model attributes a legacy
             # block to that model. The model's normal probe must still succeed.

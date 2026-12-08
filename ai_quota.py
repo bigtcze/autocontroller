@@ -108,16 +108,26 @@ def _validate_state(raw: Any, *, legacy_ok: bool = True) -> dict:
     if not isinstance(models, dict) or not isinstance(sources, dict):
         raise ValueError("invalid quota state shape")
     unresolved = raw.get("unresolved", {})
-    if not isinstance(unresolved, dict):
+    if (not isinstance(unresolved, dict) or
+            any(not isinstance(identities, list) or
+                any(not isinstance(identity, str) or not identity for identity in identities) or
+                identities != sorted(set(identities))
+                for identities in unresolved.values())):
         raise ValueError("invalid unresolved quota state")
-    if not isinstance(raw.get("unresolved_seen", {}), dict):
-        raise ValueError("invalid unresolved quota identity state")
+    unresolved_seen = raw.get("unresolved_seen", {})
+    if (not isinstance(unresolved_seen, dict) or
+            any(not isinstance(history, list) or
+                any(not isinstance(snapshot, list) or
+                    any(not isinstance(identity, str) or not identity for identity in snapshot) or
+                    snapshot != sorted(set(snapshot))
+                    for snapshot in history)
+                for history in unresolved_seen.values())):
+        raise ValueError("invalid unresolved quota snapshot history")
     for key, record in models.items():
         _parse_model(key)
         if (not isinstance(record, dict) or
                 type(record.get("generation")) is not int or
-                type(record.get("cleared")) is not int or
-                not isinstance(record.get("evidence", {}), dict)):
+                type(record.get("cleared")) is not int):
             raise ValueError("invalid model quota record")
     probe = raw.get("probe")
     if probe is not None and (not isinstance(probe, dict) or
@@ -253,10 +263,8 @@ class QuotaCoordinator:
             models = state.setdefault("models", {})
             for row in new_rows:
                 key = _model_key(tuple(row["model"]))
-                record = models.setdefault(key, {"generation": 0, "cleared": 0,
-                                                  "evidence": {}})
+                record = models.setdefault(key, {"generation": 0, "cleared": 0})
                 record["generation"] += 1
-                record.setdefault("evidence", {})[source_id] = row["terminal_id"]
             # New owned evidence made the model's probe pending; only then may it
             # attribute the legacy block. The normal probe still has to succeed.
             if resolves_legacy and new_rows:
@@ -264,27 +272,37 @@ class QuotaCoordinator:
             self._write(state)
             return bool(new_rows)
 
-    def report_unresolved(self, source_id: str, terminal_id: str) -> bool:
-        """Record owned terminal evidence whose model identity is unavailable.
+    def report_unresolved(self, source_id: str, identities) -> bool:
+        """Record a canonical source snapshot of model-less terminal identities.
 
-        This remains a fail-closed unresolved block, represented in the same
-        shared state rather than a second scheduler or quota namespace.
+        A string remains accepted for singleton callers such as release decisions.
+        Project callers pass the complete observation batch atomically.
         """
-        if not source_id or not terminal_id:
-            raise ValueError("source_id and terminal_id are required")
+        if not isinstance(source_id, str) or not source_id:
+            raise ValueError("source_id is required")
+        if isinstance(identities, str):
+            identities = [identities]
+        if not isinstance(identities, (list, tuple, set, frozenset)):
+            raise ValueError("unresolved identities must be a collection")
+        values = list(identities)
+        if any(not isinstance(identity, str) or not identity for identity in values):
+            raise ValueError("unresolved identities must be non-empty strings")
+        snapshot = sorted(set(values))
+        if not snapshot:
+            return False
         with self.lock, _file_lock(self.path):
             state = self._read()
-            # Every identity ever reported for this source (pending or attributed) is
-            # remembered, so a re-report of any of them, including one that was
-            # overwritten by a later identity from the same source, is not new.
-            seen = state.setdefault("unresolved_seen", {}).setdefault(source_id, [])
-            if terminal_id in seen:
+            history = state.setdefault("unresolved_seen", {}).setdefault(source_id, [])
+            if snapshot in history:
                 return False
-            seen.append(terminal_id)
-            del seen[:-32]
+            previous = set().union(*(set(prior) for prior in history)) if history else set()
+            additions = set(snapshot) - previous
+            if not additions:
+                return False
+            history.append(snapshot)
+            del history[:-32]
             unresolved = state.setdefault("unresolved", {})
-            # Only the one pending slot per source is kept; the seen list is what stops repeats.
-            unresolved[source_id] = terminal_id
+            unresolved[source_id] = sorted(set(unresolved.get(source_id, [])) | additions)
             self._write(state)
             return True
 
@@ -332,14 +350,11 @@ class QuotaCoordinator:
                     state = self._read()
                     if state.get("legacy_blocked") or state.get("unresolved"):
                         record = state.setdefault("models", {}).setdefault(
-                            key, {"generation": 0, "cleared": 0, "evidence": {}})
+                            key, {"generation": 0, "cleared": 0})
                         unresolved = state.get("unresolved") or {}
                         if unresolved:
-                            # Attribute the unresolved evidence as this model's latest
-                            # evidence. Always bump the generation, even when a probe is
-                            # already pending, so an in-flight probe cannot clear it.
-                            for source_id, terminal_id in unresolved.items():
-                                record.setdefault("evidence", {})[source_id] = terminal_id
+                            # The whole batch becomes one pending model generation.
+                            # Repeated snapshot rows were removed by the caller/coordinator.
                             record["generation"] += 1
                         elif record["generation"] == record["cleared"]:
                             record["generation"] += 1
@@ -367,7 +382,6 @@ class QuotaCoordinator:
                     return "blocked" if state.get("legacy_blocked") or state.get("unresolved") else "clear"
                 key, record = pending[0]
                 probe = {"model": json.loads(key), "generation": int(record["generation"]),
-                         "evidence": dict(record.get("evidence", {})),
                          "session_id": self.session_id_factory(),
                          "turn_id": self.turn_id_factory(), "due_at": 0.0,
                          "phase": "observe", "submit_intent": False}
@@ -378,7 +392,6 @@ class QuotaCoordinator:
                 key, record = pending[0]
                 probe["model"] = json.loads(key)
                 probe["generation"] = int(record["generation"])
-                probe["evidence"] = dict(record.get("evidence", {}))
                 probe["turn_id"] = self.turn_id_factory()
                 probe["phase"] = "observe"
                 probe["submit_intent"] = False
@@ -434,17 +447,15 @@ class QuotaCoordinator:
                     if not current or current.get("session_id") != session_id or current.get("turn_id") != turn_id:
                         return "stale"
                     record = state.get("models", {}).get(_model_key(model), {})
-                    current_evidence = current.get("evidence", {})
-                    current_is_latest = record.get("evidence", {}) == current_evidence
+                    current_is_latest = (record.get("generation", 0) == current.get("generation", 0))
                     if current_is_latest:
-                        record["cleared"] = int(record.get("generation", 0))
+                        record["cleared"] = int(current.get("generation", 0))
                     pending = [(key, item) for key, item in state.get("models", {}).items()
                                if int(item.get("generation", 0)) > int(item.get("cleared", 0))]
                     if pending:
                         next_key, next_record = pending[0]
                         current["model"] = json.loads(next_key)
                         current["generation"] = int(next_record["generation"])
-                        current["evidence"] = dict(next_record.get("evidence", {}))
                         current["turn_id"] = self.turn_id_factory()
                         current["due_at"] = 0.0
                         current["phase"] = "observe"
