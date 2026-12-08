@@ -6,6 +6,7 @@ rather than connecting to a provider or to an inferred service URL.
 from __future__ import annotations
 
 import functools
+import hashlib
 import json
 import os
 import stat
@@ -46,10 +47,15 @@ def _recorded(method):
 class ProbeAdapter:
     """Reconcile, create and submit to one neutral, controller-owned session."""
 
-    def __init__(self, opencode: str, state_home: Path, project_roots: list[Path]):
+    def __init__(self, opencode: str, state_home: Path, project_roots: list[Path],
+                 project_sources: dict[str, Path] | None = None, route_scope=None):
         self.opencode = str(opencode)
         self.state_home = Path(state_home)
         self.project_roots = [Path(p).resolve() for p in project_roots]
+        # ``project:<name>`` evidence slots mapped to their roots, and the coordinator's
+        # lookup of which slots hold evidence for a model (None means: compare every project).
+        self.project_sources = {k: Path(v).resolve() for k, v in (project_sources or {}).items()}
+        self.route_scope = route_scope
         self.location = self.state_home / "quota-probe"
         self.diagnostic: str | None = None
 
@@ -259,6 +265,48 @@ class ProbeAdapter:
             raise RuntimeError("Probe API response location mismatch")
         return response["data"]
 
+    @staticmethod
+    def _route_fingerprint(provider: Any, provider_id: str) -> dict[str, Any]:
+        """Non-secret identity of one provider route; overlay values are reduced to a digest.
+
+        Provider overlays (settings, headers, body) can carry credentials, so only a SHA-256
+        of their canonical JSON is kept in memory for comparison. Nothing is persisted or logged.
+        """
+        if not isinstance(provider, dict) or provider.get("id") != provider_id:
+            raise RuntimeError("Provider route identity cannot be verified")
+        overlays = {key: provider.get(key) for key in ("settings", "headers", "body")}
+        digest = hashlib.sha256(json.dumps(overlays, sort_keys=True, separators=(",", ":"),
+                                           default=str).encode("utf-8")).hexdigest()
+        return {"package": provider.get("package"), "integrationID": provider.get("integrationID"),
+                "overlays": digest}
+
+    def _verify_provider_route(self, model: tuple[str, str]) -> None:
+        """The probe's provider route must equal the route of each project that produced evidence.
+
+        Scope: the project slots the coordinator holds evidence for, for this model. When the scope
+        cannot be proven, every enabled project is compared. A difference or an unreadable answer
+        refuses the probe with a fixed reason. Release-decision evidence has no project scope: the
+        decision runs in its own scratch context, which this probe location already matches.
+        Residual limitation: credential rotation within the same connection is indistinguishable,
+        because no secret is compared and the provider route identity does not expose a connection ID.
+        """
+        provider_id = model[0]
+        path = f"/api/provider/{urllib.parse.quote(provider_id, safe='')}"
+        probe_route = self._route_fingerprint(self._location_data(path), provider_id)
+        scope = self.route_scope(model) if self.route_scope else None
+        if scope is None:
+            roots = self.project_roots
+        else:
+            roots = [self.project_sources[slot] for slot in scope if slot in self.project_sources]
+            if len(roots) != len(scope):
+                raise RuntimeError("Provider route scope is unavailable")
+        for root in roots:
+            target = str(root)
+            query = urllib.parse.urlencode({"location[directory]": target})
+            project_route = self._route_fingerprint(self._location_read(path, query, target), provider_id)
+            if project_route != probe_route:
+                raise RuntimeError("Provider route differs from a project location")
+
     def _verify_runtime_isolation(self, model: tuple[str, str]) -> None:
         plugins = self._rows(self._location_data("/api/plugin"))
         required = {"opencode.config.agent", "opencode.models.dev", "opencode.config.provider",
@@ -462,6 +510,7 @@ class ProbeAdapter:
         self._deadline = time.monotonic() + 15
         self._config_preflight(model)
         self._verify_runtime_isolation(model)
+        self._verify_provider_route(model)
         existing = self._session_optional(session_id)
         if existing is None:
             body = {"id": session_id, "title": PROBE_TITLE, "location": {"directory": str(self._location())},

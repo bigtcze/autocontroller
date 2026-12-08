@@ -225,7 +225,8 @@ class QuotaCoordinator:
                  *, clock: Callable[[], float] = time.time,
                  session_id_factory: Callable[[], str] | None = None,
                  turn_id_factory: Callable[[], str] | None = None,
-                 legacy_model_resolver: Callable[[], Model | None] | None = None):
+                 legacy_model_resolver: Callable[[], Model | None] | None = None,
+                 release_model_resolver: Callable[[], Model | None] | None = None):
         self.path = path
         self.lock = lock
         self.json_read = json_read
@@ -234,6 +235,9 @@ class QuotaCoordinator:
         self.session_id_factory = session_id_factory or (lambda: "ses_" + secrets.token_hex(16))
         self.turn_id_factory = turn_id_factory or (lambda: "msg_" + secrets.token_hex(16))
         self.legacy_model_resolver = legacy_model_resolver
+        # Release-decision identities are attributed only from the decision agent's own model,
+        # never from the paid orchestrator/project resolver above.
+        self.release_model_resolver = release_model_resolver
 
     def _read(self) -> dict:
         if not self.path.exists():
@@ -420,50 +424,107 @@ class QuotaCoordinator:
         except Exception:
             return None
 
-    def _resolve_legacy(self) -> dict:
-        """Attribute a legacy block to an explicit model; never clear it outright.
+    def _release_resolver_model(self) -> Model | None:
+        """Ask the release-context resolver; any failure or malformed identity means no model."""
+        if not self.release_model_resolver:
+            return None
+        try:
+            model = self.release_model_resolver()
+            if model is None:
+                return None
+            _model_key(model)
+            return (model[0], model[1])
+        except Exception:
+            return None
 
-        The resolved model becomes a pending probe generation. The block is lifted
-        only so that this model's single normal probe can run; admission stays
-        closed until that probe succeeds for the model.
+    def _resolve_legacy(self) -> dict:
+        """Attribute unresolved blocks to explicit models; never clear them outright.
+
+        Project and legacy sources use the paid resolver. ``release-decision:*`` sources
+        use only the release resolver, so the paid model can never clear a release block.
+        Each resolved model becomes a pending probe generation; admission stays closed
+        until that model's single normal probe succeeds.
         """
         with self.lock, _file_lock(self.path):
             state = self._read()
-            needs_resolution = bool(state.get("legacy_blocked") or state.get("unresolved"))
-        if needs_resolution:
-            model = self._resolver_model()
-            if model is not None:
-                key = _model_key(model)
-                with self.lock, _file_lock(self.path):
-                    state = self._read()
-                    if state.get("legacy_blocked") or state.get("unresolved"):
-                        record = state.setdefault("models", {}).setdefault(
-                            key, {"generation": 0, "cleared": 0})
-                        unresolved = state.get("unresolved") or {}
-                        if unresolved:
-                            for source_id, identities in unresolved.items():
-                                source = state.get("sources", {}).get(source_id, {})
-                                attempt = source.get("attempt") if isinstance(source, dict) else None
-                                rows = source.get("identities", {}) if isinstance(source, dict) else {}
-                                for identity in identities:
-                                    if rows.get(identity) is None:
-                                        rows[identity] = list(model)
-                                if isinstance(source, dict) and attempt is not None:
-                                    source["identities"] = rows
-                            record["generation"] += 1
-                            state["unresolved"] = {}
-                        elif record["generation"] == record["cleared"]:
-                            record["generation"] += 1
-                        state["legacy_blocked"] = False
-                        state.pop("legacy", None)
-                        state["unresolved"] = {}
-                        self._write(state)
+            unresolved = dict(state.get("unresolved") or {})
+            legacy_pending = bool(state.get("legacy_blocked"))
+        project_sources = {s: ids for s, ids in unresolved.items() if not s.startswith("release-decision:")}
+        release_sources = {s: ids for s, ids in unresolved.items() if s.startswith("release-decision:")}
+        for sources, resolve in (
+                (project_sources, self._resolver_model),
+                (release_sources, self._release_resolver_model)):
+            if not sources and not (legacy_pending and sources is project_sources):
+                continue
+            model = resolve()
+            if model is None:
+                continue
+            key = _model_key(model)
+            with self.lock, _file_lock(self.path):
+                state = self._read()
+                current = dict(state.get("unresolved") or {})
+                owned = {s: ids for s, ids in current.items() if s in sources}
+                if not owned and not (legacy_pending and sources is project_sources
+                                      and state.get("legacy_blocked")):
+                    continue
+                record = state.setdefault("models", {}).setdefault(key, {"generation": 0, "cleared": 0})
+                for source_id, identities in owned.items():
+                    source = state.get("sources", {}).get(source_id, {})
+                    attempt = source.get("attempt") if isinstance(source, dict) else None
+                    rows = source.get("identities", {}) if isinstance(source, dict) else {}
+                    for identity in identities:
+                        if rows.get(identity) is None:
+                            rows[identity] = list(model)
+                    if isinstance(source, dict) and attempt is not None:
+                        source["identities"] = rows
+                if owned or record["generation"] == record["cleared"]:
+                    record["generation"] += 1
+                state["unresolved"] = {s: ids for s, ids in current.items() if s not in sources}
+                if sources is project_sources and not any(
+                        not s.startswith("release-decision:") for s in state["unresolved"]):
+                    state["legacy_blocked"] = False
+                    state.pop("legacy", None)
+                self._write(state)
         with self.lock, _file_lock(self.path):
             return self._read()
 
     def _persist_probe(self, state: dict, probe: dict | None) -> None:
         state["probe"] = probe
         self._write(state)
+
+    def evidence_sources(self, model) -> list[str] | None:
+        """Source slots whose evidence is attributed to ``model`` (for the route check).
+
+        Returns the matching ``project:<name>`` slots; an empty list when only
+        release-decision slots match (they use no project route). Returns ``None``
+        when the scope cannot be proven (no matching slot, legacy evidence, or an
+        unrecognised slot), and the caller must then compare every enabled project.
+        """
+        _model_key(model)  # Validates an explicit, non-empty (provider, model) pair.
+        wanted = [model[0], model[1]]
+        with self.lock, _file_lock(self.path):
+            state = self._read()
+        if state.get("legacy_blocked"):
+            return None
+        projects: list[str] = []
+        release_matched = False
+        for source_id, source in (state.get("sources") or {}).items():
+            if not isinstance(source, dict):
+                continue
+            # Attributed terminal rows (report_failures) and per-identity rows (observations).
+            models = [row.get("model") for row in source.get("reports", []) if isinstance(row, dict)]
+            models += [row for row in source.get("identities", {}).values()]
+            if not any(model == wanted for model in models):
+                continue
+            if source_id.startswith("release-decision:"):
+                release_matched = True
+            elif source_id.startswith("project:"):
+                projects.append(source_id)
+            else:
+                return None
+        if not projects and not release_matched:
+            return None
+        return projects
 
     def tick(self, adapter, *, allow_mutation: Callable[[], bool] = lambda: True) -> str:
         """Perform one bounded step; return fixed non-sensitive status tokens only."""

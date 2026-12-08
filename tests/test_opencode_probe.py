@@ -36,6 +36,10 @@ class ProbeAdapterTests(unittest.TestCase):
         self.mcp = []
         self.error_session = SESSION_ID
         self.model = {'providerID': MODEL[0], 'id': MODEL[1]}
+        # Effective provider route per location directory; absent directories use the probe route.
+        self.probe_provider = {'id': 'openai', 'name': 'OpenAI', 'activation': 'auto', 'package': 'openai',
+                               'integrationID': 'openai', 'settings': {}, 'headers': {}, 'body': {}}
+        self.project_providers = {}
         p = patch('opencode_probe.subprocess.run', side_effect=self.cli)
         p.start()
         self.addCleanup(p.stop)
@@ -46,6 +50,12 @@ class ProbeAdapterTests(unittest.TestCase):
         method, url = argv[2:4]
         payload = json.loads(argv[5]) if len(argv) == 6 else None
         path = urlsplit(url).path
+        directory = parse_qs(urlsplit(url).query).get('location[directory]', [None])[0]
+        if path == '/api/provider/openai' and directory != self.location['directory']:
+            # A project location: its own effective route; no override means the same route as the probe.
+            provider = self.project_providers.get(directory, self.probe_provider)
+            response = {'location': {'directory': directory}, 'data': provider}
+            return subprocess.CompletedProcess(argv, 0, json.dumps(response), '')
         if path in {'/api/config', '/api/plugin', '/api/mcp', '/api/agent', '/api/model', '/api/provider/openai'}:
             self.assertEqual(parse_qs(urlsplit(url).query), {'location[directory]': [self.location['directory']]})
             config_path = self.adapter.location / 'opencode.json'
@@ -61,7 +71,7 @@ class ProbeAdapterTests(unittest.TestCase):
                 '/api/agent': [{'id': PROBE_AGENT, 'name': PROBE_AGENT, 'system': PROBE_SYSTEM, 'mode': 'primary',
                                 'steps': 1, 'permissions': [{'action': '*', 'resource': '*', 'effect': 'allow'}, *DENY_ALL]}],
                 '/api/model': [self.model],
-                '/api/provider/openai': {'id': 'openai', 'name': 'OpenAI', 'activation': 'auto', 'package': 'openai'},
+                '/api/provider/openai': self.probe_provider,
             }[path]
             response = result if path == '/api/config' else {'location': self.location, 'data': result}
         elif path == '/api/session/active':
@@ -265,6 +275,77 @@ class ProbeAdapterTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.adapter.submit(MODEL, SESSION_ID, TURN_ID)
         self.assertEqual(self.prompts, [])
+
+    def _project_route(self, name, **overrides):
+        """A project with its own effective route for the same provider ID (example data only).
+
+        The project is registered as an enabled project root, as production does.
+        """
+        directory = self.root / name
+        directory.mkdir(exist_ok=True)
+        self.project_providers[str(directory)] = {**self.probe_provider, **overrides}
+        self.adapter.project_roots = [*self.adapter.project_roots, directory.resolve()]
+        return str(directory)
+
+    def test_identical_project_route_is_not_refused(self):
+        self._project_route('alpha')
+        self.adapter.route_scope = None
+        self.ensure()
+        self.assertIsNotNone(self.session)
+        self.assertIsNone(self.adapter.diagnostic)
+
+    def test_project_base_url_override_with_same_provider_id_is_refused(self):
+        # Same provider/model ID, but the project routes it to another endpoint: never clear through it.
+        self._project_route('alpha', settings={'baseURL': 'https://example.invalid/v1'})
+        self.adapter.route_scope = None
+        with self.assertRaises(RuntimeError):
+            self.ensure()
+        self.assertEqual(self.adapter.diagnostic, 'Provider route differs from a project location')
+        self.assertIsNone(self.session, 'no probe session is created on a differing route')
+
+    def test_unreadable_project_route_is_refused(self):
+        alpha = self._project_route('alpha')
+        real = self.cli
+
+        def unreadable(argv, **kwargs):
+            url = argv[3]
+            if '/api/provider/openai' in url and parse_qs(urlsplit(url).query).get(
+                    'location[directory]') == [alpha]:
+                return subprocess.CompletedProcess(argv, 1, '', 'HTTP 503')
+            return real(argv, **kwargs)
+        with patch('opencode_probe.subprocess.run', side_effect=unreadable):
+            self.adapter.route_scope = None
+            with self.assertRaises(RuntimeError):
+                self.ensure()
+        self.assertEqual(self.adapter.diagnostic, 'OpenCode probe API request failed')
+        self.assertIsNone(self.session)
+
+    def test_unrelated_project_override_does_not_block_evidence_from_another_project(self):
+        # Evidence came only from project:beta; project:alpha overrides the same provider ID.
+        beta = self._project_route('beta')
+        self._project_route('alpha', settings={'baseURL': 'https://example.invalid/v1'})
+        self.adapter.project_sources = {'project:beta': Path(beta)}
+        self.adapter.route_scope = lambda model: ['project:beta']
+        self.ensure()
+        self.assertIsNotNone(self.session)
+        self.assertIsNone(self.adapter.diagnostic)
+
+    def test_evidence_project_override_is_refused_even_when_other_projects_match(self):
+        beta = self._project_route('beta', settings={'baseURL': 'https://example.invalid/v1'})
+        self._project_route('alpha')
+        self.adapter.project_sources = {'project:beta': Path(beta)}
+        self.adapter.route_scope = lambda model: ['project:beta']
+        with self.assertRaises(RuntimeError):
+            self.ensure()
+        self.assertEqual(self.adapter.diagnostic, 'Provider route differs from a project location')
+        self.assertIsNone(self.session)
+
+    def test_release_only_evidence_needs_no_project_comparison(self):
+        # Release-decision evidence has no project scope: the scratch context is the probe's own.
+        self._project_route('alpha', settings={'baseURL': 'https://example.invalid/v1'})
+        self.adapter.route_scope = lambda model: []
+        self.ensure()
+        self.assertIsNotNone(self.session)
 
 
 if __name__ == '__main__':

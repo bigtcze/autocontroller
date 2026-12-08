@@ -2382,6 +2382,47 @@ class DecisionQuotaEvidence(DecisionCallIsToolless):
         records = [{'type': 'error', 'sessionID': 'ses_1', 'error': {'type': 'provider.auth'}}]
         self.assertIsNone(ctl.ProjectWorker._decision_quota_error(records))
 
+    def _context_api(self, scratch_dir, agent_model, default_model, *, location=None):
+        """Scratch-context reads: the agent's explicit model, else the location default (no paid call)."""
+        def api(scratch, path):
+            where = {'directory': str(scratch_dir) if location is None else location}
+            if path.startswith('/api/agent/'):
+                return {'location': where, 'data': {'id': ctl.releases.DECISION_AGENT, 'model': agent_model}}
+            if path == '/api/model/default':
+                return {'location': where, 'data': default_model}
+            raise AssertionError(path)
+        return api
+
+    def test_context_read_yields_the_decision_model_B_and_never_model_A(self):
+        # Finding 3: no native proof and no configured --model. The scratch context resolves to B (the
+        # decision's own model); the development/paid model A is never reported for this release source.
+        scratch = self.tmp / 'scratch'
+        scratch.mkdir()
+        api = self._context_api(scratch, None, {'providerID': 'decision-provider', 'id': 'model-b'})
+        with mock.patch.object(ctl.ProjectWorker, '_decision_api', side_effect=api):
+            self.assertEqual(self.worker._decision_context_model(scratch), ('decision-provider', 'model-b'))
+
+    def test_context_read_in_a_foreign_location_is_refused(self):
+        scratch = self.tmp / 'scratch'
+        scratch.mkdir()
+        api = self._context_api(scratch, None, {'providerID': 'decision-provider', 'id': 'model-b'},
+                                location='/nonexistent/other')
+        with mock.patch.object(ctl.ProjectWorker, '_decision_api', side_effect=api):
+            self.assertIsNone(self.worker._decision_context_model(scratch))
+
+    def test_ambiguous_or_unreadable_context_model_is_unresolved(self):
+        scratch = self.tmp / 'scratch'
+        scratch.mkdir()
+        cases = [
+            self._context_api(scratch, None, {'providerID': 'decision-provider', 'id': 'model-b',
+                                              'modelID': 'other'}),
+            self._context_api(scratch, None, None),
+            lambda s, p: (_ for _ in ()).throw(RuntimeError('OpenCode native session evidence unavailable')),
+        ]
+        for api in cases:
+            with self.subTest(api=api), mock.patch.object(ctl.ProjectWorker, '_decision_api', side_effect=api):
+                self.assertIsNone(self.worker._decision_context_model(scratch))
+
     def test_session_directory_mismatch_is_unresolved_with_no_model(self):
         # Native session location differs from the scratch directory: verification returns None.
         # A well-formed archived turn, so only the directory check can reject it.

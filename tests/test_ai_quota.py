@@ -396,7 +396,7 @@ class QuotaTests(unittest.TestCase):
         self.assertFalse(self._admission())
 
     def test_unresolved_block_clears_only_through_resolver_model_probe(self):
-        self.coordinator.report_unresolved("release-decision:alpha", "ses_1", ["ses_1"])
+        self.coordinator.report_unresolved("project:alpha", "ses_1", ["ses_1"])
         self.assertFalse(self._admission())
         coord = QuotaCoordinator(self.path, self.lock, self.store.read, self.store.write,
                                  clock=lambda: self.now[0], session_id_factory=self.session_id,
@@ -410,6 +410,84 @@ class QuotaTests(unittest.TestCase):
         self.assertEqual(coord.tick(self.adapter), "cleared")
         self.assertFalse(coord.blocked())
         self.assertTrue(self._admission())
+
+    def test_release_decision_unresolved_is_never_attributed_to_the_development_model(self):
+        # Finding 3: the paid agent's model (self.model here) must not clear a release-decision
+        # identity whose decision model was never proven.
+        self.coordinator.report_unresolved("release-decision:alpha", "ses_1", ["ses_1"])
+        coord = QuotaCoordinator(self.path, self.lock, self.store.read, self.store.write,
+                                 clock=lambda: self.now[0], session_id_factory=self.session_id,
+                                 turn_id_factory=self.turn_id, legacy_model_resolver=lambda: self.model)
+        self.assertEqual(coord.tick(self.adapter), "blocked")
+        self.assertTrue(coord.blocked())
+        self.assertFalse(self._admission())
+        self.assertEqual(self.adapter.submissions, [], "no probe for the development model")
+        self.assertEqual(self.adapter.ensure_calls, [])
+
+    def test_release_resolver_model_B_is_probed_and_paid_model_A_never_is(self):
+        # Paid/development model A (self.model) must never be probed for a release identity;
+        # the release resolver's own decision model B is the only one that may clear it.
+        decision_model = ("decision-provider", "model-b")
+        self.coordinator.report_unresolved("release-decision:alpha", "ses_1", ["ses_1"])
+        coord = QuotaCoordinator(self.path, self.lock, self.store.read, self.store.write,
+                                 clock=lambda: self.now[0], session_id_factory=self.session_id,
+                                 turn_id_factory=self.turn_id, legacy_model_resolver=lambda: self.model,
+                                 release_model_resolver=lambda: decision_model)
+        self.assertEqual(coord.tick(self.adapter), "submitted")
+        self.assertEqual(self.adapter.submissions[-1][0], decision_model)
+        self.assertNotIn(self.model, [sub[0] for sub in self.adapter.submissions])
+        self.assertFalse(self._admission())
+        sub = self.adapter.submissions[-1]
+        self.adapter.finish(sub, "succeeded", response_provider=decision_model[0],
+                            response_model=decision_model[1], response_turn_id=sub[2])
+        self.assertEqual(coord.tick(self.adapter), "cleared")
+        self.assertTrue(self._admission())
+        self.assertEqual({sub[0] for sub in self.adapter.submissions}, {decision_model})
+
+    def test_release_resolver_none_keeps_release_block_and_never_probes_paid_model(self):
+        self.coordinator.report_unresolved("release-decision:alpha", "ses_1", ["ses_1"])
+        coord = QuotaCoordinator(self.path, self.lock, self.store.read, self.store.write,
+                                 clock=lambda: self.now[0], session_id_factory=self.session_id,
+                                 turn_id_factory=self.turn_id, legacy_model_resolver=lambda: self.model,
+                                 release_model_resolver=lambda: None)
+        self.assertEqual(coord.tick(self.adapter), "blocked")
+        self.assertTrue(coord.blocked())
+        self.assertFalse(self._admission())
+        self.assertEqual(self.adapter.submissions, [])
+
+    def test_evidence_sources_scopes_the_route_check_to_the_projects_holding_the_model(self):
+        other = ("other-provider", "model-z")
+        self.coordinator.report_failures("project:beta", [{"model": self.model, "terminal_id": "idle-b"}])
+        self.coordinator.report_failures("project:alpha", [{"model": other, "terminal_id": "idle-a"}])
+        self.assertEqual(self.coordinator.evidence_sources(self.model), ["project:beta"])
+        self.assertEqual(self.coordinator.evidence_sources(other), ["project:alpha"])
+
+    def test_evidence_sources_is_unscoped_when_the_model_has_no_proven_slot(self):
+        self.assertIsNone(self.coordinator.evidence_sources(self.model))
+
+    def test_release_only_evidence_has_an_empty_project_scope(self):
+        self.coordinator.report_failures("release-decision:alpha", [{"model": self.model, "terminal_id": "ses_1"}])
+        self.assertEqual(self.coordinator.evidence_sources(self.model), [])
+
+    def test_configured_release_decision_model_clears_its_unresolved_block_through_probe(self):
+        # Operator configured release_decision_model B: the unresolved release identity clears only
+        # through B's own probe, and the paid model A is still never probed.
+        configured = ("decision-provider", "model-b")
+        self.coordinator.report_unresolved("release-decision:alpha", "ses_1", ["ses_1"])
+        self.assertEqual(self.coordinator.tick(self.adapter), "blocked", "no configured model: no probe")
+        coord = QuotaCoordinator(self.path, self.lock, self.store.read, self.store.write,
+                                 clock=lambda: self.now[0], session_id_factory=self.session_id,
+                                 turn_id_factory=self.turn_id, legacy_model_resolver=lambda: self.model,
+                                 release_model_resolver=lambda: configured)
+        self.assertEqual(coord.tick(self.adapter), "submitted")
+        self.assertEqual({sub[0] for sub in self.adapter.submissions}, {configured})
+        self.assertFalse(self._admission())
+        sub = self.adapter.submissions[-1]
+        self.adapter.finish(sub, "succeeded", response_provider=configured[0],
+                            response_model=configured[1], response_turn_id=sub[2])
+        self.assertEqual(coord.tick(self.adapter), "cleared")
+        self.assertTrue(self._admission())
+        self.assertNotIn(self.model, [s[0] for s in self.adapter.submissions])
 
     def test_unresolved_block_without_resolver_model_stays_and_never_probes(self):
         self.coordinator.report_unresolved("release-decision:alpha", "ses_1", ["ses_1"])
@@ -425,7 +503,7 @@ class QuotaTests(unittest.TestCase):
         self.assertEqual(self.adapter.ensure_calls, [])
 
     def test_unresolved_report_during_in_flight_probe_is_not_cleared_by_its_success(self):
-        self.coordinator.report_unresolved("release-decision:alpha", "ses_A", ["ses_A"])
+        self.coordinator.report_unresolved("project:alpha", "ses_A", ["ses_A"])
         resolver_coord = QuotaCoordinator(self.path, self.lock, self.store.read, self.store.write,
                                           clock=lambda: self.now[0], session_id_factory=self.session_id,
                                           turn_id_factory=self.turn_id, legacy_model_resolver=lambda: self.model)
@@ -522,14 +600,16 @@ class QuotaTests(unittest.TestCase):
     def test_release_unresolved_is_per_attempt_and_bounded_without_fifo(self):
         resolver_coord = QuotaCoordinator(self.path, self.lock, self.store.read, self.store.write,
                                           clock=lambda: self.now[0], session_id_factory=self.session_id,
-                                          turn_id_factory=self.turn_id, legacy_model_resolver=lambda: self.model)
+                                          turn_id_factory=self.turn_id, legacy_model_resolver=lambda: self.model,
+                                          release_model_resolver=lambda: None)
         source = "release-decision:alpha"
         self.coordinator.report_unresolved(source, "ses_attempt_0", ["ses_attempt_0"])
         for _ in range(10):
             self.coordinator.report_unresolved(source, "ses_attempt_0", ["ses_attempt_0"])
             resolver_coord.tick(self.adapter)
-        # Repeated reports for one attempt start no re-probe and change no state.
-        self.assertEqual(len(self.adapter.submissions), 1)
+        # Repeated reports for one attempt start no re-probe and change no state; with no release
+        # model proven, the paid resolver's model is never probed for this release identity.
+        self.assertEqual(self.adapter.submissions, [])
         before = self.store.read(self.path)
         self.assertFalse(self.coordinator.report_unresolved(source, "ses_attempt_0", ["ses_attempt_0"]))
         self.assertEqual(self.store.read(self.path), before)
