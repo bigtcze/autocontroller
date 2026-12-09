@@ -15,7 +15,7 @@ Status: stable releases are published on GitHub (see the Releases page). Develop
 - **Controller** (`autonomy-controller.py`): one worker per repository, one
   active task per repository; checkpoint recovery; mandatory bootstrap gate;
   verified Renovate PRs first; OMO-driven backlog selection from Project
-  members only; persistent retry/quota backoff; objective-blocker parking without paid retries; exact-SHA PR and merged-commit
+  members only; persistent retry/quota backoff; agent obstacles retried as ordinary recovery (never terminal); exact-SHA PR and merged-commit
   CI verification; repair PRs; Project status sync.
 - **Safe wrapper** (`opencode-project-safe.py`): runs one OpenCode session per
   task, durable pending markers, crash/restart recovery of the owned session.

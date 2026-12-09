@@ -125,6 +125,7 @@ class OnboardingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             cfg={'name':'demo','repo':'org/demo','directory':'/tmp/demo','project_owner':'org','project_number':1,'bootstrap_issue':42,'standard_version':'1'}
             w=o.c.ProjectWorker(cfg,{'state_dir':tmp,'wrapper':'/tmp/wrapper','opencode':'/tmp/opencode'},threading.Event(),threading.Lock())
+            w.reconcile_legacy_workflow_issues=lambda: None  # one-time legacy reconciliation: see test_release_coordinator.py
             item={'number':42,'status':'Todo','url':'https://github.com/org/demo/issues/42','item_id':'1'}
             with patch.object(w,'checkout_neutral',return_value=True),patch.object(w,'ensure_unsafe_group_gone'),patch.object(w.project,'active_items',return_value=[item]),patch.object(o.c.GitHubProject,'item',new=project_board_lookup.item_from_active),patch.object(o.c,'issue_state',return_value='open'),patch.object(w,'_cycle') as cycle,patch.object(o.c,'renovate_prs') as renovate:
                 w.one_iteration();cycle.assert_called_once_with('issue',42,item['url'],item);renovate.assert_not_called()

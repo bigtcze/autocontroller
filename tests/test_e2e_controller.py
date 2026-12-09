@@ -23,6 +23,8 @@ SHA_RENOVATE = 'd1' * 20
 RENOVATE_HEAD = 'e1' * 20
 SHA_FIX = 'f2' * 20
 REPAIR_SHA = 'a3' * 20
+# Reads of the one-time legacy reconciliation on the first completed pass: `gh api user` and the release-blocker listing.
+LEGACY_RECONCILE_READS = 2
 
 
 def sha(seed: str) -> str:
@@ -866,8 +868,10 @@ class IdleReadCostTests(E2EBase):
             self.gh.add_merged_pr(R, days_ago=0.2, user=ew.eg.RENOVATE_USER, title='chore(deps): bump')
 
     def test_idle_released_project_first_pass_makes_eight_gh_calls(self):
+        # Eight steady-state reads, plus the two one-time legacy reconciliation reads (`gh api user` and the
+        # release-blocker listing) that run on the first completed pass only; see test_release_coordinator.py.
         self._released_project()
-        self.assertEqual(len(self._gh_calls_of_one_pass()), 8)
+        self.assertEqual(len(self._gh_calls_of_one_pass()), 8 + LEGACY_RECONCILE_READS)
 
     def test_idle_released_project_later_pass_makes_four_gh_calls(self):
         # The release list, tag ref and merged-PR search are reused inside RELEASE_RECHECK_SECONDS. What remains
@@ -879,7 +883,7 @@ class IdleReadCostTests(E2EBase):
     def test_release_decision_preflight_refusal_makes_nine_gh_calls(self):
         # Hermetic setup blocks opencode before a NO_RELEASE decision executes; count only preparation.
         self._released_project(renovate_pr=True)
-        self.assertEqual(len(self._gh_calls_of_one_pass()), 9)
+        self.assertEqual(len(self._gh_calls_of_one_pass()), 9 + LEGACY_RECONCILE_READS)
 
     def test_active_ci_verification_pass_makes_three_gh_calls(self):
         self.world.add_project('alpha', R, 1)
@@ -897,8 +901,13 @@ class IdleReadCostTests(E2EBase):
         self.assertEqual(len(self._gh_calls_of_one_pass()), 3)
 
     def test_idle_released_pass_on_a_2500_done_board_makes_exactly_five_gh_calls(self):
+        # Steady state: the one-time legacy reconciliation has already completed, so its reads are not part of the
+        # per-pass budget. Its own cost is tested through the real one_iteration path.
         self.world.add_project('alpha', R, 1, release={'enabled': True, 'required_assets': []})
         self.gh.add_done_issues(R, 'example-owner/1', 2500)
+        pdir = self.world.worker('alpha').pdir
+        pdir.mkdir(parents=True, exist_ok=True)
+        (pdir / 'legacy-workflow-issues-reconciled').write_text('{"reconciled": true}')
         calls = self._gh_calls_of_one_pass()
         self.assertEqual(len(calls), 5, [' '.join(c[1:4]) for c in calls])
         self.assertEqual(self.gh.mutations(), [])
@@ -1292,6 +1301,71 @@ class CrashRecoveryTests(E2EBase):
         self.assertIsNone(self.checkpoint())
         self.assertEqual(len(self.merges()), 1)
         self.assertEqual(len(self.sessions()), 1, 'restarts never start a second AI session')
+
+
+class QuotaBlockedReconcileTests(E2EBase):
+    """Shared AI quota is blocked. Checkpoints in ci/merge/postmerge still reconcile (no agent session);
+    a code checkpoint never starts a paid run. The block is the `quota_blocked` seam: a restart builds a new
+    worker, so the patch is class-wide for the duration of each `with` block."""
+
+    def _blocked(self):
+        return unittest.mock.patch.object(ew.ctl.ProjectWorker, 'quota_blocked', return_value=True)
+
+    def _ready_pr(self) -> int:
+        self.world.add_project('alpha', R, 1)
+        return self.gh.add_pr(R, title='Ready', body='', head_sha=SHA_FIX, head_ref='renovate/ready',
+                              user=ew.eg.RENOVATE_USER)
+
+    def test_blocked_ci_checkpoint_with_passed_check_merges_exact_sha_then_postmerge_completes_without_ai(self):
+        pr = self._ready_pr()
+        self.world.script('alpha', [self._reviewed('renovate verified', pr)])
+        self.step_until('ci')
+        self.gh.set_checks(R, pr, SHA_FIX, [{'name': 'required', 'bucket': 'pass'}])
+        sessions_before = len(self.sessions())
+        with self._blocked():
+            self.step_until('postmerge')  # ci -> merge -> postmerge while the quota is blocked
+            self.assertEqual(len(self.merges()), 1, 'the exact-SHA merge runs while the quota is blocked')
+            self.assertIn(SHA_FIX, self.merges()[0], 'the merge is pinned to the checked head SHA')
+            merge_sha = self.gh.pr(R, pr)['merge_commit_sha']
+            self.gh.set_run(R, merge_sha, 'completed', 'success')
+            self.restart().one_iteration()  # green main CI completes the task
+        self.assertIsNone(self.checkpoint(), 'green main CI completes the task')
+        self.assertEqual(len(self.merges()), 1)
+        self.assertEqual(len(self.sessions()), sessions_before, 'no paid call while the quota is blocked')
+
+    def test_blocked_ci_checkpoint_with_failed_check_returns_to_code_then_agent_runs_after_gate_clears(self):
+        pr = self._ready_pr()
+        self.world.script('alpha', [self._reviewed('renovate verified', pr)])
+        self.step_until('ci')
+        self.gh.set_checks(R, pr, SHA_FIX, [{'name': 'required', 'bucket': 'fail'}])
+        sessions_before = len(self.sessions())
+        with self._blocked():
+            self.restart().one_iteration()  # ci sees the failed required check
+            checkpoint = self.checkpoint()
+            self.assertEqual(checkpoint['phase'], 'code', 'a failed required check returns the task to code')
+            self.assertIn('Required PR CI failed', checkpoint.get('review_feedback', ''))
+            self.assertEqual(len(self.sessions()), sessions_before, 'no paid call while the quota is blocked')
+            self.restart().one_iteration()  # code under the block: no agent session
+            self.assertEqual(len(self.sessions()), sessions_before, 'code never starts a paid run while blocked')
+        # Gate clears: the retry backoff expires and the quota is free, so the agent runs with the feedback.
+        self.expire_retries('alpha')
+        self.world.script('alpha', [{'output': 'coding done'}])
+        self.drive('alpha', 1)
+        self.assertGreater(len(self.sessions()), sessions_before, 'the agent runs once the gate clears')
+        self.assertEqual(self.sessions()[-1]['phase'], 'code')
+
+    def test_blocked_code_checkpoint_makes_no_paid_call(self):
+        self.world.add_project('alpha', R, 1)
+        issue = self.gh.add_issue(R, title='Feature C', body='c', project='example-owner/1', status='Backlog')
+        self.world.script('alpha', [{'output': 'AUTOCONTROLLER_SELECT_ISSUE #%d' % issue}])
+        self.drive('alpha', 1)
+        self.assertEqual(self.checkpoint()['phase'], 'code')
+        sessions_before = len(self.sessions())
+        self.world.script('alpha', [{'output': 'coding done'}])
+        with self._blocked():
+            self.drive('alpha', 2)
+        self.assertEqual(len(self.sessions()), sessions_before, 'a code checkpoint never starts a paid run while blocked')
+        self.assertEqual(self.checkpoint()['phase'], 'code')
 
 
 class FakeChecksExitCodeTests(E2EBase):

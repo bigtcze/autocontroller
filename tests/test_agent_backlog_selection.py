@@ -32,7 +32,8 @@ class AgentBacklogSelection(unittest.TestCase):
                      'wrapper':'/tmp/guard','opencode':'/tmp/opencode'},
                      threading.Event(),threading.Lock())
         w=self.worker
-        for name in ('ensure_unsafe_group_gone','checkout_neutral'):
+        # The one-time legacy reconciliation has its own offline tests (test_release_coordinator.py).
+        for name in ('ensure_unsafe_group_gone','checkout_neutral','reconcile_legacy_workflow_issues'):
             mock=patch.object(w,name,return_value=True)
             mock.start(); self.addCleanup(mock.stop)
         mock=patch.object(w,'quota_blocked',return_value=False)
@@ -211,7 +212,8 @@ class OutsiderCommentWake(unittest.TestCase):
                     {'state_dir':temp.name,'poll_seconds':300,'wrapper':'/tmp/guard','opencode':'/tmp/opencode'},
                     threading.Event(),threading.Lock())
         w=self.worker
-        for name in ('ensure_unsafe_group_gone','checkout_neutral'):
+        # The one-time legacy reconciliation has its own offline tests (test_release_coordinator.py).
+        for name in ('ensure_unsafe_group_gone','checkout_neutral','reconcile_legacy_workflow_issues'):
             p=patch.object(w,name,return_value=True);p.start();self.addCleanup(p.stop)
         p=patch.object(w,'quota_blocked',return_value=False);p.start();self.addCleanup(p.stop)
         p=patch.object(m,'renovate_prs',return_value=[]);p.start();self.addCleanup(p.stop)

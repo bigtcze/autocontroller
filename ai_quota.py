@@ -208,6 +208,16 @@ def _pending(record: Any) -> bool:
             int(record.get("generation", 0)) > int(record.get("cleared", 0)))
 
 
+def validate_state(raw: Any, *, legacy_ok: bool = True) -> dict:
+    """Public read-side validation of a shared quota record (raises ValueError when malformed)."""
+    return _validate_state(raw, legacy_ok=legacy_ok)
+
+
+def is_blocked(state: dict) -> bool:
+    """Public form of the single gate rule for a validated quota record."""
+    return _blocked_state(state)
+
+
 def _blocked_state(state: dict) -> bool:
     """The single gate rule: any legacy block, unresolved or malformed identity, or pending generation.
 

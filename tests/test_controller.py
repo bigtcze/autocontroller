@@ -155,6 +155,8 @@ class WorkerTests(unittest.TestCase):
         self.w=m.ProjectWorker(cfg,global_cfg,threading.Event(),threading.Lock())
         self.checkout=patch.object(self.w,"checkout_neutral",return_value=True)
         self.checkout.start();self.addCleanup(self.checkout.stop)
+        # The one-time legacy reconciliation has its own offline tests (test_release_coordinator.py).
+        self.w.reconcile_legacy_workflow_issues=lambda: None
     def test_retry_persists_between_instances(self):
         with patch.object(m.time,"time",return_value=100):self.w.retry("issue:3","temporary",600)
         self.assertGreater(self.w.retry_map()["issue:3"]["until"],600)

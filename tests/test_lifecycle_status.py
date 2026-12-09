@@ -274,6 +274,79 @@ class StatusTest(unittest.TestCase):
         (pdir / 'cycle.pending').write_text('')
         self.assertIn('project demo-1234: phase ci (cycle.pending present)', self.lines())
 
+    def test_derived_execution_state_for_checkpoint_retry_and_disabled_projects(self):
+        now = 5_000.0
+        projects = self.target / 'state' / 'projects'
+        (projects / 'ver').mkdir(parents=True)
+        (projects / 'ver' / 'cycle.json').write_text(json.dumps({'phase': 'ci', 'kind': 'issue', 'number': 7}))
+        self.assertEqual(lc.project_state(projects / 'ver', now=now), 'VERIFYING')
+
+        (projects / 'pend').mkdir()
+        (projects / 'pend' / 'cycle.json').write_text(json.dumps({'phase': 'ci', 'kind': 'issue', 'number': 8}))
+        (projects / 'pend' / 'cycle.pending').write_text('')
+        self.assertEqual(lc.project_state(projects / 'pend', now=now), 'RUNNING')
+
+        # A future retry is WAITING with its bounded reason and next eligible time.
+        (projects / 'wait').mkdir()
+        (projects / 'wait' / 'cycle.json').write_text(json.dumps({'phase': 'code', 'kind': 'issue', 'number': 9}))
+        long_reason = 'x' * 500
+        (projects / 'wait' / 'retries.json').write_text(json.dumps(
+            {'issue:9': {'failures': 1, 'until': now + 600, 'reason': long_reason}}))
+        state = lc.project_state(projects / 'wait', now=now)
+        self.assertTrue(state.startswith('WAITING until 1970-01-01T01:33:20Z ('), state)
+        self.assertLessEqual(len(state), len('WAITING until 1970-01-01T01:33:20Z (') + lc.STATUS_REASON_LIMIT + 1)
+
+        # A code checkpoint with recovery evidence after its retry expired is RECOVERING.
+        (projects / 'rec').mkdir()
+        (projects / 'rec' / 'cycle.json').write_text(json.dumps({'phase': 'repair', 'kind': 'renovate', 'number': 3}))
+        (projects / 'rec' / 'recovery.json').write_text(json.dumps({'phase': 'repair'}))
+        self.assertEqual(lc.project_state(projects / 'rec', now=now), 'RECOVERING')
+
+        # Config `enabled: false` is DISABLED even when a checkpoint is left behind.
+        (self.target / 'config.json').write_text(json.dumps({'projects': [
+            {'name': 'off', 'enabled': False}, {'name': 'on'}]}))
+        self.assertEqual(lc._disabled_projects(self.target), {'off'})
+        self.assertEqual(lc.project_state(projects / 'ver', disabled=True, now=now), 'DISABLED')
+        lines = self.lines()
+        self.assertIn('project ver: state VERIFYING', lines)
+        self.assertIn('project pend: state RUNNING', lines)
+
+    def test_falsy_enabled_values_are_disabled_like_the_controller_gate(self):
+        """Finding 7: any falsy `enabled` disables a project, matching the controller's `if not p.get("enabled",True)`."""
+        (self.target / 'config.json').write_text(json.dumps({'projects': [
+            {'name': 'f', 'enabled': False}, {'name': 'z', 'enabled': 0}, {'name': 'n', 'enabled': None},
+            {'name': 'e', 'enabled': ''}, {'name': 'on', 'enabled': True}, {'name': 'default'}]}))
+        self.assertEqual(lc._disabled_projects(self.target), {'f', 'z', 'n', 'e'})
+
+    def test_shared_quota_block_is_waiting_with_a_bounded_reason(self):
+        """Finding 7: a checkpoint held only by the shared AI quota is WAITING, not RUNNING or IDLE."""
+        projects = self.target / 'state' / 'projects'
+        (projects / 'quota').mkdir(parents=True)
+        (projects / 'quota' / 'cycle.json').write_text(json.dumps({'phase': 'code', 'kind': 'issue', 'number': 4}))
+        # A model with a pending generation is the shared quota block that ai_quota's gate reads.
+        (self.target / 'state' / 'ai-cooldown.json').write_text(json.dumps({
+            'schema': 1, 'models': {json.dumps(['p', 'x', 'default']): {'generation': 2, 'cleared': 1}},
+            'sources': {}, 'unresolved': {}, 'probe': None, 'legacy_blocked': False}))
+        state = lc.project_state(projects / 'quota', now=5_000.0, quota_blocked=lc.shared_quota_blocked(self.target / 'state'))
+        self.assertTrue(state.startswith('WAITING'), state)
+        self.assertIn('shared AI quota', state)
+        self.assertLessEqual(len(state), 200, 'the reason stays bounded')
+
+    def test_pending_marker_stays_running_and_is_documented_as_admitted_only(self):
+        """Finding 7: a present marker is RUNNING. It is not claimed to observe OpenCode."""
+        projects = self.target / 'state' / 'projects'
+        (projects / 'marker').mkdir(parents=True)
+        (projects / 'marker' / 'cycle.json').write_text(json.dumps({'phase': 'code', 'kind': 'issue', 'number': 5}))
+        (projects / 'marker' / 'cycle.pending').write_text('{}')
+        self.assertEqual(lc.project_state(projects / 'marker', now=5_000.0), 'RUNNING')
+
+    def test_code_checkpoint_without_retry_quota_or_marker_is_a_due_action_not_recovering(self):
+        """Finding 7: no retry, no block and no marker is a due action (no prior recovery evidence)."""
+        projects = self.target / 'state' / 'projects'
+        (projects / 'due').mkdir(parents=True)
+        (projects / 'due' / 'cycle.json').write_text(json.dumps({'phase': 'code', 'kind': 'issue', 'number': 6}))
+        self.assertEqual(lc.project_state(projects / 'due', now=5_000.0), 'DUE')
+
     def test_reports_drain_files_and_memory_marker(self):
         (self.target / 'state' / lc.DRAIN_REQUEST).write_text('{}')
         (self.target / 'state' / 'memory').mkdir(parents=True)

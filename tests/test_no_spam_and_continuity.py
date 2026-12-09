@@ -29,6 +29,8 @@ class Continuity(unittest.TestCase):
         # Preserve old retry tests without actual network access. The new
         # independent PR verification is covered in test_quality_gates.py.
         w.related_pr=lambda *args: None
+        # The one-time legacy reconciliation has its own offline tests (test_release_coordinator.py).
+        w.reconcile_legacy_workflow_issues=lambda: None
         return w
 
     def test_worker_failure_retry_is_persistent_across_restart(self):

@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import subprocess
 import tempfile
 import threading
 import time
@@ -352,16 +353,12 @@ class ApprovalEdgeCases(CoordinatorHarness):
                      updated_at='2026-11-26T12:31:00Z')
         self._assert_still_waiting()
 
-    def test_release_step_with_a_blocked_retry_entry_still_polls_approval_without_ai(self):
-        """Calls release_step directly, skipping the open-work gate in one_iteration. A blocked Issue
-        retry entry is present; approval polling must still make no AI call. In one_iteration a blocked
-        Issue holds release_step entirely (see open_work), so this test does not cover that path."""
+    def test_release_step_with_a_retrying_issue_still_polls_approval_without_ai(self):
+        """Calls release_step directly, skipping the open-work gate in one_iteration. A retrying Issue
+        entry is present; approval polling must still make no AI call and keep its request."""
         c = self._request_phase()
-        # An ordinary Issue is parked as blocked. Calling release_step directly bypasses the one_iteration
-        # open-work gate, so this checks only that approval polling itself makes no AI call and keeps its request.
         ctl.json_atomic(self.worker.retries_file,
-                        {'issue:12': {'failures': 1, 'until': 9e12, 'reason': 'blocked: x',
-                                      'blocked': {'signature': 's', 'reason': 'x', 'checked_at': 0}}})
+                        {'issue:12': {'failures': 1, 'until': 9e12, 'reason': 'retry: x'}})
         ai_before = self.ai_count()
         self.run_release()
         self.run_release()
@@ -2287,7 +2284,7 @@ class PublishIdempotency(CoordinatorHarness):
 
 
 class StaleRetryScheduling(CoordinatorHarness):
-    """M3: a retry entry blocks release only while it describes live work. Parked/blocked always block."""
+    """M3: a retry entry blocks release only while it describes live work."""
 
     def _retry(self, key: str, **extra):
         entry = {'failures': 1, 'until': time.time() + 3600, 'reason': 'retry'}
@@ -2313,155 +2310,6 @@ class StaleRetryScheduling(CoordinatorHarness):
         number = self.store.add_issue(REPO, title='done ticket', body='', project=f'{OWNER}/7', status='Done')
         self._retry(f'issue:{number}')
         self.assertFalse(self._open_work(), 'a Done item with only an expired retry is not work')
-
-    def test_blocked_issue_retry_still_blocks_even_when_its_item_is_done(self):
-        number = self.store.add_issue(REPO, title='blocked ticket', body='', project=f'{OWNER}/7', status='Done')
-        self._retry(f'issue:{number}', blocked={'signature': None, 'reason': 'waiting', 'checked_at': time.time()})
-        self.assertTrue(self._open_work(), 'a blocked record is open work even when the item is Done')
-
-    def test_parked_issue_retry_still_blocks_even_when_its_item_is_done(self):
-        number = self.store.add_issue(REPO, title='parked ticket', body='', project=f'{OWNER}/7', status='Done')
-        self._retry(f'issue:{number}', parked={'phase': 'code'})
-        self.assertTrue(self._open_work(), 'a parked checkpoint is open work')
-
-    def test_blocked_renovate_retry_for_a_superseded_pr_does_not_block(self):
-        # M3: the Renovate PR was merged or closed after it was blocked; the record describes no live work.
-        n = self.merged_pr(title=RENOVATE_TITLE, renovate=True, days_ago=0.2)
-        self._retry(f'renovate:{n}', blocked={'signature': None, 'reason': 'waiting', 'checked_at': time.time()})
-        self.assertFalse(self._open_work(), 'a blocked record for a merged Renovate PR is not held work')
-        self.assertIn(f'renovate:{n}', self.worker.retry_map(), 'the Renovate record is left for its own cycle')
-
-    def test_blocked_issue_closed_as_not_planned_is_pruned_and_does_not_block(self):
-        # A non-terminal Project item would hold release on its own, so the item is Done here: only the
-        # retry record is under test.
-        number = self.store.add_issue(REPO, title='dropped ticket', body='', project=f'{OWNER}/7', status='Done')
-        self.store.set_issue_state(REPO, number, 'closed', 'not_planned')
-        self._retry(f'issue:{number}', blocked={'signature': None, 'reason': 'waiting', 'checked_at': time.time()})
-        self.worker.recheck_blockers()   # M-B: pruning is the recheck's job; open_work only reads
-        self.assertFalse(self._open_work(), 'a closed Issue no longer holds release')
-        self.assertNotIn(f'issue:{number}', self.worker.retry_map(), 'the entry for the closed Issue is pruned')
-
-    def test_blocked_renovate_hold_for_a_merged_pr_is_pruned_by_recheck(self):
-        # Nit: the held renovate:N record for a merged PR is pruned by the recheck, not by open_work.
-        n = self.merged_pr(title=RENOVATE_TITLE, renovate=True, days_ago=0.2)
-        self._retry(f'renovate:{n}', blocked={'signature': None, 'reason': 'waiting', 'checked_at': time.time()})
-        self.worker.recheck_blockers()
-        self.assertNotIn(f'renovate:{n}', self.worker.retry_map(), 'a merged PR no longer holds its record')
-        self.assertFalse(self._open_work())
-
-    def test_deleted_issue_hold_is_pruned_by_recheck_and_never_raises_from_the_scheduler(self):
-        # M-B: an Issue deleted (or never visible) answers 404. The recheck prunes the held record; open_work
-        # makes no GitHub call at all, so the scheduler can no longer stall on it.
-        number = self.store.add_issue(REPO, title='deleted ticket', body='', project=f'{OWNER}/7', status='Done')
-        self._retry(f'issue:{number}', blocked={'signature': None, 'reason': 'waiting', 'checked_at': time.time()})
-        # Deleting an Issue also removes its Project item (as GitHub does); the fake needs both removed together.
-        self.store._txn(lambda d: (d['repos'][REPO]['issues'].pop(str(number)),
-                                   d['projects'][f'{OWNER}/7']['items'].pop(str(number))))
-        self.worker.recheck_blockers()                  # must not raise
-        self.assertNotIn(f'issue:{number}', self.worker.retry_map(), 'a deleted Issue is pruned')
-        self.assertFalse(self._open_work(), 'the release is no longer held by the deleted Issue')
-
-    def test_transient_error_keeps_the_issue_hold_and_open_work_never_calls_github(self):
-        # M-B: a 500 keeps the record held (fail closed); open_work does not read GitHub, so it cannot raise.
-        number = self.store.add_issue(REPO, title='flaky ticket', body='', project=f'{OWNER}/7', status='Done')
-        self._retry(f'issue:{number}', blocked={'signature': None, 'reason': 'waiting', 'checked_at': time.time()})
-        def flaky(repo, n):
-            raise ctl.ControllerError('Command rc=1: gh api: gh: Server Error (HTTP 500)')
-
-        with mock.patch.object(ctl, 'issue_state', side_effect=flaky):
-            self.worker.recheck_blockers()              # the error is isolated: no exception escapes
-        self.assertIn(f'issue:{number}', self.worker.retry_map(), 'a transient failure keeps the record')
-        items = self.worker.project.active_items()
-        prs = ctl.renovate_prs(REPO)
-        with mock.patch.object(ctl, 'gh_json', side_effect=AssertionError('open_work must not call GitHub')), \
-             mock.patch.object(ctl, 'issue_state', side_effect=AssertionError('open_work must not call GitHub')):
-            self.assertTrue(self.worker.open_work(items, prs, self.worker.retry_map()),
-                            'open_work is pure and still holds the release')
-
-    def test_release_disabled_project_with_a_held_deleted_issue_never_raises_from_one_iteration(self):
-        # M-B: the release-disabled path still runs the hold check in one_iteration; a deleted held Issue must not
-        # raise there, and the record is pruned by the blocker recheck on the same iteration.
-        number = self.store.add_issue(REPO, title='deleted ticket', body='', project=f'{OWNER}/7', status='Done')
-        self._retry(f'issue:{number}', blocked={'signature': None, 'reason': 'waiting', 'checked_at': time.time()})
-        # Deleting an Issue also removes its Project item (as GitHub does); the fake needs both removed together.
-        self.store._txn(lambda d: (d['repos'][REPO]['issues'].pop(str(number)),
-                                   d['projects'][f'{OWNER}/7']['items'].pop(str(number))))
-        self.worker.release_cfg = dict(self.worker.release_cfg, enabled=False)
-        with mock.patch.object(self.worker, 'ensure_unsafe_group_gone', return_value=True), \
-             mock.patch.object(self.worker, 'quota_blocked', return_value=False), \
-             mock.patch.object(self.worker, 'checkout_neutral', return_value=True), \
-             mock.patch.object(self.worker, 'bootstrap_gate', return_value=False), \
-             mock.patch.object(self.worker, 'migrate_legacy_review', return_value=None):
-            self.worker.one_iteration()                 # must not raise
-        self.assertNotIn(f'issue:{number}', self.worker.retry_map())
-
-    def test_repo_level_404_keeps_the_hold_when_the_repository_is_unreadable(self):
-        # Item 4: a 404 on the item is taken as "gone" only when the repository itself is readable.
-        number = self.store.add_issue(REPO, title='maybe deleted', body='', project=f'{OWNER}/7', status='Done')
-        self._retry(f'issue:{number}', blocked={'signature': None, 'reason': 'waiting', 'checked_at': time.time()})
-        self.store.set_repo_unreadable(REPO, True)
-        self.store._txn(lambda d: d['repos'][REPO]['issues'].pop(str(number)))
-        self.worker.recheck_blockers()                  # must not raise
-        self.assertIn(f'issue:{number}', self.worker.retry_map(), 'an unreadable repository keeps every hold')
-        self.store.set_repo_unreadable(REPO, False)
-        self.worker.interval = 0                       # the per-record throttle would otherwise skip this pass
-        self.worker.recheck_blockers()
-        self.assertNotIn(f'issue:{number}', self.worker.retry_map(), 'once readable again, the 404 prunes the hold')
-
-    def test_check_failed_and_repository_unreadable_have_separate_notice_keys(self):
-        # Nit: the two hold-prune notices have their own keys, so flipping between "check failed" and "repository
-        # unreadable" does not overwrite one dedupe key and re-notice the other every pass.
-        number = self.store.add_issue(REPO, title='flaky', body='', project=f'{OWNER}/7', status='Done')
-        self._retry(f'issue:{number}', blocked={'signature': None, 'reason': 'waiting', 'checked_at': time.time()})
-        self.store.set_repo_unreadable(REPO, True)
-        self.store._txn(lambda d: d['repos'][REPO]['issues'].pop(str(number)))
-        self.worker.prune_closed_holds()
-        notices = json.loads(self.worker.notices_file.read_text(encoding='utf-8'))
-        self.assertIn(f'hold-prune-repo:issue:{number}', notices, 'the repo-unreadable notice has its own key')
-        self.assertNotIn(f'hold-prune:issue:{number}', notices, 'and does not use the check-failed key')
-
-    def test_hold_prune_is_throttled_per_record_by_the_poll_interval(self):
-        # Item 4: each record is read at most once per interval; a read stamps the record.
-        number = self.store.add_issue(REPO, title='live ticket', body='', project=f'{OWNER}/7', status='Done')
-        self._retry(f'issue:{number}', blocked={'signature': None, 'reason': 'waiting', 'checked_at': time.time()})
-        reads = []
-        real = ctl.issue_state
-        def counted(repo, n):
-            reads.append(n)
-            return real(repo, n)
-        with mock.patch.object(ctl, 'issue_state', side_effect=counted):
-            self.worker.prune_closed_holds()
-            self.worker.prune_closed_holds()
-        self.assertEqual(reads, [number], 'the second pass inside the interval makes no read for this record')
-        self.assertIn('prune_checked_at', self.worker.retry_map()[f'issue:{number}'])
-        self.worker.interval = 0
-        with mock.patch.object(ctl, 'issue_state', side_effect=counted):
-            self.worker.prune_closed_holds()
-        self.assertEqual(reads, [number, number], 'after the interval the record is read again')
-
-    def test_hold_prune_notice_is_daily_not_hourly(self):
-        # Item 4: a persistent check failure is noticed once a day.
-        number = self.store.add_issue(REPO, title='flaky ticket', body='', project=f'{OWNER}/7', status='Done')
-        self._retry(f'issue:{number}', blocked={'signature': None, 'reason': 'waiting', 'checked_at': time.time()})
-        def flaky(repo, n):
-            raise ctl.ControllerError('Command rc=1: gh api: gh: Server Error (HTTP 500)')
-        with mock.patch.object(ctl, 'issue_state', side_effect=flaky):
-            self.worker.prune_closed_holds()
-        state = json.loads(self.worker.notices_file.read_text(encoding='utf-8'))
-        entry = state[f'hold-prune:issue:{number}']
-        entry['at'] = entry['at'] - 2 * 3600
-        self.worker.notices_file.write_text(json.dumps(state), encoding='utf-8')
-        self.worker.interval = 0
-        with mock.patch.object(ctl.LOG, 'info') as info, mock.patch.object(ctl.LOG, 'warning') as warn, \
-             mock.patch.object(ctl, 'issue_state', side_effect=flaky):
-            self.worker.prune_closed_holds()
-        self.assertEqual(info.call_count + warn.call_count, 0, 'the same hold-prune failure is not repeated after 2h')
-
-    def test_blocked_open_issue_still_blocks_even_when_its_item_is_done(self):
-        number = self.store.add_issue(REPO, title='open blocked', body='', project=f'{OWNER}/7', status='Done')
-        self._retry(f'issue:{number}', blocked={'signature': None, 'reason': 'waiting', 'checked_at': time.time()})
-        self.assertTrue(self._open_work(), 'an open Issue with a blocked record still holds release')
-        self.assertIn(f'issue:{number}', self.worker.retry_map(), 'an open blocked record is not pruned')
 
     def test_the_hold_reason_is_noticed_once_and_names_the_work(self):
         number = self.store.add_issue(REPO, title='queued', body='', project=f'{OWNER}/7', status='Backlog')
@@ -2522,7 +2370,7 @@ class DevelopmentFirstScheduling(CoordinatorHarness):
     def _stub_gates(self):
         # Checkout, bootstrap, memory and the selector are not under test. Queued tickets stay queued.
         for name, value in (('checkout_neutral', True), ('bootstrap_gate', False), ('memory_gate', None),
-                            ('ensure_unsafe_group_gone', None), ('recheck_blockers', None),
+                            ('ensure_unsafe_group_gone', None),
                             ('select_next_issue', None)):
             patcher = mock.patch.object(self.worker, name, return_value=value)
             patcher.start()
@@ -2550,17 +2398,6 @@ class DevelopmentFirstScheduling(CoordinatorHarness):
         self._complete(second, 'dev two')
         self._poll(4)
         self.assertEqual(self._release_decisions(), [], 'one queued ticket is still open: zero calls')
-
-        # Ticket three is blocked and its Project item is already Done (its PR merged elsewhere). Only its
-        # blocked/parked retry record stays open. That record alone must keep the release waiting.
-        self.store.set_project_status(f'{OWNER}/7', third, 'Done')
-        ctl.json_atomic(self.worker.retries_file, {f'issue:{third}': {
-            'failures': 1, 'until': time.time() + 3600, 'reason': 'blocked: waiting on dependency',
-            'blocked': {'signature': None, 'reason': 'waiting on dependency', 'checked_at': time.time()}}})
-        self._poll(4)
-        self.assertEqual(self._release_decisions(), [],
-                         'a blocked/parked retry record is open work even when its Project item is Done')
-        ctl.json_atomic(self.worker.retries_file, {})
 
         # Last ticket settles: exactly one decision over the cumulative merged scope.
         self._complete(third, 'dev three')
@@ -2707,7 +2544,7 @@ class ReleaseVerifyAndBlockerLabelScenario(CoordinatorHarness):
     def _stub_gates(self):
         # Checkout, bootstrap, memory and the selector are not under test. Queued work stays queued.
         for name, value in (('checkout_neutral', True), ('bootstrap_gate', False), ('memory_gate', None),
-                            ('ensure_unsafe_group_gone', None), ('recheck_blockers', None),
+                            ('ensure_unsafe_group_gone', None),
                             ('select_next_issue', None)):
             patcher = mock.patch.object(self.worker, name, return_value=value)
             patcher.start()
@@ -2808,6 +2645,22 @@ class ReleaseVerifyAndBlockerLabelScenario(CoordinatorHarness):
         self.assertEqual(self.state(), {'decision': None})
         self.assertEqual(self.store.project_status(PROJECT, unrelated), 'In Progress', 'unrelated work is untouched')
 
+    def test_verify_completes_through_one_iteration_while_quota_is_blocked_and_work_is_open(self):
+        # The shared AI quota is blocked. Verification is AI-free, so the tagged coordinator still closes.
+        self._stub_gates()
+        self._feature_to_publish()
+        number = self.coord()['number']
+        self._push_tag()
+        self.publish_release('v1.3.0', assets=[], days_ago=0)
+        unrelated = self.store.add_issue(REPO, title='unrelated', body='', project=f'{OWNER}/7', status='In Progress')
+        ai_before = self.ai_count()
+        with mock.patch.object(ctl.ProjectWorker, 'quota_blocked', return_value=True):
+            self.worker.one_iteration()
+        self.assertEqual(self.ai_count(), ai_before, 'verification makes no AI call while quota is blocked')
+        self.assertEqual(self.store.issue(REPO, number)['state'], 'closed', 'the tagged coordinator closes under a block')
+        self.assertEqual(self.store.project_status(PROJECT, number), 'Done')
+        self.assertEqual(self.store.project_status(PROJECT, unrelated), 'In Progress', 'unrelated work is untouched')
+
     def test_a_failing_verify_does_not_stop_development_selection_through_one_iteration(self):
         # The verify-only pass runs while work is open. A tag at the wrong commit is a ControllerError there;
         # it must be noticed and must not stop new development selection, nor close or move the coordinator.
@@ -2840,7 +2693,7 @@ class ReleaseVerifyAndBlockerLabelScenario(CoordinatorHarness):
     def _stub_gates_except_selection(self):
         # As _stub_gates, but the real selector runs (through a scripted run_wrapper) so a selection is observable.
         for name, value in (('checkout_neutral', True), ('bootstrap_gate', False), ('memory_gate', None),
-                            ('ensure_unsafe_group_gone', None), ('recheck_blockers', None)):
+                            ('ensure_unsafe_group_gone', None)):
             patcher = mock.patch.object(self.worker, name, return_value=value)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -3031,6 +2884,13 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
     """A due release waits for a ready native release workflow. Definitive breakage admits ONE repair Issue;
     transient or unreadable answers only wait. No tag or approval request is ever made without readiness."""
 
+    def setUp(self):
+        super().setUp()
+        # one_iteration reads the checkout branch: a real neutral checkout on main, as in production.
+        subprocess.run(['git', '-c', 'init.defaultBranch=main', 'init', '-q', str(self.checkout)], check=True)
+        subprocess.run(['git', '-C', str(self.checkout), '-c', 'user.name=t', '-c', 'user.email=t@example.invalid',
+                        'commit', '-q', '--allow-empty', '-m', 'init'], check=True)
+
     def _due_feature(self):
         self.set_baseline()
         self.set_main(MAIN_A)
@@ -3098,16 +2958,358 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
             self.run_release()
         self.assertEqual(self._repairs(), [], 'a config error never opens a repository repair Issue')
 
-    def test_disabled_workflow_repair_body_carries_the_blocked_line_and_no_untrusted_text(self):
+    def test_disabled_workflow_creates_no_repair_issue_and_release_waits(self):
+        self._due_feature()
+        self.store.set_workflow(REPO, 'release.yml', state='disabled_manually')
+        for _ in range(3):
+            self.run_release()
+        self._assert_blocked_without_release_writes()
+        self.assertEqual(self._repairs(), [], 'a disabled workflow is an owner setting: no repair Issue')
+
+    def test_disabled_workflow_releases_automatically_once_it_is_active_again(self):
         self._due_feature()
         self.store.set_workflow(REPO, 'release.yml', state='disabled_manually')
         self.run_release()
+        self._assert_blocked_without_release_writes()
+        self.store.set_workflow(REPO, 'release.yml', state='active')
+        self.run_release()
+        self.assertEqual(self.coord()['phase'], 'qualify', 'release proceeds without any manual unblocking')
+        self.assertEqual(self._repairs(), [], 'no repair Issue was ever needed')
+
+    # Finding 6: legacy "disabled release workflow" repair Issues (pre-#92 builds) are closed by the gate once the
+    # workflow is ready or disabled. Only an exact marker + controller author + legacy disabled line matches.
+    LEGACY_DISABLED_LINE = 'AUTOCONTROLLER_BLOCKED: release workflow disabled in repository settings'
+
+    def _legacy_parked_for(self, n):
+        """A legacy parked/blocked record for this Issue, as the removed #50 machinery left it (its work is open)."""
+        parked = {'kind': 'issue', 'number': n, 'url': f'https://github.com/{REPO}/issues/{n}', 'phase': 'code',
+                  'started': 1.0, 'review_feedback': 'old', 'retry_same_task': True}
+        ctl.json_atomic(self.worker.retries_file, {f'issue:{n}': {
+            'failures': 1, 'until': 9e12, 'reason': 'blocked: waiting', 'parked': parked,
+            'blocked': {'signature': None, 'reason': 'waiting', 'checked_at': 1.0}}})
+
+    def test_one_iteration_closes_the_legacy_disabled_hold_before_any_agent_run(self):
+        """Finding 6 production path: the legacy Issue is closed by the one_iteration migration step, not by the
+        release gate (which open work never reaches). No agent run, the parked record drops, other work proceeds."""
+        self._due_feature()
+        n = self._legacy_disabled_issue()           # release-blocker, controller author, Backlog on the Project
+        self._legacy_parked_for(n)
+        self.store.set_workflow(REPO, 'release.yml', state='disabled_manually')
+        runs = []
+        with mock.patch.object(ctl.ProjectWorker, 'run_wrapper', autospec=True,
+                               side_effect=lambda *a, **k: runs.append(a) or (0, '')):
+            self.worker.one_iteration()
+        self.assertTrue(self._issue_closed(n), 'the legacy hold is closed in the one_iteration pass')
+        self.assertEqual(self.store.project_status(PROJECT, n), 'Done')
+        self.assertEqual(runs, [], 'no agent run is dispatched for the closed hold')
+        self.assertFalse(self.worker.cycle_state.exists(), 'the restored checkpoint is dropped')
+        self.assertNotIn(f'issue:{n}', json.loads(self.worker.retries_file.read_text()),
+                         'the parked record goes with the closed Issue')
+        self.assertTrue((self.worker.pdir / 'legacy-workflow-issues-reconciled').exists())
+        closes = [a for a in self.store.mutation_argvs(['gh', 'issue', 'close']) if str(n) in a]
+        self.assertEqual(len(closes), 1, 'closed exactly once')
+        self.assertEqual(closes[0][closes[0].index('--reason') + 1], 'completed', 'closed with reason completed')
+        self.assertEqual(len(self.store.read()['repos'][REPO]['comments'].get(str(n), [])), 1,
+                         'one fixed comment explains the closure')
+
+    def test_quota_blocked_pass_makes_no_github_call_even_with_a_legacy_issue(self):
+        # The step runs after the quota gate, so a blocked pass reads nothing from GitHub, legacy listing included.
+        self._due_feature()
+        self._legacy_disabled_issue()
+        self.store.set_workflow(REPO, 'release.yml', state='disabled_manually')
+        calls = []
+        real_command = ctl.command
+
+        def counting_command(argv, **kwargs):
+            if argv[:1] == ['gh']:
+                calls.append(list(argv))
+            return real_command(argv, **kwargs)
+        with mock.patch.object(ctl.ProjectWorker, 'quota_blocked', return_value=True), \
+                mock.patch.object(ctl, 'command', side_effect=counting_command), \
+                mock.patch.object(ctl, 'gh_api_pages', side_effect=AssertionError('no listing on a blocked pass')), \
+                mock.patch.object(ctl.ProjectWorker, 'run_wrapper', autospec=True,
+                                  side_effect=AssertionError('no agent run on a blocked pass')):
+            self.worker.one_iteration()
+        self.assertEqual(calls, [], 'a quota-blocked pass makes zero gh calls, including the legacy listing')
+        self.assertFalse((self.worker.pdir / 'legacy-workflow-issues-reconciled').exists(),
+                         'the step did not run, so no completion flag is written')
+
+    def test_restored_legacy_checkpoint_for_a_closed_issue_is_dropped_without_a_paid_run(self):
+        # B1 liveness: the reconcile closes the Issue before the legacy_restored check, which then drops the
+        # checkpoint in the same pass, with no agent run.
+        self._due_feature()
+        n = self._legacy_disabled_issue()
+        self._legacy_parked_for(n)
+        self.store.set_workflow(REPO, 'release.yml', state='disabled_manually')
+        ctl.json_atomic(self.worker.cycle_state, {'kind': 'issue', 'number': n, 'url': f'https://github.com/{REPO}/issues/{n}',
+                                                  'phase': 'code', 'legacy_restored': True})
+        runs = []
+        with mock.patch.object(ctl.ProjectWorker, 'run_wrapper', autospec=True,
+                               side_effect=lambda *a, **k: runs.append(a) or (0, '')):
+            self.worker.one_iteration()
+        self.assertTrue(self._issue_closed(n))
+        self.assertEqual(runs, [], 'the restored checkpoint is dropped without a paid run')
+        self.assertFalse(self.worker.cycle_state.exists(), 'the restored checkpoint is gone')
+
+    def test_legacy_reconciliation_runs_even_when_release_is_disabled(self):
+        # A legacy Issue is a selectable Backlog item whether or not release is enabled: the step must not depend
+        # on release_cfg.enabled.
+        self._due_feature()
+        n = self._legacy_disabled_issue()
+        self.worker.release_cfg['enabled'] = False
+        with mock.patch.object(ctl.ProjectWorker, 'run_wrapper', autospec=True, return_value=(0, '')):
+            self.worker.one_iteration()
+        self.assertTrue(self._issue_closed(n), 'the legacy hold is closed even with release disabled')
+
+    def test_completed_legacy_reconciliation_is_not_repeated_on_the_next_pass(self):
+        self._due_feature()
+        self._legacy_disabled_issue()
+        with mock.patch.object(ctl.ProjectWorker, 'run_wrapper', autospec=True, return_value=(0, '')):
+            self.worker.one_iteration()
+        calls = []
+        real = ctl.gh_api_pages
+
+        def counting(path, *a, **k):
+            calls.append(path)
+            return real(path, *a, **k)
+        with mock.patch.object(ctl, 'gh_api_pages', side_effect=counting), \
+                mock.patch.object(ctl.ProjectWorker, 'run_wrapper', autospec=True, return_value=(0, '')):
+            self.worker.one_iteration()
+        self.assertFalse([p for p in calls if 'creator=' in p and 'release-blocker' in p],
+                         'a completed reconciliation makes no legacy listing call on later passes')
+
+    def test_failed_legacy_close_admits_nothing_and_the_next_pass_completes_it(self):
+        self._due_feature()
+        n = self._legacy_disabled_issue()
+        self._legacy_parked_for(n)
+        self.store.set_workflow(REPO, 'release.yml', state='disabled_manually')
+        self.store.fail_next('issue close %d' % n)      # the first close attempt fails
+        runs = []
+        with mock.patch.object(ctl.ProjectWorker, 'run_wrapper', autospec=True,
+                               side_effect=lambda *a, **k: runs.append(a) or (0, '')):
+            with self.assertRaises(ctl.ControllerError):
+                self.worker.one_iteration()
+            self.assertFalse((self.worker.pdir / 'legacy-workflow-issues-reconciled').exists(),
+                             'no completion flag after a failed close')
+            self.assertFalse(self._issue_closed(n))
+            self.assertEqual(self.store.project_status(PROJECT, n), 'Done',
+                             'Done is set before the close, so a failed close is still retried')
+            self.assertEqual(runs, [], 'a failed reconciliation admits no agent run and no selection')
+            self.worker.one_iteration()
+        self.assertTrue(self._issue_closed(n), 'the next pass completes the reconciliation')
+        self.assertEqual(runs, [], 'still no agent run once it is closed')
+        self.assertTrue((self.worker.pdir / 'legacy-workflow-issues-reconciled').exists())
+
+    def _legacy_disabled_issue(self, *, author=None, body_line=None, title='Release workflow needs repair'):
+        marker = ctl.ProjectWorker.RELEASE_WORKFLOW_MARKER.format(wf='release.yml')
+        body = (f"{marker}\nRelease is paused. The native release workflow `.github/workflows/release.yml` is "
+                f"disabled. This is fixed by the repository owner re-enabling it.\n"
+                f"{self.LEGACY_DISABLED_LINE if body_line is None else body_line}")
+        return self.store.add_issue(REPO, title=title, body=body, project=PROJECT, status='Backlog',
+                                    author=author or dict(VIEWER), labels=('release-blocker',))
+
+    def _issue_closed(self, n):
+        return self.store.issue(REPO, n)['state'] == 'closed'
+
+    def test_settled_marker_on_a_closed_issue_is_released_and_the_project_moves_on(self):
+        # M1: a settled wrapper marker must not keep a checkpoint for a closed Issue alive forever. The wrapper's
+        # release (stubbed here, deleting the marker as the wrapper does) runs, then the checkpoint is dropped.
+        self._due_feature()
+        n = self.store.add_issue(REPO, title='feat: closed by hand', body='x', project=PROJECT, status='In Progress')
+        self.store.set_issue_state(REPO, n, 'closed')
+        ctl.json_atomic(self.worker.cycle_state, {'kind': 'issue', 'number': n, 'url': f'https://github.com/{REPO}/issues/{n}',
+                                                  'phase': 'code', 'started': 1.0})
+        ctl.json_atomic(self.worker.pending, {'status': 'settled', 'session_id': 'ses-1', 'settled_message': 'msg-1'})
+        released = []
+
+        def release(worker, **kwargs):
+            released.append(True)
+            worker.pending.unlink(missing_ok=True)
+            return True
+        runs = []
+        with mock.patch.object(ctl.ProjectWorker, 'observe_pending',
+                               return_value={'state': 'settled', 'evidence': [], 'text': ''}), \
+                mock.patch.object(ctl.ProjectWorker, 'release_settled', autospec=True, side_effect=release), \
+                mock.patch.object(ctl.ProjectWorker, 'run_wrapper', autospec=True,
+                                  side_effect=lambda *a, **k: runs.append(a) or (0, '')):
+            self.worker.one_iteration()
+        self.assertEqual(released, [True], 'the settled marker is released through the wrapper once')
+        self.assertFalse(self.worker.cycle_state.exists(), 'the checkpoint for the closed Issue is dropped')
+        self.assertEqual(runs, [], 'no paid run')
+
+    def _closed_hand_issue_with_checkpoint(self):
+        self._due_feature()
+        n = self.store.add_issue(REPO, title='feat: closed by hand', body='x', project=PROJECT, status='In Progress')
+        self.store.set_issue_state(REPO, n, 'closed')
+        ctl.json_atomic(self.worker.cycle_state, {'kind': 'issue', 'number': n, 'url': f'https://github.com/{REPO}/issues/{n}',
+                                                  'phase': 'code', 'started': 1.0})
+        return n
+
+    def test_refused_settled_release_on_a_closed_issue_backs_off(self):
+        # Item 1: a refused release records a backoff (no 15 s polling) and an accurate notice.
+        n = self._closed_hand_issue_with_checkpoint()
+        ctl.json_atomic(self.worker.pending, {'status': 'settled', 'session_id': 'ses-1', 'settled_message': 'msg-1'})
+        real_command = ctl.command
+
+        def refuse_only_the_release(argv, **kwargs):
+            if '--release-settled' in argv:
+                raise ctl.ControllerError('root changed')
+            return real_command(argv, **kwargs)
+        with mock.patch.object(ctl.ProjectWorker, 'observe_pending',
+                               return_value={'state': 'settled', 'evidence': [], 'text': ''}), \
+                mock.patch.object(ctl, 'command', side_effect=refuse_only_the_release), \
+                mock.patch.object(ctl.ProjectWorker, 'run_wrapper', autospec=True,
+                                  side_effect=AssertionError('no run on a refused release')):
+            self.worker.one_iteration()
+        entry = self.worker.retry_map().get(f'issue:{n}', {})
+        self.assertGreater(float(entry.get('until', 0)), time.time() + 800, 'a retry is recorded with backoff')
+        self.assertTrue(self.worker.pending.exists(), 'the refused marker is kept')
+        notices = json.loads(self.worker.notices_file.read_text())
+        self.assertIn('backing off before the next attempt', notices['settled-release']['message'])
+        self.assertNotIn('reconciling in the same root session', notices['settled-release']['message'])
+
+    def test_stopped_marker_on_a_closed_issue_is_retired_and_the_checkpoint_dropped(self):
+        # Item 3: a positively stopped root is retired through the wrapper; then the checkpoint drops with no paid run.
+        self._closed_hand_issue_with_checkpoint()
+        ctl.json_atomic(self.worker.pending, {'status': 'running', 'session_id': 'ses-1'})
+        retired = []
+        with mock.patch.object(ctl.ProjectWorker, 'observe_pending',
+                               return_value={'state': 'stopped', 'evidence': [], 'text': ''}), \
+                mock.patch.object(ctl.ProjectWorker, 'retire_root', autospec=True,
+                                  side_effect=lambda w: (retired.append(True), w.pending.unlink(missing_ok=True))), \
+                mock.patch.object(ctl.ProjectWorker, 'release_settled', autospec=True,
+                                  side_effect=AssertionError('a stopped marker is never settled-released')), \
+                mock.patch.object(ctl.ProjectWorker, 'run_wrapper', autospec=True,
+                                  side_effect=AssertionError('no paid run')):
+            self.worker.one_iteration()
+        self.assertEqual(retired, [True], 'the stopped root is retired once')
+        self.assertFalse(self.worker.pending.exists(), 'no marker remains')
+        self.assertFalse(self.worker.cycle_state.exists(), 'the checkpoint is dropped')
+
+    def test_stopped_marker_retire_failure_keeps_the_marker_and_backs_off(self):
+        # Item 3 failure path: a refused retirement keeps the marker and records a backoff.
+        n = self._closed_hand_issue_with_checkpoint()
+        ctl.json_atomic(self.worker.pending, {'status': 'running', 'session_id': 'ses-1'})
+        with mock.patch.object(ctl.ProjectWorker, 'observe_pending',
+                               return_value={'state': 'stopped', 'evidence': [], 'text': ''}), \
+                mock.patch.object(ctl.ProjectWorker, 'retire_root', autospec=True,
+                                  side_effect=ctl.ControllerError('sessions still active')), \
+                mock.patch.object(ctl.ProjectWorker, 'run_wrapper', autospec=True,
+                                  side_effect=AssertionError('no paid run')):
+            self.worker.one_iteration()
+        self.assertTrue(self.worker.pending.exists(), 'the marker is kept when retirement is refused')
+        self.assertGreater(float(self.worker.retry_map().get(f'issue:{n}', {}).get('until', 0)), time.time() + 800)
+
+    def test_stopped_marker_is_never_settled_released_by_the_settled_guard(self):
+        # Item 2: the settled_pending() guard. A stopped marker (status running) is not a settled marker, so
+        # release_settled must never be called. Dropping the guard makes this test fail.
+        self._closed_hand_issue_with_checkpoint()
+        ctl.json_atomic(self.worker.pending, {'status': 'running', 'session_id': 'ses-1'})
+        with mock.patch.object(ctl.ProjectWorker, 'observe_pending',
+                               return_value={'state': 'stopped', 'evidence': [], 'text': ''}), \
+                mock.patch.object(ctl.ProjectWorker, 'retire_root', autospec=True, return_value=None), \
+                mock.patch.object(ctl.ProjectWorker, 'release_settled', autospec=True,
+                                  side_effect=AssertionError('release_settled must not run for a stopped marker')):
+            self.worker.one_iteration()
+
+    def test_active_marker_on_a_closed_issue_is_never_released(self):
+        # M1 guard: only a settled marker is released. An active marker stops the pass before any release.
+        self._due_feature()
+        n = self.store.add_issue(REPO, title='feat: closed by hand', body='x', project=PROJECT, status='In Progress')
+        self.store.set_issue_state(REPO, n, 'closed')
+        ctl.json_atomic(self.worker.cycle_state, {'kind': 'issue', 'number': n, 'url': f'https://github.com/{REPO}/issues/{n}',
+                                                  'phase': 'code', 'started': 1.0})
+        ctl.json_atomic(self.worker.pending, {'status': 'running', 'session_id': 'ses-1'})
+        with mock.patch.object(ctl.ProjectWorker, 'observe_pending',
+                               return_value={'state': 'active', 'evidence': [], 'text': ''}), \
+                mock.patch.object(ctl.ProjectWorker, 'release_settled', autospec=True,
+                                  side_effect=AssertionError('an active marker is never released')):
+            self.worker.one_iteration()
+        self.assertTrue(self.worker.pending.exists())
+        self.assertTrue(self.worker.cycle_state.exists())
+
+    def _identity_issue(self, body, *, author=None, title='Release workflow needs repair'):
+        return self.store.add_issue(REPO, title=title, body=body, project=PROJECT, status='Backlog',
+                                    author=author or dict(VIEWER), labels=('release-blocker',))
+
+    def _legacy_body(self, *, wf='release.yml', marker_first=True, legacy_line=True):
+        marker = ctl.ProjectWorker.RELEASE_WORKFLOW_MARKER.format(wf=wf)
+        text = ['Release is paused. The native release workflow is disabled.']
+        if legacy_line:
+            text.append(self.LEGACY_DISABLED_LINE)
+        lines = [marker, *text] if marker_first else ['Intro text.', marker, *text]
+        return '\n'.join(lines)
+
+    def _assert_reconcile_leaves_untouched(self, n, *, pull=False):
+        """The real reconciliation must close nothing, comment nothing and move no item; its flag is still written."""
+        self.worker.reconcile_legacy_workflow_issues()
+        self.assertEqual(self.store.mutation_argvs(['gh', 'issue', 'close']), [], 'nothing is closed')
+        self.assertEqual(self.store.read()['repos'][REPO]['comments'].get(str(n), []), [], 'nothing is commented')
+        if pull:
+            self.assertEqual(self.store.read()['repos'][REPO]['prs'][str(n)]['state'], 'open')
+        else:
+            self.assertFalse(self._issue_closed(n))
+            self.assertEqual(self.store.project_status(PROJECT, n), 'Backlog', 'no Project item changes')
+        self.assertTrue((self.worker.pdir / ctl.ProjectWorker.LEGACY_FLAG).exists(),
+                        'the one-time step still completes')
+
+    def test_same_login_with_another_numeric_id_is_untouched(self):
+        n = self._identity_issue(self._legacy_body(), author={'login': VIEWER['login'], 'type': 'User', 'id': 9999})
+        self._assert_reconcile_leaves_untouched(n)
+
+    def test_foreign_author_legacy_look_alike_is_untouched(self):
+        n = self._identity_issue(self._legacy_body(), author={'login': 'mallory', 'type': 'User', 'id': 9999})
+        self._assert_reconcile_leaves_untouched(n)
+
+    def test_marker_on_a_non_first_line_is_untouched(self):
+        n = self._identity_issue(self._legacy_body(marker_first=False))
+        self._assert_reconcile_leaves_untouched(n)
+
+    def test_marker_for_another_workflow_is_untouched(self):
+        n = self._identity_issue(self._legacy_body(wf='ci.yml'))
+        self._assert_reconcile_leaves_untouched(n)
+
+    def test_pull_request_with_the_legacy_body_is_untouched(self):
+        n = self.store.add_pr(REPO, title='Release workflow needs repair', body=self._legacy_body(),
+                              head_sha='c' * 40, user=dict(VIEWER))
+        self.store._txn(lambda d: d['repos'][REPO]['prs'][str(n)].__setitem__('labels', [{'name': 'release-blocker'}]))
+        self.worker.reconcile_legacy_workflow_issues()
+        self.assertEqual(self.store.mutation_argvs(['gh', 'issue', 'close']), [], 'a pull request is never closed')
+        self.assertEqual(self.store.read()['repos'][REPO]['prs'][str(n)]['state'], 'open', 'the pull request stays open')
+        self.assertEqual(self.store.read()['repos'][REPO]['comments'].get(str(n), []), [], 'nothing is commented')
+        self.assertTrue((self.worker.pdir / ctl.ProjectWorker.LEGACY_FLAG).exists(),
+                        'the one-time step still completes')
+
+    def test_current_broken_workflow_repair_issue_is_untouched(self):
+        # The gate's own repair Issue for a missing workflow: right marker, no legacy line. It must stay open.
+        self._due_feature()
+        self.store.set_workflow(REPO, 'release.yml', removed=True)
+        self.run_release()
         repairs = self._repairs()
         self.assertEqual(len(repairs), 1)
-        self.assertIn('AUTOCONTROLLER_BLOCKED: release workflow disabled in repository settings', repairs[0]['body'])
-        self.assertIn('closes this Issue', repairs[0]['body'],
-                      'the owner is told how to release the hold after re-enabling')
-        self.assertNotIn('disabled_manually', repairs[0]['body'], 'the body uses a stable reason, not GitHub text')
+        self._assert_reconcile_leaves_untouched(repairs[0]['number'])
+
+    def test_failed_legacy_listing_admits_nothing_and_closes_nothing(self):
+        # The listing raises through one_iteration: no flag, nothing closed, no selection, no agent run.
+        self._due_feature()
+        n = self._legacy_disabled_issue()
+        real_pages = ctl.gh_api_pages
+
+        def listing(path, *a, **k):
+            if 'release-blocker' in path:
+                raise ctl.ControllerError('legacy listing unavailable')
+            return real_pages(path, *a, **k)
+        runs = []
+        with mock.patch.object(ctl, 'gh_api_pages', side_effect=listing), \
+                mock.patch.object(ctl.ProjectWorker, 'select_next_issue', side_effect=AssertionError('no selection')), \
+                mock.patch.object(ctl.ProjectWorker, 'run_wrapper', autospec=True,
+                                  side_effect=lambda *a, **k: runs.append(a) or (0, '')):
+            with self.assertRaises(ctl.ControllerError):
+                self.worker.one_iteration()
+        self.assertFalse((self.worker.pdir / ctl.ProjectWorker.LEGACY_FLAG).exists(), 'no flag after a failed listing')
+        self.assertFalse(self._issue_closed(n))
+        self.assertEqual(self.store.read()['repos'][REPO]['comments'].get(str(n), []), [])
+        self.assertEqual(runs, [], 'no agent run')
 
     def test_deleted_registered_workflow_is_missing_not_disabled(self):
         # GitHub keeps the record of a workflow whose file was deleted, reporting state 'deleted'. That is a missing
@@ -3121,14 +3323,6 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
         self.assertEqual(len(repairs), 1, 'exactly one repair Issue for the deleted workflow')
         self.assertNotIn('AUTOCONTROLLER_BLOCKED', repairs[0]['body'], 'a deleted file is fixed by a PR, not settings')
         self.assertIn('is not ready', repairs[0]['body'], 'the restore/reconcile variant is used')
-
-    def test_disabled_workflow_admits_one_repair(self):
-        self._due_feature()
-        self.store.set_workflow(REPO, 'release.yml', state='disabled_manually')
-        self.run_release()
-        self.run_release()
-        self._assert_blocked_without_release_writes()
-        self.assertEqual(len(self._repairs()), 1)
 
     def test_incompatible_workflow_without_a_tag_push_trigger_admits_one_repair(self):
         self._due_feature()
