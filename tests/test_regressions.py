@@ -216,7 +216,7 @@ class FreshRootFlagTests(unittest.TestCase):
              patch.object(m.subprocess,'run') as run, \
              patch.object(self.w,'drain_group'), patch.object(self.w,'prune_logs'), \
              patch.object(self.w,'memory_gate'), patch.object(self.w,'env',return_value={}):
-            run.return_value=subprocess.CompletedProcess([],0)
+            run.return_value=subprocess.CompletedProcess([],0,'','')
             rc,_=self.w.run_wrapper('PROMPT','issue',1,timeout_seconds=timeout)
         return rc
 
@@ -276,3 +276,118 @@ class FreshRootFlagTests(unittest.TestCase):
             self.w.run_wrapper('PROMPT','issue',1,timeout_seconds=1)
         self.assertFalse(self.flag.exists())
         self.assertTrue(popen.called)
+
+
+class SameRootRecoveryBudgetTests(unittest.TestCase):
+    """Issue #92: two ineffective same-root recovery attempts over unchanged evidence force a fresh root.
+
+    The count lives in recovery.json, is keyed by task, phase and an authoritative evidence signature
+    (HEAD and the porcelain status digest), and survives restarts. The retire step is the existing wrapper path.
+    """
+    GIT=['git','-c','user.name=t','-c','user.email=t@example.invalid']
+
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
+        self.repo=Path(self.tmp.name)/'repo'
+        self.repo.mkdir()
+        subprocess.run(['git','init','-q','-b','main',str(self.repo)],check=True)
+        subprocess.run(self.GIT+['-C',str(self.repo),'commit','-q','--allow-empty','-m','init'],check=True)
+        self.cfg={'name':'example','repo':'own/repo','directory':str(self.repo),'project_owner':'own','project_number':1}
+        self.global_cfg={'state_dir':str(Path(self.tmp.name)/'state'),'wrapper':str(Path(self.tmp.name)/'wrapper.py'),
+                         'opencode':str(Path(self.tmp.name)/'opencode')}
+        self.real_run=subprocess.run
+        self.real_popen=subprocess.Popen
+        self.retires=[]
+        self.w=self.worker()
+        self.w.pdir.mkdir(parents=True)
+        self.url='https://github.com/own/repo/issues/1'
+        self.w.pending.write_text(json.dumps({'status':'running','title':'t'}))
+        m.json_atomic(self.w.cycle_state,{'kind':'issue','number':1,'url':self.url,'phase':'code'})
+        m.json_atomic(self.w.retries_file,{'issue:1':{'failures':1,'until':0,'reason':'OpenCode exit 1'}})
+
+    def worker(self):
+        """A new ProjectWorker over the same state directory (a process restart)."""
+        return m.ProjectWorker(self.cfg,self.global_cfg,threading.Event(),threading.Lock())
+
+    class _Exited:
+        pid=4300
+        def __init__(self,rc): self.rc=rc
+        def poll(self): return self.rc
+        def wait(self,timeout=None): return self.rc
+
+    def run_recovery(self,worker):
+        """One admitted run while the marker exists. The fake OpenCode exits on its own (rc 1, no stop)."""
+        prompts=[]
+        real_run=self.real_run
+        real_popen=self.real_popen
+        def fake_popen(argv,*args,**kw):
+            # Only the OpenCode wrapper launch is faked; git inside the controller runs for real.
+            if argv[1:2]!=[str(self.w.wrapper)]:
+                return real_popen(argv,*args,**kw)
+            prompts.append(argv[-1])
+            return self._Exited(1)
+        def fake_run(argv,**kw):
+            if '--retire-timed-out-root' in argv:
+                self.retires.append(argv)
+                worker.pending.unlink(missing_ok=True)  # the wrapper removes the marker only after a verified retire
+                return subprocess.CompletedProcess(argv,0,'','')
+            return real_run(argv,**kw)
+        with patch.object(m.subprocess,'Popen',side_effect=fake_popen), patch.object(m.subprocess,'run',side_effect=fake_run), \
+             patch.object(worker,'quota_blocked',return_value=False), patch.object(worker,'drain_group'), \
+             patch.object(worker,'prune_logs'), patch.object(worker,'memory_gate'), patch.object(worker,'env',return_value={}):
+            rc,_=worker.run_wrapper('PROMPT','issue',1,timeout_seconds=60)
+        self.assertEqual(rc,1)
+        return prompts[-1]
+
+    def test_two_ineffective_recovery_attempts_force_a_fresh_root_after_a_restart(self):
+        (self.repo/'notes.txt').write_text('uncommitted\n')
+        checkpoint_before=self.w.cycle_state.read_text()
+        self.assertEqual(self.run_recovery(self.w),'PROMPT')           # attempt 1 (count 1 after it returns)
+        self.assertEqual(self.run_recovery(self.w),'PROMPT')           # attempt 2 (count 2 after it returns)
+        self.assertEqual(self.retires,[],'two ineffective attempts alone do not retire the root')
+        restarted=self.worker()                                         # the count survives the restart
+        prompt=self.run_recovery(restarted)
+        self.assertEqual(len(self.retires),1,'the third admission retires the ineffective root first')
+        self.assertIn('Recovery context',prompt)
+        self.assertIn('2 recovery attempts',prompt)
+        self.assertIn('OpenCode exit 1',prompt,'the last retry reason is carried into the fresh prompt')
+        self.assertTrue(prompt.endswith('PROMPT'),'the original work prompt is kept after the context')
+        self.assertEqual((self.repo/'notes.txt').read_text(),'uncommitted\n','dirty changes survive the replacement')
+        self.assertEqual(self.w.cycle_state.read_text(),checkpoint_before,'task identity and checkpoint are unchanged')
+        self.assertFalse(self.w.recovery_file.exists(),'the count is reset once the fresh root is admitted')
+        self.assertFalse((self.w.pdir/'fresh-root-due').exists())
+
+    def test_material_evidence_change_resets_the_count_and_forces_no_fresh_root(self):
+        self.run_recovery(self.w)
+        self.run_recovery(self.w)
+        subprocess.run(self.GIT+['-C',str(self.repo),'commit','-q','--allow-empty','-m','progress'],check=True)
+        prompt=self.run_recovery(self.w)
+        self.assertEqual(self.retires,[],'a new commit is material progress: the root is not replaced')
+        self.assertNotIn('Recovery context',prompt)
+        self.assertEqual(m.json_read(self.w.recovery_file)['count'],1,'the new signature restarts the count at 1')
+
+    def test_active_root_is_never_counted_or_retired(self):
+        with patch.object(self.w,'quota_blocked',return_value=False),patch.object(self.w,'_cycle') as cycle, \
+             patch.object(self.w,'observe_pending',return_value={'state':'active','evidence':[],'text':''}), \
+             patch.object(self.w.project,'active_items',return_value=[]):
+            self.w.one_iteration()
+        cycle.assert_not_called()
+        self.assertFalse(self.w.recovery_file.exists(),'productive execution is not an ineffective attempt')
+        self.assertFalse((self.w.pdir/'fresh-root-due').exists())
+
+    def test_stopped_root_with_complete_evidence_advances_without_a_paid_turn(self):
+        pr={'number':7,'state':'open','draft':False,'merged_at':None,'base':{'ref':'main'},'head':{'sha':'a'*40}}
+        real_run=self.real_run
+        def fake_run(argv,**kw):
+            if '--retire-timed-out-root' in argv:
+                self.retires.append(argv)
+                self.w.pending.unlink(missing_ok=True)
+                return subprocess.CompletedProcess(argv,0,'','')
+            return real_run(argv,**kw)
+        with patch.object(m.subprocess,'run',side_effect=fake_run),patch.object(self.w,'related_pr',return_value=pr), \
+             patch.object(self.w,'code_evidence_complete',return_value=True),patch.object(self.w,'run_wrapper') as run, \
+             patch.object(self.w,'quota_blocked',return_value=False):
+            self.w._cycle('issue',1,self.url,None,observed={'state':'stopped','evidence':[],'text':''})
+        run.assert_not_called()
+        self.assertEqual(len(self.retires),1,'the stopped root is retired through the existing path')
+        self.assertEqual(m.json_read(self.w.cycle_state)['phase'],'ci')

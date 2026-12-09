@@ -142,6 +142,8 @@ The probe does not verify route equivalence with a standalone release-decision r
 
 An agent that reports an obstacle does not suspend its task. The controller keeps the checkpoint and retries the same task with the generic backoff. The next run is told to continue the same task and to investigate an alternative authorized approach. Legacy parked or blocked records from earlier versions are migrated into this same recovery path. The full state contract follows in a later change.
 
+**Same-root recovery budget.** Each same-root recovery run is an attempt. Its count is keyed by task, phase and an evidence signature made of the checkout HEAD and a digest of `git status --porcelain`, and is stored in `recovery.json`. Two attempts over unchanged evidence make the third admission retire the old root through the existing fresh-root path. A new commit, a changed working tree or a phase change resets the count. Controller stops, drains and quota deferrals are not attempts, and an active root is never counted. A stopped root whose deterministic phase evidence is already complete is retired without a paid turn.
+
 ## Release automation
 
 Releases use native, tag-triggered workflows. The controller and the owner publish releases. Agents never create tags or releases. The controller never creates a GitHub Release itself: the tag starts `release.yml`, which publishes it.

@@ -1097,6 +1097,7 @@ class ProjectWorker:
         self.pdir=self.state_home/"projects"/self.name
         self.pending=self.pdir/"cycle.pending"
         self.cycle_state=self.pdir/"cycle.json"
+        self.recovery_file=self.pdir/"recovery.json"
         self.retries_file=self.pdir/"retries.json"
         self.cache_file=self.pdir/"github-cache.json"
         self.worker_backoff=self.pdir/"worker-backoff.json"
@@ -1395,9 +1396,13 @@ class ProjectWorker:
         env=self.env()
         env["AUTONOMY_PHASE"]=phase
         self.memory_gate()
+        recovering=self.pending.exists()
+        budgeted=recovering and phase in self.RECOVERY_PHASES
+        if budgeted:
+            self.admit_recovery(kind,number,phase)
         fresh_due=self.pdir/"fresh-root-due"
         if fresh_due.exists():
-            # A recovery root timed out earlier: retire it (interrupt + verify) before any fresh root.
+            # A recovery root timed out or proved ineffective: retire it (interrupt + verify) before any fresh root.
             try:
                 retired=subprocess.run([sys.executable,self.wrapper,"--retire-timed-out-root"],cwd=self.directory,
                                        env=self.env(),capture_output=True,text=True,timeout=90)
@@ -1407,7 +1412,12 @@ class ProjectWorker:
                 LOG.critical("%s: timed-out recovery root not verified inactive; fresh root deferred, checkpoint retained: %s",self.name,exc)
                 return 75,"previous root not verified inactive; fresh root deferred, checkpoint retained"
             fresh_due.unlink(missing_ok=True)
-        recovering=self.pending.exists()
+            recovering=self.pending.exists()
+            budgeted=False  # the retired root is gone: this admission is a fresh root, not a recovery attempt
+            # Only a replaced root carries the failure context; the record is consumed either way.
+            prompt=self.consume_recovery_context(kind,number)+prompt
+        elif not recovering:
+            self.set_recovery_record(None)
         if self.global_cfg.get("_memory_runtime") is not None and phase != "selection":
             token=learning.grant(self.state_home,self.pdir,self.repo,kind,number,self.pending.exists())
             instructions=learning.instruction(self.pdir,token)
@@ -1444,6 +1454,11 @@ class ProjectWorker:
                 self.current=None
             if self.global_cfg.get("_memory_runtime") is not None and not self.pending.exists():
                 (self.pdir/"memory-grant.json").unlink(missing_ok=True)
+            # An admitted same-root recovery that returned on its own is an attempt; controller stop, drain and quota
+            # deferral are not (they say nothing about the root's effectiveness).
+            if budgeted and not self.stop.is_set() and not self.quota_blocked() and \
+                    not drain_requested(self.state_home,self.lock_path):
+                self.count_recovery_attempt(kind,number,phase)
             if stopped:
                 self.prune_logs()
                 if recovering and not self.stop.is_set() and self.pending.exists():
@@ -1661,6 +1676,112 @@ class ProjectWorker:
 
     def save_checkpoint(self, value: dict):
         json_atomic(self.cycle_state, value)
+
+    # Same-root recovery budget (issue #92). The record lives in recovery.json, so it survives restarts.
+    RECOVERY_PHASES = ("code", "repair")
+    RECOVERY_FRESH_AFTER = 2
+
+    def recovery_evidence(self) -> dict | None:
+        """Authoritative, deterministic failure evidence: checkout HEAD and a digest of the porcelain status.
+
+        Agent wording, polls, elapsed time and restarts are deliberately not part of it. None means unreadable
+        (the caller fails closed and counts nothing).
+        """
+        head = self.checkout_head()
+        try:
+            status = command(["git", "-C", str(self.directory), "status", "--porcelain=v1"])
+        except ControllerError:
+            return None
+        if head is None:
+            return None
+        return {"head": head, "status": hashlib.sha256(status.encode("utf-8")).hexdigest()}
+
+    def recovery_record(self) -> dict | None:
+        # Separate file: _cycle rewrites cycle.json from an in-memory copy, which would drop a record stored there.
+        record = json_read(self.recovery_file, None)
+        return record if isinstance(record, dict) else None
+
+    def set_recovery_record(self, record: dict | None):
+        if record is None:
+            self.recovery_file.unlink(missing_ok=True)
+        else:
+            json_atomic(self.recovery_file, record)
+
+    def admit_recovery(self, kind: str, number: int, phase: str):
+        """Before a same-root recovery run: force fresh-root recovery after repeated ineffective attempts.
+
+        The record counts attempts for one task, phase and evidence signature. Any change of phase or evidence
+        restarts the count at zero. Only a repeat over unchanged evidence with the threshold reached requests
+        the fresh root, which the existing retirement path then performs.
+        """
+        task = f"{kind}:{number}"
+        evidence = self.recovery_evidence()
+        record = self.recovery_record()
+        if evidence is None:
+            self.set_recovery_record(None)
+            return
+        if (not record or record.get("task") != task or record.get("phase") != phase
+                or record.get("evidence") != evidence):
+            self.set_recovery_record({"task": task, "phase": phase, "evidence": evidence, "count": 0})
+            return
+        if int(record.get("count", 0)) >= self.RECOVERY_FRESH_AFTER:
+            with (self.pdir / "fresh-root-due").open("w", encoding="utf-8") as flag:
+                flag.write("recovery attempts without progress\n")
+                flag.flush()
+                os.fsync(flag.fileno())
+
+    def count_recovery_attempt(self, kind: str, number: int, phase: str):
+        """Called after an admitted same-root recovery run returned without a controller stop, drain or quota deferral.
+
+        Unchanged evidence over the attempt is ineffective (count + 1). Changed evidence is material progress and
+        starts a new count at zero for the new signature. Unreadable evidence resets the record (fail closed).
+        """
+        record = self.recovery_record()
+        if not record or record.get("task") != f"{kind}:{number}" or record.get("phase") != phase:
+            return
+        evidence = self.recovery_evidence()
+        if evidence is None or evidence != record.get("evidence"):
+            self.set_recovery_record({"task": f"{kind}:{number}", "phase": phase, "evidence": evidence, "count": 0}
+                                     if evidence is not None else None)
+            return
+        record["count"] = int(record.get("count", 0)) + 1
+        self.set_recovery_record(record)
+
+    def consume_recovery_context(self, kind: str, number: int) -> str:
+        """Called once a fresh root has replaced the timed-out one: resets the count and returns bounded context."""
+        record = self.recovery_record()
+        self.set_recovery_record(None)
+        if not record or record.get("task") != f"{kind}:{number}":
+            return ""
+        count = int(record.get("count", 0))
+        if count < self.RECOVERY_FRESH_AFTER:
+            return ""
+        reason = str(self.retry_map().get(f"{kind}:{number}", {}).get("reason") or "").strip()[:250]
+        return ("Recovery context: the previous OpenCode root for this task made no verified progress after "
+                f"{count} recovery attempts" + (f"; last retry reason: {reason}" if reason else "")
+                + ". Pursue an alternative authorized approach and verify the phase evidence before finishing.\n\n")
+
+    def retire_root(self):
+        """Retire the timed-out or positively stopped recovery root through the wrapper. Raises when unverified."""
+        command([sys.executable, self.wrapper, "--retire-timed-out-root"],
+                cwd=self.directory, env=self.env(), timeout=90)
+
+    def stopped_root_complete(self, observed: dict | None, kind: str, number: int, pr: dict | None) -> bool:
+        """A stopped (not settled) root whose phase evidence is already complete needs no paid turn.
+
+        Only the deterministic evidence decides (an empty agent tail). The root is retired through the
+        existing path; any failure keeps the marker and falls back to ordinary recovery.
+        """
+        if not observed or observed["state"] != "stopped" or observed["evidence"]:
+            return False
+        if not self.code_evidence_complete(kind, number, pr):
+            return False
+        try:
+            self.retire_root()
+        except ControllerError as exc:
+            self.notice(f"stopped-root:{kind}:{number}", f"stopped root not retired; recovery continues: {str(exc)[:200]}")
+            return False
+        return True
 
     LEGACY_RELEASE_PHASES = ("release-approval", "release-publish", "release-verify")
 
@@ -3638,6 +3759,7 @@ class ProjectWorker:
         if not checkpoint:
             checkpoint={"kind":kind,"number":number,"url":url,"phase":"code",
                         "started":time.time()}
+            self.set_recovery_record(None)  # a new task never inherits another task's recovery count
             self.save_checkpoint(checkpoint)
         if item is not None and item["status"].lower() not in ("in progress", "review"):
             self.project.set_status(item,"In Progress")
@@ -3715,6 +3837,8 @@ class ProjectWorker:
                 tail=""
             else:
                 tail=self.observed_answer(observed,lambda _text: self.code_evidence_complete(kind,number,pr))
+                if tail is None and self.stopped_root_complete(observed,kind,number,pr):
+                    tail=""  # evidence complete without a paid turn; the stopped root is already retired
             if tail is None:
                 if self.quota_blocked() or (observed and not self.project_retry_due(key)):
                     return
@@ -3996,9 +4120,11 @@ class ProjectWorker:
                 tail=""
                 repair_candidate=self.open_repair_candidate(checkpoint)
             else:
-                if observed and observed["state"]=="settled":
+                if observed and observed["state"] in ("settled","stopped"):
                     repair_candidate=self.open_repair_candidate(checkpoint)
                 tail=self.observed_answer(observed,lambda _text: self.code_evidence_complete(kind,number,repair_candidate))
+                if tail is None and self.stopped_root_complete(observed,kind,number,repair_candidate):
+                    tail=""  # evidence complete without a paid turn; the stopped root is already retired
             if tail is None:
                 if self.quota_blocked() or (observed and not self.project_retry_due(key)):
                     return
