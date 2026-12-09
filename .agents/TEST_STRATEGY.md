@@ -61,9 +61,9 @@ Git config, removes GitHub/provider tokens, and puts failing shims for `gh`,
   existing required checks.
 - Deterministic, isolated fixtures; no network, paid services, real GitHub,
   OpenCode, providers, production credentials or the installed controller.
-- Behavior changes and bug fixes need offline regression evidence that fails
-  without the change; a suitable existing test may serve. Security fixes
-  likewise. Include negative cases where relevant (impersonation, forks,
+- Behavior changes, bug fixes and security fixes need offline regression
+  evidence that fails without the change; reuse or extend existing tests where
+  they suffice. Include negative cases where relevant (impersonation, forks,
   truncation, closed without merge, missing evidence).
 - No silent skipping: tests must not `skipTest` based on environment to hide
   failures. Full suite green is required for acceptance.

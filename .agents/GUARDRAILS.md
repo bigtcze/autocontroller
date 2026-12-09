@@ -6,11 +6,9 @@
   policy or repository settings to get a PR merged.
 - Never weaken quality gates: do not skip tests, add `continue-on-error`,
   path-filter required workflows, or make `required` pass when a dependency
-  failed, was cancelled or skipped. Removing, replacing or consolidating
-  redundant, obsolete, brittle or low-value tests is routine engineering per
-  `TEST_STRATEGY.md` (no owner approval) while preserving meaningful
-  behavioral/security coverage; explain the concrete reason and retained
-  coverage in the reviewed PR. Never remove or weaken a test to make CI pass.
+  failed, was cancelled or skipped. Test maintenance (removing or
+  consolidating redundant tests) is routine engineering per
+  `TEST_STRATEGY.md`. Never remove or weaken a test to make CI pass.
 - Preserve unrelated user work: never reset, clean, stash-drop or overwrite
   uncommitted changes you did not create.
 - No secrets, tokens, personal paths, runtime config, state or logs in the
