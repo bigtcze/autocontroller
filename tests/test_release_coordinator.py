@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import subprocess
 import tempfile
 import threading
 import time
@@ -2883,6 +2884,13 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
     """A due release waits for a ready native release workflow. Definitive breakage admits ONE repair Issue;
     transient or unreadable answers only wait. No tag or approval request is ever made without readiness."""
 
+    def setUp(self):
+        super().setUp()
+        # one_iteration reads the checkout branch: a real neutral checkout on main, as in production.
+        subprocess.run(['git', '-c', 'init.defaultBranch=main', 'init', '-q', str(self.checkout)], check=True)
+        subprocess.run(['git', '-C', str(self.checkout), '-c', 'user.name=t', '-c', 'user.email=t@example.invalid',
+                        'commit', '-q', '--allow-empty', '-m', 'init'], check=True)
+
     def _due_feature(self):
         self.set_baseline()
         self.set_main(MAIN_A)
@@ -2972,6 +2980,87 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
     # workflow is ready or disabled. Only an exact marker + controller author + legacy disabled line matches.
     LEGACY_DISABLED_LINE = 'AUTOCONTROLLER_BLOCKED: release workflow disabled in repository settings'
 
+    def _legacy_parked_for(self, n):
+        """A legacy parked/blocked record for this Issue, as the removed #50 machinery left it (its work is open)."""
+        parked = {'kind': 'issue', 'number': n, 'url': f'https://github.com/{REPO}/issues/{n}', 'phase': 'code',
+                  'started': 1.0, 'review_feedback': 'old', 'retry_same_task': True}
+        ctl.json_atomic(self.worker.retries_file, {f'issue:{n}': {
+            'failures': 1, 'until': 9e12, 'reason': 'blocked: waiting', 'parked': parked,
+            'blocked': {'signature': None, 'reason': 'waiting', 'checked_at': 1.0}}})
+
+    def test_one_iteration_closes_the_legacy_disabled_hold_before_any_agent_run(self):
+        """Finding 6 production path: the legacy Issue is closed by the one_iteration migration step, not by the
+        release gate (which open work never reaches). No agent run, the parked record drops, other work proceeds."""
+        self._due_feature()
+        n = self._legacy_disabled_issue()           # release-blocker, controller author, Backlog on the Project
+        self._legacy_parked_for(n)
+        self.store.set_workflow(REPO, 'release.yml', state='disabled_manually')
+        runs = []
+        with mock.patch.object(ctl.ProjectWorker, 'run_wrapper', autospec=True,
+                               side_effect=lambda *a, **k: runs.append(a) or (0, '')):
+            self.worker.one_iteration()
+        self.assertTrue(self._issue_closed(n), 'the legacy hold is closed in the one_iteration pass')
+        self.assertEqual(self.store.project_status(PROJECT, n), 'Done')
+        self.assertEqual(runs, [], 'no agent run is dispatched for the closed hold')
+        self.assertFalse(self.worker.cycle_state.exists(), 'the restored checkpoint is dropped')
+        self.assertNotIn(f'issue:{n}', json.loads(self.worker.retries_file.read_text()),
+                         'the parked record goes with the closed Issue')
+        self.assertTrue((self.worker.pdir / 'legacy-workflow-issues-reconciled').exists())
+        closes = [a for a in self.store.mutation_argvs(['gh', 'issue', 'close']) if str(n) in a]
+        self.assertEqual(len(closes), 1, 'closed exactly once')
+        self.assertEqual(closes[0][closes[0].index('--reason') + 1], 'completed', 'closed with reason completed')
+        self.assertEqual(len(self.store.read()['repos'][REPO]['comments'].get(str(n), [])), 1,
+                         'one fixed comment explains the closure')
+
+    def test_legacy_reconciliation_runs_even_when_release_is_disabled(self):
+        # A legacy Issue is a selectable Backlog item whether or not release is enabled: the step must not depend
+        # on release_cfg.enabled.
+        self._due_feature()
+        n = self._legacy_disabled_issue()
+        self.worker.release_cfg['enabled'] = False
+        with mock.patch.object(ctl.ProjectWorker, 'run_wrapper', autospec=True, return_value=(0, '')):
+            self.worker.one_iteration()
+        self.assertTrue(self._issue_closed(n), 'the legacy hold is closed even with release disabled')
+
+    def test_completed_legacy_reconciliation_is_not_repeated_on_the_next_pass(self):
+        self._due_feature()
+        self._legacy_disabled_issue()
+        with mock.patch.object(ctl.ProjectWorker, 'run_wrapper', autospec=True, return_value=(0, '')):
+            self.worker.one_iteration()
+        calls = []
+        real = ctl.gh_api_pages
+
+        def counting(path, *a, **k):
+            calls.append(path)
+            return real(path, *a, **k)
+        with mock.patch.object(ctl, 'gh_api_pages', side_effect=counting), \
+                mock.patch.object(ctl.ProjectWorker, 'run_wrapper', autospec=True, return_value=(0, '')):
+            self.worker.one_iteration()
+        self.assertFalse([p for p in calls if 'creator=' in p and 'release-blocker' in p],
+                         'a completed reconciliation makes no legacy listing call on later passes')
+
+    def test_failed_legacy_close_admits_nothing_and_the_next_pass_completes_it(self):
+        self._due_feature()
+        n = self._legacy_disabled_issue()
+        self._legacy_parked_for(n)
+        self.store.set_workflow(REPO, 'release.yml', state='disabled_manually')
+        self.store.fail_next('issue close %d' % n)      # the first close attempt fails
+        runs = []
+        with mock.patch.object(ctl.ProjectWorker, 'run_wrapper', autospec=True,
+                               side_effect=lambda *a, **k: runs.append(a) or (0, '')):
+            with self.assertRaises(ctl.ControllerError):
+                self.worker.one_iteration()
+            self.assertFalse((self.worker.pdir / 'legacy-workflow-issues-reconciled').exists(),
+                             'no completion flag after a failed close')
+            self.assertFalse(self._issue_closed(n))
+            self.assertEqual(self.store.project_status(PROJECT, n), 'Done',
+                             'Done is set before the close, so a failed close is still retried')
+            self.assertEqual(runs, [], 'a failed reconciliation admits no agent run and no selection')
+            self.worker.one_iteration()
+        self.assertTrue(self._issue_closed(n), 'the next pass completes the reconciliation')
+        self.assertEqual(runs, [], 'still no agent run once it is closed')
+        self.assertTrue((self.worker.pdir / 'legacy-workflow-issues-reconciled').exists())
+
     def _legacy_disabled_issue(self, *, author=None, body_line=None, title='Release workflow needs repair'):
         marker = ctl.ProjectWorker.RELEASE_WORKFLOW_MARKER.format(wf='release.yml')
         body = (f"{marker}\nRelease is paused. The native release workflow `.github/workflows/release.yml` is "
@@ -2982,33 +3071,6 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
 
     def _issue_closed(self, n):
         return self.store.issue(REPO, n)['state'] == 'closed'
-
-    def test_legacy_disabled_issue_is_closed_once_the_workflow_is_active(self):
-        self._due_feature()
-        n = self._legacy_disabled_issue()
-        self.run_release()
-        self.assertTrue(self._issue_closed(n), 'a legacy disabled Issue closes once the workflow is active')
-        closes = [a for a in self.store.mutation_argvs(['gh', 'issue', 'close']) if str(n) in a]
-        self.assertEqual(len(closes), 1, 'closed exactly once')
-        self.assertEqual(closes[0][closes[0].index('--reason') + 1], 'completed', 'closed with reason completed')
-        self.assertEqual(self.store.project_status(PROJECT, n), 'Done')
-        self.assertEqual(len(self.store.read()['repos'][REPO]['comments'].get(str(n), [])), 1,
-                         'one fixed comment explains the closure')
-        self.run_release()
-        self.assertEqual(len(self.store.read()['repos'][REPO]['comments'].get(str(n), [])), 1,
-                         'a second pass is a no-op: no second comment')
-
-    def test_legacy_disabled_issue_is_closed_while_the_workflow_is_disabled(self):
-        # While disabled no Issue is needed: the leftover legacy Issue is closed, and the owner setting still holds.
-        self._due_feature()
-        n = self._legacy_disabled_issue()
-        self.store.set_workflow(REPO, 'release.yml', state='disabled_manually')
-        self.run_release()
-        self.assertTrue(self._issue_closed(n))
-        # The fixed closing comment and close are the only writes; no coordinator, approval or tag is created.
-        self.assertIsNone(self.coord().get('number'), 'no coordinator Issue is created while disabled')
-        self.assertIsNone(self.store.tag(REPO, 'v1.3.0'), 'no tag is pushed while disabled')
-        self.assertFalse(self.store.read()['repos'][REPO].get('dispatches'))
 
     def test_foreign_author_legacy_look_alike_is_untouched(self):
         self._due_feature()

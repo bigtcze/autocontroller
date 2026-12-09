@@ -3377,14 +3377,29 @@ class ProjectWorker:
 
     LEGACY_DISABLED_LINE = "AUTOCONTROLLER_BLOCKED: release workflow disabled in repository settings"
 
-    def close_legacy_disabled_issues(self, viewer: dict, wf: str):
-        """Close pre-#92 "release workflow disabled" repair Issues, once the gate has observed ready or disabled.
+    LEGACY_FLAG = "legacy-workflow-issues-reconciled"
 
-        Matches only open, non-PR `release-blocker` Issues that carry the exact marker for this workflow, the
-        controller's own numeric author id, and the exact legacy disabled line. A read failure raises and closes
-        nothing. Each closure posts one fixed comment, closes with reason completed, and sets the Project item to
-        Done when the item is on this board. Idempotent: a closed Issue is no longer listed.
+    def reconcile_legacy_workflow_issues(self):
+        """One-time migration: close pre-#92 "release workflow disabled" repair Issues, before any task runs.
+
+        Runs from one_iteration, not from the release gate: open work never reaches the gate, and a Backlog Issue
+        held the release open forever. The legacy disabled-reason Issue is obsolete in every workflow state (disabled
+        needs no Issue; a broken workflow gets a fresh repair Issue from the gate), so the step does not depend on it.
+
+        Matches only open, non-PR `release-blocker` Issues with the exact marker for the configured workflow, the
+        controller viewer's numeric id, and the exact legacy disabled line. Per Issue: set the Project item to Done,
+        then close with reason completed, then post one fixed comment. Done goes first because a Backlog item holds
+        release until it is terminal, and an Issue that is already closed is no longer listed, so a failed Done
+        after a close would never be retried. A failed close leaves the Issue listed and Done already set, so the
+        next pass closes it. A lost comment is acceptable. A read or close failure raises before any selection or
+        agent run; the flag is written only after a complete pass, so later passes skip the step.
+
+        Runs whether or not release is enabled: the Issue is a selectable Backlog item in either case.
         """
+        if (self.pdir / self.LEGACY_FLAG).exists():
+            return
+        viewer = self.viewer()
+        wf = str(self.release_cfg.get("workflow", "release.yml"))
         marker = self.RELEASE_WORKFLOW_MARKER.format(wf=wf)
         rows = gh_api_pages(f"repos/{self.repo}/issues?state=open&creator={viewer['login']}&labels={urllib.parse.quote(self.blocker_label(), safe='')}&per_page=100")
         for row in rows:
@@ -3395,29 +3410,28 @@ class ProjectWorker:
             if not lines or lines[0].strip() != marker or self.LEGACY_DISABLED_LINE not in lines:
                 continue
             number = int(row["number"])
+            item = self.project.item(number)
+            if item is not None and item["status"].lower() != "done":
+                self.project.set_status(item, "Done")
+            command(["gh", "issue", "close", str(number), "--repo", self.repo, "--reason", "completed"], timeout=90)
             gh_json("api", "--method", "POST", f"repos/{self.repo}/issues/{number}/comments",
                     "-f", "body=This legacy hold is no longer used: a disabled release workflow now pauses releases "
                            "without an Issue, and release resumes automatically once the workflow is active. "
                            "No action is needed.")
-            command(["gh", "issue", "close", str(number), "--repo", self.repo, "--reason", "completed"], timeout=90)
-            item = self.project.item(number)
-            if item is not None and item["status"].lower() != "done":
-                self.project.set_status(item, "Done")
             self.notice(f"legacy-workflow-issue-closed:{number}",
-                        f"legacy release workflow hold #{number} closed; the workflow is ready or disabled", warning=False)
+                        f"legacy release workflow hold #{number} closed; release no longer needs it", warning=False)
+        json_atomic(self.pdir / self.LEGACY_FLAG, {"reconciled": True})
 
     def release_workflow_gate(self, viewer: dict, main: str) -> bool:
         """True only when the native release workflow is ready. Definitive breakage admits one repair Issue."""
         state,reason=self.release_workflow_state(main)
         if state=="ready":
-            self.close_legacy_disabled_issues(viewer, str(self.release_cfg.get("workflow","release.yml")))
             return True
         if state=="broken":
             self.ensure_workflow_repair_issue(viewer,reason)
             return False
         if state=="disabled":
-            # Owner setting, not a repository defect: no Issue is needed. Legacy holds from earlier builds are closed.
-            self.close_legacy_disabled_issues(viewer, str(self.release_cfg.get("workflow","release.yml")))
+            # Owner setting, not a repository defect: no Issue is needed. Re-evaluated on every pass.
             self.notice("release-workflow-disabled","release workflow is disabled in repository settings; release waits until it is active again",period=86400)
             return False
         # Stable message (dedupe works): the reason is a fixed class, never raw GitHub error text.
@@ -4315,6 +4329,7 @@ class ProjectWorker:
                 self.notice("legacy:"+path,f"legacy checkpoint {path} exists; work deferred")
                 return self.interval
         self.migrate_legacy_blockers()
+        self.reconcile_legacy_workflow_issues()
         checkpoint=self.migrate_legacy_review(json_read(self.cycle_state,None))
         observed=None
         if self.pending.exists():

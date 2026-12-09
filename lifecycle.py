@@ -1408,7 +1408,7 @@ def shared_quota_blocked(state_dir: Path) -> bool:
     if raw is None:
         return False
     try:
-        return bool(ai_quota._blocked_state(ai_quota._validate_state(raw)))
+        return bool(ai_quota.is_blocked(ai_quota.validate_state(raw)))
     except Exception:
         return False
 
