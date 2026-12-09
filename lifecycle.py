@@ -1378,6 +1378,57 @@ def github_api_lines(path: Path, now: float | None = None) -> list[str]:
     return lines
 
 
+STATUS_REASON_LIMIT = 120
+VERIFY_PHASES = ('ci', 'merge', 'postmerge')
+RECOVERY_STATUS_PHASES = ('code', 'repair')
+
+
+def _disabled_projects(target: Path) -> set[str]:
+    """Names of projects whose config entry says `enabled: false`. Unreadable config disables nothing here."""
+    doc = _read_json(target / 'config.json')
+    if not isinstance(doc, dict) or not isinstance(doc.get('projects'), list):
+        return set()
+    return {p['name'] for p in doc['projects']
+            if isinstance(p, dict) and p.get('enabled', True) is False and isinstance(p.get('name'), str)}
+
+
+def project_state(pdir: Path, *, disabled: bool = False, now: float | None = None) -> str:
+    """One derived execution state per project, computed from existing files only (no persisted state machine).
+
+    Decision order: DISABLED, then RUNNING (an unfinished wrapper marker), then WAITING (a retry in the future),
+    then VERIFYING (ci/merge/postmerge), then RECOVERING (code/repair with recovery evidence), else IDLE or RUNNING
+    while a checkpoint exists. The reason is bounded and secret-free: it is the controller's own retry reason.
+    """
+    if disabled:
+        return 'DISABLED'
+    now = time.time() if now is None else now
+    cycle = _read_json(pdir / 'cycle.json')
+    checkpoint = cycle if isinstance(cycle, dict) else {}
+    phase = checkpoint.get('phase')
+    if (pdir / 'cycle.pending').exists():
+        return 'RUNNING'
+    retries = _read_json(pdir / 'retries.json')
+    retries = retries if isinstance(retries, dict) else {}
+    key = f"{checkpoint.get('kind')}:{checkpoint.get('number')}" if checkpoint else 'selection:0'
+    entry = retries.get(key) if isinstance(retries.get(key), dict) else None
+    if entry is not None:
+        try:
+            until = float(entry.get('until', 0))
+        except (TypeError, ValueError):
+            until = 0.0
+        if until > now:
+            reason = str(entry.get('reason') or 'retry scheduled')[:STATUS_REASON_LIMIT]
+            when = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(until))
+            return f'WAITING until {when} ({reason})'
+    if phase in VERIFY_PHASES:
+        return 'VERIFYING'
+    if phase in RECOVERY_STATUS_PHASES and (entry is not None or (pdir / 'recovery.json').exists()):
+        return 'RECOVERING'
+    if phase is None:
+        return 'IDLE'
+    return 'RUNNING'
+
+
 def status_lines(target: Path, *, active: bool | None) -> list[str]:
     """Human-readable status. Read-only: takes the service state from the caller.
 
@@ -1393,11 +1444,13 @@ def status_lines(target: Path, *, active: bool | None) -> list[str]:
         lines.append('rollback/incoming: present (an update did not finish)')
     projects = target / 'state' / 'projects'
     names = sorted(p.name for p in projects.iterdir() if p.is_dir()) if projects.is_dir() else []
+    disabled = _disabled_projects(target)
     for name in names:
         cycle = _read_json(projects / name / 'cycle.json')
         phase = cycle.get('phase', 'unknown') if isinstance(cycle, dict) else 'idle'
         pending = ' (cycle.pending present)' if (projects / name / 'cycle.pending').exists() else ''
         lines.append(f'project {name}: phase {phase}{pending}')
+        lines.append(f'project {name}: state {project_state(projects / name, disabled=name in disabled)}')
     if not names:
         lines.append('projects: none with state')
     lines.extend(github_api_lines(target / 'state' / 'github-api.json'))

@@ -49,6 +49,9 @@ SHARED_QUOTA_FILE = "ai-cooldown.json"
 # Returned by the release-decision evidence reader for a present but malformed native variant.
 _MALFORMED_RELEASE_VARIANT = object()
 QUOTA_POLL_SECONDS = 60
+# Checkpoint phases that never start an agent session. While the shared quota is blocked an existing
+# checkpoint in these phases still reconciles (respecting its retry gate). code, repair and selection never do.
+QUOTA_RECONCILED_PHASES = ("ci", "merge", "postmerge")
 # Graceful drain handshake, written by the user-invoked updater (request) and the main loop (ready).
 DRAIN_REQUEST = "drain.request"
 DRAIN_READY = "drain.ready"
@@ -1913,6 +1916,15 @@ class ProjectWorker:
     def save_release_state(self, state: dict):
         json_atomic(self.release_state,state)
 
+    def release_verify_pass(self, items: list[dict]):
+        """Verify-only release pass (no AI). Failures must not stop development: the coordinator stays in verify."""
+        try:
+            self.release_step(items, ai_allowed=False)
+        except GitHubRateLimited:
+            raise
+        except ControllerError as exc:
+            self.notice("release-verify", f"release verification failed; development continues ({exc})")
+
     def release_verifying(self) -> bool:
         """True while the coordinator is in the post-tag verify phase (the tag is already pushed)."""
         coord=self.load_release_state().get("coordinator")
@@ -3766,7 +3778,8 @@ class ProjectWorker:
         phase=checkpoint.get("phase","code")
         if phase=="ci" and self.pending.exists() and not self.release_settled():
             return
-        if self.quota_blocked() and (not observed or observed["state"]!="settled"):
+        if (self.quota_blocked() and (not observed or observed["state"]!="settled")
+                and phase not in QUOTA_RECONCILED_PHASES):
             return
         pr=self.related_pr(kind,number,checkpoint)
         if pr and pr.get("base",{}).get("ref") != self.base_branch:
@@ -4225,12 +4238,18 @@ class ProjectWorker:
                 return QUOTA_POLL_SECONDS
         blocked=self.quota_blocked()
         if blocked and (not observed or observed["state"]!="settled"):
-            # Keep the pre-existing allowance for deterministic release coordination.
-            if not checkpoint and self.release_enabled() and isinstance(self.load_release_state().get("coordinator"),dict):
-                items=self.project.active_items()
-                if not self.open_work(items,renovate_prs(self.repo),self.retry_map()):
-                    self.release_step(items,ai_allowed=False)
-            return QUOTA_POLL_SECONDS
+            if checkpoint and checkpoint.get("phase") in QUOTA_RECONCILED_PHASES:
+                # Reconciled below, through the same retry gate; no agent session can start there.
+                pass
+            else:
+                # Keep the pre-existing allowance for deterministic release coordination.
+                if not checkpoint and self.release_enabled() and isinstance(self.load_release_state().get("coordinator"),dict):
+                    items=self.project.active_items()
+                    if not self.open_work(items,renovate_prs(self.repo),self.retry_map()):
+                        self.release_step(items,ai_allowed=False)
+                    elif self.release_verifying():
+                        self.release_verify_pass(items)
+                return QUOTA_POLL_SECONDS
         if not blocked:
             if (observed and observed["state"]=="unstarted" and
                     not (json_read(self.pending,{}) or {}).get("session_id")):
@@ -4299,13 +4318,7 @@ class ProjectWorker:
         if not self.open_work(project_items,prs,retries):
             self.release_step(project_items)
         elif self.release_verifying():
-            # Verification failures must not stop development: the coordinator stays in verify and is retried.
-            try:
-                self.release_step(project_items,ai_allowed=False)
-            except GitHubRateLimited:
-                raise
-            except ControllerError as exc:
-                self.notice("release-verify",f"release verification failed; development continues ({exc})")
+            self.release_verify_pass(project_items)
         if eligible:
             idle=json_read(self.selector_skip,{}) or {}
             if idle and float(idle.get("review_after",0))>time.time():

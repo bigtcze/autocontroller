@@ -1294,6 +1294,71 @@ class CrashRecoveryTests(E2EBase):
         self.assertEqual(len(self.sessions()), 1, 'restarts never start a second AI session')
 
 
+class QuotaBlockedReconcileTests(E2EBase):
+    """Shared AI quota is blocked. Checkpoints in ci/merge/postmerge still reconcile (no agent session);
+    a code checkpoint never starts a paid run. The block is the `quota_blocked` seam: a restart builds a new
+    worker, so the patch is class-wide for the duration of each `with` block."""
+
+    def _blocked(self):
+        return unittest.mock.patch.object(ew.ctl.ProjectWorker, 'quota_blocked', return_value=True)
+
+    def _ready_pr(self) -> int:
+        self.world.add_project('alpha', R, 1)
+        return self.gh.add_pr(R, title='Ready', body='', head_sha=SHA_FIX, head_ref='renovate/ready',
+                              user=ew.eg.RENOVATE_USER)
+
+    def test_blocked_ci_checkpoint_with_passed_check_merges_exact_sha_then_postmerge_completes_without_ai(self):
+        pr = self._ready_pr()
+        self.world.script('alpha', [self._reviewed('renovate verified', pr)])
+        self.step_until('ci')
+        self.gh.set_checks(R, pr, SHA_FIX, [{'name': 'required', 'bucket': 'pass'}])
+        sessions_before = len(self.sessions())
+        with self._blocked():
+            self.step_until('postmerge')  # ci -> merge -> postmerge while the quota is blocked
+            self.assertEqual(len(self.merges()), 1, 'the exact-SHA merge runs while the quota is blocked')
+            self.assertIn(SHA_FIX, self.merges()[0], 'the merge is pinned to the checked head SHA')
+            merge_sha = self.gh.pr(R, pr)['merge_commit_sha']
+            self.gh.set_run(R, merge_sha, 'completed', 'success')
+            self.restart().one_iteration()  # green main CI completes the task
+        self.assertIsNone(self.checkpoint(), 'green main CI completes the task')
+        self.assertEqual(len(self.merges()), 1)
+        self.assertEqual(len(self.sessions()), sessions_before, 'no paid call while the quota is blocked')
+
+    def test_blocked_ci_checkpoint_with_failed_check_returns_to_code_then_agent_runs_after_gate_clears(self):
+        pr = self._ready_pr()
+        self.world.script('alpha', [self._reviewed('renovate verified', pr)])
+        self.step_until('ci')
+        self.gh.set_checks(R, pr, SHA_FIX, [{'name': 'required', 'bucket': 'fail'}])
+        sessions_before = len(self.sessions())
+        with self._blocked():
+            self.restart().one_iteration()  # ci sees the failed required check
+            checkpoint = self.checkpoint()
+            self.assertEqual(checkpoint['phase'], 'code', 'a failed required check returns the task to code')
+            self.assertIn('Required PR CI failed', checkpoint.get('review_feedback', ''))
+            self.assertEqual(len(self.sessions()), sessions_before, 'no paid call while the quota is blocked')
+            self.restart().one_iteration()  # code under the block: no agent session
+            self.assertEqual(len(self.sessions()), sessions_before, 'code never starts a paid run while blocked')
+        # Gate clears: the retry backoff expires and the quota is free, so the agent runs with the feedback.
+        self.expire_retries('alpha')
+        self.world.script('alpha', [{'output': 'coding done'}])
+        self.drive('alpha', 1)
+        self.assertGreater(len(self.sessions()), sessions_before, 'the agent runs once the gate clears')
+        self.assertEqual(self.sessions()[-1]['phase'], 'code')
+
+    def test_blocked_code_checkpoint_makes_no_paid_call(self):
+        self.world.add_project('alpha', R, 1)
+        issue = self.gh.add_issue(R, title='Feature C', body='c', project='example-owner/1', status='Backlog')
+        self.world.script('alpha', [{'output': 'AUTOCONTROLLER_SELECT_ISSUE #%d' % issue}])
+        self.drive('alpha', 1)
+        self.assertEqual(self.checkpoint()['phase'], 'code')
+        sessions_before = len(self.sessions())
+        self.world.script('alpha', [{'output': 'coding done'}])
+        with self._blocked():
+            self.drive('alpha', 2)
+        self.assertEqual(len(self.sessions()), sessions_before, 'a code checkpoint never starts a paid run while blocked')
+        self.assertEqual(self.checkpoint()['phase'], 'code')
+
+
 class FakeChecksExitCodeTests(E2EBase):
     """Minor 4: the fake `gh pr checks` uses the real exit codes (8 pending, 1 fail, 0 pass).
 

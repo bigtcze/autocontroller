@@ -274,6 +274,43 @@ class StatusTest(unittest.TestCase):
         (pdir / 'cycle.pending').write_text('')
         self.assertIn('project demo-1234: phase ci (cycle.pending present)', self.lines())
 
+    def test_derived_execution_state_for_checkpoint_retry_and_disabled_projects(self):
+        now = 5_000.0
+        projects = self.target / 'state' / 'projects'
+        (projects / 'ver').mkdir(parents=True)
+        (projects / 'ver' / 'cycle.json').write_text(json.dumps({'phase': 'ci', 'kind': 'issue', 'number': 7}))
+        self.assertEqual(lc.project_state(projects / 'ver', now=now), 'VERIFYING')
+
+        (projects / 'pend').mkdir()
+        (projects / 'pend' / 'cycle.json').write_text(json.dumps({'phase': 'ci', 'kind': 'issue', 'number': 8}))
+        (projects / 'pend' / 'cycle.pending').write_text('')
+        self.assertEqual(lc.project_state(projects / 'pend', now=now), 'RUNNING')
+
+        # A future retry is WAITING with its bounded reason and next eligible time.
+        (projects / 'wait').mkdir()
+        (projects / 'wait' / 'cycle.json').write_text(json.dumps({'phase': 'code', 'kind': 'issue', 'number': 9}))
+        long_reason = 'x' * 500
+        (projects / 'wait' / 'retries.json').write_text(json.dumps(
+            {'issue:9': {'failures': 1, 'until': now + 600, 'reason': long_reason}}))
+        state = lc.project_state(projects / 'wait', now=now)
+        self.assertTrue(state.startswith('WAITING until 1970-01-01T01:33:20Z ('), state)
+        self.assertLessEqual(len(state), len('WAITING until 1970-01-01T01:33:20Z (') + lc.STATUS_REASON_LIMIT + 1)
+
+        # A code checkpoint with recovery evidence after its retry expired is RECOVERING.
+        (projects / 'rec').mkdir()
+        (projects / 'rec' / 'cycle.json').write_text(json.dumps({'phase': 'repair', 'kind': 'renovate', 'number': 3}))
+        (projects / 'rec' / 'recovery.json').write_text(json.dumps({'phase': 'repair'}))
+        self.assertEqual(lc.project_state(projects / 'rec', now=now), 'RECOVERING')
+
+        # Config `enabled: false` is DISABLED even when a checkpoint is left behind.
+        (self.target / 'config.json').write_text(json.dumps({'projects': [
+            {'name': 'off', 'enabled': False}, {'name': 'on'}]}))
+        self.assertEqual(lc._disabled_projects(self.target), {'off'})
+        self.assertEqual(lc.project_state(projects / 'ver', disabled=True, now=now), 'DISABLED')
+        lines = self.lines()
+        self.assertIn('project ver: state VERIFYING', lines)
+        self.assertIn('project pend: state RUNNING', lines)
+
     def test_reports_drain_files_and_memory_marker(self):
         (self.target / 'state' / lc.DRAIN_REQUEST).write_text('{}')
         (self.target / 'state' / 'memory').mkdir(parents=True)

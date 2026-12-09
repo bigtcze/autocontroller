@@ -81,7 +81,7 @@ Repositories that cannot use branch protection or rulesets cannot be onboarded u
 - If Engram reports that an existing process still owns the store, stop that process before a restart. Do not delete the store to get past the error.
 - The updater's staged copy is not a backup. See [MEMORY.md](MEMORY.md).
 
-## A task stays parked or waits
+## A task waits or is recovering
 
 - **Agent reported an obstacle.** The task is not suspended. It keeps its checkpoint and retries automatically with backoff, continuing the same task. No manual unblocking is needed. See [ARCHITECTURE.md](ARCHITECTURE.md#agent-obstacles).
 - **Waiting on review evidence.** The controller needs a fresh oracle review of the exact head tree with an `ORACLE_REVIEW_OUTCOME` line. Repeated missing evidence gets an hourly retry. See [ARCHITECTURE.md](ARCHITECTURE.md#review-protocol).

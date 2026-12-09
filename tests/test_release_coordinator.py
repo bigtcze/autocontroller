@@ -2644,6 +2644,22 @@ class ReleaseVerifyAndBlockerLabelScenario(CoordinatorHarness):
         self.assertEqual(self.state(), {'decision': None})
         self.assertEqual(self.store.project_status(PROJECT, unrelated), 'In Progress', 'unrelated work is untouched')
 
+    def test_verify_completes_through_one_iteration_while_quota_is_blocked_and_work_is_open(self):
+        # The shared AI quota is blocked. Verification is AI-free, so the tagged coordinator still closes.
+        self._stub_gates()
+        self._feature_to_publish()
+        number = self.coord()['number']
+        self._push_tag()
+        self.publish_release('v1.3.0', assets=[], days_ago=0)
+        unrelated = self.store.add_issue(REPO, title='unrelated', body='', project=f'{OWNER}/7', status='In Progress')
+        ai_before = self.ai_count()
+        with mock.patch.object(ctl.ProjectWorker, 'quota_blocked', return_value=True):
+            self.worker.one_iteration()
+        self.assertEqual(self.ai_count(), ai_before, 'verification makes no AI call while quota is blocked')
+        self.assertEqual(self.store.issue(REPO, number)['state'], 'closed', 'the tagged coordinator closes under a block')
+        self.assertEqual(self.store.project_status(PROJECT, number), 'Done')
+        self.assertEqual(self.store.project_status(PROJECT, unrelated), 'In Progress', 'unrelated work is untouched')
+
     def test_a_failing_verify_does_not_stop_development_selection_through_one_iteration(self):
         # The verify-only pass runs while work is open. A tag at the wrong commit is a ControllerError there;
         # it must be noticed and must not stop new development selection, nor close or move the coordinator.

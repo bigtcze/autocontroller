@@ -140,7 +140,43 @@ The probe does not verify route equivalence with a standalone release-decision r
 
 ## Agent obstacles
 
-An agent that reports an obstacle does not suspend its task. The controller keeps the checkpoint and retries the same task with the generic backoff. The next run is told to continue the same task and to investigate an alternative authorized approach. Legacy parked or blocked records from earlier versions are migrated into this same recovery path. The full state contract follows in a later change.
+An agent that reports an obstacle does not suspend its task. The controller keeps the checkpoint (a clean run with no open PR instead hands off with a normal retry entry, so the same Issue is selected again once due) and retries the same task with the generic backoff. The next run is told to continue the same task and to investigate an alternative authorized approach. Legacy parked or blocked records from earlier versions are migrated into this same recovery path. *Enforced by the controller; the agent's wording is prompt-directed.*
+
+## Execution state and recovery
+
+The controller derives each project's execution state from files it already keeps: `config.json`, `cycle.pending`, `cycle.json`, `retries.json` and `recovery.json`. It stores no separate state machine. The `status` command (`onboarding.py status`, from `lifecycle.status_lines`) shows it as `project NAME: state X`, next to the existing phase line. DISABLED is shown for leftover state only: the controller creates no worker for a disabled project.
+
+| State | Entry | Exit |
+| --- | --- | --- |
+| DISABLED | The project entry in `config.json` has `enabled: false`. | `enabled` is set back to true. |
+| RUNNING | `cycle.pending` exists, or a checkpoint is in an agent phase with no retry in the future. | The wrapper settles and the checkpoint moves on. |
+| WAITING | A retry for the current checkpoint (or the selection key) has an `until` in the future. The status shows the next eligible time and a bounded reason. | `until` passes. The task then reconciles through the same gate. |
+| VERIFYING | Checkpoint phase `ci`, `merge` or `postmerge`. No agent session runs in these phases. | Green required check and merge, then green main CI, completes the task. A failure moves it to `code` or `repair`. |
+| RECOVERING | Checkpoint phase `code` or `repair` with a retry or a `recovery.json` record. | A new PR or commit is made, or the task is retired to a fresh root. |
+| IDLE | No checkpoint. | A new Issue or Renovate PR is selected. |
+
+*Enforced.* Decision order in `one_iteration` and `_cycle`: disabled projects get no worker; then drain and ownership checks; observe any owned pending execution; phase completion (`ci`, `merge`, `postmerge`); corrective action (`code` or `repair` after a failure); prerequisites (clean checkout, bootstrap, memory); execute the due checkpoint; then admit new work only when no task is open.
+
+**Quota.** While the shared AI quota is blocked, a checkpoint in `ci`, `merge` or `postmerge` still reconciles through the retry gate, because no agent session can start there. `code`, `repair` and `selection` never start a paid run while blocked. Release verification is AI-free, so it finishes during a block when development work is open. *Enforced; the live quota behaviour is not verified.*
+
+**Development phases.** `selection` picks an Issue, `code` implements it, `ci` waits for the required check and the review evidence, `merge` merges the exact head, `postmerge` waits for main CI, and `repair` fixes a red main. Only `code` and `repair` use the same-root recovery budget. *Enforced.*
+
+**Release phases.** `release_prepare`, `release_qualify`, `release_approval`, `release_publish` and `release_verify` run only when no development work is open. Verification is the exception: it runs whenever a tag is already pushed. A failed verification is noticed and retried, and it never stops development. *Enforced.*
+
+**Same-root budget and fresh root.** Two same-root attempts over unchanged evidence make the third retire the root. A new commit, a changed working tree or a phase change resets the count. *Enforced.* See the budget paragraph below.
+
+**Agent obstacles never suspend or complete work.** Agent output that reports an obstacle, a failure or a success never changes the controller's state on its own. Completion needs deterministic evidence (see the enforced gates). *Enforced by the controller; the agent's wording is prompt-directed.*
+
+**Legacy migration.** Parked and blocked holds from earlier versions are moved into the unified recovery path once, idempotently, and without AI or network calls. *Enforced; tested offline in `tests/test_unified_recovery.py`.*
+
+**Recovery ownership.**
+
+| Actor | Owns |
+| --- | --- |
+| Controller | Checkpoints, retries, the recovery budget, the quota gate, merges and release decisions. |
+| OpenCode | The agent sessions it runs. The controller observes them through native state and never reads their prose as evidence. |
+| GitHub | The PR, check and workflow state that gates every merge and release. |
+| Agents | The code, reviews and PR content inside a session. They report, and they never decide completion. |
 
 **Same-root recovery budget.** Each same-root recovery run is an attempt. Its count is keyed by task, phase and an evidence signature made of the checkout HEAD and a digest of `git status --porcelain`, and is stored in `recovery.json`. Two attempts over unchanged evidence make the third admission retire the old root through the existing fresh-root path. A new commit, a changed working tree or a phase change resets the count. Controller stops, drains and quota deferrals are not attempts, and an active root is never counted. A stopped root whose deterministic phase evidence is already complete is retired without a paid turn.
 
