@@ -258,8 +258,7 @@ class ProjectReads(unittest.TestCase):
         # Budget probes once after an unheadered throttle; the first subprocess call is the GraphQL response.
         body = json.dumps({'errors': [{'type': 'RATE_LIMITED', 'message': 'API rate limit exceeded'}], 'data': None})
         budget = m.github_api.Budget()
-        budget.configure(Path(tempfile.gettempdir()) / 'test-github-api.json', stop=threading.Event(),
-                         write=lambda *_: None, read=lambda *_: None)
+        budget.configure(None, stop=threading.Event())  # memory-only: this test never persists the budget
         with patch.object(m.github_api, 'API', budget), \
              patch.object(budget, '_exec', side_effect=[(0, body, ''), (0, '{}', '')]) as execute:
             with self.assertRaises(m.GitHubRateLimited):

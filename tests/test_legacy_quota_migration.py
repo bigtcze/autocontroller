@@ -19,9 +19,32 @@ SPEC.loader.exec_module(m)
 
 from opencode_probe import ProbeAdapter  # noqa: E402
 from ai_quota import paid_admission  # noqa: E402
+import storage  # noqa: E402
 
 MODEL = ('acme', 'model-x', 'default')
 LEGACY = {'until': 1, 'recorded_at': 10, 'failures': 2}
+
+
+def db_state(path):
+    """The quota state of controller.db (load_quota), or None when it is missing."""
+    try:
+        store = storage.Store(path, readonly=True)
+    except storage.StorageError:
+        return None
+    try:
+        return store.load_quota()
+    finally:
+        store.close()
+
+
+def write_db_state(path, state):
+    """Replace the quota state of controller.db with a schema-1 state (the importer's shape)."""
+    store = storage.Store(path)
+    try:
+        with store.write() as tx:
+            tx.save_quota(state)
+    finally:
+        store.close()
 
 
 class FakeAdapter:
@@ -55,13 +78,18 @@ class LegacyQuotaMigrationTests(unittest.TestCase):
         self.state.mkdir(mode=0o700)
         self.checkout = self.base / 'checkout'
         self.checkout.mkdir()
-        self.path = self.state / m.SHARED_QUOTA_FILE
-        self.path.write_text(json.dumps(LEGACY), encoding='utf-8')
+        # The v1.0.0 quota file is imported by the real first-upgrade path (storage.activate) into controller.db.
+        (self.state / 'ai-cooldown.json').write_text(json.dumps(LEGACY), encoding='utf-8')
+        self.path = self.state / storage.DB_NAME
         self.lock = threading.Lock()
         self.cfg = {'name': 'app', 'repo': 'org/app', 'directory': str(self.checkout),
                     'project_owner': 'org', 'project_number': 1}
         self.gl = {'state_dir': str(self.state), 'wrapper': str(self.base / 'wrapper.py'),
                    'opencode': str(self.base / 'opencode'), 'poll_seconds': 300}
+        self.install = self.base / 'install'
+        self.install.mkdir()
+        self.assertIsNotNone(storage.activate(self.state, {'projects': []}, install_root=self.install))
+        self.assertEqual(db_state(self.path)['legacy'], {'until': 1, 'failures': 2, 'recorded_at': 10})
 
     def worker(self, *, resolver=None):
         w = m.ProjectWorker(self.cfg, self.gl, threading.Event(), threading.Lock())
@@ -78,7 +106,7 @@ class LegacyQuotaMigrationTests(unittest.TestCase):
             'model_id': MODEL[1], 'variant': MODEL[2], 'error_type': 'provider.rate-limit', 'unresolved': False}]}
         with patch.object(m, 'command', return_value=json.dumps(observation)):
             w.observe_pending()
-        state = m.json_read(self.path)
+        state = db_state(self.path)
         self.assertFalse(state.get('legacy_blocked'), 'evidence attributes the legacy block')
         self.assertEqual(w.quota.models(), [MODEL], 'and makes that model the only pending probe')
         self.assertTrue(w.quota_blocked(), 'admission stays closed until the probe succeeds')
@@ -122,7 +150,7 @@ class LegacyQuotaMigrationTests(unittest.TestCase):
                 with paid_admission(self.path) as allowed:
                     self.assertFalse(allowed)
         self.assertEqual(len(adapter.submissions), 1)
-        state = m.json_read(self.path)
+        state = db_state(self.path)
         self.assertEqual(len(state['sources']['project:app']['identities']), 40)
         self.assertFalse(state.get('unresolved'))
         self.assertFalse(w.quota_blocked())
@@ -141,7 +169,7 @@ class LegacyQuotaMigrationTests(unittest.TestCase):
         self.assertEqual(adapter.submissions[0][0], MODEL)
         self.assertTrue(w.quota_blocked())
         # Resolver success is a probe generation, not a clear: nothing is cleared yet.
-        self.assertTrue(m.json_read(self.path).get('models'))
+        self.assertTrue(db_state(self.path).get('models'))
 
     def test_legacy_migration_is_attributed_to_the_variant_configured_agent_model(self):
         high = ('acme', 'model-x', 'high')
@@ -157,7 +185,8 @@ class LegacyQuotaMigrationTests(unittest.TestCase):
             raise RuntimeError('OpenCode api unavailable')
         for name, resolver in (('none', lambda: None), ('raise', raising)):
             with self.subTest(resolver=name):
-                self.path.write_text(json.dumps(LEGACY), encoding='utf-8')
+                write_db_state(self.path, {'schema': 1, 'models': {}, 'sources': {}, 'unresolved': {},
+                                           'probe': None, 'legacy_blocked': True, 'legacy': LEGACY})
                 adapter = FakeAdapter()
                 w = self.worker(resolver=resolver)
                 self.assertEqual(w.quota.tick(adapter, allow_mutation=lambda: True), 'blocked')
@@ -165,7 +194,9 @@ class LegacyQuotaMigrationTests(unittest.TestCase):
                 self.assertTrue(w.quota_blocked())
 
     def test_expired_legacy_deadline_alone_never_admits_or_probes(self):
-        self.path.write_text(json.dumps({'until': 1, 'recorded_at': 10}), encoding='utf-8')
+        write_db_state(self.path, {'schema': 1, 'models': {}, 'sources': {}, 'unresolved': {},
+                                   'probe': None, 'legacy_blocked': True,
+                                   'legacy': {'until': 1, 'failures': 1, 'recorded_at': 10}})
         adapter = FakeAdapter()
         w = self.worker()
         with patch.object(m.time, 'time', return_value=10 ** 12):

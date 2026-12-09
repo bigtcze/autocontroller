@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import sqlite3
 import shutil
 import signal
 import subprocess
@@ -35,6 +36,7 @@ import release_policy as releases
 import memory as learning
 import bootstrap_policy as bootstrap
 import github_api
+import storage
 from opencode_probe import ProbeAdapter
 
 LOG = logging.getLogger("autonomous-dev")
@@ -44,8 +46,6 @@ INSTALL_ROOT = DEFAULT_HOME / "scripts/autocontroller"
 DEFAULT_STATE = INSTALL_ROOT / "state"
 ISSUE_URL = re.compile(r"^https://github\.com/([^/]+)/([^/]+)/issues/(\d+)(?:$|[?#])")
 PR_URL = re.compile(r"^https://github\.com/([^/]+)/([^/]+)/pull/(\d+)(?:$|[?#])")
-# Retain the installed path so an old cooldown can never be mistaken for an open gate.
-SHARED_QUOTA_FILE = "ai-cooldown.json"
 # Returned by the release-decision evidence reader for a present but malformed native variant.
 _MALFORMED_RELEASE_VARIANT = object()
 QUOTA_POLL_SECONDS = 60
@@ -123,7 +123,7 @@ def json_read(path: Path, default=None):
 
 def quota_coordinator(state_home: Path, lock: threading.Lock,
                       legacy_model_resolver=None, release_model_resolver=None) -> ai_quota.QuotaCoordinator:
-    return ai_quota.QuotaCoordinator(state_home/SHARED_QUOTA_FILE,lock,json_read,json_atomic,
+    return ai_quota.QuotaCoordinator(state_home/storage.DB_NAME,lock,
                                      legacy_model_resolver=legacy_model_resolver,
                                      release_model_resolver=release_model_resolver)
 
@@ -1190,7 +1190,7 @@ class ProjectWorker:
     def env(self)->dict:
         return {**os.environ,"AUTONOMY_PROJECT_ROOT":str(self.directory),
                 "AUTONOMY_PROJECT_NAME":self.name,"AUTONOMY_PENDING_MARKER":str(self.pending),
-                "AUTONOMY_OPENCODE":self.openc,"AUTONOMY_QUOTA_STATE":str(self.state_home/SHARED_QUOTA_FILE)}
+                "AUTONOMY_OPENCODE":self.openc,"AUTONOMY_QUOTA_STATE":str(self.state_home/storage.DB_NAME)}
 
     def retry_map(self)->dict:
         val=json_read(self.retries_file,{})
@@ -1294,7 +1294,7 @@ class ProjectWorker:
             return self.quota_blocked() or drain_requested(self.state_home,self.lock_path)
         try:
             observation=self.observe_pending()
-        except ControllerError:
+        except (ControllerError,storage.StorageError,sqlite3.Error):
             self.notice("pending-observation","OpenCode pending execution could not be verified; checkpoint retained")
             return True
         return self.quota_blocked() or observation["state"] in {"active","settled","unresolved"}
@@ -3082,7 +3082,7 @@ class ProjectWorker:
             env=releases.decision_environment(dict(os.environ),str(gh_config))
             self.ensure_decision_agent_preflight(scratch)
             # Hold the shared lock only across admission and process creation. Never wait for the CLI under it.
-            with ai_quota.paid_admission(self.state_home/SHARED_QUOTA_FILE) as admitted:
+            with ai_quota.paid_admission(self.state_home/storage.DB_NAME) as admitted:
                 if not admitted or self.stop.is_set() or drain_requested(self.state_home,self.lock_path):
                     raise ControllerError("release decision call refused by shared quota or shutdown drain")
                 try:
@@ -4649,7 +4649,11 @@ def main():
     try: fcntl.flock(lockfile.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
     except BlockingIOError: raise ControllerError("Another autonomous-dev controller is already running") from None
     stop=threading.Event(); quota_lock=threading.Lock()
-    github_api.API.configure(state_dir/github_api.STATE_FILE,stop=stop,write=json_atomic,read=json_read,
+    # Interim for slice 2 (slice 3 replaces this with the candidate gate): build controller.db from any legacy
+    # JSON once, then persist the GitHub budget in it. Activation refuses while a transition is pending.
+    storage.activate(state_dir,config,install_root=INSTALL_ROOT)
+    github_store=storage.Store(state_dir/storage.DB_NAME)
+    github_api.API.configure(github_store,stop=stop,
                              admission=lambda: drain_requested(state_dir, INSTALL_ROOT_LOCK))
     quota,probe_adapter=quota_gate(state_dir,config,workers,quota_lock)
 
@@ -4697,7 +4701,7 @@ def main():
                 next_quota_check=time.monotonic()+QUOTA_POLL_SECONDS
                 try:
                     quota_status=quota.tick(probe_adapter,allow_mutation=probe_mutation_allowed)
-                except (OSError,ValueError,ControllerError):
+                except (OSError,ValueError,ControllerError,storage.StorageError,sqlite3.Error):
                     # The gate is independently fail-closed in every admission path.
                     quota_status="state unavailable"
                 if quota_status!=previous_quota_status:
@@ -4739,6 +4743,6 @@ if __name__=="__main__":
         until=datetime.fromtimestamp(exc.until,timezone.utc).isoformat(timespec="seconds")
         print(f"[autonomous-dev] GitHub rate limited until {until}: {exc.reason or exc.scope}",file=sys.stderr)
         sys.exit(75)  # EX_TEMPFAIL: transient, not a configuration error
-    except (ControllerError,ValueError,KeyError) as exc:
+    except (ControllerError,ValueError,KeyError,storage.StorageError) as exc:
         print(f"[autonomous-dev] CONFIGURATION ERROR: {exc}",file=sys.stderr)
         sys.exit(2)

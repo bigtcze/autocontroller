@@ -30,8 +30,6 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-import ai_quota
-
 LOG = logging.getLogger("autocontroller.storage")
 
 DB_NAME = "controller.db"
@@ -390,6 +388,11 @@ CREATE TABLE quota_legacy (
   recorded_at REAL NOT NULL
 );
 
+CREATE TABLE github_budget (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  saved_at REAL NOT NULL
+);
+
 CREATE TABLE github_resources (
   name TEXT PRIMARY KEY CHECK (name <> ''),
   limit_value INTEGER,
@@ -706,12 +709,15 @@ class Store:
                 "records": records, "feedback": feedback}
 
     def load_quota(self) -> dict:
-        """The quota state in the ``ai_quota._validate_state`` shape, read outside a transaction."""
-        return _load_quota(self._conn())
+        """The quota state in the ``ai_quota._validate_state`` shape, read as one consistent snapshot."""
+        return _snapshot_read(self._conn(), _load_quota)
 
     def load_budget(self) -> dict:
-        """The GitHub budget snapshot in the ``Budget._flush`` shape (minus ``saved_at``)."""
-        return _load_budget(self._conn())
+        """The GitHub budget snapshot in the ``Budget._flush`` shape, read as one consistent snapshot.
+
+        ``saved_at`` is absent until the first flush.
+        """
+        return _snapshot_read(self._conn(), _load_budget)
 
     @contextmanager
     def write(self):
@@ -761,6 +767,25 @@ def _triple(model) -> tuple[str, str, str]:
 def _model_key(model) -> str:
     """Same key text ai_quota uses for a model triple (compact JSON list)."""
     return json.dumps(list(model), ensure_ascii=False, separators=(",", ":"))
+
+
+def _snapshot_read(conn: sqlite3.Connection, loader):
+    """Run ``loader`` inside one deferred read transaction, so every table is read from the same snapshot.
+
+    A deferred BEGIN takes no write lock, so this also works on a ``query_only`` connection. The
+    transaction is always ended: COMMIT on success, ROLLBACK on any error.
+    """
+    conn.execute("BEGIN")
+    try:
+        result = loader(conn)
+        conn.execute("COMMIT")
+        return result
+    except BaseException:
+        try:
+            conn.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass  # the transaction already ended, or the connection is unusable
+        raise
 
 
 def _load_quota(conn: sqlite3.Connection) -> dict:
@@ -815,7 +840,11 @@ def _load_budget(conn: sqlite3.Connection) -> dict:
     counters: dict = {}
     for project, hour, field, count in q("SELECT project, hour, field, count FROM github_usage"):
         counters.setdefault(project, {}).setdefault(str(hour), {})[field] = count
-    return {"resources": resources, "cooldowns": cooldowns, "failures": failures, "counters": counters}
+    saved = q("SELECT saved_at FROM github_budget WHERE id = 1").fetchone()
+    snapshot = {"resources": resources, "cooldowns": cooldowns, "failures": failures, "counters": counters}
+    if saved is not None:
+        snapshot["saved_at"] = saved[0]
+    return snapshot
 
 
 # Quota tables in child-first order for replace-all writes.
@@ -1274,9 +1303,9 @@ class Tx:
         """GitHub budget snapshot inside this transaction (read-modify-write counterpart of ``Store.load_budget``)."""
         return _load_budget(self.conn)
 
-    # --- github budget snapshot (github_api.Budget._flush shape, minus saved_at) ---------------------
+    # --- github budget snapshot (github_api.Budget._flush shape, including saved_at) ----------------
     def save_budget(self, snapshot: dict) -> None:
-        """Replace the GitHub budget tables. ``saved_at`` has no column and is not stored.
+        """Replace the GitHub budget tables, including the ``saved_at`` singleton when the snapshot carries one.
 
         The whole snapshot is validated and converted before the first DELETE, so a bad snapshot raises
         ValueError and leaves the previous rows untouched (no partial rows).
@@ -1284,6 +1313,7 @@ class Tx:
         if not isinstance(snapshot, dict):
             raise ValueError("github budget snapshot must be an object")
         try:
+            saved = None if "saved_at" not in snapshot else float(snapshot["saved_at"])
             resources = [(name, res.get("limit"), res["remaining"], res.get("reset"), res["observed_at"])
                          for name, res in snapshot.get("resources", {}).items()]
             cooldowns = [(name, cooldown["until"], cooldown["reason"])
@@ -1295,8 +1325,10 @@ class Tx:
                      for field, count in buckets.items()]
         except (AttributeError, KeyError, TypeError, ValueError) as exc:
             raise ValueError(f"malformed github budget snapshot: {exc}") from exc
-        for table in ("github_usage", "github_failures", "github_cooldowns", "github_resources"):
+        for table in ("github_budget", "github_usage", "github_failures", "github_cooldowns", "github_resources"):
             self.conn.execute(f"DELETE FROM {table}")
+        if saved is not None:
+            self.conn.execute("INSERT INTO github_budget VALUES (1, ?)", (saved,))
         self.conn.executemany("INSERT INTO github_resources VALUES (?, ?, ?, ?, ?)", resources)
         self.conn.executemany("INSERT INTO github_cooldowns VALUES (?, ?, ?)", cooldowns)
         self.conn.executemany("INSERT INTO github_failures VALUES (?, ?)", failures)
@@ -1636,20 +1668,24 @@ def _grant_from_legacy(path: Path, grant: dict, project: str) -> dict:
 
 
 def import_globals(state_dir: Path, tx: "Tx", summary: dict) -> None:
-    """Import state-wide files: AI quota (authoritative), GitHub budget and memory counters (cache, dropped if bad).
-
-    ``ai_quota`` is stdlib-only and does not import storage, so the validator is called directly (no cycle).
-    """
+    """Import state-wide files: AI quota (authoritative), GitHub budget and memory counters (cache, dropped if bad)."""
     state_dir = Path(state_dir)
     quota_path = state_dir / "ai-cooldown.json"
     raw = _read_json_auth(quota_path, expected=object)
     if raw is not None:
+        import ai_quota  # lazy: ai_quota imports storage, so a module-level import here would be a cycle
         if isinstance(raw, dict) and raw.get("schema") != 1 and "reason" in raw:
             # v1.0.0 quota_pause writes a human-readable reason; quota_legacy has no column for it.
             raw = {k: v for k, v in raw.items() if k != "reason"}
             summary["notes"].append("ai-cooldown.json: legacy 'reason' dropped (no storage column)")
         try:
             state = ai_quota.validate_state(raw, legacy_ok=True)
+            # A pending record from before pending_sources existed has no trustworthy scope. The JSON gate kept
+            # that obligation as the unknown scope (ai_quota._bump_generation); a relational row cannot tell
+            # "absent" from "empty", so import it as the explicit unknown scope to keep the fail-closed rule.
+            for record in state.get("models", {}).values():
+                if "pending_sources" not in record and ai_quota._pending(record):
+                    record["pending_sources"] = [ai_quota.UNKNOWN_PENDING_SOURCE]
             tx.save_quota(state)
         except ValueError as exc:
             raise ImportRefused(quota_path, f"quota state refused: {exc}") from exc

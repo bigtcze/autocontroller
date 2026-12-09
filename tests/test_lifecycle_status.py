@@ -19,6 +19,8 @@ sys.path.insert(0, str(ROOT / 'tests'))
 import lifecycle as lc  # noqa: E402
 import release_artifacts as ra  # noqa: E402
 from test_lifecycle_update import World  # noqa: E402
+import storage  # noqa: E402
+from controller_db import seed_budget, seed_quota  # noqa: E402
 
 
 def write_manifest(target: Path):
@@ -234,21 +236,22 @@ class StatusTest(unittest.TestCase):
         return lc.status_lines(self.target, active=active)
 
     def test_github_resources_use_observation_time_and_bucket_boundaries(self):
-        path = self.target / 'state' / 'github-api.json'
+        path = self.target / 'state' / storage.DB_NAME
         now = 10830
-        path.write_text(json.dumps({
+        seed_budget(path, {
             'saved_at': now,
+            # controller.db requires observed_at on every stored resource (github_api always records it), so the
+            # old "remaining known, freshness unknown" state cannot be persisted. Narrowed on purpose; see report.
             'resources': {'core': {'remaining': 3, 'observed_at': now - 901},
-                          'graphql': {'remaining': 4, 'observed_at': now - 20},
-                          'search': {'remaining': 5}},
+                          'graphql': {'remaining': 4, 'observed_at': now - 20}},
             'counters': {'app': {'1': {'cli': 100, 'http': 100, 'points': 100},
                                  '2': {'cli': 2, 'http': 3, 'points': 4, 'no_headers': 1},
-                                 '3': {'cli': 5, 'http': 6, 'points': 7}}}}))
+                                 '3': {'cli': 5, 'http': 6, 'points': 7}}}})
         text = '\n'.join(lc.github_api_lines(path, now=now))
         self.assertIn('github api state: fresh', text)
         self.assertIn('github core (stale): remaining 3', text)
         self.assertIn('github graphql: remaining 4', text)
-        self.assertIn('github search (unknown freshness): remaining 5', text)
+        self.assertIn('github search (unknown freshness): remaining unknown/unknown', text)
         self.assertIn('current and previous UTC hour', text)
         self.assertIn('gh CLI invocations 7', text)
         self.assertIn('HTTP requests (measured) 9 (partial)', text)
@@ -324,9 +327,9 @@ class StatusTest(unittest.TestCase):
         (projects / 'quota').mkdir(parents=True)
         (projects / 'quota' / 'cycle.json').write_text(json.dumps({'phase': 'code', 'kind': 'issue', 'number': 4}))
         # A model with a pending generation is the shared quota block that ai_quota's gate reads.
-        (self.target / 'state' / 'ai-cooldown.json').write_text(json.dumps({
+        seed_quota(self.target / 'state' / storage.DB_NAME, {
             'schema': 1, 'models': {json.dumps(['p', 'x', 'default']): {'generation': 2, 'cleared': 1}},
-            'sources': {}, 'unresolved': {}, 'probe': None, 'legacy_blocked': False}))
+            'sources': {}, 'unresolved': {}, 'probe': None, 'legacy_blocked': False})
         state = lc.project_state(projects / 'quota', now=5_000.0, quota_blocked=lc.shared_quota_blocked(self.target / 'state'))
         self.assertTrue(state.startswith('WAITING'), state)
         self.assertIn('shared AI quota', state)

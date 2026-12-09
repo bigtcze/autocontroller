@@ -16,6 +16,8 @@ from pathlib import Path
 
 import e2e_github as eg
 import e2e_world as ew
+import storage
+from controller_db import ensure_db, read_quota
 
 R = 'example-owner/alpha'
 SHA_ISSUE = 'c1' * 20
@@ -1252,8 +1254,10 @@ class CrashRecoveryTests(E2EBase):
             return fake_command(argv, **kwargs)
 
         budget = api.Budget(clock=lambda: clock[0], runner=runner)
-        state = self.world.state / api.STATE_FILE
-        budget.configure(state, stop=worker.stop, write=ew.ctl.json_atomic, read=ew.ctl.json_read)
+        state = ensure_db(self.world.state / storage.DB_NAME)
+        budget_store = storage.Store(state)
+        self.addCleanup(budget_store.close)
+        budget.configure(budget_store, stop=worker.stop)
         with unittest.mock.patch.object(api, 'API', budget), unittest.mock.patch.object(ew.ctl, 'command', command):
             with self.assertRaises(ew.ctl.GitHubRateLimited) as caught:
                 worker.one_iteration()
@@ -1261,11 +1265,19 @@ class CrashRecoveryTests(E2EBase):
         self.assertEqual(self.checkpoint(), checkpoint)
         self.assertFalse(worker.retries_file.exists())
         self.assertFalse(worker.worker_backoff.exists())
-        self.assertFalse((worker.state_home / ew.ctl.SHARED_QUOTA_FILE).exists())
+        # A GitHub rate limit must not write any AI quota state into controller.db: the quota stays the empty open state.
+        quota = read_quota(worker.state_home / storage.DB_NAME, {}) or {}
+        self.assertFalse(quota.get("legacy_blocked"))
+        self.assertEqual(quota.get("models"), {})
+        self.assertEqual(quota.get("sources"), {})
+        self.assertEqual(quota.get("unresolved"), {})
+        self.assertIsNone(quota.get("probe"))
 
         worker = self.restart()
         restored = api.Budget(clock=lambda: clock[0], runner=runner)
-        restored.configure(state, stop=worker.stop, write=ew.ctl.json_atomic, read=ew.ctl.json_read)
+        restored_store = storage.Store(state)
+        self.addCleanup(restored_store.close)
+        restored.configure(restored_store, stop=worker.stop)
         self.assertEqual(restored.cooldowns['secondary']['until'], 1_060.0)
         clock[0] = 1_061.0
         merge_sha = self.gh.pr(R, pr)['merge_commit_sha']

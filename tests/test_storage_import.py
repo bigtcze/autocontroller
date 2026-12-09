@@ -195,39 +195,51 @@ class GlobalsAndActivationTests(unittest.TestCase):
         import threading
         from ai_quota import QuotaCoordinator
 
-        def read(path, default):
-            try:
-                return json.loads(Path(path).read_text(encoding="utf-8"))
-            except Exception:
-                return default
-
-        def write(path, value):
-            Path(path).write_text(json.dumps(value, sort_keys=True), encoding="utf-8")
-
-        source = Path(tempfile.mkdtemp()) / "ai-cooldown.json"
-        self.addCleanup(lambda: source.unlink(missing_ok=True))
-        coordinator = QuotaCoordinator(source, threading.Lock(), read, write)
+        db = Path(tempfile.mkdtemp()) / storage.DB_NAME
+        self.addCleanup(lambda: [p.unlink(missing_ok=True) for p in db.parent.iterdir()])
+        storage.create_database(db, origin="fresh", now=1.0)
+        coordinator = QuotaCoordinator(db, threading.Lock())
         coordinator.report_project_observation(
             "project:alpha", "att-1",
             [{"model": ["example-provider", "example-model", "default"], "terminal_id": "id-1"}],
             ["id-3"], malformed=["id-2"])
-        raw = read(source, {})
+        store = storage.Store(db, readonly=True)
+        self.addCleanup(store.close)
+        raw = store.load_quota()
         self.assertEqual(raw["sources"]["project:alpha"]["malformed"], ["id-2"])
         self.assertNotIn("id-2", raw["sources"]["project:alpha"]["identities"])  # malformed-only identity
-        state = self.state
-        state.mkdir(exist_ok=True)
-        (state / "ai-cooldown.json").write_text(json.dumps(raw), encoding="utf-8")
-        with tempfile.TemporaryDirectory() as tmp:
-            db = Path(tmp) / storage.DB_NAME
-            storage.create_database(db, origin="v1-json", now=1.0)
-            store = storage.Store(db)
-            self.addCleanup(store.close)
-            with store.write() as tx:
-                storage.import_globals(state, tx, {"notes": []})
-            loaded = store.load_quota()
+        # The coordinator's relational state is the state the importer would have written: a save/load is a no-op.
+        writer = storage.Store(db)
+        self.addCleanup(writer.close)
+        with writer.write() as tx:
+            tx.save_quota(raw)
+        loaded = store.load_quota()
         self.assertEqual(loaded["sources"], raw["sources"])
         self.assertEqual(loaded["unresolved"], raw["unresolved"])
         self.assertEqual(loaded["models"], raw["models"])
+
+    def test_pre_feature_pending_record_imports_as_unknown_scope(self):
+        # A pending v1 model record without pending_sources has no trustworthy scope: the gate must keep it as
+        # the unknown scope (fail closed), not as an empty scope that a later source bump could drop.
+        model = {"generation": 2, "cleared": 1}
+        _write(self.state / "ai-cooldown.json", {"schema": 1, "models": {
+            '["acme","model-x","default"]': model}, "sources": {}, "unresolved": {}, "probe": None,
+            "legacy_blocked": False})
+        self.assertIsNotNone(storage.activate(self.state, {"projects": []}, install_root=self.state.parent))
+        store = storage.Store(self.state / storage.DB_NAME, readonly=True)
+        self.addCleanup(store.close)
+        record = store.load_quota()["models"]['["acme","model-x","default"]']
+        self.assertEqual(record["pending_sources"], ["__unknown_scope__"])
+
+    def test_pending_record_with_scope_keeps_its_scope(self):
+        _write(self.state / "ai-cooldown.json", {"schema": 1, "models": {
+            '["acme","model-x","default"]': {"generation": 2, "cleared": 1, "pending_sources": ["project:app"]}},
+            "sources": {}, "unresolved": {}, "probe": None, "legacy_blocked": False})
+        self.assertIsNotNone(storage.activate(self.state, {"projects": []}, install_root=self.state.parent))
+        store = storage.Store(self.state / storage.DB_NAME, readonly=True)
+        self.addCleanup(store.close)
+        record = store.load_quota()["models"]['["acme","model-x","default"]']
+        self.assertEqual(record["pending_sources"], ["project:app"])
 
     def test_legacy_quota_shape_imports(self):
         _write(self.state / "ai-cooldown.json", {"until": 5.0, "failures": 1, "recorded_at": 1.0})

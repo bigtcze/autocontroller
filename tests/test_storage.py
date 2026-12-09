@@ -449,6 +449,15 @@ class RoundTripTests(unittest.TestCase):
         with store.write() as tx:
             self.assertEqual(tx.load_budget(), snapshot)
 
+    def test_github_budget_saved_at_round_trips_and_is_optional(self):
+        store = seeded_store(self)
+        with store.write() as tx:
+            tx.save_budget({"resources": {}, "cooldowns": {}, "failures": {}, "counters": {}, "saved_at": 1234.5})
+        self.assertEqual(store.load_budget()["saved_at"], 1234.5)
+        with store.write() as tx:
+            tx.save_budget({"resources": {}, "cooldowns": {}, "failures": {}, "counters": {}})
+        self.assertNotIn("saved_at", store.load_budget())
+
     def test_invalid_budget_snapshot_leaves_previous_rows(self):
         store = seeded_store(self)
         good = {"resources": {"core": {"limit": 5000, "remaining": 4000, "reset": 9.0, "observed_at": 8.0}},

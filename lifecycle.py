@@ -27,10 +27,11 @@ from pathlib import Path
 import ai_quota
 import release_artifacts as ra
 import release_policy as releases
+import sqlite3
+
+import storage
 
 ROOT = Path(__file__).resolve().parent
-# The shared quota state file; must match autonomy-controller.py SHARED_QUOTA_FILE.
-SHARED_QUOTA_FILE = 'ai-cooldown.json'
 AGENT_ENV_PREFIX = 'AUTONOMY_'
 AGENT_ENV_NAMES = ('AUTOCONTROLLER_LEARNING_INSTRUCTIONS',)
 LIFECYCLE_LOCK = 'lifecycle.lock'
@@ -1338,9 +1339,26 @@ def _iso_utc(stamp: float) -> str:
     return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(stamp))
 
 
-def github_api_lines(path: Path, now: float | None = None) -> list[str]:
-    """Read-only GitHub budget view from state/github-api.json. No API call; stale or missing data is said so."""
-    data = _read_json(path)
+def _status_store_load(db_path: Path, loader: str):
+    """Read one status view from controller.db with a read-only connection; None when missing or unreadable.
+
+    Never creates, migrates or writes the database: status readers must not change state.
+    """
+    try:
+        store = storage.Store(db_path, readonly=True)
+    except (storage.StorageError, sqlite3.Error, OSError):
+        return None
+    try:
+        return getattr(store, loader)()
+    except (storage.StorageError, sqlite3.Error, ValueError, TypeError, KeyError):
+        return None
+    finally:
+        store.close()
+
+
+def github_api_lines(db_path: Path, now: float | None = None) -> list[str]:
+    """Read-only GitHub budget view from controller.db. No API call; stale or missing data is said so."""
+    data = _status_store_load(Path(db_path), 'load_budget')
     if not isinstance(data, dict):
         return ['github api: unknown (no state recorded yet)']
     now = time.time() if now is None else now
@@ -1352,6 +1370,9 @@ def github_api_lines(path: Path, now: float | None = None) -> list[str]:
     for name in ('core', 'graphql', 'search'):
         obs = resources.get(name) if isinstance(resources.get(name), dict) else {}
         reset = obs.get('reset')
+        # controller.db stores epoch times as REAL; show whole seconds as before (1900, not 1900.0).
+        if isinstance(reset, float) and reset.is_integer():
+            reset = int(reset)
         observed = obs.get('observed_at')
         seen = _iso_utc(float(observed)) if isinstance(observed, (int, float)) else 'unknown'
         resource_age = now - float(observed) if isinstance(observed, (int, float)) else None
@@ -1399,12 +1420,12 @@ def _disabled_projects(target: Path) -> set[str]:
 
 
 def shared_quota_blocked(state_dir: Path) -> bool:
-    """Read-only mirror of the controller's shared AI quota gate: True when ai-cooldown.json blocks paid work.
+    """Read-only mirror of the controller's shared AI quota gate: True when controller.db blocks paid work.
 
-    Reuses ai_quota's own validator and predicate, so the rule is not duplicated. Missing or unreadable state is
-    not a block here (status reads never fail the command); the controller itself stays the authority.
+    Reuses ai_quota's own predicate, so the rule is not duplicated. Missing or unreadable state is not a block
+    here (status reads never fail the command); the controller itself stays the authority.
     """
-    raw = _read_json(state_dir / SHARED_QUOTA_FILE)
+    raw = _status_store_load(Path(state_dir) / storage.DB_NAME, 'load_quota')
     if raw is None:
         return False
     try:
@@ -1484,7 +1505,7 @@ def status_lines(target: Path, *, active: bool | None) -> list[str]:
         lines.append(f'project {name}: state {project_state(projects / name, disabled=name in disabled, quota_blocked=quota_blocked)}')
     if not names:
         lines.append('projects: none with state')
-    lines.extend(github_api_lines(target / 'state' / 'github-api.json'))
+    lines.extend(github_api_lines(target / 'state' / storage.DB_NAME))
     drain = [n for n in (DRAIN_REQUEST, DRAIN_READY) if (target / 'state' / n).exists()]
     lines.append(f'drain files: {", ".join(drain) or "none"}')
     failure = target / 'state' / 'memory' / 'failure'

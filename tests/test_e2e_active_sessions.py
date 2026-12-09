@@ -19,6 +19,7 @@ import e2e_world as ew
 from test_e2e_real_wrapper import RealWrapperBase
 from test_e2e_controller import R, SHA_ISSUE
 from e2e_world import git as e2e_git
+import storage  # noqa: E402
 
 WRAPPER_RC_BLOCKED = 78
 WRAPPER_RC_REFUSED_CHECKPOINT = 2
@@ -100,7 +101,7 @@ class ActiveSessionBase(RealWrapperBase):
                'AUTONOMY_PENDING_MARKER': str(self.pending_marker()),
                'AUTONOMY_OPENCODE': str(self.world.opencode), 'AUTONOMY_PHASE': 'code'}
         if quota:
-            env['AUTONOMY_QUOTA_STATE'] = str(self.world.state / 'ai-cooldown.json')
+            env['AUTONOMY_QUOTA_STATE'] = str(self.world.state / storage.DB_NAME)
         proc = subprocess.run([sys.executable, str(ew.REAL_WRAPPER), *argv], cwd=self.checkout, env=env,
                               capture_output=True, text=True, timeout=timeout, check=False)
         return proc.returncode, proc.stdout + proc.stderr

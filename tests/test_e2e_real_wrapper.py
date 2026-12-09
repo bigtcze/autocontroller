@@ -16,6 +16,8 @@ from pathlib import Path
 import e2e_world as ew
 
 from test_e2e_controller import E2EBase, R, SHA_ISSUE
+import storage  # noqa: E402
+from controller_db import read_quota, seed_quota  # noqa: E402
 
 
 class RealWrapperBase(E2EBase):
@@ -160,7 +162,7 @@ class RealWrapperNativeQuotaTests(RealWrapperBase):
         self.assertTrue(checkpoint.get('retry_same_task'))
         self.assertEqual(len(self.sessions('selection')), 1)
         self.assertEqual(len(self.sessions('code')), 1)
-        gate = json.loads((self.world.state / 'ai-cooldown.json').read_text())
+        gate = read_quota(self.world.state / storage.DB_NAME)
         self.assertTrue(gate.get('models'), 'typed native failure, not prose, blocks the shared quota gate')
         self.assertTrue(self.world.opencode_sessions())
 
@@ -190,7 +192,7 @@ class RealWrapperNativeQuotaTests(RealWrapperBase):
                                                            "id": "fixture-model", "variant": "  "})
         worker = self.world.worker('alpha')
         self.assertTrue(worker.quota_blocked())
-        state = json.loads((self.world.state / 'ai-cooldown.json').read_text())
+        state = read_quota(self.world.state / storage.DB_NAME)
         source = state['sources']['project:alpha']
         self.assertTrue(source['malformed'])
         self.assertIn('ses_', source['malformed'][0])
@@ -208,7 +210,7 @@ class RealWrapperNativeQuotaTests(RealWrapperBase):
                                                            "id": "fixture-model", "variant": "high"})
         worker = self.world.worker('alpha')
         self.assertTrue(worker.quota_blocked())
-        gate = json.loads((self.world.state / 'ai-cooldown.json').read_text())
+        gate = read_quota(self.world.state / storage.DB_NAME)
         attributed = [row for source in gate['sources'].values() for row in source.get('identities', {}).values()]
         self.assertIn(['fixture-provider', 'fixture-model', 'high'], attributed)
         probe = self.Probe(('fixture-provider', 'fixture-model', 'high'), 'turn-high')
@@ -241,7 +243,7 @@ class RealWrapperNativeQuotaTests(RealWrapperBase):
         self.assertEqual(worker.quota.tick(probe), 'cleared')
         self.assertFalse(worker.quota_blocked())
         # The resolver model, not a guess, is what the native terminal was attributed to.
-        gate = json.loads((self.world.state / 'ai-cooldown.json').read_text())
+        gate = read_quota(self.world.state / storage.DB_NAME)
         attributed = [row for source in gate['sources'].values() for row in source.get('identities', {}).values()]
         self.assertIn(['fixture-provider', 'fixture-model', 'default'], attributed)
 
@@ -315,13 +317,13 @@ class RealWrapperNativeQuotaTests(RealWrapperBase):
         self.assertEqual(worker.quota.tick(probe), 'cleared')
         # Removing the project snapshot after a successful global probe must not
         # authorize the wrapper to resume a prior paid root on a default-open gate.
-        gate = self.world.state / 'ai-cooldown.json'
-        state = json.loads(gate.read_text())
+        gate = self.world.state / storage.DB_NAME
+        state = read_quota(gate)
         state['sources'].pop('project:alpha')
         state['unresolved'].pop('project:alpha', None)
         state['models'] = {}
         state['probe'] = None
-        gate.write_text(json.dumps(state), encoding='utf-8')
+        seed_quota(gate, state)
         self.expire_retries('alpha')
         env = self.world.worker('alpha').env()
         rc = subprocess.run([sys.executable, str(ew.REAL_WRAPPER),

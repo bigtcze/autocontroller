@@ -20,6 +20,8 @@ from unittest import mock
 
 import e2e_github as eg
 import ai_quota
+import storage
+from controller_db import ensure_db, read_quota
 
 # The same controller module object the fake raises from, so ControllerError classes match.
 ctl = eg.ctl
@@ -69,6 +71,7 @@ class CoordinatorHarness(unittest.TestCase):
                 'opencode': str(tmp / 'oc'), 'poll_seconds': 300, 'ci_poll_seconds': 90,
                 'update_repository': 'example-owner/controller'}
         self.worker = ctl.ProjectWorker(cfg, glob, threading.Event(), threading.Lock())
+        ensure_db(tmp / 'state' / storage.DB_NAME)  # production activates controller.db before any worker runs
         self.worker.project.project_id = 'PVT_7'
         self.worker.project.status_field_id = 'FLD_7'
         self.worker.project.options = {'backlog': 'OPT_7_0', 'in progress': 'OPT_7_1',
@@ -557,6 +560,7 @@ sys.stdout.write(json.dumps({"type":"text", "sessionID":"ses_1",
                      'opencode': str(self.fake), 'poll_seconds': 300, 'update_repository': 'example-owner/controller',
                      'release_decision_timeout_seconds': 30}
         self.worker = ctl.ProjectWorker(self.cfg, self.glob, threading.Event(), threading.Lock())
+        ensure_db(self.state / storage.DB_NAME)  # production activates controller.db before any worker runs
         env = {'GH_TOKEN': 'ghp_secret', 'GITHUB_TOKEN': 'ghs_secret', 'GH_ENTERPRISE_TOKEN': 'x',
                'FAKE_RECORD': str(self.record), 'FAKE_AGENTS': str(self.agents_out),
                'FAKE_AGENTS_RECORD': str(self.agents_record),
@@ -2426,8 +2430,7 @@ class DecisionQuotaEvidence(DecisionCallIsToolless):
         return raised.exception
 
     def _state(self) -> dict:
-        path = self.state / ctl.SHARED_QUOTA_FILE
-        return json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
+        return read_quota(self.state / storage.DB_NAME, {})
 
     def test_typed_quota_evidence_records_model_and_release_source(self):
         with mock.patch.object(ctl.ProjectWorker, '_decision_native_quota',
@@ -2480,14 +2483,12 @@ class DecisionQuotaEvidence(DecisionCallIsToolless):
         self.assertNotIn(source, state.get('unresolved', {}))
 
         resolver = ai_quota.QuotaCoordinator(
-            self.state / ctl.SHARED_QUOTA_FILE, threading.Lock(),
-            lambda path: json.loads(path.read_text(encoding='utf-8')),
-            lambda path, value: ctl.json_atomic(path, value),
+            self.state / storage.DB_NAME, threading.Lock(),
             release_model_resolver=lambda: ('acme', 'model-x', 'default'))
         resolver._resolve_legacy()
         self.assertTrue(resolver.blocked())
         self.assertEqual(resolver.models(), [])
-        with ai_quota.paid_admission(self.state / ctl.SHARED_QUOTA_FILE) as admitted:
+        with ai_quota.paid_admission(self.state / storage.DB_NAME) as admitted:
             self.assertFalse(admitted)
 
     def test_non_default_native_variant_is_attributed_to_its_own_triple_not_the_configured_default(self):

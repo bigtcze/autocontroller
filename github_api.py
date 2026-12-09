@@ -13,6 +13,7 @@ import os
 import random
 import re
 import shlex
+import sqlite3
 import subprocess
 import threading
 import time
@@ -21,8 +22,9 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
+import storage
+
 LOG = logging.getLogger("autonomous-dev")
-STATE_FILE = "github-api.json"
 MAX_IN_FLIGHT = 4
 PROBE_INTERVAL = 60
 PERSIST_INTERVAL = 60
@@ -162,8 +164,7 @@ class Budget:
         self._in_flight = 0
         self._stop: threading.Event | None = None
         self._admission = None
-        self._path: Path | None = None
-        self._write = None
+        self._store: storage.Store | None = None
         self._saved_at: float | None = None
         self._dirty = False  # set under _cv by _save; _flush writes outside _cv
         self._io = threading.Lock()  # serialises state-file writes; always taken before _cv, never inside it
@@ -174,13 +175,16 @@ class Budget:
         self.failures: dict[str, int] = {}
         self.counters: dict[str, dict] = {}
 
-    def configure(self, path: Path, *, stop: threading.Event, write, read, admission=None):
-        """Persist state and install stop/drain admission checks."""
-        self._stop, self._admission, self._path, self._write = stop, admission, Path(path), write
+    def configure(self, store: storage.Store | None, *, stop: threading.Event, admission=None):
+        """Persist budget state in ``store`` (controller.db) and install stop/drain admission checks.
+
+        ``store=None`` keeps the budget in memory only (no persistence, no reads).
+        """
+        self._stop, self._admission, self._store = stop, admission, store
+        if store is None:
+            return
         try:
-            data = read(self._path, None)
-            if not isinstance(data, dict):
-                return
+            data = store.load_budget()
             now = self.clock()
             with self._cv:
                 self.obs = {k: v for k, v in (data.get("resources") or {}).items() if isinstance(v, dict)}
@@ -189,8 +193,9 @@ class Budget:
                 self.failures = {k: int(v) for k, v in (data.get("failures") or {}).items()}
                 self.counters = {p: {h: b for h, b in v.items() if str(h).isdigit() and isinstance(b, dict)}
                                  for p, v in (data.get("counters") or {}).items() if isinstance(v, dict)}
-        except Exception as exc:  # malformed state is ignored, never trusted
-            LOG.warning("Ignoring malformed GitHub API state %s: %s", self._path, exc)
+        except (storage.StorageError, sqlite3.Error, ValueError, TypeError, KeyError, AttributeError) as exc:
+            # Malformed or unreadable budget state is ignored (never trusted); it is a cache, not evidence.
+            LOG.warning("Ignoring unreadable GitHub API state in controller.db: %s", exc)
 
     def bind_project(self, name: str | None):
         """Attribute this thread's gh invocations to a project (counters only, never a budget partition)."""
@@ -359,7 +364,7 @@ class Budget:
                         self.failures.pop(scope, None)
                         self.failures.pop("secondary", None)
                 self._save()
-                if (allow_probe and self._path is not None and rc == 0 and self._should_probe() and
+                if (allow_probe and self._store is not None and rc == 0 and self._should_probe() and
                         (not headered or not any("remaining" in block for block in blocks[-1:]))):
                     return None, True
                 return None, False
@@ -469,7 +474,7 @@ class Budget:
             if kept:
                 pruned[project] = kept
         self.counters = pruned
-        if self._path is None:
+        if self._store is None:
             return
         if not force and self._saved_at is not None and now - self._saved_at < PERSIST_INTERVAL:
             return
@@ -487,8 +492,10 @@ class Budget:
                                           "cooldowns": self.cooldowns, "failures": self.failures,
                                           "counters": self.counters})
             try:
-                self._write(self._path, snapshot)
-            except OSError as exc:
+                with self._store.write() as tx:
+                    tx.save_budget(snapshot)
+            except (storage.StorageError, sqlite3.Error, ValueError, OSError) as exc:
+                # The budget is advisory: a failed write is warned about and never raised. The next _save marks it dirty again.
                 LOG.warning("Cannot persist GitHub API state: %s", exc)
 
 
