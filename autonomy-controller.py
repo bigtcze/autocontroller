@@ -1899,13 +1899,20 @@ class ProjectWorker:
             kind, _, raw = str(key).partition(":")
             if "parked" in entry:
                 parked = entry["parked"]
-                if isinstance(parked, dict):
-                    if not raw.isdigit() or (parked.get("kind"), parked.get("number")) != (kind, int(raw)):
-                        continue  # unrecognised parked record: left untouched (fail closed)
+                if not isinstance(parked, dict) or not raw.isdigit() \
+                        or (parked.get("kind"), parked.get("number")) != (kind, int(raw)):
+                    # Unusable forever (malformed or mismatched): drop the copy and make the Issue due, so normal
+                    # scheduling admits it again instead of excluding it silently.
+                    self.notice(f"legacy-hold-unusable:{key}",
+                                f"{key}: unusable legacy parked copy dropped; the work is eligible again", warning=False)
+                    entry.pop("parked", None)
+                else:
                     same = isinstance(cycle, dict) and (cycle.get("kind"), cycle.get("number")) == (kind, int(raw))
                     if not same:
                         if cycle or self.pending.exists():
                             continue  # another checkpoint owns the checkout; restored after it finishes
+                        if not self.checkout_neutral():
+                            continue  # restore needs a neutral checkout, as parking did; kept for a later pass
                         blocked = entry.get("blocked") if isinstance(entry.get("blocked"), dict) else {}
                         restored = {k: v for k, v in parked.items()
                                     if k not in ("ready_sha", "review_evidence", "retry_same_task",

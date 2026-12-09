@@ -24,10 +24,13 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+import ai_quota
 import release_artifacts as ra
 import release_policy as releases
 
 ROOT = Path(__file__).resolve().parent
+# The shared quota state file; must match autonomy-controller.py SHARED_QUOTA_FILE.
+SHARED_QUOTA_FILE = 'ai-cooldown.json'
 AGENT_ENV_PREFIX = 'AUTONOMY_'
 AGENT_ENV_NAMES = ('AUTOCONTROLLER_LEARNING_INSTRUCTIONS',)
 LIFECYCLE_LOCK = 'lifecycle.lock'
@@ -1381,6 +1384,8 @@ def github_api_lines(path: Path, now: float | None = None) -> list[str]:
 STATUS_REASON_LIMIT = 120
 VERIFY_PHASES = ('ci', 'merge', 'postmerge')
 RECOVERY_STATUS_PHASES = ('code', 'repair')
+# Fixed, secret-free reason for a checkpoint held only by the shared quota (no quota detail is exposed).
+QUOTA_WAIT_REASON = 'quota probe pending'
 
 
 def _disabled_projects(target: Path) -> set[str]:
@@ -1388,16 +1393,34 @@ def _disabled_projects(target: Path) -> set[str]:
     doc = _read_json(target / 'config.json')
     if not isinstance(doc, dict) or not isinstance(doc.get('projects'), list):
         return set()
+    # Any falsy value disables, exactly as the controller's worker gate (`if not p.get("enabled", True)`) does.
     return {p['name'] for p in doc['projects']
-            if isinstance(p, dict) and p.get('enabled', True) is False and isinstance(p.get('name'), str)}
+            if isinstance(p, dict) and not p.get('enabled', True) and isinstance(p.get('name'), str)}
 
 
-def project_state(pdir: Path, *, disabled: bool = False, now: float | None = None) -> str:
+def shared_quota_blocked(state_dir: Path) -> bool:
+    """Read-only mirror of the controller's shared AI quota gate: True when ai-cooldown.json blocks paid work.
+
+    Reuses ai_quota's own validator and predicate, so the rule is not duplicated. Missing or unreadable state is
+    not a block here (status reads never fail the command); the controller itself stays the authority.
+    """
+    raw = _read_json(state_dir / SHARED_QUOTA_FILE)
+    if raw is None:
+        return False
+    try:
+        return bool(ai_quota._blocked_state(ai_quota._validate_state(raw)))
+    except Exception:
+        return False
+
+
+def project_state(pdir: Path, *, disabled: bool = False, quota_blocked: bool = False, now: float | None = None) -> str:
     """One derived execution state per project, computed from existing files only (no persisted state machine).
 
-    Decision order: DISABLED, then RUNNING (an unfinished wrapper marker), then WAITING (a retry in the future),
-    then VERIFYING (ci/merge/postmerge), then RECOVERING (code/repair with recovery evidence), else IDLE or RUNNING
-    while a checkpoint exists. The reason is bounded and secret-free: it is the controller's own retry reason.
+    Decision order: DISABLED, then RUNNING (a present wrapper marker: an admitted run whose settlement the controller
+    has not yet reconciled; the marker is not proof that OpenCode is live), then WAITING (a retry in the future), then
+    VERIFYING (ci/merge/postmerge), then WAITING for the shared AI quota (code/repair only), then RECOVERING
+    (code/repair with recovery evidence), then DUE (code/repair with no retry, block or marker: the next pass
+    reconciles it), else IDLE. The retry reason is bounded and secret-free; the quota reason is a fixed string.
     """
     if disabled:
         return 'DISABLED'
@@ -1421,11 +1444,18 @@ def project_state(pdir: Path, *, disabled: bool = False, now: float | None = Non
             when = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(until))
             return f'WAITING until {when} ({reason})'
     if phase in VERIFY_PHASES:
+        # ci/merge/postmerge reconcile through a block: no agent session starts there.
         return 'VERIFYING'
+    if quota_blocked and phase in RECOVERY_STATUS_PHASES:
+        # code/repair never start a paid run while the shared quota is blocked.
+        return f'WAITING for the shared AI quota ({QUOTA_WAIT_REASON})'
     if phase in RECOVERY_STATUS_PHASES and (entry is not None or (pdir / 'recovery.json').exists()):
         return 'RECOVERING'
     if phase is None:
         return 'IDLE'
+    if phase in RECOVERY_STATUS_PHASES and entry is None:
+        # Due: no retry, no block and no marker. The next controller pass reconciles it; nothing is in flight.
+        return 'DUE'
     return 'RUNNING'
 
 
@@ -1445,12 +1475,13 @@ def status_lines(target: Path, *, active: bool | None) -> list[str]:
     projects = target / 'state' / 'projects'
     names = sorted(p.name for p in projects.iterdir() if p.is_dir()) if projects.is_dir() else []
     disabled = _disabled_projects(target)
+    quota_blocked = shared_quota_blocked(target / 'state')
     for name in names:
         cycle = _read_json(projects / name / 'cycle.json')
         phase = cycle.get('phase', 'unknown') if isinstance(cycle, dict) else 'idle'
         pending = ' (cycle.pending present)' if (projects / name / 'cycle.pending').exists() else ''
         lines.append(f'project {name}: phase {phase}{pending}')
-        lines.append(f'project {name}: state {project_state(projects / name, disabled=name in disabled)}')
+        lines.append(f'project {name}: state {project_state(projects / name, disabled=name in disabled, quota_blocked=quota_blocked)}')
     if not names:
         lines.append('projects: none with state')
     lines.extend(github_api_lines(target / 'state' / 'github-api.json'))

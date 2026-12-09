@@ -5,6 +5,7 @@ change it covers (the parked/blocked machinery and the AUTOCONTROLLER_BLOCKED su
 """
 import importlib.util
 import json
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -35,7 +36,12 @@ class UnifiedRecoveryBase(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.worker = m.ProjectWorker({'name': 'alpha', 'repo': REPO, 'directory': temp.name,
+        # The checkout is its own subdirectory: controller state must never make it dirty.
+        checkout = str(Path(temp.name) / 'checkout')
+        subprocess.run(['git', '-c', 'init.defaultBranch=main', 'init', '-q', checkout], check=True)
+        subprocess.run(['git', '-C', checkout, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid',
+                        'commit', '-q', '--allow-empty', '-m', 'init'], check=True)
+        self.worker = m.ProjectWorker({'name': 'alpha', 'repo': REPO, 'directory': checkout,
                                        'project_owner': 'example-owner', 'project_number': 1},
                                       {'state_dir': temp.name, 'poll_seconds': 300,
                                        'wrapper': '/tmp/guard', 'opencode': '/tmp/opencode'},
@@ -108,12 +114,35 @@ class LegacyParkedMigrationTests(UnifiedRecoveryBase):
         self.assertEqual(entry['until'], 9e12, 'the wait keeps selection from admitting it')
 
     def test_parked_record_for_an_unrecognised_checkpoint_is_left_untouched(self):
+        """Mismatched parked identity is not restored, and it is not silently hidden either (finding 5)."""
         bad = legacy_parked()
         bad['parked']['number'] = 13
         self.write_retries({'issue:12': bad})
         self.worker.migrate_legacy_blockers()
-        self.assertIn('parked', self.retries()['issue:12'])
+        self.assertNotIn('parked', self.retries()['issue:12'], 'the unusable parked copy is dropped')
+        self.assertEqual(self.retries()['issue:12']['until'], 0, 'the Issue is due again through normal scheduling')
         self.assertIsNone(self.checkpoint())
+
+    def test_unusable_parked_copy_is_dropped_so_the_issue_is_selectable_again(self):
+        """Finding 5: a parked copy that can never be restored must not exclude the Issue forever."""
+        malformed = legacy_parked()
+        malformed['parked'] = 'not-a-dict'
+        self.write_retries({'issue:12': malformed})
+        self.worker.migrate_legacy_blockers()
+        entry = self.retries()['issue:12']
+        self.assertNotIn('parked', entry)
+        self.assertEqual(entry['until'], 0)
+        self.assertIsNone(self.checkpoint())
+
+    def test_parked_record_is_not_restored_onto_a_dirty_or_non_base_checkout(self):
+        """Finding 4: a restore needs a neutral checkout, as parking did. Otherwise the record is kept, not restored."""
+        self.write_retries({'issue:12': legacy_parked()})
+        with patch.object(self.worker, 'checkout_neutral', return_value=False):
+            self.worker.migrate_legacy_blockers()
+        self.assertIsNone(self.checkpoint(), 'no checkpoint is created on a dirty or non-base checkout')
+        entry = self.retries()['issue:12']
+        self.assertIn('parked', entry, 'the parked copy is kept for a later neutral pass')
+        self.assertEqual(entry['until'], 9e12, 'the wait is kept: the Issue is not admitted over a dirty checkout')
 
     def test_blocked_only_record_is_made_due_and_keeps_the_rest(self):
         self.write_retries({'issue:12': {'failures': 2, 'until': 9e12, 'reason': 'blocked: x',

@@ -149,10 +149,11 @@ The controller derives each project's execution state from files it already keep
 | State | Entry | Exit |
 | --- | --- | --- |
 | DISABLED | The project entry in `config.json` has `enabled: false`. | `enabled` is set back to true. |
-| RUNNING | `cycle.pending` exists, or a checkpoint is in an agent phase with no retry in the future. | The wrapper settles and the checkpoint moves on. |
-| WAITING | A retry for the current checkpoint (or the selection key) has an `until` in the future. The status shows the next eligible time and a bounded reason. | `until` passes. The task then reconciles through the same gate. |
+| RUNNING | `cycle.pending` exists: an admitted run whose settlement the controller has not yet reconciled. The marker is not proof that OpenCode is live. Otherwise, a checkpoint in an agent phase with no retry, block or marker is not shown as RUNNING; it is DUE. | The wrapper settles and the checkpoint moves on. |
+| WAITING | A retry for the current checkpoint (or the selection key) has an `until` in the future, showing the next eligible time and a bounded reason. Or, a `code` or `repair` checkpoint is held only by the shared AI quota (`state/ai-cooldown.json` blocks paid work); the status shows a fixed quota reason. | `until` passes, or the shared quota releases. The task then reconciles through the same gate. |
 | VERIFYING | Checkpoint phase `ci`, `merge` or `postmerge`. No agent session runs in these phases. | Green required check and merge, then green main CI, completes the task. A failure moves it to `code` or `repair`. |
 | RECOVERING | Checkpoint phase `code` or `repair` with a retry or a `recovery.json` record. | A new PR or commit is made, or the task is retired to a fresh root. |
+| DUE | Checkpoint phase `code` or `repair` with no retry, no quota block and no marker. Nothing is in flight; the next controller pass reconciles it. | The next controller pass runs it. |
 | IDLE | No checkpoint. | A new Issue or Renovate PR is selected. |
 
 *Enforced.* Decision order in `one_iteration` and `_cycle`: disabled projects get no worker; then drain and ownership checks; observe any owned pending execution; phase completion (`ci`, `merge`, `postmerge`); corrective action (`code` or `repair` after a failure); prerequisites (clean checkout, bootstrap, memory); execute the due checkpoint; then admit new work only when no task is open.
