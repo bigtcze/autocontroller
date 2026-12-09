@@ -26,7 +26,8 @@ import time
 import release_policy as releases
 
 # Source of truth for install.sh. tests/test_release_artifacts.py checks install.sh against these lists.
-EXECUTABLE_PROGRAM_FILES = ('autonomy-controller.py', 'opencode-project-safe.py', 'release_policy.py',
+EXECUTABLE_PROGRAM_FILES = ('autonomy-controller.py', 'opencode-project-safe.py', 'opencode_probe.py', 'ai_quota.py',
+                            'release_policy.py',
                             'release_artifacts.py', 'memory.py', 'bootstrap_policy.py', 'onboarding.py', 'lifecycle.py',
                             'install.sh')
 DATA_PROGRAM_FILES = ('README.md', 'config.example.json', 'autocontroller.service')

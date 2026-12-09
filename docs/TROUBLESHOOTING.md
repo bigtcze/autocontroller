@@ -87,6 +87,23 @@ Repositories that cannot use branch protection or rulesets cannot be onboarded u
 - **Waiting on CI.** CI waits consume no AI tokens. The required check must pass on the exact head SHA, and push CI must pass on the merged commit.
 - **Empty backlog.** An empty or unchanged backlog produces no AI calls. Add real repository Issues to the dedicated Project. Draft Project cards are not work.
 
+## AI work is blocked by quota
+
+Quota pauses are coordinated across repositories using private controller state. Check `autocontroller logs` for the wait notice; workers recheck on a bounded 60-second interval. A quota result from the neutral availability probe is retried in its same native session after 60 seconds.
+
+The controller reconciles the probe's saved session, inbox and execution log before retrying. It clears only the matching quota reports after a verified success. Elapsed time, an ambiguous outcome, or a successful probe for a different route does not clear a report. A legacy or project report without a model can use the paid agent's model only when OpenCode resolves it unambiguously across enabled projects. An unresolved release-decision report instead needs `release_decision_model`; release evidence that already names its model does not. A non-default variant (for example `high`) is probed under its own identity and clears only through a probe on that exact variant. A malformed variant value (non-string, empty or blank) is never probed or attributed. It fails closed: no probe, resolver or new paid attempt can clear it, because paid work stays blocked while it is recorded, so it does not age out. A valid non-default session variant on the release-decision fallback path is treated the same way (malformed, fail closed); this is unreachable today because `release_decision_model` forbids variants. Clearing a malformed marker needs operator action. No documented command clears it: the owner removes the source's `malformed` entry from `ai-cooldown.json` under `state/` while the controller is stopped, then confirms with `autocontroller status` and `autocontroller doctor`.
+
+A persistent isolation or route-check failure is logged as `shared OpenCode quota: uncertain (<reason>)`. Common reasons:
+
+- `Provider route differs from a project location`: Compare the project's provider or model-level endpoint, deployment ID and selected connection with the probe's. A matching catalog ID alone is not sufficient.
+- `Model route identity cannot be verified` or `Integration connection identity cannot be verified`: OpenCode did not provide an unambiguous deployment or connection identity.
+- `Provider route scope is unavailable`: A project still has pending evidence but is no longer enabled or configured. Re-enable it until its evidence clears. Cleared reports from disabled projects do not block later probes.
+- `Probe plugin inventory does not match the allowlist` or `Cannot verify probe configuration source`: Check ambient OpenCode configuration for a plugin, MCP server or agent the probe cannot isolate.
+
+Do not edit private controller state or submit a manual paid probe. The one exception is the malformed-marker repair described above, which the owner performs while the controller is stopped. No live paid quota validation was performed.
+
+Accepted limitation: when the OpenCode Console integration is connected, its workspace instructions can reach the probe through the allowlisted `opencode.provider.opencode` plugin. The probe still has no tools, denies all permissions and runs a single step, so those instructions cannot act, but they are not removed. The probe also reads the session's whole event log on every poll. OpenCode's log endpoint accepts an `after` sequence bound, but the probe persists no safe lower bound and narrowing the read is not a small, safe change, so it is not narrowed. If reading the whole log exceeds the 10-second per-poll budget, the poll raises, the controller records the probe as uncertain, and the gate stays blocked: this fails closed and does not clear the quota. No documented command clears that block. When it persists, the owner checks `autocontroller logs` and `autocontroller status`. The block clears only after a later poll completes within budget and verifies the probe.
+
 ## Release is blocked
 
 - An open Issue with the `release-blocker` label blocks a release.

@@ -129,7 +129,7 @@ class ControllerCase(unittest.TestCase):
         self.p(self.w, 'ensure_unsafe_group_gone')
         self.p(self.w, 'checkout_neutral', return_value=True)
         self.p(self.w, 'checkout_state', return_value=('main', False))
-        self.p(self.w, 'quota_until', return_value=0)
+        self.p(self.w, 'quota_blocked', return_value=False)
         self.p(self.w, 'cleanup_checkout')
         self.renovate = self.p(m, 'renovate_prs', return_value=[])
         self.issue_state = self.p(m, 'issue_state', return_value='open')

@@ -70,6 +70,14 @@ Maintenance releases are proposed automatically when all of these hold: a publis
 
 Failures fail closed. An unreadable GitHub state, a malformed decision, or a failed AI call waits with backoff and never posts a duplicate ticket or replays a paid call. Check the journal and [TROUBLESHOOTING.md](TROUBLESHOOTING.md#release-is-blocked) for the notice that names the wait.
 
+## AI quota recovery
+
+The controller recognizes quota failures from structured native OpenCode session evidence, not from an agent's prose or a guessed cooldown deadline. It stores provider/model and terminal-turn evidence in private state shared across project workers. If the model identity is unavailable, or native session state is ambiguous, paid work remains blocked rather than selecting a model or replaying a possibly queued request.
+
+When a model-specific quota is recorded, the controller uses one serialized, tool-denied neutral availability probe for that exact provider/model/variant (an absent variant is `default`). Workers recheck at most once per 60 seconds; another native quota response is retried in the same probe session after 60 seconds. The shared dispatch lock coordinates quota updates and paid CLI admission across workers. Restart recovery adopts the persisted probe session and turn, reconciling its durable inbox and native execution log before deciding whether a turn may be submitted again. A legacy quota record without a model is attributed to a model (owned quota evidence first, otherwise the paid agent's model read from OpenCode) and then needs that model's normal probe to succeed. If no unambiguous model can be read, it stays blocked. A release-decision quota block is attributed only to the decision's own model, never the paid agent's. An unresolved release report clears through its probe only when `release_decision_model` is configured; release evidence that names its model clears through the normal probe either way. Elapsed time alone never clears it.
+
+No live paid probe is part of validation. Do not trigger a real provider call to test recovery; rely on the offline regression coverage and consult [VALIDATION.md](VALIDATION.md) for the live-service boundary.
+
 ## Configuration changes
 
 The controller reads `config.json` once at startup. After you change it, restart the service:

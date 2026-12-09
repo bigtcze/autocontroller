@@ -8,6 +8,12 @@ Every test here runs with the memory runtime on (a stand-in Engram), so the cont
 learning grants exactly as in production.
 """
 import json
+import os
+import subprocess
+import sys
+import secrets
+from pathlib import Path
+import e2e_world as ew
 
 from test_e2e_controller import E2EBase, R, SHA_ISSUE
 
@@ -29,6 +35,7 @@ class RealWrapperBase(E2EBase):
 
     def pending_marker(self):
         return self.world.state / 'projects' / 'alpha' / 'cycle.pending'
+
 
 
 class RealWrapperHappyPathTests(RealWrapperBase):
@@ -106,38 +113,325 @@ class RealWrapperHappyPathTests(RealWrapperBase):
                          'the selection recovery prompt never carries a learning grant')
 
 
-class RealWrapperUnstartedQuotaTests(RealWrapperBase):
-    def test_unstarted_quota_is_cleared_by_the_real_wrapper_and_the_same_task_resumes_once(self):
+class RealWrapperNativeQuotaTests(RealWrapperBase):
+    class Probe:
+        def __init__(self, model, turn_id, *, terminal=False):
+            self.model, self.turn_id, self.terminal = model, turn_id, terminal
+            self.submits = []
+            self.ensure_calls = []
+
+        def reconcile(self, model, session_id, turn_id):
+            self.ensure_calls.append((model, session_id, turn_id))
+            if self.terminal:
+                return {'state': 'terminal', 'outcome': 'succeeded', 'response_model': model[1],
+                        'response_provider': model[0], 'response_variant': model[2],
+                        'response_turn_id': turn_id}
+            return {'state': 'absent'}
+
+        def ensure_session(self, model, session_id):
+            self.ensure_calls.append((model, session_id))
+
+        def preflight(self, model, session_id, turn_id):
+            return None
+
+        def submit(self, model, session_id, turn_id):
+            self.submits.append((model, session_id, turn_id))
+
+    def _select_and_trip_quota(self, *, child=False, terminal_model='default'):
         self.world.add_project('alpha', R, 1)
         issue = self.gh.add_issue(R, title='Feature Q', body='q', project='example-owner/1', status='Backlog')
-        self.world.script('alpha', [
-            {'output': 'AUTOCONTROLLER_SELECT_ISSUE #%d' % issue},
-            # Quota before any OpenCode session exists: exit 1, no session record, marker left "starting".
-            {'unstarted_quota': True, 'output': 'HTTP 429: quota reached', 'rc': 1},
-        ])
+        failure = {'outcome': 'failed', 'error': {'type': 'provider.rate-limit', 'message': 'typed quota'}}
+        native = {'outcome': 'failed', 'error': failure['error']}
+        if terminal_model != 'default':
+            native['model'] = terminal_model
+        code = {'output': 'coding handed off', 'root_final': {'outcome': 'succeeded', 'finish': 'stop'},
+                'descendants': [{'title': 'builder', 'native_terminal': native}]} if child else {
+                    'output': 'OpenCode failed', 'rc': 78, 'native_terminal': native}
+        self.world.script('alpha', [{'output': f'AUTOCONTROLLER_SELECT_ISSUE #{issue}'}, code])
         self.drive('alpha', 2)
-        # The real wrapper exited 78 and left the marker; the controller verified and cleared it.
-        self.assertFalse(self.pending_marker().exists(), 'an unstarted quota marker must be cleared')
-        self.assertEqual(self.sessions('code'), [], 'quota before a session created no session')
+        return issue
+
+    def test_native_quota_retains_task_until_verified_probe_then_recovers_same_root(self):
+        issue = self._select_and_trip_quota()
+        marker = self.pending_marker()
+        self.assertTrue(marker.exists(), 'native stopped quota keeps the wrapper-owned root')
         checkpoint = self.checkpoint()
         self.assertEqual((checkpoint['kind'], checkpoint['number']), ('issue', issue))
         self.assertTrue(checkpoint.get('retry_same_task'))
-        self.assertGreater(json.loads((self.world.state / 'ai-cooldown.json').read_text())['until'], 0)
+        self.assertEqual(len(self.sessions('selection')), 1)
+        self.assertEqual(len(self.sessions('code')), 1)
+        gate = json.loads((self.world.state / 'ai-cooldown.json').read_text())
+        self.assertTrue(gate.get('models'), 'typed native failure, not prose, blocks the shared quota gate')
+        self.assertTrue(self.world.opencode_sessions())
 
-        # After the cooldown the SAME task resumes exactly once and completes.
-        cooldown = json.loads((self.world.state / 'ai-cooldown.json').read_text())
-        cooldown['until'] = 0
-        (self.world.state / 'ai-cooldown.json').write_text(json.dumps(cooldown), encoding='utf-8')
+        worker = self.world.worker('alpha')
+        probe = self.Probe(('fixture-provider', 'fixture-model', 'default'), 'turn-probe')
+        self.assertEqual(worker.quota.tick(probe), 'submitted')
+        self.assertEqual(len(probe.submits), 1)
+        # A persisted probe can be reconciled after a controller restart; do not resend the paid turn.
+        probe.terminal = True
+        restarted = self.world.worker('alpha')
+        self.assertEqual(restarted.quota.tick(probe), 'cleared')
+        self.assertEqual(len(probe.submits), 1)
+        self.assertFalse(restarted.quota_blocked())
+
         self.expire_retries('alpha')
-        self.world.script('alpha', [{'output': 'coding done'}])
+        self.world.script_resume('alpha', 'code', [{}])
         self.drive('alpha', 1)
-        code = self.sessions('code')
-        self.assertEqual(len(code), 1, 'no duplicate session for the task')
-        self.assertIn('[guard:', code[0]['title'])
-        self.assertEqual(len(self.sessions('selection')), 1, 'quota recovery never reselects work')
+        self.assertFalse(marker.exists(), 'verified stopped root is recovered and released')
+        self.assertEqual(len(self.sessions('selection')), 1, 'same checkpoint resumes without reselection')
+        resumes = self.rows('resume')
+        self.assertEqual([row['phase'] for row in resumes], ['selection', 'code'])
+        self.assertEqual(resumes[-1]['session_id'], self.sessions('code')[0]['session_id'])
         self.assertEqual(self.gh.project_status('example-owner/1', issue), 'In Progress')
-        # The real --clear-unstarted-quota writes no invocation row; the controller records the
-        # verified clear as its notice (written only after the wrapper returned 0).
-        notices = json.loads((self.world.state / 'projects' / 'alpha' / 'notices.json').read_text())
-        self.assertEqual(notices['unstarted-cleared']['message'],
-                         'verified no OpenCode session exists; retrying original task')
+
+    def test_malformed_native_variant_is_fail_closed_and_default_probe_cannot_recover(self):
+        issue = self._select_and_trip_quota(terminal_model={"providerID": "fixture-provider",
+                                                           "id": "fixture-model", "variant": "  "})
+        worker = self.world.worker('alpha')
+        self.assertTrue(worker.quota_blocked())
+        state = json.loads((self.world.state / 'ai-cooldown.json').read_text())
+        source = state['sources']['project:alpha']
+        self.assertTrue(source['malformed'])
+        self.assertIn('ses_', source['malformed'][0])
+        probe = self.Probe(('fixture-provider', 'fixture-model', 'default'), 'turn-default', terminal=True)
+        self.assertEqual(worker.quota.tick(probe), 'blocked')
+        self.assertEqual(probe.submits, [], 'a malformed variant is never probed or cleared')
+        restarted = self.world.worker('alpha')
+        self.assertTrue(restarted.quota_blocked())
+        self.assertEqual(restarted.quota.tick(probe), 'blocked')
+        self.assertFalse([row for row in self.rows('resume') if row['phase'] == 'code'])
+        self.assertEqual(self.gh.project_status('example-owner/1', issue), 'In Progress')
+
+    def test_non_default_native_variant_is_probed_and_cleared_only_by_its_exact_triple(self):
+        issue = self._select_and_trip_quota(terminal_model={"providerID": "fixture-provider",
+                                                           "id": "fixture-model", "variant": "high"})
+        worker = self.world.worker('alpha')
+        self.assertTrue(worker.quota_blocked())
+        gate = json.loads((self.world.state / 'ai-cooldown.json').read_text())
+        attributed = [row for source in gate['sources'].values() for row in source.get('identities', {}).values()]
+        self.assertIn(['fixture-provider', 'fixture-model', 'high'], attributed)
+        probe = self.Probe(('fixture-provider', 'fixture-model', 'high'), 'turn-high')
+        self.assertEqual(worker.quota.tick(probe), 'submitted')
+        self.assertEqual(len(probe.submits), 1)
+        probe.terminal = True
+        self.assertEqual(worker.quota.tick(probe), 'cleared')
+        self.assertFalse(self.world.worker('alpha').quota_blocked())
+        self.expire_retries('alpha')
+        self.world.script_resume('alpha', 'code', [{}])
+        self.drive('alpha', 1)
+        self.assertEqual(self.gh.project_status('example-owner/1', issue), 'In Progress')
+
+    def test_model_less_native_quota_probe_resolves_then_real_wrapper_recovers_once(self):
+        issue = self._select_and_trip_quota(terminal_model={})
+        worker = self.world.worker('alpha')
+        self.assertTrue(worker.quota_blocked())
+        self.assertEqual(len([row for row in self.rows('resume') if row['phase'] == 'code']), 0)
+
+        worker.quota.legacy_model_resolver = lambda: None
+        worker.quota._resolve_legacy()
+        self.assertTrue(worker.quota_blocked(), 'resolver None keeps admission closed')
+
+        worker.quota.legacy_model_resolver = lambda: ('fixture-provider', 'fixture-model', 'default')
+        worker.quota._resolve_legacy()
+        probe = self.Probe(('fixture-provider', 'fixture-model', 'default'), 'turn-resolved')
+        self.assertEqual(worker.quota.tick(probe), 'submitted')
+        self.assertTrue(worker.quota_blocked(), 'probe is pending, so gate is not prematurely open')
+        probe.terminal = True
+        self.assertEqual(worker.quota.tick(probe), 'cleared')
+        self.assertFalse(worker.quota_blocked())
+        # The resolver model, not a guess, is what the native terminal was attributed to.
+        gate = json.loads((self.world.state / 'ai-cooldown.json').read_text())
+        attributed = [row for source in gate['sources'].values() for row in source.get('identities', {}).values()]
+        self.assertIn(['fixture-provider', 'fixture-model', 'default'], attributed)
+
+        self.expire_retries('alpha')
+        self.world.script_resume('alpha', 'code', [{}])
+        worker.one_iteration()
+        code = self.sessions('code')[0]
+        resumes = [row for row in self.rows('resume') if row['session_id'] == code['session_id']]
+        self.assertEqual(len(resumes), 1)
+        self.assertEqual(len(self.sessions('code')), 1)
+        self.assertFalse(self.pending_marker().exists())
+        self.assertEqual(self.gh.project_status('example-owner/1', issue), 'In Progress')
+
+    def test_absent_preallocation_retries_same_id_under_real_scheduler(self):
+        issue = self._select_and_trip_quota()
+        worker = self.world.worker('alpha')
+        self.assertTrue(worker.quota_blocked())
+        self.assertTrue(self.pending_marker().exists())
+        marker = json.loads(self.pending_marker().read_text())
+        # Simulate wrapper death after durable marker commit but before the POST.
+        marker.update(status='starting', session_allocated=False,
+                      session_id='ses_' + secrets.token_hex(16),
+                      title='alpha code #1 [guard:absent-test]')
+        self.pending_marker().write_text(json.dumps(marker), encoding='utf-8')
+        self.expire_retries('alpha')
+        self.drive('alpha', 1)
+        self.assertTrue(self.pending_marker().exists(), 'blocked quota preserves the exact preallocation marker')
+        self.assertEqual(json.loads(self.pending_marker().read_text())['session_id'], marker['session_id'])
+        self.assertEqual(len([s for s in self.world.opencode_sessions().values() if not s.get('parentID')]), 2,
+                         'only the prior selection root exists; no speculative duplicate allocation')
+
+        probe = self.Probe(('fixture-provider', 'fixture-model', 'default'), 'turn-probe')
+        worker = self.world.worker('alpha')
+        self.assertEqual(worker.quota.tick(probe), 'submitted')
+        self.assertTrue(worker.quota_blocked())
+        probe.terminal = True
+        self.assertEqual(worker.quota.tick(probe), 'cleared')
+        self.expire_retries('alpha')
+        self.world.script('alpha', [{'output': 'retry same preallocated prompt'}])
+        worker = self.world.worker('alpha')
+        worker.one_iteration()
+        roots = [s for s in self.world.opencode_sessions().values() if not s.get('parentID')]
+        allocated = [s for s in roots if s['id'] == marker['session_id']]
+        self.assertEqual(len(allocated), 1)
+        self.assertEqual(len(roots), 3, 'one selection root plus exactly one retried coding root')
+        self.assertEqual(allocated[0]['title'], marker['title'])
+        # The original quota-tripped coding root is a different ID; only the retry uses the preserved ID.
+        self.assertEqual(len([s for s in self.sessions('code') if s['session_id'] == marker['session_id']]), 1)
+        self.assertFalse(self.pending_marker().exists())
+        self.assertEqual(self.gh.project_status('example-owner/1', issue), 'In Progress')
+
+    def test_child_quota_blocks_other_workers_before_any_coding_recovery(self):
+        self._select_and_trip_quota(child=True)
+        worker = self.world.worker('alpha')
+        self.assertEqual(worker.quota.models(), [('fixture-provider', 'fixture-model', 'default')])
+        self.assertTrue(self.pending_marker().exists())
+        self.assertEqual([row['phase'] for row in self.rows('resume')], ['selection'])
+        self.world.add_project('beta', 'example-owner/beta', 2)
+        self.gh.add_issue('example-owner/beta', title='Feature B', body='b',
+                          project='example-owner/2', status='Backlog')
+        self.world.script('beta', [{'output': 'AUTOCONTROLLER_NO_ACTION'}])
+        self.drive('beta', 1)
+        self.assertEqual([row['project'] for row in self.sessions()], ['alpha', 'alpha'])
+
+    def test_same_root_recovery_requires_all_exact_reported_quota_evidence(self):
+        self._select_and_trip_quota()
+        worker = self.world.worker('alpha')
+        probe = self.Probe(('fixture-provider', 'fixture-model', 'default'), 'turn-probe')
+        self.assertEqual(worker.quota.tick(probe), 'submitted')
+        probe.terminal = True
+        self.assertEqual(worker.quota.tick(probe), 'cleared')
+        # Removing the project snapshot after a successful global probe must not
+        # authorize the wrapper to resume a prior paid root on a default-open gate.
+        gate = self.world.state / 'ai-cooldown.json'
+        state = json.loads(gate.read_text())
+        state['sources'].pop('project:alpha')
+        state['unresolved'].pop('project:alpha', None)
+        state['models'] = {}
+        state['probe'] = None
+        gate.write_text(json.dumps(state), encoding='utf-8')
+        self.expire_retries('alpha')
+        env = self.world.worker('alpha').env()
+        rc = subprocess.run([sys.executable, str(ew.REAL_WRAPPER),
+                             'run', '--auto', '--title', 'same', 'PROMPT'],
+                            cwd=self.world.checkout('alpha'), env=env,
+                            capture_output=True, text=True, timeout=60)
+        self.assertNotEqual(rc.returncode, 0, rc.stdout + rc.stderr)
+        self.assertFalse(self.rows('resume')[1:], 'missing current attempt evidence cannot admit a resume')
+        self.assertTrue(self.pending_marker().exists())
+
+    def test_empty_active_snapshot_still_holds_on_durable_started_event(self):
+        self.world.add_project('alpha', R, 1)
+        root = 'ses_started_fixture'
+        self.world.seed_opencode_session(root, title='started [guard:test]', directory=str(self.world.checkout('alpha')))
+        self.world.opencode_store(lambda doc: doc.setdefault('event_logs', {}).update({
+            root: [{'type': 'session.execution.started', 'data': {'sessionID': root}, 'seq': 1, 'version': 1}]}))
+        marker = self.pending_marker()
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(json.dumps({'status': 'running', 'session_id': root,
+                                      'title': 'started [guard:test]', 'started': 1}), encoding='utf-8')
+        result = subprocess.run(
+            [sys.executable, str(Path(__file__).parent / 'e2e_real_wrapper.py'),
+             '--observe-pending'], cwd=self.world.checkout('alpha'), env=self.world.worker('alpha').env(),
+            text=True, capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+        self.assertEqual(json.loads(result.stdout)['state'], 'active')
+
+    def test_restored_selection_with_active_child_settles_without_new_paid_turn(self):
+        import e2e_opencode as op
+
+        self.world.add_project('alpha', R, 1)
+        issue = self.gh.add_issue(R, title='Feature A', body='a', project='example-owner/1', status='Backlog')
+        self.world.script('alpha', [{'output': 'Selection needs reconciliation',
+                                     'root_final': {'outcome': 'succeeded', 'finish': 'stop'}}])
+        self.drive('alpha', 1)
+        root = self.sessions('selection')[0]['session_id']
+        child = 'ses_restored_child'
+        self.world.seed_opencode_session(child, title='worker', directory=str(self.world.checkout('alpha')),
+                                         parent=root, active_polls=-1)
+        op._execution(self.world.e2e, child, 'started')
+        self.world.worker('alpha').quota.report_failures('project:beta', [{"model": ('fixture-provider', 'fixture-model', 'default'), "terminal_id": 'ses_beta/msg_idle'}])
+        self.drive('alpha', 1)
+        self.assertTrue(self.pending_marker().exists(), 'active descendant prevents recovery admission')
+        self.assertEqual(self.rows('resume'), [])
+
+        self.world.set_active_polls(child, 0)
+        def finish_child(doc):
+            doc['sessions'][child].update(outcome='succeeded', time={'idle': 1})
+        self.world.opencode_store(finish_child)
+        op._execution(self.world.e2e, child, 'succeeded')
+        op._execution(self.world.e2e, root, 'started')
+        op._finish_root(self.world.e2e, root, {'root_final': {'outcome': 'succeeded', 'finish': 'stop'},
+                                               'output': f'AUTOCONTROLLER_SELECT_ISSUE #{issue}'})
+        op._execution(self.world.e2e, root, 'succeeded')
+        # This marker was written before the restarted turn completed, not after its final response.
+        self.pending_marker().write_text(json.dumps({'status': 'running', 'session_id': root}), encoding='utf-8')
+        self.drive('alpha', 1)
+        self.assertFalse(self.pending_marker().exists())
+        self.assertEqual(self.rows('resume'), [], 'deterministic settlement never sends a recovery prompt')
+        self.assertTrue(self.world.worker('alpha').quota_blocked(), 'unrelated success cannot clear the gate')
+        self.assertEqual(self.gh.project_status('example-owner/1', issue), 'In Progress')
+
+
+class PreAdmissionEvidenceRereadTests(RealWrapperBase):
+    """Fresh native rows must name exactly the observed identities before any paid spawn."""
+
+    def _wrapper(self):
+        import importlib.util
+        import tempfile
+        from unittest.mock import patch
+        wrapper = Path(__file__).resolve().parents[1] / 'opencode-project-safe.py'
+        spec = importlib.util.spec_from_file_location('preadmission_wrapper', str(wrapper))
+        mod = importlib.util.module_from_spec(spec)
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
+                'AUTONOMY_PROJECT_ROOT': tmp, 'AUTONOMY_PROJECT_NAME': 'repo',
+                'AUTONOMY_PENDING_MARKER': tmp + '/pending.json', 'AUTONOMY_OPENCODE': '/bin/true'}):
+            spec.loader.exec_module(mod)
+        return mod
+
+    @staticmethod
+    def _row(session, turn, provider=None, model=None):
+        return {'session_id': session, 'turn_id': turn, 'provider_id': provider, 'model_id': model}
+
+    def test_unchanged_observed_set_is_admitted_and_late_native_change_fails_closed(self):
+        mod = self._wrapper()
+        observed = {'ses_a/msg_1': ('p', 'm', 'default')}
+        self.assertTrue(mod._quota_evidence_unchanged(observed, [self._row('ses_a', 'msg_1', 'p', 'm')]))
+        # A structured failure recorded after observation must refuse the spawn.
+        self.assertFalse(mod._quota_evidence_unchanged(
+            observed, [self._row('ses_a', 'msg_1', 'p', 'm'), self._row('ses_b', 'msg_2', 'p', 'm')]))
+        # Evidence that disappears from the tree is also a change.
+        self.assertFalse(mod._quota_evidence_unchanged(observed, []))
+
+    def test_new_native_model_for_an_unresolved_identity_fails_closed(self):
+        mod = self._wrapper()
+        observed = {'ses_a/msg_1': None}
+        self.assertFalse(mod._quota_evidence_unchanged(observed, [self._row('ses_a', 'msg_1', 'p', 'm')]))
+        self.assertTrue(mod._quota_evidence_unchanged(observed, [self._row('ses_a', 'msg_1')]))
+
+    def test_late_native_model_or_variant_change_fails_closed(self):
+        mod = self._wrapper()
+        observed = {'ses_a/msg_1': ('p', 'm', 'default')}
+        self.assertFalse(mod._quota_evidence_unchanged(
+            observed, [{**self._row('ses_a', 'msg_1', 'p', 'm'), 'variant': 'high'}]))
+        self.assertFalse(mod._quota_evidence_unchanged(
+            observed, [{**self._row('ses_a', 'msg_1', 'p', 'm'), 'variant': 17}]))
+        self.assertFalse(mod._quota_evidence_unchanged(
+            observed, [{**self._row('ses_a', 'msg_1', 'p', 'other')}]))
+
+    def test_gate_attributed_identity_with_model_less_native_rows_is_still_unchanged(self):
+        mod = self._wrapper()
+        observed = {'ses_a/msg_1': ('p', 'm', 'default')}
+        self.assertTrue(mod._quota_evidence_unchanged(observed, [self._row('ses_a', 'msg_1')]))
