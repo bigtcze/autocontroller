@@ -288,11 +288,31 @@ class ProbeAdapterTests(unittest.TestCase):
         self.assertIsNotNone(self.adapter.diagnostic)
         self.assertNotIn('oh-my-opencode-slim', self.adapter.diagnostic)
 
-    def test_non_overridable_console_instructions_are_still_refused(self):
-        self.config_overlays = [{'type': 'document', 'path': '/home/example/.config/opencode/opencode.json',
-                                 'info': {'console': {'instructions': ['x']}}}]
+    def test_path_less_config_document_is_accepted_and_malformed_one_is_refused(self):
+        # OpenCode v2.4.4 Config.Document.path is optional (Console, well-known and
+        # OPENCODE_CONFIG_CONTENT documents). Benign path-less content must not block the gate (M1).
+        self.config_overlays = [{'type': 'document', 'info': {'model': 'openai/model-y'}}]
+        self.ensure()
+        self.assertIsNotNone(self.session)
+        self.assertEqual(self.reconcile()['state'], 'absent')
+        # A path-less document with a malformed overridable value is still refused by the outer check.
+        self.session = None
+        self.config_overlays = [{'type': 'document', 'info': {'plugins': 'oh-my-opencode-slim'}}]
         with self.assertRaises(RuntimeError):
             self.ensure()
+        self.assertEqual(self.adapter.diagnostic, 'Cannot verify OpenCode plugins')
+        self.assertIsNone(self.session)
+
+    def test_relative_or_non_string_config_path_is_still_refused(self):
+        self.config_overlays = [{'type': 'document', 'path': 'opencode.json', 'info': {}}]
+        with self.assertRaises(RuntimeError):
+            self.ensure()
+        self.assertEqual(self.adapter.diagnostic, 'Cannot verify probe configuration path')
+        for bad_path in (7, None):  # a present null is not an absent (path-less) key
+            self.config_overlays = [{'type': 'document', 'path': bad_path, 'info': {}}]
+            with self.assertRaises(RuntimeError):
+                self.ensure()
+            self.assertEqual(self.adapter.diagnostic, 'Cannot verify probe configuration path')
 
     def test_existing_durable_turn_cannot_be_submitted_again(self):
         self.finish()

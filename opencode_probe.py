@@ -158,20 +158,30 @@ class ProbeAdapter:
             if not isinstance(entry, dict) or entry.get("type") not in {"document", "directory"}:
                 raise RuntimeError("Cannot verify probe configuration source")
             path = entry.get("path")
-            if not isinstance(path, str) or not Path(path).is_absolute():
+            # OpenCode v2.4.4 Config.Document.path is optional: the Console integration, the
+            # well-known integration and OPENCODE_CONFIG_CONTENT documents have none. Such a
+            # document is outside the probe location and every checkout, so it takes only the
+            # outer-document checks below. A directory always has a path; any present path must be
+            # an absolute string.
+            if "path" not in entry and entry.get("type") == "document":
+                located = False
+            elif isinstance(path, str) and Path(path).is_absolute():
+                located = True
+            else:
                 raise RuntimeError("Cannot verify probe configuration path")
-            resolved = Path(path).resolve()
-            if resolved == target or target in resolved.parents:
-                if entry.get("type") == "document":
-                    if resolved != config_path or entry.get("info") != local_info:
-                        raise RuntimeError("Unexpected configuration inside probe location")
-                    found_config = True
-                continue
-            # A source beneath a checkout can affect this session only if its
-            # location is discovered; reject any checkout source rather than
-            # infer how OpenCode discovers or merges it.
-            if any(resolved == root or root in resolved.parents for root in self.project_roots):
-                raise RuntimeError("Managed checkout configuration cannot be excluded")
+            if located:
+                resolved = Path(path).resolve()
+                if resolved == target or target in resolved.parents:
+                    if entry.get("type") == "document":
+                        if resolved != config_path or entry.get("info") != local_info:
+                            raise RuntimeError("Unexpected configuration inside probe location")
+                        found_config = True
+                    continue
+                # A source beneath a checkout can affect this session only if its
+                # location is discovered; reject any checkout source rather than
+                # infer how OpenCode discovers or merges it.
+                if any(resolved == root or root in resolved.parents for root in self.project_roots):
+                    raise RuntimeError("Managed checkout configuration cannot be excluded")
             if entry.get("type") == "document":
                 info = entry.get("info")
                 if not isinstance(info, dict):
@@ -181,15 +191,9 @@ class ProbeAdapter:
                 # policies, instructions, ...) are judged by the effective runtime
                 # inventory in _verify_runtime_isolation, not per outer file. Only keys
                 # the probe cannot override stay rejected here, each justified below.
-                # Instructions/references/skills/commands are overridden by the probe
-                # config too, so they are left to the runtime check as well.
                 agents = info.get("agents", {})
                 if agents is not None and not isinstance(agents, dict):
                     raise RuntimeError("Cannot verify OpenCode agents")
-                # A console instruction block is applied by the provider integration,
-                # which the probe config cannot disable per location.
-                if isinstance(info.get("console"), dict) and info["console"].get("instructions"):
-                    raise RuntimeError("Provider console instructions cannot be isolated")
                 plugins = info.get("plugins")
                 if plugins is not None and not isinstance(plugins, list):
                     raise RuntimeError("Cannot verify OpenCode plugins")

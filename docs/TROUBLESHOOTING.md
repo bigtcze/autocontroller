@@ -98,9 +98,11 @@ A persistent isolation or route-check failure is logged as `shared OpenCode quot
 - `Provider route differs from a project location`: Compare the project's provider or model-level endpoint, deployment ID and selected connection with the probe's. A matching catalog ID alone is not sufficient.
 - `Model route identity cannot be verified` or `Integration connection identity cannot be verified`: OpenCode did not provide an unambiguous deployment or connection identity.
 - `Provider route scope is unavailable`: A project still has pending evidence but is no longer enabled or configured. Re-enable it until its evidence clears. Cleared reports from disabled projects do not block later probes.
-- `OpenCode plugin inventory does not match the allowlist` or `Probe configuration source cannot be verified`: Check ambient OpenCode configuration for a plugin, MCP server or agent the probe cannot isolate.
+- `Probe plugin inventory does not match the allowlist` or `Cannot verify probe configuration source`: Check ambient OpenCode configuration for a plugin, MCP server or agent the probe cannot isolate.
 
 Do not edit private controller state or submit a manual paid probe. The one exception is the malformed-marker repair described above, which the owner performs while the controller is stopped. No live paid quota validation was performed.
+
+Accepted limitation: when the OpenCode Console integration is connected, its workspace instructions can reach the probe through the allowlisted `opencode.provider.opencode` plugin. The probe still has no tools, denies all permissions and runs a single step, so those instructions cannot act, but they are not removed. The probe also reads the session's whole event log on every poll. OpenCode's log endpoint accepts an `after` sequence bound, but the probe persists no safe lower bound and narrowing the read is not a small, safe change, so it is not narrowed. If reading the whole log exceeds the 10-second per-poll budget, the poll raises, the controller records the probe as uncertain, and the gate stays blocked: this fails closed and does not clear the quota. No documented command clears that block. When it persists, the owner checks `autocontroller logs` and `autocontroller status`. The block clears only after a later poll completes within budget and verifies the probe.
 
 ## Release is blocked
 
