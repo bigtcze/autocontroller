@@ -3146,21 +3146,28 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
         return n
 
     def test_refused_settled_release_on_a_closed_issue_backs_off(self):
-        # Item 1: a refused release records a backoff (no 15 s polling) and an accurate notice.
+        # Item 1: a refused release records a backoff (no 15 s polling) and an accurate notice. The backoff holds on
+        # the next pass too: a persistent settled observation makes exactly one --release-settled call in two passes.
         n = self._closed_hand_issue_with_checkpoint()
         ctl.json_atomic(self.worker.pending, {'status': 'settled', 'session_id': 'ses-1', 'settled_message': 'msg-1'})
+        releases = []
         real_command = ctl.command
 
         def refuse_only_the_release(argv, **kwargs):
             if '--release-settled' in argv:
+                releases.append(argv)
                 raise ctl.ControllerError('root changed')
             return real_command(argv, **kwargs)
         with mock.patch.object(ctl.ProjectWorker, 'observe_pending',
                                return_value={'state': 'settled', 'evidence': [], 'text': ''}), \
                 mock.patch.object(ctl, 'command', side_effect=refuse_only_the_release), \
+                mock.patch.object(ctl.ProjectWorker, 'retire_root', autospec=True,
+                                  side_effect=AssertionError('a settled marker is never retired')), \
                 mock.patch.object(ctl.ProjectWorker, 'run_wrapper', autospec=True,
                                   side_effect=AssertionError('no run on a refused release')):
             self.worker.one_iteration()
+            self.worker.one_iteration()
+        self.assertEqual(len(releases), 1, 'the refused release is attempted once while its backoff holds')
         entry = self.worker.retry_map().get(f'issue:{n}', {})
         self.assertGreater(float(entry.get('until', 0)), time.time() + 800, 'a retry is recorded with backoff')
         self.assertTrue(self.worker.pending.exists(), 'the refused marker is kept')
@@ -3211,6 +3218,53 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
                 mock.patch.object(ctl.ProjectWorker, 'release_settled', autospec=True,
                                   side_effect=AssertionError('release_settled must not run for a stopped marker')):
             self.worker.one_iteration()
+
+    def test_session_bearing_unstarted_marker_on_a_closed_issue_is_cleared_through_the_wrapper(self):
+        # Item 2 (#99): an unstarted marker that names a session is cleared by the wrapper's verified path. The
+        # checkpoint then drops with no paid run. Retirement is for stopped roots only, so retire_root never runs.
+        self._closed_hand_issue_with_checkpoint()
+        ctl.json_atomic(self.worker.pending, {'status': 'starting', 'session_id': 'ses-1', 'title': 'x'})
+        cleared = []
+        real_command = ctl.command
+
+        def clear_as_the_wrapper_does(argv, **kwargs):
+            if '--clear-unstarted' in argv:
+                cleared.append(argv)
+                self.worker.pending.unlink(missing_ok=True)
+                return ''
+            return real_command(argv, **kwargs)
+        with mock.patch.object(ctl.ProjectWorker, 'observe_pending',
+                               return_value={'state': 'unstarted', 'evidence': [], 'text': ''}), \
+                mock.patch.object(ctl, 'command', side_effect=clear_as_the_wrapper_does), \
+                mock.patch.object(ctl.ProjectWorker, 'retire_root', autospec=True,
+                                  side_effect=AssertionError('an unstarted marker is never retired')), \
+                mock.patch.object(ctl.ProjectWorker, 'run_wrapper', autospec=True,
+                                  side_effect=AssertionError('no paid run')):
+            self.worker.one_iteration()
+        self.assertEqual(len(cleared), 1, 'the wrapper clears the marker once')
+        self.assertFalse(self.worker.pending.exists())
+        self.assertFalse(self.worker.cycle_state.exists(), 'the checkpoint for the closed Issue is dropped')
+
+    def test_refused_unstarted_clear_on_a_closed_issue_keeps_the_marker_and_backs_off(self):
+        n = self._closed_hand_issue_with_checkpoint()
+        ctl.json_atomic(self.worker.pending, {'status': 'starting', 'session_id': 'ses-1', 'title': 'x'})
+        attempts = []
+        real_command = ctl.command
+
+        def refuse_the_clear(argv, **kwargs):
+            if '--clear-unstarted' in argv:
+                attempts.append(argv)
+                raise ctl.ControllerError('Session may exist; refusing marker removal')
+            return real_command(argv, **kwargs)
+        with mock.patch.object(ctl.ProjectWorker, 'observe_pending',
+                               return_value={'state': 'unstarted', 'evidence': [], 'text': ''}), \
+                mock.patch.object(ctl, 'command', side_effect=refuse_the_clear), \
+                mock.patch.object(ctl.ProjectWorker, 'run_wrapper', autospec=True,
+                                  side_effect=AssertionError('no paid run on a refused clear')):
+            self.worker.one_iteration()
+        self.assertEqual(len(attempts), 1, 'the wrapper clear is attempted once and refused')
+        self.assertTrue(self.worker.pending.exists(), 'the refused marker is kept')
+        self.assertGreater(float(self.worker.retry_map().get(f'issue:{n}', {}).get('until', 0)), time.time() + 800)
 
     def test_active_marker_on_a_closed_issue_is_never_released(self):
         # M1 guard: only a settled marker is released. An active marker stops the pass before any release.

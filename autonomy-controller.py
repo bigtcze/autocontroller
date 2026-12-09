@@ -1197,12 +1197,15 @@ class ProjectWorker:
             raise ControllerError("Retries state must be a JSON object")
         return val
 
-    def retry(self,key:str, reason:str, min_seconds:int=600):
+    def retry(self,key:str, reason:str, min_seconds:int=600, hold_settled:bool=False):
         val=self.retry_map()
         old=val.get(key,{})
         failures=min(8,int(old.get("failures",0))+1)
         delay=min(int(self.global_cfg.get("retry_max_seconds",14400)), max(min_seconds,120*2**(failures-1)))
         val[key]={"failures":failures,"until":time.time()+delay,"reason":reason[:500]}
+        if hold_settled:
+            # A settled observation bypasses the retry gate unless its backoff asks it to wait.
+            val[key]["hold_settled"]=True
         json_atomic(self.retries_file,val)
         self.notice("retry:"+key,f"{key} is incomplete; will retry automatically with exponential backoff ({reason[:120]})")
 
@@ -1610,6 +1613,10 @@ class ProjectWorker:
                 return text
         return None
 
+    def clear_unstarted_marker(self) -> None:
+        """Ask the wrapper to remove an unstarted marker. Its verified checks decide; a refusal raises ControllerError."""
+        command([sys.executable,self.wrapper,"--clear-unstarted"],cwd=self.directory,env=self.env(),timeout=90)
+
     def clear_verified_unstarted_marker(self) -> bool:
         """Retry the same task only after the guard proves no turn was admitted."""
         if not self.pending.exists():
@@ -1618,8 +1625,7 @@ class ProjectWorker:
         if marker.get("status")!="starting" or marker.get("session_id"):
             return False
         try:
-            command([sys.executable,self.wrapper,"--clear-unstarted"],
-                    cwd=self.directory,env=self.env(),timeout=90)
+            self.clear_unstarted_marker()
         except ControllerError as exc:
             self.notice("unstarted-marker",f"pre-session recovery probe deferred: {str(exc)[:200]}")
             return False
@@ -3948,11 +3954,20 @@ class ProjectWorker:
                 raise ControllerError(f"PR #{pr['number']} already merged before controller's CI/merge gate")
             if kind == "issue" and not pr and issue_state(self.repo,number)=="closed":
                 # A marker must not keep this checkpoint alive. A settled marker is released through the wrapper's own
-                # checks; a stopped one is retired through the wrapper, which verifies the root is inactive. Either
-                # failure records a backoff and keeps the marker. Active and unresolved markers never get here.
+                # checks; a stopped one is retired through the wrapper, which verifies the root is inactive; an unstarted
+                # one is cleared through the wrapper, which verifies nothing ever ran. Any failure records a backoff and
+                # keeps the marker. Active and unresolved markers never get here.
                 if self.settled_pending():
                     if not self.release_settled(reconciling=False):
-                        self.retry(key,"settled marker on closed Issue not released",min_seconds=900)
+                        self.retry(key,"settled marker on closed Issue not released",min_seconds=900,hold_settled=True)
+                        return
+                elif observed and observed["state"]=="unstarted" and self.pending.exists():
+                    try:
+                        self.clear_unstarted_marker()
+                    except ControllerError as exc:
+                        self.notice(f"closed-unstarted-root:{number}",
+                                    f"unstarted marker on closed Issue not cleared; backing off: {str(exc)[:200]}")
+                        self.retry(key,"unstarted marker on closed Issue not cleared",min_seconds=900)
                         return
                 elif observed and observed["state"]=="stopped" and self.pending.exists():
                     try:
@@ -4397,8 +4412,10 @@ class ProjectWorker:
             return QUOTA_POLL_SECONDS if blocked else self.next_cycle_delay()
         if observed:
             kind,number=checkpoint["kind"],int(checkpoint["number"])
-            until=float(self.retry_map().get(f"{kind}:{number}",{}).get("until",0))
-            if until>time.time() and observed["state"]!="settled":
+            entry=self.retry_map().get(f"{kind}:{number}",{})
+            until=float(entry.get("until",0))
+            held=observed["state"]!="settled" or bool(entry.get("hold_settled"))
+            if until>time.time() and held:
                 return max(5,min(self.interval,until-time.time()))
             self._cycle(kind,number,checkpoint["url"],None,observed=observed)
             return QUOTA_POLL_SECONDS if blocked else self.next_cycle_delay()

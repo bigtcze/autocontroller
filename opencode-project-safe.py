@@ -1182,6 +1182,11 @@ def guard_check():
 def clear_unstarted():
     """Remove only a pre-session marker after the controller observed quota.
 
+    Two cases. A marker without session_id is removed only when no session exists under its title.
+    A marker with session_id (quota-state mode only) is removed only when observe_pending proves the
+    owned root never executed (or was never created), the title is non-empty and unique, and the
+    exact root is either absent or carries this project's ownership metadata.
+
     A missing API response or an ambiguous session ALWAYS preserves the marker.
     The controller will retry the same task (never pick unrelated work).
     """
@@ -1189,6 +1194,27 @@ def clear_unstarted():
     if not STATE.exists():
         raise RuntimeError("No quota marker to clear")
     marker=load_marker()
+    if marker.get("session_id") and os.environ.get("AUTONOMY_QUOTA_STATE"):
+        # observe_pending proves no execution ever started in the owned root (or that it was never created).
+        # Its status is not required: a run whose `opencode run` failed before execution leaves `running`.
+        sid=marker["session_id"]
+        title=marker.get("title")
+        if not isinstance(title,str) or not title:
+            raise RuntimeError("Marker lacks its unique title; refusing removal")
+        if previous_guard_alive(marker):
+            raise RuntimeError("Marker may belong to a live guard; refusing removal")
+        if observe_pending()["state"]!="unstarted":
+            raise RuntimeError("Pending root is not proven unstarted; refusing removal")
+        existing=get_session_optional(sid)
+        if existing is not None:
+            _verify_preallocated_session(existing,sid,title)
+        if find_root_session_by_title(title) not in (None,sid):
+            raise RuntimeError("Pending root title is not unique; refusing removal")
+        if active_sessions() or not repo_ready():
+            raise RuntimeError("Session active or checkout not safe to retry; refusing removal")
+        STATE.unlink()
+        log("Cleared verified unstarted session marker; same task may retry")
+        return 0
     if marker.get("status")!="starting" or previous_guard_alive(marker):
         raise RuntimeError("Marker may belong to a live/committed session; refusing removal")
     session_id=marker.get("session_id")

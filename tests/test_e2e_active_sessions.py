@@ -453,6 +453,57 @@ class ApiOutageTests(ActiveSessionBase):
         self.assertTrue(self.pending_marker().exists(), 'the pending marker is kept for a later retry')
 
 
+class ClearUnstartedTests(ActiveSessionBase):
+    """`--clear-unstarted` on a session-bearing marker (issue #99): cleared only when nothing ever started."""
+
+    def seed_owned_root(self, sid: str) -> None:
+        """An allocated root as the guard creates it: the checkout, the marker title and the ownership metadata."""
+        self.seed_root(sid)
+        self.world.opencode_store(lambda doc: doc['sessions'][sid].update(
+            metadata={'autocontroller': {'project': 'alpha', 'root': True}}))
+
+    def test_allocated_owned_root_with_no_execution_is_cleared(self):
+        # A guarded run whose `opencode run` failed before any execution leaves status `running`.
+        self.seed_marker('ses_unstarted', status='running')
+        self.seed_owned_root('ses_unstarted')
+        rc, out = self.direct('--clear-unstarted', quota=True)
+        self.assertEqual(rc, 0, out)
+        self.assertFalse(self.pending_marker().exists(), 'the unstarted marker is removed')
+
+    def test_owned_root_with_a_started_execution_is_preserved(self):
+        import e2e_opencode as op
+        self.seed_marker('ses_started', status='running')
+        self.seed_owned_root('ses_started')
+        op._execution(self.world.e2e, 'ses_started', 'started')
+        op._execution(self.world.e2e, 'ses_started', 'failed', reason='scripted-exit')
+        rc, out = self.direct('--clear-unstarted', quota=True)
+        self.assertEqual(rc, 2, out)
+        self.assertIn('UNSTARTED QUOTA MARKER PRESERVED', out)
+        self.assertTrue(self.pending_marker().exists(), 'a root that ever executed keeps its marker')
+
+    def test_duplicate_title_root_that_ran_to_success_is_preserved(self):
+        # The marker names an unstarted root, but a second root with the same guard title has run to success.
+        import e2e_opencode as op
+        self.seed_marker('ses_unstarted', status='running')
+        self.seed_owned_root('ses_unstarted')
+        self.seed_owned_root('ses_duplicate')
+        op._execution(self.world.e2e, 'ses_duplicate', 'started')
+        op._execution(self.world.e2e, 'ses_duplicate', 'succeeded')
+        rc, out = self.direct('--clear-unstarted', quota=True)
+        self.assertEqual(rc, 2, out)
+        self.assertIn('UNSTARTED QUOTA MARKER PRESERVED', out)
+        self.assertTrue(self.pending_marker().exists(), 'an ambiguous title keeps the marker')
+
+    def test_owned_root_without_ownership_metadata_is_preserved(self):
+        # An unmarked root at the marker's exact id is not proven to be ours, so the marker is kept.
+        self.seed_marker('ses_foreign_root', status='running')
+        self.seed_root('ses_foreign_root')
+        rc, out = self.direct('--clear-unstarted', quota=True)
+        self.assertEqual(rc, 2, out)
+        self.assertIn('UNSTARTED QUOTA MARKER PRESERVED', out)
+        self.assertTrue(self.pending_marker().exists(), 'a root without the owner metadata keeps the marker')
+
+
 class InterruptOwnedTests(ActiveSessionBase):
     def test_interrupts_owned_root_then_descendants_never_the_foreign_root(self):
         self.seed_marker('ses_owned')
