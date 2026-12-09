@@ -1629,12 +1629,16 @@ class ProjectWorker:
     def settled_pending(self) -> bool:
         return self.pending.exists() and (json_read(self.pending,{}) or {}).get("status")=="settled"
 
-    def release_settled(self) -> bool:
-        """Remove a settled wrapper marker after the wrapper re-verified the same root. Failure keeps it."""
+    def release_settled(self, *, reconciling: bool = True) -> bool:
+        """Remove a settled wrapper marker after the wrapper re-verified the same root. Failure keeps it.
+
+        `reconciling=False` is for a closed Issue, where the checkpoint is dropped instead of reconciled.
+        """
         try:
             command([sys.executable,self.wrapper,"--release-settled"],cwd=self.directory,env=self.env(),timeout=120)
         except ControllerError as exc:
-            self.notice("settled-release",f"settled cycle release refused; reconciling in the same root session: {str(exc)[:200]}")
+            tail = "reconciling in the same root session" if reconciling else "backing off before the next attempt"
+            self.notice("settled-release",f"settled cycle release refused; {tail}: {str(exc)[:200]}")
             return False
         if self.global_cfg.get("_memory_runtime") is not None:
             (self.pdir/"memory-grant.json").unlink(missing_ok=True)
@@ -3391,9 +3395,9 @@ class ProjectWorker:
         then close with reason completed, then post one fixed comment. Done goes first because a Backlog item holds
         release until it is terminal, and an Issue that is already closed is no longer listed, so a failed Done
         after a close would never be retried. A failed close leaves the Issue listed and Done already set, so the
-        next pass closes it. A failed comment raises once, like a failed close: the Issue is already closed, so the next pass does not
-        list it and writes the flag. A read, close or comment failure raises before any selection or
-        agent run; the flag is written only after a complete pass, so later passes skip the step.
+        next pass closes it. A failed comment raises once, like a failed close: the Issue is already closed, so the
+        next pass does not list it and writes the flag. A read, close or comment failure raises before any selection
+        or agent run; the flag is written only after a complete pass, so later passes skip the step.
 
         Runs whether or not release is enabled: the Issue is a selectable Backlog item in either case.
         """
@@ -3943,10 +3947,21 @@ class ProjectWorker:
                 # Never retrofit a merge that bypassed the controller's CI gate.
                 raise ControllerError(f"PR #{pr['number']} already merged before controller's CI/merge gate")
             if kind == "issue" and not pr and issue_state(self.repo,number)=="closed":
-                # A settled wrapper marker must not keep this checkpoint alive: release it through the wrapper's own
-                # checks, then drop the checkpoint as without a marker. Active and unresolved markers never get here.
-                if self.settled_pending() and not self.release_settled():
-                    return
+                # A marker must not keep this checkpoint alive. A settled marker is released through the wrapper's own
+                # checks; a stopped one is retired through the wrapper, which verifies the root is inactive. Either
+                # failure records a backoff and keeps the marker. Active and unresolved markers never get here.
+                if self.settled_pending():
+                    if not self.release_settled(reconciling=False):
+                        self.retry(key,"settled marker on closed Issue not released",min_seconds=900)
+                        return
+                elif observed and observed["state"]=="stopped" and self.pending.exists():
+                    try:
+                        self.retire_root()
+                    except ControllerError as exc:
+                        self.notice(f"closed-stopped-root:{number}",
+                                    f"stopped marker on closed Issue not retired; backing off: {str(exc)[:200]}")
+                        self.retry(key,"stopped marker on closed Issue not retired",min_seconds=900)
+                        return
                 self.notice(f"closed-unverified:{number}",
                             f"Issue #{number} is closed but has no linked reviewed PR; NOT Done")
                 self.retry(key,"Issue closed without linked PR evidence",min_seconds=900)
