@@ -528,7 +528,7 @@ class WorkerNeitherStartsNorReleases(unittest.TestCase):
                                       {'state_dir': temp.name, 'poll_seconds': 300,
                                        'wrapper': '/tmp/guard', 'opencode': '/tmp/opencode'},
                                       threading.Event(), threading.Lock())
-        for name in ('ensure_unsafe_group_gone', 'checkout_neutral', 'bootstrap_gate'):
+        for name in ('ensure_unsafe_group_gone', 'checkout_neutral', 'bootstrap_gate', 'reconcile_legacy_workflow_issues'):
             p = patch.object(self.worker, name, return_value=(True if name == 'checkout_neutral' else False))
             p.start()
             self.addCleanup(p.stop)

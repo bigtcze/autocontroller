@@ -3012,6 +3012,45 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
         self.assertEqual(len(self.store.read()['repos'][REPO]['comments'].get(str(n), [])), 1,
                          'one fixed comment explains the closure')
 
+    def test_quota_blocked_pass_makes_no_github_call_even_with_a_legacy_issue(self):
+        # The step runs after the quota gate, so a blocked pass reads nothing from GitHub, legacy listing included.
+        self._due_feature()
+        self._legacy_disabled_issue()
+        self.store.set_workflow(REPO, 'release.yml', state='disabled_manually')
+        calls = []
+        real_command = ctl.command
+
+        def counting_command(argv, **kwargs):
+            if argv[:1] == ['gh']:
+                calls.append(list(argv))
+            return real_command(argv, **kwargs)
+        with mock.patch.object(ctl.ProjectWorker, 'quota_blocked', return_value=True), \
+                mock.patch.object(ctl, 'command', side_effect=counting_command), \
+                mock.patch.object(ctl, 'gh_api_pages', side_effect=AssertionError('no listing on a blocked pass')), \
+                mock.patch.object(ctl.ProjectWorker, 'run_wrapper', autospec=True,
+                                  side_effect=AssertionError('no agent run on a blocked pass')):
+            self.worker.one_iteration()
+        self.assertEqual(calls, [], 'a quota-blocked pass makes zero gh calls, including the legacy listing')
+        self.assertFalse((self.worker.pdir / 'legacy-workflow-issues-reconciled').exists(),
+                         'the step did not run, so no completion flag is written')
+
+    def test_restored_legacy_checkpoint_for_a_closed_issue_is_dropped_without_a_paid_run(self):
+        # B1 liveness: the reconcile closes the Issue before the legacy_restored check, which then drops the
+        # checkpoint in the same pass, with no agent run.
+        self._due_feature()
+        n = self._legacy_disabled_issue()
+        self._legacy_parked_for(n)
+        self.store.set_workflow(REPO, 'release.yml', state='disabled_manually')
+        ctl.json_atomic(self.worker.cycle_state, {'kind': 'issue', 'number': n, 'url': f'https://github.com/{REPO}/issues/{n}',
+                                                  'phase': 'code', 'legacy_restored': True})
+        runs = []
+        with mock.patch.object(ctl.ProjectWorker, 'run_wrapper', autospec=True,
+                               side_effect=lambda *a, **k: runs.append(a) or (0, '')):
+            self.worker.one_iteration()
+        self.assertTrue(self._issue_closed(n))
+        self.assertEqual(runs, [], 'the restored checkpoint is dropped without a paid run')
+        self.assertFalse(self.worker.cycle_state.exists(), 'the restored checkpoint is gone')
+
     def test_legacy_reconciliation_runs_even_when_release_is_disabled(self):
         # A legacy Issue is a selectable Backlog item whether or not release is enabled: the step must not depend
         # on release_cfg.enabled.

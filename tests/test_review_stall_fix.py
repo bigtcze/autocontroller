@@ -22,6 +22,8 @@ class ReviewTransition(unittest.TestCase):
                                {'state_dir':str(root/'state'),'opencode':'oc','wrapper':'wrapper'},
                                threading.Event(),threading.Lock())
         self.w.pdir.mkdir(parents=True)
+        # The one-time legacy reconciliation has its own offline tests (test_release_coordinator.py).
+        self.w.reconcile_legacy_workflow_issues=lambda: None
         self.pr={'number':94,'state':'open','base':{'ref':'main'},
                  'head':{'sha':SHA},'body':'CI runs production Docker','draft':False}
         self.prompts=[]

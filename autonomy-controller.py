@@ -4329,7 +4329,6 @@ class ProjectWorker:
                 self.notice("legacy:"+path,f"legacy checkpoint {path} exists; work deferred")
                 return self.interval
         self.migrate_legacy_blockers()
-        self.reconcile_legacy_workflow_issues()
         checkpoint=self.migrate_legacy_review(json_read(self.cycle_state,None))
         observed=None
         if self.pending.exists():
@@ -4362,6 +4361,9 @@ class ProjectWorker:
                 if not self.clear_verified_unstarted_marker():
                     return QUOTA_POLL_SECONDS
                 observed=None
+        # One-time legacy reconciliation, before any paid run or checkpoint cycle in this pass. Quota-blocked passes
+        # (other than AI-free ci/merge/postmerge reconciliation) have already returned above and make no call here.
+        self.reconcile_legacy_workflow_issues()
         if checkpoint and checkpoint.get("kind")=="selection":
             key="selection:0"
             until=float(self.retry_map().get(key,{}).get("until",0))

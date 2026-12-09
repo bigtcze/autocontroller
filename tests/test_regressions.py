@@ -36,6 +36,8 @@ class Regressions(unittest.TestCase):
         global_cfg={'state_dir':str(Path(self.tmp.name)/'state'),'wrapper':str(Path(self.tmp.name)/'wrapper.py'),'opencode':str(Path(self.tmp.name)/'opencode')}
         self.w=m.ProjectWorker(cfg,global_cfg,threading.Event(),threading.Lock())
         self.w.pdir.mkdir(parents=True)
+        # The one-time legacy reconciliation has its own offline tests (test_release_coordinator.py).
+        self.w.reconcile_legacy_workflow_issues=lambda: None
 
     def test_unset_project_status_is_automatic_backlog(self):
         item=m.normalize_project_item({'type':'ISSUE','content':{'type':'Issue','url':'https://github.com/own/repo/issues/1'}},'own/repo')

@@ -40,6 +40,8 @@ class RenovateCycleRefusalTests(unittest.TestCase):
         cfg={'name':'demo','repo':REPO,'directory':str(checkout),'project_owner':'own','project_number':1,'release':{'enabled':False}}
         self.w=m.ProjectWorker(cfg,{'state_dir':str(root/'state'),'opencode':'oc','wrapper':'wrapper'},
                                threading.Event(),threading.Lock())
+        # The one-time legacy reconciliation has its own offline tests (test_release_coordinator.py).
+        self.w.reconcile_legacy_workflow_issues=lambda: None
 
     def test_unverified_renovate_pr_refused_without_agent_call(self):
         # The live PR is a fork PR authored by the genuine bot: identity holds, repository does not.

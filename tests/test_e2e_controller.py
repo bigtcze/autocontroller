@@ -23,6 +23,8 @@ SHA_RENOVATE = 'd1' * 20
 RENOVATE_HEAD = 'e1' * 20
 SHA_FIX = 'f2' * 20
 REPAIR_SHA = 'a3' * 20
+# Reads of the one-time legacy reconciliation on the first completed pass: `gh api user` and the release-blocker listing.
+LEGACY_RECONCILE_READS = 2
 
 
 def sha(seed: str) -> str:
@@ -866,8 +868,10 @@ class IdleReadCostTests(E2EBase):
             self.gh.add_merged_pr(R, days_ago=0.2, user=ew.eg.RENOVATE_USER, title='chore(deps): bump')
 
     def test_idle_released_project_first_pass_makes_eight_gh_calls(self):
+        # Eight steady-state reads, plus the two one-time legacy reconciliation reads (`gh api user` and the
+        # release-blocker listing) that run on the first completed pass only; see test_release_coordinator.py.
         self._released_project()
-        self.assertEqual(len(self._gh_calls_of_one_pass()), 8)
+        self.assertEqual(len(self._gh_calls_of_one_pass()), 8 + LEGACY_RECONCILE_READS)
 
     def test_idle_released_project_later_pass_makes_four_gh_calls(self):
         # The release list, tag ref and merged-PR search are reused inside RELEASE_RECHECK_SECONDS. What remains
@@ -879,7 +883,7 @@ class IdleReadCostTests(E2EBase):
     def test_release_decision_preflight_refusal_makes_nine_gh_calls(self):
         # Hermetic setup blocks opencode before a NO_RELEASE decision executes; count only preparation.
         self._released_project(renovate_pr=True)
-        self.assertEqual(len(self._gh_calls_of_one_pass()), 9)
+        self.assertEqual(len(self._gh_calls_of_one_pass()), 9 + LEGACY_RECONCILE_READS)
 
     def test_active_ci_verification_pass_makes_three_gh_calls(self):
         self.world.add_project('alpha', R, 1)
@@ -897,8 +901,13 @@ class IdleReadCostTests(E2EBase):
         self.assertEqual(len(self._gh_calls_of_one_pass()), 3)
 
     def test_idle_released_pass_on_a_2500_done_board_makes_exactly_five_gh_calls(self):
+        # Steady state: the one-time legacy reconciliation has already completed, so its reads are not part of the
+        # per-pass budget. Its own cost is tested through the real one_iteration path.
         self.world.add_project('alpha', R, 1, release={'enabled': True, 'required_assets': []})
         self.gh.add_done_issues(R, 'example-owner/1', 2500)
+        pdir = self.world.worker('alpha').pdir
+        pdir.mkdir(parents=True, exist_ok=True)
+        (pdir / 'legacy-workflow-issues-reconciled').write_text('{"reconciled": true}')
         calls = self._gh_calls_of_one_pass()
         self.assertEqual(len(calls), 5, [' '.join(c[1:4]) for c in calls])
         self.assertEqual(self.gh.mutations(), [])
