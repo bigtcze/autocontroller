@@ -256,11 +256,6 @@ SELECT_ISSUE = re.compile(r"^AUTOCONTROLLER_SELECT_ISSUE\s+#?(\d+)\s*$", re.M)
 SELECT_NONE = re.compile(r"^AUTOCONTROLLER_NO_ACTION\s*$", re.M)
 # Emitted by the independent oracle itself as the last line of its final message (issue #48 outcome contract).
 OUTCOME_LINE = re.compile(r"^ORACLE_REVIEW_OUTCOME: (approve|changes) tree=([0-9a-f]{40})$")
-# Objective external prerequisite reported by the agent. It only reduces AI spend (the task is parked
-# until GitHub conditions change); it never advances CI, review or merge.
-BLOCKED_LINE = re.compile(r"^AUTOCONTROLLER_BLOCKED: (\S.{0,299})$", re.M)
-# Daily low-frequency safety recheck for prerequisites GitHub cannot show (mirrors selector review_after).
-BLOCKED_RECHECK_SECONDS = 86400
 # The decision prompt carries at most this many unreleased rows; counts and the gate use every row.
 RELEASE_FACTS_ROW_LIMIT = 100
 # Without a coordinator, the baseline release, its tag target and the merged-PR search are reused for at most this long.
@@ -273,26 +268,14 @@ ATTRIBUTION_REFUSAL_SHA_LIMIT = 20
 PREFLIGHT_TIMEOUT_SECONDS = 120
 
 
-def blocked_reason(output: str) -> str | None:
-    """Reason of the LAST AUTOCONTROLLER_BLOCKED line in the wrapper output tail, or None."""
-    found = BLOCKED_LINE.findall(output or "")
-    return found[-1].strip() if found else None
-
-
-def remember_agent_completion(checkpoint: dict, phase: str, tail: str):
-    """Persist only the blocker evidence needed to retry GitHub reads after a completed agent pass."""
+def remember_agent_completion(checkpoint: dict, phase: str):
+    """Persist that a phase's agent pass completed, so a throttled GitHub read resumes without relaunching it."""
     checkpoint["agent_completed_phase"] = phase
-    reason = blocked_reason(tail)
-    if reason:
-        checkpoint["agent_blocked_reason"] = reason
-    else:
-        checkpoint.pop("agent_blocked_reason", None)
 
 
 def clear_agent_completion(checkpoint: dict):
     """Drop the throttle-retry marker when normal phase evidence requires same-root reconciliation."""
     checkpoint.pop("agent_completed_phase", None)
-    checkpoint.pop("agent_blocked_reason", None)
 
 
 def selection_verdict(output: str) -> int | None:
@@ -681,25 +664,9 @@ def issue_state(repo:str,number:int)->str:
     return str(result.get("state") or "").lower()
 
 
-def blockers_of(repo:str,number:int)->list[dict]:
-    return gh_api_pages(f"repos/{repo}/issues/{number}/dependencies/blocked_by?per_page=100", max_items=1000)
-
-
 def renovate_prs(repo:str)->list[dict]:
     return sorted((p for p in gh_api_pages(f"repos/{repo}/pulls?state=open&per_page=100") if is_renovate(p, repo)),
                   key=lambda p:(p.get("created_at") or "",p["number"]))
-
-
-def pull_request_state(repo:str, number:int)->str:
-    """Do not confuse a closed PR with a merged PR."""
-    data=gh_json("api",f"repos/{repo}/pulls/{number}")
-    if data.get("merged_at"):
-        return "merged"
-    if data.get("state")=="closed":
-        return "closed_unmerged"
-    if data.get("state")=="open":
-        return "open"
-    raise ControllerError(f"Unknown PR state for {repo}#{number}: {data.get('state')!r}")
 
 
 def pr_data(repo: str, number: int, *, merged_fork_ok: bool = False) -> dict:
@@ -999,14 +966,14 @@ Rules:
 - Expensive checks earlier only if justified.
 - Verification failure → root-cause fix → targeted checks → re-review as needed → full verification.
 - Push reviewable PR; preserve repo test contracts and required CI gates.
-- AC = acceptance criteria. Implementer brief: scope, AC, constraints, relevant dependencies. Verifier brief: original scope/AC + actual diff reference; verifier checks code/test evidence, not implementer claims; no edits, unrelated refactoring, delegation or new slices. Implementer owns fixes. Avoid micro-slicing; simple work stays single-batch with optional verifier and the final oracle review. Fresh session = new subagent call without a session ID; resume = pass that child's session ID. Unresolvable repeated gap: keep PR draft; resolve actionable gaps autonomously, record objective blockers per the Failures rule; no unchanged paid retries, no human decision, no false pass.
+- AC = acceptance criteria. Implementer brief: scope, AC, constraints, relevant dependencies. Verifier brief: original scope/AC + actual diff reference; verifier checks code/test evidence, not implementer claims; no edits, unrelated refactoring, delegation or new slices. Implementer owns fixes. Avoid micro-slicing; simple work stays single-batch with optional verifier and the final oracle review. Fresh session = new subagent call without a session ID; resume = pass that child's session ID. Unresolvable repeated gap: keep PR draft; resolve actionable gaps autonomously; no unchanged paid retries, no human decision, no false pass.
 - Evidence: never claim a test, Docker image, E2E suite or gate was run or exists unless it actually did.
 - Keep the PR DRAFT (or mark it draft) while independent review is incomplete or serious findings remain, and report the blocker. Mark ready only after completed independent review. Record a concise review summary and verification evidence on the PR; no separate report. Do not create custom review-verdict tokens, apart from the oracle's own outcome line below.
 - The controller verifies from OpenCode session metadata that a completed native `oracle` subagent review's snapshot equals the exact final PR head tree; so run the final `oracle` review on a clean checkout of the final pushed head, after the last commit (PR description edits are fine). The final review must be a NEW `oracle` subagent session started after the last commit; a continued or resumed `oracle` session that also saw an earlier tree does not count. The oracle must end its own final message with exactly one line `ORACLE_REVIEW_OUTCOME: approve tree=<T>` or `ORACLE_REVIEW_OUTCOME: changes tree=<T>`, where T is `git rev-parse HEAD^{{tree}}` of its checkout. Put that requirement in the oracle brief; never write that line yourself.
 - Controller owns exact-SHA CI verification, merge, Issue closure and release publication. Do NOT merge or close the Issue; never bypass branch protection, required checks or approvals; NEVER run gh release create, push release tags, or skip a requested feature release approval.
 - Red main after a merge: fix through a new PR, never a direct push to main.
 - Autonomy: you own reasonable technical/product decisions within the authorized requirements and existing contracts; consult `oracle` when needed, choose the simplest safe interpretation, record material decisions in the PR/Issue. Never ask a human for clarification, approval or decisions, and never wait for owner comments as a workflow step (the feature-release approval gate is unchanged and owned by the controller).
-- Failures: fix actionable implementation/review/CI failures via `fixer`/`oracle`. Only when an objective external prerequisite outside this task's authority (e.g. missing credential/permission, unavailable external service, unmerged prerequisite Issue/PR) prevents safely completing authorized scope: push all work, keep the PR draft, record concise evidence on the PR or Issue, leave the checkout clean on the base branch if nothing is unpushed, and end your final message with exactly one line `AUTOCONTROLLER_BLOCKED: <concise objective prerequisite>`. Never use it for actionable work, review findings, scope questions or approval requests. The controller waits without paid retries until GitHub conditions change and may meanwhile run independent work.
+- Failures: fix actionable failures via `fixer`/`oracle`. When an approach fails, investigate an alternative authorized approach. If an external dependency is genuinely unavailable, push all work, keep the PR draft and record concise evidence on the PR or Issue; the controller retries the same task automatically. Never stop, suspend or abandon the task, and never request human action.
 Follow-up Issues (only for this authorized task; you own them, including needs found by subagents or oracle review):
 - Configured GitHub Project for {repo}: owner `{project_owner}`, number {project_number}. Use only this repository's Project.
 - Create a native Issue in {repo} only when genuinely necessary for this authorized task (including needs found by subagents or oracle review); include the source ({url}) and the reason. Add native dependency links only when actually required.
@@ -1251,78 +1218,6 @@ class ProjectWorker:
         if not re.fullmatch(r"[a-fA-F0-9]{40}",str(head or "")):
             raise ControllerError(f"Cannot read base branch head of {self.repo}")
         return head
-
-    def blocker_conditions(self, kind: str, number: int, checkpoint: dict, base: str | None = None) -> str:
-        """GitHub-only snapshot of the objective conditions of a blocked task. No AI, no comments.
-
-        Comments are deliberately excluded: outsider comments must never wake paid work.
-        Malformed responses raise, so the worker backs off (fail closed). `base` lets a recheck
-        pass fetch the base head once for all blocked tasks.
-        """
-        head=base if base is not None else self.base_head()
-        pr=self.related_pr(kind,number,checkpoint)
-        facts={"base":head,
-               "pr":None if pr is None else [pr.get("number"),(pr.get("head") or {}).get("sha"),
-                                             pr.get("state"),bool(pr.get("draft"))]}
-        if kind=="issue":
-            issue=gh_json("api",f"repos/{self.repo}/issues/{number}")
-            if not isinstance(issue,dict) or issue.get("number")!=number:
-                raise ControllerError(f"Invalid Issue response for {self.repo}#{number}")
-            facts["issue"]=issue_content_digest(issue)
-            blockers=blockers_of(self.repo,number)
-            if not all(isinstance(b,dict) for b in blockers):
-                raise ControllerError(f"Malformed blocker list for {self.repo}#{number}")
-            facts["blockers"]=sorted((b.get("number"),str(b.get("state") or "")) for b in blockers)
-        return sha256_json(facts)
-
-    def record_blocker(self, kind: str, number: int, checkpoint: dict, reason: str):
-        """Persist an objective external blocker. Park the task only when the checkout can be parked safely.
-
-        The retries entry gates the task for a daily safety recheck; recheck_blockers re-evaluates the
-        GitHub conditions sooner. A parked checkpoint is restored when the task is selected again.
-        """
-        key=f"{kind}:{number}"
-        reason=reason[:400]
-        now=time.time()
-        val=self.retry_map()
-        failures=min(8,int((val.get(key) or {}).get("failures",0))+1)
-        # The wait is recorded BEFORE any GitHub read: a failed read cannot cause a paid rerun.
-        # signature None means "no baseline yet"; recheck_blockers stores the first snapshot without waking.
-        entry={"failures":failures,"until":now+BLOCKED_RECHECK_SECONDS,"reason":"blocked: "+reason,
-               "blocked":{"signature":None,"reason":reason,"checked_at":now}}
-        parkable=(kind in ("issue","renovate") and checkpoint.get("phase")=="code"
-                  and not checkpoint.get("repairing") and not self.is_bootstrap(kind,number)
-                  and not self.pending.exists() and self.checkout_neutral())
-        snapshot_checkpoint=checkpoint
-        if parkable:
-            parked={k:v for k,v in checkpoint.items() if k not in ("ready_sha","review_evidence","retry_same_task")}
-            parked["phase"]="code"
-            entry["parked"]=parked
-            snapshot_checkpoint=parked
-        val[key]=entry
-        json_atomic(self.retries_file,val)
-        if parkable:
-            self.cycle_state.unlink(missing_ok=True)
-        state="parked (checkout neutral; independent work may run)" if parkable else "retained (checkpoint kept)"
-        self.notice(f"blocked:{key}",f"{key} blocked by an objective prerequisite, {state}: {reason[:160]}",warning=True)
-        try:
-            entry["blocked"]["signature"]=self.blocker_conditions(kind,number,snapshot_checkpoint)
-        except GitHubRateLimited:
-            raise  # the wait is already recorded above; the baseline is taken on a later pass
-        except Exception as exc:
-            self.notice(f"blocked-baseline:{key}",f"{key}: blocker baseline unavailable, will record it on recheck ({str(exc)[:160]})")
-            return
-        val=self.retry_map()
-        if key in val:
-            val[key]["blocked"]=entry["blocked"]
-            json_atomic(self.retries_file,val)
-
-    def drop_parked(self, key: str):
-        """Remove the parked copy AFTER its checkpoint was persisted (a crash in between re-restores it)."""
-        val=self.retry_map()
-        if isinstance(val.get(key),dict) and "parked" in val[key]:
-            val[key].pop("parked")
-            json_atomic(self.retries_file,val)
 
     def quota_blocked(self) -> bool:
         return self.quota.blocked()
@@ -1664,7 +1559,7 @@ class ProjectWorker:
         self.selector_skip.unlink(missing_ok=True)
         self.clear_retry(key)
         # Persist the ownership transition BEFORE starting any new coding call.
-        issue_checkpoint=self.restore_parked("issue",chosen,selected["url"]) or {"kind":"issue","number":chosen,"url":selected["url"],
+        issue_checkpoint={"kind":"issue","number":chosen,"url":selected["url"],
                           "phase":"code","started":time.time()}
         # Keep the model decision persisted until the GitHub status update
         # succeeds. A crash between Project update and checkpoint promotion
@@ -1672,7 +1567,6 @@ class ProjectWorker:
         if selected["status"].lower() not in ("in progress","review"):
             self.project.set_status(selected,"In Progress")
         self.save_checkpoint(issue_checkpoint)
-        self.drop_parked(f"issue:{chosen}")
         self.notice("triage-selected",f"OMO selected Issue #{chosen}: {selected.get('title','')[:110]}",warning=False)
 
     def save_selection_decision(self, checkpoint: dict, tail: str):
@@ -1721,17 +1615,6 @@ class ProjectWorker:
             (self.pdir/"memory-grant.json").unlink(missing_ok=True)
         return True
 
-    def record_settled_blocker(self, kind: str, number: int, checkpoint: dict, reason: str):
-        if self.pending.exists():
-            checkpoint["settled_blocker"]=reason
-            self.save_checkpoint(checkpoint)
-            if not self.release_settled():
-                return
-        checkpoint.pop("settled_blocker",None)
-        self.record_blocker(kind,number,checkpoint,reason)
-        if self.cycle_state.exists():
-            self.save_checkpoint(checkpoint)
-
     def checkout_head(self) -> str | None:
         """HEAD of the checkout, or None when it cannot be read (the evidence gate then fails closed)."""
         try:
@@ -1759,19 +1642,17 @@ class ProjectWorker:
             return True
         return count!="0"
 
-    def code_evidence_complete(self, kind: str, number: int, pr: dict | None, tail: str) -> bool:
-        """Clean checkout with no unpushed work, plus an objective blocker or an approve oracle review.
+    def code_evidence_complete(self, kind: str, number: int, pr: dict | None) -> bool:
+        """Clean checkout with no unpushed work, plus an approve oracle review of a non-draft open PR.
 
         This only decides whether a paid same-root reconciliation turn is needed. The later `review_gate`
         lookup is deliberate, AI-free and remains authoritative (including B4); a False here only means
-        "reconcile", never "merge".
+        "reconcile", never "merge". An agent's own wording is never evidence of completion.
         """
         branch,dirty=self.checkout_state()
         if dirty or not branch or self.unpushed_work():
             return False
         open_ready = bool(pr) and pr.get("state")=="open" and not pr.get("draft")
-        if blocked_reason(tail) and not open_ready:
-            return True
         if not open_ready:
             return False
         head=str((pr.get("head") or {}).get("sha") or "")
@@ -1842,6 +1723,56 @@ class ProjectWorker:
                     warning=False)
         return cp
 
+    def migrate_legacy_blockers(self):
+        """Reconcile pre-upgrade parked/blocked holds (issue #50) into the unified recovery state.
+
+        Deterministic, AI-free, network-free and idempotent. A parked checkpoint resumes as the cycle checkpoint
+        (same kind, number and PR linkage) once no task owns the checkout. While another task's checkpoint is active
+        the record is left untouched, and it stays excluded from selection and Renovate admission (see one_iteration)
+        until it is restored. The parked copy is dropped only after its checkpoint is durable; a crash in between is
+        repaired on the next pass by the same-task branch, so the work is never duplicated.
+        """
+        cycle = json_read(self.cycle_state, None)
+        if isinstance(cycle, dict) and ("settled_blocker" in cycle or "agent_blocked_reason" in cycle):
+            cycle.pop("settled_blocker", None)
+            cycle.pop("agent_blocked_reason", None)
+            self.save_checkpoint(cycle)
+        retries = self.retry_map()
+        changed = False
+        for key, entry in list(retries.items()):
+            if not isinstance(entry, dict) or not ("parked" in entry or "blocked" in entry):
+                continue
+            kind, _, raw = str(key).partition(":")
+            if "parked" in entry:
+                parked = entry["parked"]
+                if isinstance(parked, dict):
+                    if not raw.isdigit() or (parked.get("kind"), parked.get("number")) != (kind, int(raw)):
+                        continue  # unrecognised parked record: left untouched (fail closed)
+                    same = isinstance(cycle, dict) and (cycle.get("kind"), cycle.get("number")) == (kind, int(raw))
+                    if not same:
+                        if cycle or self.pending.exists():
+                            continue  # another checkpoint owns the checkout; restored after it finishes
+                        blocked = entry.get("blocked") if isinstance(entry.get("blocked"), dict) else {}
+                        restored = {k: v for k, v in parked.items()
+                                    if k not in ("ready_sha", "review_evidence", "retry_same_task",
+                                                 "settled_blocker", "agent_blocked_reason", "agent_completed_phase")}
+                        restored["phase"] = "code"
+                        reason = str(blocked.get("reason") or "")[:300]
+                        restored["review_feedback"] = (
+                            "The previous run reported an obstacle" + (f": {reason}" if reason else "") + ". "
+                            "Continue the same task on the same PR and investigate an alternative authorized "
+                            "approach if the obstacle still applies.")
+                        self.save_checkpoint(restored)
+                        cycle = restored
+                # The checkpoint is durable (or was already): only now drop the parked copy.
+                entry.pop("parked", None)
+            entry.pop("blocked", None)
+            entry["until"] = 0
+            changed = True
+            self.notice(f"legacy-hold:{key}", f"{key}: legacy blocker hold reconciled into unified recovery", warning=False)
+        if changed:
+            json_atomic(self.retries_file, retries)
+
     def release_enabled(self) -> bool:
         # Enabled by default; only an explicit boolean false opts out.
         return self.release_cfg.get("enabled", True) is not False
@@ -1874,8 +1805,8 @@ class ProjectWorker:
     def open_work(self, items: list[dict], prs: list[dict], retries: dict) -> bool:
         """Any unfinished engineering work blocks release decisions (pure, no GitHub calls).
 
-        A retry entry blocks only while it still describes live work: a parked or blocked entry always
-        does; an issue entry needs a non-terminal Project item; a renovate entry needs its open PR.
+        A retry entry blocks only while it still describes live work: an issue entry needs a non-terminal
+        Project item; a renovate entry needs its open PR.
         Expired entries for vanished work never block (see `release_hold_reasons` for the notice).
         """
         reasons = self.release_hold_reasons(items, prs, retries)
@@ -1893,33 +1824,15 @@ class ProjectWorker:
         if any(not isinstance(p, dict) for p in prs):
             reasons.append("an open pull request could not be read")
         reasons += [f"renovate PR #{n} is open" for n in sorted(open_renovate)]
-        cycle_refs = self._cycle_references()
-        for key, entry in retries.items():
+        for key in retries:
             kind, _, raw = str(key).partition(":")
-            held = isinstance(entry, dict) and bool(entry.get("parked") or entry.get("blocked"))
             if kind == "selection" and raw == "0":
                 reasons.append("selection is retrying")
-            elif kind == "issue" and held:
-                # A blocked/parked Issue holds release until recheck_blockers finds it closed or gone and prunes it.
-                reasons.append(f"{key} is blocked or parked")
             elif kind == "issue" and self._issue_open(raw, items):
                 reasons.append(f"{key} is retrying")
-            elif kind == "renovate" and held:
-                # A held Renovate record blocks only while its PR is open or a cycle checkpoint still names it.
-                if raw.isdigit() and (int(raw) in open_renovate or int(raw) in cycle_refs):
-                    reasons.append(f"{key} is blocked or parked")
             elif kind == "renovate" and raw.isdigit() and int(raw) in open_renovate:
                 reasons.append(f"{key} is retrying")
         return reasons
-
-    def _cycle_references(self) -> set[int]:
-        """Numbers of Renovate PRs that the persisted cycle checkpoint is working on."""
-        checkpoint = json_read(self.cycle_state, None)
-        if isinstance(checkpoint, dict) and checkpoint.get("kind") == "renovate":
-            number = checkpoint.get("number")
-            if isinstance(number, int) and not isinstance(number, bool):
-                return {number}
-        return set()
 
     def _issue_open(self, raw: str, items: list[dict]) -> bool:
         """An issue retry counts while its Project item is not terminal (a missing item is not work).
@@ -3205,10 +3118,11 @@ class ProjectWorker:
     RELEASE_WORKFLOW_MARKER = "<!-- autocontroller-release-workflow workflow={wf} -->"
 
     def release_workflow_state(self, main: str) -> tuple[str, str]:
-        """Native release workflow readiness: ("ready"|"broken"|"unknown", reason).
+        """Native release workflow readiness: ("ready"|"broken"|"disabled"|"unknown", reason).
 
-        "broken" is definitive (missing, disabled or not tag-triggered). "unknown" is any transient or
-        malformed read: the caller waits and never creates a repair Issue from it.
+        "broken" is definitive and PR-fixable (missing, deleted or not tag-triggered). "disabled" is an owner setting:
+        the caller waits without a repair Issue. "unknown" is any transient or malformed read: the caller waits and
+        never creates a repair Issue from it.
         """
         wf=str(self.release_cfg.get("workflow","release.yml"))
         if not re.fullmatch(r"[A-Za-z0-9_.-]+\.ya?ml",wf):
@@ -3230,9 +3144,9 @@ class ProjectWorker:
         if state=="active":
             pass
         elif state.startswith("disabled"):
-            # disabled_manually / disabled_inactivity / disabled_fork: the owner re-enables it in settings.
-            # A stable key, not the raw state text: the repair Issue body is controller-authored.
-            return "broken", "disabled"
+            # disabled_manually / disabled_inactivity / disabled_fork: no PR fixes this. The gate waits and is
+            # re-evaluated on every pass, so release proceeds once the workflow is active again.
+            return "disabled", "disabled"
         else:
             # `deleted`: the record remains but the file is gone from the default branch, so a PR restores it.
             return "broken", f"workflow {wf} is missing on the default branch"
@@ -3273,16 +3187,9 @@ class ProjectWorker:
         if matches:
             number=int(matches[0]["number"])
         else:
-            if reason=="disabled":
-                detail=(f"The native release workflow `.github/workflows/{wf}` is disabled. This is fixed by the "
-                        f"repository owner re-enabling it in the repository's Actions settings, not by a pull request. "
-                        f"After re-enabling it, the owner closes this Issue and sets its Project item to Done to release "
-                        f"the hold. Do not retry; end your final message with exactly this line:\n"
-                        f"AUTOCONTROLLER_BLOCKED: release workflow disabled in repository settings")
-            else:
-                detail=(f"The configured native release workflow `.github/workflows/{wf}` is not ready ({reason}).\n\n"
-                        f"Required: create or reconcile a native stable SemVer tag-triggered release workflow per the "
-                        f"Golden Standard. Preserve every existing release contract.")
+            detail=(f"The configured native release workflow `.github/workflows/{wf}` is not ready ({reason}).\n\n"
+                    f"Required: create or reconcile a native stable SemVer tag-triggered release workflow per the "
+                    f"Golden Standard. Preserve every existing release contract.")
             body=f"{marker}\nRelease is paused. {detail}\n\nThis Issue does not authorise publication or tags."
             created=gh_json("api","--method","POST",f"repos/{self.repo}/issues",
                             "-f","title=Release workflow needs repair",
@@ -3303,6 +3210,10 @@ class ProjectWorker:
             return True
         if state=="broken":
             self.ensure_workflow_repair_issue(viewer,reason)
+            return False
+        if state=="disabled":
+            # Owner setting, not a repository defect: no Issue. Re-evaluated on every pass.
+            self.notice("release-workflow-disabled","release workflow is disabled in repository settings; release waits until it is active again",period=86400)
             return False
         # Stable message (dedupe works): the reason is a fixed class, never raw GitHub error text.
         self.notice("release-workflow-read",f"release workflow readiness unknown ({reason}); release waits")
@@ -3706,65 +3617,6 @@ class ProjectWorker:
         else:
             self.retry(key, f"Oracle session {session} requested changes for tree {tree[:12]}", min_seconds=600)
 
-    def prune_closed_holds(self):
-        """Drop held `issue:N` / `renovate:N` records whose work is closed or deleted. One GitHub read each.
-
-        Runs per record: a 404/410 means the work is gone (prune) only when the repository itself is readable,
-        checked once per pass and only when a 404/410 needs it; any other error keeps the record held for the next
-        pass. Each record is throttled by its own `prune_checked_at` against the poll interval, the same pattern
-        as `blocked.checked_at`. The timestamp is kept apart from `blocked.checked_at`, which recheck_blockers
-        uses for its own signature check. Nothing here raises, so one bad record never stalls the scheduler.
-        """
-        now = time.time()
-        repo_readable = None          # read at most once per pass, only when a 404/410 would be taken as "gone"
-        checked, to_clear = [], []
-        for key, entry in list(self.retry_map().items()):
-            if not isinstance(entry, dict) or not (entry.get("parked") or entry.get("blocked")):
-                continue
-            kind, _, raw = str(key).partition(":")
-            if kind not in ("issue", "renovate") or not raw.isdigit():
-                continue
-            if now - float(entry.get("prune_checked_at", 0) or 0) < self.interval:
-                continue
-            number = int(raw)
-            checked.append(key)          # every record that is read is stamped, errors included
-            try:
-                if kind == "issue":
-                    closed = issue_state(self.repo, number) == "closed"
-                else:
-                    closed = pull_request_state(self.repo, number) != "open"
-            except ControllerError as exc:
-                if isinstance(exc, GitHubRateLimited):
-                    raise
-                if not _is_gone(exc):
-                    self.notice(f"hold-prune:{key}", f"{key}: closed-work check failed, keeping the hold ({str(exc)[:160]})",
-                                period=86400)
-                    continue
-                if repo_readable is None:
-                    repo_readable = self.repo_readable()
-                if not repo_readable:
-                    # A 404 on a repository we cannot read is not proof that this one item is gone. Its own notice
-                    # key, so a flip between "check failed" and "repository unreadable" is not re-noticed every pass.
-                    self.notice(f"hold-prune-repo:{key}",
-                                f"{key}: repository unreadable, keeping the hold ({str(exc)[:160]})", period=86400)
-                    continue
-                closed = True
-            except Exception as exc:
-                self.notice(f"hold-prune:{key}", f"{key}: closed-work check failed, keeping the hold ({str(exc)[:160]})",
-                            period=86400)
-                continue
-            # A Renovate PR named by the persisted cycle checkpoint is still being worked on: keep it.
-            if closed and not (kind == "renovate" and number in self._cycle_references()):
-                to_clear.append(key)
-        if checked or to_clear:
-            val = self.retry_map()
-            for key in to_clear:
-                val.pop(key, None)
-            for key in checked:
-                if key in val and isinstance(val[key], dict):
-                    val[key]["prune_checked_at"] = now
-            json_atomic(self.retries_file, val)
-
     def repo_readable(self) -> bool:
         """One read of the repository itself: True only when GitHub answers for it. Any error reads as unreadable."""
         try:
@@ -3773,72 +3625,6 @@ class ProjectWorker:
             raise
         except Exception:
             return False
-
-    def recheck_blockers(self):
-        """Re-evaluate parked/blocked tasks with GitHub only. Changed conditions clear the wait now."""
-        # Before the retry map is loaded below: that map is written back at the end, so a prune must come first.
-        self.prune_closed_holds()
-        retries=self.retry_map()
-        cycle=json_read(self.cycle_state,None) or {}
-        now=time.time()
-        changed=False
-        base=None
-        for key,entry in list(retries.items()):
-            blocked=entry.get("blocked") if isinstance(entry,dict) else None
-            if not isinstance(blocked,dict) or float(entry.get("until",0))<=now:
-                continue
-            kind,_,raw=key.partition(":")
-            if kind=="selection" or not raw.isdigit():
-                continue
-            if now-float(blocked.get("checked_at",0))<self.interval:
-                continue
-            number=int(raw)
-            checkpoint=entry.get("parked") or (cycle if (cycle.get("kind"),cycle.get("number"))==(kind,number) else {})
-            try:
-                # One base-head read per recheck pass, shared by every blocked task.
-                if base is None:
-                    base=self.base_head()
-                current=self.blocker_conditions(kind,number,checkpoint,base=base)
-            except GitHubRateLimited:
-                raise
-            except Exception as exc:
-                # Fail closed for THIS task only: the wait stays, unrelated work keeps running.
-                self.notice(f"blocked-recheck:{key}",f"{key}: blocker recheck failed, keeping the wait ({str(exc)[:160]})")
-                continue
-            if blocked.get("signature") is None:
-                # Baseline never recorded: store it, do not treat it as a change.
-                blocked.update(signature=current,checked_at=now)
-                changed=True
-                continue
-            if current==blocked.get("signature"):
-                blocked["checked_at"]=now
-                changed=True
-                continue
-            # Woken: until=0 removes the wait. `blocked` stays for the restore prompt; the loop above
-            # skips entries whose until has passed, so a woken entry is never re-judged as still blocked.
-            entry["until"]=0
-            changed=True
-            self.notice(f"blocked-changed:{key}",f"{key}: blocker conditions changed; resuming re-evaluation of: {str(blocked.get('reason',''))[:160]}",warning=False)
-        if changed:
-            json_atomic(self.retries_file,retries)
-
-    def restore_parked(self, kind: str, number: int, url: str) -> dict | None:
-        """The parked checkpoint to resume with its exact linkage, or None for a fresh task.
-
-        Pure read: the caller saves the returned checkpoint and then calls drop_parked, so a crash
-        in between keeps the parked copy for another restore (no duplicate work).
-        """
-        key=f"{kind}:{number}"
-        entry=self.retry_map().get(key)
-        if not isinstance(entry,dict) or not isinstance(entry.get("parked"),dict):
-            return None
-        parked=entry["parked"]
-        restored=dict(parked)
-        restored.update(phase="code",review_feedback=(
-            "Objective blocker conditions changed (or daily recheck): re-evaluate the recorded blocker "
-            f"{str((entry.get('blocked') or {}).get('reason',''))[:300]}; resume the same PR; if still blocked, "
-            "report it again with the final AUTOCONTROLLER_BLOCKED: <reason> line."))
-        return restored
 
     def project_retry_due(self, key: str) -> bool:
         return float(self.retry_map().get(key,{}).get("until",0))<=time.time()
@@ -3850,21 +3636,12 @@ class ProjectWorker:
         if checkpoint and (checkpoint.get("kind"),checkpoint.get("number")) != (kind,number):
             raise ControllerError(f"{self.name}: cannot start unrelated task with checkpoint present")
         if not checkpoint:
-            restored=self.restore_parked(kind,number,url)
-            if restored:
-                self.save_checkpoint(restored)
-                self.drop_parked(key)
-                checkpoint=restored
-        if not checkpoint:
             checkpoint={"kind":kind,"number":number,"url":url,"phase":"code",
                         "started":time.time()}
             self.save_checkpoint(checkpoint)
         if item is not None and item["status"].lower() not in ("in progress", "review"):
             self.project.set_status(item,"In Progress")
         phase=checkpoint.get("phase","code")
-        if checkpoint.get("settled_blocker"):
-            self.record_settled_blocker(kind,number,checkpoint,checkpoint["settled_blocker"])
-            return
         if phase=="ci" and self.pending.exists() and not self.release_settled():
             return
         if self.quota_blocked() and (not observed or observed["state"]!="settled"):
@@ -3934,11 +3711,10 @@ class ProjectWorker:
                 return
             resuming_agent = checkpoint.get("agent_completed_phase") == "code"
             if resuming_agent:
-                # The completed agent pass is durable: resume from its stored evidence, never run the agent again.
-                tail=("AUTOCONTROLLER_BLOCKED: " + checkpoint["agent_blocked_reason"]
-                      if checkpoint.get("agent_blocked_reason") else "")
+                # The completed agent pass is durable: resume from its stored state, never run the agent again.
+                tail=""
             else:
-                tail=self.observed_answer(observed,lambda text: self.code_evidence_complete(kind,number,pr,text))
+                tail=self.observed_answer(observed,lambda _text: self.code_evidence_complete(kind,number,pr))
             if tail is None:
                 if self.quota_blocked() or (observed and not self.project_retry_due(key)):
                     return
@@ -3972,13 +3748,13 @@ class ProjectWorker:
                             warning=False)
                 return
             if not resuming_agent:
-                remember_agent_completion(checkpoint,"code",tail)
+                remember_agent_completion(checkpoint,"code")
                 self.save_checkpoint(checkpoint)
             pr=self.related_pr(kind,number,checkpoint)
             if self.pending.exists():
                 # Release the settled marker before the CI checkpoint is saved, so a crash in between cannot leave a
                 # completed, verified pass that would be re-run.
-                complete=self.settled_pending() and self.code_evidence_complete(kind,number,pr,tail)
+                complete=self.settled_pending() and self.code_evidence_complete(kind,number,pr)
                 if not complete:
                     if self.settled_pending():
                         # Settled but unproven: drop the completion so the same root reconciles on the next pass.
@@ -3989,27 +3765,21 @@ class ProjectWorker:
                     clear_agent_completion(checkpoint)
                     self.save_checkpoint(checkpoint)
                     return
-            # Objective external prerequisite: persist its disposition before dropping the completion
-            # marker; a non-draft open PR proceeds directly to the CI checkpoint.
-            reason=blocked_reason(tail)
-            if reason and (not pr or pr.get("state") != "open" or pr.get("draft")):
-                clear_agent_completion(checkpoint)
-                self.record_settled_blocker(kind,number,checkpoint,reason)
-                return
-                return
             if not pr or pr.get("state") != "open":
                 clear_agent_completion(checkpoint)
                 self.retry(key,"No open linked PR ready for verification (closing an Issue alone is insufficient)",min_seconds=600)
                 self.save_checkpoint(checkpoint)
-                # A repair checkpoint carries the main-is-red obligation: never discard it.
+                # A repair checkpoint carries the main-is-red obligation: never discard it. Otherwise the generic
+                # retry entry alone holds the Issue; selection re-picks it when the backoff ends, as on main.
                 if not checkpoint.get("repairing") and not self.pending.exists() and self.checkout_neutral():
                     self.cycle_state.unlink(missing_ok=True)
                 return
             if pr.get("draft"):
                 clear_agent_completion(checkpoint)
                 checkpoint["review_feedback"]=(
-                    "The PR remains draft: finish implementation and independent "
-                    "OMO `oracle` review before marking it ready for merge.")
+                    "The PR remains draft: continue the same task. Finish implementation and independent "
+                    "OMO `oracle` review before marking it ready for merge. If an approach failed or an "
+                    "obstacle was reported, investigate an alternative authorized approach.")
                 self.save_checkpoint(checkpoint)
                 self.retry(key,"PR is draft / review not complete",min_seconds=600)
                 return
@@ -4222,14 +3992,13 @@ class ProjectWorker:
             resuming_agent = checkpoint.get("agent_completed_phase") == "repair"
             repair_candidate=None
             if resuming_agent:
-                # The completed repair pass is durable: resume from its stored evidence, never run the agent again.
-                tail=("AUTOCONTROLLER_BLOCKED: " + checkpoint["agent_blocked_reason"]
-                      if checkpoint.get("agent_blocked_reason") else "")
+                # The completed repair pass is durable: resume from its stored state, never run the agent again.
+                tail=""
                 repair_candidate=self.open_repair_candidate(checkpoint)
             else:
                 if observed and observed["state"]=="settled":
                     repair_candidate=self.open_repair_candidate(checkpoint)
-                tail=self.observed_answer(observed,lambda text: self.code_evidence_complete(kind,number,repair_candidate,text))
+                tail=self.observed_answer(observed,lambda _text: self.code_evidence_complete(kind,number,repair_candidate))
             if tail is None:
                 if self.quota_blocked() or (observed and not self.project_retry_due(key)):
                     return
@@ -4247,14 +4016,14 @@ class ProjectWorker:
                         self.retry(key,f"Main CI repair exited {rc}",min_seconds=900)
                     return
                 # Persist the completed pass before the GitHub reads below, so a throttle resumes without relaunching.
-                remember_agent_completion(checkpoint,"repair",tail)
+                remember_agent_completion(checkpoint,"repair")
                 self.save_checkpoint(checkpoint)
                 repair_candidate=self.open_repair_candidate(checkpoint)
             elif not resuming_agent:
-                remember_agent_completion(checkpoint,"repair",tail)
+                remember_agent_completion(checkpoint,"repair")
                 self.save_checkpoint(checkpoint)
             if self.pending.exists():
-                complete=self.settled_pending() and self.code_evidence_complete(kind,number,repair_candidate,tail)
+                complete=self.settled_pending() and self.code_evidence_complete(kind,number,repair_candidate)
                 if not complete:
                     if self.settled_pending():
                         clear_agent_completion(checkpoint)
@@ -4266,13 +4035,9 @@ class ProjectWorker:
                     self.save_checkpoint(checkpoint)
                     return
             if not repair_candidate:
-                reason=blocked_reason(tail)
                 clear_agent_completion(checkpoint)
-                if reason:
-                    # A red-main repair is never parked: record and keep the checkpoint.
-                    self.record_settled_blocker(kind,number,checkpoint,reason)
-                    return
-                self.retry(key,"No new linked repair PR was found",min_seconds=900)
+                # The repair checkpoint and its main-is-red obligation are kept for the next run.
+                self.retry(key,"No new linked repair PR was found; continue the same repair and try an alternative authorized approach",min_seconds=900)
                 self.save_checkpoint(checkpoint)
                 return
             clear_agent_completion(checkpoint)
@@ -4319,6 +4084,7 @@ class ProjectWorker:
             if Path(path).expanduser().exists():
                 self.notice("legacy:"+path,f"legacy checkpoint {path} exists; work deferred")
                 return self.interval
+        self.migrate_legacy_blockers()
         checkpoint=self.migrate_legacy_review(json_read(self.cycle_state,None))
         observed=None
         if self.pending.exists():
@@ -4345,8 +4111,6 @@ class ProjectWorker:
                 if not self.clear_verified_unstarted_marker():
                     return QUOTA_POLL_SECONDS
                 observed=None
-            # Re-evaluates parked and blocked tasks; starts no work.
-            self.recheck_blockers()
         if checkpoint and checkpoint.get("kind")=="selection":
             key="selection:0"
             until=float(self.retry_map().get(key,{}).get("until",0))
@@ -4354,7 +4118,8 @@ class ProjectWorker:
                 return max(5,min(self.interval,until-time.time()))
             eligible=[i for i in self.project.active_items() if i["status"].lower() not in TERMINAL_PROJECT_STATUSES
                       and i["number"]!=self.coordinator_number()
-                      and float(self.retry_map().get(f"issue:{i['number']}",{}).get("until",0))<=time.time()]
+                      and float(self.retry_map().get(f"issue:{i['number']}",{}).get("until",0))<=time.time()
+                      and "parked" not in self.retry_map().get(f"issue:{i['number']}",{})]
             self.select_next_issue(eligible,checkpoint=checkpoint,observed=observed)
             return QUOTA_POLL_SECONDS if blocked else self.next_cycle_delay()
         if observed:
@@ -4392,7 +4157,7 @@ class ProjectWorker:
         prs=renovate_prs(self.repo)
         for pr in prs:
             key=f"renovate:{pr['number']}"
-            if float(retries.get(key,{}).get("until",0))<=time.time():
+            if float(retries.get(key,{}).get("until",0))<=time.time() and "parked" not in retries.get(key,{}):
                 self._cycle("renovate",int(pr["number"]),pr["html_url"],None)
                 return self.next_cycle_delay()
         # Require a complete board for backlog selection and release, not to reconcile an existing task or PR.
@@ -4401,7 +4166,8 @@ class ProjectWorker:
         # screens out objective terminal, coordinator and retrying items.
         eligible=[i for i in project_items if i["status"].lower() not in TERMINAL_PROJECT_STATUSES
                   and i["number"]!=self.coordinator_number()
-                  and float(retries.get(f"issue:{i['number']}",{}).get("until",0))<=time.time()]
+                  and float(retries.get(f"issue:{i['number']}",{}).get("until",0))<=time.time()
+                  and "parked" not in retries.get(f"issue:{i['number']}",{})]
         # Release coordination runs only when no other work is open. The exception is the verify phase: the tag is
         # already pushed and immutable, and verification is read-mostly with no AI, so it may finish even then.
         if not self.open_work(project_items,prs,retries):

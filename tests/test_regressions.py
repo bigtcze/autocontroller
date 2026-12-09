@@ -101,15 +101,6 @@ class Regressions(unittest.TestCase):
              patch.object(self.w.project,'active_items',return_value=[]):
             self.w.one_iteration();cycle.assert_called_once_with('issue',9,issue(9)['url'],None);prs.assert_not_called()
 
-    def test_pr_open_vs_closed_unmerged_vs_merged(self):
-        for response,expected in [({'state':'open','merged_at':None},'open'),({'state':'closed','merged_at':None},'closed_unmerged'),({'state':'closed','merged_at':'2026-11-23T15:00:00Z'},'merged')]:
-            with self.subTest(expected=expected),patch.object(m,'gh_json',return_value=response):
-                self.assertEqual(m.pull_request_state('own/repo',8),expected)
-
-    def test_unexpected_pr_state_fails_closed(self):
-        with patch.object(m,'gh_json',return_value={'state':'maybe','merged_at':None}):
-            with self.assertRaises(m.ControllerError):m.pull_request_state('own/repo',7)
-
     def test_closed_unmerged_pr_is_dismissed_not_successfully_merged(self):
         pr=renovate_pr(8,state='closed')
         with patch.object(self.w,'related_pr',return_value=pr),patch.object(self.w,'run_wrapper') as run, \

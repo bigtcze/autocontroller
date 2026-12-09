@@ -19,6 +19,9 @@ ORACLE_APPROVE = {'title': 'review', 'agent': 'oracle', 'outcome': 'succeeded', 
 
 
 class SettledBase(ActiveSessionBase):
+    def resumes_into_any(self) -> list[dict]:
+        return [r for r in self.log_rows() if r.get('kind') == 'resume']
+
     def resumes_into(self, sid: str) -> list[dict]:
         return [r for r in self.log_rows() if r.get('kind') == 'resume' and r['session_id'] == sid]
 
@@ -202,18 +205,6 @@ class ReconciliationFallbackTests(SettledBase):
         self.assertEqual(len(self.resumes_into(selection[0]['session_id'])), 1)
 
 
-class ObjectiveBlockerTests(SettledBase):
-    def test_objective_blocker_with_no_pr_is_released_and_recorded_as_blocked(self):
-        issue = self.add_backlog('Feature B1')
-        step = self.finish_pr_code(issue, pr=False, output='AUTOCONTROLLER_BLOCKED: waiting for external credentials')
-        self.selection_then_code(issue, step)
-        self.drive('alpha', 2)
-        code = self.sessions('code')
-        self.assertEqual(self.resumes_into(code[0]['session_id']), [], 'no paid reconciliation for a blocker')
-        self.assertFalse(self.pending_marker().exists(), 'the marker is released')
-        self.assertIsNotNone(json.loads(self.world.worker('alpha').retries_file.read_text())[f'issue:{issue}'].get('blocked'))
-
-
 class ApiFailureTests(SettledBase):
     def test_api_fault_during_the_completion_probe_keeps_the_marker_then_reconciles_once(self):
         # A clean coding run whose completion probe hits a message-API outage: exit 78, marker kept.
@@ -365,23 +356,26 @@ class RepairFastPathTests(SettledBase):
         self.assertFalse(self.pending_marker().exists(), 'settled repair marker is released after evidence')
         self.assertEqual(self.checkpoint()['phase'], 'ci')
 
-    def test_repair_objective_blocker_without_a_repair_pr_is_released_and_recorded(self):
+
+    def test_repair_with_an_obstacle_and_no_repair_pr_keeps_the_checkpoint_and_retries(self):
         original = self.gh.add_pr(R, title='Bump dep', body='', head_sha=SHA_ISSUE, head_ref='renovate/dep',
                                   user={'login': 'renovate[bot]', 'type': 'Bot', 'id': 1}, draft=False)
         self.seed_repair_checkpoint(original)
         self.world.script('alpha', [{
             'root_final': {'outcome': 'succeeded', 'finish': 'stop'},
             'output': 'AUTOCONTROLLER_BLOCKED: repair needs a deploy credential'}])
-        self.drive('alpha', 1)
-        self.assertEqual(self.resumes_into_any(), [], 'no paid reconciliation for a repair blocker')
-        self.assertFalse(self.pending_marker().exists(), 'the settled marker is released')
+        self.world.script_resume('alpha', 'repair', [{}])
+        self.drive('alpha', 2)  # repair with an obstacle (evidence incomplete); same-root reconciliation
         cp = self.checkpoint()
-        self.assertIsNotNone(cp, 'the repair checkpoint is kept')
+        self.assertIsNotNone(cp, 'the repair checkpoint is kept (main is still red)')
+        self.assertTrue(cp.get('repairing'), 'the checkpoint is still the repair')
         self.assertEqual(cp['pr_number'], original)
-        self.assertIn('issue:1', json.loads(self.world.worker('alpha').retries_file.read_text()))
-
-    def resumes_into_any(self) -> list[dict]:
-        return [r for r in self.log_rows() if r.get('kind') == 'resume']
+        self.assertNotIn('agent_blocked_reason', cp)
+        self.assertNotIn('settled_blocker', cp)
+        entry = json.loads(self.world.worker('alpha').retries_file.read_text())['issue:1']
+        self.assertNotIn('parked', entry)
+        self.assertNotIn('blocked', entry)
+        self.assertGreater(entry['until'], time.time(), 'the generic repair retry backoff applies')
 
 
 class SelectionChangesTests(SettledBase):
@@ -560,3 +554,67 @@ class MemoryGrantCleanupTests(SettledBase):
 if __name__ == '__main__':
     import unittest
     unittest.main()
+
+
+class AgentObstacleRetryE2ETests(SettledBase):
+    """Issue #92 S1: an agent-reported obstacle is never terminal or suspended.
+
+    A draft PR (or no PR) with an AUTOCONTROLLER_BLOCKED line keeps the checkpoint and takes the generic retry
+    backoff; once due, the same task runs again. Fails without the change, where the obstacle parked the task.
+    """
+
+    def test_draft_pr_with_an_obstacle_keeps_the_task_and_reruns_it_when_due(self):
+        issue = self.add_backlog('Feature obstacle draft')
+        obstacle = 'coding partly done\nAUTOCONTROLLER_BLOCKED: missing deploy credential'
+        self.selection_then_code(issue, self.finish_pr_code(issue, draft=True, descendants=[], output=obstacle),
+                                 resume_plans=[{}])
+        self.drive('alpha', 3)  # selection; coding (draft, evidence incomplete); same-root reconciliation
+        code = self.sessions('code')
+        self.assertEqual(len(code), 1, 'one coding session')
+        cp = self.checkpoint()
+        self.assertIsNotNone(cp, 'the checkpoint is kept')
+        self.assertEqual(cp['phase'], 'code', 'not advanced, parked or completed')
+        self.assertIn('alternative authorized approach', cp.get('review_feedback', ''))
+        entry = json.loads(self.world.worker('alpha').retries_file.read_text())[f'issue:{issue}']
+        self.assertGreater(entry['until'], time.time(), 'the generic backoff applies')
+        self.assertNotIn('parked', entry)
+        self.assertNotIn('blocked', entry)
+        self.drive('alpha', 1)
+        self.assertEqual(len(self.sessions('code')), 1, 'the backoff prevents an immediate rerun')
+        retries = self.world.worker('alpha').retries_file
+        doc = json.loads(retries.read_text())
+        for value in doc.values():
+            value['until'] = 0
+        retries.write_text(json.dumps(doc, sort_keys=True))
+        self.world.script('alpha', [{'root_final': {'outcome': 'succeeded', 'finish': 'stop'},
+                                     'output': 'continued the same task'}])
+        self.drive('alpha', 1)
+        self.assertEqual(len(self.sessions('code')), 2, 'the same task runs the agent again once due')
+        self.assertIsNotNone(self.checkpoint(), 'still the same unfinished task')
+
+    def test_no_pr_with_an_obstacle_is_a_normal_backoff_and_the_same_issue_runs_again(self):
+        issue = self.add_backlog('Feature obstacle no PR')
+        obstacle = 'AUTOCONTROLLER_BLOCKED: waiting for external credentials'
+        self.selection_then_code(issue, self.finish_pr_code(issue, pr=False, output=obstacle), resume_plans=[{}])
+        self.drive('alpha', 3)  # selection; coding (no PR, evidence incomplete); same-root reconciliation
+        self.assertEqual(len(self.sessions('code')), 1, 'the obstacle never starts a second code session')
+        retries = json.loads(self.world.worker('alpha').retries_file.read_text())
+        entry = retries[f'issue:{issue}']
+        # Not suspended: no parked or blocked record, only a normal generic backoff.
+        self.assertNotIn('parked', entry)
+        self.assertNotIn('blocked', entry)
+        self.assertGreater(entry['until'], time.time(), 'the generic backoff applies')
+        # Not completed: the Issue stays open and its Project item is not Done.
+        self.assertEqual(self.gh.issue(R, issue)['state'], 'open')
+        self.assertNotEqual(self.gh.project_status('example-owner/1', issue), 'Done')
+        # The backoff expires: the same Issue is eligible again and gets another agent run.
+        for value in retries.values():
+            value['until'] = 0
+        self.world.worker('alpha').retries_file.write_text(json.dumps(retries, sort_keys=True))
+        self.world.script('alpha', [{'output': 'AUTOCONTROLLER_SELECT_ISSUE #%d' % issue},
+                                    {'root_final': {'outcome': 'succeeded', 'finish': 'stop'},
+                                     'output': 'continued the same task'}])
+        self.drive('alpha', 2)
+        self.assertGreaterEqual(len(self.sessions('code')), 2, 'the same Issue runs the agent again')
+        self.assertEqual(self.gh.issue(R, issue)['state'], 'open', 'still not closed by the obstacle')
+        self.assertNotEqual(self.gh.project_status('example-owner/1', issue), 'Done')
