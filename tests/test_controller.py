@@ -177,7 +177,7 @@ class WorkerTests(unittest.TestCase):
             items.assert_not_called()
     def test_quota_observation_state_survives_restart(self):
         self.w.quota.report_failures('project:example-project', [
-            {'model': ('provider-x', 'model-y'), 'terminal_id': 'ses-test/msg-test'}])
+            {'model': ('provider-x', 'model-y', 'default'), 'terminal_id': 'ses-test/msg-test'}])
         restarted=m.ProjectWorker(self.w.cfg, {'state_dir': self.tmp.name, 'wrapper':'/tmp/wrapper',
                                               'opencode':'/tmp/opencode'}, self.w.stop, self.w.quota.lock)
         self.assertTrue(restarted.quota_blocked())

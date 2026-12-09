@@ -2365,12 +2365,12 @@ class DecisionQuotaEvidence(DecisionCallIsToolless):
 
     def test_typed_quota_evidence_records_model_and_release_source(self):
         with mock.patch.object(ctl.ProjectWorker, '_decision_native_quota',
-                               return_value=('acme', 'model-x', 'ses_1/msg_1/provider.rate-limit')):
+                               return_value=('acme', 'model-x', 'default', 'ses_1/msg_1/provider.rate-limit')):
             self._quota_run()
         state = self._state()
         source = f'release-decision:{self.cfg["name"]}'
         self.assertIn(source, state.get('sources', {}))
-        self.assertEqual(state['sources'][source]['reports'][0]['model'], ['acme', 'model-x'])
+        self.assertEqual(state['sources'][source]['reports'][0]['model'], ['acme', 'model-x', 'default'])
         self.assertTrue(self.worker.quota_blocked())
 
     def test_prose_containing_429_does_not_trip_quota(self):
@@ -2383,42 +2383,33 @@ class DecisionQuotaEvidence(DecisionCallIsToolless):
         records = [{'type': 'error', 'sessionID': 'ses_1', 'error': {'type': 'provider.auth'}}]
         self.assertIsNone(ctl.ProjectWorker._decision_quota_error(records))
 
-    def test_ai_text_persists_unverified_variant_and_resolver_cannot_clear_it(self):
+    def test_ai_text_persists_malformed_variant_and_resolver_cannot_clear_it(self):
         source = f'release-decision:{self.cfg["name"]}'
         def api(scratch, path):
             if path.endswith('/message'):
                 return {'data': [{'id': 'msg_idle', 'type': 'idle', 'outcome': 'failed',
                                   'error': {'type': 'provider.rate-limit'}}]}
             return {'data': {'id': 'ses_1', 'location': {'directory': str(scratch)},
-                             'model': {'providerID': 'acme', 'id': 'model-x', 'variant': 'high'}}}
+                             'model': {'providerID': 'acme', 'id': 'model-x', 'variant': '   '}}}
 
         with mock.patch.object(ctl.ProjectWorker, '_decision_api', side_effect=api):
             self._quota_run()
         state = self._state()
-        self.assertIn('ses_1', state['sources'][source]['unverified_routes'])
-        self.assertIn('ses_1', state['unresolved'][source])
+        self.assertEqual(state['sources'][source]['malformed'], ['ses_1'])
+        self.assertNotIn(source, state.get('unresolved', {}))
 
         resolver = ai_quota.QuotaCoordinator(
             self.state / ctl.SHARED_QUOTA_FILE, threading.Lock(),
             lambda path: json.loads(path.read_text(encoding='utf-8')),
             lambda path, value: ctl.json_atomic(path, value),
-            release_model_resolver=lambda: ('acme', 'model-x'))
+            release_model_resolver=lambda: ('acme', 'model-x', 'default'))
         resolver._resolve_legacy()
         self.assertTrue(resolver.blocked())
         self.assertEqual(resolver.models(), [])
-        self.assertEqual(resolver.tick(object()), 'unverified route blocked')
         with ai_quota.paid_admission(self.state / ctl.SHARED_QUOTA_FILE) as admitted:
             self.assertFalse(admitted)
-        restarted = ai_quota.QuotaCoordinator(
-            self.state / ctl.SHARED_QUOTA_FILE, threading.Lock(),
-            lambda path: json.loads(path.read_text(encoding='utf-8')),
-            lambda path, value: ctl.json_atomic(path, value),
-            release_model_resolver=lambda: ('acme', 'model-x'))
-        restarted._resolve_legacy()
-        self.assertTrue(restarted.blocked())
-        self.assertEqual(restarted.models(), [])
 
-    def test_non_default_native_variant_is_not_attributed_to_configured_default(self):
+    def test_non_default_native_variant_is_attributed_to_its_own_triple_not_the_configured_default(self):
         messages = [{'id': 'msg_idle', 'type': 'idle', 'outcome': 'failed',
                      'error': {'type': 'provider.rate-limit'}},
                     {'id': 'msg_assistant', 'type': 'assistant',
@@ -2430,9 +2421,11 @@ class DecisionQuotaEvidence(DecisionCallIsToolless):
                 return {'data': messages}
             return {'data': {'id': 'ses_1', 'location': {'directory': str(scratch)}}}
         with mock.patch.object(ctl.ProjectWorker, '_decision_api', side_effect=api):
-            self.assertIs(ctl.ProjectWorker._decision_native_quota(
-                self.worker, scratch, 'ses_1', 'provider.rate-limit', 'acme/model-x'),
-                ctl._UNVERIFIED_QUOTA_ROUTE)
+            got = ctl.ProjectWorker._decision_native_quota(
+                self.worker, scratch, 'ses_1', 'provider.rate-limit', 'acme/model-x')
+        self.assertIsNotNone(got)
+        provider, model, variant, _terminal = got
+        self.assertEqual((provider, model, variant), ('acme', 'model-x', 'high'))
 
     def test_session_directory_mismatch_is_unresolved_with_no_model(self):
         # Native session location differs from the scratch directory: verification returns None.

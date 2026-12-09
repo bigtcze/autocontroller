@@ -74,7 +74,7 @@ class QuotaTests(unittest.TestCase):
             clock=lambda: self.now[0], session_id_factory=session_id,
             turn_id_factory=turn_id)
         self.adapter = Adapter()
-        self.model = ("provider", "model-a")
+        self.model = ("provider", "model-a", "default")
 
     def test_preflight_generation_change_retries_without_post_then_checks_new_scope(self):
         self.coordinator.report_failures("project:alpha", [{"model": self.model, "terminal_id": "idle-1"}])
@@ -112,7 +112,8 @@ class QuotaTests(unittest.TestCase):
         self.assertEqual(adapter.scopes[-1], ["project:alpha", "project:beta"])
         sub = adapter.submissions[-1]
         adapter.finish(sub, "succeeded", response_provider=self.model[0],
-                       response_model=self.model[1], response_turn_id=sub[2])
+                       response_model=self.model[1],
+                       response_variant=self.model[2], response_turn_id=sub[2])
         self.assertEqual(self.coordinator.tick(adapter), "cleared")
         self.assertFalse(self.coordinator.blocked())
 
@@ -272,7 +273,8 @@ class QuotaTests(unittest.TestCase):
         first = self.adapter.submissions[-1]
         self.coordinator.report_failures("project:two", [{"model": self.model, "terminal_id": "idle-2"}])
         self.adapter.finish(first, "succeeded", response_provider=self.model[0],
-                            response_model=self.model[1], response_turn_id=first[2])
+                            response_model=self.model[1],
+                            response_variant=self.model[2], response_turn_id=first[2])
         self.assertEqual(self.coordinator.tick(self.adapter), "cleared")
         self.assertTrue(self.coordinator.blocked())
 
@@ -308,23 +310,25 @@ class QuotaTests(unittest.TestCase):
         self.coordinator.report_failures("project:one", [
             {"model": self.model, "terminal_id": "idle-1"},
             {"model": self.model, "terminal_id": "idle-2"},
-            {"model": ("provider", "model-b"), "terminal_id": "idle-3"},
+            {"model": ("provider", "model-b", "default"), "terminal_id": "idle-3"},
         ])
-        self.assertEqual(self.coordinator.models(), [self.model, ("provider", "model-b")])
+        self.assertEqual(self.coordinator.models(), [self.model, ("provider", "model-b", "default")])
         self.assertEqual(self.coordinator.tick(self.adapter), "submitted")
         first = self.adapter.submissions[-1]
         self.adapter.finish(first, "succeeded", response_provider=self.model[0],
-                            response_model=self.model[1], response_turn_id=first[2])
+                            response_model=self.model[1],
+                            response_variant=self.model[2], response_turn_id=first[2])
         self.assertEqual(self.coordinator.tick(self.adapter), "cleared")
         self.assertEqual(self.coordinator.tick(self.adapter), "submitted")
-        self.assertEqual(self.adapter.submissions[-1][0], ("provider", "model-b"))
+        self.assertEqual(self.adapter.submissions[-1][0], ("provider", "model-b", "default"))
 
     def test_stale_success_does_not_clear_newer_failure(self):
         self.coordinator.report_failures("project:one", [{"model": self.model, "terminal_id": "idle-1"}])
         self.coordinator.tick(self.adapter)
         old = self.adapter.submissions[-1]
         self.adapter.finish(old, "succeeded", response_provider=self.model[0],
-                            response_model=self.model[1], response_turn_id=old[2])
+                            response_model=self.model[1],
+                            response_variant=self.model[2], response_turn_id=old[2])
         self.coordinator.report_failures("project:two", [{"model": self.model, "terminal_id": "idle-2"}])
         self.assertEqual(self.coordinator.tick(self.adapter), "cleared")
         self.assertTrue(self.coordinator.blocked())
@@ -334,7 +338,8 @@ class QuotaTests(unittest.TestCase):
         self.coordinator.tick(self.adapter)
         sub = self.adapter.submissions[-1]
         self.adapter.finish(sub, "succeeded", response_provider=self.model[0],
-                            response_model=self.model[1], response_turn_id=sub[2])
+                            response_model=self.model[1],
+                            response_variant=self.model[2], response_turn_id=sub[2])
         self.coordinator.tick(self.adapter)
         self.assertFalse(self.coordinator.report_failures("project:one", [{"model": self.model, "terminal_id": "idle-1"}]))
         self.assertFalse(self.coordinator.blocked())
@@ -369,7 +374,8 @@ class QuotaTests(unittest.TestCase):
         self.assertFalse(self._admission())
         sub = self.adapter.submissions[-1]
         self.adapter.finish(sub, "succeeded", response_provider=self.model[0],
-                            response_model=self.model[1], response_turn_id=sub[2])
+                            response_model=self.model[1],
+                            response_variant=self.model[2], response_turn_id=sub[2])
         self.assertEqual(coord.tick(self.adapter), "cleared")
         self.assertFalse(coord.blocked())
         self.assertTrue(self._admission())
@@ -395,7 +401,8 @@ class QuotaTests(unittest.TestCase):
         self.assertTrue(coord.blocked())
         sub = self.adapter.submissions[-1]
         self.adapter.finish(sub, "succeeded", response_provider=self.model[0],
-                            response_model=self.model[1], response_turn_id=sub[2])
+                            response_model=self.model[1],
+                            response_variant=self.model[2], response_turn_id=sub[2])
         self.assertEqual(coord.tick(self.adapter), "cleared")
         self.assertFalse(coord.blocked())
 
@@ -404,7 +411,9 @@ class QuotaTests(unittest.TestCase):
             raise RuntimeError("OpenCode unreadable")
         for name, resolver in (("none", lambda: None), ("raise", raising),
                                ("malformed", lambda: ("only-one",)),
-                               ("empty", lambda: ("", "model-a"))):
+                               ("pair", lambda: ("provider", "model-a")),
+                               ("blank-variant", lambda: ("provider", "model-a", "  ")),
+                               ("empty", lambda: ("", "model-a", "default"))):
             with self.subTest(resolver=name):
                 self.store.write(self.path, {"until": 1, "recorded_at": 10})
                 self.adapter.submissions.clear()
@@ -455,7 +464,8 @@ class QuotaTests(unittest.TestCase):
         self.assertFalse(self._admission(), "admission stays closed until the probe succeeds")
         sub = self.adapter.submissions[-1]
         self.adapter.finish(sub, "succeeded", response_provider=self.model[0],
-                            response_model=self.model[1], response_turn_id=sub[2])
+                            response_model=self.model[1],
+                            response_variant=self.model[2], response_turn_id=sub[2])
         self.assertEqual(coord.tick(self.adapter), "cleared")
         self.assertFalse(coord.blocked())
         self.assertTrue(self._admission())
@@ -481,7 +491,7 @@ class QuotaTests(unittest.TestCase):
         self.assertEqual(coord.tick(self.adapter), "submitted")
         self.assertEqual(coord.evidence_sources(self.model), ["project:observe"])
 
-        release = ("decision-provider", "model-b")
+        release = ("decision-provider", "model-b", "default")
         release_path = self.path.parent / "release-quota.json"
         release_coord = QuotaCoordinator(release_path, self.lock, self.store.read, self.store.write,
                                          clock=lambda: self.now[0], session_id_factory=self.session_id,
@@ -492,10 +502,10 @@ class QuotaTests(unittest.TestCase):
         self.assertEqual(release_coord.tick(release_adapter), "submitted")
         self.assertEqual(release_coord.evidence_sources(release), [])
 
-    def test_unverified_variant_cannot_be_attributed_by_paid_or_release_resolver(self):
+    def test_malformed_variant_cannot_be_attributed_by_paid_or_release_resolver(self):
         identity = "ses_variant/msg_rate_limit"
         self.coordinator.report_project_observation(
-            "project:alpha", "ses_variant", [], [], unverified_routes=[identity])
+            "project:alpha", "ses_variant", [], [], malformed=[identity])
         resolver = QuotaCoordinator(self.path, threading.Lock(), self.store.read, self.store.write,
                                    clock=lambda: self.now[0], session_id_factory=self.session_id,
                                    turn_id_factory=self.turn_id,
@@ -503,9 +513,11 @@ class QuotaTests(unittest.TestCase):
                                    release_model_resolver=lambda: self.model)
         resolver._resolve_legacy()
         state = self.store.read(self.path)
-        self.assertIn(identity, state["sources"]["project:alpha"]["unverified_routes"])
-        self.assertIn(identity, state["unresolved"]["project:alpha"])
+        self.assertEqual(state["sources"]["project:alpha"]["malformed"], [identity])
+        self.assertNotIn(identity, state.get("unresolved", {}).get("project:alpha", []))
+        self.assertEqual(state["models"], {}, "a malformed variant creates no probe generation")
         self.assertTrue(resolver.blocked())
+        self.assertFalse(self._admission())
 
     def test_unverified_scope_marker_retains_legacy_known_project_slots(self):
         self.coordinator.report_failures("project:disabled", [{"model": self.model, "terminal_id": "idle-known"}])
@@ -537,25 +549,67 @@ class QuotaTests(unittest.TestCase):
         self.assertEqual(self.coordinator.tick(RouteAdapter()), "uncertain")
         self.assertTrue(self.coordinator.blocked())
 
-    def test_unverified_variant_obligation_survives_default_generation_probe_and_restart(self):
+    def test_malformed_variant_marker_survives_default_probe_restart_and_omission(self):
         identity = "ses_variant/msg_rate_limit"
         self.coordinator.report_project_observation(
-            "project:alpha", "ses_variant", [], [], unverified_routes=[identity])
+            "project:alpha", "ses_variant", [], [], malformed=[identity])
         self.assertTrue(self.coordinator.blocked())
         restarted = QuotaCoordinator(self.path, threading.Lock(), self.store.read, self.store.write,
                                      clock=lambda: self.now[0], session_id_factory=self.session_id,
                                      turn_id_factory=self.turn_id,
                                      legacy_model_resolver=lambda: self.model)
-        self.assertEqual(restarted.tick(self.adapter), "unverified route blocked")
-        self.assertTrue(restarted.blocked(), "default-model fallback cannot attribute variant evidence")
+        self.assertEqual(restarted.tick(self.adapter), "blocked")
+        self.assertTrue(restarted.blocked(), "default-model fallback cannot attribute malformed evidence")
         self.assertFalse(self._admission())
         restarted.report_project_observation("project:alpha", "ses_variant", [], [])
-        self.assertTrue(restarted.blocked(), "later omission cannot erase sticky variant evidence")
+        self.assertTrue(restarted.blocked(), "a later omission in the same attempt cannot erase the marker")
+
+    def test_non_default_variant_report_is_probed_under_its_own_identity(self):
+        high = ("provider", "model-a", "high")
+        self.coordinator.report_failures("project:alpha", [{"model": high, "terminal_id": "idle-high"}])
+        self.assertEqual(self.coordinator.models(), [high])
+        self.assertEqual(self.coordinator.tick(self.adapter), "submitted")
+        self.assertEqual(self.adapter.submissions[-1][0], high)
+        sub = self.adapter.submissions[-1]
+        # A default-variant success for the same provider/model must not clear the high variant.
+        self.adapter.finish(sub, "succeeded", response_provider="provider", response_model="model-a",
+                            response_variant="default", response_turn_id=sub[2])
+        self.assertEqual(self.coordinator.tick(self.adapter), "uncertain")
+        self.assertTrue(self.coordinator.blocked())
+        self.adapter.finish(sub, "succeeded", response_provider="provider", response_model="model-a",
+                            response_variant="high", response_turn_id=sub[2])
+        self.assertEqual(self.coordinator.tick(self.adapter), "cleared")
+        self.assertFalse(self.coordinator.blocked())
+
+    def test_mismatched_variant_in_probe_response_never_clears_the_pending_model(self):
+        high = ("provider", "model-a", "high")
+        self.coordinator.report_failures("project:alpha", [{"model": high, "terminal_id": "idle-high"}])
+        self.assertEqual(self.coordinator.tick(self.adapter), "submitted")
+        sub = self.adapter.submissions[-1]
+        self.adapter.finish(sub, "succeeded", response_provider="provider", response_model="model-a",
+                            response_variant="low", response_turn_id=sub[2])
+        self.assertEqual(self.coordinator.tick(self.adapter), "uncertain")
+        self.assertEqual(self.coordinator.models(), [high])
+        self.assertFalse(self._admission())
+
+    def test_legacy_block_is_attributed_to_the_variant_configured_resolver_model(self):
+        high = ("provider", "model-a", "high")
+        self.store.write(self.path, {"until": 1, "recorded_at": 10})
+        coord = QuotaCoordinator(self.path, self.lock, self.store.read, self.store.write,
+                                 clock=lambda: self.now[0], session_id_factory=self.session_id,
+                                 turn_id_factory=self.turn_id, legacy_model_resolver=lambda: high)
+        self.assertEqual(coord.tick(self.adapter), "submitted")
+        self.assertEqual(self.adapter.submissions[-1][0], high)
+        sub = self.adapter.submissions[-1]
+        self.adapter.finish(sub, "succeeded", response_provider="provider", response_model="model-a",
+                            response_variant="high", response_turn_id=sub[2])
+        self.assertEqual(coord.tick(self.adapter), "cleared")
+        self.assertFalse(coord.blocked())
 
     def test_release_resolver_model_B_is_probed_and_paid_model_A_never_is(self):
         # Paid/development model A (self.model) must never be probed for a release identity;
         # the release resolver's own decision model B is the only one that may clear it.
-        decision_model = ("decision-provider", "model-b")
+        decision_model = ("decision-provider", "model-b", "default")
         self.coordinator.report_unresolved("release-decision:alpha", "ses_1", ["ses_1"])
         coord = QuotaCoordinator(self.path, self.lock, self.store.read, self.store.write,
                                  clock=lambda: self.now[0], session_id_factory=self.session_id,
@@ -567,7 +621,8 @@ class QuotaTests(unittest.TestCase):
         self.assertFalse(self._admission())
         sub = self.adapter.submissions[-1]
         self.adapter.finish(sub, "succeeded", response_provider=decision_model[0],
-                            response_model=decision_model[1], response_turn_id=sub[2])
+                            response_model=decision_model[1],
+                            response_variant=decision_model[2], response_turn_id=sub[2])
         self.assertEqual(coord.tick(self.adapter), "cleared")
         self.assertTrue(self._admission())
         self.assertEqual({sub[0] for sub in self.adapter.submissions}, {decision_model})
@@ -584,7 +639,7 @@ class QuotaTests(unittest.TestCase):
         self.assertEqual(self.adapter.submissions, [])
 
     def test_evidence_sources_scopes_the_route_check_to_the_projects_holding_the_model(self):
-        other = ("other-provider", "model-z")
+        other = ("other-provider", "model-z", "default")
         self.coordinator.report_failures("project:beta", [{"model": self.model, "terminal_id": "idle-b"}])
         self.coordinator.report_failures("project:alpha", [{"model": other, "terminal_id": "idle-a"}])
         self.assertEqual(self.coordinator.evidence_sources(self.model), ["project:beta"])
@@ -595,7 +650,8 @@ class QuotaTests(unittest.TestCase):
         self.assertEqual(self.coordinator.tick(self.adapter), "submitted")
         first = self.adapter.submissions[-1]
         self.adapter.finish(first, "succeeded", response_provider=self.model[0],
-                            response_model=self.model[1], response_turn_id=first[2])
+                            response_model=self.model[1],
+                            response_variant=self.model[2], response_turn_id=first[2])
         self.assertEqual(self.coordinator.tick(self.adapter), "cleared")
         key = json.dumps(list(self.model), separators=(",", ":"))
         self.assertEqual(self.store.read(self.path)["models"][key]["pending_sources"], [])
@@ -609,12 +665,13 @@ class QuotaTests(unittest.TestCase):
         self.assertEqual(restarted.tick(self.adapter), "submitted")
         second = self.adapter.submissions[-1]
         self.adapter.finish(second, "succeeded", response_provider=self.model[0],
-                            response_model=self.model[1], response_turn_id=second[2])
+                            response_model=self.model[1],
+                            response_variant=self.model[2], response_turn_id=second[2])
         self.assertEqual(restarted.tick(self.adapter), "cleared")
         self.assertFalse(restarted.blocked())
 
     def test_same_project_can_remain_pending_for_two_models(self):
-        model_b = ("provider", "model-b")
+        model_b = ("provider", "model-b", "default")
         self.coordinator.report_failures("project:alpha", [{"model": self.model, "terminal_id": "idle-a"}])
         self.coordinator.report_failures("project:alpha", [{"model": model_b, "terminal_id": "idle-b"}])
         self.assertEqual(self.coordinator.evidence_sources(self.model), ["project:alpha"])
@@ -644,7 +701,8 @@ class QuotaTests(unittest.TestCase):
         self.assertEqual(self.coordinator.tick(self.adapter), "submitted")
         sub = self.adapter.submissions[-1]
         self.adapter.finish(sub, "succeeded", response_provider=self.model[0],
-                            response_model=self.model[1], response_turn_id=sub[2])
+                            response_model=self.model[1],
+                            response_variant=self.model[2], response_turn_id=sub[2])
         self.assertEqual(self.coordinator.tick(self.adapter), "cleared")
         self.assertEqual(self.coordinator.evidence_sources(self.model), None)
 
@@ -658,7 +716,7 @@ class QuotaTests(unittest.TestCase):
     def test_configured_release_decision_model_clears_its_unresolved_block_through_probe(self):
         # Operator configured release_decision_model B: the unresolved release identity clears only
         # through B's own probe, and the paid model A is still never probed.
-        configured = ("decision-provider", "model-b")
+        configured = ("decision-provider", "model-b", "default")
         self.coordinator.report_unresolved("release-decision:alpha", "ses_1", ["ses_1"])
         self.assertEqual(self.coordinator.tick(self.adapter), "blocked", "no configured model: no probe")
         coord = QuotaCoordinator(self.path, self.lock, self.store.read, self.store.write,
@@ -670,7 +728,8 @@ class QuotaTests(unittest.TestCase):
         self.assertFalse(self._admission())
         sub = self.adapter.submissions[-1]
         self.adapter.finish(sub, "succeeded", response_provider=configured[0],
-                            response_model=configured[1], response_turn_id=sub[2])
+                            response_model=configured[1],
+                            response_variant=configured[2], response_turn_id=sub[2])
         self.assertEqual(coord.tick(self.adapter), "cleared")
         self.assertTrue(self._admission())
         self.assertNotIn(self.model, [s[0] for s in self.adapter.submissions])
@@ -698,7 +757,8 @@ class QuotaTests(unittest.TestCase):
         # A newer unresolved failure arrives while the probe for the older one is in flight.
         self.coordinator.report_unresolved("project:beta", "ses_B", ["ses_B/msg_idle"])
         self.adapter.finish(older, "succeeded", response_provider=self.model[0],
-                            response_model=self.model[1], response_turn_id=older[2])
+                            response_model=self.model[1],
+                            response_variant=self.model[2], response_turn_id=older[2])
         resolver_coord.tick(self.adapter)
         self.assertEqual(resolver_coord.evidence_sources(self.model), [
             "project:alpha", "project:beta"], "stale success preserves all pending scope")
@@ -711,7 +771,8 @@ class QuotaTests(unittest.TestCase):
         self.assertNotEqual(newer[2], older[2])
         self.assertFalse(self._admission())
         self.adapter.finish(newer, "succeeded", response_provider=self.model[0],
-                            response_model=self.model[1], response_turn_id=newer[2])
+                            response_model=self.model[1],
+                            response_variant=self.model[2], response_turn_id=newer[2])
         self.assertEqual(resolver_coord.tick(self.adapter), "cleared")
         self.assertFalse(resolver_coord.blocked())
 
@@ -762,7 +823,8 @@ class QuotaTests(unittest.TestCase):
         self.assertEqual(state["sources"][source]["identities"]["child/msg"], list(self.model))
         sub = self.adapter.submissions[-1]
         self.adapter.finish(sub, "succeeded", response_provider=self.model[0],
-                            response_model=self.model[1], response_turn_id=sub[2])
+                            response_model=self.model[1],
+                            response_variant=self.model[2], response_turn_id=sub[2])
         self.assertEqual(coord.tick(self.adapter), "cleared")
         self.assertTrue(self._admission())
 
@@ -777,7 +839,8 @@ class QuotaTests(unittest.TestCase):
                 sub = self.adapter.submissions[-1]
                 if self.adapter.sessions[sub[1]][sub[2]]["state"] == "active":
                     self.adapter.finish(sub, "succeeded", response_provider=self.model[0],
-                                        response_model=self.model[1], response_turn_id=sub[2])
+                                        response_model=self.model[1],
+                                        response_variant=self.model[2], response_turn_id=sub[2])
         self.assertEqual(len(self.adapter.submissions), 1, "the same evidence starts exactly one probe")
         self.assertFalse(resolver_coord.blocked())
         self.assertTrue(self._admission())

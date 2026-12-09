@@ -16,7 +16,7 @@ import urllib.parse
 from pathlib import Path
 from typing import Any
 
-from ai_quota import QUOTA_ERROR_TYPES, UNKNOWN_PENDING_SOURCE
+from ai_quota import QUOTA_ERROR_TYPES, UNKNOWN_PENDING_SOURCE, ref_identity
 
 PROBE_AGENT = "autocontroller-probe"
 PROBE_TITLE = "AutoController availability probe"
@@ -103,19 +103,21 @@ class ProbeAdapter:
         return resolved
 
     @staticmethod
-    def _model_ref(model: tuple[str, str]) -> dict[str, str]:
-        if (not isinstance(model, tuple) or len(model) != 2
+    def _model_ref(model: tuple[str, str, str]) -> dict[str, str]:
+        if (not isinstance(model, tuple) or len(model) != 3
                 or not all(isinstance(part, str) and part for part in model)):
             raise RuntimeError("Invalid probe model")
-        return {"providerID": model[0], "id": model[1]}
+        return {"providerID": model[0], "id": model[1], "variant": model[2]}
 
     @staticmethod
-    def _model_matches(actual: Any, model: tuple[str, str]) -> bool:
-        variant = actual.get("variant") if isinstance(actual, dict) else None
-        allowed_variant = ("variant" not in actual or
-                           (isinstance(variant, str) and bool(variant.strip()) and variant == "default")) if isinstance(actual, dict) else False
-        return (isinstance(actual, dict) and actual.get("providerID") == model[0]
-                and actual.get("id") == model[1] and allowed_variant)
+    def _model_matches(actual: Any, model: tuple[str, str, str]) -> bool:
+        """Exact provider, model and variant of a session or assistant ref; absent variant means default."""
+        return ref_identity(actual) == tuple(model)
+
+    @staticmethod
+    def _entry_matches(row: Any, model: tuple[str, str, str]) -> bool:
+        """A ``/api/model`` entry is a model, not a variant: match provider and model id only."""
+        return (isinstance(row, dict) and row.get("providerID") == model[0] and row.get("id") == model[1])
 
     def _location_query(self) -> str:
         return urllib.parse.urlencode({"location[directory]": str(self._location())})
@@ -204,22 +206,16 @@ class ProbeAdapter:
         return set()
 
     @staticmethod
-    def _explicit_model(value: Any) -> tuple[str, str] | None:
+    def _explicit_model(value: Any) -> tuple[str, str, str] | None:
+        """Exact (provider, model, variant) of an agent or default model; None when absent or malformed."""
         if not isinstance(value, dict):
             return None
-        provider, model = value.get("providerID"), value.get("id")
-        if not (isinstance(provider, str) and provider and isinstance(model, str) and model):
-            return None
         # Model.Info also carries modelID; a disagreement is ambiguous identity.
-        if "modelID" in value and value.get("modelID") != model:
+        if "modelID" in value and value.get("modelID") != value.get("id"):
             return None
-        variant = value.get("variant")
-        if "variant" in value and (not isinstance(variant, str) or not variant.strip()
-                                   or variant != "default"):
-            return None
-        return provider, model
+        return ref_identity(value)
 
-    def paid_agent_model(self, agent: Any, directories: list[Path]) -> tuple[str, str] | None:
+    def paid_agent_model(self, agent: Any, directories: list[Path]) -> tuple[str, str, str] | None:
         """Read-only identity of the model that paid controller work resolves to.
 
         The wrapper runs ``opencode run --agent <agent>`` without ``--model``, so
@@ -297,7 +293,7 @@ class ProbeAdapter:
         """
         if not isinstance(rows, list):
             raise RuntimeError("Model route identity cannot be verified")
-        matches = [row for row in rows if ProbeAdapter._model_matches(row, model)]
+        matches = [row for row in rows if ProbeAdapter._entry_matches(row, model)]
         if len(matches) != 1 or not isinstance(matches[0], dict):
             raise RuntimeError("Model route identity cannot be verified")
         row = matches[0]
@@ -418,7 +414,7 @@ class ProbeAdapter:
                 or agent.get("instructions") or agent.get("steps") != 1
                 or not isinstance(permissions, list) or permissions[-1:] != DENY_ALL):
             raise RuntimeError("Probe agent configuration does not match expected system and permissions")
-        if not any(self._model_matches(row, model) for row in self._rows(self._location_data("/api/model"))):
+        if not any(self._entry_matches(row, model) for row in self._rows(self._location_data("/api/model"))):
             raise RuntimeError("Selected probe model is unavailable")
         provider = self._location_data(f"/api/provider/{urllib.parse.quote(model[0], safe='')}")
         if not isinstance(provider, dict) or provider.get("id") != model[0]:
@@ -553,11 +549,6 @@ class ProbeAdapter:
         if (len(matched) != 1 or matched[0] != delivery[-1][0] or not terminal
                 or outcome != session.get("outcome") or not self._model_matches(session.get("model"), model)):
             return observation("uncertain")
-        session_variant = session.get("model", {}).get("variant") if isinstance(session.get("model"), dict) else None
-        if (session_variant is not None and
-                (not isinstance(session_variant, str) or not session_variant.strip()
-                 or session_variant != "default")):
-            return observation("uncertain")
         # On restart there may be more starts for the same claim. A released execution before
         # the last terminal must nevertheless predate the delivered prompt.
         boundary = max((i for i, event in executions[:-1] if event["type"] in terminal_types
@@ -582,12 +573,6 @@ class ProbeAdapter:
                 return observation("uncertain")
             return observation("terminal", "quota" if error["type"] in QUOTA_ERROR_TYPES else "other")
         assistant = next((row for row in messages[1:user] if row.get("type") == "assistant"), None)
-        assistant_model = assistant.get("model") if isinstance(assistant, dict) else None
-        assistant_variant = assistant_model.get("variant") if isinstance(assistant_model, dict) else None
-        if (assistant_variant is not None and
-                (not isinstance(assistant_variant, str) or not assistant_variant.strip()
-                 or assistant_variant != "default")):
-            return observation("uncertain")
         if (not assistant or not self._model_matches(assistant.get("model"), model)
                 or assistant.get("finish") != "stop" or not isinstance(assistant.get("time"), dict)
                 or type(assistant["time"].get("completed")) not in (int, float)
@@ -595,17 +580,20 @@ class ProbeAdapter:
                 or not any(isinstance(c, dict) and c.get("type") == "text"
                            and isinstance(c.get("text"), str) and c["text"].strip() for c in assistant["content"])):
             return observation("uncertain")
-        return observation("terminal", "succeeded", model[1], model[0], turn_id)
+        return observation("terminal", "succeeded", model[1], model[0], model[2], turn_id)
 
     @staticmethod
     def _observation(state: str, outcome: str | None = None, response_model: str | None = None,
-                     response_provider: str | None = None, response_turn_id: str | None = None) -> dict[str, Any]:
+                     response_provider: str | None = None, response_variant: str | None = None,
+                     response_turn_id: str | None = None) -> dict[str, Any]:
         return {"state": state, "outcome": outcome, "response_model": response_model,
-                "response_provider": response_provider, "response_turn_id": response_turn_id}
+                "response_provider": response_provider, "response_variant": response_variant,
+                "response_turn_id": response_turn_id}
 
     @_recorded
-    def ensure_session(self, model: tuple[str, str], session_id: str) -> None:
-        self._deadline = time.monotonic() + 15
+    def ensure_session(self, model: tuple[str, str, str], session_id: str) -> None:
+        # Preflight makes roughly 11 + 3 per enabled project `opencode api` calls, each capped at 3 s.
+        self._deadline = time.monotonic() + 11 * 3 + 3 * max(1, len(self.project_roots)) + 3
         self._config_preflight(model)
         self._verify_runtime_isolation(model)
         self._verify_provider_route(model)

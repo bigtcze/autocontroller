@@ -20,7 +20,7 @@ SPEC.loader.exec_module(m)
 from opencode_probe import ProbeAdapter  # noqa: E402
 from ai_quota import paid_admission  # noqa: E402
 
-MODEL = ('acme', 'model-x')
+MODEL = ('acme', 'model-x', 'default')
 LEGACY = {'until': 1, 'recorded_at': 10, 'failures': 2}
 
 
@@ -75,7 +75,7 @@ class LegacyQuotaMigrationTests(unittest.TestCase):
         observation = {'state': 'stopped', 'text': '', 'attempt_id': 'ses_1', 'complete': True,
                        'evidence': [{
             'session_id': 'ses_1', 'turn_id': 'msg_1', 'provider_id': MODEL[0],
-            'model_id': MODEL[1], 'error_type': 'provider.rate-limit', 'unresolved': False}]}
+            'model_id': MODEL[1], 'variant': MODEL[2], 'error_type': 'provider.rate-limit', 'unresolved': False}]}
         with patch.object(m, 'command', return_value=json.dumps(observation)):
             w.observe_pending()
         state = m.json_read(self.path)
@@ -97,7 +97,7 @@ class LegacyQuotaMigrationTests(unittest.TestCase):
                 if (session_id, turn_id) in self.completed:
                     return {'state': 'terminal', 'outcome': 'succeeded',
                             'response_provider': model[0], 'response_model': model[1],
-                            'response_turn_id': turn_id}
+                            'response_variant': model[2], 'response_turn_id': turn_id}
                 return {'state': 'absent'}
 
             def submit(self, model, session_id, turn_id):
@@ -142,6 +142,15 @@ class LegacyQuotaMigrationTests(unittest.TestCase):
         self.assertTrue(w.quota_blocked())
         # Resolver success is a probe generation, not a clear: nothing is cleared yet.
         self.assertTrue(m.json_read(self.path).get('models'))
+
+    def test_legacy_migration_is_attributed_to_the_variant_configured_agent_model(self):
+        high = ('acme', 'model-x', 'high')
+        adapter = FakeAdapter()
+        w = self.worker(resolver=lambda: high)
+        self.assertEqual(w.quota.tick(adapter, allow_mutation=lambda: True), 'submitted')
+        self.assertEqual(adapter.submissions[0][0], high)
+        self.assertEqual(w.quota.models(), [high], 'only the configured variant is probed')
+        self.assertTrue(w.quota_blocked())
 
     def test_legacy_block_resolver_none_or_raise_stays_blocked_with_no_probe(self):
         def raising():
@@ -223,12 +232,12 @@ class PaidAgentModelTests(unittest.TestCase):
     def test_agent_explicit_model_is_used(self):
         self.responses['/api/agent/orchestrator'] = self._location({
             'id': 'orchestrator', 'model': {'id': 'model-x', 'providerID': 'acme'}})
-        self.assertEqual(self._resolve(), ('acme', 'model-x'))
+        self.assertEqual(self._resolve(), ('acme', 'model-x', 'default'))
 
     def test_default_model_used_only_when_agent_has_no_model(self):
         self.responses['/api/agent/orchestrator'] = self._location({'id': 'orchestrator'})
         self.responses['/api/model/default'] = self._location({'id': 'model-d', 'providerID': 'acme'})
-        self.assertEqual(self._resolve(), ('acme', 'model-d'))
+        self.assertEqual(self._resolve(), ('acme', 'model-d', 'default'))
 
     def test_missing_or_malformed_identity_returns_none(self):
         cases = [

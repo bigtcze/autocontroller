@@ -45,6 +45,8 @@ ISSUE_URL = re.compile(r"^https://github\.com/([^/]+)/([^/]+)/issues/(\d+)(?:$|[
 PR_URL = re.compile(r"^https://github\.com/([^/]+)/([^/]+)/pull/(\d+)(?:$|[?#])")
 # Retain the installed path so an old cooldown can never be mistaken for an open gate.
 SHARED_QUOTA_FILE = "ai-cooldown.json"
+# Returned by the release-decision evidence reader for a present but malformed native variant.
+_MALFORMED_RELEASE_VARIANT = object()
 QUOTA_POLL_SECONDS = 60
 # Graceful drain handshake, written by the user-invoked updater (request) and the main loop (ready).
 DRAIN_REQUEST = "drain.request"
@@ -62,7 +64,6 @@ class FatalWorkerError(ControllerError):
     """Unsafe leftover execution: disable this project's worker, never re-dispatch."""
 
 
-_UNVERIFIED_QUOTA_ROUTE = object()
 
 
 def json_atomic(path: Path, value: Any):
@@ -93,13 +94,13 @@ def quota_coordinator(state_home: Path, lock: threading.Lock,
                                      release_model_resolver=release_model_resolver)
 
 
-def _configured_release_model(config: dict) -> tuple[str,str] | None:
-    """The configured release_decision_model as an explicit pair, or None when unset or malformed."""
+def _configured_release_model(config: dict) -> tuple[str,str,str] | None:
+    """The configured provider/model as an explicit (provider, model, default variant), or None when unset or malformed."""
     value=config.get("release_decision_model")
     if not isinstance(value,str) or value.count("/")!=1:
         return None
     provider_id,model_id=value.split("/",1)
-    return (provider_id,model_id) if provider_id and model_id else None
+    return (provider_id,model_id,ai_quota.DEFAULT_VARIANT) if provider_id and model_id else None
 
 
 def quota_gate(state_home: Path, config: dict, workers: list, lock: threading.Lock):
@@ -1021,17 +1022,17 @@ class ProjectWorker:
             if not isinstance(evidence,list) or not isinstance(observation.get("text",""),str):
                 raise ValueError("bad payload")
             attempt_id=observation.get("attempt_id")
-            reports,unresolved,unverified_routes=[],[],[]
+            reports,unresolved,malformed=[],[],[]
             unresolved_ids=observation.get("unresolved_identities", [])
-            unverified_ids=observation.get("unverified_route_identities", [])
+            malformed_ids=observation.get("malformed_identities", [])
             if (not isinstance(unresolved_ids,list) or
                     any(not isinstance(identity,str) or not identity for identity in unresolved_ids) or
-                    not isinstance(unverified_ids,list) or
-                    any(not isinstance(identity,str) or not identity for identity in unverified_ids)):
+                    not isinstance(malformed_ids,list) or
+                    any(not isinstance(identity,str) or not identity for identity in malformed_ids)):
                 raise ValueError("bad quota identity classifications")
             unresolved.extend(unresolved_ids)
-            unverified_routes.extend(unverified_ids)
-            if (evidence or unresolved or unverified_routes) and (not isinstance(attempt_id,str) or not attempt_id):
+            malformed.extend(malformed_ids)
+            if (evidence or unresolved or malformed) and (not isinstance(attempt_id,str) or not attempt_id):
                 raise ValueError("quota observation is not attempt-scoped")
             for row in evidence:
                 session,turn=row["session_id"],row["turn_id"]
@@ -1041,23 +1042,22 @@ class ProjectWorker:
                         type(row.get("unverified_route", False)) is not bool):
                     raise ValueError("bad native quota evidence")
                 if row.get("unverified_route"):
-                    unverified_routes.append(identity)
+                    # A malformed variant is fail-closed and never attributable to any model.
+                    malformed.append(identity)
                     continue
-                provider,model=row.get("provider_id"),row.get("model_id")
-                if not all(isinstance(part,str) and part for part in (provider,model)):
+                model=ai_quota.ref_identity({"providerID":row.get("provider_id"),"id":row.get("model_id"),
+                                             "variant":row.get("variant")})
+                if model is None:
                     unresolved.append(identity)
                 else:
-                    reports.append({"model":(provider,model),"terminal_id":identity})
+                    reports.append({"model":model,"terminal_id":identity})
         except (ValueError,TypeError,KeyError) as exc:
             raise ControllerError("Invalid OpenCode pending observation; checkpoint retained") from exc
         source=f"project:{self.name}"
         changed=False
-        if evidence or unresolved or unverified_routes:
+        if evidence or unresolved or malformed:
             changed=self.quota.report_project_observation(source,attempt_id,reports,unresolved,
-                                                           unverified_routes=unverified_routes,
-                                                           resolves_legacy=True)
-        elif reports:
-            changed=self.quota.report_failures(source,reports,resolves_legacy=True) or changed
+                                                           malformed=malformed,resolves_legacy=True)
         if evidence:
             checkpoint=json_read(self.cycle_state,None)
             if checkpoint and not checkpoint.get("retry_same_task"):
@@ -2583,18 +2583,17 @@ class ProjectWorker:
                     session_id=quota_error["session_id"]
                     evidence=self._decision_native_quota(scratch,session_id,quota_error["error_type"],configured_model)
                     source_id=f"release-decision:{self.name}"
-                    if evidence is _UNVERIFIED_QUOTA_ROUTE:
-                        # Native evidence explicitly selected an unsupported route variant. Persist that
-                        # classification separately so configured-model resolution can never attribute it.
-                        self.quota.report_project_observation(
-                            source_id, session_id, [], [], unverified_routes=[session_id])
+                    if evidence is _MALFORMED_RELEASE_VARIANT:
+                        # A present but malformed native variant is never attributable: fail closed under
+                        # the sticky marker so no release or paid resolver can clear it.
+                        self.quota.report_project_observation(source_id,session_id,[],[],malformed=[session_id])
                     elif evidence is None:
                         # The CLI supplied typed quota evidence and a unique current session, but model
                         # attribution could not be verified. Preserve the gate rather than downgrade it.
                         self.quota.report_unresolved(source_id,session_id,[session_id])
                     else:
-                        provider_id,model_id,terminal_id=evidence
-                        self.quota.report_failures(source_id,[{"model":(provider_id,model_id),
+                        provider_id,model_id,variant,terminal_id=evidence
+                        self.quota.report_failures(source_id,[{"model":(provider_id,model_id,variant),
                                                                "terminal_id":terminal_id}],
                                                    resolves_legacy=True)
                     raise ControllerError("release decision call hit structured provider quota")
@@ -2677,27 +2676,34 @@ class ProjectWorker:
                              if messages[i].get("type")=="idle"),len(messages))
             assistant=next((row for row in messages[idle_index+1:older_idle]
                             if row.get("type")=="assistant" and isinstance(row.get("model"),dict)),None)
-            model_ref=assistant.get("model") if assistant else None
-            provider_id=model_ref.get("providerID") if isinstance(model_ref,dict) else None
-            model_id=model_ref.get("id") if isinstance(model_ref,dict) else None
-            if isinstance(model_ref,dict) and "variant" in model_ref and model_ref["variant"]!="default":
-                return _UNVERIFIED_QUOTA_ROUTE
-            if not (isinstance(provider_id,str) and provider_id and isinstance(model_id,str) and model_id):
+            assistant_model=assistant.get("model") if assistant else None
+            if isinstance(assistant_model,dict) and ai_quota.variant_of(assistant_model) is None:
+                return _MALFORMED_RELEASE_VARIANT
+            identity=ai_quota.ref_identity(assistant_model)
+            if identity is None:
+                # A non-default variant on the assistant ref is ambiguous; it is never resolved
+                # from the configured model. Only a clean, variant-less ref may fall back to the session.
                 session_model=session.get("model")
-                if isinstance(session_model,dict) and "variant" in session_model and session_model["variant"]!="default":
-                    return _UNVERIFIED_QUOTA_ROUTE
+                if isinstance(session_model,dict) and ai_quota.variant_of(session_model) is None:
+                    return _MALFORMED_RELEASE_VARIANT
+                if ai_quota.ref_identity(session_model) is None:
+                    return None
+                if ai_quota.variant_of(session_model) != ai_quota.DEFAULT_VARIANT:
+                    return None
                 # Explicit --model pins this run, but only accept it after native session ownership is proven.
                 if not isinstance(configured_model,str) or configured_model.count("/")!=1:
                     return None
                 provider_id,model_id=configured_model.split("/",1)
                 if not provider_id or not model_id:
                     return None
-                if isinstance(session_model,dict) and (session_model.get("providerID"),session_model.get("id")) != (provider_id,model_id):
+                if (session_model.get("providerID"),session_model.get("id")) != (provider_id,model_id):
                     return None
+                identity=(provider_id,model_id,ai_quota.DEFAULT_VARIANT)
+            provider_id,model_id,variant=identity
             turn_id=idle.get("id")
             if not isinstance(turn_id,str) or not turn_id:
                 return None
-            return provider_id,model_id,f"{session_id}/{turn_id}/{error_type}"
+            return provider_id,model_id,variant,f"{session_id}/{turn_id}/{error_type}"
         except (OSError,ValueError,TypeError,RuntimeError,subprocess.SubprocessError):
             return None
 

@@ -10,7 +10,7 @@ from ai_quota import UNKNOWN_PENDING_SOURCE
 from opencode_probe import DENY_ALL, PROBE_AGENT, PROBE_METADATA_KEY, PROBE_SYSTEM, PROBE_TEXT, PROBE_TITLE, ProbeAdapter
 
 
-MODEL = ('openai', 'model-y')
+MODEL = ('openai', 'model-y', 'default')
 SESSION_ID = 'ses_probe'
 TURN_ID = 'msg_probe'
 
@@ -198,7 +198,8 @@ class ProbeAdapterTests(unittest.TestCase):
         self.finish()
         got = self.reconcile()
         self.assertEqual(got, {'state': 'terminal', 'outcome': 'succeeded', 'response_model': MODEL[1],
-                               'response_provider': MODEL[0], 'response_turn_id': TURN_ID})
+                               'response_provider': MODEL[0], 'response_variant': MODEL[2],
+                               'response_turn_id': TURN_ID})
         self.messages[1]['content'] = []
         self.assertEqual(self.reconcile()['state'], 'uncertain')
 
@@ -392,11 +393,25 @@ class ProbeAdapterTests(unittest.TestCase):
         self.assertTrue(self.adapter._model_matches({**self.model, 'variant': 'default'}, MODEL))
         self.assertTrue(self.adapter._model_matches(self.model, MODEL))
 
-    def test_paid_agent_model_rejects_non_default_or_malformed_variant(self):
-        self.assertIsNone(self.adapter._explicit_model({'providerID': 'openai', 'id': 'model-y', 'variant': 'high'}))
+    def test_paid_agent_model_keeps_exact_variant_and_rejects_malformed_variant(self):
+        self.assertEqual(self.adapter._explicit_model({'providerID': 'openai', 'id': 'model-y', 'variant': 'high'}),
+                         ('openai', 'model-y', 'high'))
         self.assertIsNone(self.adapter._explicit_model({'providerID': 'openai', 'id': 'model-y', 'variant': 7}))
+        self.assertIsNone(self.adapter._explicit_model({'providerID': 'openai', 'id': 'model-y', 'variant': '  '}))
         self.assertEqual(self.adapter._explicit_model({'providerID': 'openai', 'id': 'model-y', 'variant': 'default'}), MODEL)
         self.assertEqual(self.adapter._explicit_model({'providerID': 'openai', 'id': 'model-y'}), MODEL)
+
+    def test_non_default_variant_is_sent_and_cleared_only_by_its_exact_variant(self):
+        high = ('openai', 'model-y', 'high')
+        self.assertEqual(self.adapter._model_ref(high), {'providerID': 'openai', 'id': 'model-y', 'variant': 'high'})
+        self.finish()
+        high_ref = {**self.model, 'variant': 'high'}
+        self.session['model'] = high_ref
+        self.messages[1]['model'] = high_ref
+        got = self.adapter.reconcile(high, SESSION_ID, TURN_ID)
+        self.assertEqual((got['state'], got['response_variant']), ('terminal', 'high'))
+        # The same evidence never clears the default variant of that model.
+        self.assertEqual(self.adapter.reconcile(MODEL, SESSION_ID, TURN_ID)['state'], 'uncertain')
 
     def test_project_model_level_base_url_override_with_same_provider_id_is_refused(self):
         # Provider route identical; the project's model entry alone routes model-y to another endpoint.

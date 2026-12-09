@@ -124,7 +124,8 @@ class RealWrapperNativeQuotaTests(RealWrapperBase):
             self.ensure_calls.append((model, session_id, turn_id))
             if self.terminal:
                 return {'state': 'terminal', 'outcome': 'succeeded', 'response_model': model[1],
-                        'response_provider': model[0], 'response_turn_id': turn_id}
+                        'response_provider': model[0], 'response_variant': model[2],
+                        'response_turn_id': turn_id}
             return {'state': 'absent'}
 
         def ensure_session(self, model, session_id):
@@ -164,7 +165,7 @@ class RealWrapperNativeQuotaTests(RealWrapperBase):
         self.assertTrue(self.world.opencode_sessions())
 
         worker = self.world.worker('alpha')
-        probe = self.Probe(('fixture-provider', 'fixture-model'), 'turn-probe')
+        probe = self.Probe(('fixture-provider', 'fixture-model', 'default'), 'turn-probe')
         self.assertEqual(worker.quota.tick(probe), 'submitted')
         self.assertEqual(len(probe.submits), 1)
         # A persisted probe can be reconciled after a controller restart; do not resend the paid turn.
@@ -184,21 +185,21 @@ class RealWrapperNativeQuotaTests(RealWrapperBase):
         self.assertEqual(resumes[-1]['session_id'], self.sessions('code')[0]['session_id'])
         self.assertEqual(self.gh.project_status('example-owner/1', issue), 'In Progress')
 
-    def test_non_default_native_variant_is_sticky_and_default_probe_cannot_recover(self):
+    def test_malformed_native_variant_is_fail_closed_and_default_probe_cannot_recover(self):
         issue = self._select_and_trip_quota(terminal_model={"providerID": "fixture-provider",
-                                                           "id": "fixture-model", "variant": "high"})
+                                                           "id": "fixture-model", "variant": "  "})
         worker = self.world.worker('alpha')
         self.assertTrue(worker.quota_blocked())
         state = json.loads((self.world.state / 'ai-cooldown.json').read_text())
         source = state['sources']['project:alpha']
-        self.assertTrue(source['unverified_routes'])
-        self.assertIn('ses_', source['unverified_routes'][0])
-        probe = self.Probe(('fixture-provider', 'fixture-model'), 'turn-default', terminal=True)
-        self.assertEqual(worker.quota.tick(probe), 'unverified route blocked')
-        self.assertEqual(probe.submits, [], 'an unverified variant cannot be cleared by a default probe')
+        self.assertTrue(source['malformed'])
+        self.assertIn('ses_', source['malformed'][0])
+        probe = self.Probe(('fixture-provider', 'fixture-model', 'default'), 'turn-default', terminal=True)
+        self.assertEqual(worker.quota.tick(probe), 'blocked')
+        self.assertEqual(probe.submits, [], 'a malformed variant is never probed or cleared')
         restarted = self.world.worker('alpha')
         self.assertTrue(restarted.quota_blocked())
-        self.assertEqual(restarted.quota.tick(probe), 'unverified route blocked')
+        self.assertEqual(restarted.quota.tick(probe), 'blocked')
         self.assertFalse([row for row in self.rows('resume') if row['phase'] == 'code'])
         self.assertEqual(self.gh.project_status('example-owner/1', issue), 'In Progress')
 
@@ -212,9 +213,9 @@ class RealWrapperNativeQuotaTests(RealWrapperBase):
         worker.quota._resolve_legacy()
         self.assertTrue(worker.quota_blocked(), 'resolver None keeps admission closed')
 
-        worker.quota.legacy_model_resolver = lambda: ('fixture-provider', 'fixture-model')
+        worker.quota.legacy_model_resolver = lambda: ('fixture-provider', 'fixture-model', 'default')
         worker.quota._resolve_legacy()
-        probe = self.Probe(('fixture-provider', 'fixture-model'), 'turn-resolved')
+        probe = self.Probe(('fixture-provider', 'fixture-model', 'default'), 'turn-resolved')
         self.assertEqual(worker.quota.tick(probe), 'submitted')
         self.assertTrue(worker.quota_blocked(), 'probe is pending, so gate is not prematurely open')
         probe.terminal = True
@@ -223,7 +224,7 @@ class RealWrapperNativeQuotaTests(RealWrapperBase):
         # The resolver model, not a guess, is what the native terminal was attributed to.
         gate = json.loads((self.world.state / 'ai-cooldown.json').read_text())
         attributed = [row for source in gate['sources'].values() for row in source.get('identities', {}).values()]
-        self.assertIn(['fixture-provider', 'fixture-model'], attributed)
+        self.assertIn(['fixture-provider', 'fixture-model', 'default'], attributed)
 
         self.expire_retries('alpha')
         self.world.script_resume('alpha', 'code', [{}])
@@ -253,7 +254,7 @@ class RealWrapperNativeQuotaTests(RealWrapperBase):
         self.assertEqual(len([s for s in self.world.opencode_sessions().values() if not s.get('parentID')]), 2,
                          'only the prior selection root exists; no speculative duplicate allocation')
 
-        probe = self.Probe(('fixture-provider', 'fixture-model'), 'turn-probe')
+        probe = self.Probe(('fixture-provider', 'fixture-model', 'default'), 'turn-probe')
         worker = self.world.worker('alpha')
         self.assertEqual(worker.quota.tick(probe), 'submitted')
         self.assertTrue(worker.quota_blocked())
@@ -276,7 +277,7 @@ class RealWrapperNativeQuotaTests(RealWrapperBase):
     def test_child_quota_blocks_other_workers_before_any_coding_recovery(self):
         self._select_and_trip_quota(child=True)
         worker = self.world.worker('alpha')
-        self.assertEqual(worker.quota.models(), [('fixture-provider', 'fixture-model')])
+        self.assertEqual(worker.quota.models(), [('fixture-provider', 'fixture-model', 'default')])
         self.assertTrue(self.pending_marker().exists())
         self.assertEqual([row['phase'] for row in self.rows('resume')], ['selection'])
         self.world.add_project('beta', 'example-owner/beta', 2)
@@ -289,7 +290,7 @@ class RealWrapperNativeQuotaTests(RealWrapperBase):
     def test_same_root_recovery_requires_all_exact_reported_quota_evidence(self):
         self._select_and_trip_quota()
         worker = self.world.worker('alpha')
-        probe = self.Probe(('fixture-provider', 'fixture-model'), 'turn-probe')
+        probe = self.Probe(('fixture-provider', 'fixture-model', 'default'), 'turn-probe')
         self.assertEqual(worker.quota.tick(probe), 'submitted')
         probe.terminal = True
         self.assertEqual(worker.quota.tick(probe), 'cleared')
@@ -342,7 +343,7 @@ class RealWrapperNativeQuotaTests(RealWrapperBase):
         self.world.seed_opencode_session(child, title='worker', directory=str(self.world.checkout('alpha')),
                                          parent=root, active_polls=-1)
         op._execution(self.world.e2e, child, 'started')
-        self.world.worker('alpha').quota.report_failures('project:beta', [{"model": ('fixture-provider', 'fixture-model'), "terminal_id": 'ses_beta/msg_idle'}])
+        self.world.worker('alpha').quota.report_failures('project:beta', [{"model": ('fixture-provider', 'fixture-model', 'default'), "terminal_id": 'ses_beta/msg_idle'}])
         self.drive('alpha', 1)
         self.assertTrue(self.pending_marker().exists(), 'active descendant prevents recovery admission')
         self.assertEqual(self.rows('resume'), [])
@@ -387,7 +388,7 @@ class PreAdmissionEvidenceRereadTests(RealWrapperBase):
 
     def test_unchanged_observed_set_is_admitted_and_late_native_change_fails_closed(self):
         mod = self._wrapper()
-        observed = {'ses_a/msg_1': ('p', 'm')}
+        observed = {'ses_a/msg_1': ('p', 'm', 'default')}
         self.assertTrue(mod._quota_evidence_unchanged(observed, [self._row('ses_a', 'msg_1', 'p', 'm')]))
         # A structured failure recorded after observation must refuse the spawn.
         self.assertFalse(mod._quota_evidence_unchanged(
@@ -403,7 +404,7 @@ class PreAdmissionEvidenceRereadTests(RealWrapperBase):
 
     def test_late_native_model_or_variant_change_fails_closed(self):
         mod = self._wrapper()
-        observed = {'ses_a/msg_1': {'model': ('p', 'm'), 'unverified_route': False}}
+        observed = {'ses_a/msg_1': ('p', 'm', 'default')}
         self.assertFalse(mod._quota_evidence_unchanged(
             observed, [{**self._row('ses_a', 'msg_1', 'p', 'm'), 'variant': 'high'}]))
         self.assertFalse(mod._quota_evidence_unchanged(
@@ -413,5 +414,5 @@ class PreAdmissionEvidenceRereadTests(RealWrapperBase):
 
     def test_gate_attributed_identity_with_model_less_native_rows_is_still_unchanged(self):
         mod = self._wrapper()
-        observed = {'ses_a/msg_1': ('p', 'm')}
+        observed = {'ses_a/msg_1': ('p', 'm', 'default')}
         self.assertTrue(mod._quota_evidence_unchanged(observed, [self._row('ses_a', 'msg_1')]))

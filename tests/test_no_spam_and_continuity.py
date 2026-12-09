@@ -48,7 +48,7 @@ class Continuity(unittest.TestCase):
 
     def test_durable_quota_block_short_circuits_github_and_agent(self):
         self.w.quota.report_failures('project:app', [
-            {'model': ('provider-x', 'model-y'), 'terminal_id': 'ses-test/msg-test'}])
+            {'model': ('provider-x', 'model-y', 'default'), 'terminal_id': 'ses-test/msg-test'}])
         with patch.object(m,'renovate_prs') as prs, patch.object(self.w,'run_wrapper') as run:
             wait=self.w.one_iteration()
             self.assertGreater(wait,1)
@@ -57,7 +57,7 @@ class Continuity(unittest.TestCase):
     def test_quota_block_without_release_coordinator_makes_zero_github_calls(self):
         # A durable quota block without an active release coordinator must not touch GitHub at all.
         self.w.quota.report_failures('project:app', [
-            {'model': ('provider-x', 'model-y'), 'terminal_id': 'ses-test/msg-test'}])
+            {'model': ('provider-x', 'model-y', 'default'), 'terminal_id': 'ses-test/msg-test'}])
         with patch.object(m,'gh_json') as gh, patch.object(m,'gh_api_pages') as pages, \
              patch.object(m,'renovate_prs') as prs, patch.object(self.w.project,'items') as items, \
              patch.object(self.w,'release_step') as step, patch.object(self.w,'run_wrapper') as run:
@@ -69,7 +69,7 @@ class Continuity(unittest.TestCase):
     def test_quota_block_with_release_enabled_but_no_coordinator_makes_zero_github_calls(self):
         self.w.release_cfg={'enabled':True}
         self.w.quota.report_failures('project:app', [
-            {'model': ('provider-x', 'model-y'), 'terminal_id': 'ses-test/msg-test'}])
+            {'model': ('provider-x', 'model-y', 'default'), 'terminal_id': 'ses-test/msg-test'}])
         with patch.object(m,'gh_json') as gh, patch.object(m,'gh_api_pages') as pages, \
              patch.object(m,'renovate_prs') as prs, patch.object(self.w.project,'items') as items, \
              patch.object(self.w,'release_step') as step, patch.object(self.w,'run_wrapper') as run:
