@@ -3146,31 +3146,9 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
         return n
 
     def test_refused_settled_release_on_a_closed_issue_backs_off(self):
-        # Item 1: a refused release records a backoff (no 15 s polling) and an accurate notice.
+        # Item 1: a refused release records a backoff (no 15 s polling) and an accurate notice. The backoff holds on
+        # the next pass too: a persistent settled observation makes exactly one --release-settled call in two passes.
         n = self._closed_hand_issue_with_checkpoint()
-        ctl.json_atomic(self.worker.pending, {'status': 'settled', 'session_id': 'ses-1', 'settled_message': 'msg-1'})
-        real_command = ctl.command
-
-        def refuse_only_the_release(argv, **kwargs):
-            if '--release-settled' in argv:
-                raise ctl.ControllerError('root changed')
-            return real_command(argv, **kwargs)
-        with mock.patch.object(ctl.ProjectWorker, 'observe_pending',
-                               return_value={'state': 'settled', 'evidence': [], 'text': ''}), \
-                mock.patch.object(ctl, 'command', side_effect=refuse_only_the_release), \
-                mock.patch.object(ctl.ProjectWorker, 'run_wrapper', autospec=True,
-                                  side_effect=AssertionError('no run on a refused release')):
-            self.worker.one_iteration()
-        entry = self.worker.retry_map().get(f'issue:{n}', {})
-        self.assertGreater(float(entry.get('until', 0)), time.time() + 800, 'a retry is recorded with backoff')
-        self.assertTrue(self.worker.pending.exists(), 'the refused marker is kept')
-        notices = json.loads(self.worker.notices_file.read_text())
-        self.assertIn('backing off before the next attempt', notices['settled-release']['message'])
-        self.assertNotIn('reconciling in the same root session', notices['settled-release']['message'])
-
-    def test_refused_settled_release_backoff_holds_on_the_next_pass(self):
-        # Item 1 (#99): the backoff holds for a persistent settled observation, so a refused release is not repeated.
-        self._closed_hand_issue_with_checkpoint()
         ctl.json_atomic(self.worker.pending, {'status': 'settled', 'session_id': 'ses-1', 'settled_message': 'msg-1'})
         releases = []
         real_command = ctl.command
@@ -3190,6 +3168,12 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
             self.worker.one_iteration()
             self.worker.one_iteration()
         self.assertEqual(len(releases), 1, 'the refused release is attempted once while its backoff holds')
+        entry = self.worker.retry_map().get(f'issue:{n}', {})
+        self.assertGreater(float(entry.get('until', 0)), time.time() + 800, 'a retry is recorded with backoff')
+        self.assertTrue(self.worker.pending.exists(), 'the refused marker is kept')
+        notices = json.loads(self.worker.notices_file.read_text())
+        self.assertIn('backing off before the next attempt', notices['settled-release']['message'])
+        self.assertNotIn('reconciling in the same root session', notices['settled-release']['message'])
 
     def test_stopped_marker_on_a_closed_issue_is_retired_and_the_checkpoint_dropped(self):
         # Item 3: a positively stopped root is retired through the wrapper; then the checkpoint drops with no paid run.
