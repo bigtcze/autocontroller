@@ -88,7 +88,7 @@ The nine-call row measures the release-decision preparation/preflight path only:
 Live GitHub and AI behaviour is not verified by automated checks, and no live run is required for a release. The release gate is the regression suite, the disposable VM suite (see [VM_TESTING.md](VM_TESTING.md)) and the rules in `.agents/RELEASE_QUALITY.md`. The items below stay honest limitations:
 
 - Onboarding against live GitHub: device authorization, Project creation, branch protection and rulesets, merge methods, and the plan limits assumed in [ONBOARDING_TESTING.md](ONBOARDING_TESTING.md) section 6.
-- Live OpenCode/OMO sessions, the real Renovate App, provider quotas and model behaviour.
+- Live OpenCode/OMO sessions, the real Renovate App, provider quotas and model behaviour. Issue #91's native quota-evidence collection, shared persistent state and serialized neutral-probe recovery are covered only by offline doubles; no live paid quota probe or provider recovery has been performed or is required for release validation.
 - Real Engram releases beyond the VM suite's checksum-verified download.
 - Fresh-VM installation with the real onboarding flow (the VM suite covers systemd, lingering and reboot, but not GitHub authentication).
 

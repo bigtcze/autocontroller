@@ -84,9 +84,9 @@ class SelectionTests(unittest.TestCase):
     def test_renovate_issue_filter_uses_identity_not_login_text(self):
         self.assertTrue(m.releases.is_renovate_identity({"login":"renovate[bot]","type":"Bot","id":29139614}))
         self.assertFalse(m.releases.is_renovate_identity({"login":"renovate","type":"User","id":29139614}))
-    def test_rate_limit_classification(self):
-        self.assertTrue(m.QUOTA_ERROR.search("HTTP 429 rate limit exceeded"))
-        self.assertFalse(m.QUOTA_ERROR.search("Agent not found: orchestrator"))
+    def test_ordinary_failure_text_is_not_quota_evidence(self):
+        # Quota classification comes from owned native-turn observations, not prose.
+        self.assertFalse(hasattr(m, 'QUOTA_ERROR'))
     def test_project_metadata_supports_default_todo_status(self):
         gp=m.GitHubProject("example-owner/example-project","example-owner",1)
         def fake(*args,**kwargs):
@@ -160,7 +160,7 @@ class WorkerTests(unittest.TestCase):
         self.assertGreater(self.w.retry_map()["issue:3"]["until"],600)
         self.assertEqual(self.w.retry_map()["issue:3"]["failures"],1)
     def test_idle_does_not_spawn_opencode(self):
-        with patch.object(self.w,"quota_until",return_value=0),patch.object(self.w.project,"active_items",return_value=[]),patch.object(m,"renovate_prs",return_value=[]),patch.object(self.w,"run_wrapper") as wrapper:
+        with patch.object(self.w,"quota_blocked",return_value=False),patch.object(self.w.project,"active_items",return_value=[]),patch.object(m,"renovate_prs",return_value=[]),patch.object(self.w,"run_wrapper") as wrapper:
             self.assertEqual(self.w.one_iteration(),self.w.idle_poll_seconds())
             wrapper.assert_not_called()
 
@@ -183,20 +183,23 @@ class WorkerTests(unittest.TestCase):
         self.assertNotEqual(self.w.idle_poll_seconds(),self.w.interval)
     def test_renovate_has_priority_over_backlog(self):
         pr={"number":42,"html_url":"https://github.com/example-owner/example-project/pull/42"}
-        with patch.object(self.w,"quota_until",return_value=0),patch.object(self.w.project,"active_items",return_value=[]) as items,patch.object(m,"renovate_prs",return_value=[pr]),patch.object(self.w,"_cycle") as cycle:
+        with patch.object(self.w,"quota_blocked",return_value=False),patch.object(self.w.project,"active_items",return_value=[]) as items,patch.object(m,"renovate_prs",return_value=[pr]),patch.object(self.w,"_cycle") as cycle:
             self.w.one_iteration()
             cycle.assert_called_once_with("renovate",42,pr["html_url"],None)
             items.assert_not_called()  # an existing Renovate PR does not depend on the board
     def test_pending_cycle_recovery_first(self):
         m.json_atomic(self.w.cycle_state,{"kind":"issue","number":3,"url":"https://github.com/example-owner/example-project/issues/3"})
         m.json_atomic(self.w.pending,{'status':'resuming','session_id':'ses-test'})
-        with patch.object(self.w,"quota_until",return_value=0),patch.object(self.w,"_cycle") as cycle,patch.object(self.w.project,"active_items",return_value=[]) as items:
+        with patch.object(self.w,"quota_blocked",return_value=False),patch.object(self.w,'observe_pending',return_value={'state':'settled','evidence':[],'text':''}),patch.object(self.w,"_cycle") as cycle,patch.object(self.w.project,"active_items") as items:
             self.w.one_iteration()
             cycle.assert_called_once()
             items.assert_not_called()  # a verified checkpoint does not depend on the board
-    def test_quota_survives_restart(self):
-        with patch.object(m.time,"time",return_value=100):self.w.quota_pause()
-        self.assertGreater(self.w.quota_until(),100)
+    def test_quota_observation_state_survives_restart(self):
+        self.w.quota.report_failures('project:example-project', [
+            {'model': ('provider-x', 'model-y', 'default'), 'terminal_id': 'ses-test/msg-test'}])
+        restarted=m.ProjectWorker(self.w.cfg, {'state_dir': self.tmp.name, 'wrapper':'/tmp/wrapper',
+                                              'opencode':'/tmp/opencode'}, self.w.stop, self.w.quota.lock)
+        self.assertTrue(restarted.quota_blocked())
     def test_run_cycle_no_auto_done_if_issue_remains_open(self):
         with patch.object(self.w,"related_pr",return_value=None),patch.object(self.w,"run_wrapper",return_value=(0,"")),patch.object(m,"issue_state",return_value="open"),patch.object(self.w,"retry") as retry:
             self.w._cycle("issue",7,"https://github.com/example-owner/example-project/issues/7",None)
@@ -207,9 +210,9 @@ class WorkerTests(unittest.TestCase):
             self.w._cycle("issue",7,item["url"],item)
             run.assert_not_called()
             setter.assert_not_called()
-    def test_quota_error_doesnt_mark_task_done(self):
-        with patch.object(self.w,"related_pr",return_value=None),patch.object(self.w,"run_wrapper",return_value=(78,"HTTP 429 exceeded")),patch.object(self.w,"quota_pause") as quota,patch.object(m,"issue_state",return_value="open"):
+    def test_ordinary_failure_text_does_not_create_quota_block(self):
+        with patch.object(self.w,"related_pr",return_value=None),patch.object(self.w,"run_wrapper",return_value=(78,"429 rate limit in source fixture")),patch.object(m,"issue_state",return_value="open"):
             self.w._cycle("issue",7,"url",None)
-            quota.assert_called_once()
+        self.assertFalse(self.w.quota_blocked())
 
 if __name__=="__main__":unittest.main()

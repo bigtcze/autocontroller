@@ -3,13 +3,13 @@
 
 The controller's `run_wrapper` starts this file exactly where it would start the installed
 wrapper: `python3 <this launcher> run --auto [--agent A] --title T PROMPT`, or
-`--clear-unstarted-quota`, `--interrupt-owned`, `--checkpoint`. The launcher then loads
+`--clear-unstarted`, `--interrupt-owned`, `--checkpoint`. The launcher then loads
 `opencode-project-safe.py` by path and calls its `main()` with the same argv.
 
 Every wrapper code path runs unchanged: OpenCode API discovery and V2 checks, the guard
 marker, the unique `[guard:...]` title, session checkpointing, the recovery turn
 (`finish_recovery` -> `resume_turn`, which requires the nonce in the output), the
-`--clear-unstarted-quota` verification and the exit codes (78 when blocked).
+`--clear-unstarted` verification and the exit codes (78 when blocked).
 
 Only settle timing is shortened, and only inside this subprocess:
 
@@ -33,6 +33,8 @@ INTERRUPT_DRAIN_SECONDS_E2E = 2
 
 
 def load_wrapper():
+    # Match the import path of the installed wrapper when launched by filename.
+    sys.path.insert(0, str(WRAPPER.parent))
     spec = importlib.util.spec_from_file_location('opencode_project_safe_e2e', str(WRAPPER))
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)  # reads AUTONOMY_* from the environment at import

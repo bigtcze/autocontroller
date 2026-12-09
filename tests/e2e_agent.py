@@ -240,7 +240,20 @@ def run_session(argv: list[str]) -> int:
     """Scripted-wrapper mode: the controller started this file where the wrapper would run."""
     marker = Path(os.environ['AUTONOMY_PENDING_MARKER'])
     folder = e2e_dir(str(marker))
-    if argv[:1] == ['--clear-unstarted-quota']:
+    if argv[:1] == ['--observe-pending']:
+        state = {}
+        if marker.exists():
+            try:
+                state = json.loads(marker.read_text(encoding='utf-8'))
+            except (OSError, json.JSONDecodeError):
+                state = {}
+        result = state.get('observe_pending', {
+            'state': 'unstarted' if not state.get('session_id') else 'unresolved',
+            'evidence': [], 'text': '', 'head_before': state.get('head_before'),
+        })
+        print(json.dumps(result, sort_keys=True))
+        return 0
+    if argv[:1] == ['--clear-unstarted']:
         rc = clear_unstarted_quota(marker)
         log_invocation(folder, {'kind': 'clear_unstarted', 'project': os.environ.get('AUTONOMY_PROJECT_NAME'), 'rc': rc})
         return rc

@@ -532,7 +532,7 @@ class WorkerNeitherStartsNorReleases(unittest.TestCase):
             p = patch.object(self.worker, name, return_value=(True if name == 'checkout_neutral' else False))
             p.start()
             self.addCleanup(p.stop)
-        p = patch.object(self.worker, 'quota_until', return_value=0)
+        p = patch.object(self.worker, 'quota_blocked', return_value=False)
         p.start()
         self.addCleanup(p.stop)
 

@@ -46,17 +46,19 @@ class Continuity(unittest.TestCase):
             self.make_worker().notice('github','GitHub unavailable')
             self.assertEqual(w.call_count,1)
 
-    def test_cooldown_short_circuits_github_and_agent(self):
-        self.w.quota_pause()
+    def test_durable_quota_block_short_circuits_github_and_agent(self):
+        self.w.quota.report_failures('project:app', [
+            {'model': ('provider-x', 'model-y', 'default'), 'terminal_id': 'ses-test/msg-test'}])
         with patch.object(m,'renovate_prs') as prs, patch.object(self.w,'run_wrapper') as run, \
              patch.object(self.w.project,'active_items',return_value=[]):
             wait=self.w.one_iteration()
             self.assertGreater(wait,1)
             prs.assert_not_called();run.assert_not_called()
 
-    def test_cooldown_without_release_coordinator_makes_zero_github_calls(self):
-        # Quota cooldown without an active release coordinator must not touch GitHub at all.
-        self.w.quota_pause()
+    def test_quota_block_without_release_coordinator_makes_zero_github_calls(self):
+        # A durable quota block without an active release coordinator must not touch GitHub at all.
+        self.w.quota.report_failures('project:app', [
+            {'model': ('provider-x', 'model-y', 'default'), 'terminal_id': 'ses-test/msg-test'}])
         with patch.object(m,'gh_json') as gh, patch.object(m,'gh_api_pages') as pages, \
              patch.object(m,'renovate_prs') as prs, patch.object(self.w.project,'active_items') as items, \
              patch.object(self.w,'release_step') as step, patch.object(self.w,'run_wrapper') as run:
@@ -65,9 +67,10 @@ class Continuity(unittest.TestCase):
             gh.assert_not_called();pages.assert_not_called();prs.assert_not_called()
             items.assert_not_called();step.assert_not_called();run.assert_not_called()
 
-    def test_cooldown_with_release_enabled_but_no_coordinator_makes_zero_github_calls(self):
+    def test_quota_block_with_release_enabled_but_no_coordinator_makes_zero_github_calls(self):
         self.w.release_cfg={'enabled':True}
-        self.w.quota_pause()
+        self.w.quota.report_failures('project:app', [
+            {'model': ('provider-x', 'model-y', 'default'), 'terminal_id': 'ses-test/msg-test'}])
         with patch.object(m,'gh_json') as gh, patch.object(m,'gh_api_pages') as pages, \
              patch.object(m,'renovate_prs') as prs, patch.object(self.w.project,'active_items') as items, \
              patch.object(self.w,'release_step') as step, patch.object(self.w,'run_wrapper') as run:
@@ -79,7 +82,7 @@ class Continuity(unittest.TestCase):
         checkpoint={'kind':'issue','number':28,'url':'https://github.com/org/app/issues/28'}
         m.json_atomic(self.w.cycle_state,checkpoint)
         with patch.object(self.w,'checkout_neutral',return_value=True), \
-             patch.object(self.w,'quota_until',return_value=0), \
+             patch.object(self.w,'quota_blocked',return_value=False), \
              patch.object(self.w.project,'active_items',return_value=[]), \
              patch.object(m,'renovate_prs') as prs, patch.object(self.w,'_cycle') as cycle:
             self.w.one_iteration()
@@ -95,7 +98,7 @@ class Continuity(unittest.TestCase):
         self.assertFalse(self.w.cycle_state.exists())
         self.assertGreater(self.w.retry_map()['issue:19']['until'],time.time())
         with patch.object(self.w,'checkout_neutral',return_value=True), \
-             patch.object(self.w,'quota_until',return_value=0), \
+             patch.object(self.w,'quota_blocked',return_value=False), \
              patch.object(m,'renovate_prs',return_value=[]), \
              patch.object(self.w.project,'active_items',return_value=[
                   {'number':19,'status':'In Progress','url':url,'item_id':'X'},
@@ -112,44 +115,47 @@ class Continuity(unittest.TestCase):
             self.w._cycle('issue',19,'https://github.com/org/app/issues/19',None)
         self.assertTrue(self.w.cycle_state.exists())
         with patch.object(self.w,'checkout_neutral',return_value=False), \
-             patch.object(self.w,'quota_until',return_value=0), \
+             patch.object(self.w,'quota_blocked',return_value=False), \
              patch.object(self.w.project,'active_items',return_value=[]), \
              patch.object(m,'renovate_prs') as prs, patch.object(self.w,'_cycle') as cycle:
             # The retry is active so there is no new agent call or unrelated PR.
             self.w.one_iteration()
             prs.assert_not_called(); cycle.assert_not_called()
 
-    def test_quota_error_before_session_remembers_original_task_across_restart(self):
+    def test_failed_attempt_with_owned_marker_remembers_original_task_across_restart(self):
         url='https://github.com/org/app/issues/23'
+        observation={'state':'stopped','evidence':[],'text':''}
+        m.json_atomic(self.w.pending,{'status':'running','session_id':'ses_native'})
         with patch.object(self.w,'checkout_neutral',return_value=True), \
-             patch.object(self.w,'run_wrapper',return_value=(78,'429 rate limit exceeded')), \
+             patch.object(self.w,'observe_pending',return_value=observation), \
+             patch.object(self.w,'run_wrapper',return_value=(78,'Agent process failed')), \
              patch.object(m,'issue_state',return_value='open'):
             self.w._cycle('issue',23,url,None)
         self.assertEqual(m.json_read(self.w.cycle_state)['number'],23)
-        self.assertTrue(m.json_read(self.w.cycle_state)['retry_same_task'])
         second=self.make_worker()
-        with patch.object(second,'quota_until',return_value=0), \
-             patch.object(second,'checkout_neutral',return_value=True), \
+        with patch.object(second,'checkout_neutral',return_value=True), \
+             patch.object(second,'observe_pending',return_value=observation), \
              patch.object(second.project,'active_items',return_value=[]), \
              patch.object(second,'_cycle') as cycle, patch.object(m,'renovate_prs') as prs:
             second.one_iteration()
-            cycle.assert_called_once_with('issue',23,url,None)
+            cycle.assert_not_called()
+            with patch.object(m.time,'time',return_value=time.time()+1000):
+                second.one_iteration()
+            cycle.assert_called_once_with('issue',23,url,None,observed=observation)
             prs.assert_not_called()
 
     def test_successful_cli_mentioning_http_429_is_not_ai_quota(self):
-        # OAuth rate-limiting tests and source output legitimately mention 429.
-        # A successful coding cycle must proceed to GitHub CI, not enter an AI
-        # provider cooldown simply because its text contains that status code.
+        # Ordinary CLI text is not private native-turn evidence of a quota failure.
         url='https://github.com/org/app/issues/23'
         pr={'number':99,'state':'open','merged_at':None,'base':{'ref':'main'},'draft':False}
         with patch.object(self.w,'checkout_neutral',return_value=True), \
              patch.object(self.w,'related_pr',return_value=pr), \
              patch.object(self.w,'run_wrapper',return_value=(0,'HTTP 429 Too Many Requests. Rate limit exceeded in OAuth regression test.')), \
-             patch.object(self.w,'quota_pause') as pause:
+             patch.object(self.w,'observe_pending',return_value={'state':'settled','evidence':[], 'text':'HTTP 429 Too Many Requests. Rate limit exceeded in OAuth regression test.'}) as observe:
             self.w._cycle('issue',23,url,None)
         self.assertEqual(m.json_read(self.w.cycle_state)['phase'],'ci')
-        self.assertFalse((self.w.state_home/m.SHARED_QUOTA_FILE).exists())
-        pause.assert_not_called()
+        self.assertFalse(self.w.quota_blocked())
+        observe.assert_not_called()
 
     def test_closed_issue_without_pr_evidence_never_spends_model_tokens(self):
         url='https://github.com/org/app/issues/23'
@@ -183,15 +189,21 @@ class Continuity(unittest.TestCase):
         calls=[]
         def fake_command(argv,**kwargs):
             calls.append(argv)
-            self.w.pending.unlink()
+            if argv[-1]=='--clear-unstarted':
+                self.w.pending.unlink()
             return ''
-        with patch.object(self.w,'quota_until',return_value=0), \
+        with patch.object(self.w,'quota_blocked',return_value=False), \
              patch.object(self.w.project,'active_items',return_value=[]), \
+             patch.object(self.w,'observe_pending',side_effect=[m.ControllerError('API unavailable'),
+                 {'state':'unstarted','evidence':[],'text':''}]), \
              patch.object(m,'command',side_effect=fake_command), \
              patch.object(self.w,'_cycle') as cycle:
             self.w.one_iteration()
+            self.assertTrue(self.w.pending.exists())
+            cycle.assert_not_called()
+            self.w.one_iteration()
         self.assertFalse(self.w.pending.exists())
-        self.assertTrue(calls)
+        self.assertEqual(sum(call[-1]=='--clear-unstarted' for call in calls),1)
         cycle.assert_called_once_with('issue',9,url,None)
 
     def test_unverified_marker_is_never_deleted(self):

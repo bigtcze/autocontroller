@@ -1120,9 +1120,9 @@ class OutageTests(E2EBase):
 
 
 class CheckpointAndQuotaTests(E2EBase):
-    """Scenario 7: checkpoint recovery and shared quota cooldown across projects."""
+    """A pre-session wrapper exit is ordinary failure, not native quota evidence."""
 
-    def test_quota_429_on_one_project_pauses_all_ai_then_recovers(self):
+    def test_prose_429_does_not_pause_other_projects(self):
         self.world.add_project('alpha', R, 1)
         beta = 'example-owner/beta'
         self.world.add_project('beta', beta, 2)
@@ -1131,49 +1131,33 @@ class CheckpointAndQuotaTests(E2EBase):
         self.world.script('alpha', [{'output': 'HTTP 429 quota exceeded', 'rc': 1}])
         self.world.script('beta', [{'output': 'AUTOCONTROLLER_NO_ACTION'}])
         self.drive('alpha', 1)
-        cooldown = json.loads((self.world.state / 'ai-cooldown.json').read_text(encoding='utf-8'))
-        self.assertGreater(cooldown['until'], 0)
-        # While the shared cooldown is active, beta must not start any AI session.
+        self.assertFalse(self.world.worker('alpha').quota_blocked())
         self.drive('beta', 1)
-        self.assertEqual([s['project'] for s in self.sessions()], ['alpha'])
+        self.assertEqual([s['project'] for s in self.sessions()], ['alpha', 'beta'])
 
-        # After the cooldown expires, recovery resumes the same task without a duplicate.
-        cooldown['until'] = 0
-        (self.world.state / 'ai-cooldown.json').write_text(json.dumps(cooldown), encoding='utf-8')
-        self.expire_retries('alpha')
-        self.world.script('alpha', [{'output': 'AUTOCONTROLLER_NO_ACTION'}])
-        self.drive('alpha', 1)
-        self.assertEqual([s['project'] for s in self.sessions()].count('alpha'), 2)
-
-    def test_quota_during_coding_keeps_checkpoint_and_resumes_same_task_once(self):
+    def test_unstarted_coding_recovers_same_task_without_quota_gate(self):
         self.world.add_project('alpha', R, 1)
         issue = self.gh.add_issue(R, title='Feature Q', body='q', project='example-owner/1', status='Backlog')
         marker = self.world.state / 'projects' / 'alpha' / 'cycle.pending'
         self.world.script('alpha', [
             {'output': 'AUTOCONTROLLER_SELECT_ISSUE #%d' % issue},
-            # Quota hit before OpenCode created a session: the marker stays "starting" with no session id.
-            {'output': 'HTTP 429 quota exceeded', 'rc': 1, 'marker': 'starting'},
+            {'output': 'CLI failed before creating a session; HTTP 429 mentioned in log',
+             'rc': 1, 'marker': 'starting'},
         ])
         self.drive('alpha', 2)
-        # The unstarted marker was verified and cleared; the same task stays checkpointed for retry.
-        self.assertFalse(marker.exists(), 'an unstarted quota marker must be cleared, not left pending')
-        clears = [json.loads(line) for line in (self.world.e2e / 'invocations.jsonl').read_text().splitlines()
-                  if '"kind": "clear_unstarted"' in line]
-        self.assertEqual([c['rc'] for c in clears], [0], 'the controller verified the clear with the wrapper')
+        self.assertTrue(marker.exists(), 'the failed dispatch retains its marker until it is verified')
         checkpoint = self.checkpoint()
         self.assertEqual((checkpoint['kind'], checkpoint['number']), ('issue', issue))
-        self.assertTrue(checkpoint.get('retry_same_task'))
-        self.assertGreater(json.loads((self.world.state / 'ai-cooldown.json').read_text())['until'], 0)
+        self.assertFalse(self.world.worker('alpha').quota_blocked())
         first_code = self.sessions('code')[0]
 
-        # Still cooling down: nothing new starts, and the task is not reselected.
-        self.drive('alpha', 2)
+        # During ordinary error backoff, even a verified unstarted marker must not re-admit the task.
+        self.drive('alpha', 1)
         self.assertEqual(len(self.sessions()), 2)
-
-        # Cooldown over: the SAME task resumes exactly once, with an identical prompt.
-        cooldown = json.loads((self.world.state / 'ai-cooldown.json').read_text())
-        cooldown['until'] = 0
-        (self.world.state / 'ai-cooldown.json').write_text(json.dumps(cooldown), encoding='utf-8')
+        self.assertFalse(marker.exists(), 'the wrapper verified that the prior attempt never became a session')
+        clears = [json.loads(line) for line in (self.world.e2e / 'invocations.jsonl').read_text().splitlines()
+                  if '"kind": "clear_unstarted"' in line]
+        self.assertEqual([c['rc'] for c in clears], [0])
         self.expire_retries('alpha')
         self.world.script('alpha', [{'output': 'coding done'}])
         self.drive('alpha', 1)

@@ -18,6 +18,7 @@ from pathlib import Path
 from unittest import mock
 
 import e2e_github as eg
+import ai_quota
 
 # The same controller module object the fake raises from, so ControllerError classes match.
 ctl = eg.ctl
@@ -72,7 +73,6 @@ class CoordinatorHarness(unittest.TestCase):
         self.worker.project.options = {'backlog': 'OPT_7_0', 'in progress': 'OPT_7_1',
                                        'review': 'OPT_7_2', 'done': 'OPT_7_3'}
         # Quota and checkpoints are clean; no task checkpoint unless a test creates one.
-        self.worker.quota_clear = lambda started: None
 
     # --- AI seam ------------------------------------------------------------
     def _fake_ai(self, worker, prompt, title):
@@ -487,6 +487,19 @@ class DecisionCallIsToolless(unittest.TestCase):
     FAKE = '''#!/usr/bin/env python3
 import json, os, subprocess, sys, time
 argv = sys.argv[1:]
+if argv[:2] == ["api", "GET"]:
+    path = argv[2]
+    if path.startswith("/api/session/ses_1/message"):
+        data = [{"id":"msg_idle", "type":"idle", "outcome":"failed",
+                 "error":{"type":"provider.rate-limit"}},
+                {"id":"msg_assistant", "type":"assistant",
+                 "model":{"providerID":"acme", "id":"model-x"}}]
+    elif path == "/api/session/ses_1":
+        data = {"id":"ses_1", "location":{"directory":os.getcwd()}}
+    else:
+        sys.exit(2)
+    sys.stdout.write(json.dumps({"data": data}))
+    sys.exit(0)
 if argv[:2] == ["debug", "agents"]:
     with open(os.environ["FAKE_AGENTS_RECORD"], "w", encoding="utf-8") as fh:
         json.dump({"argv": argv, "cwd": os.getcwd(), "env": dict(os.environ)}, fh)
@@ -506,7 +519,12 @@ if os.environ.get("FAKE_MODE") == "sleep":
     with open(os.environ["FAKE_RECORD"] + ".child", "w", encoding="utf-8") as fh:
         fh.write(str(child.pid))
     time.sleep(600)
-sys.stdout.write("NO_RELEASE\\n")
+if os.environ.get("FAKE_MODE") == "quota":
+    sys.stdout.write(json.dumps({"type":"error", "sessionID":"ses_1",
+                                 "error":{"type":"provider.rate-limit"}}) + "\\n")
+    sys.exit(1)
+sys.stdout.write(json.dumps({"type":"text", "sessionID":"ses_1",
+                            "part":{"type":"text", "text":"NO_RELEASE\\n"}}) + "\\n")
 '''
 
     @staticmethod
@@ -958,7 +976,7 @@ class QuotaCooldownScenario(CoordinatorHarness):
         self.assertEqual(self.coord()['phase'], 'approval')
         ai_before = self.ai_count()
         # Quota exhausted: the shared cooldown is active and no checkpoint is in flight.
-        with mock.patch.object(ctl.ProjectWorker, 'quota_until', lambda self: float('inf')):
+        with mock.patch.object(ctl.ProjectWorker, 'quota_blocked', return_value=True):
             self.worker.one_iteration()
             self.assertIsNotNone(self.coord()['request'], 'the request is posted with zero AI during cooldown')
             number = self.coord()['number']
@@ -977,7 +995,7 @@ class QuotaCooldownScenario(CoordinatorHarness):
         self.green_run(MAIN_A)
         self.merged_pr(title='feat: thing', renovate=False)
         ai_before = self.ai_count()
-        with mock.patch.object(ctl.ProjectWorker, 'quota_until', lambda self: float('inf')):
+        with mock.patch.object(ctl.ProjectWorker, 'quota_blocked', return_value=True):
             self.worker.one_iteration()
         self.assertEqual(self.ai_count(), ai_before, 'a due decision must wait out the quota cooldown')
         self.assertEqual(self.state(), {}, 'nothing is decided or persisted during cooldown')
@@ -2370,7 +2388,7 @@ class StaleRetryScheduling(CoordinatorHarness):
                                    d['projects'][f'{OWNER}/7']['items'].pop(str(number))))
         self.worker.release_cfg = dict(self.worker.release_cfg, enabled=False)
         with mock.patch.object(self.worker, 'ensure_unsafe_group_gone', return_value=True), \
-             mock.patch.object(self.worker, 'quota_until', return_value=0), \
+             mock.patch.object(self.worker, 'quota_blocked', return_value=False), \
              mock.patch.object(self.worker, 'checkout_neutral', return_value=True), \
              mock.patch.object(self.worker, 'bootstrap_gate', return_value=False), \
              mock.patch.object(self.worker, 'migrate_legacy_review', return_value=None):
@@ -2500,7 +2518,6 @@ class DevelopmentFirstScheduling(CoordinatorHarness):
         self.worker.project.status_field_id = 'FLD_7'
         self.worker.project.options = {'backlog': 'OPT_7_0', 'in progress': 'OPT_7_1',
                                        'review': 'OPT_7_2', 'done': 'OPT_7_3'}
-        self.worker.quota_clear = lambda started: None
 
     def _stub_gates(self):
         # Checkout, bootstrap, memory and the selector are not under test. Queued tickets stay queued.
@@ -2561,6 +2578,117 @@ class DevelopmentFirstScheduling(CoordinatorHarness):
         self._restart_worker()
         self._poll(3)
         self.assertEqual(len(self._release_decisions()), 1, 'polls and restart make no further decision call')
+
+
+class DecisionQuotaEvidence(DecisionCallIsToolless):
+    """Release-decision quota path: typed evidence only, fail closed otherwise."""
+
+    def _quota_run(self):
+        with self.assertRaises(ctl.ControllerError) as raised:
+            self._run('quota')
+        return raised.exception
+
+    def _state(self) -> dict:
+        path = self.state / ctl.SHARED_QUOTA_FILE
+        return json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
+
+    def test_typed_quota_evidence_records_model_and_release_source(self):
+        with mock.patch.object(ctl.ProjectWorker, '_decision_native_quota',
+                               return_value=('acme', 'model-x', 'default', 'ses_1/msg_1/provider.rate-limit')):
+            self._quota_run()
+        state = self._state()
+        source = f'release-decision:{self.cfg["name"]}'
+        self.assertIn(source, state.get('sources', {}))
+        self.assertEqual(state['sources'][source]['reports'][0]['model'], ['acme', 'model-x', 'default'])
+        self.assertTrue(self.worker.quota_blocked())
+
+    def test_prose_containing_429_does_not_trip_quota(self):
+        # Prose only, no typed error record: the path must not treat it as quota.
+        self.assertFalse(ctl.ProjectWorker._decision_quota_error(
+            [{'type': 'text', 'part': {'type': 'text', 'text': 'HTTP 429 rate limit'}}]))
+        self.assertFalse(self.worker.quota_blocked())
+
+    def test_non_quota_error_type_does_not_trip_quota(self):
+        records = [{'type': 'error', 'sessionID': 'ses_1', 'error': {'type': 'provider.auth'}}]
+        self.assertIsNone(ctl.ProjectWorker._decision_quota_error(records))
+
+    def test_non_default_session_variant_is_malformed_not_attributed_to_configured_default(self):
+        source = f'release-decision:{self.cfg["name"]}'
+        def api(scratch, path):
+            if path.endswith('/message'):
+                return {'data': [{'id': 'msg_idle', 'type': 'idle', 'outcome': 'failed',
+                                  'error': {'type': 'provider.rate-limit'}}]}
+            return {'data': {'id': 'ses_1', 'location': {'directory': str(scratch)},
+                             'model': {'providerID': 'acme', 'id': 'model-x', 'variant': 'high'}}}
+
+        with mock.patch.object(ctl.ProjectWorker, '_decision_api', side_effect=api):
+            self._quota_run()
+        state = self._state()
+        self.assertEqual(state['sources'][source]['malformed'], ['ses_1'])
+        self.assertNotIn(source, state.get('unresolved', {}))
+
+    def test_ai_text_persists_malformed_variant_and_resolver_cannot_clear_it(self):
+        source = f'release-decision:{self.cfg["name"]}'
+        def api(scratch, path):
+            if path.endswith('/message'):
+                return {'data': [{'id': 'msg_idle', 'type': 'idle', 'outcome': 'failed',
+                                  'error': {'type': 'provider.rate-limit'}}]}
+            return {'data': {'id': 'ses_1', 'location': {'directory': str(scratch)},
+                             'model': {'providerID': 'acme', 'id': 'model-x', 'variant': '   '}}}
+
+        with mock.patch.object(ctl.ProjectWorker, '_decision_api', side_effect=api):
+            self._quota_run()
+        state = self._state()
+        self.assertEqual(state['sources'][source]['malformed'], ['ses_1'])
+        self.assertNotIn(source, state.get('unresolved', {}))
+
+        resolver = ai_quota.QuotaCoordinator(
+            self.state / ctl.SHARED_QUOTA_FILE, threading.Lock(),
+            lambda path: json.loads(path.read_text(encoding='utf-8')),
+            lambda path, value: ctl.json_atomic(path, value),
+            release_model_resolver=lambda: ('acme', 'model-x', 'default'))
+        resolver._resolve_legacy()
+        self.assertTrue(resolver.blocked())
+        self.assertEqual(resolver.models(), [])
+        with ai_quota.paid_admission(self.state / ctl.SHARED_QUOTA_FILE) as admitted:
+            self.assertFalse(admitted)
+
+    def test_non_default_native_variant_is_attributed_to_its_own_triple_not_the_configured_default(self):
+        messages = [{'id': 'msg_idle', 'type': 'idle', 'outcome': 'failed',
+                     'error': {'type': 'provider.rate-limit'}},
+                    {'id': 'msg_assistant', 'type': 'assistant',
+                     'model': {'providerID': 'acme', 'id': 'model-x', 'variant': 'high'}}]
+        scratch = self.tmp / 'scratch'
+        scratch.mkdir()
+        def api(directory, path):
+            if path.endswith('/message'):
+                return {'data': messages}
+            return {'data': {'id': 'ses_1', 'location': {'directory': str(scratch)}}}
+        with mock.patch.object(ctl.ProjectWorker, '_decision_api', side_effect=api):
+            got = ctl.ProjectWorker._decision_native_quota(
+                self.worker, scratch, 'ses_1', 'provider.rate-limit', 'acme/model-x')
+        self.assertIsNotNone(got)
+        provider, model, variant, _terminal = got
+        self.assertEqual((provider, model, variant), ('acme', 'model-x', 'high'))
+
+    def test_session_directory_mismatch_is_unresolved_with_no_model(self):
+        # Native session location differs from the scratch directory: verification returns None.
+        # A well-formed archived turn, so only the directory check can reject it.
+        messages = [{'id': 'msg_idle', 'type': 'idle', 'outcome': 'failed', 'error': {'type': 'provider.rate-limit'}},
+                    {'id': 'msg_assistant', 'type': 'assistant', 'model': {'providerID': 'acme', 'id': 'model-x'}}]
+        def api(scratch, path):
+            if path.endswith('/message'):
+                return {'data': messages}
+            return {'data': {'id': 'ses_1', 'location': {'directory': '/nonexistent/other'}}}
+        with mock.patch.object(ctl.ProjectWorker, '_decision_api', side_effect=api):
+            self.assertIsNone(self.worker._decision_native_quota(
+                self.tmp / 'scratch', 'ses_1', 'provider.rate-limit', None))
+        with mock.patch.object(ctl.ProjectWorker, '_decision_native_quota', return_value=None):
+            self._quota_run()
+        state = self._state()
+        self.assertFalse(state.get('models'), 'no model is inferred on a directory mismatch')
+        self.assertIn(f'release-decision:{self.cfg["name"]}', state.get('unresolved', {}))
+        self.assertTrue(self.worker.quota_blocked())
 
 
 class DecisionAgentMode(unittest.TestCase):

@@ -35,7 +35,7 @@ class AgentBacklogSelection(unittest.TestCase):
         for name in ('ensure_unsafe_group_gone','checkout_neutral'):
             mock=patch.object(w,name,return_value=True)
             mock.start(); self.addCleanup(mock.stop)
-        mock=patch.object(w,'quota_until',return_value=0)
+        mock=patch.object(w,'quota_blocked',return_value=False)
         mock.start();self.addCleanup(mock.stop)
         # Exact lookups answer from the same fake board as active_items (see tests/project_board_lookup.py).
         mock=patch.object(m.GitHubProject,'item',new=project_board_lookup.item_from_active)
@@ -45,7 +45,7 @@ class AgentBacklogSelection(unittest.TestCase):
         w=self.worker
         with patch.object(m,'renovate_prs',return_value=[]), \
              patch.object(w.project,'active_items',return_value=cards), \
-             patch.object(w,'quota_until',return_value=0):
+             patch.object(w,'quota_blocked',return_value=False):
             return w.one_iteration()
 
     def test_orchestrator_can_choose_lower_priority_higher_number(self):
@@ -115,16 +115,19 @@ class AgentBacklogSelection(unittest.TestCase):
             self.run_one([issue(10),issue(11)])  # New issue needs judgment.
         self.assertEqual(run.call_count,2)
 
-    def test_existing_pending_selection_session_recovers_without_new_assignment(self):
+    def test_active_pending_selection_session_is_observed_without_new_assignment(self):
         w=self.worker
         m.json_atomic(w.cycle_state,{'kind':'selection','number':0,'phase':'selection',
                                     'url':'https://github.com/org/repo'})
         m.json_atomic(w.pending,{'status':'resuming','session_id':'ses-demo'})
         with patch.object(w,'select_next_issue') as select,patch.object(m,'renovate_prs') as prs, \
+             patch.object(w,'observe_pending',return_value={'state':'active','evidence':[],'text':''}), \
              patch.object(w.project,'active_items',return_value=[issue(77)]):
-            w.one_iteration()
-        self.assertEqual(select.call_args.kwargs['checkpoint']['kind'],'selection')
+            self.assertEqual(w.one_iteration(),m.QUOTA_POLL_SECONDS)
+        select.assert_not_called()
         prs.assert_not_called()
+        self.assertTrue(w.pending.exists())
+        self.assertEqual(m.json_read(w.cycle_state)['kind'],'selection')
 
     def test_selector_failure_cooldown_and_checkpoint_survive_restart(self):
         w=self.worker
@@ -210,7 +213,7 @@ class OutsiderCommentWake(unittest.TestCase):
         w=self.worker
         for name in ('ensure_unsafe_group_gone','checkout_neutral'):
             p=patch.object(w,name,return_value=True);p.start();self.addCleanup(p.stop)
-        p=patch.object(w,'quota_until',return_value=0);p.start();self.addCleanup(p.stop)
+        p=patch.object(w,'quota_blocked',return_value=False);p.start();self.addCleanup(p.stop)
         p=patch.object(m,'renovate_prs',return_value=[]);p.start();self.addCleanup(p.stop)
 
     def board(self,body='a'*64,status='Backlog'):

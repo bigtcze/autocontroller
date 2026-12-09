@@ -59,6 +59,11 @@ class ActiveSessionBase(RealWrapperBase):
                 out.append(session)
         return out
 
+    def finish_explore_execution(self):
+        from e2e_opencode import _execution
+
+        _execution(self.world.e2e, self.world_child_id('explore'), 'succeeded')
+
     def world_child_id(self, title: str) -> str:
         """The id of the one fake session with this title (descendant titles are unique per test)."""
         matches = [s['id'] for s in self.world.opencode_sessions().values() if s.get('title') == title]
@@ -89,11 +94,13 @@ class ActiveSessionBase(RealWrapperBase):
                     if p['state'] == 'open' and p['head']['sha'] == SHA_ISSUE)
 
     # ----- the REAL wrapper, invoked directly (refusals, --checkpoint, --interrupt-owned) ----
-    def direct(self, *argv: str, timeout: int = 60) -> tuple[int, str]:
+    def direct(self, *argv: str, timeout: int = 60, quota: bool = False) -> tuple[int, str]:
         env = {'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'HOME': str(self.tmp),
                'AUTONOMY_PROJECT_ROOT': self.checkout, 'AUTONOMY_PROJECT_NAME': 'alpha',
                'AUTONOMY_PENDING_MARKER': str(self.pending_marker()),
                'AUTONOMY_OPENCODE': str(self.world.opencode), 'AUTONOMY_PHASE': 'code'}
+        if quota:
+            env['AUTONOMY_QUOTA_STATE'] = str(self.world.state / 'ai-cooldown.json')
         proc = subprocess.run([sys.executable, str(ew.REAL_WRAPPER), *argv], cwd=self.checkout, env=env,
                               capture_output=True, text=True, timeout=timeout, check=False)
         return proc.returncode, proc.stdout + proc.stderr
@@ -215,10 +222,13 @@ class InterruptionRestartTests(ActiveSessionBase):
         self.world.set_active_polls(root, 2)
         self.world.set_active_polls(self.world_child_id('explore'), 3)
 
-        # A restarted worker adopts the SAME active root, waits for the subagent, resumes it once.
+        # A restarted worker only observes the existing native execution until the subagent drains.
         self.expire_retries('alpha')
         self.drive('alpha', 1)
-        self.assertIn('Adopted interrupted active cycle: root ' + root, self.wrapper_log_text())
+        self.assertFalse([r for r in self.log_rows() if r.get('kind') == 'resume' and r['session_id'] == root])
+        self.finish_explore_execution()
+        self.drive('alpha', 3)
+        self.assertIn('Resuming interrupted root session: ' + root, self.wrapper_log_text())
         self.assertEqual(len(self.roots('alpha issue #')), 1, 'no duplicate root')
         self.assertEqual(len(self.sessions('code')), 1, 'no second coding session')
         resumes = [i for i, r in enumerate(self.log_rows()) if r.get('kind') == 'resume' and r['session_id'] == root]
@@ -252,6 +262,128 @@ class InterruptionRestartTests(ActiveSessionBase):
 
 
 class ApiOutageTests(ActiveSessionBase):
+    def test_unallocated_marker_retries_exact_id_after_rejected_create(self):
+        import secrets
+        sid = 'ses_' + secrets.token_hex(16)
+        title = 'alpha code #1 [guard:alloc-1]'
+        self.seed_marker(sid, title=title, status='starting')
+        marker = self.marker_doc()
+        marker.update(session_allocated=False, requested_title='alpha code #1')
+        self.pending_marker().write_text(json.dumps(marker), encoding='utf-8')
+        self.world.set_fault(path='/api/session', fail=1)
+        rc, out = self.direct('run', '--auto', '--title', 'x', 'PROMPT', quota=True)
+        self.assertEqual(rc, WRAPPER_RC_BLOCKED, out)
+        self.assertTrue(self.pending_marker().exists(), 'failed POST never clears allocation marker')
+        self.assertFalse(self.world.opencode_sessions())
+        self.world.set_fault()
+        self.world.script('alpha', [{'output': 'fresh allocation retry'}])
+        rc, out = self.direct('run', '--auto', '--title', 'x', 'PROMPT', quota=True)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(len(self.world.opencode_sessions()), 1)
+        self.assertEqual(next(iter(self.world.opencode_sessions())), sid)
+        self.assertEqual(len([row for row in self.log_rows() if row.get('kind') == 'session']), 1)
+
+    def test_unallocated_marker_adopts_committed_exact_allocation_after_lost_post_response(self):
+        import secrets
+        sid = 'ses_' + secrets.token_hex(16)
+        title = 'alpha code #1 [guard:alloc-2]'
+        self.world.script('alpha', [{'output': 'resumed allocation'}])
+        self.world.opencode_store(lambda doc: doc.setdefault('faults', {}).__setitem__('post_commit_response', True))
+        rc, out = self.direct('run', '--auto', '--title', 'x', 'PROMPT', quota=True)
+        self.assertEqual(rc, WRAPPER_RC_BLOCKED, out)
+        marker = self.marker_doc()
+        sid = marker['session_id']
+        title = marker['title']
+        self.assertFalse(marker['session_allocated'])
+        self.assertEqual(len(self.world.opencode_sessions()), 1, 'POST committed despite lost response')
+        self.world.opencode_store(lambda doc: doc.get('faults', {}).pop('post_commit_response', None))
+        rc, out = self.direct('run', '--auto', '--title', 'x', 'PROMPT', quota=True)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(len(self.world.opencode_sessions()), 1)
+        session = self.world.opencode_sessions()[sid]
+        self.assertEqual(session['title'], title)
+        self.assertEqual(session['metadata']['autocontroller'], {'project': 'alpha', 'root': True})
+        self.assertFalse(self.pending_marker().exists(), 'successful same-ID task completion releases the marker')
+
+    def test_unrelated_or_ambiguous_404_never_clears_preallocation_marker(self):
+        import secrets
+        for response in ({'message': 'HTTP 404 unrelated'},
+                         {'_tag': 'SessionNotFoundError', 'sessionID': 'ses_other'}):
+            with self.subTest(response=response):
+                sid = 'ses_' + secrets.token_hex(16)
+                title = 'alpha code #1 [guard:404]'
+                self.seed_marker(sid, title=title, status='starting')
+                marker = self.marker_doc()
+                marker.update(session_allocated=False, requested_title='alpha code #1')
+                self.pending_marker().write_text(json.dumps(marker), encoding='utf-8')
+                self.world.opencode_store(lambda doc, r=response: doc.setdefault('faults', {}).__setitem__('not_found_response', r))
+                rc, out = self.direct('run', '--auto', '--title', 'x', 'PROMPT', quota=True)
+                self.assertEqual(rc, WRAPPER_RC_BLOCKED, out)
+                self.assertTrue(self.pending_marker().exists())
+                self.assertFalse(self.world.opencode_sessions())
+                self.world.opencode_store(lambda doc: doc.get('faults', {}).pop('not_found_response', None))
+
+    def test_closed_code_mode_child_shutdown_is_stopped_only_with_positive_self_marker(self):
+        import e2e_opencode as op
+        root, child = 'ses_closed_root', 'ses_closed_child'
+        self.seed_marker(root, status='running')
+        self.seed_root(root)
+        self.seed_child(child, root)
+        op._execution(self.world.e2e, root, 'started')
+        op._execution(self.world.e2e, root, 'interrupted', reason='user')
+        op._execution(self.world.e2e, child, 'started')
+        op._execution(self.world.e2e, child, 'interrupted', reason='shutdown')
+        def evidence(doc):
+            doc['sessions'][child]['metadata'] = {'codemodeAgent': {
+                'childID': child, 'structured': False, 'closed': True}}
+        self.world.opencode_store(evidence)
+        rc, out = self.direct('--observe-pending', quota=True)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(json.loads(out)['state'], 'stopped')
+        self.assertTrue(self.pending_marker().exists(), 'closure never treats child closure as root success')
+
+    def test_closed_child_still_requires_inactive_empty_unfinished_subtree(self):
+        import e2e_opencode as op
+        for case in ('unmarked', 'malformed', 'active', 'inbox', 'job', 'foreign'):
+            with self.subTest(case=case):
+                root, child = 'ses_tree_root', 'ses_tree_child'
+                self.seed_marker(root, status='running')
+                self.seed_root(root)
+                self.seed_child(child, root, active_polls=-1 if case == 'active' else 0)
+                op._execution(self.world.e2e, root, 'started')
+                op._execution(self.world.e2e, root, 'interrupted', reason='user')
+                op._execution(self.world.e2e, child, 'started')
+                op._execution(self.world.e2e, child, 'interrupted', reason='shutdown')
+                def evidence(doc, case=case, child=child):
+                    if case not in {'unmarked', 'malformed'}:
+                        doc['sessions'][child]['metadata'] = {'codemodeAgent': {
+                            'childID': child, 'structured': False, 'closed': True}}
+                    elif case == 'malformed':
+                        doc['sessions'][child]['metadata'] = {'codemodeAgent': {
+                            'childID': 'ses_someone_else', 'structured': False, 'closed': True}}
+                    if case == 'inbox': doc.setdefault('inbox', {})[child] = [{'id': 'pending'}]
+                    if case == 'job': doc.setdefault('jobs', {})[child] = [{'id': 'unfinished'}]
+                self.world.opencode_store(evidence)
+                if case == 'foreign':
+                    self.world.seed_opencode_session('ses_foreign', title='foreign', directory=self.checkout,
+                                                     active_polls=-1)
+                rc, out = self.direct('--observe-pending', quota=True)
+                self.assertEqual(rc, 2 if case == 'foreign' else 0, out)
+                if case == 'foreign':
+                    self.assertIn('Foreign active project session', out)
+                    self.assertTrue(self.pending_marker().exists())
+                elif case in {'unmarked', 'malformed'}:
+                    self.assertEqual(json.loads(out)['state'], 'active')
+                elif case == 'active':
+                    self.assertEqual(json.loads(out)['state'], 'active')
+                else:
+                    self.assertEqual(json.loads(out)['state'], 'unresolved')
+                self.assertTrue(self.pending_marker().exists())
+                self.world.opencode_store(lambda doc, child=child: (doc.get('inbox', {}).pop(child, None),
+                                                       doc.get('jobs', {}).pop(child, None)))
+                if case == 'foreign':
+                    self.world.opencode_store(lambda doc: doc['sessions'].pop('ses_foreign', None))
+
     def test_api_down_during_settle_exits_78_keeps_the_marker_then_the_same_root_resumes(self):
         self.seed_marker('ses_outage_root', status='running')
         self.seed_root('ses_outage_root', active_polls=1)
@@ -362,20 +494,31 @@ class FreshRootAfterRecoveryTimeoutTests(ActiveSessionBase):
         ])
 
     def time_out_initial_and_recovery_runs(self) -> str:
-        """Initial coding run times out (plain retry, no flag), then the recovery run times out too.
-
-        The caller has already run the selection turn (the checkpoint exists)."""
+        """A timeout only requests retirement once a recovery turn was actually admitted."""
         self.world.cycle_timeout_seconds = 4
-        self.drive('alpha', 1)  # initial coding run killed by the cycle timeout
+        self.drive('alpha', 1)
         root = self.marker_doc()['session_id']
         self.assertFalse(self.fresh_flag().exists(), 'an initial-run timeout is a plain retry')
         self.expire_retries('alpha')
-        self.drive('alpha', 1)  # recovery run of the same root is killed too
-        self.assertTrue(self.fresh_flag().exists(), 'a recovery-run timeout requests a fresh root')
+        self.drive('alpha', 1)
+        self.assertFalse(self.fresh_flag().exists(), 'restored active work is observed, not retried')
+        self.assertFalse(any(row.get('kind') == 'resume' and row['session_id'] == root for row in self.log_rows()))
+        self.world.set_active_polls(root, 0)
+        self.world.set_active_polls(self.world_child_id('explore'), 0)
+        self.finish_explore_execution()
+        self.world.script_resume('alpha', 'code', [{'root_active_polls': -1}])
+        self.drive('alpha', 1)
+        self.assertTrue(self.fresh_flag().exists(), 'an admitted recovery timeout requests a fresh root')
         self.assertEqual(self.marker_doc()['session_id'], root)
-        self.assertEqual(self.world.opencode_sessions()[root]['active_polls'], -1, 'the old root is still active')
+        self.assertEqual(self.world.opencode_sessions()[root]['active_polls'], -1)
         self.expire_retries('alpha')
         return root
+
+    def terminal_recovery(self, root):
+        import e2e_opencode as op
+
+        self.world.set_active_polls(root, 0)
+        op._execution(self.world.e2e, root, 'interrupted', reason='user')
 
     def test_recovery_timeout_retires_the_old_root_then_starts_a_fresh_root_for_the_same_task(self):
         issue = self.add_backlog('Feature E')
@@ -393,8 +536,11 @@ class FreshRootAfterRecoveryTimeoutTests(ActiveSessionBase):
         self.assertTrue(e2e_git(['status', '--porcelain'], cwd=self.checkout).strip(), 'checkout is dirty')
 
         old_root = self.time_out_initial_and_recovery_runs()
+        self.terminal_recovery(old_root)
         self.world.cycle_timeout_seconds = 60
-        self.drive('alpha', 1)  # retire the old root, then start a fresh root
+        with self.assertLogs('autonomous-dev', level='INFO') as logs:
+            self.drive('alpha', 1)  # retire the positively stopped root, then start a fresh root
+        self.assertIn('timed-out project recovery marker retired before fresh admission', '\n'.join(logs.output))
 
         # The dirty checkout, its branch and the checkpoint survive the retire and the fresh root.
         self.assertEqual(tracked.read_text(encoding='utf-8'), dirty_text, 'uncommitted content survives')
@@ -408,16 +554,16 @@ class FreshRootAfterRecoveryTimeoutTests(ActiveSessionBase):
         self.assertEqual(checkpoint_after['phase'], 'ci')
 
         rows = self.log_rows()
-        interrupts = [i for i, r in enumerate(rows) if r.get('kind') == 'interrupt' and r.get('session_id') == old_root]
-        self.assertTrue(interrupts, 'the old root was interrupted')
+        interrupts = [r for r in rows if r.get('kind') == 'interrupt']
+        self.assertFalse(interrupts, 'a positively stopped root needs no controller interruption')
         code = self.sessions('code')
         self.assertEqual(len(code), 2, 'exactly one fresh coding root after the initial and the recovery run')
         fresh = code[1]
         self.assertIn('#%d' % issue, fresh['prompt'], 'the fresh root carries the same task')
         self.assertNotEqual(fresh['session_id'], old_root)
-        self.assertLess(interrupts[-1], [i for i, r in enumerate(rows)
-                                         if r.get('kind') == 'session' and r['session_id'] == fresh['session_id']][0],
-                        'the old root is retired before the fresh root starts')
+        fresh_index = next(i for i, row in enumerate(rows) if row.get('kind') == 'session'
+                           and row['session_id'] == fresh['session_id'])
+        self.assertNotIn(old_root, rows[fresh_index - 1].get('ids', []), 'old root is inactive before fresh admission')
         self.assertIn(old_root, self.world.opencode_sessions(), 'the old session is kept, never deleted')
         self.assertFalse(self.fresh_flag().exists(), 'the flag is consumed by the retire step')
         self.assertEqual(self.checkpoint()['number'], issue)
@@ -426,27 +572,22 @@ class FreshRootAfterRecoveryTimeoutTests(ActiveSessionBase):
         issue = self.add_backlog('Feature F')
         self.script_task(issue)
 
-        self.world.cycle_timeout_seconds = 4
         self.drive('alpha', 1)  # selection
-        self.drive('alpha', 1)  # initial coding run killed
-        root = self.marker_doc()['session_id']
-        self.world.opencode_store(lambda doc: doc['sessions'][root].__setitem__('ignore_interrupts', True))
-        self.expire_retries('alpha')
-        self.drive('alpha', 1)  # recovery run killed: flag set
-        self.assertTrue(self.fresh_flag().exists())
-        self.expire_retries('alpha')
-
+        root = self.time_out_initial_and_recovery_runs()
         self.world.cycle_timeout_seconds = 60
-        self.drive('alpha', 1)  # retire fails: the root ignores interrupts
+        self.drive('alpha', 1)  # observation defers retirement while the root is active
         self.assertTrue(self.fresh_flag().exists(), 'flag kept while the old root is not verified inactive')
         self.assertEqual(self.marker_doc()['session_id'], root, 'marker kept')
         self.assertEqual(len(self.sessions('code')), 1, 'no fresh root while the old root is active')
         self.assertEqual(self.world.opencode_sessions()[root]['active_polls'], -1)
-        retry = json.loads(self.world.worker('alpha').retries_file.read_text(encoding='utf-8'))
-        self.assertIn('OpenCode exit 75', retry[f'issue:{issue}']['reason'])
+        self.assertFalse(any(row.get('kind') == 'interrupt' for row in self.log_rows()))
 
-        # The old root becomes drainable: the next attempt retires it and starts the fresh root.
-        self.world.opencode_store(lambda doc: doc['sessions'][root].pop('ignore_interrupts', None))
+        # An empty active snapshot still cannot prove the previously started recovery turn stopped.
+        self.world.set_active_polls(root, 0)
+        self.drive('alpha', 1)
+        self.assertTrue(self.fresh_flag().exists())
+        self.assertEqual(len(self.sessions('code')), 1)
+        self.terminal_recovery(root)
         self.expire_retries('alpha')
         self.drive('alpha', 1)
         self.assertEqual(len(self.sessions('code')), 2, 'the fresh root starts once the old root drained')
