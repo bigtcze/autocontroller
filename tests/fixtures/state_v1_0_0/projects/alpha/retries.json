@@ -1,0 +1,36 @@
+{
+  "issue:42": {
+    "failures": 1,
+    "until": 1798003600.0,
+    "reason": "CI repair in progress",
+    "parked": {
+      "kind": "issue",
+      "number": 42,
+      "url": "https://github.com/example-owner/alpha/issues/42",
+      "phase": "code",
+      "started": 1797990000.0,
+      "ready_sha": "3f2a9c1d0e4b5a6f7c8d9e0f1a2b3c4d5e6f7a8b",
+      "retry_same_task": true
+    }
+  },
+  "issue:17": {
+    "failures": 2,
+    "until": 1798007200.0,
+    "reason": "blocked: waiting for an API key",
+    "blocked": {"signature": null, "reason": "waiting for an API key", "checked_at": 1797990000.0},
+    "parked": {
+      "kind": "issue",
+      "number": 17,
+      "url": "https://github.com/example-owner/alpha/issues/17",
+      "phase": "code",
+      "started": 1797980000.0,
+      "review_feedback": "earlier attempt"
+    }
+  },
+  "renovate:9": {
+    "failures": 1,
+    "until": 1798010000.0,
+    "reason": "blocked: upstream release pending",
+    "blocked": {"signature": null, "reason": "upstream release pending", "checked_at": 1797995000.0}
+  }
+}

@@ -1,0 +1,35 @@
+{
+  "legacy_blocked": false,
+  "models": {
+    "[\"example-provider\",\"example-model\",\"default\"]": {
+      "cleared": 0,
+      "generation": 1,
+      "pending_sources": [
+        "project:alpha"
+      ]
+    }
+  },
+  "probe": null,
+  "schema": 1,
+  "sources": {
+    "project:alpha": {
+      "attempt": "att-1",
+      "identities": {
+        "id-1": [
+          "example-provider",
+          "example-model",
+          "default"
+        ],
+        "id-3": null
+      },
+      "malformed": [
+        "id-2"
+      ]
+    }
+  },
+  "unresolved": {
+    "project:alpha": [
+      "id-3"
+    ]
+  }
+}

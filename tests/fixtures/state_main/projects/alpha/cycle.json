@@ -1,0 +1,9 @@
+{
+  "kind": "issue",
+  "number": 42,
+  "url": "https://github.com/example-owner/alpha/issues/42",
+  "phase": "code",
+  "pr_number": 108,
+  "retry_same_task": true,
+  "started": 1797999000.0
+}

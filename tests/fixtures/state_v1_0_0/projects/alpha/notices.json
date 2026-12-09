@@ -1,0 +1,6 @@
+{
+  "retry:issue:42": {
+    "message": "issue:42 is incomplete; will retry automatically with exponential backoff (CI repair in progress)",
+    "at": 1797999000.0
+  }
+}

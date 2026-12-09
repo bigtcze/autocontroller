@@ -1,0 +1,11 @@
+{
+  "token": "7c1e9d0a4f2b8e6d3a5c7f9b1e4d6a8c0f2e4d6b8a0c2e4f",
+  "repo": "example-owner/alpha",
+  "kind": "issue",
+  "number": 42,
+  "used": 120,
+  "queries": ["retry backoff"],
+  "returned": [],
+  "records": 0,
+  "feedback": 0
+}

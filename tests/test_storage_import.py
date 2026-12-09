@@ -1,0 +1,498 @@
+"""Import of v1.0.0 JSON state into the SQLite store (issue #95). Offline; temporary directories only."""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import storage  # noqa: E402
+
+REPO = "example-owner/demo"
+CHECKOUT = "/home/example/demo"
+
+
+def _write(path: Path, data) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(data if isinstance(data, str) else json.dumps(data), encoding="utf-8")
+
+
+class ImportSmokeTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.state = Path(tmp.name) / "state"
+        self.pdir = self.state / "projects" / "demo"
+        self.config = {"projects": [{"name": "demo", "repo": REPO, "directory": CHECKOUT,
+                                    "project_owner": "example-owner", "project_number": 1, "enabled": True}]}
+        self.db = Path(tmp.name) / storage.DB_NAME
+        storage.create_database(self.db, origin="v1-json", now=1.0)
+        self.store = storage.Store(self.db)
+        self.addCleanup(self.store.close)
+
+    def run_import(self) -> dict:
+        with self.store.write() as tx:
+            return storage.import_projects(self.state, self.config, tx)
+
+    def test_checkpoint_parked_record_and_marker_are_imported(self):
+        checkpoint = {"kind": "issue", "number": 7, "url": "https://github.com/example-owner/demo/issues/7",
+                      "phase": "code", "started": 1.0, "legacy_restored": False}
+        _write(self.pdir / "cycle.json", checkpoint)
+        _write(self.pdir / "cycle.pending", {"status": "running", "pid": 4, "session_id": "ses_1",
+                                             "started": 2.0})
+        # A parked copy for issue 9 while issue 7 is the current checkpoint: restored later, not dropped.
+        parked = {"kind": "issue", "number": 9, "url": "https://github.com/example-owner/demo/issues/9",
+                  "phase": "code", "started": 3.0, "ready_sha": "abc"}
+        _write(self.pdir / "retries.json", {"issue:9": {"failures": 1, "until": 5.0, "reason": "blocked: x",
+                                                        "blocked": {"reason": "x"}, "parked": parked}})
+        summary = self.run_import()
+        self.assertEqual(summary["projects"], 1)
+        self.assertEqual(self.store.load_checkpoint("demo")["number"], 7)
+        self.assertEqual(self.store.load_execution("demo")["status"], "running")
+        self.assertEqual(self.store.load_execution("demo")["purpose"], "task")
+        self.assertEqual(self.store.load_retries("demo")["issue:9"]["until"], 0)
+
+    def test_malformed_authoritative_cycle_refuses_with_path(self):
+        _write(self.pdir / "cycle.json", "{not json")
+        with self.assertRaises(storage.ImportRefused) as ctx:
+            self.run_import()
+        self.assertIn("cycle.json", ctx.exception.path)
+
+    def issue_checkpoint(self, number: int = 7) -> dict:
+        return {"kind": "issue", "number": number, "url": f"https://github.com/{REPO}/issues/{number}",
+                "phase": "code", "started": 1.0}
+
+    def test_maintenance_in_release_verify_becomes_a_hold(self):
+        _write(self.pdir / "cycle.json", {"kind": "maintenance", "number": 5, "url": "u", "phase": "release-verify",
+                                          "started": 1.0})
+        self.run_import()
+        loaded = self.store.load_checkpoint("demo")
+        self.assertEqual(loaded["legacy_hold_reason"], "release-verify")
+        self.assertEqual(loaded["phase"], "code")
+
+    def test_orphan_rows_exist_but_are_not_loadable_by_name(self):
+        orphan = self.state / "projects" / "gamma"
+        _write(orphan / "cycle.json", {"kind": "issue", "number": 3, "url": "u", "phase": "code", "started": 1.0})
+        _write(orphan / "cycle.pending", {"status": "running", "started": 2.0, "title": "gamma issue 3"})
+        _write(orphan / "retries.json", {"issue:4": {"failures": 1, "until": 0, "reason": "x"}})
+        summary = self.run_import()
+        self.assertEqual(summary["orphans"], 1)
+        self.assertEqual(self.store.load_checkpoint("gamma"), {})
+        self.assertEqual(self.store.load_retries("gamma"), {})
+        self.assertIsNone(self.store.load_execution("gamma"))
+        rows = self.store.read().execute(
+            "SELECT COUNT(*) FROM tasks t JOIN projects p ON p.id = t.project_id WHERE p.name = 'gamma'").fetchone()[0]
+        self.assertEqual(rows, 1)
+        self.assertEqual(self.store.read().execute(
+            "SELECT COUNT(*) FROM tasks t JOIN projects p ON p.id = t.project_id "
+            "WHERE p.name = 'gamma' AND t.owned = 1").fetchone()[0], 0)
+
+    def test_release_verify_hold_loads_and_survives_save(self):
+        _write(self.pdir / "cycle.json", {"kind": "issue", "number": 3, "url": "u", "phase": "release-verify",
+                                          "started": 1.0})
+        self.run_import()
+        loaded = self.store.load_checkpoint("demo")
+        self.assertEqual(loaded["legacy_hold_reason"], "release-verify")
+        self.assertEqual(loaded["phase"], "code")
+        with self.store.write() as tx:
+            tx.save_checkpoint("demo", {k: v for k, v in loaded.items() if k != "revision"},
+                               expected_revision=loaded["revision"])
+        self.assertEqual(self.store.load_checkpoint("demo")["legacy_hold_reason"], "release-verify")
+
+    def test_recovery_budget_flag_is_attached_to_the_matching_task(self):
+        _write(self.pdir / "cycle.json", self.issue_checkpoint(7))
+        _write(self.pdir / "recovery.json", {"task": "issue:7", "phase": "code",
+                                             "evidence": {"head": "a1", "status": "s1"}, "count": 2})
+        (self.pdir / "fresh-root-due").write_text(storage.RECOVERY_BUDGET_TEXT, encoding="utf-8")
+        self.run_import()
+        recovery = self.store.load_recovery("demo")
+        self.assertEqual(recovery["count"], 2)
+        self.assertEqual(recovery["fresh_root_due"], "budget")
+
+    def test_orphan_recovery_is_dropped_with_a_note(self):
+        _write(self.pdir / "cycle.json", self.issue_checkpoint(7))
+        _write(self.pdir / "recovery.json", {"task": "issue:99", "phase": "code",
+                                             "evidence": None, "count": 1})
+        summary = self.run_import()
+        self.assertIsNone(self.store.load_recovery("demo"))
+        self.assertTrue(any("issue:99" in note for note in summary["notes"]))
+
+    def test_feature_coordinator_in_approval_round_trips(self):
+        created = "2026-12-01T10:00:00Z"
+        coord = {"type": "FEATURE", "phase": "approval", "number": 12, "nonce": "n1", "request_nonce": "rn",
+                 "baseline": "v1.0.0", "candidate": "c0ffee", "tag": "v1.1.0", "notes": None,
+                 "notes_reconciled": None,
+                 "qualification": {"sha": "c0ffee", "run_id": 9, "dispatched_at": 5.0},
+                 "request": {"id": 3, "created_at": created, "tag": "v1.1.0", "sha": "c0ffee"},
+                 "version_scope": [10, 11]}
+        _write(self.pdir / "release.json", {"coordinator": coord, "decision": None})
+        self.run_import()
+        release = self.store.load_release("demo")
+        self.assertEqual((release["type"], release["phase"], release["number"]), ("FEATURE", "approval", 12))
+        self.assertEqual(release["request"], {"id": 3, "created_at": created, "tag": "v1.1.0", "sha": "c0ffee"})
+        self.assertEqual(release["tag"], "v1.1.0")
+
+    def test_malformed_release_json_refuses(self):
+        _write(self.pdir / "release.json", {"coordinator": {"type": "BOGUS", "phase": "approval", "nonce": "n"}})
+        with self.assertRaises(storage.ImportRefused) as ctx:
+            self.run_import()
+        self.assertIn("release.json", ctx.exception.path)
+
+    def test_runtime_flags_and_grant_token_are_kept(self):
+        _write(self.pdir / "cycle.json", self.issue_checkpoint(7))
+        (self.pdir / "memory-interrupt-pending").touch()
+        (self.pdir / "legacy-workflow-issues-reconciled").write_text('{"reconciled": true}', encoding="utf-8")
+        _write(self.pdir / "memory-grant.json", {"token": "tok-verbatim", "repo": REPO, "kind": "issue",
+                                                 "number": 7, "used": 3, "queries": ["q"], "returned": [],
+                                                 "records": 0, "feedback": 0})
+        self.run_import()
+        runtime = self.store.load_runtime("demo")
+        self.assertEqual((runtime["memory_interrupt_pending"], runtime["legacy_workflow_reconciled"]), (1, 1))
+        grant = self.store.load_memory_grant("demo")
+        self.assertEqual(grant["token"], "tok-verbatim")
+        self.assertEqual(grant["used"], 3)
+
+    def test_legacy_restored_flag_round_trips_through_save_and_load(self):
+        restored = {**self.issue_checkpoint(9), "legacy_restored": True, "review_feedback": "obstacle"}
+        with self.store.write() as tx:
+            tx.upsert_project({"name": "demo", "repo": REPO, "checkout": CHECKOUT})
+            tx.save_checkpoint("demo", restored)
+        loaded = self.store.load_checkpoint("demo")
+        self.assertIs(loaded["legacy_restored"], True)
+        self.assertEqual(loaded["review_feedback"], "obstacle")
+
+    def test_malformed_notices_are_dropped_and_import_succeeds(self):
+        _write(self.pdir / "cycle.json", self.issue_checkpoint(7))
+        _write(self.pdir / "notices.json", "[not an object")
+        summary = self.run_import()
+        self.assertEqual(self.store.load_notices("demo"), {})
+        self.assertTrue(any("notices.json" in note for note in summary["notes"]))
+        self.assertEqual(self.store.load_checkpoint("demo")["number"], 7)
+
+
+class GlobalsAndActivationTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.state = Path(tmp.name) / "state"
+        self.state.mkdir()
+        self.config = {"projects": []}
+
+    def test_legacy_quota_reason_is_dropped_with_a_note(self):
+        _write(self.state / "ai-cooldown.json", {"until": 5.0, "failures": 1, "recorded_at": 1.0,
+                                                 "reason": "OpenCode/API quota error"})
+        summary = storage.dry_run_import(self.state, self.config)
+        self.assertEqual(summary["quota"], "legacy")
+        self.assertTrue(any("reason" in note for note in summary["notes"]))
+
+    def test_quota_built_by_quota_coordinator_round_trips(self):
+        import threading
+        from ai_quota import QuotaCoordinator
+
+        def read(path, default):
+            try:
+                return json.loads(Path(path).read_text(encoding="utf-8"))
+            except Exception:
+                return default
+
+        def write(path, value):
+            Path(path).write_text(json.dumps(value, sort_keys=True), encoding="utf-8")
+
+        source = Path(tempfile.mkdtemp()) / "ai-cooldown.json"
+        self.addCleanup(lambda: source.unlink(missing_ok=True))
+        coordinator = QuotaCoordinator(source, threading.Lock(), read, write)
+        coordinator.report_project_observation(
+            "project:alpha", "att-1",
+            [{"model": ["example-provider", "example-model", "default"], "terminal_id": "id-1"}],
+            ["id-3"], malformed=["id-2"])
+        raw = read(source, {})
+        self.assertEqual(raw["sources"]["project:alpha"]["malformed"], ["id-2"])
+        self.assertNotIn("id-2", raw["sources"]["project:alpha"]["identities"])  # malformed-only identity
+        state = self.state
+        state.mkdir(exist_ok=True)
+        (state / "ai-cooldown.json").write_text(json.dumps(raw), encoding="utf-8")
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / storage.DB_NAME
+            storage.create_database(db, origin="v1-json", now=1.0)
+            store = storage.Store(db)
+            self.addCleanup(store.close)
+            with store.write() as tx:
+                storage.import_globals(state, tx, {"notes": []})
+            loaded = store.load_quota()
+        self.assertEqual(loaded["sources"], raw["sources"])
+        self.assertEqual(loaded["unresolved"], raw["unresolved"])
+        self.assertEqual(loaded["models"], raw["models"])
+
+    def test_legacy_quota_shape_imports(self):
+        _write(self.state / "ai-cooldown.json", {"until": 5.0, "failures": 1, "recorded_at": 1.0})
+        summary = storage.dry_run_import(self.state, self.config)
+        self.assertEqual(summary["quota"], "legacy")
+
+    def test_refused_quota_raises_import_refused(self):
+        _write(self.state / "ai-cooldown.json", {"schema": 1, "models": "x", "sources": {}})
+        with self.assertRaises(storage.ImportRefused) as ctx:
+            storage.dry_run_import(self.state, self.config)
+        self.assertIn("ai-cooldown.json", ctx.exception.path)
+
+    def test_dry_run_creates_no_file(self):
+        before = sorted(p.name for p in self.state.iterdir())
+        storage.dry_run_import(self.state, self.config)
+        self.assertEqual(sorted(p.name for p in self.state.iterdir()), before)
+
+    def test_activation_without_legacy_files_is_fresh(self):
+        storage.activate(self.state, self.config, install_root=self.state.parent)
+        store = storage.Store(self.state / storage.DB_NAME, readonly=True)
+        self.addCleanup(store.close)
+        origin = store.read().execute("SELECT origin FROM meta").fetchone()[0]
+        self.assertEqual(origin, "fresh")
+
+    def test_second_activate_after_json_change_reimports_nothing(self):
+        self.assertIsNotNone(storage.activate(self.state, self.config, install_root=self.state.parent))
+        _write(self.state / "ai-cooldown.json", {"until": 9.0, "failures": 2, "recorded_at": 2.0})
+        self.assertIsNone(storage.activate(self.state, self.config, install_root=self.state.parent))
+
+    def test_pending_transition_refuses_activation(self):
+        root = self.state.parent
+        (root / storage.TRANSITION_RECORD).parent.mkdir(parents=True, exist_ok=True)
+        (root / storage.TRANSITION_RECORD).write_text("{}", encoding="utf-8")
+        with self.assertRaises(storage.StorageError) as ctx:
+            storage.activate(self.state, self.config, install_root=root)
+        self.assertIn("transition.json", str(ctx.exception))
+        self.assertFalse((self.state / storage.DB_NAME).exists())
+
+    def test_stale_tmp_wal_and_shm_are_removed(self):
+        for suffix in (".tmp-wal", ".tmp-shm"):
+            (self.state / (storage.DB_NAME + suffix)).write_bytes(b"garbage")
+        storage.activate(self.state, self.config, install_root=self.state.parent)
+        for suffix in (".tmp-wal", ".tmp-shm"):
+            self.assertFalse((self.state / (storage.DB_NAME + suffix)).exists())
+
+    def test_overlong_orphan_name_is_skipped_with_a_note(self):
+        bad = "x" * 65
+        (self.state / "projects" / bad).mkdir(parents=True)
+        _write(self.state / "projects" / bad / "cycle.json", {"kind": "issue", "number": 1, "url": "u",
+                                                              "phase": "code"})
+        summary = storage.dry_run_import(self.state, self.config)
+        self.assertTrue(any(bad in note for note in summary["notes"]))
+        self.assertEqual(summary["orphans"], 0)
+
+    def test_newer_schema_is_refused_before_journal_mode_changes(self):
+        import sqlite3
+        db = self.state / "future.db"
+        self.state.mkdir(exist_ok=True)
+        conn = sqlite3.connect(db)
+        conn.execute("PRAGMA user_version = 99")
+        conn.close()
+        probe = sqlite3.connect(db)
+        before = probe.execute("PRAGMA journal_mode").fetchone()[0]
+        probe.close()
+        with self.assertRaises(storage.StorageError):
+            storage.connect(db)
+        after_conn = sqlite3.connect(db)
+        self.addCleanup(after_conn.close)
+        self.assertEqual(after_conn.execute("PRAGMA journal_mode").fetchone()[0], before)
+        self.assertEqual(after_conn.execute("PRAGMA user_version").fetchone()[0], 99)
+
+    def test_wal_without_database_is_refused(self):
+        (self.state / (storage.DB_NAME + "-wal")).write_bytes(b"")
+        with self.assertRaises(storage.StorageError):
+            storage.activate(self.state, self.config, install_root=self.state.parent)
+        self.assertFalse((self.state / storage.DB_NAME).exists())
+
+    def test_malformed_authoritative_file_leaves_no_database_or_tmp(self):
+        _write(self.state / "ai-cooldown.json", {"schema": 1, "models": "x", "sources": {}})
+        with self.assertRaises(storage.ImportRefused):
+            storage.activate(self.state, self.config, install_root=self.state.parent)
+        self.assertFalse((self.state / storage.DB_NAME).exists())
+        self.assertFalse((self.state / (storage.DB_NAME + ".tmp")).exists())
+
+    def test_stale_tmp_and_journal_are_removed_and_retry_imports_current_json(self):
+        (self.state / (storage.DB_NAME + ".tmp")).write_bytes(b"garbage")
+        (self.state / (storage.DB_NAME + ".tmp-journal")).write_bytes(b"garbage")
+        _write(self.state / "ai-cooldown.json", {"until": 7.0, "failures": 3, "recorded_at": 3.0})
+        storage.activate(self.state, self.config, install_root=self.state.parent)
+        store = storage.Store(self.state / storage.DB_NAME, readonly=True)
+        self.addCleanup(store.close)
+        self.assertEqual(store.load_quota()["legacy"]["failures"], 3)
+        self.assertFalse((self.state / (storage.DB_NAME + ".tmp")).exists())
+
+    def test_retire_deletes_only_known_legacy_files(self):
+        pdir = self.state / "projects" / "demo"
+        _write(pdir / "cycle.json", {"kind": "issue"})
+        _write(pdir / "notes.txt", "keep me")
+        _write(self.state / "ai-cooldown.json", {"until": 1.0, "failures": 1, "recorded_at": 1.0})
+        _write(self.state / "unrelated.bin", "keep")
+        deleted = storage.retire_legacy(self.state)
+        self.assertEqual(len(deleted), 2)
+        self.assertTrue((pdir / "notes.txt").exists())
+        self.assertTrue((self.state / "unrelated.bin").exists())
+        self.assertFalse((pdir / "cycle.json").exists())
+
+
+class TransitionPendingTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def test_incoming_record_and_clear(self):
+        self.assertIsNone(storage.transition_pending(self.root))
+        (self.root / storage.ROLLBACK_INCOMING).mkdir(parents=True)
+        self.assertIn("rollback/incoming", storage.transition_pending(self.root))
+        (self.root / storage.ROLLBACK_INCOMING).rmdir()
+        (self.root / storage.ROLLBACK_INCOMING.parent).rmdir()
+        (self.root / storage.TRANSITION_RECORD).parent.mkdir(parents=True)
+        (self.root / storage.TRANSITION_RECORD).write_text("{}", encoding="utf-8")
+        self.assertIn("transition.json", storage.transition_pending(self.root))
+        (self.root / storage.TRANSITION_RECORD).unlink()
+        self.assertIsNone(storage.transition_pending(self.root))
+
+    def test_held_lifecycle_lock_is_reported(self):
+        import fcntl
+        lock = self.root / storage.LIFECYCLE_LOCK_NAME
+        lock.write_text("", encoding="utf-8")
+        fd = os.open(lock, os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        self.assertIn("lifecycle.lock", storage.transition_pending(self.root))
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        self.assertIsNone(storage.transition_pending(self.root))
+
+
+FIXTURES = ROOT / "tests" / "fixtures"
+
+
+def _copy_tree(test: unittest.TestCase, name: str) -> Path:
+    import shutil
+    tmp = tempfile.TemporaryDirectory()
+    test.addCleanup(tmp.cleanup)
+    target = Path(tmp.name) / "state"
+    shutil.copytree(FIXTURES / name, target, ignore=shutil.ignore_patterns("config.json"))
+    return target
+
+
+def _v1_config() -> dict:
+    return json.loads((FIXTURES / "state_v1_0_0" / "config.json").read_text(encoding="utf-8"))
+
+
+class V1FixtureTests(unittest.TestCase):
+    def setUp(self):
+        self.state = _copy_tree(self, "state_v1_0_0")
+        self.assertIsNotNone(storage.activate(self.state, _v1_config(), install_root=self.state.parent))
+        self.store = storage.Store(self.state / storage.DB_NAME, readonly=True)
+        self.addCleanup(self.store.close)
+
+    def test_mapped_items(self):
+        s = self.store
+        # alpha: the matching parked copy is dropped; the non-matching one is restored unowned, not owning the slot.
+        self.assertEqual(s.load_checkpoint("alpha")["number"], 42)
+        self.assertEqual(s.load_checkpoint("alpha")["phase"], "ci")
+        self.assertEqual(s.load_execution("alpha")["purpose"], "task")
+        self.assertEqual(s.load_retries("alpha")["issue:17"]["until"], 0.0)
+        self.assertEqual(s.load_retries("alpha")["renovate:9"]["until"], 0.0)
+        self.assertEqual(s.load_retries("alpha")["issue:42"]["until"], 0.0)
+        unowned = s.read().execute("SELECT t.number FROM tasks t JOIN projects p ON p.id = t.project_id "
+                                   "WHERE p.name = 'alpha' AND t.owned = 0 ORDER BY t.number").fetchall()
+        self.assertEqual(unowned, [(17,)])  # matching parked 42 dropped; non-matching 17 restored, unowned
+        # beta: the review checkpoint becomes a code checkpoint with the migration note.
+        beta = s.load_checkpoint("beta")
+        self.assertEqual(beta["phase"], "code")
+        self.assertTrue(beta["retry_same_task"])
+        self.assertIn("Migrated from the former standalone review stage", beta["review_feedback"])
+        self.assertNotIn("reviewed_sha", beta)
+        # gamma: retired with the release-verify hold intact.
+        self.assertIsNotNone(next(p for p in s.load_projects() if p["name"] == "gamma")["removed_at"])
+        self.assertEqual(s.load_checkpoint("gamma"), {})  # orphan: not loadable by name (B5)
+        hold_rows = s.read().execute("SELECT t.legacy_hold_reason FROM tasks t JOIN projects p ON p.id = t.project_id "
+                                     "WHERE p.name = 'gamma' AND t.legacy_hold_reason IS NOT NULL").fetchall()
+        self.assertEqual(hold_rows, [("release-verify",)])  # the row and its hold still exist
+        self.assertEqual(s.read().execute("SELECT legacy_hold_reason FROM tasks t JOIN projects p ON "
+                                          "p.id = t.project_id WHERE p.name = 'gamma'").fetchone()[0],
+                         "release-verify")
+        # release: request round-trips with the exact candidate, tag and ISO created_at text.
+        release = s.load_release("alpha")
+        self.assertEqual(release["request"]["created_at"], "2026-12-08T09:30:00Z")
+        self.assertEqual(release["request"]["tag"], "v1.4.0")
+        self.assertEqual(release["request"]["sha"], release["candidate"])
+        # quota: legacy block carried over.
+        self.assertTrue(s.load_quota()["legacy_blocked"])
+        # budget flag and memory counters.
+        self.assertEqual(s.load_memory_counters()["searches"], 14)
+
+    def test_retire_removes_known_files_and_keeps_unknown(self):
+        planted = self.state / "projects" / "alpha" / "operator-note.txt"
+        planted.write_text("keep", encoding="utf-8")
+        cache = self.state / "projects" / "alpha" / "github-cache.json"
+        _write(cache, {"issues": {}})
+        deleted = storage.retire_legacy(self.state)
+        self.assertIn(str(cache), deleted)
+        self.assertFalse(cache.exists())
+        self.assertFalse((self.state / "projects" / "alpha" / "cycle.json").exists())
+        self.assertFalse((self.state / "ai-cooldown.json").exists())
+        self.assertTrue(planted.exists())
+
+    def test_second_activate_returns_none(self):
+        self.assertIsNone(storage.activate(self.state, _v1_config(), install_root=self.state.parent))
+
+
+class MainFixtureTests(unittest.TestCase):
+    def setUp(self):
+        self.state = _copy_tree(self, "state_main")
+        self.config = {"projects": [{"name": "alpha", "repo": "example-owner/alpha", "directory": "/home/example/alpha",
+                                     "project_owner": "example-owner", "project_number": 1, "enabled": True}]}
+        self.assertIsNotNone(storage.activate(self.state, self.config, install_root=self.state.parent))
+        self.store = storage.Store(self.state / storage.DB_NAME, readonly=True)
+        self.addCleanup(self.store.close)
+
+    def test_main_items_are_mapped(self):
+        s = self.store
+        self.assertEqual(s.load_recovery("alpha")["count"], 2)
+        self.assertEqual(s.load_recovery("alpha")["fresh_root_due"], "budget")
+        self.assertIsNone(s.load_quota()["probe"])  # regenerated from a real QuotaCoordinator run
+        self.assertEqual(s.load_quota()["unresolved"], {"project:alpha": ["id-3"]})
+        self.assertEqual(s.load_budget()["resources"]["core"]["remaining"], 4321)
+        self.assertEqual(s.load_runtime("alpha")["legacy_workflow_reconciled"], 1)
+        self.assertEqual(s.load_runtime("alpha")["bootstrap_issue"], 1)
+        self.assertEqual(s.load_runtime("alpha")["selector_review_after"], 1798086400.0)
+
+    def test_retire_removes_github_cache_and_keeps_unknown(self):
+        planted = self.state / "projects" / "alpha" / "operator-note.txt"
+        planted.write_text("keep", encoding="utf-8")
+        deleted = storage.retire_legacy(self.state)
+        self.assertIn(str(self.state / "projects" / "alpha" / "github-cache.json"), deleted)
+        self.assertFalse((self.state / "projects" / "alpha" / "github-cache.json").exists())
+        self.assertTrue(planted.exists())
+
+    def test_second_activate_returns_none(self):
+        self.assertIsNone(storage.activate(self.state, self.config, install_root=self.state.parent))
+
+
+class AuthCorruptionTests(unittest.TestCase):
+    AUTH_FILES = ("cycle.json", "cycle.pending", "retries.json", "recovery.json", "release.json",
+                  "bootstrap-complete.json", "unsafe-group.json", "memory-grant.json")
+
+    def test_each_auth_file_refusal_names_its_path(self):
+        for name in self.AUTH_FILES:
+            with self.subTest(file=name):
+                state = _copy_tree(self, "state_v1_0_0")
+                pdir = state / "projects" / "alpha"
+                _write(pdir / name, "{broken")
+                with self.assertRaises(storage.ImportRefused) as ctx:
+                    storage.activate(state, _v1_config(), install_root=state.parent)
+                self.assertIn(name, ctx.exception.path)
+                self.assertFalse((state / storage.DB_NAME).exists())
+                self.assertFalse((state / (storage.DB_NAME + ".tmp")).exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+if __name__ == "__main__":
+    unittest.main()

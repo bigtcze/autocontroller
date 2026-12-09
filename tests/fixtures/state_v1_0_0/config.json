@@ -1,0 +1,33 @@
+{
+  "agent": "orchestrator",
+  "poll_seconds": 300,
+  "post_cycle_seconds": 15,
+  "ci_poll_seconds": 90,
+  "log_keep_days": 30,
+  "log_keep_count": 200,
+  "log_max_bytes": 2147483648,
+  "cycle_timeout_seconds": 14400,
+  "selection_timeout_seconds": 900,
+  "drain_timeout_seconds": 600,
+  "update_repository": "example-owner/autocontroller",
+  "retry_max_seconds": 14400,
+  "release_decision_timeout_seconds": 300,
+  "projects": [
+    {
+      "name": "alpha",
+      "repo": "example-owner/alpha",
+      "directory": "/home/example/alpha",
+      "project_owner": "example-owner",
+      "project_number": 1,
+      "enabled": true
+    },
+    {
+      "name": "beta",
+      "repo": "example-owner/beta",
+      "directory": "/home/example/beta",
+      "project_owner": "example-owner",
+      "project_number": 2,
+      "enabled": false
+    }
+  ]
+}
