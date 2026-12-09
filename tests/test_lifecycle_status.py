@@ -233,6 +233,27 @@ class StatusTest(unittest.TestCase):
     def lines(self, active=True):
         return lc.status_lines(self.target, active=active)
 
+    def test_github_resources_use_observation_time_and_bucket_boundaries(self):
+        path = self.target / 'state' / 'github-api.json'
+        now = 10830
+        path.write_text(json.dumps({
+            'saved_at': now,
+            'resources': {'core': {'remaining': 3, 'observed_at': now - 901},
+                          'graphql': {'remaining': 4, 'observed_at': now - 20},
+                          'search': {'remaining': 5}},
+            'counters': {'app': {'1': {'cli': 100, 'http': 100, 'points': 100},
+                                 '2': {'cli': 2, 'http': 3, 'points': 4, 'no_headers': 1},
+                                 '3': {'cli': 5, 'http': 6, 'points': 7}}}}))
+        text = '\n'.join(lc.github_api_lines(path, now=now))
+        self.assertIn('github api state: fresh', text)
+        self.assertIn('github core (stale): remaining 3', text)
+        self.assertIn('github graphql: remaining 4', text)
+        self.assertIn('github search (unknown freshness): remaining 5', text)
+        self.assertIn('current and previous UTC hour', text)
+        self.assertIn('gh CLI invocations 7', text)
+        self.assertIn('HTTP requests (measured) 9 (partial)', text)
+        self.assertIn('controller queries) 11 (partial)', text)
+
     def test_unknown_service_state_is_reported_as_unknown_not_as_stopped(self):
         # NIT: an unreadable unit state (None) must say unknown, never active or not active.
         lines = self.lines(active=None)

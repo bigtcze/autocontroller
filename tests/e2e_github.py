@@ -28,6 +28,8 @@ ctl = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(ctl)
 
 REQUIRED_WORKFLOW = 'required.yml'
+# Live GitHub: `projectV2` exists only under `... on ProjectV2Owner`, never directly on RepositoryOwner.
+OWNER_PROJECT_FIELD = re.compile(r'\.\.\.\s*on\s+ProjectV2Owner\s*\{\s*projectV2\(')
 RENOVATE_USER = {'login': 'renovate[bot]', 'type': 'Bot', 'id': 29139614}
 # A native release workflow that publishes on a stable tag push (the shape the readiness check accepts).
 TAG_RELEASE_WORKFLOW = 'on:\n  push:\n    tags: ["v*.*.*"]\njobs:\n  release:\n    runs-on: ubuntu-24.04\n'
@@ -35,6 +37,14 @@ TAG_RELEASE_WORKFLOW = 'on:\n  push:\n    tags: ["v*.*.*"]\njobs:\n  release:\n 
 
 class UnmodelledCall(AssertionError):
     """A GitHub invocation the fake does not model. Always a test-visible failure."""
+
+
+class _GhFailure(ctl.ControllerError):
+    """A modelled gh rc=1 failure that keeps gh's stdout (the GraphQL JSON answer)."""
+
+    def __init__(self, message: str, stdout: str):
+        super().__init__(message)
+        self.message, self.stdout = message, stdout
 
 
 def _sha(*parts: str) -> str:
@@ -194,6 +204,20 @@ class FakeGitHub:
                 p['items'][str(n)] = {'item_id': f'PVTI_{repo}_{n}', 'status': status}
             return n
         return self._txn(change)
+
+    def add_done_issues(self, repo: str, project: str, count: int):
+        """Test-side bulk load: `count` closed Issues, each already Done on `project` (one store write)."""
+        def change(d):
+            r = d['repos'][repo]
+            p = d['projects'][project]
+            for n in range(1, count + 1):
+                r['issues'][str(n)] = {'number': n, 'title': f'Done {n}', 'body': f'done {n}', 'state': 'closed',
+                                       'author_association': 'OWNER',
+                                       'user': {'login': 'example-author', 'type': 'User', 'id': 2002},
+                                       'labels': [], 'milestone': None, 'assignees': [], 'comments': 0,
+                                       'html_url': f'https://github.com/{repo}/issues/{n}'}
+                p['items'][str(n)] = {'item_id': f'PVTI_{repo}_{n}', 'status': 'Done'}
+        self._txn(change)
 
     def set_outage(self, on: bool):
         """Test-side switch read by every gh call (controller and agent alike), persisted in the store."""
@@ -403,11 +427,13 @@ class FakeGitHub:
             except ctl.ControllerError as exc:
                 if mutating:
                     d['mutations'][-1]['refused'] = True
-                return ('error', str(exc))
+                return ('error', exc)
 
         status, value = self._txn(change)
         if status == 'error':
-            raise ctl.ControllerError(value)
+            if isinstance(value, _GhFailure):
+                raise ctl.GhCommandFailed(value.message, value.stdout)
+            raise ctl.ControllerError(str(value))
         if self._lose_responses and self._is_mutating(argv) and self._lose_responses[0] in ' '.join(argv):
             # The write committed on GitHub, but the HTTP response never reached the controller.
             self._lose_responses.pop(0)
@@ -439,16 +465,6 @@ class FakeGitHub:
             p = self._project(d, argv)
             return json.dumps({'fields': [{'name': 'Status', 'id': p['field_id'],
                                            'options': [{'name': k, 'id': v} for k, v in p['options'].items()]}]})
-        if argv[1:3] == ['project', 'item-list']:
-            p = self._project(d, argv)
-            repo = d['repos'][p['repo']]
-            items = []
-            for num, row in p['items'].items():
-                issue = repo['issues'][num]
-                items.append({'id': row['item_id'], 'status': row['status'], 'content': {
-                    'type': 'Issue', 'number': issue['number'], 'title': issue['title'],
-                    'url': issue['html_url'], 'body': issue['body']}})
-            return json.dumps({'items': items, 'totalCount': len(items)})
         if argv[1:3] == ['project', 'item-edit']:
             return self._item_edit(d, argv)
         if argv[1:3] == ['project', 'item-add']:
@@ -938,9 +954,20 @@ class FakeGitHub:
         return r['tag_objects'].get(value, value)
 
     def _graphql(self, d: dict, argv: list[str]) -> dict:
-        owner = argv[argv.index('-F') + 1].split('=', 1)[1]
-        repo_name = argv[argv.index('-F', argv.index('-F') + 1) + 1].split('=', 1)[1]
-        number = int(argv[-1].split('=', 1)[1])
+        query = argv[argv.index('-f') + 1]
+        if 'projectV2(' in query:
+            if not OWNER_PROJECT_FIELD.search(query):
+                # Live GitHub: `projectV2` exists only on ProjectV2Owner, never directly on RepositoryOwner.
+                return {'data': None, 'errors': [{'type': 'undefinedField', 'message':
+                        "Field 'projectV2' doesn't exist on type 'RepositoryOwner'"}]}
+            if d.get('reject_project_items_query') and re.search(r'\bitems\s*\([^)]*\bquery\s*:', query):
+                return {'data': None, 'errors': [{'type': 'argumentNotAccepted',
+                        'message': "Field 'items' doesn't accept argument 'query'"}]}
+            return self._project_items_page(d, argv)
+        if 'projectItems(' in query:
+            return self._issue_project_items(d, argv)
+        owner, repo_name = self._gql_arg(argv, 'owner'), self._gql_arg(argv, 'repo')
+        number = int(self._gql_arg(argv, 'number'))
         full = f'{owner}/{repo_name}'
         r = d['repos'].get(full)
         if r is None or str(number) not in r['issues']:
@@ -961,6 +988,70 @@ class FakeGitHub:
         timeline = {'totalCount': len(reopens), 'nodes': [{'createdAt': reopens[-1]}] if reopens else []}
         return {'data': {'repository': {'issue': {'timelineItems': timeline, 'closedByPullRequestsReferences': {
             'nodes': nodes, 'pageInfo': {'hasNextPage': False}}}}}}
+
+    @staticmethod
+    def _gql_arg(argv: list[str], name: str) -> str | None:
+        for flag in ('-f', '-F'):
+            for i, token in enumerate(argv[:-1]):
+                if token == flag and argv[i + 1].startswith(name + '='):
+                    return argv[i + 1].split('=', 1)[1]
+        return None
+
+    @staticmethod
+    def _gql_item(issue: dict, row: dict) -> dict:
+        status = row.get('status') or None
+        return {'id': row['item_id'], 'type': 'ISSUE', 'status': {'name': status} if status else None,
+                'priority': None, 'content': {'__typename': 'Issue', 'number': issue['number'],
+                                              'title': issue['title'], 'url': issue['html_url'],
+                                              'body': issue['body']}}
+
+    def _project_items_page(self, d: dict, argv: list[str]) -> dict:
+        """One page of `repositoryOwner.projectV2.items` (first 100, opaque offset cursor, `-status:` filter only)."""
+        owner, number = self._gql_arg(argv, 'owner'), int(self._gql_arg(argv, 'number'))
+        key = next((k for k, p in d['projects'].items()
+                    if p['owner'].lower() == owner.lower() and p['number'] == number), None)
+        if key is None:
+            return {'data': {'repositoryOwner': {'projectV2': None}, 'rateLimit': {'cost': 1}}}
+        project = d['projects'][key]
+        repo = d['repos'][project['repo']]
+        query = self._gql_arg(argv, 'q') or ''
+        rows = list(project['items'].items())
+        if query:
+            excluded = {s.strip().lower() for s in query.removeprefix('-status:').split(',')}
+            rows = [(n, row) for n, row in rows if (row.get('status') or '').lower() not in excluded]
+        nodes = [self._gql_item(repo['issues'][n], row) for n, row in rows]
+        start = int(self._gql_arg(argv, 'after') or 0)
+        page = nodes[start:start + 100]
+        has_next = start + 100 < len(nodes)
+        return {'data': {'repositoryOwner': {'projectV2': {'items': {
+            'totalCount': len(nodes), 'pageInfo': {'hasNextPage': has_next,
+                                                   'endCursor': str(start + 100) if has_next else None},
+            'nodes': page}}}, 'rateLimit': {'cost': 1 + len(nodes) // 100}}}
+
+    def _issue_project_items(self, d: dict, argv: list[str]) -> dict:
+        """`repository.issue.projectItems` for one Issue, across every project it is on."""
+        full = f"{self._gql_arg(argv, 'owner')}/{self._gql_arg(argv, 'name')}"
+        number = str(self._gql_arg(argv, 'number'))
+        r = d['repos'].get(full)
+        if r is None or number not in r['issues']:
+            # Live GitHub: gh exits 1 for a missing Issue and still prints the NOT_FOUND answer on stdout.
+            payload = {'data': {'repository': {'issue': None}}, 'errors': [{
+                'type': 'NOT_FOUND', 'path': ['repository', 'issue'],
+                'message': f'Could not resolve to an Issue with the number of {number}.'}]}
+            raise _GhFailure(f"Command rc=1: gh api graphql: {payload['errors'][0]['message']}", json.dumps(payload))
+        nodes = []
+        for p in d['projects'].values():
+            if p['repo'].lower() == full.lower() and number in p['items']:
+                owner = p['owner']
+                item = self._gql_item(r['issues'][number], p['items'][number])
+                item['project'] = {'number': p['number'], 'owner': {'__typename': 'Organization', 'login': owner}}
+                nodes.append(item)
+        start = int(self._gql_arg(argv, 'after') or 0)
+        has_next = start + 100 < len(nodes)
+        return {'data': {'repository': {'issue': {'projectItems': {
+            'totalCount': len(nodes), 'pageInfo': {'hasNextPage': has_next,
+                                                   'endCursor': str(start + 100) if has_next else None},
+            'nodes': nodes[start:start + 100]}}}, 'rateLimit': {'cost': 1}}}
 
     @staticmethod
     def _public_issue(i: dict) -> dict:

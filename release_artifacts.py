@@ -23,13 +23,13 @@ import sys
 import tarfile
 import time
 
+import github_api
 import release_policy as releases
 
 # Source of truth for install.sh. tests/test_release_artifacts.py checks install.sh against these lists.
 EXECUTABLE_PROGRAM_FILES = ('autonomy-controller.py', 'opencode-project-safe.py', 'opencode_probe.py', 'ai_quota.py',
-                            'release_policy.py',
-                            'release_artifacts.py', 'memory.py', 'bootstrap_policy.py', 'onboarding.py', 'lifecycle.py',
-                            'install.sh')
+                            'release_policy.py', 'release_artifacts.py', 'memory.py', 'bootstrap_policy.py',
+                            'github_api.py', 'onboarding.py', 'lifecycle.py', 'install.sh')
 DATA_PROGRAM_FILES = ('README.md', 'config.example.json', 'autocontroller.service')
 DATA_PROGRAM_DIRS = ('skills', 'standards', 'tests')
 GENERATED_FILES = ('VERSION', 'MANIFEST.sha256', 'PROGRAM.json')
@@ -390,15 +390,21 @@ def safe_extract(archive: str | Path, dest: str | Path) -> list[str]:
 
 # ---- release qualification (network wrapper; tests inject fakes) -------------
 
+def _gh(*args: str) -> str:
+    try:
+        rc, out, error = github_api.API.run(['gh', *args], timeout=GH_TIMEOUT)
+    except github_api.RateLimited:
+        raise
+    except github_api.CommandError as exc:
+        raise ArtifactError(f'gh failed: {exc}') from exc
+    if rc:
+        raise ArtifactError(f'gh rc={rc}: {error.strip()[:400]}')
+    return out
+
+
 def _gh_json(*args: str):
     try:
-        proc = subprocess.run(['gh', *args], capture_output=True, text=True, timeout=GH_TIMEOUT, check=False)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise ArtifactError(f'gh failed: {exc}') from exc
-    if proc.returncode:
-        raise ArtifactError(f'gh rc={proc.returncode}: {proc.stderr.strip()[:400]}')
-    try:
-        return json.loads(proc.stdout)
+        return json.loads(_gh(*args))
     except json.JSONDecodeError as exc:
         raise ArtifactError('gh produced invalid JSON') from exc
 
@@ -436,16 +442,6 @@ def qualify(repo: str, tag: str, sha: str, repo_dir: Path = Path('.')) -> list[s
 # Every gh call here is a plain argv with a timeout; nothing relies on gh --jq or --slurp
 # combined. A draft that fails a check is deleted while it is still a draft. A release GitHub already made
 # public is never deleted by this code; the failure is reported with its id.
-
-def _gh(*args: str) -> str:
-    try:
-        proc = subprocess.run(['gh', *args], capture_output=True, text=True, timeout=GH_TIMEOUT, check=False)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise ArtifactError(f'gh failed: {exc}') from exc
-    if proc.returncode:
-        raise ArtifactError(f'gh rc={proc.returncode}: {proc.stderr.strip()[:400]}')
-    return proc.stdout
-
 
 def _release_id(row) -> int:
     rid = row.get('id') if isinstance(row, dict) else None
@@ -613,6 +609,10 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         print(f'release {args.tag} qualified at {args.sha}')
         return 0
+    except github_api.RateLimited as exc:
+        print(f'release_artifacts: temporary GitHub failure: {exc}. Wait until the cooldown ends; '
+              'inspect the release before retrying.', file=sys.stderr)
+        return 1
     except (ArtifactError, ValueError) as exc:
         print(f'release_artifacts: {exc}', file=sys.stderr)
         return 1

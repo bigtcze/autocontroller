@@ -22,6 +22,7 @@ The `required` check (`.github/workflows/required.yml` → `regression.yml`) run
 - Release artifacts and qualification, offline: `tests/test_release_artifacts.py` (archive build, validated extraction, `SHA256SUMS` and `MANIFEST.sha256` checks), `tests/test_release_qualification.py` (tag-commit qualification: green push CI, open `release-blocker` Issues, evidence validation and ancestry), and `tests/test_release_workflow.py` (`release.yml` structure and safety). `tests/test_release_policy.py` also covers the blocker and evidence rules.
 - Lifecycle commands, offline: `tests/test_lifecycle_core.py` (locks, program-file swap, snapshots, `history.json`), `tests/test_lifecycle_update.py` (`update` and `rollback` with a simulated GitHub and a fake `systemctl`: digest checks, downgrade refusal, health failure and automatic rollback), `tests/test_drain.py` and `tests/test_lifecycle_drain.py` (drain handshake with the workers and the timeout), `tests/test_lifecycle_status.py` (`status` and `doctor` helpers), `tests/test_lifecycle_cli.py` (CLI wiring, agent refusal, confirmation), `tests/test_lifecycle_uninstall.py`, `tests/test_lifecycle_remove.py` (safe removal and `--delete-local-data` refusals), and `tests/test_memory_inspect.py` (read-only inspection against a fake backend).
 - Objective external blockers (issue #50), offline: `tests/test_blocked_tasks.py` covers marker parsing, parking, unchanged and changed GitHub snapshots, unsafe checkouts, red-main repair, recheck failure isolation and restore. Live gap: real agents emitting `AUTOCONTROLLER_BLOCKED` have not been verified live.
+- GitHub API call counts per pass, offline: `tests/test_e2e_controller.py` (`IdleReadCostTests`) pins the `gh` CLI invocations of an idle released project (first and later pass), an active CI-verification pass and a release decision pass. Live GitHub secondary rate limits (abuse detection) have not been observed or verified; the offline fake returns no such responses.
 - Simulated only: none of these modules contacts GitHub, `systemctl`, `gh` or Engram. The release and update paths use local archives, a fake GitHub API and fake `systemctl`.
 
 The suite simulates GitHub, OpenCode and Engram: scheduling, checkpoints and recovery, CI/merge gates, Renovate identity and fork rejection, onboarding import authorization, release policy, safe-wrapper recovery against a fake OpenCode API, and Engram runtime staging with fake binaries.
@@ -68,6 +69,19 @@ Remaining gaps on these paths:
 - Managed `update` and `rollback` between two real published releases have not been run. They have run only against the simulated GitHub API and fake `systemctl`.
 
 Release-specific qualification status is tracked in the GitHub release Issues; the requirements are in `.agents/RELEASE_QUALITY.md`. No per-version evidence file is kept in the repository.
+
+### gh CLI invocations per pass
+
+Measured gh CLI invocations of one `one_iteration` pass. These are CLI invocations, not HTTP requests or quota points. `IdleReadCostTests` pins the branch numbers at 2,500 Done items for the released cases and at both board sizes for active CI. The remaining cells come from a one-off run of the same scenarios against base 627af4d and this branch, using the same fake world, with the Done count varied. The base fake returns the whole board in one `item-list`, so the one-off run caps it at 1000 items with `totalCount` unchanged, as live GitHub does. Base then refuses with `item-list truncated` on every idle pass at 2,500 Done.
+
+| Case | Base 627af4d, 0 Done | Base, 2,500 Done | This branch, 0 Done | This branch, 2,500 Done |
+|---|---|---|---|---|
+| Idle released, first pass | 8 | stalls: refuses with "item-list truncated" every pass | 8 | 8 |
+| Idle released, later pass | 7 | stalls | 4 | 4 |
+| Release-decision preflight refused (blocked `opencode` executable, rc=97) | 9 | stalls | 9 | 9 |
+| Active CI verification | 3 | 3 | 3 | 3 |
+
+The nine-call row measures the release-decision preparation/preflight path only: hermetic execution blocks the `opencode` executable with rc=97 before a `NO_RELEASE` decision runs. It is not a measurement of an actual `NO_RELEASE` decision. `autocontroller status` also reports HTTP responses the CLI exposed and GraphQL costs GitHub reported for instrumented queries. These are partial observations, not estimates of total account usage; measured CLI invocations exclude optional quota probes and do not measure HTTP quota.
 
 ## Not verified against live services (not a release gate)
 

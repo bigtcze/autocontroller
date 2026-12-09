@@ -65,6 +65,7 @@ Repositories that cannot use branch protection or rulesets cannot be onboarded u
 - **Failed health check.** The command names the failed check and restores the previous release. Read the reason in its output and in `updates/history.json`.
 - **Readiness timeout.** The controller did not publish `state/ready.json` in time. A rollback to a pre-readiness release always times out; reinstall that release instead. See [OPERATIONS.md](OPERATIONS.md#health-checks).
 - **Drain timeout.** Workers did not park in time, so nothing was replaced. Wait for the cycle to finish, or retry with a longer `--drain-timeout`.
+- **`--check failed`.** The new program's `--check` (config, paths and GitHub Project permissions) refused. The restore runs automatically; read the output for the reason.
 - **Digest or downgrade refusal.** The archive or checksum did not match, or the requested tag is older than the installed one. Check the release and do not force it.
 
 ## `doctor` reports a leftover operation
@@ -86,6 +87,7 @@ Repositories that cannot use branch protection or rulesets cannot be onboarded u
 - **Waiting on review evidence.** The controller needs a fresh oracle review of the exact head tree with an `ORACLE_REVIEW_OUTCOME` line. Repeated missing evidence gets an hourly retry. See [ARCHITECTURE.md](ARCHITECTURE.md#review-protocol).
 - **Waiting on CI.** CI waits consume no AI tokens. The required check must pass on the exact head SHA, and push CI must pass on the merged commit.
 - **Empty backlog.** An empty or unchanged backlog produces no AI calls. Add real repository Issues to the dedicated Project. Draft Project cards are not work.
+- **GitHub rate-limit cooldown.** The controller logs when a cooldown starts and ends, and resumes automatically. A `core`, `graphql` or `search` cooldown applies only to that resource; `secondary` applies to all controller-owned calls. `autocontroller status` shows the freshness of each resource observation, active cooldowns, and call counters for the current and previous UTC hour. CLI invocations are counted separately from observed HTTP responses and reported GraphQL costs. When a successful API operation has no usable response diagnostics, the controller reconciles quota through a separate `gh api rate_limit` probe at most once per minute; probe traffic is counted separately and is not included in per-fixture request-cost expectations. If interactive onboarding stops on a throttle, rerun it after the cooldown. If the release workflow stops on a throttle during publication, inspect the release before retrying: GitHub may have applied the write.
 
 ## AI work is blocked by quota
 

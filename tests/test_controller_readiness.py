@@ -288,7 +288,9 @@ class MainReadinessTest(unittest.TestCase):
         MainReadinessTest.Harness.checks_before_stop = 1
         MainReadinessTest.Harness.stop_event = None
         self.marker = MainReadinessTest.state / ctl.CONTROLLER_READY
-        patches = [mock.patch.object(ctl, 'DEFAULT_STATE', MainReadinessTest.state),
+        # main() owns the budget for one process; this harness runs it inside the test process.
+        patches = [mock.patch.object(ctl.github_api, 'API', ctl.github_api.Budget()),
+                   mock.patch.object(ctl, 'DEFAULT_STATE', MainReadinessTest.state),
                    mock.patch.object(ctl, 'INSTALL_ROOT', install),
                    mock.patch.object(ctl.learning, 'Runtime', MainReadinessTest.FakeRuntime),
                    mock.patch.object(ctl, 'ProjectWorker', MainReadinessTest.FakeWorker),

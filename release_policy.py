@@ -12,6 +12,8 @@ import re
 import urllib.parse
 from typing import Any, Callable
 
+import github_api  # only for the CommandError type: throttles and stops must propagate, not become "unreadable"
+
 SEMVER = re.compile(r'^v(\d+)\.(\d+)\.(\d+)$')
 APPROVAL_REQUEST = 'AUTOCONTROLLER_FEATURE_RELEASE_REQUEST'
 APPROVAL_RESPONSE = 'APPROVE FEATURE RELEASE'
@@ -385,6 +387,8 @@ def verified_high_severity(ids: list[str], gh_json: Callable) -> list[dict]:
         if GHSA_ID.fullmatch(ident):
             try:
                 data = gh_json('api', f'advisories/{ident.upper()}')
+            except github_api.CommandError:
+                raise
             except Exception as exc:  # the caller's gh wrapper raises; only a clean 404 is "not verified"
                 if _NOT_FOUND.search(str(exc)):
                     continue
@@ -609,6 +613,8 @@ def qualification_run(repo: str, workflow: str, sha: str, jobs: tuple[str, ...],
     path = f'.github/workflows/{workflow}'
     try:
         data = gh_json('api', f'repos/{repo}/actions/workflows/{workflow}/runs?head_sha={sha}&per_page=100')
+    except github_api.CommandError:
+        raise  # a throttle or a stop is not an unreadable listing: callers must not move release state
     except Exception as exc:
         return None, False, [f'cannot read {workflow} runs: {exc}']
     rows = data.get('workflow_runs') if isinstance(data, dict) else None
@@ -624,6 +630,8 @@ def qualification_run(repo: str, workflow: str, sha: str, jobs: tuple[str, ...],
         run_id = run['id']
         try:
             listing = gh_json('api', f'repos/{repo}/actions/runs/{run_id}/jobs?per_page=100')
+        except github_api.CommandError:
+            raise
         except Exception as exc:
             return None, pending, [f'cannot read jobs of {workflow} run {run_id}: {exc}']
         job_rows = listing.get('jobs') if isinstance(listing, dict) else None
@@ -648,6 +656,8 @@ def failed_qualification_run(repo: str, workflow: str, sha: str, gh_json: Callab
         return None, ['qualification sha must be 40 hex characters']
     try:
         data = gh_json('api', f'repos/{repo}/actions/workflows/{workflow}/runs?head_sha={sha}&per_page=100')
+    except github_api.CommandError:
+        raise
     except Exception as exc:
         return None, [f'cannot read {workflow} runs: {exc}']
     rows = data.get('workflow_runs') if isinstance(data, dict) else None
@@ -762,6 +772,8 @@ def qualify_release(repo: str, tag: str, sha: str, *, previous_tag: str | None, 
         errors.append(f'{sha} is not on main')
     try:
         runs = gh_json('api', f'repos/{repo}/actions/workflows/required.yml/runs?head_sha={sha}&event=push&per_page=100')
+    except github_api.CommandError:
+        raise
     except Exception as exc:
         return errors + [f'cannot read required.yml push runs: {exc}']
     rows = runs.get('workflow_runs') if isinstance(runs, dict) else None

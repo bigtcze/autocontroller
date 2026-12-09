@@ -36,6 +36,19 @@ class FollowUpProjectIdentity(unittest.TestCase):
         self.assertNotIn('owner `org`, number 7', other)
         self.assertNotIn('item-add 7 --owner org', other)
 
+    def test_membership_check_uses_project_id_and_native_issue_url(self):
+        p = mod.work_prompt('org/project', 'issue', 42, ISSUE_URL, **PROJECT)
+        self.assertIn('with GraphQL', p)
+        self.assertIn('node(id:', p)
+        self.assertIn('configured Project ID', p)
+        self.assertIn('native Issue URL', p)
+        self.assertIn('fieldValueByName(name:"Status")', p)
+        self.assertIn('ProjectV2ItemFieldSingleSelectValue{name}', p)
+        self.assertIn('through every cursor', p)
+        self.assertIn('Only complete valid absence permits `item-add`', p)
+        self.assertNotIn('gh issue view <issue-number>', p)
+        self.assertNotIn('--limit 1000', p)
+
     def test_follow_up_blocker_rule_uses_the_configured_label(self):
         p = mod.work_prompt('org/project', 'issue', 42, ISSUE_URL, blocker_label='ship-blocker', **PROJECT)
         self.assertIn('ship-blocker', p)

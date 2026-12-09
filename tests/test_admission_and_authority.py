@@ -19,6 +19,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from onboarded_fixture import onboarded_project_entry  # noqa: E402
+import project_board_lookup  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location('admission_controller', str(ROOT / 'autonomy-controller.py'))
@@ -135,7 +136,8 @@ class ControllerCase(unittest.TestCase):
         self.issue_state = self.p(m, 'issue_state', return_value='open')
         self.command = self.p(m, 'command', return_value='')
         self.set_status = self.p(self.w.project, 'set_status')
-        self.items = self.p(self.w.project, 'items', return_value=[])
+        self.items = self.p(self.w.project, 'active_items', return_value=[])
+        self.p(m.GitHubProject, 'item', new=project_board_lookup.item_from_active)
         self.agent = self.p(self.w, 'run_wrapper', return_value=(0, 'AUTOCONTROLLER_NO_ACTION'))
         # Offline guard: any GitHub read not explicitly fixture-backed by a test
         # fails loudly instead of reaching the real gh binary.
@@ -292,24 +294,33 @@ class BootstrapPriority(ControllerCase):
 
 class AdmissionWithoutReady(ControllerCase):
     def raw_board(self):
-        return {'totalCount': 9, 'items': [
-            {'id': 'i1', 'content': {'type': 'Issue', 'url': issue_url(10), 'title': 'Unset'}},
-            {'id': 'i2', 'status': '', 'content': {'type': 'Issue', 'url': issue_url(11), 'title': 'Blank'}},
-            {'id': 'i3', 'status': 'Backlog', 'content': {'type': 'Issue', 'url': issue_url(12), 'title': 'B'}},
-            {'id': 'i4', 'status': 'Todo', 'content': {'type': 'Issue', 'url': issue_url(13), 'title': 'T'}},
-            {'id': 'i5', 'status': 'Custom Lane', 'content': {'type': 'Issue', 'url': issue_url(14), 'title': 'C'}},
+        """GraphQL projectV2.items page (the shape `active_items` reads) for the admitted/foreign/draft mix."""
+        def node(i, status, typ, url=None, title=None):
+            content = {'__typename': typ, 'title': title}
+            if url:
+                content['url'] = url
+            item_type = {'Issue': 'ISSUE', 'PullRequest': 'PULL_REQUEST', 'DraftIssue': 'DRAFT_ISSUE'}[typ]
+            return {'id': i, 'type': item_type, 'status': {'name': status} if status else None,
+                    'priority': None, 'content': content}
+        nodes = [
+            node('i1', None, 'Issue', issue_url(10), 'Unset'),
+            node('i2', '', 'Issue', issue_url(11), 'Blank'),
+            node('i3', 'Backlog', 'Issue', issue_url(12), 'B'),
+            node('i4', 'Todo', 'Issue', issue_url(13), 'T'),
+            node('i5', 'Custom Lane', 'Issue', issue_url(14), 'C'),
             # Never offered: foreign repository, pull request, draft card, terminal status.
-            {'id': 'f1', 'status': 'Todo', 'content': {'type': 'Issue',
-                                                       'url': 'https://github.com/other/repo/issues/3'}},
-            {'id': 'p1', 'status': 'Todo', 'content': {'type': 'PullRequest',
-                                                       'url': f'https://github.com/{REPO}/pull/21'}},
-            {'id': 'd1', 'status': 'Todo', 'content': {'type': 'DraftIssue', 'title': 'draft-only-card'}},
-            {'id': 'x1', 'status': 'Done', 'content': {'type': 'Issue', 'url': issue_url(15)}},
-        ]}
+            node('f1', 'Todo', 'Issue', 'https://github.com/other/repo/issues/3', 'F'),
+            node('p1', 'Todo', 'PullRequest', f'https://github.com/{REPO}/pull/21', 'P'),
+            node('d1', 'Todo', 'DraftIssue', None, 'draft-only-card'),
+            node('x1', 'Done', 'Issue', issue_url(15), 'D'),
+        ]
+        return {'data': {'repositoryOwner': {'projectV2': {'items': {
+            'totalCount': len(nodes), 'pageInfo': {'hasNextPage': False, 'endCursor': None}, 'nodes': nodes}}},
+            'rateLimit': {'cost': 1}}}
 
     def test_unset_blank_backlog_todo_and_custom_statuses_are_offered_and_others_never(self):
-        with patch.object(m, 'gh_json', return_value=self.raw_board()):
-            board = m.GitHubProject(REPO, 'org', 2).items()
+        with patch.object(m, 'command', return_value=json.dumps(self.raw_board())):
+            board = m.GitHubProject(REPO, 'org', 2).active_items()
         self.assertEqual({i['number'] for i in board}, {10, 11, 12, 13, 14, 15})
         self.items.return_value = board
         self.gh_json.side_effect = self.activity_only_fixture

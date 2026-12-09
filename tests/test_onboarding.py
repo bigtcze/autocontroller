@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import patch, Mock
 import onboarding as o
 import bootstrap_policy as b
+import project_board_lookup
 
 # The authenticated account onboarding runs as (the shape authorize() returns).
 VIEWER={'login':'example-owner','type':'User','id':1001}
@@ -77,16 +78,17 @@ class OnboardingTests(unittest.TestCase):
             self.assertEqual(o.find_or_create_bootstrap('org/demo',1,VIEWER),8)
         gh.assert_called_once()
     def test_import_skips_pr_and_existing_and_renovate(self):
-        project=Mock(repo='org/demo',number=1,owner='org');project.items.return_value=[{'number':1}]
+        project=Mock(repo='org/demo',number=1,owner='org')
+        project.all_items.return_value=[{'id':'i1','status':'Backlog','content':{'type':'Issue','url':'https://github.com/org/demo/issues/1'}}]
         bot={'login':'renovate[bot]','type':'Bot','id':29139614}
         issues=[{'number':1,'author_association':'OWNER'},
                 {'number':2,'pull_request':{'url':'x'},'html_url':'https://github.com/org/demo/pull/2','author_association':'OWNER'},
                 {'number':3,'user':bot,'author_association':'NONE'},
                 {'number':4,'html_url':'https://github.com/org/demo/issues/4','author_association':'MEMBER'}]
-        with patch.object(o.c,'gh_api_pages',return_value=issues),patch.object(o,'run') as run:
-            o.import_issues(project);run.assert_called_once_with('gh','project','item-add','1','--owner','org','--url','https://github.com/org/demo/issues/4')
+        with patch.object(o.c,'gh_api_pages',return_value=issues),patch.object(o.c,'command') as run:
+            o.import_issues(project);run.assert_called_once_with(['gh','project','item-add','1','--owner','org','--url','https://github.com/org/demo/issues/4'],timeout=120)
     def test_import_never_adds_outsider_or_unverified_issues(self):
-        project=Mock(repo='org/demo',number=1,owner='org');project.items.return_value=[]
+        project=Mock(repo='org/demo',number=1,owner='org');project.all_items.return_value=[]
         fake_bot={'login':'renovate[bot]','type':'User','id':1}
         issues=[{'number':10,'html_url':'https://github.com/org/demo/issues/10','author_association':'NONE'},
                 {'number':11,'html_url':'https://github.com/org/demo/issues/11','author_association':'CONTRIBUTOR'},
@@ -95,9 +97,9 @@ class OnboardingTests(unittest.TestCase):
                 # Not a verified Renovate identity (type User), so it is judged by association only.
                 {'number':14,'html_url':'https://github.com/org/demo/issues/14','user':fake_bot,'author_association':'NONE'},
                 {'number':15,'html_url':'https://github.com/org/demo/issues/15','author_association':'COLLABORATOR'}]
-        with patch.object(o.c,'gh_api_pages',return_value=issues),patch.object(o,'run') as run:
+        with patch.object(o.c,'gh_api_pages',return_value=issues),patch.object(o.c,'command') as run:
             o.import_issues(project)
-        self.assertEqual([c.args[-1] for c in run.call_args_list],['https://github.com/org/demo/issues/15'])
+        self.assertEqual([c.args[0][-1] for c in run.call_args_list],['https://github.com/org/demo/issues/15'])
     def test_project_refuses_shared_config(self):
         data={'projects':[{'title':'AutoController · org/demo','number':5}]}
         with patch.object(o,'gh',return_value=data),patch.object(o,'run') as run,self.assertRaises(ValueError):
@@ -105,10 +107,10 @@ class OnboardingTests(unittest.TestCase):
         run.assert_not_called()
     def test_project_creation_resumes_by_exact_title(self):
         data={'projects':[{'title':'AutoController · org/demo','number':5,'url':'https://github.com/orgs/org/projects/5'}]}
-        with patch.object(o,'gh',side_effect=[data,{'items':[]}]) as gh,patch.object(o,'run') as run,patch.object(o.c.GitHubProject,'ensure_metadata'):
+        with patch.object(o,'gh',side_effect=[data]) as gh,patch.object(o.c.GitHubProject,'all_items',return_value=[]),patch.object(o.c,'command') as run,patch.object(o.c.GitHubProject,'ensure_metadata'):
             project,url=o.project_for('org/demo','org',{'projects':[]})
-            self.assertEqual(project.number,5); self.assertEqual(gh.call_count,2)
-            run.assert_called_once_with('gh','project','link','5','--owner','org','--repo','org/demo')
+            self.assertEqual(project.number,5); self.assertEqual(gh.call_count,1)
+            run.assert_called_once_with(['gh','project','link','5','--owner','org','--repo','org/demo'],timeout=120)
     def test_standard_requires_meaningful_files_and_marker(self):
         paths=set(b.REQUIRED)|{'mise.toml','renovate.json'}
         self.assertEqual(b.missing(paths),[])
@@ -124,9 +126,9 @@ class OnboardingTests(unittest.TestCase):
             cfg={'name':'demo','repo':'org/demo','directory':'/tmp/demo','project_owner':'org','project_number':1,'bootstrap_issue':42,'standard_version':'1'}
             w=o.c.ProjectWorker(cfg,{'state_dir':tmp,'wrapper':'/tmp/wrapper','opencode':'/tmp/opencode'},threading.Event(),threading.Lock())
             item={'number':42,'status':'Todo','url':'https://github.com/org/demo/issues/42','item_id':'1'}
-            with patch.object(w,'checkout_neutral',return_value=True),patch.object(w,'ensure_unsafe_group_gone'),patch.object(w.project,'items',return_value=[item]),patch.object(o.c,'issue_state',return_value='open'),patch.object(w,'_cycle') as cycle,patch.object(o.c,'renovate_prs') as renovate:
+            with patch.object(w,'checkout_neutral',return_value=True),patch.object(w,'ensure_unsafe_group_gone'),patch.object(w.project,'active_items',return_value=[item]),patch.object(o.c.GitHubProject,'item',new=project_board_lookup.item_from_active),patch.object(o.c,'issue_state',return_value='open'),patch.object(w,'_cycle') as cycle,patch.object(o.c,'renovate_prs') as renovate:
                 w.one_iteration();cycle.assert_called_once_with('issue',42,item['url'],item);renovate.assert_not_called()
-            with patch.object(w.project,'items',return_value=[]),patch.object(w,'_cycle') as cycle:
+            with patch.object(w.project,'active_items',return_value=[]),patch.object(o.c.GitHubProject,'item',new=project_board_lookup.item_from_active),patch.object(w,'_cycle') as cycle:
                 self.assertTrue(w.bootstrap_gate());cycle.assert_not_called()
             o.c.json_atomic(w.bootstrap_done,{'issue':42,'version':'1','commit':'a'*40})
             self.assertFalse(w.bootstrap_gate())
@@ -140,26 +142,91 @@ def _rule(ruleset_id, context='required'):
 
 class ReleaseBlockerLabelTests(unittest.TestCase):
     def test_absent_label_is_created_with_the_fixed_definition(self):
-        with patch.object(o.c,'gh_api_pages',return_value=[{'name':'bug'}]) as pages,patch.object(o,'run') as run:
+        with patch.object(o.c,'gh_api_pages',return_value=[{'name':'bug'}]) as pages,patch.object(o.c,'command') as run:
             o.ensure_release_blocker_label('org/demo')
         pages.assert_called_once_with('repos/org/demo/labels?per_page=100')
-        run.assert_called_once_with('gh','label','create','release-blocker','--repo','org/demo',
-                                    '--color','B60205','--description','Blocks stable release qualification')
+        run.assert_called_once_with(['gh','label','create','release-blocker','--repo','org/demo',
+                                     '--color','B60205','--description','Blocks stable release qualification'])
 
     def test_case_variant_label_is_refused_not_created_or_edited(self):
-        with patch.object(o.c,'gh_api_pages',return_value=[{'name':'Release-Blocker'}]),patch.object(o,'run') as run:
+        with patch.object(o.c,'gh_api_pages',return_value=[{'name':'Release-Blocker'}]),patch.object(o.c,'command') as run:
             with self.assertRaisesRegex(ValueError,"rename it to 'release-blocker'"):o.ensure_release_blocker_label('org/demo')
         run.assert_not_called()
 
     def test_similar_label_name_does_not_count_as_existing(self):
-        with patch.object(o.c,'gh_api_pages',return_value=[{'name':'release-blockers'}]),patch.object(o,'run') as run:
+        with patch.object(o.c,'gh_api_pages',return_value=[{'name':'release-blockers'}]),patch.object(o.c,'command') as run:
             o.ensure_release_blocker_label('org/demo')
         run.assert_called_once()
 
     def test_unreadable_listing_fails_closed_without_create(self):
-        with patch.object(o.c,'gh_api_pages',side_effect=o.c.ControllerError('rc=1: API error')),patch.object(o,'run') as run:
+        with patch.object(o.c,'gh_api_pages',side_effect=o.c.ControllerError('rc=1: API error')),patch.object(o.c,'command') as run:
             with self.assertRaises(o.c.ControllerError):o.ensure_release_blocker_label('org/demo')
         run.assert_not_called()
+
+
+class OnboardingThrottleTests(unittest.TestCase):
+    def test_auth_status_throttle_stays_typed_and_noninteractive_git_setup_is_budgeted(self):
+        throttle = o.c.GitHubRateLimited('core', 2000000000, 'test')
+        with patch.dict(o.os.environ, {}, clear=True), patch.object(o.c, 'gh_call', side_effect=throttle), \
+             patch.object(o, 'run') as run, patch.object(o.c, 'command') as command:
+            with self.assertRaises(o.c.GitHubRateLimited):
+                o.authorize()
+        run.assert_not_called()
+        command.assert_not_called()
+
+        with patch.dict(o.os.environ, {}, clear=True), patch.object(o.c, 'gh_call', return_value=(0, '', '')) as status, \
+             patch.object(o.c, 'command', side_effect=['X-OAuth-Scopes: repo, project, workflow', '',
+                                                        '{"login":"example-owner","id":1}']) as command, \
+             patch.object(o, 'run') as run:
+            self.assertEqual(o.authorize()['id'], 1)
+        status.assert_called_once_with(['gh', 'auth', 'status', '--hostname', 'github.com'], timeout=30)
+        self.assertIn(['gh', 'auth', 'setup-git', '--hostname', 'github.com'],
+                      [call.args[0] for call in command.call_args_list])
+        run.assert_not_called()
+
+    def test_protection_reads_preserve_throttle_without_prompt_or_write(self):
+        throttle = o.c.GitHubRateLimited('core', 2000000000, 'test')
+        rule = _rule(7)
+        cases = ('branch', 'rules', 'ruleset', 'owned')
+        for case in cases:
+            with self.subTest(case=case):
+                def gh(*args, scenario=case):
+                    if '/branches/' in args[1]:
+                        if scenario == 'branch': raise throttle
+                        return {'protected': False}
+                    if scenario == 'ruleset': raise throttle
+                    raise AssertionError(args)
+                def pages(path, *, scenario=case, **kwargs):
+                    if scenario == 'rules' and '/rules/branches/' in path: raise throttle
+                    if scenario == 'owned' and '/rulesets?' in path: raise throttle
+                    return [rule] if scenario == 'ruleset' else []
+                ask = Mock()
+                with patch.object(o, 'gh', side_effect=gh), patch.object(o.c, 'gh_api_pages', side_effect=pages), \
+                     patch.object(o.c, 'command') as command:
+                    with self.assertRaises(o.c.GitHubRateLimited) as caught:
+                        o.ensure_required_check('org/demo', 'main', 'required', {'admin': True}, ask=ask)
+                self.assertIs(caught.exception, throttle)
+                ask.assert_not_called()
+                command.assert_not_called()
+
+    def test_resume_throttle_is_not_a_protection_warning_or_service_restart(self):
+        import io
+        from contextlib import redirect_stderr
+        err = io.StringIO()
+        entry = {'repo': 'org/demo', 'base_branch': 'main'}
+        throttle = o.c.GitHubRateLimited('core', 2000000000, 'test')
+        with patch.object(o, 'gh', side_effect=throttle), redirect_stderr(err):
+            with self.assertRaises(o.c.GitHubRateLimited):
+                o.warn_if_not_enforced(entry)
+        self.assertEqual(err.getvalue(), '')
+
+    def test_label_creation_throttle_propagates_from_budgeted_command(self):
+        throttle = o.c.GitHubRateLimited('core', 2000000000, 'test')
+        with patch.object(o.c, 'gh_api_pages', return_value=[]), \
+             patch.object(o.c, 'command', side_effect=throttle) as command:
+            with self.assertRaises(o.c.GitHubRateLimited):
+                o.ensure_release_blocker_label('org/demo')
+        self.assertEqual(command.call_args.args[0][:3], ['gh', 'label', 'create'])
 
 
 class ProtectionStateTests(unittest.TestCase):

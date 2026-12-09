@@ -74,7 +74,9 @@ def runtime_preflight(binary):
 def authorize():
     if os.environ.get('GH_TOKEN') or os.environ.get('GITHUB_TOKEN'):
         raise ValueError('Unset temporary GH_TOKEN/GITHUB_TOKEN; onboarding needs persistent gh login for the background service.')
-    if subprocess.run(['gh','auth','status','--hostname','github.com'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode:
+    rc, _, _ = c.gh_call(['gh','auth','status','--hostname','github.com'],timeout=30)
+    if rc:
+        # Login and scope refresh keep the terminal for interactive authorization.
         run('gh','auth','login','--hostname','github.com','--git-protocol','https','--web','--scopes','project,workflow')
     # Scope header contains only scope names. Never read/print the token.
     headers=c.command(['gh','api','-i','user'],timeout=30)
@@ -82,7 +84,7 @@ def authorize():
     scopes={v.strip() for v in scope_line.partition(':')[2].split(',')}
     if not {'repo','project','workflow'}.issubset(scopes):
         run('gh','auth','refresh','--hostname','github.com','--scopes','repo,project,workflow')
-    run('gh','auth','setup-git','--hostname','github.com')
+    c.command(['gh','auth','setup-git','--hostname','github.com'],timeout=30)
     identity=gh('api','user')
     if not identity.get('login') or not identity.get('id'): raise ValueError('Could not resolve GitHub account')
     return identity
@@ -163,14 +165,11 @@ def project_for(repo, owner, config):
     # Reject contamination by another repository BEFORE linking or any other
     # mutation (ordinary controller filters foreign issues but onboarding never
     # adopts a shared project).
-    raw=gh('project','item-list',str(number),'--owner',owner,'--format','json','--limit','1000')
-    rows=raw.get('items')
-    if not isinstance(rows,list) or raw.get('totalCount',len(rows))>len(rows): raise ValueError('Project item list incomplete')
-    for item in rows:
+    for item in project.all_items():
         content=item.get('content') or {}
         if content.get('type','').lower()=='issue' and not c.normalize_project_item(item,repo):
             raise ValueError('Existing Project contains issues from another repository')
-    run('gh','project','link',str(number),'--owner',owner,'--repo',repo)
+    c.command(['gh','project','link',str(number),'--owner',owner,'--repo',repo],timeout=120)
     project.ensure_metadata()
     return project,p.get('url') or gh('project','view',str(number),'--owner',owner,'--format','json')['url']
 
@@ -215,6 +214,8 @@ def _rulesets_enforce(repo, branch, check, enc):
     enforcing=False
     try:
         rules=c.gh_api_pages(f'repos/{repo}/rules/branches/{enc}?per_page=100',max_items=1000)
+    except c.GitHubRateLimited:
+        raise
     except c.ControllerError as exc:
         raise _unverified(branch,check,_detail(exc)) from exc
     for rule in rules:
@@ -233,6 +234,8 @@ def _rulesets_enforce(repo, branch, check, enc):
         if check not in names: continue
         try:
             rs=gh('api',f'repos/{repo}/rulesets/{rid}')
+        except c.GitHubRateLimited:
+            raise
         except c.ControllerError as exc:
             raise _unverified(branch,check,_detail(exc)) from exc
         bypass=rs.get('current_user_can_bypass') if isinstance(rs,dict) else None
@@ -251,6 +254,8 @@ def protection_state(repo, branch, check, admin):
     enc=quote(branch,safe='')
     try:
         summary=gh('api',f'repos/{repo}/branches/{enc}')
+    except c.GitHubRateLimited:
+        raise
     except c.ControllerError as exc:
         raise _unverified(branch,check,_detail(exc)) from exc
     if not isinstance(summary,dict) or not isinstance(summary.get('protected'),bool): raise _unverified(branch,check)
@@ -265,22 +270,23 @@ def add_required_check_ruleset(repo, branch, check):
           'rules':[{'type':'required_status_checks','parameters':{'strict_required_status_checks_policy':False,
                     'do_not_enforce_on_create':False,
                     'required_status_checks':[{'context':check,'integration_id':GITHUB_ACTIONS_INTEGRATION_ID}]}}]}
-    # c.command is not reused: it has no stdin support, and the JSON body must go through --input -.
+    # The JSON body goes through stdin (--input -) and the shared GitHub budget, like every other gh call.
     try:
-        proc=subprocess.run(['gh','api','--method','POST',f'repos/{repo}/rulesets','--input','-'],
-                            input=json.dumps(body),text=True,capture_output=True,timeout=120)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise ValueError(f"Adding ruleset '{RULESET_NAME}' on '{branch}' did not complete ({_detail(exc)}). If ruleset '{RULESET_NAME}' now exists in GitHub (a lost response), rerun onboarding. Otherwise owner action: enable rulesets for this repository or require status check '{check}' manually, then rerun onboarding.") from exc
-    if proc.returncode:
-        detail=(proc.stderr or '').strip()[:400]
-        raise ValueError(f"GitHub refused to add ruleset '{RULESET_NAME}' on '{branch}' ({detail}). If ruleset '{RULESET_NAME}' now exists in GitHub (a lost response), rerun onboarding. Otherwise owner action: enable rulesets for this repository (plan or visibility may not allow them), or require status check '{check}' manually, then rerun onboarding.")
+        c.command(['gh','api','--method','POST',f'repos/{repo}/rulesets','--input','-'],timeout=120,input=json.dumps(body))
+    except c.GitHubRateLimited:
+        raise  # a throttle is not a refused ruleset: the caller waits and reruns, nothing was decided
+    except c.ControllerError as exc:
+        detail=_detail(exc)
+        if 'timed out' in str(exc).lower() or 'timeout' in str(exc).lower():
+            raise ValueError(f"Adding ruleset '{RULESET_NAME}' on '{branch}' did not complete ({detail}). If ruleset '{RULESET_NAME}' now exists in GitHub (a lost response), rerun onboarding. Otherwise owner action: enable rulesets for this repository or require status check '{check}' manually, then rerun onboarding.") from exc
+        raise ValueError(f"GitHub refused to add ruleset '{RULESET_NAME}' on '{branch}' ({detail[:400]}). If ruleset '{RULESET_NAME}' now exists in GitHub (a lost response), rerun onboarding. Otherwise owner action: enable rulesets for this repository (plan or visibility may not allow them), or require status check '{check}' manually, then rerun onboarding.") from exc
 
 
 def warn_if_not_enforced(entry):
     """Read-only check for an already enrolled repository on resume. Never prompts and never writes.
 
-    Warns on stderr and returns, so the resume path keeps its behaviour and exit code. Enrolled repositories
-    are otherwise not re-verified; this only reports what onboarding can see right now.
+    Ordinary verification failures warn on stderr. A throttle interrupts resume so the operator can
+    retry after cooldown, without treating it as evidence that protection is missing.
     """
     repo=entry['repo']; check=entry.get('required_check',REQUIRED_CHECK)
     try:
@@ -289,6 +295,8 @@ def warn_if_not_enforced(entry):
         if not isinstance(info,dict): raise _unverified(branch,check)
         admin=bool((info.get('permissions') or {}).get('admin'))
         state=protection_state(repo,branch,check,admin)
+    except c.GitHubRateLimited:
+        raise
     except (ValueError,c.ControllerError,lifecycle.LifecycleError) as exc:
         print(f"WARNING: could not verify that '{repo}' still requires status check '{check}': {_detail(exc)}. Rerunning onboarding will not add protection to an enrolled repository; check branch protection in GitHub.",file=sys.stderr)
         return
@@ -298,7 +306,7 @@ def warn_if_not_enforced(entry):
 
 def ensure_release_blocker_label(repo):
     """Onboarding's use of the shared provisioning in release_policy; the controller uses the same function."""
-    releases.ensure_release_blocker_label(repo, c.gh_api_pages, lambda argv: run(*argv))
+    releases.ensure_release_blocker_label(repo, c.gh_api_pages, c.command)
 
 
 def ensure_required_check(repo, branch, check, permissions, ask=input):
@@ -312,6 +320,8 @@ def ensure_required_check(repo, branch, check, permissions, ask=input):
     # A same-named ruleset that is not enforcing was disabled or changed by the owner; never edit it.
     try:
         listed=c.gh_api_pages(f'repos/{repo}/rulesets?includes_parents=false&per_page=100')
+    except c.GitHubRateLimited:
+        raise
     except c.ControllerError as exc:
         raise _unverified(branch,check,_detail(exc)) from exc
     owned=[r for r in listed if isinstance(r,dict) and r.get('name')==RULESET_NAME]
@@ -365,12 +375,12 @@ def import_issues(project):
     Public repositories accept issues from anyone; an outsider's issue must never
     be auto-scheduled. Missing or unknown author_association fails closed.
     """
-    seen={i['number'] for i in project.items()}
+    seen={i['number'] for i in (c.normalize_project_item(r,project.repo) for r in project.all_items()) if i}
     issues=c.gh_api_pages(f'repos/{project.repo}/issues?state=open&per_page=100',max_items=10000)
     for issue in issues:
         if issue.get('pull_request') or issue['number'] in seen or releases.is_renovate_identity(issue.get('user')): continue
         if str(issue.get('author_association') or '').upper() not in TRUSTED_ASSOCIATIONS: continue
-        run('gh','project','item-add',str(project.number),'--owner',project.owner,'--url',issue['html_url'])
+        c.command(['gh','project','item-add',str(project.number),'--owner',project.owner,'--url',issue['html_url']],timeout=120)
 
 
 def onboard(url=None):
@@ -397,10 +407,10 @@ def onboard(url=None):
     bootstrap=find_or_create_bootstrap(repo,project.number,user)
     # Onboarding created or verified this issue itself, so it admits it explicitly
     # instead of depending on the author_association import rule. Idempotent on resume.
-    if not any(i['number']==bootstrap for i in project.items()):
-        run('gh','project','item-add',str(project.number),'--owner',project.owner,'--url',f'https://github.com/{repo}/issues/{bootstrap}')
+    if project.item(bootstrap) is None:
+        c.command(['gh','project','item-add',str(project.number),'--owner',project.owner,'--url',f'https://github.com/{repo}/issues/{bootstrap}'],timeout=120)
     import_issues(project)
-    if not any(i['number']==bootstrap for i in project.items()): raise ValueError('Bootstrap is not present in the dedicated Project')
+    if project.item(bootstrap) is None: raise ValueError('Bootstrap is not present in the dedicated Project')
     # Release gates fail closed on a missing label, so it exists before the repository is configured.
     ensure_release_blocker_label(repo)
     cfg={'name':name,'enabled':True,'repo':repo,'directory':str(directory),'base_branch':branch,
@@ -547,5 +557,7 @@ def main():
 
 if __name__=='__main__':
     try: main()
+    except c.GitHubRateLimited as exc:
+        print(f'AutoController: {exc}. Wait until the cooldown ends, then rerun the same command.',file=sys.stderr);sys.exit(1)
     except (ValueError, OSError, RuntimeError, c.ControllerError, subprocess.CalledProcessError, lifecycle.LifecycleError) as exc:
         print(f'AutoController: {exc}',file=sys.stderr);sys.exit(1)

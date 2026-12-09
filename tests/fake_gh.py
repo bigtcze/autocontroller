@@ -33,15 +33,17 @@ VALUE_OPTIONS = {'--method', '-X', '-f', '-F', '-H', '--owner', '--format', '--l
                  '--id', '--project-id', '--field-id', '--single-select-option-id',
                  '--dir', '--pattern', '--input', '--color', '--description'}
 BOOL_OPTIONS = {'-i', '--paginate', '--slurp', '--closed', '--web'}
+OWNER_PROJECT_FIELD = re.compile(r'\.\.\.\s*on\s+ProjectV2Owner\s*\{\s*projectV2\(')
 
 
 class Fail(Exception):
     """Expected CLI failure with a real-looking message and exit status."""
 
-    def __init__(self, rc: int, message: str):
+    def __init__(self, rc: int, message: str, stdout: str = ''):
         super().__init__(message)
         self.rc = rc
         self.message = message
+        self.stdout = stdout  # gh still prints a GraphQL answer on stdout when it exits 1
 
 
 class Unsupported(Fail):
@@ -231,6 +233,8 @@ def api(args: list[str], state: dict, body: str | None = None) -> str:
         raise Unsupported('api ' + ' '.join(args))
     if not state.get('logged_in'):
         raise Fail(1, 'HTTP 401: Requires authentication (https://api.github.com)')
+    if positional[0] == 'graphql':
+        return graphql(fields, state)
     method = opts.get('--method', 'GET').upper()
     base, _, query = positional[0].partition('?')
     params = dict(part.partition('=')[::2] for part in query.split('&') if part)
@@ -323,16 +327,6 @@ def project(args: list[str], state: dict) -> str:
         options = [{'id': option_id(n), 'name': n} for n in state.get('status_options', DEFAULT_STATUS)]
         fields = [{'id': 'PVTSSF_status', 'name': 'Status', 'type': 'ProjectV2SingleSelectField', 'options': options}]
         return json.dumps({'fields': fields}) + '\n'
-    if sub == 'item-list':
-        project_row = find_project(state, opts['--owner'], positional[0])
-        rows = []
-        for item in project_row['items']:
-            issue = issue_by_url(state, item['url'])
-            rows.append({'id': item['id'], 'status': item.get('status', ''),
-                         'content': {'type': 'Issue', 'url': item['url'], 'title': issue['title'],
-                                     'body': issue.get('body', ''), 'number': issue['number'],
-                                     'repository': ISSUE_URL.match(item['url']).group(1) + '/' + ISSUE_URL.match(item['url']).group(2)}})
-        return json.dumps({'items': rows, 'totalCount': len(rows)}) + '\n'
     if sub == 'item-add':
         project_row = find_project(state, opts['--owner'], positional[0])
         url = opts['--url']
@@ -357,6 +351,86 @@ def project(args: list[str], state: dict) -> str:
                     return ''
         raise Fail(1, 'could not find project item')
     raise Unsupported('project ' + sub)
+
+
+def _field(fields: list[str], name: str):
+    values = [f.split('=', 1)[1] for f in fields if f.split('=', 1)[0] == name]
+    return values[-1] if values else None
+
+
+def unknown_issue_payload(number: int) -> dict:
+    """GitHub's answer for a deleted, transferred or never-existing Issue (HTTP 200, errors + null issue)."""
+    return {'data': {'repository': {'issue': None}},
+            'errors': [{'type': 'NOT_FOUND', 'path': ['repository', 'issue'],
+                        'message': f'Could not resolve to an Issue with the number of {number}.'}]}
+
+
+def graphql(fields: list[str], state: dict) -> str:
+    """The two Project reads the controller sends (`projectV2.items`, `issue.projectItems`); others are unmodelled."""
+    query = _field(fields, 'query') or ''
+    if 'projectV2(' in query:
+        if not OWNER_PROJECT_FIELD.search(query):
+            # Live GitHub: `projectV2` exists only on ProjectV2Owner, never directly on RepositoryOwner.
+            raise Fail(1, "GraphQL: Field 'projectV2' doesn't exist on type 'RepositoryOwner' (repositoryOwner)")
+        if state.get('reject_project_items_query') and re.search(r'\bitems\s*\([^)]*\bquery\s*:', query):
+            error = {'data': None, 'errors': [{'type': 'argumentNotAccepted',
+                                              'message': "Field 'items' doesn't accept argument 'query'"}]}
+            raise Fail(1, 'gh: GraphQL validation error', json.dumps(error))
+        owner, number = _field(fields, 'owner'), int(_field(fields, 'number'))
+        project_row = next((p for p in state.get('projects', [])
+                            if p['number'] == number and find_owner(state, owner) == p['owner']), None)
+        if project_row is None:
+            return json.dumps({'data': {'repositoryOwner': {'projectV2': None}, 'rateLimit': {'cost': 1}}}) + '\n'
+        rows = list(project_row['items'])
+        wanted = _field(fields, 'q')
+        if wanted:
+            if not wanted.startswith('-status:'):
+                raise Fail(1, "HTTP 200: Invalid query filter (only -status: is modelled)")
+            excluded = {s.strip().lower() for s in wanted[len('-status:'):].split(',')}
+            rows = [r for r in rows if str(r.get('status') or '').lower() not in excluded]
+        start = int(_field(fields, 'after') or 0)
+        page = rows[start:start + 100]
+        has_next = start + 100 < len(rows)
+        nodes = [_graphql_item(state, row) for row in page]
+        conn = {'totalCount': len(rows), 'pageInfo': {'hasNextPage': has_next,
+                                                       'endCursor': str(start + 100) if has_next else None},
+                'nodes': nodes}
+        return json.dumps({'data': {'repositoryOwner': {'projectV2': {'items': conn}}},
+                           'rateLimit': {'cost': 1}}) + '\n'
+    if 'projectItems(' in query:
+        owner, name = _field(fields, 'owner'), _field(fields, 'name')
+        number = int(_field(fields, 'number'))
+        repo = find_repo(state, owner, name)
+        issue = next((i for i in state.get('issues', {}).get(repo['full_name'].lower(), [])
+                      if i['number'] == number), None)
+        if issue is None:
+            # Live GitHub: a missing Issue is HTTP 200 with a NOT_FOUND error; gh exits 1 and keeps the JSON on stdout.
+            raise Fail(1, f'gh: Could not resolve to an Issue with the number of {number}.',
+                       json.dumps(unknown_issue_payload(number)) + '\n')
+        nodes = []
+        for project_row in state.get('projects', []):
+            for row in project_row['items']:
+                if issue_by_url(state, row['url']) is issue:
+                    item = _graphql_item(state, row)
+                    item['project'] = {'number': project_row['number'],
+                                       'owner': {'__typename': 'Organization', 'login': project_row['owner']}}
+                    nodes.append(item)
+        start = int(_field(fields, 'after') or 0)
+        has_next = start + 100 < len(nodes)
+        conn = {'totalCount': len(nodes), 'pageInfo': {'hasNextPage': has_next,
+                                                       'endCursor': str(start + 100) if has_next else None},
+                'nodes': nodes[start:start + 100]}
+        return json.dumps({'data': {'repository': {'issue': {'projectItems': conn}}},
+                           'rateLimit': {'cost': 1}}) + '\n'
+    raise Unsupported('graphql query')
+
+
+def _graphql_item(state: dict, row: dict) -> dict:
+    issue = issue_by_url(state, row['url'])
+    status = row.get('status') or None
+    return {'id': row['id'], 'type': 'ISSUE', 'status': {'name': status} if status else None, 'priority': None,
+            'content': {'__typename': 'Issue', 'number': issue['number'], 'title': issue['title'],
+                        'url': row['url'], 'body': issue.get('body', '')}}
 
 
 def release_api(path: str, state: dict) -> str:
@@ -470,7 +544,7 @@ def run_invocation(argv: list[str], state: dict, body: str | None = None) -> tup
     try:
         return 0, handle(argv, state, body), ''
     except Fail as exc:
-        return exc.rc, '', exc.message + '\n'
+        return exc.rc, exc.stdout, exc.message + '\n'
     except Exception as exc:  # fail closed: an internal error is never success
         return 4, '', f'fake gh: internal error: {exc}\n'
 

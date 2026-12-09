@@ -60,7 +60,8 @@ class ReviewTransition(unittest.TestCase):
             'issue:68':{'failures':7,'until':9999999999,
                         'reason':'Independent review incomplete or rejected'},
             'issue:99':{'failures':2,'until':10000,'reason':'Other error'}})
-        with patch.object(self.w,'_cycle') as cycle,patch.object(self.w,'checkout_neutral',return_value=True),patch.object(self.w,'quota_blocked',return_value=False):
+        with patch.object(self.w,'_cycle') as cycle,patch.object(self.w,'checkout_neutral',return_value=True),patch.object(self.w,'quota_blocked',return_value=False), \
+             patch.object(self.w.project,'active_items',return_value=[]):
             self.w.one_iteration()
         cycle.assert_called_once_with('issue',68,URL,None)
         self.assertEqual(m.json_read(self.w.cycle_state)['phase'],'code')

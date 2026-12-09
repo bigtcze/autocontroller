@@ -30,6 +30,8 @@ These apply to the whole installation. A key that is absent uses the default sho
 | `release_decision_timeout_seconds` | `300` | Time limit for one release decision or version call (30–3600). |
 | `projects` | `[]` | List of per-repository objects (below). At least one enabled project is needed to run. |
 
+No new keys were added for GitHub API budgeting. The idle poll spreads each project by a fixed offset of under a tenth of `poll_seconds`, derived from its name; it is not configurable.
+
 ## Per-project keys
 
 Each entry in `projects[]` describes one repository. Onboarding writes every key except `conflicting_services` and `legacy_pending_markers`. The default column shows what applies when a key is absent.
