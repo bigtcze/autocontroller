@@ -1403,6 +1403,7 @@ class ProjectWorker:
         budgeted=recovering and phase in self.RECOVERY_PHASES
         if budgeted:
             self.admit_recovery(kind,number,phase)
+        attempts_before=self.resume_attempts()
         fresh_due=self.pdir/"fresh-root-due"
         if fresh_due.exists():
             # A recovery root timed out or proved ineffective: retire it (interrupt + verify) before any fresh root.
@@ -1412,6 +1413,12 @@ class ProjectWorker:
                 if retired.returncode: raise ControllerError("timed-out root not retired")
                 LOG.info("%s: timed-out project recovery marker retired before fresh admission",self.name)
             except Exception as exc:
+                if self.fresh_flag_is_budget():
+                    # The budget's own request cannot be satisfied yet (e.g. the checkout is mid-rebase). Dropping the
+                    # flag and the count lets the next admission continue the same root, which can repair the checkout.
+                    self.clear_recovery_budget()
+                    LOG.warning("%s: budget fresh-root request refused; budget reset, same-root recovery continues: %s",self.name,exc)
+                    return 75,"fresh-root request refused; budget reset, same-root recovery retried"
                 LOG.critical("%s: timed-out recovery root not verified inactive; fresh root deferred, checkpoint retained: %s",self.name,exc)
                 return 75,"previous root not verified inactive; fresh root deferred, checkpoint retained"
             fresh_due.unlink(missing_ok=True)
@@ -1457,10 +1464,10 @@ class ProjectWorker:
                 self.current=None
             if self.global_cfg.get("_memory_runtime") is not None and not self.pending.exists():
                 (self.pdir/"memory-grant.json").unlink(missing_ok=True)
-            # An admitted same-root recovery that returned on its own is an attempt; controller stop, drain and quota
-            # deferral are not (they say nothing about the root's effectiveness).
-            if budgeted and not self.stop.is_set() and not self.quota_blocked() and \
-                    not drain_requested(self.state_home,self.lock_path):
+            # Only a turn the wrapper admitted is an attempt: it increments resume_attempts on the marker. A refusal
+            # (quota evidence changed, root not stopped, API outage, live guard) changes nothing and counts nothing.
+            if budgeted and self.resume_attempts()>attempts_before and not self.stop.is_set() \
+                    and not self.quota_blocked() and not drain_requested(self.state_home,self.lock_path):
                 self.count_recovery_attempt(kind,number,phase)
             if stopped:
                 self.prune_logs()
@@ -1683,6 +1690,29 @@ class ProjectWorker:
     # Same-root recovery budget (issue #92). The record lives in recovery.json, so it survives restarts.
     RECOVERY_PHASES = ("code", "repair")
     RECOVERY_FRESH_AFTER = 2
+    # Written only by the budget; distinguishes its flag from the #85 timeout flag ("recovery timeout").
+    BUDGET_FLAG_TEXT = "recovery attempts without progress\n"
+
+    def resume_attempts(self) -> int:
+        """The wrapper's count of admitted recovery turns on the pending marker (0 when absent or unreadable)."""
+        marker = json_read(self.pending, {})
+        try:
+            return int(marker.get("resume_attempts", 0)) if isinstance(marker, dict) else 0
+        except (TypeError, ValueError):
+            return 0
+
+    def clear_recovery_budget(self):
+        """Forget the budget: a stale fresh-root flag it created and its count. Called when the phase advances."""
+        if self.fresh_flag_is_budget():
+            (self.pdir / "fresh-root-due").unlink(missing_ok=True)
+        self.set_recovery_record(None)
+
+    def fresh_flag_is_budget(self) -> bool:
+        flag = self.pdir / "fresh-root-due"
+        try:
+            return flag.read_text(encoding="utf-8") == self.BUDGET_FLAG_TEXT
+        except OSError:
+            return False
 
     def recovery_evidence(self) -> dict | None:
         """Authoritative, deterministic failure evidence: checkout HEAD and a digest of the porcelain status.
@@ -1729,7 +1759,7 @@ class ProjectWorker:
             return
         if int(record.get("count", 0)) >= self.RECOVERY_FRESH_AFTER:
             with (self.pdir / "fresh-root-due").open("w", encoding="utf-8") as flag:
-                flag.write("recovery attempts without progress\n")
+                flag.write(self.BUDGET_FLAG_TEXT)
                 flag.flush()
                 os.fsync(flag.fileno())
 
@@ -1881,6 +1911,8 @@ class ProjectWorker:
                                     if k not in ("ready_sha", "review_evidence", "retry_same_task",
                                                  "settled_blocker", "agent_blocked_reason", "agent_completed_phase")}
                         restored["phase"] = "code"
+                        # Checked once against GitHub by _cycle before any agent pass: the work may already be finished.
+                        restored["legacy_restored"] = True
                         reason = str(blocked.get("reason") or "")[:300]
                         restored["review_feedback"] = (
                             "The previous run reported an obstacle" + (f": {reason}" if reason else "") + ". "
@@ -3436,6 +3468,7 @@ class ProjectWorker:
             if item is not None and item["status"].lower() != "done":
                 self.project.set_status(item,"Done")
         self.clear_retry(f"{kind}:{number}")
+        self.clear_recovery_budget()
         self.cycle_state.unlink(missing_ok=True)
         self.notice(f"delivered:{kind}:{number}",
                     f"{kind} #{number} delivered: PR merged with required CI green on resulting main",
@@ -3833,6 +3866,23 @@ class ProjectWorker:
                     self.cycle_state.unlink(missing_ok=True)
                 return
 
+        if checkpoint.get("legacy_restored"):
+            # One-time check of a checkpoint restored from a parked record: drop it when GitHub shows its work is
+            # finished (as the removed prune did), otherwise clear the tag and proceed. Reads fail closed (raise).
+            if kind == "issue" and issue_state(self.repo, number) == "closed":
+                finished = True
+            else:
+                finished = bool(pr) and (pr.get("merged_at") is not None or pr.get("state") == "closed")
+            if finished:
+                self.notice(f"legacy-restored-dropped:{key}",
+                            f"{key}: restored legacy checkpoint's work is already finished on GitHub; dropped",
+                            warning=False)
+                self.clear_retry(key)
+                self.cycle_state.unlink(missing_ok=True)
+                return
+            checkpoint.pop("legacy_restored", None)
+            self.save_checkpoint(checkpoint)
+
         if phase == "code":
             if pr and pr.get("merged_at"):
                 # Never retrofit a merge that bypassed the controller's CI gate.
@@ -3924,6 +3974,7 @@ class ProjectWorker:
             checkpoint.update(phase="ci",pr_number=pr["number"],retry_same_task=True)
             checkpoint.pop("review_feedback",None)
             self.save_checkpoint(checkpoint)
+            self.clear_recovery_budget()
             self.clear_retry(key)
             return
 

@@ -142,6 +142,67 @@ class LegacyParkedMigrationTests(UnifiedRecoveryBase):
         self.assertEqual(self.checkpoint()['number'], 12)
 
 
+class LegacyRestoredCheckpointTests(UnifiedRecoveryBase):
+    """A checkpoint restored from a parked record is checked once against GitHub before any work resumes.
+
+    Its work may already be gone (merged/closed PR, closed Issue). That case drops it with its retry entry, as the
+    removed prune did, so normal scheduling continues. An ambiguous read raises and drops nothing.
+    """
+
+    def restore_and_cycle(self, *, issue_state='open', linked=None, pr=None, gh_error=None):
+        self.write_retries({'issue:12': legacy_parked()})
+        self.worker.migrate_legacy_blockers()
+        seen = []
+
+        def record_then_stop(*args, **kwargs):
+            seen.append(self.checkpoint())
+            return 1, ''
+
+        with patch.object(m, 'issue_state', side_effect=gh_error or (lambda repo, number: issue_state)), \
+                patch.object(m, 'linked_issue_pr', return_value=linked), \
+                patch.object(m, 'pr_data', return_value=pr), \
+                patch.object(m, 'renovate_prs', return_value=[]), \
+                patch.object(self.worker, 'quota_blocked', return_value=False), \
+                patch.object(self.worker, 'checkout_neutral', return_value=True), \
+                patch.object(self.worker, 'run_wrapper', side_effect=record_then_stop):
+            self.worker._cycle('issue', 12, URL, None)
+        return seen
+
+    @staticmethod
+    def pr(state='open', merged=False):
+        return {'number': PR, 'state': state, 'merged_at': 'x' if merged else None, 'draft': False,
+                'base': {'ref': 'main'}, 'head': {'sha': SHA}, 'html_url': 'u'}
+
+    def test_restored_checkpoint_with_a_merged_linked_pr_is_dropped_not_raised(self):
+        seen = self.restore_and_cycle(linked={'number': PR}, pr=self.pr('closed', merged=True))
+        self.assertEqual(seen, [], 'no agent run starts for work that GitHub already finished')
+        self.assertIsNone(self.checkpoint(), 'the stale checkpoint is dropped, so scheduling continues')
+        self.assertNotIn('issue:12', self.retries(), 'the legacy retry entry is dropped with it')
+
+    def test_restored_checkpoint_for_a_closed_issue_is_dropped(self):
+        seen = self.restore_and_cycle(issue_state='closed')
+        self.assertEqual(seen, [])
+        self.assertIsNone(self.checkpoint())
+        self.assertNotIn('issue:12', self.retries())
+
+    def test_restored_checkpoint_whose_linked_pr_was_closed_unmerged_is_dropped(self):
+        seen = self.restore_and_cycle(linked={'number': PR}, pr=self.pr('closed'))
+        self.assertEqual(seen, [])
+        self.assertIsNone(self.checkpoint())
+
+    def test_still_open_work_resumes_and_the_restore_tag_is_cleared(self):
+        seen = self.restore_and_cycle(linked={'number': PR}, pr=self.pr('open'))
+        self.assertEqual(len(seen), 1, 'the open task reaches its agent pass')
+        self.assertNotIn('legacy_restored', seen[0], 'the one-time check tag is cleared before the run')
+        self.assertEqual(seen[0]['number'], 12)
+
+    def test_ambiguous_github_read_raises_and_keeps_the_checkpoint_and_retry(self):
+        with self.assertRaises(m.ControllerError):
+            self.restore_and_cycle(gh_error=m.ControllerError('GitHub unavailable'))
+        self.assertEqual(self.checkpoint()['number'], 12, 'an unverified restore is never dropped')
+        self.assertIn('issue:12', self.retries())
+
+
 class AgentObstacleNeverTerminalTests(UnifiedRecoveryBase):
     """An AUTOCONTROLLER_BLOCKED line in agent output is diagnostic context, not a suspended state.
 
