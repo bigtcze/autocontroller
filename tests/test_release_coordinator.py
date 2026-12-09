@@ -2968,6 +2968,75 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
         self.assertEqual(self.coord()['phase'], 'qualify', 'release proceeds without any manual unblocking')
         self.assertEqual(self._repairs(), [], 'no repair Issue was ever needed')
 
+    # Finding 6: legacy "disabled release workflow" repair Issues (pre-#92 builds) are closed by the gate once the
+    # workflow is ready or disabled. Only an exact marker + controller author + legacy disabled line matches.
+    LEGACY_DISABLED_LINE = 'AUTOCONTROLLER_BLOCKED: release workflow disabled in repository settings'
+
+    def _legacy_disabled_issue(self, *, author=None, body_line=None, title='Release workflow needs repair'):
+        marker = ctl.ProjectWorker.RELEASE_WORKFLOW_MARKER.format(wf='release.yml')
+        body = (f"{marker}\nRelease is paused. The native release workflow `.github/workflows/release.yml` is "
+                f"disabled. This is fixed by the repository owner re-enabling it.\n"
+                f"{self.LEGACY_DISABLED_LINE if body_line is None else body_line}")
+        return self.store.add_issue(REPO, title=title, body=body, project=PROJECT, status='Backlog',
+                                    author=author or dict(VIEWER), labels=('release-blocker',))
+
+    def _issue_closed(self, n):
+        return self.store.issue(REPO, n)['state'] == 'closed'
+
+    def test_legacy_disabled_issue_is_closed_once_the_workflow_is_active(self):
+        self._due_feature()
+        n = self._legacy_disabled_issue()
+        self.run_release()
+        self.assertTrue(self._issue_closed(n), 'a legacy disabled Issue closes once the workflow is active')
+        closes = [a for a in self.store.mutation_argvs(['gh', 'issue', 'close']) if str(n) in a]
+        self.assertEqual(len(closes), 1, 'closed exactly once')
+        self.assertEqual(closes[0][closes[0].index('--reason') + 1], 'completed', 'closed with reason completed')
+        self.assertEqual(self.store.project_status(PROJECT, n), 'Done')
+        self.assertEqual(len(self.store.read()['repos'][REPO]['comments'].get(str(n), [])), 1,
+                         'one fixed comment explains the closure')
+        self.run_release()
+        self.assertEqual(len(self.store.read()['repos'][REPO]['comments'].get(str(n), [])), 1,
+                         'a second pass is a no-op: no second comment')
+
+    def test_legacy_disabled_issue_is_closed_while_the_workflow_is_disabled(self):
+        # While disabled no Issue is needed: the leftover legacy Issue is closed, and the owner setting still holds.
+        self._due_feature()
+        n = self._legacy_disabled_issue()
+        self.store.set_workflow(REPO, 'release.yml', state='disabled_manually')
+        self.run_release()
+        self.assertTrue(self._issue_closed(n))
+        # The fixed closing comment and close are the only writes; no coordinator, approval or tag is created.
+        self.assertIsNone(self.coord().get('number'), 'no coordinator Issue is created while disabled')
+        self.assertIsNone(self.store.tag(REPO, 'v1.3.0'), 'no tag is pushed while disabled')
+        self.assertFalse(self.store.read()['repos'][REPO].get('dispatches'))
+
+    def test_foreign_author_legacy_look_alike_is_untouched(self):
+        self._due_feature()
+        n = self._legacy_disabled_issue(author={'login': 'mallory', 'type': 'User', 'id': 9999})
+        self.run_release()
+        self.assertFalse(self._issue_closed(n), 'a marker-matched Issue from a foreign author is never touched')
+        self.assertEqual(self.store.project_status(PROJECT, n), 'Backlog')
+
+    def test_missing_workflow_repair_issue_is_untouched(self):
+        # A `broken` (missing workflow) repair Issue is not a legacy disabled Issue: it must stay open.
+        self._due_feature()
+        self.store.set_workflow(REPO, 'release.yml', removed=True)
+        self.run_release()
+        repairs = self._repairs()
+        self.assertEqual(len(repairs), 1)
+        self.run_release()
+        self.assertFalse(self.store.issue(REPO, repairs[0]['number'])['state'] == 'closed',
+                         'a repair Issue for a missing workflow is never closed by the cleanup')
+
+    def test_unknown_read_leaves_the_legacy_issue_untouched(self):
+        self._due_feature()
+        n = self._legacy_disabled_issue()
+        self.store.set_workflow(REPO, 'release.yml', fault='HTTP 503 Service Unavailable')
+        self.run_release()
+        self.assertFalse(self._issue_closed(n), 'an unknown readiness read never closes an Issue')
+        self.assertEqual(self.store.read()['repos'][REPO]['comments'].get(str(n), []), [],
+                         'an unknown read posts no comment either')
+
     def test_deleted_registered_workflow_is_missing_not_disabled(self):
         # GitHub keeps the record of a workflow whose file was deleted, reporting state 'deleted'. That is a missing
         # file: one repair Issue asking for a PR that restores it, with no owner-settings BLOCKED instruction.

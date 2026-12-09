@@ -3375,16 +3375,49 @@ class ProjectWorker:
                     f"release workflow {wf} is not ready ({reason}); repair Issue #{number} admitted",
                     period=86400)
 
+    LEGACY_DISABLED_LINE = "AUTOCONTROLLER_BLOCKED: release workflow disabled in repository settings"
+
+    def close_legacy_disabled_issues(self, viewer: dict, wf: str):
+        """Close pre-#92 "release workflow disabled" repair Issues, once the gate has observed ready or disabled.
+
+        Matches only open, non-PR `release-blocker` Issues that carry the exact marker for this workflow, the
+        controller's own numeric author id, and the exact legacy disabled line. A read failure raises and closes
+        nothing. Each closure posts one fixed comment, closes with reason completed, and sets the Project item to
+        Done when the item is on this board. Idempotent: a closed Issue is no longer listed.
+        """
+        marker = self.RELEASE_WORKFLOW_MARKER.format(wf=wf)
+        rows = gh_api_pages(f"repos/{self.repo}/issues?state=open&creator={viewer['login']}&labels={urllib.parse.quote(self.blocker_label(), safe='')}&per_page=100")
+        for row in rows:
+            if not (isinstance(row, dict) and not row.get("pull_request")
+                    and isinstance(row.get("user"), dict) and row["user"].get("id") == viewer["id"]):
+                continue
+            lines = str(row.get("body") or "").splitlines()
+            if not lines or lines[0].strip() != marker or self.LEGACY_DISABLED_LINE not in lines:
+                continue
+            number = int(row["number"])
+            gh_json("api", "--method", "POST", f"repos/{self.repo}/issues/{number}/comments",
+                    "-f", "body=This legacy hold is no longer used: a disabled release workflow now pauses releases "
+                           "without an Issue, and release resumes automatically once the workflow is active. "
+                           "No action is needed.")
+            command(["gh", "issue", "close", str(number), "--repo", self.repo, "--reason", "completed"], timeout=90)
+            item = self.project.item(number)
+            if item is not None and item["status"].lower() != "done":
+                self.project.set_status(item, "Done")
+            self.notice(f"legacy-workflow-issue-closed:{number}",
+                        f"legacy release workflow hold #{number} closed; the workflow is ready or disabled", warning=False)
+
     def release_workflow_gate(self, viewer: dict, main: str) -> bool:
         """True only when the native release workflow is ready. Definitive breakage admits one repair Issue."""
         state,reason=self.release_workflow_state(main)
         if state=="ready":
+            self.close_legacy_disabled_issues(viewer, str(self.release_cfg.get("workflow","release.yml")))
             return True
         if state=="broken":
             self.ensure_workflow_repair_issue(viewer,reason)
             return False
         if state=="disabled":
-            # Owner setting, not a repository defect: no Issue. Re-evaluated on every pass.
+            # Owner setting, not a repository defect: no Issue is needed. Legacy holds from earlier builds are closed.
+            self.close_legacy_disabled_issues(viewer, str(self.release_cfg.get("workflow","release.yml")))
             self.notice("release-workflow-disabled","release workflow is disabled in repository settings; release waits until it is active again",period=86400)
             return False
         # Stable message (dedupe works): the reason is a fixed class, never raw GitHub error text.

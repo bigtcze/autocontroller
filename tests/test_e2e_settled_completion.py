@@ -551,11 +551,6 @@ class MemoryGrantCleanupTests(SettledBase):
         self.assertFalse(grant.exists(), 'the memory grant is removed with the released marker')
 
 
-if __name__ == '__main__':
-    import unittest
-    unittest.main()
-
-
 class AgentObstacleRetryE2ETests(SettledBase):
     """Issue #92 S1: an agent-reported obstacle is never terminal or suspended.
 
@@ -618,3 +613,8 @@ class AgentObstacleRetryE2ETests(SettledBase):
         self.assertGreaterEqual(len(self.sessions('code')), 2, 'the same Issue runs the agent again')
         self.assertEqual(self.gh.issue(R, issue)['state'], 'open', 'still not closed by the obstacle')
         self.assertNotEqual(self.gh.project_status('example-owner/1', issue), 'Done')
+
+
+if __name__ == '__main__':
+    import unittest
+    unittest.main()
