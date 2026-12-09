@@ -453,6 +453,35 @@ class ApiOutageTests(ActiveSessionBase):
         self.assertTrue(self.pending_marker().exists(), 'the pending marker is kept for a later retry')
 
 
+class ClearUnstartedTests(ActiveSessionBase):
+    """`--clear-unstarted` on a session-bearing marker (issue #99): cleared only when nothing ever started."""
+
+    def seed_owned_root(self, sid: str) -> None:
+        """An allocated root as the guard creates it: the checkout, the marker title and the ownership metadata."""
+        self.seed_root(sid)
+        self.world.opencode_store(lambda doc: doc['sessions'][sid].update(
+            metadata={'autocontroller': {'project': 'alpha', 'root': True}}))
+
+    def test_allocated_owned_root_with_no_execution_is_cleared(self):
+        # A guarded run whose `opencode run` failed before any execution leaves status `running`.
+        self.seed_marker('ses_unstarted', status='running')
+        self.seed_owned_root('ses_unstarted')
+        rc, out = self.direct('--clear-unstarted', quota=True)
+        self.assertEqual(rc, 0, out)
+        self.assertFalse(self.pending_marker().exists(), 'the unstarted marker is removed')
+
+    def test_owned_root_with_a_started_execution_is_preserved(self):
+        import e2e_opencode as op
+        self.seed_marker('ses_started', status='running')
+        self.seed_owned_root('ses_started')
+        op._execution(self.world.e2e, 'ses_started', 'started')
+        op._execution(self.world.e2e, 'ses_started', 'failed', reason='scripted-exit')
+        rc, out = self.direct('--clear-unstarted', quota=True)
+        self.assertEqual(rc, 2, out)
+        self.assertIn('UNSTARTED QUOTA MARKER PRESERVED', out)
+        self.assertTrue(self.pending_marker().exists(), 'a root that ever executed keeps its marker')
+
+
 class InterruptOwnedTests(ActiveSessionBase):
     def test_interrupts_owned_root_then_descendants_never_the_foreign_root(self):
         self.seed_marker('ses_owned')

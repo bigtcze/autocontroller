@@ -1189,6 +1189,18 @@ def clear_unstarted():
     if not STATE.exists():
         raise RuntimeError("No quota marker to clear")
     marker=load_marker()
+    if marker.get("session_id") and os.environ.get("AUTONOMY_QUOTA_STATE"):
+        # observe_pending proves no execution ever started in the owned root (or that it was never created).
+        # Its status is not required: a run whose `opencode run` failed before execution leaves `running`.
+        if previous_guard_alive(marker):
+            raise RuntimeError("Marker may belong to a live guard; refusing removal")
+        if observe_pending()["state"]!="unstarted":
+            raise RuntimeError("Pending root is not proven unstarted; refusing removal")
+        if active_sessions() or not repo_ready():
+            raise RuntimeError("Session active or checkout not safe to retry; refusing removal")
+        STATE.unlink()
+        log("Cleared verified unstarted session marker; same task may retry")
+        return 0
     if marker.get("status")!="starting" or previous_guard_alive(marker):
         raise RuntimeError("Marker may belong to a live/committed session; refusing removal")
     session_id=marker.get("session_id")
