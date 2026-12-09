@@ -3111,32 +3111,125 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
     def _issue_closed(self, n):
         return self.store.issue(REPO, n)['state'] == 'closed'
 
-    def test_foreign_author_legacy_look_alike_is_untouched(self):
+    def test_settled_marker_on_a_closed_issue_is_released_and_the_project_moves_on(self):
+        # M1: a settled wrapper marker must not keep a checkpoint for a closed Issue alive forever. The wrapper's
+        # release (stubbed here, deleting the marker as the wrapper does) runs, then the checkpoint is dropped.
         self._due_feature()
-        n = self._legacy_disabled_issue(author={'login': 'mallory', 'type': 'User', 'id': 9999})
-        self.run_release()
-        self.assertFalse(self._issue_closed(n), 'a marker-matched Issue from a foreign author is never touched')
-        self.assertEqual(self.store.project_status(PROJECT, n), 'Backlog')
+        n = self.store.add_issue(REPO, title='feat: closed by hand', body='x', project=PROJECT, status='In Progress')
+        self.store.set_issue_state(REPO, n, 'closed')
+        ctl.json_atomic(self.worker.cycle_state, {'kind': 'issue', 'number': n, 'url': f'https://github.com/{REPO}/issues/{n}',
+                                                  'phase': 'code', 'started': 1.0})
+        ctl.json_atomic(self.worker.pending, {'status': 'settled', 'session_id': 'ses-1', 'settled_message': 'msg-1'})
+        released = []
 
-    def test_missing_workflow_repair_issue_is_untouched(self):
-        # A `broken` (missing workflow) repair Issue is not a legacy disabled Issue: it must stay open.
+        def release(worker):
+            released.append(True)
+            worker.pending.unlink(missing_ok=True)
+            return True
+        runs = []
+        with mock.patch.object(ctl.ProjectWorker, 'observe_pending',
+                               return_value={'state': 'settled', 'evidence': [], 'text': ''}), \
+                mock.patch.object(ctl.ProjectWorker, 'release_settled', autospec=True, side_effect=release), \
+                mock.patch.object(ctl.ProjectWorker, 'run_wrapper', autospec=True,
+                                  side_effect=lambda *a, **k: runs.append(a) or (0, '')):
+            self.worker.one_iteration()
+        self.assertEqual(released, [True], 'the settled marker is released through the wrapper once')
+        self.assertFalse(self.worker.cycle_state.exists(), 'the checkpoint for the closed Issue is dropped')
+        self.assertEqual(runs, [], 'no paid run')
+
+    def test_active_marker_on_a_closed_issue_is_never_released(self):
+        # M1 guard: only a settled marker is released. An active marker stops the pass before any release.
+        self._due_feature()
+        n = self.store.add_issue(REPO, title='feat: closed by hand', body='x', project=PROJECT, status='In Progress')
+        self.store.set_issue_state(REPO, n, 'closed')
+        ctl.json_atomic(self.worker.cycle_state, {'kind': 'issue', 'number': n, 'url': f'https://github.com/{REPO}/issues/{n}',
+                                                  'phase': 'code', 'started': 1.0})
+        ctl.json_atomic(self.worker.pending, {'status': 'running', 'session_id': 'ses-1'})
+        with mock.patch.object(ctl.ProjectWorker, 'observe_pending',
+                               return_value={'state': 'active', 'evidence': [], 'text': ''}), \
+                mock.patch.object(ctl.ProjectWorker, 'release_settled', autospec=True,
+                                  side_effect=AssertionError('an active marker is never released')):
+            self.worker.one_iteration()
+        self.assertTrue(self.worker.pending.exists())
+        self.assertTrue(self.worker.cycle_state.exists())
+
+    def _identity_issue(self, body, *, author=None, title='Release workflow needs repair'):
+        return self.store.add_issue(REPO, title=title, body=body, project=PROJECT, status='Backlog',
+                                    author=author or dict(VIEWER), labels=('release-blocker',))
+
+    def _legacy_body(self, *, wf='release.yml', marker_first=True, legacy_line=True):
+        marker = ctl.ProjectWorker.RELEASE_WORKFLOW_MARKER.format(wf=wf)
+        text = ['Release is paused. The native release workflow is disabled.']
+        if legacy_line:
+            text.append(self.LEGACY_DISABLED_LINE)
+        lines = [marker, *text] if marker_first else ['Intro text.', marker, *text]
+        return '\n'.join(lines)
+
+    def _assert_reconcile_leaves_untouched(self, n, *, pull=False):
+        """The real reconciliation must close nothing, comment nothing and move no item; its flag is still written."""
+        self.worker.reconcile_legacy_workflow_issues()
+        self.assertEqual(self.store.mutation_argvs(['gh', 'issue', 'close']), [], 'nothing is closed')
+        self.assertEqual(self.store.read()['repos'][REPO]['comments'].get(str(n), []), [], 'nothing is commented')
+        if pull:
+            self.assertEqual(self.store.read()['repos'][REPO]['prs'][str(n)]['state'], 'open')
+        else:
+            self.assertFalse(self._issue_closed(n))
+            self.assertEqual(self.store.project_status(PROJECT, n), 'Backlog', 'no Project item changes')
+        self.assertTrue((self.worker.pdir / ctl.ProjectWorker.LEGACY_FLAG).exists(),
+                        'the one-time step still completes')
+
+    def test_same_login_with_another_numeric_id_is_untouched(self):
+        n = self._identity_issue(self._legacy_body(), author={'login': VIEWER['login'], 'type': 'User', 'id': 9999})
+        self._assert_reconcile_leaves_untouched(n)
+
+    def test_foreign_author_legacy_look_alike_is_untouched(self):
+        n = self._identity_issue(self._legacy_body(), author={'login': 'mallory', 'type': 'User', 'id': 9999})
+        self._assert_reconcile_leaves_untouched(n)
+
+    def test_marker_on_a_non_first_line_is_untouched(self):
+        n = self._identity_issue(self._legacy_body(marker_first=False))
+        self._assert_reconcile_leaves_untouched(n)
+
+    def test_marker_for_another_workflow_is_untouched(self):
+        n = self._identity_issue(self._legacy_body(wf='ci.yml'))
+        self._assert_reconcile_leaves_untouched(n)
+
+    def test_pull_request_with_the_legacy_body_is_untouched(self):
+        n = self.store.add_pr(REPO, title='Release workflow needs repair', body=self._legacy_body(),
+                              head_sha='c' * 40, user=dict(VIEWER))
+        self.store._txn(lambda d: d['repos'][REPO]['prs'][str(n)].__setitem__('labels', [{'name': 'release-blocker'}]))
+        self._assert_reconcile_leaves_untouched(n, pull=True)
+
+    def test_current_broken_workflow_repair_issue_is_untouched(self):
+        # The gate's own repair Issue for a missing workflow: right marker, no legacy line. It must stay open.
         self._due_feature()
         self.store.set_workflow(REPO, 'release.yml', removed=True)
         self.run_release()
         repairs = self._repairs()
         self.assertEqual(len(repairs), 1)
-        self.run_release()
-        self.assertFalse(self.store.issue(REPO, repairs[0]['number'])['state'] == 'closed',
-                         'a repair Issue for a missing workflow is never closed by the cleanup')
+        self._assert_reconcile_leaves_untouched(repairs[0]['number'])
 
-    def test_unknown_read_leaves_the_legacy_issue_untouched(self):
+    def test_failed_legacy_listing_admits_nothing_and_closes_nothing(self):
+        # The listing raises through one_iteration: no flag, nothing closed, no selection, no agent run.
         self._due_feature()
         n = self._legacy_disabled_issue()
-        self.store.set_workflow(REPO, 'release.yml', fault='HTTP 503 Service Unavailable')
-        self.run_release()
-        self.assertFalse(self._issue_closed(n), 'an unknown readiness read never closes an Issue')
-        self.assertEqual(self.store.read()['repos'][REPO]['comments'].get(str(n), []), [],
-                         'an unknown read posts no comment either')
+        real_pages = ctl.gh_api_pages
+
+        def listing(path, *a, **k):
+            if 'release-blocker' in path:
+                raise ctl.ControllerError('legacy listing unavailable')
+            return real_pages(path, *a, **k)
+        runs = []
+        with mock.patch.object(ctl, 'gh_api_pages', side_effect=listing), \
+                mock.patch.object(ctl.ProjectWorker, 'select_next_issue', side_effect=AssertionError('no selection')), \
+                mock.patch.object(ctl.ProjectWorker, 'run_wrapper', autospec=True,
+                                  side_effect=lambda *a, **k: runs.append(a) or (0, '')):
+            with self.assertRaises(ctl.ControllerError):
+                self.worker.one_iteration()
+        self.assertFalse((self.worker.pdir / ctl.ProjectWorker.LEGACY_FLAG).exists(), 'no flag after a failed listing')
+        self.assertFalse(self._issue_closed(n))
+        self.assertEqual(self.store.read()['repos'][REPO]['comments'].get(str(n), []), [])
+        self.assertEqual(runs, [], 'no agent run')
 
     def test_deleted_registered_workflow_is_missing_not_disabled(self):
         # GitHub keeps the record of a workflow whose file was deleted, reporting state 'deleted'. That is a missing

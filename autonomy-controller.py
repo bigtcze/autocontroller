@@ -3391,7 +3391,8 @@ class ProjectWorker:
         then close with reason completed, then post one fixed comment. Done goes first because a Backlog item holds
         release until it is terminal, and an Issue that is already closed is no longer listed, so a failed Done
         after a close would never be retried. A failed close leaves the Issue listed and Done already set, so the
-        next pass closes it. A lost comment is acceptable. A read or close failure raises before any selection or
+        next pass closes it. A failed comment raises once, like a failed close: the Issue is already closed, so the next pass does not
+        list it and writes the flag. A read, close or comment failure raises before any selection or
         agent run; the flag is written only after a complete pass, so later passes skip the step.
 
         Runs whether or not release is enabled: the Issue is a selectable Backlog item in either case.
@@ -3942,6 +3943,10 @@ class ProjectWorker:
                 # Never retrofit a merge that bypassed the controller's CI gate.
                 raise ControllerError(f"PR #{pr['number']} already merged before controller's CI/merge gate")
             if kind == "issue" and not pr and issue_state(self.repo,number)=="closed":
+                # A settled wrapper marker must not keep this checkpoint alive: release it through the wrapper's own
+                # checks, then drop the checkpoint as without a marker. Active and unresolved markers never get here.
+                if self.settled_pending() and not self.release_settled():
+                    return
                 self.notice(f"closed-unverified:{number}",
                             f"Issue #{number} is closed but has no linked reviewed PR; NOT Done")
                 self.retry(key,"Issue closed without linked PR evidence",min_seconds=900)
