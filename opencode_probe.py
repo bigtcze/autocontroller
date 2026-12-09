@@ -16,7 +16,7 @@ import urllib.parse
 from pathlib import Path
 from typing import Any
 
-from ai_quota import QUOTA_ERROR_TYPES, UNKNOWN_PENDING_SOURCE, ref_identity
+from ai_quota import DEFAULT_VARIANT, QUOTA_ERROR_TYPES, UNKNOWN_PENDING_SOURCE, ref_identity
 
 PROBE_AGENT = "autocontroller-probe"
 PROBE_TITLE = "AutoController availability probe"
@@ -116,7 +116,7 @@ class ProbeAdapter:
 
     @staticmethod
     def _entry_matches(row: Any, model: tuple[str, str, str]) -> bool:
-        """A ``/api/model`` entry is a model, not a variant: match provider and model id only."""
+        """A ``/api/model`` entry is a model: match provider and model id. The variant is checked via ``_variant_entry``."""
         return (isinstance(row, dict) and row.get("providerID") == model[0] and row.get("id") == model[1])
 
     def _location_query(self) -> str:
@@ -129,7 +129,7 @@ class ProbeAdapter:
             raise RuntimeError("Malformed active session snapshot")
         return data
 
-    def _config_preflight(self, model: tuple[str, str]) -> None:
+    def _config_preflight(self, model: tuple[str, str, str]) -> None:
         target = self._location()
         local_info = {
             "agents": {PROBE_AGENT: {"mode": "primary", "hidden": True,
@@ -197,7 +197,7 @@ class ProbeAdapter:
             raise RuntimeError("OpenCode did not load the probe configuration")
 
     @staticmethod
-    def _provider_plugins(model: tuple[str, str]) -> set[str]:
+    def _provider_plugins(model: tuple[str, str, str]) -> set[str]:
         if model[0] == "openai":
             # Both integrations may supply credentials under this provider ID.
             return {"opencode.provider.openai", "opencode.provider.chatgpt"}
@@ -269,27 +269,47 @@ class ProbeAdapter:
         return response["data"]
 
     @staticmethod
-    def _route_fingerprint(provider: Any, provider_id: str) -> dict[str, Any]:
-        """Non-secret identity of one provider route; overlay values are reduced to a digest.
+    def _overlay_digest(source: dict) -> str:
+        """SHA-256 of the canonical ``settings``/``headers``/``body`` of one route source.
 
-        Provider overlays (settings, headers, body) can carry credentials, so only a SHA-256
-        of their canonical JSON is kept in memory for comparison. Nothing is persisted or logged.
+        Overlays can carry credentials, so only the digest is kept for comparison; nothing is persisted or logged.
         """
-        if not isinstance(provider, dict) or provider.get("id") != provider_id:
-            raise RuntimeError("Provider route identity cannot be verified")
-        overlays = {key: provider.get(key) for key in ("settings", "headers", "body")}
-        digest = hashlib.sha256(json.dumps(overlays, sort_keys=True, separators=(",", ":"),
-                                           default=str).encode("utf-8")).hexdigest()
-        return {"package": provider.get("package"), "integrationID": provider.get("integrationID"),
-                "overlays": digest}
+        overlays = {key: source.get(key) for key in ("settings", "headers", "body")}
+        return hashlib.sha256(json.dumps(overlays, sort_keys=True, separators=(",", ":"),
+                                         default=str).encode("utf-8")).hexdigest()
 
     @staticmethod
-    def _model_route_fingerprint(rows: Any, model: tuple[str, str]) -> dict[str, Any]:
-        """Effective route of one model entry from the merged ``GET /api/model`` list.
+    def _route_fingerprint(provider: Any, provider_id: str) -> dict[str, Any]:
+        """Non-secret identity of one provider route; overlay values are reduced to a digest."""
+        if not isinstance(provider, dict) or provider.get("id") != provider_id:
+            raise RuntimeError("Provider route identity cannot be verified")
+        return {"package": provider.get("package"), "integrationID": provider.get("integrationID"),
+                "overlays": ProbeAdapter._overlay_digest(provider)}
+
+    @staticmethod
+    def _variant_entry(row: dict, variant: str) -> dict | None:
+        """The one ``Model.Variant`` of a model row whose overlays apply to the variant's requests.
+
+        ``default`` (the absent variant) has no variant entry. Any other variant must match exactly one
+        entry of ``variants[]`` by ``id``; zero or several is ambiguous and raises.
+        """
+        if variant == DEFAULT_VARIANT:
+            return None
+        entries = row.get("variants")
+        matches = [entry for entry in entries if isinstance(entry, dict) and entry.get("id") == variant] \
+            if isinstance(entries, list) else []
+        if len(matches) != 1:
+            raise RuntimeError("Model route identity cannot be verified")
+        return matches[0]
+
+    @staticmethod
+    def _model_route_fingerprint(rows: Any, model: tuple[str, str, str]) -> dict[str, Any]:
+        """Effective route of one model entry and its variant from the merged ``GET /api/model`` list.
 
         OpenCode v2.4.4 applies provider-level and model-level overlays into each returned
         ``Model.Info``, so ``package``, ``settings``, ``headers`` and ``body`` are the effective
-        values. Exactly one row must match ``providerID``/``id``; zero or several is ambiguous.
+        values. A variant's own ``settings``/``headers``/``body`` are merged into its requests
+        (``withVariant``), so they are digested too. Exactly one row must match ``providerID``/``id``.
         """
         if not isinstance(rows, list):
             raise RuntimeError("Model route identity cannot be verified")
@@ -297,13 +317,13 @@ class ProbeAdapter:
         if len(matches) != 1 or not isinstance(matches[0], dict):
             raise RuntimeError("Model route identity cannot be verified")
         row = matches[0]
-        overlays = {key: row.get(key) for key in ("settings", "headers", "body")}
-        digest = hashlib.sha256(json.dumps(overlays, sort_keys=True, separators=(",", ":"),
-                                           default=str).encode("utf-8")).hexdigest()
         model_id = row.get("modelID")
         if not isinstance(model_id, str) or not model_id.strip():
             raise RuntimeError("Model route identity cannot be verified")
-        return {"modelID": model_id, "package": row.get("package"), "overlays": digest}
+        variant_entry = ProbeAdapter._variant_entry(row, model[2])
+        variant_digest = ProbeAdapter._overlay_digest(variant_entry) if variant_entry is not None else None
+        return {"modelID": model_id, "package": row.get("package"),
+                "overlays": ProbeAdapter._overlay_digest(row), "variant": variant_digest}
 
     def _integration_connection_fingerprint(self, integration_id: str, query: str, target: str) -> tuple:
         """Return only the selected connection's non-secret identity for a location."""
@@ -331,7 +351,7 @@ class ProbeAdapter:
             return ("env", name)
         raise RuntimeError("Integration connection identity cannot be verified")
 
-    def _verify_provider_route(self, model: tuple[str, str]) -> None:
+    def _verify_provider_route(self, model: tuple[str, str, str]) -> None:
         """The probe's effective route must equal the route of each project that produced evidence.
 
         The route has two layers: the provider (``GET /api/provider/<id>``: package, integrationID,
@@ -390,7 +410,7 @@ class ProbeAdapter:
                     or project_connection != probe_connection):
                 raise RuntimeError("Provider route differs from a project location")
 
-    def _verify_runtime_isolation(self, model: tuple[str, str]) -> None:
+    def _verify_runtime_isolation(self, model: tuple[str, str, str]) -> None:
         plugins = self._rows(self._location_data("/api/plugin"))
         required = {"opencode.config.agent", "opencode.models.dev", "opencode.config.provider",
                     "opencode.provider.dynamic", "opencode.config.compaction", "opencode.config.policy"}
@@ -414,8 +434,11 @@ class ProbeAdapter:
                 or agent.get("instructions") or agent.get("steps") != 1
                 or not isinstance(permissions, list) or permissions[-1:] != DENY_ALL):
             raise RuntimeError("Probe agent configuration does not match expected system and permissions")
-        if not any(self._entry_matches(row, model) for row in self._rows(self._location_data("/api/model"))):
+        model_rows = [row for row in self._rows(self._location_data("/api/model"))
+                      if self._entry_matches(row, model)]
+        if len(model_rows) != 1:
             raise RuntimeError("Selected probe model is unavailable")
+        self._variant_entry(model_rows[0], model[2])
         provider = self._location_data(f"/api/provider/{urllib.parse.quote(model[0], safe='')}")
         if not isinstance(provider, dict) or provider.get("id") != model[0]:
             raise RuntimeError("Selected provider identity cannot be verified")

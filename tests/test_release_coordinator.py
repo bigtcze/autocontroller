@@ -2383,6 +2383,21 @@ class DecisionQuotaEvidence(DecisionCallIsToolless):
         records = [{'type': 'error', 'sessionID': 'ses_1', 'error': {'type': 'provider.auth'}}]
         self.assertIsNone(ctl.ProjectWorker._decision_quota_error(records))
 
+    def test_non_default_session_variant_is_malformed_not_attributed_to_configured_default(self):
+        source = f'release-decision:{self.cfg["name"]}'
+        def api(scratch, path):
+            if path.endswith('/message'):
+                return {'data': [{'id': 'msg_idle', 'type': 'idle', 'outcome': 'failed',
+                                  'error': {'type': 'provider.rate-limit'}}]}
+            return {'data': {'id': 'ses_1', 'location': {'directory': str(scratch)},
+                             'model': {'providerID': 'acme', 'id': 'model-x', 'variant': 'high'}}}
+
+        with mock.patch.object(ctl.ProjectWorker, '_decision_api', side_effect=api):
+            self._quota_run()
+        state = self._state()
+        self.assertEqual(state['sources'][source]['malformed'], ['ses_1'])
+        self.assertNotIn(source, state.get('unresolved', {}))
+
     def test_ai_text_persists_malformed_variant_and_resolver_cannot_clear_it(self):
         source = f'release-decision:{self.cfg["name"]}'
         def api(scratch, path):

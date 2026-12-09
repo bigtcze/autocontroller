@@ -666,7 +666,7 @@ def _quota_evidence_unchanged(observed, current_rows):
         return False
     for identity, row in current.items():
         # A malformed variant (flagged by the row or invalid in its own value) is never considered unchanged.
-        if row.get("unverified_route"):
+        if row.get("malformed_variant"):
             return False
         native = ref_identity({"providerID": row.get("provider_id"), "id": row.get("model_id"),
                                **({"variant": row["variant"]} if "variant" in row else {})})
@@ -1652,7 +1652,7 @@ def observe_pending():
         raise RuntimeError("Foreign active project session prevents pending observation")
     evidence = quota_evidence(root_id, marker)
     native_unresolved = [f"{row['session_id']}/{row['turn_id']}" for row in evidence if row.get("unresolved")]
-    malformed_ids = [f"{row['session_id']}/{row['turn_id']}" for row in evidence if row.get("unverified_route")]
+    malformed_ids = [f"{row['session_id']}/{row['turn_id']}" for row in evidence if row.get("malformed_variant")]
     state_path = os.environ.get("AUTONOMY_QUOTA_STATE")
     # An explicit gate attribution for this exact attempt resolves a model-less native terminal.
     attributed = (project_attribution(Path(state_path), f"project:{PROJECT_NAME}", root_id, native_unresolved)
@@ -1792,7 +1792,7 @@ def quota_evidence(session_id, marker=None):
                          "model_id": model_id, "variant": variant, "error_type": error["type"],
                          "turn_id": turn_id, "terminal_at": terminal_time,
                          "unresolved": identity is None and not malformed_variant,
-                         "unverified_route": malformed_variant})
+                         "malformed_variant": malformed_variant})
     return evidence
 
 

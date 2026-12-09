@@ -121,7 +121,7 @@ class StructuredQuotaEvidenceTests(unittest.TestCase):
               patch.object(mod,'opencode_api',return_value=page)):
             self.assertEqual(mod.quota_evidence('ses_root'),[{'session_id':'ses_root','provider_id':'acme',
                 'model_id':'model-x','variant':'default','error_type':'provider.rate-limit','turn_id':'msg_idle','terminal_at':20000,'unresolved':False,
-                'unverified_route':False}])
+                'malformed_variant':False}])
 
     def test_observe_pending_reports_structured_quota_identity_to_the_controller(self):
         from unittest.mock import patch

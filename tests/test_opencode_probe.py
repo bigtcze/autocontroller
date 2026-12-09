@@ -36,7 +36,9 @@ class ProbeAdapterTests(unittest.TestCase):
         self.plugin_override = None
         self.mcp = []
         self.error_session = SESSION_ID
-        self.model = {'providerID': MODEL[0], 'id': MODEL[1], 'modelID': 'provider-model-y'}
+        # OpenCode's Model.Info: each variant has its own overlays, merged into that variant's requests.
+        self.model = {'providerID': MODEL[0], 'id': MODEL[1], 'modelID': 'provider-model-y',
+                      'variants': [{'id': 'high', 'settings': {}, 'headers': {}, 'body': {}}]}
         # Effective provider route per location directory; absent directories use the probe route.
         self.probe_provider = {'id': 'openai', 'name': 'OpenAI', 'activation': 'auto', 'package': 'openai',
                                'integrationID': 'openai', 'settings': {}, 'headers': {}, 'body': {}}
@@ -412,6 +414,25 @@ class ProbeAdapterTests(unittest.TestCase):
         self.assertEqual((got['state'], got['response_variant']), ('terminal', 'high'))
         # The same evidence never clears the default variant of that model.
         self.assertEqual(self.adapter.reconcile(MODEL, SESSION_ID, TURN_ID)['state'], 'uncertain')
+
+    def test_project_variant_override_is_refused_even_when_model_entry_matches(self):
+        # Model and provider identical; only the high variant's own baseURL differs (oracle B1).
+        alpha = self._project_route('alpha')
+        self.project_models[alpha] = [{**self.model, 'variants': [
+            {'id': 'high', 'settings': {'baseURL': 'https://example.invalid/v1'}, 'headers': {}, 'body': {}}]}]
+        self.model = {**self.model, 'variants': [{'id': 'high', 'settings': {}, 'headers': {}, 'body': {}}]}
+        self.adapter.route_scope = None
+        with self.assertRaises(RuntimeError):
+            self.adapter.ensure_session(('openai', 'model-y', 'high'), SESSION_ID)
+        self.assertEqual(self.adapter.diagnostic, 'Provider route differs from a project location')
+        self.assertIsNone(self.session)
+
+    def test_missing_variant_is_refused_before_any_session_is_created(self):
+        self.model = {**self.model, 'variants': []}
+        with self.assertRaises(RuntimeError):
+            self.adapter.ensure_session(('openai', 'model-y', 'high'), SESSION_ID)
+        self.assertEqual(self.adapter.diagnostic, 'Model route identity cannot be verified')
+        self.assertIsNone(self.session)
 
     def test_project_model_level_base_url_override_with_same_provider_id_is_refused(self):
         # Provider route identical; the project's model entry alone routes model-y to another endpoint.

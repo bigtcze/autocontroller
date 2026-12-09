@@ -67,7 +67,7 @@ def ref_identity(ref) -> Model | None:
     if not isinstance(ref, Mapping):
         return None
     provider, model, variant = ref.get("providerID"), ref.get("id"), variant_of(ref)
-    if not (isinstance(provider, str) and provider and isinstance(model, str) and model) or variant is None:
+    if not (isinstance(provider, str) and provider.strip() and isinstance(model, str) and model.strip()) or variant is None:
         return None
     return provider, model, variant
 

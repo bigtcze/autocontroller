@@ -64,8 +64,6 @@ class FatalWorkerError(ControllerError):
     """Unsafe leftover execution: disable this project's worker, never re-dispatch."""
 
 
-
-
 def json_atomic(path: Path, value: Any):
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     tmp = path.with_name(f".{path.name}.{os.getpid()}-{threading.get_ident()}.tmp")
@@ -1039,9 +1037,9 @@ class ProjectWorker:
                 identity=f"{session}/{turn}"
                 if (not all(isinstance(part,str) and part for part in (session,turn)) or
                         row.get("error_type") not in ai_quota.QUOTA_ERROR_TYPES or
-                        type(row.get("unverified_route", False)) is not bool):
+                        type(row.get("malformed_variant", False)) is not bool):
                     raise ValueError("bad native quota evidence")
-                if row.get("unverified_route"):
+                if row.get("malformed_variant"):
                     # A malformed variant is fail-closed and never attributable to any model.
                     malformed.append(identity)
                     continue
@@ -2689,7 +2687,8 @@ class ProjectWorker:
                 if ai_quota.ref_identity(session_model) is None:
                     return None
                 if ai_quota.variant_of(session_model) != ai_quota.DEFAULT_VARIANT:
-                    return None
+                    # A valid non-default session variant is never attributed to the configured default model.
+                    return _MALFORMED_RELEASE_VARIANT
                 # Explicit --model pins this run, but only accept it after native session ownership is proven.
                 if not isinstance(configured_model,str) or configured_model.count("/")!=1:
                     return None

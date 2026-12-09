@@ -203,6 +203,25 @@ class RealWrapperNativeQuotaTests(RealWrapperBase):
         self.assertFalse([row for row in self.rows('resume') if row['phase'] == 'code'])
         self.assertEqual(self.gh.project_status('example-owner/1', issue), 'In Progress')
 
+    def test_non_default_native_variant_is_probed_and_cleared_only_by_its_exact_triple(self):
+        issue = self._select_and_trip_quota(terminal_model={"providerID": "fixture-provider",
+                                                           "id": "fixture-model", "variant": "high"})
+        worker = self.world.worker('alpha')
+        self.assertTrue(worker.quota_blocked())
+        gate = json.loads((self.world.state / 'ai-cooldown.json').read_text())
+        attributed = [row for source in gate['sources'].values() for row in source.get('identities', {}).values()]
+        self.assertIn(['fixture-provider', 'fixture-model', 'high'], attributed)
+        probe = self.Probe(('fixture-provider', 'fixture-model', 'high'), 'turn-high')
+        self.assertEqual(worker.quota.tick(probe), 'submitted')
+        self.assertEqual(len(probe.submits), 1)
+        probe.terminal = True
+        self.assertEqual(worker.quota.tick(probe), 'cleared')
+        self.assertFalse(self.world.worker('alpha').quota_blocked())
+        self.expire_retries('alpha')
+        self.world.script_resume('alpha', 'code', [{}])
+        self.drive('alpha', 1)
+        self.assertEqual(self.gh.project_status('example-owner/1', issue), 'In Progress')
+
     def test_model_less_native_quota_probe_resolves_then_real_wrapper_recovers_once(self):
         issue = self._select_and_trip_quota(terminal_model={})
         worker = self.world.worker('alpha')
