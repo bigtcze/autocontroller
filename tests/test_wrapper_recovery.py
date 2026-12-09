@@ -123,6 +123,23 @@ class StructuredQuotaEvidenceTests(unittest.TestCase):
                 'model_id':'model-x','variant':'default','error_type':'provider.rate-limit','turn_id':'msg_idle','terminal_at':20000,'unresolved':False,
                 'malformed_variant':False}])
 
+    def test_blank_provider_or_model_id_is_unresolved_not_an_identity(self):
+        from unittest.mock import patch
+        mod=self.load_wrapper()
+        session={'id':'ses_root','location':{'directory':str(self.repo)},'outcome':'failed',
+                 'time':{'busy':20,'idle':30},'model':{'providerID':' ','id':'model-x'}}
+        page={'data':[{'id':'msg_idle','type':'idle','outcome':'failed','time':{'created':20000},
+                       'error':{'type':'provider.rate-limit','message':'limited'}},
+                      {'id':'msg_assistant','type':'assistant','model':session['model']},
+                      {'id':'msg_user','type':'user'}]}
+        with (patch.object(mod,'get_session',return_value=session),
+              patch.object(mod,'active_sessions',return_value=set()),
+              patch.object(mod,'_paged_sessions',return_value=[]),
+              patch.object(mod,'opencode_api',return_value=page)):
+            rows=mod.quota_evidence('ses_root')
+        self.assertEqual([(row['provider_id'],row['model_id'],row['unresolved'],row['malformed_variant'])
+                          for row in rows],[(None,None,True,False)])
+
     def test_observe_pending_reports_structured_quota_identity_to_the_controller(self):
         from unittest.mock import patch
         mod=self.load_wrapper()

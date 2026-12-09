@@ -210,7 +210,10 @@ class ProbeAdapter:
         """Exact (provider, model, variant) of an agent or default model; None when absent or malformed."""
         if not isinstance(value, dict):
             return None
-        # Model.Info also carries modelID; a disagreement is ambiguous identity.
+        # OpenCode's Model.Info.modelID is a separate field from id (the default constructor sets them equal),
+        # and it can differ when a provider overrides the deployment. That difference is not refused as
+        # invalid: it is refused here conservatively, so the paid-agent fallback stays blocked until native
+        # evidence attributes the model instead of trusting an overridden deployment.
         if "modelID" in value and value.get("modelID") != value.get("id"):
             return None
         return ref_identity(value)
@@ -434,11 +437,8 @@ class ProbeAdapter:
                 or agent.get("instructions") or agent.get("steps") != 1
                 or not isinstance(permissions, list) or permissions[-1:] != DENY_ALL):
             raise RuntimeError("Probe agent configuration does not match expected system and permissions")
-        model_rows = [row for row in self._rows(self._location_data("/api/model"))
-                      if self._entry_matches(row, model)]
-        if len(model_rows) != 1:
+        if not any(self._entry_matches(row, model) for row in self._rows(self._location_data("/api/model"))):
             raise RuntimeError("Selected probe model is unavailable")
-        self._variant_entry(model_rows[0], model[2])
         provider = self._location_data(f"/api/provider/{urllib.parse.quote(model[0], safe='')}")
         if not isinstance(provider, dict) or provider.get("id") != model[0]:
             raise RuntimeError("Selected provider identity cannot be verified")
@@ -537,7 +537,7 @@ class ProbeAdapter:
         return self._synced_events(result.stdout, session_id)
 
     @_recorded
-    def reconcile(self, model: tuple[str, str], session_id: str, turn_id: str) -> dict[str, Any]:
+    def reconcile(self, model: tuple[str, str, str], session_id: str, turn_id: str) -> dict[str, Any]:
         self._deadline = time.monotonic() + 10
         self._model_ref(model)
         observation = self._observation
@@ -632,7 +632,7 @@ class ProbeAdapter:
         self._verify_session(existing, session_id)
 
     @_recorded
-    def preflight(self, model: tuple[str, str], session_id: str, turn_id: str) -> None:
+    def preflight(self, model: tuple[str, str, str], session_id: str, turn_id: str) -> None:
         """Every read and model switch that precedes the prompt POST.
 
         Runs before the controller persists a submit intent. Failure here means no
@@ -649,7 +649,7 @@ class ProbeAdapter:
             raise RuntimeError("Probe model switch not verified")
 
     @_recorded
-    def submit(self, model: tuple[str, str], session_id: str, turn_id: str) -> None:
+    def submit(self, model: tuple[str, str, str], session_id: str, turn_id: str) -> None:
         # Re-verify without a fresh model switch; the POST itself is idempotent by turn_id.
         if self.reconcile(model, session_id, turn_id)["state"] != "absent":
             raise RuntimeError("Probe turn may already exist; refusing submission")

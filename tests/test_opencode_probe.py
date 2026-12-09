@@ -45,6 +45,8 @@ class ProbeAdapterTests(unittest.TestCase):
         self.project_providers = {}
         # Effective model rows per project directory (merged provider + model overlays, as OpenCode lists them).
         self.project_models = {}
+        # The probe location's own /api/model rows; None means the single self.model row.
+        self.probe_models = None
         self.probe_integrations = {
             'openai': {'id': 'openai', 'connections': [{'type': 'credential', 'id': 'cred-example'}]}}
         self.project_integrations = {}
@@ -91,7 +93,7 @@ class ProbeAdapterTests(unittest.TestCase):
                 '/api/mcp': self.mcp,
                 '/api/agent': [{'id': PROBE_AGENT, 'name': PROBE_AGENT, 'system': PROBE_SYSTEM, 'mode': 'primary',
                                 'steps': 1, 'permissions': [{'action': '*', 'resource': '*', 'effect': 'allow'}, *DENY_ALL]}],
-                '/api/model': [self.model],
+                '/api/model': self.probe_models if self.probe_models is not None else [self.model],
                 '/api/provider/openai': self.probe_provider,
             }[path]
             response = result if path == '/api/config' else {'location': self.location, 'data': result}
@@ -429,6 +431,24 @@ class ProbeAdapterTests(unittest.TestCase):
 
     def test_missing_variant_is_refused_before_any_session_is_created(self):
         self.model = {**self.model, 'variants': []}
+        with self.assertRaises(RuntimeError):
+            self.adapter.ensure_session(('openai', 'model-y', 'high'), SESSION_ID)
+        self.assertEqual(self.adapter.diagnostic, 'Model route identity cannot be verified')
+        self.assertIsNone(self.session)
+
+    def test_duplicate_probe_model_rows_for_one_provider_and_id_are_refused(self):
+        # Two rows for the same provider/id: which model entry applies is ambiguous (fail closed).
+        self.probe_models = [dict(self.model), dict(self.model)]
+        with self.assertRaises(RuntimeError):
+            self.adapter.ensure_session(MODEL, SESSION_ID)
+        self.assertEqual(self.adapter.diagnostic, 'Model route identity cannot be verified')
+        self.assertIsNone(self.session)
+
+    def test_duplicate_variant_entries_are_refused_before_any_session_is_created(self):
+        # Two entries with the same id are ambiguous overlays for one variant (fail closed).
+        self.model = {**self.model, 'variants': [
+            {'id': 'high', 'settings': {}, 'headers': {}, 'body': {}},
+            {'id': 'high', 'settings': {'baseURL': 'https://example.invalid/v1'}, 'headers': {}, 'body': {}}]}
         with self.assertRaises(RuntimeError):
             self.adapter.ensure_session(('openai', 'model-y', 'high'), SESSION_ID)
         self.assertEqual(self.adapter.diagnostic, 'Model route identity cannot be verified')
