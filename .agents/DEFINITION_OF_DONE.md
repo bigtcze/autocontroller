@@ -4,8 +4,10 @@ An Issue is the unit of work. It is done only when all hold:
 
 1. Every acceptance criterion of the Issue is implemented, or an explicit owner
    decision on the Issue removes it. Unimplemented gates are never claimed.
-2. Behavior changes and bug fixes have offline regression tests that fail
-   without the change; negative/security cases are covered where relevant.
+2. Behavior changes and bug fixes have risk-proportionate offline regression
+   evidence (new or existing tests) that fails without the change; negative and
+   security cases are covered where relevant. No new tests are required where
+   existing coverage suffices or for documentation/prompt wording alone.
 3. `bash scripts/check-syntax.sh` and `bash scripts/offline-tests.sh` (or
    `mise run ci`) pass locally with reported real output.
 4. An independent review (OMO `oracle`) assessed the real diff against the

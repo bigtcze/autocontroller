@@ -41,20 +41,30 @@ Git config, removes GitHub/provider tokens, and puts failing shims for `gh`,
 
 ## Rules
 
-- Test product behavior and meaningful correctness/security invariants, not
-  incidental implementation details, documentation wording, test-double
-  internals or test scaffolding. Test infrastructure itself only where a
-  concrete failure could invalidate important evidence or isolation. Prefer
-  existing fixtures and standard tools over bespoke testing frameworks.
-- Preserve meaningful unit, regression, negative, integration and
-  end-to-end coverage. Consolidate redundant or brittle tests only under
-  the authorization described in GUARDRAILS.md; explain retained coverage
-  and run the existing required checks. Do not optimize for test count.
+- Scale test depth to actual risk, complexity and impact. Test meaningful
+  behavior, public contracts, regression and security invariants at the
+  smallest appropriate scope. Avoid incidental implementation details,
+  documentation wording, test-double internals, test scaffolding, speculative
+  low-value cases, duplicated coverage across layers, tests of tests/fixtures
+  (unless a concrete failure could invalidate important evidence or
+  isolation), unnecessary test abstractions, custom frameworks and complex
+  fixtures. Prefer existing fixtures and standard tools.
+- Inspect existing coverage first; reuse or extend it where sufficient. Add
+  tests only for a concrete material coverage gap or correctness risk; do not
+  require new tests merely because code changed or an AC was implemented. No
+  coverage quotas, test-count targets or layer ratios.
+- Removing, replacing or consolidating redundant, obsolete, brittle or
+  low-value tests within the authorized task scope is routine engineering and
+  needs no owner approval. Preserve meaningful unit, regression, negative,
+  integration, end-to-end and security coverage; never delete or weaken tests
+  to get green CI; explain material coverage changes in the PR and run the
+  existing required checks.
 - Deterministic, isolated fixtures; no network, paid services, real GitHub,
   OpenCode, providers, production credentials or the installed controller.
-- Bug fixes and security fixes include a regression test that fails before
-  the fix; include negative cases (impersonation, forks, truncation, closed
-  without merge, missing evidence).
+- Bug fixes and security fixes need meaningful regression evidence: prefer a
+  test that fails before the fix and passes after (an existing suitable test
+  may serve). Include negative cases where relevant (impersonation, forks,
+  truncation, closed without merge, missing evidence).
 - No silent skipping: tests must not `skipTest` based on environment to hide
   failures. Full suite green is required for acceptance.
 - Scope: the rules above govern the regression suite wherever it runs. The

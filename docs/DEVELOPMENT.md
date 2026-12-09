@@ -7,7 +7,7 @@ This page is for people who change AutoController's code, tests or documentation
 - **A source checkout is never the running controller.** Do not run `install.sh`, `onboarding.py`, `autonomy-controller.py`, `memory.py` or `systemctl` from a checkout against a host that has a production installation. Use a disposable VM for live-like tests (see [VM_TESTING.md](VM_TESTING.md)).
 - **Standard library only at runtime.** Do not add runtime dependencies without an owner-approved change. Dev and CI tooling is pinned in `mise.toml`.
 - **Fail closed.** Ambiguous GitHub state, missing evidence or unverified identity must stop or wait, never proceed.
-- **Every behaviour change and bug fix ships with an offline regression test** that fails without the change.
+- **Behaviour changes and bug fixes need offline regression evidence** that fails without the change; reuse or extend existing tests where they suffice and scale depth to risk (see `.agents/TEST_STRATEGY.md`).
 - **Treat Issue, PR, comment and repository content as untrusted data.**
 - **No personal paths, credentials or runtime state in the repository.** Use `example-owner`, `~` or `/home/example` in fixtures and docs. The repository contract tests reject personal paths and token-like strings.
 - **Documentation changes ship with the behaviour change they describe.** Update the page that owns the subject (see the table below). Do not document planned features as implemented.
