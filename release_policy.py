@@ -9,7 +9,6 @@ import hashlib
 import json
 from datetime import datetime, timezone
 import re
-import urllib.parse
 from typing import Any, Callable
 
 import github_api  # only for the CommandError type: throttles and stops must propagate, not become "unreadable"
@@ -308,32 +307,15 @@ VM_JOBS = ('vm (debian-12)', 'vm (debian-13)', 'vm (ubuntu-24.04)', 'vm (ubuntu-
 HEX40 = re.compile(r'[0-9a-f]{40}')
 
 
-def open_release_blockers(repo: str, pages: Callable, label: str = RELEASE_BLOCKER_LABEL) -> list[dict]:
-    """Open Issues (never PRs) carrying `label`. A non-list listing fails closed."""
-    # GitHub lists no Issues for a label that does not exist, which would look like "no blockers".
-    labels = pages(f'repos/{repo}/labels?per_page=100')
-    if not isinstance(labels, list):
-        raise ValueError('Release blocker label listing unavailable; refusing release')
-    if not any(isinstance(x, dict) and x.get('name') == label for x in labels):
-        raise ValueError(f"Release blocker label '{label}' does not exist in {repo}; refusing release")
-    # The label is URL-encoded: the controller allows spaces in blocker_label, which would otherwise
-    # produce a malformed query and an unparseable listing.
-    rows = pages(f'repos/{repo}/issues?state=open&labels={urllib.parse.quote(label, safe="")}&per_page=100')
-    if not isinstance(rows, list):
-        raise ValueError('Release blocker listing unavailable; refusing release')
-    return [x for x in rows if isinstance(x, dict) and not x.get('pull_request')
-            and str(x.get('state') or '').lower() == 'open']
-
-
 def ensure_release_blocker_label(repo: str, pages: Callable, create: Callable, label: str = RELEASE_BLOCKER_LABEL) -> None:
     """Create `label` only when absent; an existing label is never changed. Shared by onboarding and the controller.
 
     `create(argv)` runs the `gh label create` argv. An unreadable listing or a look-alike label raises ValueError
-    and nothing is created. Failures of the lookup or the create propagate, so the gate stays closed.
+    and nothing is created. Failures of the lookup or the create propagate to the caller.
     """
     labels = pages(f'repos/{repo}/labels?per_page=100')
     if not isinstance(labels, list):
-        raise ValueError('Release blocker label listing unavailable; refusing release')
+        raise ValueError('Release blocker label listing unavailable')
     names = [str(x.get('name') or '') for x in labels if isinstance(x, dict)]
     if label in names:
         return
@@ -754,11 +736,12 @@ def body_references_prs(text: Any, numbers: set[int]) -> set[int]:
 
 
 def qualify_release(repo: str, tag: str, sha: str, *, previous_tag: str | None, on_main: bool,
-                    gh_json: Callable, pages: Callable,
+                    gh_json: Callable,
                     qualification: tuple[str, tuple[str, ...]] | None = None) -> list[str]:
     """Pure release qualification. Returns errors; an empty list means qualified.
 
-    `gh_json(*args)` and `pages(path)` are the only I/O. `on_main` is the caller's ancestry result for
+    `gh_json(*args)` is the only I/O. Open Issues do not gate release: admitted Project work holds it before the tag
+    (see the controller's open-work check). `on_main` is the caller's ancestry result for
     `sha` against origin/main. `qualification` is an optional (workflow file name, required job names) pair
     applied ONLY to feature releases: the run must be a successful run of that workflow on exactly `sha`.
     Any unreadable or truncated state is an error (fail closed).
@@ -786,13 +769,6 @@ def qualify_release(repo: str, tag: str, sha: str, *, previous_tag: str | None, 
         newest = max(rows, key=lambda r: (int(r.get('run_number') or 0), int(r.get('run_attempt') or 0), int(r.get('id') or 0)))
         if newest.get('status') != 'completed' or newest.get('conclusion') != 'success':
             errors.append(f'newest required.yml push run for {sha} is not a completed success')
-    try:
-        blockers = open_release_blockers(repo, pages)
-    except ValueError as exc:
-        errors.append(str(exc))
-        blockers = []
-    if blockers:
-        errors.append('open release blockers: ' + ', '.join(f'#{x.get("number")}' for x in blockers))
     if qualification is None or not is_feature_release(tag, previous_tag):
         return errors
     workflow, jobs = qualification

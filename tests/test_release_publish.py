@@ -59,14 +59,9 @@ if argv[:1] == ['api'] and '--paginate' in argv and '--slurp' in argv and '--jq'
     # The Python side reads pagination itself: --slurp yields an array of pages.
     if state.get('listing_error'):
         fail('HTTP 500', 1)
-    if '/labels?' in path_arg():
-        pages = [[{'name': x} for x in state['labels']]]
-    elif '/issues?' in path_arg():
-        hook('before_issues')
-        rows = [i for i in state['issues'] if i['state'] == 'open'
-                and any(x['name'] == 'release-blocker' for x in i.get('labels', []))]
-        # Pagination fixture: the first page is empty and the blocker sits on the second one.
-        pages = [[], rows] if state.get('split_issue_pages') else [rows]
+    if '/labels?' in path_arg() or '/issues?' in path_arg():
+        # Publish must never reach this branch: the tests assert no Issues or labels call is made.
+        fail('unexpected listing: ' + path_arg(), 2)
     else:
         rows = state['releases']
         if state.get('list_lag', 0) > 0 and state.get('created_draft'):
@@ -276,36 +271,26 @@ class PublishRefusalTests(PublishFixture):
         self.assertFalse(any('PATCH' in a for a in self.calls()))
         self.assertEqual(self.load()['releases'], [])
 
-    def test_blocker_opened_before_publish_deletes_the_draft(self):
-        # Opened after the draft is verified and during the immediate pre-publish check.
-        self.state['hooks']['before_issues'] = 'open_blocker'
-        self.save()
-        proc = self.publish_cli()
-        self.assertNotEqual(proc.returncode, 0)
-        self.assertIn('release-blocker', proc.stderr)
-        self.assertFalse(any('PATCH' in a for a in self.calls()),
-                         'blocker re-check must happen before un-drafting')
-        self.assertEqual(self.load()['releases'], [], 'the draft must be deleted when a blocker is open')
-
-    def test_missing_blocker_label_refuses_and_deletes_the_draft(self):
-        # GitHub lists no Issues for a missing label, so the absence must be detected, not read as "clear".
+    def test_open_labelled_issue_does_not_abort_publish_or_touch_issues(self):
+        # Once the tag is pushed the workflow enforces technical checks only: an Issue opened after the tag,
+        # with or without the release-blocker label, neither aborts publication nor is listed.
+        self.state['issues'].append({'number': 99, 'state': 'open', 'labels': [{'name': 'release-blocker'}]})
         self.state['labels'] = []
         self.save()
         proc = self.publish_cli()
-        self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("label 'release-blocker' does not exist", proc.stderr)
-        self.assertFalse(any('PATCH' in a for a in self.calls()))
-        self.assertEqual(self.load()['releases'], [], 'the draft must be deleted when the label is missing')
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(self.load()['releases'][0]['id'] == 100 and not self.load()['releases'][0]['draft'])
+        self.assertFalse(any('/issues' in ' '.join(a) or '/labels' in ' '.join(a) for a in self.calls()),
+                         'publish must not read Issues or labels')
 
-    def test_blocker_on_a_later_listing_page_is_refused(self):
-        self.state['issues'].append({'number': 98, 'state': 'open', 'labels': [{'name': 'release-blocker'}]})
-        self.state['split_issue_pages'] = True
+    def test_blocker_opened_mid_publish_does_not_abort_the_published_release(self):
+        # The Issue opens after the draft is verified, just before the un-draft: the release still publishes.
+        self.state['hooks']['before_patch'] = 'open_blocker'
         self.save()
         proc = self.publish_cli()
-        self.assertNotEqual(proc.returncode, 0)
-        self.assertIn('open release-blocker Issues: #98', proc.stderr)
-        self.assertFalse(any('PATCH' in a for a in self.calls()))
-        self.assertEqual(self.load()['releases'], [])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse(self.load()['releases'][0]['draft'])
+        self.assertTrue(any(i['state'] == 'open' for i in self.load()['issues']), 'the Issue really opened mid-publish')
 
     def test_failed_undraft_on_a_still_draft_release_deletes_it(self):
         # N5: the PATCH failed and the release is still a draft: it is ours to delete.

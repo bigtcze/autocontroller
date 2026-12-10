@@ -2753,15 +2753,15 @@ class ProjectWorker:
         """The configured `release.blocker_label`; the canonical `release-blocker` when unset."""
         return str(self.release_cfg.get("blocker_label", releases.RELEASE_BLOCKER_LABEL))
 
-    def open_blockers(self) -> list[dict]:
-        """Open Issues with the configured `release.blocker_label`, after ensuring the label exists.
+    def ensure_repair_label(self):
+        """Create the configured blocker label before a repair Issue carries it (existing projects never got it from onboarding).
 
-        A missing label is created (existing projects never got it from onboarding). A look-alike label or an
-        unreadable listing raises ValueError; a failed create raises ControllerError. Both keep the gate closed.
+        A look-alike label or an unreadable listing raises ControllerError, so the repair path fails closed like its other errors.
         """
-        label = self.blocker_label()
-        releases.ensure_release_blocker_label(self.repo, gh_api_pages, command, label)
-        return releases.open_release_blockers(self.repo, gh_api_pages, label)
+        try:
+            releases.ensure_release_blocker_label(self.repo, gh_api_pages, command, self.blocker_label())
+        except ValueError as exc:
+            raise ControllerError(str(exc)) from exc
 
     def qualification_config(self) -> tuple[str, tuple[str, ...]] | None:
         """Product qualification: explicit config, else the VM workflow only for the controller's own repo."""
@@ -2774,19 +2774,11 @@ class ProjectWorker:
         return str(workflow), tuple(str(j) for j in jobs)
 
     def release_qualify(self, state: dict, viewer: dict, baseline: dict | None, main: str, ai_allowed: bool):
-        """Required CI, blockers and product qualification. FEATURE only; technical types go straight to publish."""
+        """Required CI and product qualification. FEATURE only; technical types go straight to publish."""
         coord = state["coordinator"]
         ci = main_ci_state(self.repo, coord["candidate"], self.required_workflow)
         if ci != "passed":
             self.notice("release-qualify-ci", f"{self.required_workflow} on candidate {coord['candidate'][:12]} is {ci}; waiting", warning=False)
-            return
-        try:
-            blockers = self.open_blockers()
-        except ValueError as exc:
-            self.notice("release-blockers", f"release blockers unreadable; waiting ({exc})")
-            return
-        if blockers:
-            self.notice("release-blockers", "open release blockers: " + ", ".join(f"#{b.get('number')}" for b in blockers), warning=False)
             return
         qual = self.qualification_config() if coord["type"] == "FEATURE" else None
         if qual is None:
@@ -2945,14 +2937,6 @@ class ProjectWorker:
         if self.base_head() != sha:
             return False
         if self.main_ci_state_or_wait(sha) != "passed":
-            return False
-        try:
-            blockers = self.open_blockers()
-        except ValueError as exc:
-            self.notice("release-blockers", f"release blockers unreadable; waiting ({exc})")
-            return False
-        if blockers:
-            self.notice("release-blockers", "open release blockers: " + ", ".join(f"#{b.get('number')}" for b in blockers), warning=False)
             return False
         if baseline and not releases.compare_tag_to_sha(self.repo, baseline["tag_name"], sha, gh_json):
             # The candidate must still be ahead of the baseline it was prepared against.
@@ -3138,6 +3122,7 @@ class ProjectWorker:
         else:
             body = (f"{marker}\nThe required product qualification ({workflow}) failed for candidate "
                     f"`{sha}` (run {run_id}). Release is paused until main changes and the candidate is requalified.")
+            self.ensure_repair_label()
             created = gh_json("api", "--method", "POST", f"repos/{self.repo}/issues",
                               "-f", "title=Release qualification failed", "-f", f"body={body}",
                               "-f", f"labels[]={self.blocker_label()}")
@@ -3510,6 +3495,7 @@ class ProjectWorker:
                     f"Required: create or reconcile a native stable SemVer tag-triggered release workflow per the "
                     f"Golden Standard. Preserve every existing release contract.")
             body=f"{marker}\nRelease is paused. {detail}\n\nThis Issue does not authorise publication or tags."
+            self.ensure_repair_label()
             created=gh_json("api","--method","POST",f"repos/{self.repo}/issues",
                             "-f","title=Release workflow needs repair",
                             "-f",f"body={body}",

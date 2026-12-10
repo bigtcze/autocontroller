@@ -432,7 +432,7 @@ def qualify(repo: str, tag: str, sha: str, repo_dir: Path = Path('.')) -> list[s
     # repositories keep their own gates; this CLI only enforces AutoController's workflow.
     return releases.qualify_release(
         repo, tag, sha, previous_tag=previous_tag, on_main=ancestry.returncode == 0,
-        gh_json=lambda *a: _gh_json(*a), pages=_gh_pages,
+        gh_json=lambda *a: _gh_json(*a),
         qualification=(releases.VM_LIFECYCLE_WORKFLOW, releases.VM_JOBS))
 
 
@@ -495,22 +495,15 @@ def _verify_draft(repo: str, release_id: int, expected: dict[str, str]):
             raise ArtifactError(f'asset {name} digest does not match the local SHA256')
 
 
-def _require_no_blockers(repo: str):
-    try:
-        blockers = releases.open_release_blockers(repo, _gh_pages)
-    except ValueError as exc:
-        raise ArtifactError(str(exc)) from exc
-    if blockers:
-        raise ArtifactError('open release-blocker Issues: ' + ', '.join(f'#{x.get("number")}' for x in blockers))
-
-
 def publish(repo: str, tag: str, dist_dir: str | Path, *, notes_file: str) -> str:
-    """Create a draft by release ID, verify it, re-check blockers, then publish it by ID.
+    """Create a draft by release ID, verify it, then publish it by ID.
 
     Order: refuse an existing published release; delete stale drafts for the tag; create the
-    draft with both assets; verify exactly two assets and their digests; re-check open
-    release-blocker Issues; un-draft. A failure after the draft exists deletes that draft only while
-    it is still a draft; a release that is already public is reported and never deleted here.
+    draft with both assets; verify exactly two assets and their digests; un-draft. Release
+    eligibility is decided before the workflow runs (Project membership and open work in the
+    controller, technical checks in `qualify`), so publish makes no Issues call. A failure after the
+    draft exists deletes that draft only while it is still a draft; a release that is already public
+    is reported and never deleted here.
     """
     if not releases.version(tag):
         raise ArtifactError(f'tag must be stable SemVer vX.Y.Z: {tag!r}')
@@ -544,7 +537,6 @@ def publish(repo: str, tag: str, dist_dir: str | Path, *, notes_file: str) -> st
     rid = _release_id(drafts[0])
     try:
         _verify_draft(repo, rid, expected)
-        _require_no_blockers(repo)
         _gh('api', '-X', 'PATCH', f'repos/{repo}/releases/{rid}', '-F', 'draft=false')
     except ArtifactError as exc:
         # N5: delete only a release that is still a draft. If the undraft PATCH reached GitHub and then

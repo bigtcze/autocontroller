@@ -29,8 +29,6 @@ class Fakes:
                          'total_count': 1}
         self.vm_runs = {'workflow_runs': [run(4242)], 'total_count': 1}
         self.jobs = {4242: jobs_of()}
-        self.blockers = []
-        self.labels = [{'name': 'release-blocker'}]
         self.calls = []
 
     def gh_json(self, *args):
@@ -45,68 +43,11 @@ class Fakes:
             return self.jobs.get(run_id, {'total_count': 0, 'jobs': []})
         raise AssertionError(f'unexpected gh_json {path}')
 
-    def pages(self, path):
-        if path == f'repos/{REPO}/labels?per_page=100':
-            return self.labels
-        assert path.startswith(f'repos/{REPO}/issues?state=open&labels=release-blocker'), path
-        return self.blockers
-
     def qualify(self, tag='v1.1.0', sha=SHA, previous='v1.0.0', qualification=QUAL, **overrides):
-        kwargs = dict(previous_tag=previous, on_main=True, gh_json=self.gh_json, pages=self.pages,
+        kwargs = dict(previous_tag=previous, on_main=True, gh_json=self.gh_json,
                       qualification=qualification)
         kwargs.update(overrides)
         return rp.qualify_release(REPO, tag, sha, **kwargs)
-
-
-def listing_pages(issues, labels=('release-blocker',), seen=None):
-    """Fake `pages`: the labels listing and the issues listing, dispatched by path."""
-    def pages(path):
-        if seen is not None:
-            seen.append(path)
-        if path == f'repos/{REPO}/labels?per_page=100':
-            return [{'name': x} for x in labels] if isinstance(labels, tuple) else labels
-        return issues
-    return pages
-
-
-class BlockerListingTests(unittest.TestCase):
-    def test_issues_are_listed_by_label_and_pull_requests_are_excluded(self):
-        rows = [{'number': 1, 'state': 'open'}, {'number': 2, 'state': 'open', 'pull_request': {'url': 'x'}}]
-        got = rp.open_release_blockers(REPO, listing_pages(rows), 'release-blocker')
-        self.assertEqual([x['number'] for x in got], [1])
-
-    def test_closed_blockers_are_ignored_and_only_open_issues_are_queried(self):
-        seen = []
-        rows = [{'number': 1, 'state': 'closed'}, {'number': 2, 'state': 'open'}]
-        got = rp.open_release_blockers(REPO, listing_pages(rows, seen=seen), 'release-blocker')
-        self.assertEqual([x['number'] for x in got], [2])
-        self.assertIn('state=open&', seen[-1])
-
-    def test_missing_label_is_refused_even_when_no_issue_carries_it(self):
-        with self.assertRaisesRegex(ValueError, "label 'release-blocker' does not exist"):
-            rp.open_release_blockers(REPO, listing_pages([], labels=()), 'release-blocker')
-
-    def test_label_match_is_exact(self):
-        for name in ('Release-Blocker', 'release-blocker ', 'release-blockers'):
-            with self.subTest(name=name), self.assertRaises(ValueError):
-                rp.open_release_blockers(REPO, listing_pages([], labels=(name,)), 'release-blocker')
-
-    def test_non_list_label_listing_fails_closed(self):
-        with self.assertRaises(ValueError):
-            rp.open_release_blockers(REPO, listing_pages([], labels={'message': 'Not Found'}))
-
-    def test_non_list_issue_listing_fails_closed(self):
-        with self.assertRaises(ValueError):
-            rp.open_release_blockers(REPO, lambda path: {'message': 'Not Found'} if 'issues' in path else [{'name': 'release-blocker'}])
-
-    def test_label_with_spaces_is_url_encoded_in_the_query(self):
-        seen = []
-        rp.open_release_blockers(REPO, listing_pages([], labels=('release blocker: critical',), seen=seen),
-                                 'release blocker: critical')
-        issue_queries = [p for p in seen if '/issues?' in p]
-        self.assertEqual(len(issue_queries), 1)
-        self.assertIn('labels=release%20blocker%3A%20critical&', issue_queries[0])
-        self.assertNotIn(' ', issue_queries[0])
 
 
 class QualificationRunTests(unittest.TestCase):
@@ -231,22 +172,12 @@ class QualifyReleaseTests(unittest.TestCase):
                                                 'conclusion': 'failure', 'run_number': 8, 'run_attempt': 1, 'id': 2})
         self.assertBlocked(fakes, 'newest required.yml push run')
 
-    def test_open_release_blocker_is_refused(self):
+    def test_qualification_never_reads_issues_or_labels(self):
+        # Issue labels do not gate release: the Kanban check holds admitted work before the tag, so qualify reads
+        # only the required and VM runs and the git ancestry it is given.
         fakes = Fakes()
-        fakes.blockers = [{'number': 99, 'state': 'open'}]
-        self.assertBlocked(fakes, 'open release blockers: #99')
-
-    def test_blocker_listing_failure_is_refused(self):
-        fakes = Fakes()
-
-        def broken(path):
-            raise ValueError('unavailable')
-        self.assertBlocked(fakes, 'unavailable', pages=broken)
-
-    def test_missing_blocker_label_is_refused_not_read_as_no_blockers(self):
-        fakes = Fakes()
-        fakes.labels = []
-        self.assertBlocked(fakes, "label 'release-blocker' does not exist")
+        self.assertEqual(fakes.qualify(), [])
+        self.assertFalse(any('/issues' in c or '/labels' in c for c in fakes.calls), fakes.calls)
 
     def test_feature_release_without_a_successful_vm_run_is_refused(self):
         fakes = Fakes()
