@@ -17,6 +17,8 @@ from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
+import controller_db as cdb
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from onboarded_fixture import onboarded_project_entry  # noqa: E402
 import project_board_lookup  # noqa: E402
@@ -125,6 +127,8 @@ class ControllerCase(unittest.TestCase):
                                  {'state_dir': str(self.root / 'state'), 'poll_seconds': 300,
                                   'wrapper': '/tmp/guard', 'opencode': '/tmp/opencode'},
                                  threading.Event(), threading.Lock())
+        cdb.register_project(self.root / 'state', self.w.name, REPO, self.root / 'checkout')  # production activates first
+        self.addCleanup(self.w.close)
         self.stack = ExitStack()
         self.addCleanup(self.stack.close)
         self.p(self.w, 'ensure_unsafe_group_gone')
@@ -187,8 +191,8 @@ class ControllerCase(unittest.TestCase):
         return self.stack.enter_context(patch.object(obj, name, **kwargs))
 
     def mark_bootstrap_complete(self):
-        self.w.bootstrap_done.parent.mkdir(parents=True, exist_ok=True)
-        self.w.bootstrap_done.write_text(json.dumps({'issue': BOOT, 'version': '1', 'commit': MERGE}))
+        # the bootstrap proof is project_runtime: issue, version and merge commit
+        cdb.seed_runtime(self.w, {'bootstrap_issue': BOOT, 'bootstrap_version': '1', 'bootstrap_commit': MERGE})
 
     def agent_kinds(self):
         return [c.args[1] for c in self.agent.call_args_list]
@@ -200,7 +204,7 @@ class ControllerCase(unittest.TestCase):
 class BootstrapBlocksOrdinaryWork(ControllerCase):
     def setUp(self):
         super().setUp()
-        self.w.bootstrap_done.unlink(missing_ok=True)
+        cdb.seed_runtime(self.w, {'bootstrap_issue': None, 'bootstrap_version': None, 'bootstrap_commit': None})
         self.items.return_value = [board_item(BOOT), board_item(OTHER)]
 
     def stage(self, phase, **extra):
@@ -223,7 +227,7 @@ class BootstrapBlocksOrdinaryWork(ControllerCase):
                                                          'session': 'ses_oracle', 'root': 'ses_root'}, ''))
         self.w._cycle('issue', BOOT, issue_url(BOOT), None)
         self.agent.assert_not_called()
-        self.assertEqual(m.json_read(self.w.cycle_state)['phase'], 'code')
+        self.assertEqual(cdb.read_checkpoint(self.w)['phase'], 'code')
         self.assertTrue(self.w.retry_map()[f'issue:{BOOT}']['until'] > time.time())
         # The test is about the CI gate, so the retry must be the CI-failed one, not a review gate reason.
         self.assertEqual(self.w.retry_map()[f'issue:{BOOT}']['reason'], 'Required PR CI failed')
@@ -237,7 +241,7 @@ class BootstrapBlocksOrdinaryWork(ControllerCase):
         self.p(self.w, 'related_pr', return_value=bootstrap_pr(merged=True))
         self.p(m, 'main_ci_state', return_value='failed')
         self.w._cycle('issue', BOOT, issue_url(BOOT), None)
-        self.assertEqual(m.json_read(self.w.cycle_state)['phase'], 'repair')
+        self.assertEqual(cdb.read_checkpoint(self.w)['phase'], 'repair')
         self.agent.assert_not_called()
         self.w.one_iteration()
         self.renovate.assert_not_called()
@@ -249,7 +253,7 @@ class BootstrapBlocksOrdinaryWork(ControllerCase):
             with self.assertRaises(m.ControllerError):
                 self.w.complete_checkpoint('issue', BOOT, None)
         self.assertFalse(self.w.bootstrap_is_complete())
-        self.assertFalse(self.w.bootstrap_done.exists())
+        self.assertFalse(cdb.read_runtime(self.w).get('bootstrap_issue'))
         cycle = self.p(self.w, '_cycle')
         self.w.one_iteration()
         self.assertEqual([c.args[:2] for c in cycle.call_args_list], [('issue', BOOT)])
@@ -276,7 +280,7 @@ class BootstrapPriority(ControllerCase):
     def test_onboarded_config_is_valid_and_bootstrap_beats_renovate_and_admitted_issues(self):
         cfg = onboarded_cfg(self.root / 'checkout')
         self.assertIsNone(m.validate_config({'projects': [cfg]}))
-        self.w.bootstrap_done.unlink()
+        cdb.seed_runtime(self.w, {'bootstrap_issue': None, 'bootstrap_version': None, 'bootstrap_commit': None})
         self.items.return_value = [board_item(OTHER), board_item(BOOT)]
         self.renovate.return_value = [renovate_pr(8)]
         cycle = self.p(self.w, '_cycle')
@@ -362,7 +366,7 @@ class AdmissionWithoutReady(ControllerCase):
         self.w.one_iteration()
         cycle.assert_not_called()
         self.set_status.assert_not_called()
-        checkpoint = m.json_read(self.w.cycle_state)
+        checkpoint = cdb.read_checkpoint(self.w)
         self.assertIsNotNone(checkpoint)
         self.assertNotIn('chosen_issue', checkpoint)
         self.assertNotIn('decision', checkpoint)

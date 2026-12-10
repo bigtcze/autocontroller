@@ -8,6 +8,8 @@ import json
 import os
 import tempfile
 import threading
+
+import controller_db as cdb
 import time
 import unittest
 from pathlib import Path
@@ -45,6 +47,9 @@ class DrainFixture(unittest.TestCase):
                     'project_number': 1, 'directory': str(self.directory)}
         self.global_cfg = {'state_dir': str(self.state), 'wrapper': str(DIR / 'opencode-project-safe.py'),
                            'opencode': '/nonexistent/opencode', 'poll_seconds': 300}
+        # Production activates controller.db before any worker runs; a worker fails closed without its project row.
+        for name in ('alpha',):
+            cdb.register_project(self.state, name, 'example-owner/alpha', self.directory)
 
     def hold_lock(self):
         """Hold lifecycle.lock exclusively, as an update/rollback does for the whole drain."""
@@ -55,6 +60,7 @@ class DrainFixture(unittest.TestCase):
     def worker(self, name='alpha', iteration=None):
         cfg = dict(self.cfg, name=name)
         w = ctl.ProjectWorker(cfg, self.global_cfg, self.stop, threading.Lock())
+        self.addCleanup(w.close)
         w.lock_path = self.lock
         w.park_poll = 0.05  # S5: a parked worker wakes within 50ms, far inside wait_until's margin
         w._validated = True  # skip the GitHub validation step; drain logic is under test

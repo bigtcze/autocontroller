@@ -19,6 +19,7 @@ SPEC.loader.exec_module(m)
 
 from opencode_probe import ProbeAdapter  # noqa: E402
 from ai_quota import paid_admission  # noqa: E402
+import controller_db as cdb  # noqa: E402
 import storage  # noqa: E402
 
 MODEL = ('acme', 'model-x', 'default')
@@ -89,12 +90,16 @@ class LegacyQuotaMigrationTests(unittest.TestCase):
         self.install = self.base / 'install'
         self.install.mkdir()
         self.assertIsNotNone(storage.activate(self.state, {'projects': []}, install_root=self.install))
+        # Workers fail closed without an active project row: register 'app' as production activation does.
+        cdb.register_project(self.state, 'app', 'org/app', self.checkout)
         self.assertEqual(db_state(self.path)['legacy'], {'until': 1, 'failures': 2, 'recorded_at': 10})
 
     def worker(self, *, resolver=None):
         w = m.ProjectWorker(self.cfg, self.gl, threading.Event(), threading.Lock())
+        self.addCleanup(w.close)
         if resolver is not None:
             w.quota = m.quota_coordinator(self.state, self.lock, legacy_model_resolver=resolver)
+            self.addCleanup(w.quota.close)
         w.pdir.mkdir(parents=True, exist_ok=True)
         return w
 

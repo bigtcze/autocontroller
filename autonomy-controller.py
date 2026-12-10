@@ -1100,17 +1100,10 @@ class ProjectWorker:
         self.park_poll=PARK_POLL_SECONDS
         self.pdir=self.state_home/"projects"/self.name
         self.pending=self.pdir/"cycle.pending"
-        self.cycle_state=self.pdir/"cycle.json"
-        self.recovery_file=self.pdir/"recovery.json"
-        self.retries_file=self.pdir/"retries.json"
-        self.cache_file=self.pdir/"github-cache.json"
-        self.worker_backoff=self.pdir/"worker-backoff.json"
-        self.notices_file=self.pdir/"notices.json"
-        self.unsafe_file=self.pdir/"unsafe-group.json"
-        self.release_state=self.pdir/"release.json"
-        self.facts_file=self.pdir/"release-facts.json"
-        self.pr_cache_file=self.pdir/"release-pr-cache.json"
-        self.selector_skip=self.pdir/"selector-idle.json"
+        # Still file-backed until their readers convert (slice 3a in progress); the DB-backed ones are gone.
+        # One shared Store per worker, opened on first use: construction (--check) never opens or creates the DB.
+        self._db=None
+        self._db_lock=threading.Lock()  # the lazy open is shared by the worker thread and any caller
         self.project=GitHubProject(self.repo,str(cfg["project_owner"]),int(cfg["project_number"]))
         self.wrapper=str(Path(global_cfg["wrapper"]).expanduser())
         self.openc=str(Path(global_cfg["opencode"]).expanduser())
@@ -1122,40 +1115,60 @@ class ProjectWorker:
         self.update_repository=str(global_cfg.get("update_repository","bigtcze/autocontroller"))
         self.bootstrap_issue=int(cfg.get("bootstrap_issue",0))
         self.standard_version=str(cfg.get("standard_version",bootstrap.VERSION))
-        self.bootstrap_done=self.pdir/"bootstrap-complete.json"
         # Set only while this worker is idle because of a drain request (never inside an iteration).
         self.parked=threading.Event()
         # Set once validate() has succeeded in this process: the worker is initialized for readiness.
         self.initialized=threading.Event()
         self._init_attempted=False
 
+    @property
+    def db(self) -> storage.Store:
+        """The shared controller.db Store, opened on first use. Fails closed when this project has no active row."""
+        with self._db_lock:
+            if self._db is None:
+                store = storage.Store(self.state_home/storage.DB_NAME)
+                try:
+                    if not any(p["name"] == self.name and p["removed_at"] is None for p in store.load_projects()):
+                        raise ControllerError(f"{self.name}: no active project row in controller.db; "
+                                              "refusing to run (state import or project registration is required)")
+                except BaseException:
+                    store.close()
+                    raise
+                self._db = store
+            return self._db
+
+    def close(self):
+        """Close this worker's controller.db handles (its Store and its quota coordinator's Store) at shutdown."""
+        if self._db is not None:
+            self._db.close()
+            self._db = None
+        self.quota.close()
+
     def notice(self, key: str, message: str, *, warning=True, period=3600):
         """Suppress repeated journal messages, including across service reboots."""
         now=time.time()
-        state=json_read(self.notices_file,{}) or {}
-        previous=state.get(key,{})
+        previous=self.db.load_notices(self.name).get(key,{})
         if previous.get("message") == message and now-float(previous.get("at",0))<period:
             return
         (LOG.warning if warning else LOG.info)("%s: %s",self.name,message)
-        state[key]={"message":message,"at":now}
-        json_atomic(self.notices_file,state)
+        with self.db.write() as tx:
+            tx.set_notice(self.name,key,message,at=now)
 
     def worker_pause(self, exc: Exception) -> float:
         """Infrastructure failures must be retried, but never in a reboot loop."""
-        state=json_read(self.worker_backoff,{}) or {}
-        failures=min(12,int(state.get("failures",0))+1)
+        failures=min(12,int(self.db.load_backoff(self.name)["failures"])+1)
         delay=min(int(self.global_cfg.get("retry_max_seconds",14400)),120*(2**(failures-1)))
-        state={"failures":failures,"until":time.time()+delay,"reason":str(exc)[:400]}
-        json_atomic(self.worker_backoff,state)
+        with self.db.write() as tx:
+            tx.set_backoff(self.name,failures=failures,until=time.time()+delay,reason=str(exc)[:400])
         self.notice("worker-error",f"temporary error (retry in {delay}s): {str(exc)[:280]}")
         return delay
 
     def worker_ready(self) -> float:
-        state=json_read(self.worker_backoff,{}) or {}
-        return max(0,float(state.get("until",0))-time.time())
+        return max(0,float(self.db.load_backoff(self.name)["until"])-time.time())
 
     def worker_success(self):
-        self.worker_backoff.unlink(missing_ok=True)
+        with self.db.write() as tx:
+            tx.set_backoff(self.name,failures=0,until=0.0,reason="")
 
     def checkout_state(self)->tuple[str,bool]:
         branch=command(["git","-C",str(self.directory),"branch","--show-current"]).strip()
@@ -1193,27 +1206,27 @@ class ProjectWorker:
                 "AUTONOMY_OPENCODE":self.openc,"AUTONOMY_QUOTA_STATE":str(self.state_home/storage.DB_NAME)}
 
     def retry_map(self)->dict:
-        val=json_read(self.retries_file,{})
-        if not isinstance(val,dict):
-            raise ControllerError("Retries state must be a JSON object")
-        return val
+        return self.db.load_retries(self.name)
 
-    def retry(self,key:str, reason:str, min_seconds:int=600, hold_settled:bool=False):
-        val=self.retry_map()
-        old=val.get(key,{})
+    def retry(self,key:str, reason:str, min_seconds:int=600, hold_settled:bool=False, *, finish_outcome:str|None=None):
+        """Record a retry backoff for ``key``. With ``finish_outcome``, the owned task is also finished in the same transaction."""
+        kind,_,number=key.partition(":")
+        old=self.retry_map().get(key,{})
         failures=min(8,int(old.get("failures",0))+1)
         delay=min(int(self.global_cfg.get("retry_max_seconds",14400)), max(min_seconds,120*2**(failures-1)))
-        val[key]={"failures":failures,"until":time.time()+delay,"reason":reason[:500]}
-        if hold_settled:
+        with self.db.write() as tx:
             # A settled observation bypasses the retry gate unless its backoff asks it to wait.
-            val[key]["hold_settled"]=True
-        json_atomic(self.retries_file,val)
+            tx.set_retry(self.name,kind,int(number),failures=failures,until=time.time()+delay,
+                         reason=reason[:500],hold_settled=hold_settled)
+            if finish_outcome is not None and self.load_checkpoint():
+                tx.clear_recovery(self.name)
+                tx.finish_task(self.name,finish_outcome)
         self.notice("retry:"+key,f"{key} is incomplete; will retry automatically with exponential backoff ({reason[:120]})")
 
     def clear_retry(self,key):
-        val=self.retry_map()
-        if key in val:
-            del val[key];json_atomic(self.retries_file,val)
+        kind,_,number=key.partition(":")
+        with self.db.write() as tx:
+            tx.clear_retry(self.name,kind,int(number))
 
     @property
     def required_workflow(self) -> str:
@@ -1280,7 +1293,7 @@ class ProjectWorker:
             changed=self.quota.report_project_observation(source,attempt_id,reports,unresolved,
                                                            malformed=malformed,resolves_legacy=True)
         if evidence:
-            checkpoint=json_read(self.cycle_state,None)
+            checkpoint=self.load_checkpoint()
             if checkpoint and not checkpoint.get("retry_same_task"):
                 checkpoint["retry_same_task"]=True
                 self.save_checkpoint(checkpoint)
@@ -1351,36 +1364,57 @@ class ProjectWorker:
             time.sleep(1)
         if self.group_alive(pgid):
             boot=Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-            json_atomic(self.unsafe_file,{"pgid":pgid,"boot_id":boot})
+            with self.db.write() as tx:
+                tx.set_runtime(self.name,{"unsafe_pgid":pgid,"unsafe_boot_id":boot})
             raise FatalWorkerError(f"{self.name}: live process group {pgid} survived SIGKILL; refusing new work")
 
     def ensure_unsafe_group_gone(self):
-        state=json_read(self.unsafe_file,None)
-        if not state:
+        runtime=self.db.load_runtime(self.name)
+        if not runtime.get("unsafe_pgid"):
             return
         try:
             boot=Path("/proc/sys/kernel/random/boot_id").read_text().strip()
         except OSError as exc:
             raise FatalWorkerError("Cannot determine boot ID for unsafe process group") from exc
-        if state.get("boot_id")==boot and self.group_alive(int(state["pgid"])):
-            raise FatalWorkerError(f"Process group {state['pgid']} still alive; no new task allowed")
-        self.unsafe_file.unlink(missing_ok=True)
+        if runtime.get("unsafe_boot_id")==boot and self.group_alive(int(runtime["unsafe_pgid"])):
+            raise FatalWorkerError(f"Process group {runtime['unsafe_pgid']} still alive; no new task allowed")
+        with self.db.write() as tx:
+            tx.set_runtime(self.name,{"unsafe_pgid":None,"unsafe_boot_id":None})
         self.notice("unsafe-cleared","previous unsafe process group is gone; resuming",warning=False)
+
+    def load_selector_idle(self) -> dict:
+        """The OMO no-action idle state ``{signature, review_after}``, or {} when none."""
+        runtime = self.db.load_runtime(self.name)
+        if not runtime.get("selector_signature") and not runtime.get("selector_review_after"):
+            return {}
+        return {"signature": json.loads(runtime["selector_signature"]) if runtime.get("selector_signature") else None,
+                "review_after": runtime.get("selector_review_after")}
+
+    def set_selector_idle(self, signature, review_after):
+        """Store (signature, review_after) for the idle selector; (None, None) clears it."""
+        with self.db.write() as tx:
+            tx.set_runtime(self.name, {
+                "selector_signature": None if signature is None else json.dumps(signature, sort_keys=True),
+                "selector_review_after": review_after})
+
+    def set_memory_interrupt(self, pending: bool):
+        with self.db.write() as tx:
+            tx.set_runtime(self.name,{"memory_interrupt_pending":1 if pending else 0})
 
     def interrupt_memory_session(self):
         if not self.pending.exists():
-            (self.pdir/"memory-interrupt-pending").unlink(missing_ok=True)
+            self.set_memory_interrupt(False)
             return
-        (self.pdir/"memory-interrupt-pending").touch()
+        self.set_memory_interrupt(True)
         try:
             result=subprocess.run([sys.executable,self.wrapper,"--interrupt-owned"],cwd=self.directory,
                                   env=self.env(),capture_output=True,text=True,timeout=45)
             if result.returncode: raise ControllerError("OpenCode interrupt not verified")
         except Exception as exc:
             LOG.critical("%s: cannot verify interruption of owned OpenCode session; checkpoint retained: %s",self.name,exc)
-            (self.pdir/"memory-interrupt-pending").touch()
+            self.set_memory_interrupt(True)
             return
-        (self.pdir/"memory-interrupt-pending").unlink(missing_ok=True)
+        self.set_memory_interrupt(False)
 
     def memory_gate(self):
         if self.stop.is_set():
@@ -1408,8 +1442,7 @@ class ProjectWorker:
         if budgeted:
             self.admit_recovery(kind,number,phase)
         attempts_before=self.resume_attempts()
-        fresh_due=self.pdir/"fresh-root-due"
-        if fresh_due.exists():
+        if self.fresh_root_due():
             # A recovery root timed out or proved ineffective: retire it (interrupt + verify) before any fresh root.
             try:
                 retired=subprocess.run([sys.executable,self.wrapper,"--retire-timed-out-root"],cwd=self.directory,
@@ -1425,7 +1458,6 @@ class ProjectWorker:
                     return 75,"fresh-root request refused; budget reset, same-root recovery retried"
                 LOG.critical("%s: timed-out recovery root not verified inactive; fresh root deferred, checkpoint retained: %s",self.name,exc)
                 return 75,"previous root not verified inactive; fresh root deferred, checkpoint retained"
-            fresh_due.unlink(missing_ok=True)
             recovering=self.pending.exists()
             budgeted=False  # the retired root is gone: this admission is a fresh root, not a recovery attempt
             # Only a replaced root carries the failure context; the record is consumed either way.
@@ -1477,10 +1509,7 @@ class ProjectWorker:
                 self.prune_logs()
                 if recovering and not self.stop.is_set() and self.pending.exists():
                     # A recovery execution timed out: the next run starts a fresh root instead of resuming it.
-                    with fresh_due.open("w",encoding="utf-8") as flag:
-                        flag.write("recovery timeout\n")
-                        flag.flush()
-                        os.fsync(flag.fileno())
+                    self.request_fresh_root("timeout")
                 if self.stop.is_set() and self.global_cfg.get("_memory_runtime") is not None:
                     self.interrupt_memory_session()
                 return 124,"terminated or timed out; checkpoint retained"
@@ -1567,10 +1596,15 @@ class ProjectWorker:
             return
         if checkpoint["decision"]=="none":
             signature=self.selector_signature(board)
-            json_atomic(self.selector_skip,{"signature":signature,
-                                            "review_after":time.time()+86400})
-            self.clear_retry(key)
-            self.cycle_state.unlink(missing_ok=True)
+            with self.db.write() as tx:
+                # Idle selection, its retry and the finished selection task commit together (Issue §3).
+                tx.set_runtime(self.name,{"selector_signature":json.dumps(signature,sort_keys=True),
+                                          "selector_review_after":time.time()+86400})
+                kind,_,number=key.partition(":")
+                tx.clear_retry(self.name,kind,int(number))
+                if self.load_checkpoint():
+                    tx.clear_recovery(self.name)
+                    tx.finish_task(self.name,"selection-no-action")
             self.notice("triage-no-action","OMO reviewed backlog: no actionable Issue; monitoring GitHub changes",warning=False)
             return
         if checkpoint["decision"]!="issue" or not isinstance(checkpoint.get("chosen_issue"),int):
@@ -1579,13 +1613,14 @@ class ProjectWorker:
         selected=self.project.item(chosen)
         if (selected is None or selected["status"].lower() in TERMINAL_PROJECT_STATUSES or
             issue_state(self.repo,chosen)!="open" or
+            f"issue:{chosen}" in self.parked_keys() or
             float(self.retry_map().get(f"issue:{chosen}",{}).get("until",0))>time.time()):
             checkpoint.pop("chosen_issue",None)
             checkpoint.pop("decision",None)
             self.save_checkpoint(checkpoint)
             self.retry(key,f"OMO selected unavailable/out-of-scope Issue #{chosen}",min_seconds=900)
             return
-        self.selector_skip.unlink(missing_ok=True)
+        self.set_selector_idle(None,None)
         self.clear_retry(key)
         # Persist the ownership transition BEFORE starting any new coding call.
         issue_checkpoint={"kind":"issue","number":chosen,"url":selected["url"],
@@ -1695,14 +1730,32 @@ class ProjectWorker:
         evidence,_reason=self.review_evidence(kind,number,head)
         return bool(evidence) and evidence.get("outcome")=="approve"
 
-    def save_checkpoint(self, value: dict):
-        json_atomic(self.cycle_state, value)
+    def load_checkpoint(self) -> dict:
+        """The owned unfinished task's checkpoint dict (empty when none)."""
+        return self.db.load_checkpoint(self.name)
+
+    def save_checkpoint(self, value: dict, *, expected_revision: int | None = None):
+        """Replace the owned task's checkpoint in one write transaction (the whole-dict contract)."""
+        with self.db.write() as tx:
+            tx.save_checkpoint(self.name, {k: v for k, v in value.items() if k != "revision"},
+                               expected_revision=expected_revision)
+
+    def finish_checkpoint(self, outcome: str, *, retry_key: str | None = None):
+        """Retire the owned task like the old ``cycle.json`` unlink (no-op when none), in one transaction.
+
+        Also drops the task's recovery record and, when given, the retry for ``retry_key``.
+        """
+        with self.db.write() as tx:
+            if self.db.load_checkpoint(self.name):  # same connection: sees this transaction's view
+                tx.clear_recovery(self.name)
+                tx.finish_task(self.name, outcome)
+            if retry_key is not None:
+                kind, _, number = retry_key.partition(":")
+                tx.clear_retry(self.name, kind, int(number))
 
     # Same-root recovery budget (issue #92). The record lives in recovery.json, so it survives restarts.
     RECOVERY_PHASES = ("code", "repair")
     RECOVERY_FRESH_AFTER = 2
-    # Written only by the budget; distinguishes its flag from the #85 timeout flag ("recovery timeout").
-    BUDGET_FLAG_TEXT = "recovery attempts without progress\n"
 
     def resume_attempts(self) -> int:
         """The wrapper's count of admitted recovery turns on the pending marker (0 when absent or unreadable)."""
@@ -1713,17 +1766,55 @@ class ProjectWorker:
             return 0
 
     def clear_recovery_budget(self):
-        """Forget the budget: a stale fresh-root flag it created and its count. Called when the phase advances."""
-        if self.fresh_flag_is_budget():
-            (self.pdir / "fresh-root-due").unlink(missing_ok=True)
+        """Forget the budget: its count and a budget-made fresh-root request. A timeout request is kept (a
+        separate obligation that the retire path consumes). Called when the phase advances or a budget is refused."""
+        record=self.recovery_record()
+        if record and record.get("fresh_root_due")=="timeout":
+            self.set_recovery_record({**record,"count":0})
+            return
         self.set_recovery_record(None)
 
     def fresh_flag_is_budget(self) -> bool:
-        flag = self.pdir / "fresh-root-due"
-        try:
-            return flag.read_text(encoding="utf-8") == self.BUDGET_FLAG_TEXT
-        except OSError:
-            return False
+        record = self.recovery_record()
+        return bool(record) and record.get("fresh_root_due") == "budget"
+
+    def fresh_root_due(self) -> str | None:
+        """'timeout' or 'budget' when a fresh root was requested for the owned task, else None."""
+        record = self.recovery_record()
+        return record.get("fresh_root_due") if record else None
+
+    def request_fresh_root(self, reason: str) -> bool:
+        """Record a fresh-root request ('timeout' | 'budget') on the owned task's recovery row. False when no owned task.
+
+        Without a record (a timed-out recovery that was never budgeted) a neutral record for the owned task is created.
+        With no owned task the request is skipped and logged: a timeout path never raises.
+        """
+        record = self.recovery_record()
+        if not record:
+            checkpoint = self.load_checkpoint()
+            if not checkpoint:
+                # 3b: scoped owner for release/selection fresh-root obligations; until then, mirror the old flag-file skip.
+                LOG.warning("%s: fresh-root request (%s) skipped: no owned task", self.name, reason)
+                return False
+            record = {"task": f"{checkpoint.get('kind')}:{checkpoint.get('number')}",
+                      "phase": checkpoint.get("phase"), "evidence": {"head": None, "status": None}, "count": 0}
+        with self.db.write() as tx:
+            tx.set_recovery(self.name, {**record, "fresh_root_due": reason})
+        return True
+
+    @staticmethod
+    def carry_timeout_request(record: dict | None, previous: dict | None) -> dict | None:
+        """Keep a pending timeout fresh-root request across a count reset (the old fresh-root-due file survived resets).
+
+        Only a 'timeout' request is carried. A 'budget' request is not: its count is what the reset clears.
+        """
+        if previous and previous.get("fresh_root_due") == "timeout":
+            if record is None:
+                # Unreadable evidence cannot be stored with the request: keep the request, with no evidence to match.
+                return {"task": previous.get("task"), "phase": previous.get("phase"), "evidence": None, "count": 0,
+                        "fresh_root_due": "timeout"}
+            return {**record, "fresh_root_due": "timeout"}
+        return record
 
     def recovery_evidence(self) -> dict | None:
         """Authoritative, deterministic failure evidence: checkout HEAD and a digest of the porcelain status.
@@ -1741,15 +1832,11 @@ class ProjectWorker:
         return {"head": head, "status": hashlib.sha256(status.encode("utf-8")).hexdigest()}
 
     def recovery_record(self) -> dict | None:
-        # Separate file: _cycle rewrites cycle.json from an in-memory copy, which would drop a record stored there.
-        record = json_read(self.recovery_file, None)
-        return record if isinstance(record, dict) else None
+        return self.db.load_recovery(self.name)
 
     def set_recovery_record(self, record: dict | None):
-        if record is None:
-            self.recovery_file.unlink(missing_ok=True)
-        else:
-            json_atomic(self.recovery_file, record)
+        with self.db.write() as tx:
+            tx.set_recovery(self.name, record)
 
     def admit_recovery(self, kind: str, number: int, phase: str):
         """Before a same-root recovery run: force fresh-root recovery after repeated ineffective attempts.
@@ -1762,17 +1849,16 @@ class ProjectWorker:
         evidence = self.recovery_evidence()
         record = self.recovery_record()
         if evidence is None:
-            self.set_recovery_record(None)
+            # Unreadable evidence resets the count, but a timeout request is an independent obligation: keep it.
+            self.set_recovery_record(self.carry_timeout_request(None, record))
             return
         if (not record or record.get("task") != task or record.get("phase") != phase
                 or record.get("evidence") != evidence):
-            self.set_recovery_record({"task": task, "phase": phase, "evidence": evidence, "count": 0})
+            self.set_recovery_record(self.carry_timeout_request(
+                {"task": task, "phase": phase, "evidence": evidence, "count": 0}, record))
             return
         if int(record.get("count", 0)) >= self.RECOVERY_FRESH_AFTER:
-            with (self.pdir / "fresh-root-due").open("w", encoding="utf-8") as flag:
-                flag.write(self.BUDGET_FLAG_TEXT)
-                flag.flush()
-                os.fsync(flag.fileno())
+            self.request_fresh_root("budget")
 
     def count_recovery_attempt(self, kind: str, number: int, phase: str):
         """Called after an admitted same-root recovery run returned without a controller stop, drain or quota deferral.
@@ -1785,8 +1871,8 @@ class ProjectWorker:
             return
         evidence = self.recovery_evidence()
         if evidence is None or evidence != record.get("evidence"):
-            self.set_recovery_record({"task": f"{kind}:{number}", "phase": phase, "evidence": evidence, "count": 0}
-                                     if evidence is not None else None)
+            fresh = {"task": f"{kind}:{number}", "phase": phase, "evidence": evidence, "count": 0}
+            self.set_recovery_record(self.carry_timeout_request(fresh if evidence is not None else None, record))
             return
         record["count"] = int(record.get("count", 0)) + 1
         self.set_recovery_record(record)
@@ -1841,17 +1927,18 @@ class ProjectWorker:
             return checkpoint
         kind = checkpoint.get("kind")
         phase = checkpoint.get("phase")
-        if kind != "maintenance" and phase not in self.LEGACY_RELEASE_PHASES:
+        # The importer holds a legacy release-verify checkpoint (a tag may exist) with legacy_hold_reason.
+        held = bool(checkpoint.get("legacy_hold_reason"))
+        if not held and kind != "maintenance" and phase not in self.LEGACY_RELEASE_PHASES:
             return checkpoint
-        if phase == "release-verify":
+        if held or phase == "release-verify":
             raise ControllerError(
                 f"{self.name}: legacy release checkpoint in release-verify for {kind} "
                 f"{checkpoint.get('number')}; a tag may already exist. Inspect the repository and "
                 "release manually, then remove state/projects/" + self.name + "/cycle.json.")
         self.notice(f"legacy-release:{kind}:{checkpoint.get('number')}",
                     f"dropping legacy release checkpoint {kind}:{checkpoint.get('number')} in phase {phase}; no tag was pushed")
-        self.clear_retry(f"{kind}:{checkpoint.get('number')}")
-        self.cycle_state.unlink(missing_ok=True)
+        self.finish_checkpoint("legacy-release-dropped",retry_key=f"{kind}:{checkpoint.get('number')}")
         return None
 
     def migrate_legacy_review(self, checkpoint: dict | None) -> dict | None:
@@ -1869,8 +1956,6 @@ class ProjectWorker:
         cp["phase"]="code"
         cp["retry_same_task"]=True
         cp["legacy_review_resume"]=self.pending.exists()
-        cp.pop("reviewed_sha",None)
-        cp.pop("reviewed_at",None)
         old_feedback=str(cp.get("review_feedback") or "").strip()
         note=("Migrated from the former standalone review stage. Reconcile the "
               "current PR and any previous reviewer findings in its history/"
@@ -1888,64 +1973,30 @@ class ProjectWorker:
                     warning=False)
         return cp
 
-    def migrate_legacy_blockers(self):
-        """Reconcile pre-upgrade parked/blocked holds (issue #50) into the unified recovery state.
+    def parked_keys(self) -> set[str]:
+        """``kind:number`` keys of the imported parked tasks; excluded from selection and Renovate until restored."""
+        return {f"{kind}:{number}" for kind, number in self.db.parked_subjects(self.name)}
 
-        Deterministic, AI-free, network-free and idempotent. A parked checkpoint resumes as the cycle checkpoint
-        (same kind, number and PR linkage) once no task owns the checkout. While another task's checkpoint is active
-        the record is left untouched, and it stays excluded from selection and Renovate admission (see one_iteration)
-        until it is restored. The parked copy is dropped only after its checkpoint is durable; a crash in between is
-        repaired on the next pass by the same-task branch, so the work is never duplicated.
+    def restore_parked(self):
+        """Promote one imported parked task to the owned slot, once the checkout is neutral and nothing else owns it.
+
+        Mirrors the removed migrate_legacy_blockers gating: no owned checkpoint, no pending marker, neutral checkout.
+        The promotion and its ``legacy_restored`` flag are one transaction; the restored task is checked against GitHub
+        before any agent pass (see _cycle). Parked subjects stay excluded from selection until then.
         """
-        cycle = json_read(self.cycle_state, None)
-        if isinstance(cycle, dict) and ("settled_blocker" in cycle or "agent_blocked_reason" in cycle):
-            cycle.pop("settled_blocker", None)
-            cycle.pop("agent_blocked_reason", None)
-            self.save_checkpoint(cycle)
-        retries = self.retry_map()
-        changed = False
-        for key, entry in list(retries.items()):
-            if not isinstance(entry, dict) or not ("parked" in entry or "blocked" in entry):
-                continue
-            kind, _, raw = str(key).partition(":")
-            if "parked" in entry:
-                parked = entry["parked"]
-                if not isinstance(parked, dict) or not raw.isdigit() \
-                        or (parked.get("kind"), parked.get("number")) != (kind, int(raw)):
-                    # Unusable forever (malformed or mismatched): drop the copy and make the Issue due, so normal
-                    # scheduling admits it again instead of excluding it silently.
-                    self.notice(f"legacy-hold-unusable:{key}",
-                                f"{key}: unusable legacy parked copy dropped; the work is eligible again", warning=False)
-                    entry.pop("parked", None)
-                else:
-                    same = isinstance(cycle, dict) and (cycle.get("kind"), cycle.get("number")) == (kind, int(raw))
-                    if not same:
-                        if cycle or self.pending.exists():
-                            continue  # another checkpoint owns the checkout; restored after it finishes
-                        if not self.checkout_neutral():
-                            continue  # restore needs a neutral checkout, as parking did; kept for a later pass
-                        blocked = entry.get("blocked") if isinstance(entry.get("blocked"), dict) else {}
-                        restored = {k: v for k, v in parked.items()
-                                    if k not in ("ready_sha", "review_evidence", "retry_same_task",
-                                                 "settled_blocker", "agent_blocked_reason", "agent_completed_phase")}
-                        restored["phase"] = "code"
-                        # Checked once against GitHub by _cycle before any agent pass: the work may already be finished.
-                        restored["legacy_restored"] = True
-                        reason = str(blocked.get("reason") or "")[:300]
-                        restored["review_feedback"] = (
-                            "The previous run reported an obstacle" + (f": {reason}" if reason else "") + ". "
-                            "Continue the same task on the same PR and investigate an alternative authorized "
-                            "approach if the obstacle still applies.")
-                        self.save_checkpoint(restored)
-                        cycle = restored
-                # The checkpoint is durable (or was already): only now drop the parked copy.
-                entry.pop("parked", None)
-            entry.pop("blocked", None)
-            entry["until"] = 0
-            changed = True
-            self.notice(f"legacy-hold:{key}", f"{key}: legacy blocker hold reconciled into unified recovery", warning=False)
-        if changed:
-            json_atomic(self.retries_file, retries)
+        if self.load_checkpoint() or self.pending.exists() or not self.db.parked_subjects(self.name):
+            return None
+        if not self.checkout_neutral():
+            return None
+        with self.db.write() as tx:
+            promoted = tx.promote_parked(self.name)
+            if promoted is None:
+                return None
+            promoted.pop("revision", None)  # read-only in the checkpoint dict, rejected by tx.save_checkpoint
+            tx.save_checkpoint(self.name, {**promoted, "legacy_restored": True})
+        key = f"{promoted['kind']}:{promoted['number']}"
+        self.notice(f"legacy-hold:{key}", f"{key}: legacy blocker hold reconciled into unified recovery", warning=False)
+        return promoted
 
     def release_enabled(self) -> bool:
         # Enabled by default; only an explicit boolean false opts out.
@@ -1960,11 +2011,35 @@ class ProjectWorker:
         return {"id":data["id"],"login":data["login"]}
 
     def load_release_state(self) -> dict:
-        state=json_read(self.release_state,{}) or {}
-        return state if isinstance(state,dict) else {}
+        """The release state ``{"coordinator": ..., "decision": ...}`` read from controller.db (empty parts when absent)."""
+        state: dict = {}
+        coord = self.db.load_release(self.name)
+        if coord is not None:
+            state["coordinator"] = coord
+        decision = self.db.load_decision(self.name)
+        if decision is not None:
+            state["decision"] = decision
+        return state
 
     def save_release_state(self, state: dict):
-        json_atomic(self.release_state,state)
+        """Persist the coordinator and decision in one transaction.
+
+        A coordinator with a different candidate resets its dependent evidence inside ``save_release``. A missing
+        ``coordinator`` key finishes the unfinished release; a missing or None ``decision`` clears the decision.
+        """
+        coord = state.get("coordinator")
+        decision = state.get("decision")
+        with self.db.write() as tx:
+            if isinstance(coord, dict):
+                tx.save_release(self.name, coord)
+            else:
+                # The file-era state had no coordinator after a finished release; the whole state is written, so this matches.
+                tx.finish_release(self.name)
+            if isinstance(decision, dict):
+                tx.set_decision(self.name, facts_key=decision["key"], outcome=decision["outcome"],
+                                facts=decision["facts"])
+            else:
+                tx.clear_decision(self.name)
 
     def release_verify_pass(self, items: list[dict]):
         """Verify-only release pass (no AI). Failures must not stop development: the coordinator stays in verify."""
@@ -2115,7 +2190,7 @@ class ProjectWorker:
                                                     baseline.get("published_at") if baseline else None, gh_json)
         if isinstance(cache, dict) and cache.get("tag") == tag:
             cache.update(search_at=time.time(), search_main=main, search_total=total, search_numbers=numbers)
-            json_atomic(self.facts_file, {**self.load_facts_snapshot(), "baseline_cache": cache})
+            self._write_facts({**self.load_facts_snapshot(), "baseline_cache": cache})
         return total, numbers
 
     def attribution_rows(self, baseline: dict) -> list[dict]:
@@ -2168,11 +2243,12 @@ class ProjectWorker:
                                        lambda repo, n: current[str(n)], numbers=numbers)
 
     def load_pr_cache(self) -> dict:
-        state = json_read(self.pr_cache_file, {}) or {}
+        state = self.db.load_cache(self.name, "pr")
         return state if isinstance(state, dict) else {}
 
     def save_pr_cache(self, cache: dict):
-        json_atomic(self.pr_cache_file, cache)
+        with self.db.write() as tx:
+            tx.set_cache(self.name, "pr", cache, at=time.time())
 
     def with_attribution_flag(self, facts: dict, baseline: dict | None, main: str, state: dict | None) -> dict:
         """Set `unattributed_commits` from the coordinator's persisted refusal for this baseline and main.
@@ -2209,8 +2285,12 @@ class ProjectWorker:
             and int(facts.get("renovate_count", 0)) >= minimum
         return facts
 
+    def _write_facts(self, snapshot: dict):
+        with self.db.write() as tx:
+            tx.set_cache(self.name, "facts", snapshot, at=time.time())
+
     def load_facts_snapshot(self) -> dict:
-        state = json_read(self.facts_file, {}) or {}
+        state = self.db.load_cache(self.name, "facts")
         if not isinstance(state, dict):
             return {}
         cache = state.get("baseline_cache")
@@ -2221,13 +2301,13 @@ class ProjectWorker:
                      and set(release) == {"tag_name", "published_at"}))
             if not valid:
                 state.pop("baseline_cache", None)
-                json_atomic(self.facts_file, state)
+                self._write_facts(state)
         return state
 
     def save_facts_snapshot(self, snapshot: dict):
-        # The baseline cache lives in the same file under its own key and survives a facts write.
+        # The baseline cache lives in the same cache row under its own key and survives a facts write.
         kept = self.load_facts_snapshot().get("baseline_cache")
-        json_atomic(self.facts_file, {**snapshot, "baseline_cache": kept} if kept else snapshot)
+        self._write_facts({**snapshot, "baseline_cache": kept} if kept else snapshot)
 
     def idle_baseline(self, *, fresh: bool = False) -> tuple[dict | None, str | None]:
         """(scheduling fields of the latest release, its tag target), cached unless fresh is requested."""
@@ -2250,7 +2330,7 @@ class ProjectWorker:
             snapshot.pop("baseline_cache", None)
         else:
             snapshot["baseline_cache"] = cache
-        json_atomic(self.facts_file, snapshot)
+        self._write_facts(snapshot)
 
     def drop_baseline_cache(self):
         """Forget the cached baseline and its search. Called on every release mutation this controller makes."""
@@ -2908,6 +2988,10 @@ class ProjectWorker:
             self.notice(f"release-finalize:{number}", f"tag {tag} published; coordinator #{number} is not confirmed "
                         "Done on the Project board; retrying", period=86400)
             return
+        # Finishing is allowed only from verify (controller.db rule): record the phase before the finish.
+        if coord.get("phase") != "verify":
+            coord["phase"] = "verify"
+            self.save_release_state(state)
         self.save_release_state({"decision": None})
         self.drop_baseline_cache()
         self.notice("release-published", f"published {tag} at {sha[:12]}", warning=False)
@@ -3388,8 +3472,6 @@ class ProjectWorker:
 
     LEGACY_DISABLED_LINE = "AUTOCONTROLLER_BLOCKED: release workflow disabled in repository settings"
 
-    LEGACY_FLAG = "legacy-workflow-issues-reconciled"
-
     def reconcile_legacy_workflow_issues(self):
         """One-time migration: close pre-#92 "release workflow disabled" repair Issues, before any task runs.
 
@@ -3408,7 +3490,7 @@ class ProjectWorker:
 
         Runs whether or not release is enabled: the Issue is a selectable Backlog item in either case.
         """
-        if (self.pdir / self.LEGACY_FLAG).exists():
+        if self.db.load_runtime(self.name).get("legacy_workflow_reconciled"):
             return
         viewer = self.viewer()
         wf = str(self.release_cfg.get("workflow", "release.yml"))
@@ -3432,7 +3514,8 @@ class ProjectWorker:
                            "No action is needed.")
             self.notice(f"legacy-workflow-issue-closed:{number}",
                         f"legacy release workflow hold #{number} closed; release no longer needs it", warning=False)
-        json_atomic(self.pdir / self.LEGACY_FLAG, {"reconciled": True})
+        with self.db.write() as tx:
+            tx.set_runtime(self.name, {"legacy_workflow_reconciled": 1})
 
     def release_workflow_gate(self, viewer: dict, main: str) -> bool:
         """True only when the native release workflow is ready. Definitive breakage admits one repair Issue."""
@@ -3497,10 +3580,12 @@ class ProjectWorker:
 
     def bootstrap_is_complete(self):
         if not self.bootstrap_issue: return True
-        proof=json_read(self.bootstrap_done,{}) or {}
-        return (proof.get("issue") == self.bootstrap_issue and
-                proof.get("version") == self.standard_version and
-                bool(re.fullmatch(r"[a-fA-F0-9]{40}",str(proof.get("commit","")))))
+        runtime=self.db.load_runtime(self.name)
+        proof={"issue":runtime.get("bootstrap_issue"),"version":runtime.get("bootstrap_version"),
+               "commit":runtime.get("bootstrap_commit")}
+        return (proof["issue"] == self.bootstrap_issue and
+                proof["version"] == self.standard_version and
+                bool(re.fullmatch(r"[a-fA-F0-9]{40}",str(proof["commit"] or ""))))
 
     def bootstrap_gate(self):
         """A dedicated first task, not a model-selected issue. No bypass on failure."""
@@ -3518,13 +3603,15 @@ class ProjectWorker:
         self.memory_gate()
         if self.is_bootstrap(kind,number):
             # This function is called only after green merged-base CI and checkout cleanup.
-            checkpoint=json_read(self.cycle_state,{}) or {}
+            checkpoint=self.load_checkpoint()
             sha=checkpoint.get("merge_commit")
             if not re.fullmatch(r"[a-fA-F0-9]{40}",str(sha or "")):
                 raise ControllerError("Bootstrap missing exact merged commit proof")
             errors=bootstrap.remote_errors(gh_json,self.repo,sha,self.standard_version)
             if errors: raise ControllerError("Merged bootstrap missing standards: "+", ".join(errors))
-            json_atomic(self.bootstrap_done,{"issue":number,"version":self.standard_version,"commit":sha})
+            with self.db.write() as tx:
+                tx.set_runtime(self.name,{"bootstrap_issue":number,"bootstrap_version":self.standard_version,
+                                          "bootstrap_commit":sha})
         if kind == "issue":
             if issue_state(self.repo,number) != "closed":
                 command(["gh", "issue", "close", str(number), "--repo", self.repo,
@@ -3533,9 +3620,8 @@ class ProjectWorker:
                 item = self.project.item(number)
             if item is not None and item["status"].lower() != "done":
                 self.project.set_status(item,"Done")
-        self.clear_retry(f"{kind}:{number}")
-        self.clear_recovery_budget()
-        self.cycle_state.unlink(missing_ok=True)
+        # Retry clear, recovery reset and task finish commit together (Issue §3 task-finish transition).
+        self.finish_checkpoint("completed",retry_key=f"{kind}:{number}")
         self.notice(f"delivered:{kind}:{number}",
                     f"{kind} #{number} delivered: PR merged with required CI green on resulting main",
                     warning=False)
@@ -3578,7 +3664,6 @@ class ProjectWorker:
             "conflict cannot be resolved safely, keep or mark the PR draft and report the "
             "conflicting files as an explicit blocker."))
         checkpoint.pop("ready_sha",None)
-        checkpoint.pop("reviewed_sha",None)
         checkpoint.pop("review_evidence",None)
         repeated=bool(head) and checkpoint.get("diverged_head")==head
         checkpoint["diverged_head"]=head
@@ -3864,14 +3949,16 @@ class ProjectWorker:
     def _cycle(self, kind: str, number: int, url: str, item: dict | None, *, observed: dict | None = None):
         self.memory_gate()
         key=f"{kind}:{number}"
-        checkpoint=self.migrate_legacy_review(json_read(self.cycle_state,None))
+        checkpoint=self.migrate_legacy_review(self.load_checkpoint() or None)
         if checkpoint and (checkpoint.get("kind"),checkpoint.get("number")) != (kind,number):
             raise ControllerError(f"{self.name}: cannot start unrelated task with checkpoint present")
         if not checkpoint:
             checkpoint={"kind":kind,"number":number,"url":url,"phase":"code",
                         "started":time.time()}
-            self.set_recovery_record(None)  # a new task never inherits another task's recovery count
-            self.save_checkpoint(checkpoint)
+            # A new task never inherits another task's recovery count: the reset and the new task commit together.
+            with self.db.write() as tx:
+                tx.clear_recovery(self.name)
+                tx.save_checkpoint(self.name,checkpoint)
         if item is not None and item["status"].lower() not in ("in progress", "review"):
             self.project.set_status(item,"In Progress")
         phase=checkpoint.get("phase","code")
@@ -3888,8 +3975,7 @@ class ProjectWorker:
             # checkpoint's PR is the repair PR (main is still red), so it is never dismissed.
             if kind == "renovate" and not checkpoint.get("repairing"):
                 self.notice(f"dismissed:{number}",f"Renovate PR #{number} closed WITHOUT merge; recorded as dismissed")
-                self.clear_retry(key)
-                self.cycle_state.unlink(missing_ok=True)
+                self.finish_checkpoint("dismissed-unmerged",retry_key=key)
                 return
             if checkpoint.get("phase") != "code":
                 if checkpoint.get("repairing"):
@@ -3929,7 +4015,7 @@ class ProjectWorker:
                 # A repair checkpoint carries the main-is-red obligation: never discard it.
                 # A code checkpoint is cleared only when no work is pending in the checkout.
                 if phase=="code" and not checkpoint.get("repairing") and not self.pending.exists() and self.checkout_neutral():
-                    self.cycle_state.unlink(missing_ok=True)
+                    self.finish_checkpoint("unverified-renovate-cleared")
                 return
 
         if checkpoint.get("legacy_restored"):
@@ -3943,8 +4029,7 @@ class ProjectWorker:
                 self.notice(f"legacy-restored-dropped:{key}",
                             f"{key}: restored legacy checkpoint's work is already finished on GitHub; dropped",
                             warning=False)
-                self.clear_retry(key)
-                self.cycle_state.unlink(missing_ok=True)
+                self.finish_checkpoint("legacy-restored-finished",retry_key=key)
                 return
             checkpoint.pop("legacy_restored", None)
             self.save_checkpoint(checkpoint)
@@ -3980,9 +4065,9 @@ class ProjectWorker:
                         return
                 self.notice(f"closed-unverified:{number}",
                             f"Issue #{number} is closed but has no linked reviewed PR; NOT Done")
-                self.retry(key,"Issue closed without linked PR evidence",min_seconds=900)
-                if not checkpoint.get("repairing") and self.checkout_neutral() and not self.pending.exists():
-                    self.cycle_state.unlink(missing_ok=True)
+                finish="closed-without-pr" if not checkpoint.get("repairing") and self.checkout_neutral() \
+                    and not self.pending.exists() else None
+                self.retry(key,"Issue closed without linked PR evidence",min_seconds=900,finish_outcome=finish)
                 return
             resuming_agent = checkpoint.get("agent_completed_phase") == "code"
             if resuming_agent:
@@ -4009,11 +4094,11 @@ class ProjectWorker:
                 if rc:
                     defer=self.wrapper_failed()
                     if not defer or (rc==124 and not self.quota_blocked()):
-                        self.retry(key,f"OpenCode exit {rc}",min_seconds=900)
                         # Only an ordinary, marker-less failure on a neutral checkout can hand off.
-                        if (not checkpoint.get("retry_same_task") and not checkpoint.get("repairing")
-                                and not self.pending.exists() and self.checkout_neutral()):
-                            self.cycle_state.unlink(missing_ok=True)
+                        handoff=(not checkpoint.get("retry_same_task") and not checkpoint.get("repairing")
+                                 and not self.pending.exists() and self.checkout_neutral())
+                        self.retry(key,f"OpenCode exit {rc}",min_seconds=900,
+                                   finish_outcome="agent-exit-handoff" if handoff else None)
                     return
             if checkpoint.pop("legacy_review_resume",False):
                 # Wrapper resumed the former standalone reviewer, not a fresh
@@ -4044,12 +4129,13 @@ class ProjectWorker:
                     return
             if not pr or pr.get("state") != "open":
                 clear_agent_completion(checkpoint)
-                self.retry(key,"No open linked PR ready for verification (closing an Issue alone is insufficient)",min_seconds=600)
-                self.save_checkpoint(checkpoint)
                 # A repair checkpoint carries the main-is-red obligation: never discard it. Otherwise the generic
                 # retry entry alone holds the Issue; selection re-picks it when the backoff ends, as on main.
-                if not checkpoint.get("repairing") and not self.pending.exists() and self.checkout_neutral():
-                    self.cycle_state.unlink(missing_ok=True)
+                handoff=not checkpoint.get("repairing") and not self.pending.exists() and self.checkout_neutral()
+                self.retry(key,"No open linked PR ready for verification (closing an Issue alone is insufficient)",
+                           min_seconds=600,finish_outcome="no-open-pr" if handoff else None)
+                if not handoff:
+                    self.save_checkpoint(checkpoint)
                 return
             if pr.get("draft"):
                 clear_agent_completion(checkpoint)
@@ -4073,7 +4159,7 @@ class ProjectWorker:
         if phase == "merge" and pr.get("merged_at"):
             # GitHub may have accepted a merge just before controller crash.
             # The exact ready SHA must match the PR that GitHub merged.
-            ready=checkpoint.get("ready_sha") or checkpoint.get("reviewed_sha")
+            ready=checkpoint.get("ready_sha")
             if ready != (pr.get("head") or {}).get("sha") or not pr.get("merge_commit_sha"):
                 raise ControllerError("Merged PR does not match ready-to-merge SHA")
             checkpoint.update(phase="postmerge",merge_commit=pr["merge_commit_sha"])
@@ -4147,7 +4233,7 @@ class ProjectWorker:
                 self.save_checkpoint(checkpoint)
                 return
             sha=(pr.get("head") or {}).get("sha")
-            ready=checkpoint.get("ready_sha") or checkpoint.get("reviewed_sha")
+            ready=checkpoint.get("ready_sha")
             if not re.fullmatch(r"[a-fA-F0-9]{40}",str(ready or "")):
                 raise ControllerError("No verified ready-to-merge PR SHA")
             if sha != ready:
@@ -4235,7 +4321,7 @@ class ProjectWorker:
             return
 
         if phase == "postmerge":
-            if not pr.get("merged_at") or not (checkpoint.get("ready_sha") or checkpoint.get("reviewed_sha")):
+            if not pr.get("merged_at") or not checkpoint.get("ready_sha"):
                 raise ControllerError("Missing premerge ready-SHA evidence or merged PR")
             sha=checkpoint.get("merge_commit") or pr.get("merge_commit_sha")
             if sha!=pr.get("merge_commit_sha"):
@@ -4323,7 +4409,6 @@ class ProjectWorker:
             clear_agent_completion(checkpoint)
             checkpoint.update(phase="ci",pr_number=repair_candidate["number"],repairing=True)
             checkpoint.pop("ready_sha",None)
-            checkpoint.pop("reviewed_sha",None)
             checkpoint.pop("review_evidence",None)
             self.save_checkpoint(checkpoint)
             return
@@ -4336,7 +4421,7 @@ class ProjectWorker:
         return None
 
     def next_cycle_delay(self):
-        cp=json_read(self.cycle_state,None) or {}
+        cp=self.load_checkpoint()
         if cp.get("phase") in ("ci","merge","postmerge"):
             return max(30,int(self.global_cfg.get("ci_poll_seconds",90)))
         # Release coordination polls GitHub; publish/verify advance quickly, approval waits at the normal interval.
@@ -4348,9 +4433,9 @@ class ProjectWorker:
 
     def one_iteration(self):
         self.memory_gate()
-        if (self.pdir/"memory-interrupt-pending").exists():
+        if self.db.load_runtime(self.name).get("memory_interrupt_pending"):
             self.interrupt_memory_session()
-            if (self.pdir/"memory-interrupt-pending").exists():
+            if self.db.load_runtime(self.name).get("memory_interrupt_pending"):
                 raise ControllerError("Previous memory outage session interruption remains unverified")
         self.ensure_unsafe_group_gone()
         # Do not race a pre-existing controller during staged migration.
@@ -4364,8 +4449,8 @@ class ProjectWorker:
             if Path(path).expanduser().exists():
                 self.notice("legacy:"+path,f"legacy checkpoint {path} exists; work deferred")
                 return self.interval
-        self.migrate_legacy_blockers()
-        checkpoint=self.migrate_legacy_review(json_read(self.cycle_state,None))
+        self.restore_parked()
+        checkpoint=self.migrate_legacy_review(self.load_checkpoint() or None)
         observed=None
         if self.pending.exists():
             if not checkpoint:
@@ -4405,10 +4490,11 @@ class ProjectWorker:
             until=float(self.retry_map().get(key,{}).get("until",0))
             if until>time.time() and not (observed and observed["state"]=="settled"):
                 return max(5,min(self.interval,until-time.time()))
+            parked=self.parked_keys()
             eligible=[i for i in self.project.active_items() if i["status"].lower() not in TERMINAL_PROJECT_STATUSES
                       and i["number"]!=self.coordinator_number()
                       and float(self.retry_map().get(f"issue:{i['number']}",{}).get("until",0))<=time.time()
-                      and "parked" not in self.retry_map().get(f"issue:{i['number']}",{})]
+                      and f"issue:{i['number']}" not in parked]
             self.select_next_issue(eligible,checkpoint=checkpoint,observed=observed)
             return QUOTA_POLL_SECONDS if blocked else self.next_cycle_delay()
         if observed:
@@ -4442,13 +4528,14 @@ class ProjectWorker:
             self._cycle(checkpoint["kind"],int(checkpoint["number"]),checkpoint["url"],None)
             return self.next_cycle_delay()
         # Bootstrap is mandatory for newly onboarded repositories, including before Renovate.
-        if self.bootstrap_gate(): return self.next_cycle_delay() if self.cycle_state.exists() else self.interval
+        if self.bootstrap_gate(): return self.next_cycle_delay() if self.load_checkpoint() else self.interval
         # The Git checkout is neutral. Existing PRs have priority over new backlog Issues.
         retries=self.retry_map()
+        parked=self.parked_keys()
         prs=renovate_prs(self.repo)
         for pr in prs:
             key=f"renovate:{pr['number']}"
-            if float(retries.get(key,{}).get("until",0))<=time.time() and "parked" not in retries.get(key,{}):
+            if float(retries.get(key,{}).get("until",0))<=time.time() and key not in parked:
                 self._cycle("renovate",int(pr["number"]),pr["html_url"],None)
                 return self.next_cycle_delay()
         # Require a complete board for backlog selection and release, not to reconcile an existing task or PR.
@@ -4458,7 +4545,7 @@ class ProjectWorker:
         eligible=[i for i in project_items if i["status"].lower() not in TERMINAL_PROJECT_STATUSES
                   and i["number"]!=self.coordinator_number()
                   and float(retries.get(f"issue:{i['number']}",{}).get("until",0))<=time.time()
-                  and "parked" not in retries.get(f"issue:{i['number']}",{})]
+                  and f"issue:{i['number']}" not in parked]
         # Release coordination runs only when no other work is open. The exception is the verify phase: the tag is
         # already pushed and immutable, and verification is read-mostly with no AI, so it may finish even then.
         if not self.open_work(project_items,prs,retries):
@@ -4466,13 +4553,13 @@ class ProjectWorker:
         elif self.release_verifying():
             self.release_verify_pass(project_items)
         if eligible:
-            idle=json_read(self.selector_skip,{}) or {}
+            idle=self.load_selector_idle()
             if idle and float(idle.get("review_after",0))>time.time():
                 signature=self.selector_signature(eligible)
                 changed,merged=selector_wake(idle.get("signature"),signature)
                 if not changed:
                     if merged != idle.get("signature"):
-                        json_atomic(self.selector_skip,{**idle,"signature":merged})
+                        self.set_selector_idle(merged,float(idle["review_after"]))
                     self.notice("triage-idle","backlog unchanged after OMO no-action decision; polling GitHub only",warning=False)
                     return self.idle_poll_seconds()
             self.select_next_issue(eligible)
@@ -4653,6 +4740,8 @@ def main():
     # JSON once, then persist the GitHub budget in it. Activation refuses while a transition is pending.
     storage.activate(state_dir,config,install_root=INSTALL_ROOT)
     github_store=storage.Store(state_dir/storage.DB_NAME)
+    with github_store.write() as tx:
+        storage.sync_projects(tx,config)
     github_api.API.configure(github_store,stop=stop,
                              admission=lambda: drain_requested(state_dir, INSTALL_ROOT_LOCK))
     quota,probe_adapter=quota_gate(state_dir,config,workers,quota_lock)
@@ -4726,14 +4815,18 @@ def main():
             # At a failed boot there can still be sessions owned by a previous
             # controller process. Interrupt only marker-proven roots, not the
             # shared OpenCode server or unrelated human sessions.
-            interrupters=[]
+            interrupters=[]; opened=[]
             for project in workers:
                 w=ProjectWorker(project,config,stop,quota_lock)
+                opened.append(w)
                 if w.pending.exists():
                     t=threading.Thread(target=w.interrupt_memory_session)
                     t.start(); interrupters.append(t)
             for t in interrupters: t.join()
+            for w in opened: w.close()
+        for worker in running: worker.close()
         runtime.close()
+        quota.close(); github_store.close(); lockfile.close()
     return 70 if failed else 0
 
 

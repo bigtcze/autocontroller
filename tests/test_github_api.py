@@ -23,6 +23,7 @@ sys.path.insert(0, str(ROOT))
 
 import github_api as gapi  # noqa: E402
 import lifecycle  # noqa: E402
+import controller_db as cdb  # noqa: E402
 import storage  # noqa: E402
 
 _spec = importlib.util.spec_from_file_location("autonomy_controller_gh", ROOT / "autonomy-controller.py")
@@ -123,6 +124,13 @@ def _store(path):
     return storage.Store(path)
 
 
+def _store_for(test, path):
+    """``_store`` for a test: the Store is closed in cleanup, so no connection outlives the test."""
+    store = _store(path)
+    test.addCleanup(store.close)
+    return store
+
+
 class BudgetTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="gh-api-"))
@@ -142,7 +150,7 @@ class BudgetTests(unittest.TestCase):
             return 0, OK, "original output"
 
         budget, runner = self.budget(reply)
-        budget.configure(_store(self.tmp / storage.DB_NAME), stop=threading.Event(),
+        budget.configure(_store_for(self, self.tmp / storage.DB_NAME), stop=threading.Event(),
                          admission=draining.is_set)
         active = [threading.Thread(target=budget.run, args=(["gh", "api", "repos/x"],))
                   for _ in range(gapi.MAX_IN_FLIGHT)]
@@ -276,7 +284,7 @@ class BudgetTests(unittest.TestCase):
     def test_gate_refuses_a_free_slot_after_stop(self):
         stop = threading.Event()
         budget, runner = self.budget(fixed(0, OK))
-        budget.configure(_store(self.tmp / storage.DB_NAME), stop=stop)
+        budget.configure(_store_for(self, self.tmp / storage.DB_NAME), stop=stop)
         stop.set()
         with self.assertRaises(gapi.Stopped):
             budget.run(["gh", "api", "repos/x"])
@@ -479,7 +487,7 @@ class BudgetTests(unittest.TestCase):
                              ("response mimic", trace)):
             with self.subTest(label=label):
                 budget, _runner = self.budget(fixed(1, debug + external_error + "\n"))
-                budget.configure(_store(path), stop=threading.Event())
+                budget.configure(_store_for(self, path), stop=threading.Event())
                 rc, _out, error = budget.run(
                     ["gh", "api", "--method", "PATCH", "repos/example-owner/app/issues/1"])
                 self.assertEqual(rc, 1)
@@ -569,13 +577,13 @@ class BudgetTests(unittest.TestCase):
     def test_restart_during_cooldown_keeps_waiting_then_resumes(self):
         path = self.tmp / storage.DB_NAME
         first, _ = self.budget(fixed(1, http(403, retry_after=120, error="secondary rate limit")))
-        first.configure(_store(path), stop=threading.Event())
+        first.configure(_store_for(self, path), stop=threading.Event())
         with self.assertRaises(gapi.RateLimited):
             first.run(["gh", "api", "repos/x"])
 
         clock = Clock(1010.0)
         restarted, runner = self.budget(fixed(0, OK), clock=clock)
-        restarted.configure(_store(path), stop=threading.Event())
+        restarted.configure(_store_for(self, path), stop=threading.Event())
         with self.assertRaises(gapi.RateLimited):
             restarted.run(["gh", "api", "repos/x"])
         self.assertEqual(runner.calls, [])
@@ -597,7 +605,7 @@ class BudgetTests(unittest.TestCase):
             return 0, OK, ""
 
         budget, _ = self.budget(blocking)
-        budget.configure(_store(self.tmp / storage.DB_NAME), stop=stop)
+        budget.configure(_store_for(self, self.tmp / storage.DB_NAME), stop=stop)
         holders = [threading.Thread(target=budget.run, args=(["gh", "api", "repos/x"],))
                    for _ in range(gapi.MAX_IN_FLIGHT)]
         for t in holders:
@@ -674,12 +682,12 @@ class BudgetTests(unittest.TestCase):
         path = self.tmp / storage.DB_NAME
         budget, _ = self.budget(lambda argv: (0, http(200, remaining=20 if argv[-1] == "positive" else 0,
                                                     reset=1200), ""))
-        budget.configure(_store(path), stop=threading.Event())
+        budget.configure(_store_for(self, path), stop=threading.Event())
         budget.run(["gh", "api", "repos/x", "positive"])
         self.clock.t += 10  # before telemetry persistence interval expires
         budget.run(["gh", "api", "repos/x", "zero"])
         restarted, runner = self.budget(fixed(0, OK), clock=self.clock)
-        restarted.configure(_store(path), stop=threading.Event())
+        restarted.configure(_store_for(self, path), stop=threading.Event())
         with self.assertRaises(gapi.RateLimited) as caught:
             restarted.run(["gh", "api", "repos/x"])
         self.assertFalse(caught.exception.dispatched)
@@ -700,7 +708,7 @@ class BudgetTests(unittest.TestCase):
             return 0, "", '{"resources": {"core": {"remaining": 10, "reset": 2000}}}'
 
         budget, runner = self.budget(reply)
-        budget.configure(_store(self.tmp / storage.DB_NAME), stop=threading.Event(),
+        budget.configure(_store_for(self, self.tmp / storage.DB_NAME), stop=threading.Event(),
                          admission=draining.is_set)
         result = budget.run(["gh", "api", "repos/x"])
         self.assertEqual(result, (0, "", ""))
@@ -735,7 +743,7 @@ class BudgetTests(unittest.TestCase):
 
         runner = Runner(reply)
         budget = gapi.Budget(clock=self.clock)
-        budget.configure(_store(self.tmp / storage.DB_NAME), stop=threading.Event())
+        budget.configure(_store_for(self, self.tmp / storage.DB_NAME), stop=threading.Event())
         with mock.patch.object(gapi.subprocess, "run", side_effect=runner):
             budget.run(["gh", "api", "repos/x"])
             budget.run(["gh", "api", "repos/x"])
@@ -777,7 +785,7 @@ class BudgetTests(unittest.TestCase):
             return 1, http(429, remaining=None), ""
 
         budget, runner = self.budget(reply)
-        budget.configure(_store(self.tmp / storage.DB_NAME), stop=threading.Event())
+        budget.configure(_store_for(self, self.tmp / storage.DB_NAME), stop=threading.Event())
         delays = []
         with mock.patch.object(gapi.random, "random", return_value=0):
             for _ in range(3):
@@ -878,7 +886,7 @@ class BudgetTests(unittest.TestCase):
             return 1, http(429, remaining=None), ""
 
         budget, _ = self.budget(reply)
-        budget.configure(_store(path), stop=threading.Event())
+        budget.configure(_store_for(self, path), stop=threading.Event())
         with self.assertRaises(gapi.RateLimited):
             budget.run(["gh", "api", "repos/x"])
         counters = budget.counters["(unbound)"]["0"]
@@ -922,7 +930,7 @@ class BudgetTests(unittest.TestCase):
                  f"< X-Ratelimit-Reset: 1100\nbody {secret}\n* Request took 3ms\nAPI rate limit exceeded\n")
         path = self.tmp / storage.DB_NAME
         budget, _ = self.budget(fixed(1, debug, stdout=secret))
-        budget.configure(_store(path), stop=threading.Event())
+        budget.configure(_store_for(self, path), stop=threading.Event())
         logs = []
 
         class Collect(logging.Handler):
@@ -1010,6 +1018,8 @@ class ReleaseReadThrottleTests(unittest.TestCase):
                 "opencode": str(tmp / "oc"), "poll_seconds": 300}
         worker = ctl.ProjectWorker(cfg, glob, threading.Event(), threading.Lock())
         worker.pdir.mkdir(parents=True, exist_ok=True)
+        cdb.register_project(tmp / "state", "app", "example-owner/app", tmp / "checkout")
+        self.addCleanup(worker.close)
         state = {"coordinator": {"tag": "v1.0.0", "type": "FEATURE", "phase": "publish", "number": 3}}
         saved = []
         throttle = ctl.GitHubRateLimited("graphql", time.time() + 600, "primary")
@@ -1035,14 +1045,14 @@ class WorkerRateLimitTests(unittest.TestCase):
         self.worker = ctl.ProjectWorker(cfg, glob, threading.Event(), threading.Lock())
         self.worker.pdir.mkdir(parents=True, exist_ok=True)
         # Production activates controller.db before any worker runs; a worker never starts without it.
-        (self.tmp / "state").mkdir(exist_ok=True)
-        storage.create_database(self.tmp / "state" / storage.DB_NAME, origin="fresh")
+        cdb.register_project(self.tmp / "state", "app", "example-owner/app", self.tmp / "checkout")
+        self.addCleanup(self.worker.close)
 
     def test_rate_limit_during_ci_keeps_checkpoint_and_starts_no_work(self):
         checkpoint = {"kind": "issue", "number": 7, "url": "https://github.com/example-owner/app/issues/7",
                       "phase": "ci", "pr_number": 5, "started": 1.0}
         self.worker.save_checkpoint(checkpoint)
-        before = self.worker.cycle_state.read_text(encoding="utf-8")
+        before = cdb.read_checkpoint(self.worker)
         pr = {"number": 5, "state": "open", "draft": False, "base": {"ref": "main"}, "head": {"sha": "a" * 40}}
         # `gh pr checks` is classified as GraphQL (see github_api.scope_for), so that scope is cooling down.
         cooldown = {"graphql": {"until": time.time() + 600, "reason": "test"}}
@@ -1060,9 +1070,9 @@ class WorkerRateLimitTests(unittest.TestCase):
              mock.patch.dict(gapi.API.cooldowns, cooldown):
             with self.assertRaises(ctl.GitHubRateLimited):
                 self.worker._cycle("issue", 7, checkpoint["url"], None)
-        self.assertEqual(self.worker.cycle_state.read_text(encoding="utf-8"), before)
-        self.assertFalse(self.worker.retries_file.exists())
-        self.assertFalse(self.worker.worker_backoff.exists())
+        self.assertEqual(cdb.read_checkpoint(self.worker), before)
+        self.assertEqual(cdb.read_retries(self.worker), {})
+        self.assertEqual(self.worker.db.load_backoff("app")["failures"], 0)
         # A GitHub rate limit is not an AI quota event: it must not write a quota block into controller.db.
         quota_store = storage.Store(self.worker.state_home / storage.DB_NAME, readonly=True)
         try:
@@ -1086,8 +1096,8 @@ class WorkerRateLimitTests(unittest.TestCase):
              mock.patch.object(self.worker, "worker_pause") as pause:
             self.worker.run()
         pause.assert_not_called()
-        self.assertFalse(self.worker.worker_backoff.exists())
-        self.assertFalse(self.worker.retries_file.exists())
+        self.assertEqual(self.worker.db.load_backoff("app")["failures"], 0)
+        self.assertEqual(cdb.read_retries(self.worker), {})
 
     def test_run_loop_waits_for_the_cooldown_without_backoff_state(self):
         stop = self.worker.stop
@@ -1105,8 +1115,8 @@ class WorkerRateLimitTests(unittest.TestCase):
             self.worker.run()
         self.assertEqual(len(waits), 1)
         self.assertTrue(0 < waits[0] <= 300)
-        self.assertFalse(self.worker.worker_backoff.exists())
-        self.assertFalse(self.worker.retries_file.exists())
+        self.assertEqual(self.worker.db.load_backoff("app")["failures"], 0)
+        self.assertEqual(cdb.read_retries(self.worker), {})
 
 
 if __name__ == "__main__":

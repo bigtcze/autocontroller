@@ -18,6 +18,7 @@ import e2e_github as eg
 import e2e_world as ew
 import storage
 from controller_db import ensure_db, read_quota
+import controller_db as cdb
 
 R = 'example-owner/alpha'
 SHA_ISSUE = 'c1' * 20
@@ -55,6 +56,7 @@ class E2EBase(unittest.TestCase):
         self.external_guard = ew.guard_external_access()
         self.addCleanup(self.external_guard.stop)
         self.world = ew.World(self.tmp, real_wrapper=self.real_wrapper)
+        self.addCleanup(self.world.close_workers)
         self.gh = self.world.gh
         self.transport = self.world.transport()
         self.transport.__enter__()
@@ -89,15 +91,12 @@ class E2EBase(unittest.TestCase):
 
     def expire_retries(self, name: str):
         """Make every persisted backoff due now, so the next iteration runs immediately."""
-        path = self.world.worker(name).retries_file
-        if path.exists():
-            doc = json.loads(path.read_text(encoding='utf-8'))
-            for value in doc.values():
-                value['until'] = 0
-            path.write_text(json.dumps(doc, sort_keys=True), encoding='utf-8')
+        worker = self.world.worker(name)
+        for key, entry in cdb.read_retries(worker).items():
+            cdb.seed_retry(worker, key, {**entry, 'until': 0})
 
     def checkpoint(self, name: str = 'alpha') -> dict | None:
-        return ew.ctl.json_read(self.world.worker(name).cycle_state, None)
+        return cdb.read_checkpoint(self.world.worker(name)) or None
 
     def merges(self) -> list[list[str]]:
         return self.gh.mutation_argvs(['gh', 'pr', 'merge'])
@@ -244,10 +243,10 @@ class SchedulerHappyPathTests(E2EBase):
         merge_sha = self.gh.pr(R, renovate)['merge_commit_sha']
         self.gh.set_run(R, merge_sha, 'queued')
         drive('alpha', 1)  # postmerge pending
-        self.assertTrue(self.world.worker('alpha').cycle_state.exists())
+        self.assertTrue(cdb.read_checkpoint(self.world.worker('alpha')))
         self.gh.set_run(R, merge_sha, 'completed', 'success')
         drive('alpha', 1)  # postmerge green -> complete
-        self.assertFalse(self.world.worker('alpha').cycle_state.exists())
+        self.assertFalse(cdb.read_checkpoint(self.world.worker('alpha')))
 
         # Backlog Issue: selection (1 AI), coding (1 AI), CI pending, pass, merge, green main.
         drive('alpha', 1)  # selection -> In Progress
@@ -267,7 +266,7 @@ class SchedulerHappyPathTests(E2EBase):
 
         self.assertEqual(self.gh.issue(R, issue)['state'], 'closed')
         self.assertEqual(self.gh.project_status('example-owner/1', issue), 'Done')
-        self.assertFalse(self.world.worker('alpha').cycle_state.exists())
+        self.assertFalse(cdb.read_checkpoint(self.world.worker('alpha')))
         # Exactly three AI sessions: renovate code, one selection, one issue coding.
         self.assertEqual([s['phase'] for s in self.sessions()], ['code', 'selection', 'code'])
         merges = self.gh.mutation_argvs(['gh', 'pr', 'merge'])
@@ -615,14 +614,14 @@ class CiFailureBackoffTests(E2EBase):
         self.assertEqual(self.checkpoint()['phase'], 'code')
         self.assertEqual(len(self.sessions('code')), 1)
         key = f'renovate:{pr}'
-        window = json.loads(self.restart().retries_file.read_text())[key]
+        window = cdb.read_retries(self.restart())[key]
         self.assertGreater(window['until'], 0)
 
         # Inside the window, neither a live worker nor a restarted worker starts an AI session.
         for _ in range(3):
             self.restart().one_iteration()
         self.assertEqual(len(self.sessions()), 1, 'the backoff window blocks new AI sessions')
-        self.assertEqual(json.loads(self.restart().retries_file.read_text())[key]['until'], window['until'],
+        self.assertEqual(cdb.read_retries(self.restart())[key]['until'], window['until'],
                          'the window is persisted, not reset by restarts')
 
         # Window expires: exactly one new session runs, then the window is set again.
@@ -895,10 +894,10 @@ class IdleReadCostTests(E2EBase):
         self.step_until('ci')
         self.gh.set_checks(R, pr, SHA_FIX, [{'name': 'required', 'bucket': 'pending'}])
         worker = self.world.worker('alpha')
-        before = worker.cycle_state.read_bytes()
+        before = cdb.read_checkpoint(worker)
         self.assertEqual(len(self._gh_calls_of_one_pass()), 3)
         # Compare the same checkpoint: the first pass records review evidence that saves a later lookup.
-        worker.cycle_state.write_bytes(before)
+        cdb.seed_checkpoint(worker, {k: v for k, v in before.items() if k != 'revision'})
         self.gh.add_done_issues(R, 'example-owner/1', 2500)
         self.assertEqual(len(self._gh_calls_of_one_pass()), 3)
 
@@ -907,9 +906,8 @@ class IdleReadCostTests(E2EBase):
         # per-pass budget. Its own cost is tested through the real one_iteration path.
         self.world.add_project('alpha', R, 1, release={'enabled': True, 'required_assets': []})
         self.gh.add_done_issues(R, 'example-owner/1', 2500)
-        pdir = self.world.worker('alpha').pdir
-        pdir.mkdir(parents=True, exist_ok=True)
-        (pdir / 'legacy-workflow-issues-reconciled').write_text('{"reconciled": true}')
+        # The one-time reconciliation is recorded in project_runtime (the controller reads that field).
+        cdb.seed_runtime(self.world.worker('alpha'), {'legacy_workflow_reconciled': 1})
         calls = self._gh_calls_of_one_pass()
         self.assertEqual(len(calls), 5, [' '.join(c[1:4]) for c in calls])
         self.assertEqual(self.gh.mutations(), [])
@@ -943,7 +941,7 @@ class ReleaseWhileBugWorkTests(E2EBase):
         return calls
 
     def _coord(self) -> dict:
-        return ew.ctl.json_read(self.world.worker('alpha').release_state, {}).get('coordinator') or {}
+        return cdb.read_release(self.world.worker('alpha'))
 
     def _main(self) -> str:
         return self.gh.read()['repos'][R]['main_sha']
@@ -1263,8 +1261,8 @@ class CrashRecoveryTests(E2EBase):
                 worker.one_iteration()
         self.assertTrue(caught.exception.dispatched)
         self.assertEqual(self.checkpoint(), checkpoint)
-        self.assertFalse(worker.retries_file.exists())
-        self.assertFalse(worker.worker_backoff.exists())
+        self.assertEqual(cdb.read_retries(worker), {})
+        self.assertEqual(worker.db.load_backoff('alpha')['failures'], 0)
         # A GitHub rate limit must not write any AI quota state into controller.db: the quota stays the empty open state.
         quota = read_quota(worker.state_home / storage.DB_NAME, {}) or {}
         self.assertFalse(quota.get("legacy_blocked"))
@@ -1417,7 +1415,7 @@ class WorkerRunLoopOutageTests(E2EBase):
         gcfg.update(retry_max_seconds=2, poll_seconds=1)
         stop = threading.Event()
         worker = ew.ctl.ProjectWorker(cfg, gcfg, stop, self.world.quota_lock)
-        backoff = worker.worker_backoff
+        self.world._workers.append(worker)  # closed by world.close_workers in cleanup
         # run() validates the checkout once before its first iteration. The E2E checkouts live in
         # the temp tree (outside DEFAULT_ROOT), so validation is skipped here on purpose and the
         # outage alone must drive every failure. Checkout validation is tested elsewhere.
@@ -1430,13 +1428,14 @@ class WorkerRunLoopOutageTests(E2EBase):
             deadline = __import__('time').monotonic() + 60
             seen = []
             while __import__('time').monotonic() < deadline and len(seen) < 3:
-                state = ew.ctl.json_read(backoff, None)
-                if state and (not seen or state['failures'] > seen[-1]):
+                state = worker.db.load_backoff('alpha')
+                if state['failures'] and (not seen or state['failures'] > seen[-1]):
                     seen.append(state['failures'])
                 __import__('time').sleep(0.2)
             self.assertGreaterEqual(len(seen), 2, f'backoff must grow across retries, saw {seen}')
             self.assertEqual(seen, sorted(seen), 'the failure count only grows during an outage')
-            self.assertTrue(backoff.exists(), 'worker-backoff.json persists while GitHub is down')
+            self.assertGreater(worker.db.load_backoff('alpha')['failures'], 0,
+                               'the backoff is persisted in controller.db while GitHub is down')
             self.assertEqual(self.sessions(), [], 'no AI session starts during the outage')
         finally:
             stop.set()

@@ -337,8 +337,28 @@ class CoordinatorTests(unittest.TestCase):
         release = store.load_release("demo")
         self.assertEqual(release["candidate"], "bbb")
         self.assertEqual(release["qualification"], {"sha": None, "run_id": None, "dispatched_at": None})
-        self.assertNotIn("request", release)
+        self.assertIsNone(release["request"], "the request is cleared, as reset_coordinator clears it")
         self.assertNotIn("attribution_refused", release)
+
+    def test_minimal_coordinator_round_trips_unchanged_with_absent_keys_absent(self):
+        """Absent keys stay absent: code tests ``"x" in coord`` and compares exact dicts."""
+        store = seeded_store(self)
+        minimal = {"type": "MAINTENANCE", "phase": "prepare", "number": None, "nonce": "n",
+                   "baseline": "v1.0.0", "candidate": "aaa", "tag": None, "version_scope": [],
+                   "qualification": {"sha": None, "run_id": None, "dispatched_at": None}, "request": None}
+        with store.write() as tx:
+            tx.save_release("demo", minimal)
+        back = store.load_release("demo")
+        self.assertEqual({k: v for k, v in back.items() if k != "revision"}, minimal)
+        for key in ("notes", "notes_reconciled", "attribution_refused", "request_nonce"):
+            self.assertNotIn(key, back, f"{key} was never set, so it must stay absent")
+
+    def test_version_scope_round_trips_so_the_version_cache_can_match(self):
+        """choose_tag reuses a stored tag only when version_scope equals the current scope (no repeat AI call)."""
+        store = seeded_store(self)
+        with store.write() as tx:
+            tx.save_release("demo", self.coord(version_scope=[12, 10]))
+        self.assertEqual(store.load_release("demo")["version_scope"], [10, 12])
 
     def test_request_created_at_round_trips_verbatim_as_github_text(self):
         store = seeded_store(self)
@@ -356,6 +376,22 @@ class CoordinatorTests(unittest.TestCase):
             tx.save_release("demo", self.coord(candidate="ccc", attribution_refused=refusal))
         self.assertEqual(store.load_release("demo")["attribution_refused"]["candidate"], "ccc")
 
+    def test_refusal_kept_by_verified_main_survives_a_move_in_one_save(self):
+        """reset_coordinator(candidate=main, keep_refusal=True) moves the candidate to verified_main and stores both
+        in one save. The refusal must survive that single save, not only one naming the candidate.
+
+        Mutation check: comparing keep_refusal to refusal["candidate"] alone drops the refusal here.
+        """
+        store = seeded_store(self)
+        with store.write() as tx:
+            tx.save_release("demo", self.coord())
+        refusal = {"baseline": "v1.0.0", "candidate": "aaa", "unattributed": ["x"], "verified_main": "ddd"}
+        with store.write() as tx:
+            tx.save_release("demo", self.coord(candidate="ddd", attribution_refused=refusal))
+        kept = store.load_release("demo")["attribution_refused"]
+        self.assertEqual(kept["verified_main"], "ddd")
+        self.assertEqual(kept["candidate"], "aaa")
+
     def test_stale_release_revision_is_rejected(self):
         store = seeded_store(self)
         with store.write() as tx:
@@ -365,6 +401,41 @@ class CoordinatorTests(unittest.TestCase):
         with self.assertRaises(storage.StaleState):
             with store.write() as tx:
                 tx.save_release("demo", self.coord(phase="verify"), expected_revision=rev)
+
+
+class SyncProjectsTests(unittest.TestCase):
+    """sync_projects skips disabled entries: no directory is needed and no active row is renamed for them."""
+
+    def setUp(self):
+        self.db = new_db(self)
+        self.store = storage.Store(self.db)
+        self.addCleanup(self.store.close)
+        self.checkout = str(Path(self.db.parent) / 'checkout')
+
+    def sync(self, projects):
+        with self.store.write() as tx:
+            return storage.sync_projects(tx, {"projects": projects})
+
+    def names(self):
+        return sorted((p["name"], p["repo"]) for p in self.store.load_projects() if p["removed_at"] is None)
+
+    def test_disabled_entry_without_a_directory_does_not_raise_and_registers_nothing(self):
+        # Without the skip this raises KeyError on entry["directory"].
+        count = self.sync([{"name": "off", "repo": "org/off", "enabled": False}])
+        self.assertEqual(count, 0)
+        self.assertEqual(self.names(), [])
+
+    def test_disabled_entry_sharing_a_repo_with_an_enabled_one_does_not_rename_it(self):
+        self.sync([{"name": "alpha", "repo": "org/shared", "directory": self.checkout}])
+        self.sync([{"name": "beta", "repo": "org/shared", "directory": self.checkout, "enabled": False}])
+        self.assertEqual(self.names(), [("alpha", "org/shared")],
+                         "a disabled entry must not rename the enabled row that shares its repo")
+
+    def test_enabled_entry_still_renames_by_repo(self):
+        """The rename path is unchanged for enabled entries (regression guard for the skip)."""
+        self.sync([{"name": "old", "repo": "org/moved", "directory": self.checkout}])
+        self.sync([{"name": "new", "repo": "org/moved", "directory": self.checkout}])
+        self.assertEqual(self.names(), [("new", "org/moved")])
 
 
 class RoundTripTests(unittest.TestCase):

@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import controller_db as cdb
 import project_board_lookup
 
 ROOT=Path(__file__).resolve().parents[1]
@@ -31,6 +32,8 @@ class AgentBacklogSelection(unittest.TestCase):
                     {'state_dir':temp.name,'poll_seconds':300,
                      'wrapper':'/tmp/guard','opencode':'/tmp/opencode'},
                      threading.Event(),threading.Lock())
+        cdb.register_project(temp.name,'demo','org/repo','/home/example/repositories/repo')
+        self.addCleanup(lambda: self.worker._db and self.worker._db.close())
         w=self.worker
         # The one-time legacy reconciliation has its own offline tests (test_release_coordinator.py).
         for name in ('ensure_unsafe_group_gone','checkout_neutral','reconcile_legacy_workflow_issues'):
@@ -57,8 +60,8 @@ class AgentBacklogSelection(unittest.TestCase):
              patch.object(m,'issue_state',return_value='open'), \
              patch.object(w.project,'set_status') as status:
             self.run_one(cards)
-        self.assertEqual(m.json_read(w.cycle_state)['number'],80)
-        self.assertEqual(m.json_read(w.cycle_state)['phase'],'code')
+        self.assertEqual(cdb.read_checkpoint(w)['number'],80)
+        self.assertEqual(cdb.read_checkpoint(w)['phase'],'code')
         self.assertEqual(status.call_args.args[0]['number'],80)
         self.assertEqual(status.call_args.args[1],'In Progress')
         prompt=run.call_args.args[0]
@@ -84,7 +87,7 @@ class AgentBacklogSelection(unittest.TestCase):
              patch.object(w.project,'set_status') as status:
             self.run_one([issue(10)])
         status.assert_not_called()
-        self.assertEqual(m.json_read(w.cycle_state)['kind'],'selection')
+        self.assertEqual(cdb.read_checkpoint(w)['kind'],'selection')
         self.assertIn('selection:0',w.retry_map())
 
     def test_closed_issue_cannot_be_selected_even_if_card_stays_backlog(self):
@@ -94,15 +97,15 @@ class AgentBacklogSelection(unittest.TestCase):
              patch.object(w.project,'set_status') as status:
             self.run_one([issue(8)])
         status.assert_not_called()
-        self.assertEqual(m.json_read(w.cycle_state)['kind'],'selection')
+        self.assertEqual(cdb.read_checkpoint(w)['kind'],'selection')
 
     def test_no_action_returns_to_idle_without_model_poll_spam(self):
         w=self.worker
         with patch.object(w,'run_wrapper',return_value=(0,'Nothing ready\nAUTOCONTROLLER_NO_ACTION')) as run, \
              patch.object(w,'selector_signature',return_value='unchanged') as signature:
             self.run_one([issue(10)])
-            self.assertFalse(w.cycle_state.exists())
-            self.assertEqual(m.json_read(w.selector_skip)['signature'],'unchanged')
+            self.assertEqual(cdb.read_checkpoint(w),{})
+            self.assertEqual(w.load_selector_idle()['signature'],'unchanged')
             self.assertEqual(self.run_one([issue(10)]),w.idle_poll_seconds())
         run.assert_called_once()
         self.assertEqual(signature.call_count,2)
@@ -118,8 +121,8 @@ class AgentBacklogSelection(unittest.TestCase):
 
     def test_active_pending_selection_session_is_observed_without_new_assignment(self):
         w=self.worker
-        m.json_atomic(w.cycle_state,{'kind':'selection','number':0,'phase':'selection',
-                                    'url':'https://github.com/org/repo'})
+        cdb.seed_checkpoint(w,{'kind':'selection','number':0,'phase':'selection',
+                               'url':'https://github.com/org/repo'})
         m.json_atomic(w.pending,{'status':'resuming','session_id':'ses-demo'})
         with patch.object(w,'select_next_issue') as select,patch.object(m,'renovate_prs') as prs, \
              patch.object(w,'observe_pending',return_value={'state':'active','evidence':[],'text':''}), \
@@ -128,17 +131,34 @@ class AgentBacklogSelection(unittest.TestCase):
         select.assert_not_called()
         prs.assert_not_called()
         self.assertTrue(w.pending.exists())
-        self.assertEqual(m.json_read(w.cycle_state)['kind'],'selection')
+        self.assertEqual(cdb.read_checkpoint(w)['kind'],'selection')
 
     def test_selector_failure_cooldown_and_checkpoint_survive_restart(self):
         w=self.worker
         with patch.object(w,'run_wrapper',return_value=(78,'Agent not found')):
             self.run_one([issue(19)])
-        self.assertEqual(m.json_read(w.cycle_state)['kind'],'selection')
+        self.assertEqual(cdb.read_checkpoint(w)['kind'],'selection')
         self.assertGreater(w.retry_map()['selection:0']['until'],time.time()+300)
         with patch.object(w,'run_wrapper') as run:
             self.run_one([issue(19)])
         run.assert_not_called()
+
+    def test_parked_issue_is_excluded_from_selection_until_restored(self):
+        """An imported parked Issue (owned=0) is not offered to the selector; restore_parked is what makes it eligible.
+
+        Mutation check: dropping ``f"issue:{...}" not in parked`` from the idle selection filter in one_iteration
+        offers issue 12 to the selector and this test fails.
+        """
+        w=self.worker
+        cdb.seed_parked(w,{'kind':'issue','number':12,'url':'https://github.com/org/repo/issues/12',
+                           'phase':'code','started':1.0})
+        cards=[issue(12),issue(13)]
+        with patch.object(w,'restore_parked',return_value=None), \
+             patch.object(w,'select_next_issue') as select:
+            self.run_one(cards)
+        offered=[i['number'] for i in select.call_args[0][0]]
+        self.assertEqual(offered,[13],'the parked Issue must not be offered to the selector')
+        self.assertIn('issue:12',w.parked_keys())
 
     def test_no_work_no_agent(self):
         w=self.worker
@@ -153,7 +173,7 @@ class AgentBacklogSelection(unittest.TestCase):
             with self.assertRaises(m.ControllerError):
                 w.select_next_issue([issue(10)])
         run.assert_not_called()
-        self.assertEqual(m.json_read(w.cycle_state)['kind'],'selection')
+        self.assertEqual(cdb.read_checkpoint(w)['kind'],'selection')
 
     def test_release_titled_issue_is_ordinary_backlog_work(self):
         # Manual release-issue routing is removed: a title such as 'Release v5.0.0' is just text.
@@ -164,7 +184,7 @@ class AgentBacklogSelection(unittest.TestCase):
              patch.object(w.project,'set_status'):
             self.run_one([issue(12,'Release v5.0.0')])
         self.assertEqual(run.call_count,1)
-        cp=m.json_read(w.cycle_state)
+        cp=cdb.read_checkpoint(w)
         self.assertNotIn('release_tag',cp)
         self.assertNotIn('release_feature',cp)
 
@@ -211,6 +231,8 @@ class OutsiderCommentWake(unittest.TestCase):
                     'project_number':2,'release':{'enabled':False}},
                     {'state_dir':temp.name,'poll_seconds':300,'wrapper':'/tmp/guard','opencode':'/tmp/opencode'},
                     threading.Event(),threading.Lock())
+        cdb.register_project(temp.name,'demo','org/repo','/home/example/repositories/repo')
+        self.addCleanup(lambda: self.worker._db and self.worker._db.close())
         w=self.worker
         # The one-time legacy reconciliation has its own offline tests (test_release_coordinator.py).
         for name in ('ensure_unsafe_group_gone','checkout_neutral','reconcile_legacy_workflow_issues'):
@@ -242,14 +264,14 @@ class OutsiderCommentWake(unittest.TestCase):
         # re-selection. The snapshot is then stored as a dict and outsider
         # comments no longer wake anything.
         w=self.worker
-        m.json_atomic(w.selector_skip,{'signature':'legacy-string','review_after':time.time()+86400})
+        w.set_selector_idle('legacy-string',time.time()+86400)
         with patch.object(w,'run_wrapper',return_value=(0,'AUTOCONTROLLER_NO_ACTION')) as run, \
              patch.object(w.project,'active_items',return_value=self.board()):
             self.run_with_activity([activity_row(10,updated='2026-11-26T08:00:00Z')],None)
             self.assertEqual(run.call_count,1)
             self.run_with_activity([activity_row(10,updated='2026-11-26T09:00:00Z',comments=3)],None)
         self.assertEqual(run.call_count,1)
-        self.assertIsInstance(m.json_read(w.selector_skip)['signature'],dict)
+        self.assertIsInstance(w.load_selector_idle()['signature'],dict)
 
     def test_body_edit_wakes_after_no_action(self):
         w=self.worker
@@ -288,7 +310,7 @@ class OutsiderCommentWake(unittest.TestCase):
             self.run_with_activity([activity_row(10,updated='2026-11-25T08:00:00Z'),
                                     activity_row(11,updated='2026-11-26T09:00:00Z',comments=4)],None)
         self.assertEqual(run.call_count,1)
-        stored=m.json_read(w.selector_skip)['signature']
+        stored=w.load_selector_idle()['signature']
         self.assertIn('11',stored['issues'])
 
     def test_released_board_membership_change_still_wakes(self):
@@ -318,6 +340,8 @@ class SelectionReconcile(unittest.TestCase):
                 'directory':'/home/example/repositories/repo','project_owner':'org','project_number':2},
                 {'state_dir':temp.name,'wrapper':'/tmp/guard','opencode':'/tmp/opencode'},
                 threading.Event(),threading.Lock())
+        cdb.register_project(temp.name,'demo','org/repo','/home/example/repositories/repo')
+        self.addCleanup(lambda: self.w._db and self.w._db.close())
 
     def test_selected_issue_retries_github_without_new_ai_call(self):
         w=self.w
@@ -328,12 +352,35 @@ class SelectionReconcile(unittest.TestCase):
              patch.object(w.project,'set_status'):
             with self.assertRaises(RuntimeError):
                 w.select_next_issue([issue(18)])
-            checkpoint=m.json_read(w.cycle_state)
+            checkpoint=cdb.read_checkpoint(w)
             self.assertEqual(checkpoint['decision'],'issue')
             self.assertEqual(checkpoint['chosen_issue'],18)
             w.select_next_issue([issue(18)],checkpoint=checkpoint)
         model.assert_called_once()
-        self.assertEqual(m.json_read(w.cycle_state)['number'],18)
+        self.assertEqual(cdb.read_checkpoint(w)['number'],18)
+
+    def test_selected_parked_issue_takes_the_retry_path_and_never_violates_the_task_schema(self):
+        """The model may pick an Issue whose parked copy still exists (owned=0). The availability check must reject it
+        into the retry path, not write a second unfinished task for the same Issue (IntegrityError).
+
+        Mutation check: removing ``f"issue:{chosen}" in self.parked_keys()`` from the availability check makes
+        save_checkpoint raise for the duplicate task and this test fails.
+        """
+        w=self.w
+        cdb.seed_parked(w,{'kind':'issue','number':18,'url':'https://github.com/org/repo/issues/18',
+                           'phase':'code','started':1.0})
+        with patch.object(w,'checkout_neutral',return_value=True), \
+             patch.object(w,'run_wrapper',return_value=(0,'AUTOCONTROLLER_SELECT_ISSUE #18')), \
+             patch.object(w.project,'item',return_value=issue(18)), \
+             patch.object(m,'issue_state',return_value='open'), \
+             patch.object(w.project,'set_status') as status:
+            w.select_next_issue([issue(18)])
+        status.assert_not_called()
+        # The unavailable selection is retried under the selection key (selection:0), like any other rejected choice.
+        self.assertIsNotNone(w.retry_map().get('selection:0'),'the unavailable selection enters the retry path')
+        self.assertNotIn('decision',cdb.read_checkpoint(w),'the rejected decision is cleared, not promoted')
+        self.assertNotEqual(cdb.read_checkpoint(w).get('kind'),'issue','no owned Issue checkpoint is created')
+        self.assertIn('issue:18',w.parked_keys(),'the parked copy is left for restore_parked')
 
     def test_noaction_retries_github_without_new_ai_call(self):
         w=self.w
@@ -342,9 +389,9 @@ class SelectionReconcile(unittest.TestCase):
              patch.object(w,'selector_signature',side_effect=[RuntimeError('api failed'), 'signature']):
             with self.assertRaises(RuntimeError):
                 w.select_next_issue([issue(18)])
-            cp=m.json_read(w.cycle_state)
+            cp=cdb.read_checkpoint(w)
             self.assertEqual(cp['decision'],'none')
             w.select_next_issue([issue(18)],checkpoint=cp)
         model.assert_called_once()
-        self.assertFalse(w.cycle_state.exists())
-        self.assertEqual(m.json_read(w.selector_skip)['signature'],'signature')
+        self.assertEqual(cdb.read_checkpoint(w),{})
+        self.assertEqual(w.load_selector_idle()['signature'],'signature')

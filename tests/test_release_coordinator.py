@@ -21,12 +21,22 @@ from unittest import mock
 import e2e_github as eg
 import ai_quota
 import storage
-from controller_db import ensure_db, read_quota
+from controller_db import read_quota
+import controller_db as cdb
 
 # The same controller module object the fake raises from, so ControllerError classes match.
 ctl = eg.ctl
 
 REPO = 'example-owner/app'
+
+
+def _close_worker(worker) -> None:
+    """Close the handles a worker opened: its controller.db Store and its quota coordinator's Store.
+
+    The quota coordinator closes its Store only at garbage collection, so a test that makes release decisions
+    must close it here, or the connection outlives the test (ResourceWarning under -W error).
+    """
+    worker.close()
 OWNER = 'example-owner'
 PROJECT = f'{OWNER}/7'
 OLD = 'b' * 40          # the released baseline commit
@@ -71,7 +81,8 @@ class CoordinatorHarness(unittest.TestCase):
                 'opencode': str(tmp / 'oc'), 'poll_seconds': 300, 'ci_poll_seconds': 90,
                 'update_repository': 'example-owner/controller'}
         self.worker = ctl.ProjectWorker(cfg, glob, threading.Event(), threading.Lock())
-        ensure_db(tmp / 'state' / storage.DB_NAME)  # production activates controller.db before any worker runs
+        cdb.register_project(tmp / 'state', 'app', REPO, self.checkout)  # production activates controller.db first
+        self.addCleanup(_close_worker, self.worker)
         self.worker.project.project_id = 'PVT_7'
         self.worker.project.status_field_id = 'FLD_7'
         self.worker.project.options = {'backlog': 'OPT_7_0', 'in progress': 'OPT_7_1',
@@ -143,8 +154,8 @@ class CoordinatorHarness(unittest.TestCase):
                                             user_id=VIEWER['id'], login=VIEWER['login'], **stamps)
 
     def state(self) -> dict:
-        return json.loads(self.worker.release_state.read_text(encoding='utf-8')) \
-            if self.worker.release_state.exists() else {}
+        """The release state as the controller reads it (coordinator and decision parts, empty when absent)."""
+        return self.worker.load_release_state()
 
     def coord(self) -> dict:
         return self.state().get('coordinator') or {}
@@ -233,11 +244,13 @@ class FirstReleaseScenario(CoordinatorHarness):
         self.run_release()                      # verify again must not push a second time
         self.assertEqual(len(self.mutations_to('refs')), 1, 'tag ref must be created exactly once')
         self.assertEqual(self.store.issue(REPO, coord['number'])['state'], 'closed')
-        self.assertEqual(self.state(), {'decision': None})
+        self.assertEqual(self.state(), {})
 
     def _restart_worker(self):
         cfg = self.worker.cfg
-        return ctl.ProjectWorker(cfg, self.worker.global_cfg, threading.Event(), threading.Lock())
+        w = ctl.ProjectWorker(cfg, self.worker.global_cfg, threading.Event(), threading.Lock())
+        self.addCleanup(_close_worker, w)
+        return w
 
 
 class DeletedRequestRepost(CoordinatorHarness):
@@ -360,8 +373,7 @@ class ApprovalEdgeCases(CoordinatorHarness):
         """Calls release_step directly, skipping the open-work gate in one_iteration. A retrying Issue
         entry is present; approval polling must still make no AI call and keep its request."""
         c = self._request_phase()
-        ctl.json_atomic(self.worker.retries_file,
-                        {'issue:12': {'failures': 1, 'until': 9e12, 'reason': 'retry: x'}})
+        cdb.seed_retry(self.worker, 'issue:12', {'failures': 1, 'until': 9e12, 'reason': 'retry: x'})
         ai_before = self.ai_count()
         self.run_release()
         self.run_release()
@@ -560,7 +572,8 @@ sys.stdout.write(json.dumps({"type":"text", "sessionID":"ses_1",
                      'opencode': str(self.fake), 'poll_seconds': 300, 'update_repository': 'example-owner/controller',
                      'release_decision_timeout_seconds': 30}
         self.worker = ctl.ProjectWorker(self.cfg, self.glob, threading.Event(), threading.Lock())
-        ensure_db(self.state / storage.DB_NAME)  # production activates controller.db before any worker runs
+        cdb.register_project(self.state, 'app', REPO, self.cfg['directory'])  # production activates controller.db first
+        self.addCleanup(_close_worker, self.worker)
         env = {'GH_TOKEN': 'ghp_secret', 'GITHUB_TOKEN': 'ghs_secret', 'GH_ENTERPRISE_TOKEN': 'x',
                'FAKE_RECORD': str(self.record), 'FAKE_AGENTS': str(self.agents_out),
                'FAKE_AGENTS_RECORD': str(self.agents_record),
@@ -774,7 +787,7 @@ class NoPriorReleaseScenario(CoordinatorHarness):
         self.publish_release('v1.0.0', days_ago=0)   # the native workflow publishes the release
         self.run_release()                       # verify
         self.assertEqual(self.store.issue(REPO, number)['state'], 'closed')
-        self.assertEqual(self.state(), {'decision': None})
+        self.assertEqual(self.state(), {})
 
 
 class DecisionFactsScenario(CoordinatorHarness):
@@ -1088,7 +1101,9 @@ class RenovateDecisionScenario(CoordinatorHarness):
         self.assertEqual(self.ai_count(), 1, 'the crossing itself is one decision; repeated polls add none')
 
     def _restart(self):
-        return ctl.ProjectWorker(self.worker.cfg, self.worker.global_cfg, threading.Event(), threading.Lock())
+        w = ctl.ProjectWorker(self.worker.cfg, self.worker.global_cfg, threading.Event(), threading.Lock())
+        self.addCleanup(_close_worker, w)
+        return w
 
 
 class IdleReleaseCacheScenario(CoordinatorHarness):
@@ -1120,16 +1135,17 @@ class IdleReleaseCacheScenario(CoordinatorHarness):
         self.store._txn(lambda d: d['repos'][REPO]['releases']['v1.2.4'].__setitem__('body', 'SECRET RELEASE BODY'))
         baseline, _ = self.worker.idle_baseline()
         self.assertEqual(set(baseline), {'tag_name', 'published_at'})
-        self.assertNotIn('SECRET RELEASE BODY', self.worker.facts_file.read_text())
+        self.assertNotIn('SECRET RELEASE BODY', repr(self.worker.db.load_cache(self.worker.name, 'facts')))
         raw = self.store.read()['repos'][REPO]['releases']['v1.2.4']
-        ctl.json_atomic(self.worker.facts_file, {'baseline_cache': {'at': time.time(), 'tag': 'v1.2.4',
-                                                                    'release': raw, 'tag_sha': OLD}})
+        with self.worker.db.write() as tx:
+            tx.set_cache(self.worker.name, 'facts', {'baseline_cache': {'at': time.time(), 'tag': 'v1.2.4',
+                                                                    'release': raw, 'tag_sha': OLD}}, at=time.time())
         self.worker.save_facts_snapshot({'facts': {}})
-        self.assertNotIn('SECRET RELEASE BODY', self.worker.facts_file.read_text())
+        self.assertNotIn('SECRET RELEASE BODY', repr(self.worker.db.load_cache(self.worker.name, 'facts')))
         self.assertNotIn('baseline_cache', self.worker.load_facts_snapshot())
         refreshed, _ = self.worker.idle_baseline()
         self.assertEqual(set(refreshed), {'tag_name', 'published_at'})
-        self.assertNotIn('SECRET RELEASE BODY', self.worker.facts_file.read_text())
+        self.assertNotIn('SECRET RELEASE BODY', repr(self.worker.db.load_cache(self.worker.name, 'facts')))
 
     def test_external_release_within_ttl_prevents_stale_coordinator_then_new_work_releases(self):
         self.set_baseline(days_ago=20)
@@ -1576,12 +1592,12 @@ class TechnicalReleaseScenario(CoordinatorHarness):
         numbers = [p['number'] for p in self.store.read()['repos'][REPO]['prs'].values()]
         self.worker.fetch_unreleased_prs(None, numbers)          # first pass: the cache is written
         writes = []
-        real = ctl.json_atomic
-        def spy(path, value, *a, **k):
-            if str(path).endswith('release-pr-cache.json'):
-                writes.append(path)
-            return real(path, value, *a, **k)
-        with mock.patch.object(ctl, 'json_atomic', side_effect=spy):
+        real = storage.Tx.set_cache
+        def spy(tx, project, name, payload, **k):
+            if name == 'pr':
+                writes.append(name)
+            return real(tx, project, name, payload, **k)
+        with mock.patch.object(storage.Tx, 'set_cache', autospec=True, side_effect=spy):
             self.worker.fetch_unreleased_prs(None, numbers)      # unchanged: no write
             self.assertEqual(writes, [], 'an unchanged per-PR cache is not written again')
             self.store._txn(lambda d: d['repos'][REPO]['prs'][str(numbers[0])].__setitem__('title', 'chore: renamed'))
@@ -1703,11 +1719,12 @@ class TechnicalReleaseScenario(CoordinatorHarness):
         self.green_run(MAIN_B)
         self.ai_replies.append('NO_RELEASE')
         self.run_release()
-        notices_file = self.worker.notices_file
-        state = json.loads(notices_file.read_text(encoding='utf-8'))
+        state = self.worker.db.load_notices(self.worker.name)
         entry = state[f'release-technical-wait:{number}']
         entry['at'] = entry['at'] - 2 * 3600              # two hours later, same decision
-        notices_file.write_text(json.dumps(state), encoding='utf-8')
+        with self.worker.db.write() as tx:
+            for k, v in state.items():
+                tx.set_notice(self.worker.name, k, v['message'], at=v['at'])
         with mock.patch.object(ctl.LOG, 'info') as info, mock.patch.object(ctl.LOG, 'warning') as warn:
             self.run_release()
         self.assertEqual(info.call_count + warn.call_count, 0, 'the same NO_RELEASE is not repeated after an hour')
@@ -1723,11 +1740,12 @@ class TechnicalReleaseScenario(CoordinatorHarness):
         self.green_run(MAIN_B)
         self.ai_replies.append('MAINTENANCE')
         self.run_release()                                       # first refusal: noticed
-        notices_file = self.worker.notices_file
-        state = json.loads(notices_file.read_text(encoding='utf-8'))
+        state = self.worker.db.load_notices(self.worker.name)
         entry = state[f'release-technical-gate:{number}']
         entry['at'] = entry['at'] - 2 * 3600                     # two hours later, same refusal
-        notices_file.write_text(json.dumps(state), encoding='utf-8')
+        with self.worker.db.write() as tx:
+            for k, v in state.items():
+                tx.set_notice(self.worker.name, k, v['message'], at=v['at'])
         self.ai_replies.append('MAINTENANCE')
         with mock.patch.object(ctl.LOG, 'info') as info, mock.patch.object(ctl.LOG, 'warning') as warn:
             self.run_release()
@@ -1838,7 +1856,10 @@ class FailClosedDecisionScenario(CoordinatorHarness):
         self.merged_pr(title='feat: thing', renovate=False)
 
     def _expire_backoff(self):
-        ctl.json_atomic(self.worker.retries_file, {})
+        for key in cdb.read_retries(self.worker):
+            kind, _, number = key.partition(':')
+            with self.worker.db.write() as tx:
+                tx.clear_retry(self.worker.name, kind, int(number))
 
     def test_invalid_enum_reply_fails_closed_with_backoff_and_no_replay(self):
         self._baseline()
@@ -2005,29 +2026,49 @@ class UntrustedPublicIssueScenario(CoordinatorHarness):
 
 
 class LegacyCheckpointMigration(CoordinatorHarness):
-    """Pre-upgrade manual release checkpoints: drop before any tag, refuse when a tag may exist."""
+    """Pre-upgrade manual release checkpoints: the importer drops them before any tag, holds release-verify."""
 
     def _checkpoint(self, phase: str, kind: str = 'issue'):
         return {'kind': kind, 'number': 12, 'url': f'https://github.com/{REPO}/issues/12',
-                'phase': phase, 'started': 0, 'release_tag': 'v1.3.0', 'release_sha': MAIN_A}
+                'phase': phase, 'started': 0}
 
-    def test_legacy_checkpoint_before_verify_is_dropped_with_a_notice(self):
-        self.worker.cycle_state.parent.mkdir(parents=True, exist_ok=True)
-        ctl.json_atomic(self.worker.cycle_state, self._checkpoint('release-approval'))
-        ctl.json_atomic(self.worker.retries_file, {'issue:12': {'failures': 1, 'until': 0, 'reason': 'x'}})
-        result = self.worker.migrate_legacy_release(self._checkpoint('release-approval'))
-        self.assertIsNone(result, 'a legacy checkpoint before verify is dropped, not resumed')
-        self.assertFalse(self.worker.cycle_state.exists(), 'the checkpoint file is removed')
-        self.assertNotIn('issue:12', self.worker.retry_map(), 'its retry key is cleared')
+    def _import_legacy_cycle(self, cycle: dict, retries: dict | None = None):
+        """Write v1.0.0 cycle.json (and retries.json) for this project and import them, as activation does."""
+        pdir = self.worker.pdir
+        pdir.mkdir(parents=True, exist_ok=True)
+        (pdir / 'cycle.json').write_text(json.dumps(cycle), encoding='utf-8')
+        if retries is not None:
+            (pdir / 'retries.json').write_text(json.dumps(retries), encoding='utf-8')
+        config = {'projects': [{'name': 'app', 'repo': REPO, 'directory': str(self.checkout)}]}
+        store = storage.Store(self.worker.state_home / storage.DB_NAME)
+        self.addCleanup(store.close)
+        with store.write() as tx:
+            storage.import_projects(self.worker.state_home, config, tx)
 
-    def test_legacy_maintenance_checkpoint_is_dropped_without_a_tag_check(self):
-        result = self.worker.migrate_legacy_release(self._checkpoint('code', kind='maintenance'))
-        self.assertIsNone(result)
+    def test_legacy_checkpoint_before_verify_is_dropped_by_the_import_with_its_retry(self):
+        self._import_legacy_cycle(self._checkpoint('release-approval'),
+                                  retries={'issue:12': {'failures': 1, 'until': 0, 'reason': 'x'}})
+        self.assertIsNone(cdb.read_checkpoint(self.worker) or None,
+                          'a legacy checkpoint before verify is dropped, not resumed')
+        self.assertNotIn('issue:12', self.worker.retry_map(), 'its retry key is cleared with it')
+        self.assertIsNone(self.worker.migrate_legacy_release(None), 'nothing is left for the runtime to migrate')
 
-    def test_legacy_checkpoint_in_release_verify_stops_the_worker(self):
-        # release-verify may already have pushed a tag: refuse and make no automatic decision.
+    def test_imported_release_verify_checkpoint_is_held_and_the_worker_refuses_it(self):
+        self._import_legacy_cycle(self._checkpoint('release-verify'))
+        held = cdb.read_checkpoint(self.worker)
+        self.assertEqual(held['legacy_hold_reason'], 'release-verify')
         with self.assertRaises(ctl.ControllerError):
-            self.worker.migrate_legacy_release(self._checkpoint('release-verify'))
+            self.worker.migrate_legacy_release(held)
+
+    def test_legacy_release_keys_the_importer_does_not_know_are_refused_not_silently_dropped(self):
+        cycle = dict(self._checkpoint('release-approval'), release_tag='v1.3.0', release_sha=MAIN_A)
+        with self.assertRaises(storage.ImportRefused) as refused:
+            self._import_legacy_cycle(cycle)
+        self.assertIn('release_tag', str(refused.exception))
+
+    def test_legacy_maintenance_checkpoint_is_dropped_by_the_import_without_a_tag_check(self):
+        self._import_legacy_cycle(self._checkpoint('code', kind='maintenance'))
+        self.assertIsNone(cdb.read_checkpoint(self.worker) or None)
 
     def test_modern_task_checkpoint_passes_through_untouched(self):
         modern = {'kind': 'issue', 'number': 12, 'url': f'https://github.com/{REPO}/issues/12',
@@ -2253,7 +2294,7 @@ class PublishIdempotency(CoordinatorHarness):
         self.run_release()
         self.assertEqual(self.ai_count(), ai_before, 'no decision or version call after the publish')
         self.assertEqual(self.store.issue(REPO, number)['state'], 'closed', 'the coordinator is closed')
-        self.assertEqual(self.state(), {'decision': None}, 'the coordinator state is cleared')
+        self.assertEqual(self.state(), {}, 'the coordinator state is cleared')
         self.assertEqual(self.mutations_to('refs'), [], 'the published tag is not pushed again')
 
     def test_crash_after_publish_before_restart_finishes_a_technical_release_without_ai(self):
@@ -2276,7 +2317,7 @@ class PublishIdempotency(CoordinatorHarness):
         self.run_release()
         self.assertEqual(self.ai_count(), ai_before, 'no refreshed decision after the publish')
         self.assertEqual(self.store.issue(REPO, number)['state'], 'closed')
-        self.assertEqual(self.state(), {'decision': None})
+        self.assertEqual(self.state(), {})
         self.assertEqual(self.mutations_to('refs'), [], 'the published patch is not pushed again')
 
     def test_tag_pointing_elsewhere_at_publish_is_refused(self):
@@ -2293,7 +2334,7 @@ class StaleRetryScheduling(CoordinatorHarness):
     def _retry(self, key: str, **extra):
         entry = {'failures': 1, 'until': time.time() + 3600, 'reason': 'retry'}
         entry.update(extra)
-        ctl.json_atomic(self.worker.retries_file, {key: entry})
+        cdb.seed_retry(self.worker, key, entry)
 
     def _open_work(self):
         items = self.worker.project.active_items()
@@ -2318,11 +2359,11 @@ class StaleRetryScheduling(CoordinatorHarness):
     def test_the_hold_reason_is_noticed_once_and_names_the_work(self):
         number = self.store.add_issue(REPO, title='queued', body='', project=f'{OWNER}/7', status='Backlog')
         self.assertTrue(self._open_work())
-        notices = json.loads(self.worker.notices_file.read_text(encoding='utf-8'))
+        notices = self.worker.db.load_notices(self.worker.name)
         self.assertIn(f'project item #{number} is not finished', notices['release-held']['message'])
-        before = self.worker.notices_file.read_text(encoding='utf-8')
+        before = self.worker.db.load_notices(self.worker.name)
         self._open_work()
-        self.assertEqual(self.worker.notices_file.read_text(encoding='utf-8'), before, 'an unchanged hold is not re-noticed')
+        self.assertEqual(self.worker.db.load_notices(self.worker.name), before, 'an unchanged hold is not re-noticed')
 
 
 class DevelopmentFirstScheduling(CoordinatorHarness):
@@ -2363,8 +2404,10 @@ class DevelopmentFirstScheduling(CoordinatorHarness):
             self.worker.one_iteration()
 
     def _restart_worker(self):
+        _close_worker(self.worker)
         self.worker = ctl.ProjectWorker(self.worker.cfg, self.worker.global_cfg,
                                         threading.Event(), threading.Lock())
+        self.addCleanup(_close_worker, self.worker)
         self._stub_gates()
         self.worker.project.project_id = 'PVT_7'
         self.worker.project.status_field_id = 'FLD_7'
@@ -2579,11 +2622,11 @@ class ReleaseVerifyAndBlockerLabelScenario(CoordinatorHarness):
         self.run_release()
         self.assertEqual(self.coord().get('phase'), 'verify', 'no completion while a required asset is missing')
         self.assertEqual(self.store.issue(REPO, number)['state'], 'open')
-        notices = json.loads(self.worker.notices_file.read_text(encoding='utf-8'))
+        notices = self.worker.db.load_notices(self.worker.name)
         self.assertIn('app.tar.gz', notices['release-assets:v1.3.0']['message'])
         self.publish_release('v1.3.0', assets=['app.tar.gz'], days_ago=0)  # the asset appears
         self.run_release()
-        self.assertEqual(self.state(), {'decision': None}, 'verification completes once the asset is present')
+        self.assertEqual(self.state(), {}, 'verification completes once the asset is present')
         self.assertEqual(self.store.issue(REPO, number)['state'], 'closed')
 
     def test_required_asset_template_substitutes_the_release_tag(self):
@@ -2595,7 +2638,7 @@ class ReleaseVerifyAndBlockerLabelScenario(CoordinatorHarness):
         self.assertEqual(self.coord().get('phase'), 'verify', 'the per-tag archive is still expected')
         self.publish_release('v1.3.0', assets=['autocontroller-v1.3.0.tar.gz', 'SHA256SUMS'], days_ago=0)
         self.run_release()
-        self.assertEqual(self.state(), {'decision': None}, 'the substituted per-tag asset completes verification')
+        self.assertEqual(self.state(), {}, 'the substituted per-tag asset completes verification')
 
     def test_custom_blocker_label_is_queried_and_blocks_for_other_repositories(self):
         self.worker.release_cfg['blocker_label'] = 'ship-blocker'
@@ -2612,7 +2655,7 @@ class ReleaseVerifyAndBlockerLabelScenario(CoordinatorHarness):
         number = self.coord()['number']
         self.assertEqual(self.coord()['phase'], 'qualify')
         self.assertEqual(self.mutations_to(f'issues/{number}/comments'), [], 'no approval request while blocked')
-        message = json.loads(self.worker.notices_file.read_text(encoding='utf-8'))['release-blockers']['message']
+        message = self.worker.db.load_notices(self.worker.name)['release-blockers']['message']
         self.assertIn(f'#{blocker}', message)
         self.assertNotIn(f'#{ignored}', message, 'the default label is not the configured blocker')
         self.store.set_issue_state(REPO, blocker, 'closed')
@@ -2643,7 +2686,7 @@ class ReleaseVerifyAndBlockerLabelScenario(CoordinatorHarness):
         self.assertEqual(self.ai_count(), ai_before, 'verification makes no AI call while work is open')
         self.assertEqual(self.store.issue(REPO, number)['state'], 'closed', 'the tagged coordinator closes')
         self.assertEqual(self.store.project_status(PROJECT, number), 'Done')
-        self.assertEqual(self.state(), {'decision': None})
+        self.assertEqual(self.state(), {})
         self.assertEqual(self.store.project_status(PROJECT, unrelated), 'In Progress', 'unrelated work is untouched')
 
     def test_verify_completes_through_one_iteration_while_quota_is_blocked_and_work_is_open(self):
@@ -2688,7 +2731,7 @@ class ReleaseVerifyAndBlockerLabelScenario(CoordinatorHarness):
         self.assertEqual(self.coord().get('phase'), 'verify', 'the failed verify keeps the coordinator in verify')
         self.assertEqual(self.store.issue(REPO, number)['state'], 'open', 'the coordinator is not closed')
         self.assertEqual(self.store.project_status(PROJECT, eligible), 'In Progress', 'the selected Issue is started')
-        notices = json.loads(self.worker.notices_file.read_text(encoding='utf-8'))
+        notices = self.worker.db.load_notices(self.worker.name)
         self.assertIn('release verification failed; development continues', notices['release-verify']['message'])
 
     def _stub_gates_except_selection(self):
@@ -2756,7 +2799,7 @@ class ReleaseVerifyAndBlockerLabelScenario(CoordinatorHarness):
         self.assertEqual(self._since(mark, 'state=open'), [], 'a coordinator closed as completed is never reopened')
         self.assertEqual(self.store.project_status(PROJECT, number), 'Done')
         self.assertEqual(self.store.issue(REPO, number)['state'], 'closed')
-        self.assertEqual(self.state(), {'decision': None})
+        self.assertEqual(self.state(), {})
 
     def test_crash_after_board_done_before_persist_is_completed_without_reopening_or_moving_the_board(self):
         number = self._to_published_verify()
@@ -2766,7 +2809,7 @@ class ReleaseVerifyAndBlockerLabelScenario(CoordinatorHarness):
         self.run_release()
         self.assertEqual(self._since(mark, 'state=open'), [], 'the Done coordinator is not reopened')
         self.assertEqual(self._since(mark, 'item-edit'), [], 'a Done coordinator is never moved back to In Progress')
-        self.assertEqual(self.state(), {'decision': None})
+        self.assertEqual(self.state(), {})
 
     def test_failed_board_update_keeps_completion_unpersisted_and_the_retry_does_not_reopen(self):
         number = self._to_published_verify()
@@ -2779,7 +2822,7 @@ class ReleaseVerifyAndBlockerLabelScenario(CoordinatorHarness):
         self.run_release()
         self.assertEqual(self._since(mark, 'state=open'), [], 'the retry never reopens the closed coordinator')
         self.assertEqual(self.store.project_status(PROJECT, number), 'Done')
-        self.assertEqual(self.state(), {'decision': None})
+        self.assertEqual(self.state(), {})
 
     def test_verify_before_the_release_is_published_never_admits_a_closed_coordinator(self):
         # The guard in coordinate_release: a verify pass that waits for the published release must not admit the
@@ -2800,7 +2843,7 @@ class ReleaseVerifyAndBlockerLabelScenario(CoordinatorHarness):
         self.assertEqual(self._since(mark, 'state=open'), [], 'completion after publish does not reopen either')
         self.assertEqual(self.store.issue(REPO, number)['state_reason'], 'completed')
         self.assertEqual(self.store.project_status(PROJECT, number), 'Done')
-        self.assertEqual(self.state(), {'decision': None})
+        self.assertEqual(self.state(), {})
 
     def test_coordinator_closed_as_not_planned_is_reclosed_as_completed_without_reopening(self):
         number = self._to_published_verify()
@@ -2810,7 +2853,7 @@ class ReleaseVerifyAndBlockerLabelScenario(CoordinatorHarness):
         self.assertEqual(self._since(mark, 'state=open'), [])
         self.assertEqual(len(self._since(mark, 'state_reason=completed')), 1)
         self.assertEqual(self.store.issue(REPO, number)['state_reason'], 'completed')
-        self.assertEqual(self.state(), {'decision': None})
+        self.assertEqual(self.state(), {})
 
     def test_absent_project_membership_is_readded_and_set_done_without_reopening_the_coordinator(self):
         number = self._to_published_verify()
@@ -2821,7 +2864,7 @@ class ReleaseVerifyAndBlockerLabelScenario(CoordinatorHarness):
         self.assertEqual(self._since(mark, 'state=open'), [], 'membership is restored without reopening the issue')
         self.assertEqual(len(self._since(mark, 'item-add')), 1, 'the coordinator is added back to the Project')
         self.assertEqual(self.store.project_status(PROJECT, number), 'Done')
-        self.assertEqual(self.state(), {'decision': None})
+        self.assertEqual(self.state(), {})
 
     def test_board_without_a_done_column_keeps_completion_unpersisted_until_done_is_confirmed(self):
         number = self._to_published_verify()
@@ -2834,7 +2877,7 @@ class ReleaseVerifyAndBlockerLabelScenario(CoordinatorHarness):
         self.worker.project.options['done'] = 'OPT_7_3'
         self.run_release()
         self.assertEqual(self.store.project_status(PROJECT, number), 'Done')
-        self.assertEqual(self.state(), {'decision': None})
+        self.assertEqual(self.state(), {})
 
 
 class ReleaseDefaultAndValidation(CoordinatorHarness):
@@ -2846,7 +2889,9 @@ class ReleaseDefaultAndValidation(CoordinatorHarness):
             cfg.pop('release', None)
         else:
             cfg['release'] = release
-        return ctl.ProjectWorker(cfg, self.worker.global_cfg, threading.Event(), threading.Lock())
+        w = ctl.ProjectWorker(cfg, self.worker.global_cfg, threading.Event(), threading.Lock())
+        self.addCleanup(_close_worker, w)
+        return w
 
     def test_absent_release_object_and_absent_enabled_key_are_enabled(self):
         self.assertTrue(self._worker_with(...).release_enabled(), 'no release object means enabled')
@@ -2911,7 +2956,9 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
         self.assertIsNone(self.store.tag(REPO, 'v1.3.0'), 'no tag is pushed')
 
     def _restart_worker(self):
-        return ctl.ProjectWorker(self.worker.cfg, self.worker.global_cfg, threading.Event(), threading.Lock())
+        w = ctl.ProjectWorker(self.worker.cfg, self.worker.global_cfg, threading.Event(), threading.Lock())
+        self.addCleanup(_close_worker, w)
+        return w
 
     def test_compatible_workflow_lets_the_release_proceed_without_a_repair(self):
         self._due_feature()
@@ -2982,12 +3029,11 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
     LEGACY_DISABLED_LINE = 'AUTOCONTROLLER_BLOCKED: release workflow disabled in repository settings'
 
     def _legacy_parked_for(self, n):
-        """A legacy parked/blocked record for this Issue, as the removed #50 machinery left it (its work is open)."""
+        """The parked copy of this Issue, as the storage import leaves it: an owned=0 task plus its retry entry."""
         parked = {'kind': 'issue', 'number': n, 'url': f'https://github.com/{REPO}/issues/{n}', 'phase': 'code',
-                  'started': 1.0, 'review_feedback': 'old', 'retry_same_task': True}
-        ctl.json_atomic(self.worker.retries_file, {f'issue:{n}': {
-            'failures': 1, 'until': 9e12, 'reason': 'blocked: waiting', 'parked': parked,
-            'blocked': {'signature': None, 'reason': 'waiting', 'checked_at': 1.0}}})
+                  'started': 1.0, 'review_feedback': 'old'}
+        cdb.seed_parked(self.worker, parked)
+        cdb.seed_retry(self.worker, f'issue:{n}', {'failures': 1, 'until': 0, 'reason': 'blocked: waiting'})  # as the importer stores a held entry
 
     def test_one_iteration_closes_the_legacy_disabled_hold_before_any_agent_run(self):
         """Finding 6 production path: the legacy Issue is closed by the one_iteration migration step, not by the
@@ -3003,10 +3049,10 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
         self.assertTrue(self._issue_closed(n), 'the legacy hold is closed in the one_iteration pass')
         self.assertEqual(self.store.project_status(PROJECT, n), 'Done')
         self.assertEqual(runs, [], 'no agent run is dispatched for the closed hold')
-        self.assertFalse(self.worker.cycle_state.exists(), 'the restored checkpoint is dropped')
-        self.assertNotIn(f'issue:{n}', json.loads(self.worker.retries_file.read_text()),
+        self.assertFalse(cdb.read_checkpoint(self.worker), 'the restored checkpoint is dropped')
+        self.assertNotIn(f'issue:{n}', cdb.read_retries(self.worker),
                          'the parked record goes with the closed Issue')
-        self.assertTrue((self.worker.pdir / 'legacy-workflow-issues-reconciled').exists())
+        self.assertTrue(cdb.read_runtime(self.worker).get('legacy_workflow_reconciled'))
         closes = [a for a in self.store.mutation_argvs(['gh', 'issue', 'close']) if str(n) in a]
         self.assertEqual(len(closes), 1, 'closed exactly once')
         self.assertEqual(closes[0][closes[0].index('--reason') + 1], 'completed', 'closed with reason completed')
@@ -3032,7 +3078,7 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
                                   side_effect=AssertionError('no agent run on a blocked pass')):
             self.worker.one_iteration()
         self.assertEqual(calls, [], 'a quota-blocked pass makes zero gh calls, including the legacy listing')
-        self.assertFalse((self.worker.pdir / 'legacy-workflow-issues-reconciled').exists(),
+        self.assertFalse(cdb.read_runtime(self.worker).get('legacy_workflow_reconciled'),
                          'the step did not run, so no completion flag is written')
 
     def test_restored_legacy_checkpoint_for_a_closed_issue_is_dropped_without_a_paid_run(self):
@@ -3042,15 +3088,13 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
         n = self._legacy_disabled_issue()
         self._legacy_parked_for(n)
         self.store.set_workflow(REPO, 'release.yml', state='disabled_manually')
-        ctl.json_atomic(self.worker.cycle_state, {'kind': 'issue', 'number': n, 'url': f'https://github.com/{REPO}/issues/{n}',
-                                                  'phase': 'code', 'legacy_restored': True})
         runs = []
         with mock.patch.object(ctl.ProjectWorker, 'run_wrapper', autospec=True,
                                side_effect=lambda *a, **k: runs.append(a) or (0, '')):
             self.worker.one_iteration()
         self.assertTrue(self._issue_closed(n))
         self.assertEqual(runs, [], 'the restored checkpoint is dropped without a paid run')
-        self.assertFalse(self.worker.cycle_state.exists(), 'the restored checkpoint is gone')
+        self.assertFalse(cdb.read_checkpoint(self.worker), 'the restored checkpoint is gone')
 
     def test_legacy_reconciliation_runs_even_when_release_is_disabled(self):
         # A legacy Issue is a selectable Backlog item whether or not release is enabled: the step must not depend
@@ -3090,7 +3134,7 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
                                side_effect=lambda *a, **k: runs.append(a) or (0, '')):
             with self.assertRaises(ctl.ControllerError):
                 self.worker.one_iteration()
-            self.assertFalse((self.worker.pdir / 'legacy-workflow-issues-reconciled').exists(),
+            self.assertFalse(cdb.read_runtime(self.worker).get('legacy_workflow_reconciled'),
                              'no completion flag after a failed close')
             self.assertFalse(self._issue_closed(n))
             self.assertEqual(self.store.project_status(PROJECT, n), 'Done',
@@ -3099,7 +3143,7 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
             self.worker.one_iteration()
         self.assertTrue(self._issue_closed(n), 'the next pass completes the reconciliation')
         self.assertEqual(runs, [], 'still no agent run once it is closed')
-        self.assertTrue((self.worker.pdir / 'legacy-workflow-issues-reconciled').exists())
+        self.assertTrue(cdb.read_runtime(self.worker).get('legacy_workflow_reconciled'))
 
     def _legacy_disabled_issue(self, *, author=None, body_line=None, title='Release workflow needs repair'):
         marker = ctl.ProjectWorker.RELEASE_WORKFLOW_MARKER.format(wf='release.yml')
@@ -3118,7 +3162,7 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
         self._due_feature()
         n = self.store.add_issue(REPO, title='feat: closed by hand', body='x', project=PROJECT, status='In Progress')
         self.store.set_issue_state(REPO, n, 'closed')
-        ctl.json_atomic(self.worker.cycle_state, {'kind': 'issue', 'number': n, 'url': f'https://github.com/{REPO}/issues/{n}',
+        cdb.seed_checkpoint(self.worker, {'kind': 'issue', 'number': n, 'url': f'https://github.com/{REPO}/issues/{n}',
                                                   'phase': 'code', 'started': 1.0})
         ctl.json_atomic(self.worker.pending, {'status': 'settled', 'session_id': 'ses-1', 'settled_message': 'msg-1'})
         released = []
@@ -3135,14 +3179,14 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
                                   side_effect=lambda *a, **k: runs.append(a) or (0, '')):
             self.worker.one_iteration()
         self.assertEqual(released, [True], 'the settled marker is released through the wrapper once')
-        self.assertFalse(self.worker.cycle_state.exists(), 'the checkpoint for the closed Issue is dropped')
+        self.assertFalse(cdb.read_checkpoint(self.worker), 'the checkpoint for the closed Issue is dropped')
         self.assertEqual(runs, [], 'no paid run')
 
     def _closed_hand_issue_with_checkpoint(self):
         self._due_feature()
         n = self.store.add_issue(REPO, title='feat: closed by hand', body='x', project=PROJECT, status='In Progress')
         self.store.set_issue_state(REPO, n, 'closed')
-        ctl.json_atomic(self.worker.cycle_state, {'kind': 'issue', 'number': n, 'url': f'https://github.com/{REPO}/issues/{n}',
+        cdb.seed_checkpoint(self.worker, {'kind': 'issue', 'number': n, 'url': f'https://github.com/{REPO}/issues/{n}',
                                                   'phase': 'code', 'started': 1.0})
         return n
 
@@ -3172,7 +3216,7 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
         entry = self.worker.retry_map().get(f'issue:{n}', {})
         self.assertGreater(float(entry.get('until', 0)), time.time() + 800, 'a retry is recorded with backoff')
         self.assertTrue(self.worker.pending.exists(), 'the refused marker is kept')
-        notices = json.loads(self.worker.notices_file.read_text())
+        notices = self.worker.db.load_notices(self.worker.name)
         self.assertIn('backing off before the next attempt', notices['settled-release']['message'])
         self.assertNotIn('reconciling in the same root session', notices['settled-release']['message'])
 
@@ -3192,7 +3236,7 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
             self.worker.one_iteration()
         self.assertEqual(retired, [True], 'the stopped root is retired once')
         self.assertFalse(self.worker.pending.exists(), 'no marker remains')
-        self.assertFalse(self.worker.cycle_state.exists(), 'the checkpoint is dropped')
+        self.assertFalse(cdb.read_checkpoint(self.worker), 'the checkpoint is dropped')
 
     def test_stopped_marker_retire_failure_keeps_the_marker_and_backs_off(self):
         # Item 3 failure path: a refused retirement keeps the marker and records a backoff.
@@ -3244,7 +3288,7 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
             self.worker.one_iteration()
         self.assertEqual(len(cleared), 1, 'the wrapper clears the marker once')
         self.assertFalse(self.worker.pending.exists())
-        self.assertFalse(self.worker.cycle_state.exists(), 'the checkpoint for the closed Issue is dropped')
+        self.assertFalse(cdb.read_checkpoint(self.worker), 'the checkpoint for the closed Issue is dropped')
 
     def test_refused_unstarted_clear_on_a_closed_issue_keeps_the_marker_and_backs_off(self):
         n = self._closed_hand_issue_with_checkpoint()
@@ -3272,7 +3316,7 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
         self._due_feature()
         n = self.store.add_issue(REPO, title='feat: closed by hand', body='x', project=PROJECT, status='In Progress')
         self.store.set_issue_state(REPO, n, 'closed')
-        ctl.json_atomic(self.worker.cycle_state, {'kind': 'issue', 'number': n, 'url': f'https://github.com/{REPO}/issues/{n}',
+        cdb.seed_checkpoint(self.worker, {'kind': 'issue', 'number': n, 'url': f'https://github.com/{REPO}/issues/{n}',
                                                   'phase': 'code', 'started': 1.0})
         ctl.json_atomic(self.worker.pending, {'status': 'running', 'session_id': 'ses-1'})
         with mock.patch.object(ctl.ProjectWorker, 'observe_pending',
@@ -3281,7 +3325,7 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
                                   side_effect=AssertionError('an active marker is never released')):
             self.worker.one_iteration()
         self.assertTrue(self.worker.pending.exists())
-        self.assertTrue(self.worker.cycle_state.exists())
+        self.assertTrue(cdb.read_checkpoint(self.worker))
 
     def _identity_issue(self, body, *, author=None, title='Release workflow needs repair'):
         return self.store.add_issue(REPO, title=title, body=body, project=PROJECT, status='Backlog',
@@ -3305,7 +3349,7 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
         else:
             self.assertFalse(self._issue_closed(n))
             self.assertEqual(self.store.project_status(PROJECT, n), 'Backlog', 'no Project item changes')
-        self.assertTrue((self.worker.pdir / ctl.ProjectWorker.LEGACY_FLAG).exists(),
+        self.assertTrue(cdb.read_runtime(self.worker).get('legacy_workflow_reconciled'),
                         'the one-time step still completes')
 
     def test_same_login_with_another_numeric_id_is_untouched(self):
@@ -3332,7 +3376,7 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
         self.assertEqual(self.store.mutation_argvs(['gh', 'issue', 'close']), [], 'a pull request is never closed')
         self.assertEqual(self.store.read()['repos'][REPO]['prs'][str(n)]['state'], 'open', 'the pull request stays open')
         self.assertEqual(self.store.read()['repos'][REPO]['comments'].get(str(n), []), [], 'nothing is commented')
-        self.assertTrue((self.worker.pdir / ctl.ProjectWorker.LEGACY_FLAG).exists(),
+        self.assertTrue(cdb.read_runtime(self.worker).get('legacy_workflow_reconciled'),
                         'the one-time step still completes')
 
     def test_current_broken_workflow_repair_issue_is_untouched(self):
@@ -3361,7 +3405,7 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
                                   side_effect=lambda *a, **k: runs.append(a) or (0, '')):
             with self.assertRaises(ctl.ControllerError):
                 self.worker.one_iteration()
-        self.assertFalse((self.worker.pdir / ctl.ProjectWorker.LEGACY_FLAG).exists(), 'no flag after a failed listing')
+        self.assertFalse(cdb.read_runtime(self.worker).get('legacy_workflow_reconciled'), 'no flag after a failed listing')
         self.assertFalse(self._issue_closed(n))
         self.assertEqual(self.store.read()['repos'][REPO]['comments'].get(str(n), []), [])
         self.assertEqual(runs, [], 'no agent run')
@@ -3504,7 +3548,7 @@ class RequiredWorkflowGates(CoordinatorHarness):
         self.run_release()
         self.assertEqual(self.ai_count(), 0, 'no release decision while the configured ci.yml is red')
         self.assertFalse(self.coord())
-        notices = ctl.json_read(self.worker.notices_file, {})
+        notices = self.worker.db.load_notices(self.worker.name)
         self.assertIn('ci.yml on main', notices['release-main-ci']['message'])
 
     def test_a_red_configured_workflow_at_publish_pushes_no_tag_and_names_the_workflow(self):
@@ -3521,7 +3565,7 @@ class RequiredWorkflowGates(CoordinatorHarness):
         self.assertIsNone(self.store.tag(REPO, 'v1.3.0'), 'a red ci.yml at publish must never push the tag')
         self.assertEqual(self.mutations_to('refs'), [])
         self.assertEqual(self.coord()['phase'], 'publish')
-        notices = ctl.json_read(self.worker.notices_file, {})
+        notices = self.worker.db.load_notices(self.worker.name)
         self.assertIn('ci.yml on candidate', notices['release-publish-ci']['message'])
 
 
@@ -3546,7 +3590,7 @@ class ReleaseNotesContentScenario(CoordinatorHarness):
                          'the coordinator body is not written with placeholder notes')
         self.assertIsNone(self.store.tag(REPO, 'v1.3.0'), 'no tag is ever pushed')
         self.assertEqual(self.mutations_to('refs'), [])
-        notices = ctl.json_read(self.worker.notices_file, {})
+        notices = self.worker.db.load_notices(self.worker.name)
         self.assertIn('no merged PR is attributed', notices['release-notes:%d' % self.coord()['number']]['message'])
 
     def test_legacy_placeholder_notes_in_publish_push_no_tag_and_return_to_prepare(self):
@@ -3613,7 +3657,7 @@ class PublishedBodyVerification(CoordinatorHarness):
         number = self.coord()['number']
         self.publish_release('v1.3.0', body=self._generated_style(numbers))
         self.run_release()
-        self.assertEqual(self.state(), {'decision': None})
+        self.assertEqual(self.state(), {})
         self.assertEqual(self.store.issue(REPO, number)['state'], 'closed')
         self.assertEqual(self._patches(), [], 'a meaningful body is never rewritten')
 
@@ -3675,7 +3719,7 @@ class PublishedBodyVerification(CoordinatorHarness):
         self.run_release()
         self.assertEqual(len(self._patches()), 1, 'exactly one repair per tag, no loop')
         self.assertEqual(self.store.issue(REPO, number)['state'], 'open')
-        notices = ctl.json_read(self.worker.notices_file, {})
+        notices = self.worker.db.load_notices(self.worker.name)
         self.assertIn('still incomplete', notices['release-notes-mismatch:v1.3.0']['message'])
 
     def test_placeholder_body_is_repaired_once_then_completes(self):
@@ -3767,5 +3811,5 @@ class PublishedBodyVerification(CoordinatorHarness):
         self.run_release()
         self.assertEqual(self.store.issue(REPO, number)['state'], 'closed', 'a meaningful body completes')
         self.assertEqual(self._patches(), [], 'the published body is never edited for legacy notes')
-        notices = ctl.json_read(self.worker.notices_file, {})
+        notices = self.worker.db.load_notices(self.worker.name)
         self.assertIn('completing with the published body', notices['release-notes-legacy:v1.3.0']['message'])

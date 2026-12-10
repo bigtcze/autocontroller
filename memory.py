@@ -223,8 +223,10 @@ class Runtime:
                 else: raise MemoryError('Existing Engram process still owns the memory store')
         if old:
             try:
-                with sqlite3.connect((old/'data/engram.db').as_uri()+'?mode=ro',uri=True,timeout=5) as conn:
+                conn=sqlite3.connect((old/'data/engram.db').as_uri()+'?mode=ro',uri=True,timeout=5)
+                try:
                     if conn.execute('PRAGMA quick_check').fetchall()!=[('ok',)]: raise MemoryError('Engram database integrity check failed')
+                finally: conn.close()
             except sqlite3.Error as exc: raise MemoryError('Engram database cannot be checked') from exc
         checked=self.boot.exists() and self.boot.read_text()==boot
         if not checked or old is None:

@@ -341,6 +341,13 @@ class QuotaCoordinator:
                 weakref.finalize(self, self._store.close)
             return self._store
 
+    def close(self) -> None:
+        """Close the controller.db connections now (shutdown and tests); a later use reopens them on demand."""
+        with self._store_lock:
+            store, self._store = self._store, None
+        if store is not None:
+            store.close()
+
     def _read(self) -> dict:
         # Callers hold the admission flock. A missing or incompatible database raises StorageError, never "open".
         # Empty quota tables are the valid open state (load_quota returns the schema-1 shape).

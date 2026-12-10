@@ -10,6 +10,8 @@ import threading
 import unittest
 from unittest.mock import patch
 
+import controller_db as cdb
+
 spec=importlib.util.spec_from_file_location('identity_controller',str(Path(__file__).resolve().parents[1]/'autonomy-controller.py'))
 m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
 
@@ -42,39 +44,41 @@ class RenovateCycleRefusalTests(unittest.TestCase):
                                threading.Event(),threading.Lock())
         # The one-time legacy reconciliation has its own offline tests (test_release_coordinator.py).
         self.w.reconcile_legacy_workflow_issues=lambda: None
+        cdb.register_project(root/'state','demo',REPO,checkout)  # production activates controller.db first
+        self.addCleanup(self.w.close)
 
     def test_unverified_renovate_pr_refused_without_agent_call(self):
         # The live PR is a fork PR authored by the genuine bot: identity holds, repository does not.
         fork=renovate_pr(8,head={'ref':'renovate/pkg-8','sha':SHA,'repo':{'full_name':'attacker/repo'}})
-        m.json_atomic(self.w.cycle_state,{'kind':'renovate','number':8,'url':URL,'phase':'code','started':0})
+        cdb.seed_checkpoint(self.w,{'kind':'renovate','number':8,'url':URL,'phase':'code','started':0})
         with patch.object(self.w,'related_pr',return_value=fork),patch.object(self.w,'run_wrapper') as run, \
              patch.object(self.w,'quota_blocked',return_value=False):
             self.w._cycle('renovate',8,URL,None)
         run.assert_not_called()
         # Code phase, no pending marker, neutral checkout: the checkpoint is cleared.
-        self.assertFalse(self.w.cycle_state.exists())
+        self.assertFalse(cdb.read_checkpoint(self.w))
         self.assertGreater(self.w.retry_map()['renovate:8']['until'],0)
 
     def test_repair_phase_refusal_keeps_checkpoint_and_never_runs_agent(self):
         # Main-is-red obligation: the repair checkpoint must survive an unverified PR.
         fork=renovate_pr(8,head={'ref':'renovate/pkg-8','sha':SHA,'repo':{'full_name':'attacker/repo'}})
         checkpoint={'kind':'renovate','number':8,'url':URL,'phase':'repair','pr_number':8,'started':0}
-        m.json_atomic(self.w.cycle_state,checkpoint)
+        cdb.seed_checkpoint(self.w,checkpoint)
         with patch.object(self.w,'related_pr',return_value=fork),patch.object(self.w,'run_wrapper') as run:
             self.w._cycle('renovate',8,URL,None)
         run.assert_not_called()
-        self.assertEqual(m.json_read(self.w.cycle_state),checkpoint)
+        self.assertEqual({k:v for k,v in cdb.read_checkpoint(self.w).items() if k!='revision'},checkpoint)  # revision is DB bookkeeping
         self.assertGreater(self.w.retry_map()['renovate:8']['until'],0)
 
     def test_code_phase_refusal_with_pending_marker_keeps_checkpoint(self):
         fork=renovate_pr(8,head={'ref':'renovate/pkg-8','sha':SHA,'repo':{'full_name':'attacker/repo'}})
         checkpoint={'kind':'renovate','number':8,'url':URL,'phase':'code','started':0}
-        m.json_atomic(self.w.cycle_state,checkpoint)
+        cdb.seed_checkpoint(self.w,checkpoint)
         m.json_atomic(self.w.pending,{'status':'resuming','session_id':'ses-test'})
         with patch.object(self.w,'related_pr',return_value=fork),patch.object(self.w,'run_wrapper') as run:
             self.w._cycle('renovate',8,URL,None)
         run.assert_not_called()
-        self.assertEqual(m.json_read(self.w.cycle_state),checkpoint)
+        self.assertEqual({k:v for k,v in cdb.read_checkpoint(self.w).items() if k!='revision'},checkpoint)  # revision is DB bookkeeping
         self.assertGreater(self.w.retry_map()['renovate:8']['until'],0)
 
     def test_fork_open_pr_through_real_related_pr_fails_closed_without_agent(self):
@@ -95,14 +99,14 @@ class RenovateCycleRefusalTests(unittest.TestCase):
         with patch.object(self.w,'related_pr',return_value=spoofed),patch.object(self.w,'run_wrapper') as run:
             self.w._cycle('renovate',9,URL,None)
         run.assert_not_called()
-        self.assertFalse(self.w.cycle_state.exists())
+        self.assertFalse(cdb.read_checkpoint(self.w))
 
     def test_verified_renovate_pr_still_reaches_agent_phase(self):
         with patch.object(self.w,'related_pr',return_value=renovate_pr(8)),patch.object(self.w,'run_wrapper',return_value=(0,'')) as run, \
              patch.object(self.w,'quota_blocked',return_value=False):
             self.w._cycle('renovate',8,URL,None)
         run.assert_called_once()
-        self.assertEqual(m.json_read(self.w.cycle_state)['phase'],'ci')
+        self.assertEqual(cdb.read_checkpoint(self.w)['phase'],'ci')
 
     def test_renovate_refusal_respects_backoff_no_retry_storm(self):
         spoofed=renovate_pr(9,user={'login':'attacker','type':'User','id':7})

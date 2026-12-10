@@ -242,6 +242,7 @@ class World:
         self.quota_lock = threading.Lock()
         self.stop = threading.Event()
         self.projects: dict[str, dict] = {}
+        self._workers: list = []
         self.runtime = None
         self.engram_backend: dict | None = None  # which Engram binary ran, and its probe
         self.cycle_timeout_seconds = 60  # tests lower this to interrupt a cycle mid-flight
@@ -269,6 +270,9 @@ class World:
         if release is not None:
             cfg['release'] = release
         self.projects[name] = cfg
+        # Production activation registers the project in controller.db; workers fail closed without its row.
+        import controller_db as cdb
+        cdb.register_project(self.state, name, repo, checkout)
         return cfg
 
     def checkout(self, name: str) -> Path:
@@ -435,7 +439,14 @@ class World:
                 return raw()
 
         worker.one_iteration = one_iteration
+        self._workers.append(worker)
         return worker
+
+    def close_workers(self) -> None:
+        """Close the controller.db handles of every worker this world made (call from test cleanup)."""
+        for worker in self._workers:
+            worker.close()
+        self._workers.clear()
 
     # ----- transport ---------------------------------------------------------
     @contextmanager

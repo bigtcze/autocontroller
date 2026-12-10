@@ -562,7 +562,12 @@ class Store:
                            "WHERE p.name = ? AND p.removed_at IS NULL AND t.owned = 1 AND t.finished_at IS NULL", (project,)).fetchone()
         if row is None:
             return {}
-        cursor = conn.execute("SELECT t.* FROM tasks t WHERE t.id = ?", (row[0],))
+        return self._task_checkpoint(conn, int(row[0]))
+
+    @staticmethod
+    def _task_checkpoint(conn: sqlite3.Connection, task_id: int) -> dict:
+        """The checkpoint dict of one task row (owned or parked), read on ``conn`` so a transaction sees its own writes."""
+        cursor = conn.execute("SELECT t.* FROM tasks t WHERE t.id = ?", (task_id,))
         names = [d[0] for d in cursor.description]
         data = dict(zip(names, cursor.fetchone(), strict=True))
         out: dict = {}
@@ -587,6 +592,13 @@ class Store:
         out["revision"] = data["revision"]
         return out
 
+    def parked_subjects(self, project: str) -> set[tuple[str, int]]:
+        """(kind, number) of the unfinished imported parked tasks (owned=0) of ``project``."""
+        rows = self._conn().execute(
+            "SELECT t.kind, t.number FROM tasks t JOIN projects p ON p.id = t.project_id "
+            "WHERE p.name = ? AND p.removed_at IS NULL AND t.owned = 0 AND t.finished_at IS NULL", (project,)).fetchall()
+        return {(kind, int(number)) for kind, number in rows}
+
     def load_retries(self, project: str) -> dict:
         """Retry entries keyed the way the controller keys them: ``kind:number``."""
         rows = self._conn().execute("SELECT r.kind, r.number, r.failures, r.until, r.reason, r.hold_settled "
@@ -606,10 +618,19 @@ class Store:
         if row is None:
             return None
         rid = row[0]
-        coord = {"type": row[1], "phase": row[2], "number": row[3], "nonce": row[4], "request_nonce": row[5],
-                 "baseline": row[6], "candidate": row[7], "tag": row[8], "notes": row[9],
-                 "notes_reconciled": row[10], "revision": row[11],
-                 "qualification": {"sha": None, "run_id": None, "dispatched_at": None}}
+        # Only keys the controller set come back: an unset column is an absent key, never None (code tests "x" in coord).
+        # The controller always writes number and tag (None until set); its other keys are optional.
+        coord = {"type": row[1], "phase": row[2], "number": row[3], "nonce": row[4], "tag": row[8],
+                 "revision": row[11]}
+        for key, value in (("request_nonce", row[5]), ("baseline", row[6]),
+                           ("candidate", row[7]), ("notes", row[9]), ("notes_reconciled", row[10])):
+            if value is not None:
+                coord[key] = value
+        # The controller creates every coordinator with qualification and request (f8d38da:2319), so both are always returned.
+        coord["qualification"] = {"sha": None, "run_id": None, "dispatched_at": None}
+        coord["request"] = None
+        coord["version_scope"] = [int(n) for (n,) in conn.execute(
+            "SELECT pr_number FROM release_scope WHERE release_id = ? ORDER BY pr_number", (rid,))]
         for kind, sha, run_id, dispatched, comment, _author, created, tag, base, cand, verified, unattr in conn.execute(
                 "SELECT kind, sha, run_id, dispatched_at, comment_id, author_id, created_at, tag, baseline, candidate, "
                 "verified_main, unattributed FROM release_evidence WHERE release_id = ?", (rid,)):
@@ -618,8 +639,11 @@ class Store:
             elif kind == "request":
                 coord["request"] = {"id": comment, "created_at": created, "tag": tag, "sha": sha}
             else:
-                coord["attribution_refused"] = {"baseline": base, "candidate": cand, "verified_main": verified,
-                                                "unattributed": json.loads(unattr) if unattr else []}
+                refusal = {"baseline": base, "candidate": cand,
+                           "unattributed": json.loads(unattr) if unattr else []}
+                if verified is not None:  # the controller sets verified_main only when it verified one
+                    refusal["verified_main"] = verified
+                coord["attribution_refused"] = refusal
         return coord
 
     def load_decision(self, project: str) -> dict | None:
@@ -974,6 +998,24 @@ class Tx:
                           "WHERE project_id = ? AND owned = 1 AND finished_at IS NULL",
                           (reason, time.time(), pid))
 
+    def promote_parked(self, project: str) -> dict | None:
+        """Promote the oldest unfinished parked task (owned=0) to the owned slot; None when there is nothing to promote.
+
+        Refuses (returns None) while the project already has an owned unfinished task. The parked row was stored as a
+        restorable checkpoint at import, so promotion only changes ownership.
+        """
+        pid = self._project_id(project)
+        if self.conn.execute("SELECT 1 FROM tasks WHERE project_id = ? AND owned = 1 AND finished_at IS NULL",
+                             (pid,)).fetchone() is not None:
+            return None
+        row = self.conn.execute("SELECT id FROM tasks WHERE project_id = ? AND owned = 0 AND finished_at IS NULL "
+                                "ORDER BY id LIMIT 1", (pid,)).fetchone()
+        if row is None:
+            return None
+        self.conn.execute("UPDATE tasks SET owned = 1, updated_at = ?, revision = revision + 1 WHERE id = ?",
+                          (time.time(), int(row[0])))
+        return Store._task_checkpoint(self.conn, int(row[0]))
+
     def finish_task(self, project: str, outcome: str) -> None:
         """Mark the owned task finished and release its one-owned slot."""
         pid = self._project_id(project)
@@ -1125,6 +1167,8 @@ class Tx:
         now = time.time()
         row = self.conn.execute("SELECT id, revision, candidate FROM releases "
                                 "WHERE project_id = ? AND finished_at IS NULL", (pid,)).fetchone()
+        if scope is None and "version_scope" in coord:
+            scope = list(coord["version_scope"])  # the controller's key; persisted with the coordinator
         if row is None:
             cur = self.conn.execute(
                 "INSERT INTO releases (project_id, type, phase, number, nonce, request_nonce, baseline, candidate, "
@@ -1144,7 +1188,8 @@ class Tx:
             self.conn.execute("DELETE FROM release_evidence WHERE release_id = ? AND kind IN ('qualification', 'request')",
                               (release_id,))
             refusal = coord.get("attribution_refused")
-            keep_refusal = isinstance(refusal, dict) and refusal.get("candidate") == coord.get("candidate")
+            keep_refusal = isinstance(refusal, dict) and coord.get("candidate") in (
+                refusal.get("candidate"), refusal.get("verified_main"))
             if not keep_refusal:
                 self.conn.execute("DELETE FROM release_evidence WHERE release_id = ? AND kind = 'attribution_refusal'",
                                   (release_id,))
@@ -1203,6 +1248,10 @@ class Tx:
                           "ON CONFLICT(project_id) DO UPDATE SET facts_key = excluded.facts_key, "
                           "outcome = excluded.outcome, facts = excluded.facts",
                           (pid, facts_key, outcome, json.dumps(facts, sort_keys=True)))
+
+    def clear_decision(self, project: str) -> None:
+        pid = self._project_id(project)
+        self.conn.execute("DELETE FROM release_decisions WHERE project_id = ?", (pid,))
 
     def set_cache(self, project: str, name: str, payload, *, at: float) -> None:
         pid = self._project_id(project)
@@ -1843,6 +1892,32 @@ def import_legacy(state_dir: Path, config: dict, tx: "Tx") -> dict:
     summary = import_projects(state_dir, config, tx)
     import_globals(state_dir, tx, summary)
     return summary
+
+
+def sync_projects(tx: "Tx", config: dict) -> int:
+    """Register every config project in ``tx`` by name and repo. Returns the number of projects synced.
+
+    Rename-safe: a config project whose repo matches an active row under another name renames that row.
+    Never moves a row to another repository: a config name already active for another repo is refused.
+    Active rows absent from the config are left alone (they are retired only by import or remove).
+    """
+    count = 0
+    for entry in config.get("projects", []):
+        if not entry.get("enabled", True):  # disabled entries (controller rule) are not registered: no directory, no rename
+            continue
+        name, repo = str(entry["name"]), str(entry["repo"])
+        checkout = str(Path(entry["directory"]).expanduser().resolve())
+        by_name = tx.conn.execute("SELECT repo FROM projects WHERE name = ? AND removed_at IS NULL", (name,)).fetchone()
+        if by_name is not None and by_name[0].lower() != repo.lower():
+            raise StorageError(f"project {name!r} is registered for another repository; refusing to move it")
+        if by_name is None:
+            by_repo = tx.conn.execute("SELECT id FROM projects WHERE lower(repo) = lower(?) AND removed_at IS NULL",
+                                      (repo,)).fetchone()
+            if by_repo is not None:
+                tx.conn.execute("UPDATE projects SET name = ? WHERE id = ?", (name, int(by_repo[0])))
+        tx.upsert_project({**entry, "name": name, "repo": repo, "checkout": checkout})
+        count += 1
+    return count
 
 
 PROJECT_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")  # same rule as validate_config in v1.0.0

@@ -15,6 +15,7 @@ import unittest
 from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
+import controller_db as cdb
 
 import project_board_lookup
 
@@ -54,6 +55,8 @@ class ReviewGate(unittest.TestCase):
                                   'project_owner': 'org', 'project_number': 2},
                                  {'state_dir': str(root / 'state'), 'opencode': 'oc', 'wrapper': 'wrapper'},
                                  threading.Event(), threading.Lock())
+        cdb.register_project(root / 'state', 'demo', 'org/demo', root / 'repo')
+        self.addCleanup(lambda: self.w._db and self.w._db.close())
         self.w.pdir.mkdir(parents=True)
         self.pr = {'number': 94, 'state': 'open', 'base': {'ref': 'main'}, 'head': {'sha': SHA},
                    'body': 'original', 'draft': False}
@@ -118,14 +121,14 @@ class ReviewGate(unittest.TestCase):
         return cp
 
     def cp(self):
-        return m.json_read(self.w.cycle_state, None)
+        return cdb.read_checkpoint(self.w) or None
 
     def cycle(self):
         self.w._cycle('issue', 68, URL, None)
 
     def finish(self):
         for _ in range(8):
-            if not self.w.cycle_state.exists():
+            if not cdb.read_checkpoint(self.w):
                 return
             self.cycle()
         self.fail('checkpoint did not complete')
@@ -303,7 +306,7 @@ class ReviewGate(unittest.TestCase):
         self.assertIn('NEW `oracle` review', cp['review_feedback'])
         self.assertIn('PR description changed', cp['review_feedback'])
         self.assertEqual(self.merges, [])
-        notices = json.loads(self.w.notices_file.read_text()) if self.w.notices_file.exists() else {}
+        notices = self.w.db.load_notices(self.w.name)
         self.assertNotIn('review-negative:issue:68', notices, 'a changed description must not raise the BLOCKER')
         self.assertLess(self.w.retry_map()['issue:68']['until'] - m.time.time(), 3000,
                         'a changed description uses the normal short retry, not the hourly one')
@@ -328,14 +331,13 @@ class ReviewGate(unittest.TestCase):
         self.w.save_checkpoint(cp)
         self.w.clear_retry('issue:68')
         self.cycle()  # described_changed: body B seen, no BLOCKER
-        self.assertNotIn('review-negative:issue:68', json.loads(self.w.notices_file.read_text())
-                         if self.w.notices_file.exists() else {})
+        self.assertNotIn('review-negative:issue:68', self.w.db.load_notices(self.w.name))
         cp = self.cp()
         cp['phase'] = 'ci'
         self.w.save_checkpoint(cp)  # the agent did nothing; the code→ci transition cleared the retry
         self.w.clear_retry('issue:68')
         self.cycle()  # same negative, body still B: nothing changed since the last sighting
-        notices = json.loads(self.w.notices_file.read_text())
+        notices = self.w.db.load_notices(self.w.name)
         self.assertIn('BLOCKER', notices['review-negative:issue:68']['message'])
         self.assertGreater(self.w.retry_map()['issue:68']['until'] - m.time.time(), 3000,
                            'the repeat must wait an hour, not the flat 600 s')
@@ -362,16 +364,14 @@ class ReviewGate(unittest.TestCase):
         self.w.save_checkpoint(cp)
         self.w.clear_retry('issue:68')
         self.cycle()  # ses1 still newest, body B observed: described_changed, no BLOCKER
-        self.assertNotIn('review-negative:issue:68', json.loads(self.w.notices_file.read_text())
-                         if self.w.notices_file.exists() else {})
+        self.assertNotIn('review-negative:issue:68', self.w.db.load_notices(self.w.name))
         self.candidates = [cand('changes', session='ses2', idle=9)]  # a NEW oracle reviews (T, B) and says changes
         cp = self.cp()
         cp['phase'] = 'ci'
         self.w.save_checkpoint(cp)
         self.w.clear_retry('issue:68')
         self.cycle()
-        self.assertNotIn('review-negative:issue:68', json.loads(self.w.notices_file.read_text())
-                         if self.w.notices_file.exists() else {}, 'a new session reviewing the correction is not a repeat')
+        self.assertNotIn('review-negative:issue:68', self.w.db.load_notices(self.w.name), 'a new session reviewing the correction is not a repeat')
         self.assertLess(self.w.retry_map()['issue:68']['until'] - m.time.time(), 3000, 'routes at the short retry')
         self.assertEqual(self.cp()['review_negative_session'], 'ses2')
         self.assertEqual(self.cp()['review_negative_body'], m.hashlib.sha256(b'corrected description B').hexdigest(),
@@ -382,7 +382,7 @@ class ReviewGate(unittest.TestCase):
         self.w.save_checkpoint(cp)
         self.w.clear_retry('issue:68')
         self.cycle()  # ses3 is a fresh session on the unchanged (T, B): the repeat over unchanged evidence
-        notices = json.loads(self.w.notices_file.read_text())
+        notices = self.w.db.load_notices(self.w.name)
         self.assertIn('BLOCKER', notices['review-negative:issue:68']['message'])
         self.assertGreater(self.w.retry_map()['issue:68']['until'] - m.time.time(), 3000)
         self.assertEqual(self.merges, [])
@@ -401,7 +401,7 @@ class ReviewGate(unittest.TestCase):
         self.candidates = [cand('changes', session='ses_first', idle=2),
                            cand('changes', session='ses_fresh', idle=9)]
         self.cycle()
-        notices = json.loads(self.w.notices_file.read_text())
+        notices = self.w.db.load_notices(self.w.name)
         self.assertIn('BLOCKER', notices['review-negative:issue:68']['message'])
         self.assertGreater(self.w.retry_map()['issue:68']['until'] - m.time.time(), 3000)
         self.assertEqual(self.cp()['review_negative_session'], 'ses_fresh')
@@ -425,15 +425,14 @@ class ReviewGate(unittest.TestCase):
         cp = self.cp()
         self.assertEqual(cp['review_negative_session'], 'ses_after_edit')
         self.assertEqual(cp['phase'], 'code')
-        self.assertNotIn('review-negative:issue:68', json.loads(self.w.notices_file.read_text())
-                         if self.w.notices_file.exists() else {}, 'a new session after a change is not a BLOCKER')
+        self.assertNotIn('review-negative:issue:68', self.w.db.load_notices(self.w.name), 'a new session after a change is not a BLOCKER')
         self.assertLess(self.w.retry_map()['issue:68']['until'] - m.time.time(), 3000,
                         'a real change routes with the normal short retry')
         cp['phase'] = 'ci'
         self.w.save_checkpoint(cp)
         self.w.clear_retry('issue:68')
         self.cycle()  # the same new session again, nothing changed since: BLOCKER
-        notices = json.loads(self.w.notices_file.read_text())
+        notices = self.w.db.load_notices(self.w.name)
         self.assertIn('BLOCKER', notices['review-negative:issue:68']['message'])
         self.assertGreater(self.w.retry_map()['issue:68']['until'] - m.time.time(), 3000)
         self.assertEqual(self.merges, [])
@@ -468,7 +467,7 @@ class ReviewGate(unittest.TestCase):
         self.cycle()
         retry = self.w.retry_map()['issue:68']
         self.assertGreater(retry['until'] - m.time.time(), 3000, 'a repeat of the same negative session waits an hour')
-        notices = json.loads(self.w.notices_file.read_text())
+        notices = self.w.db.load_notices(self.w.name)
         self.assertIn('BLOCKER', notices['review-negative:issue:68']['message'])
         self.assertEqual(self.merges, [])
 
@@ -484,7 +483,7 @@ class ReviewGate(unittest.TestCase):
         }
         for name, override in variants.items():
             with self.subTest(variant=name):
-                self.w.cycle_state.unlink(missing_ok=True)
+                cdb.clear_checkpoint(self.w)
                 self.candidates = [cand('approve', **override)]
                 self.checkpoint('ci')
                 self.cycle()
@@ -574,7 +573,7 @@ class ReviewGate(unittest.TestCase):
         }
         for name, override in variants.items():
             with self.subTest(variant=name):
-                self.w.cycle_state.unlink(missing_ok=True)
+                cdb.clear_checkpoint(self.w)
                 self.w.clear_retry('issue:68')
                 self.candidates = [cand('approve', session='ses_fresh', idle=2),
                                    cand('approve', session='ses_running', **override)]
@@ -617,7 +616,7 @@ class ReviewGate(unittest.TestCase):
         self.cycle()
         retry = self.w.retry_map()['issue:68']
         self.assertGreater(retry['until'] - m.time.time(), 3000, 'repeat at the same head waits an hour')
-        notices = json.loads(self.w.notices_file.read_text())
+        notices = self.w.db.load_notices(self.w.name)
         self.assertIn('BLOCKER', notices['review-missing:issue:68']['message'])
         self.assertEqual(self.merges, [])
         self.assertEqual(len(self.lookups), 2)
@@ -673,7 +672,7 @@ class ReviewGate(unittest.TestCase):
         self.assertEqual((cp['phase'], cp['pr_number'], cp['repairing']), ('ci', 94, True))
         self.cycle_renovate()  # still no review of the same head: a repeat is a BLOCKER with the hourly retry
         self.assertEqual(self.cp()['phase'], 'code')
-        notices = json.loads(self.w.notices_file.read_text())
+        notices = self.w.db.load_notices(self.w.name)
         self.assertIn('BLOCKER', notices['review-missing:renovate:68']['message'])
         self.assertGreater(self.w.retry_map()['renovate:68']['until'] - m.time.time(), 3000,
                            'the hourly retry applies to a repeated missing repair review')

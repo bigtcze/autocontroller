@@ -12,6 +12,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import controller_db as cdb
+
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location('pagination_controller', str(ROOT / 'autonomy-controller.py'))
 m = importlib.util.module_from_spec(SPEC)
@@ -527,6 +529,8 @@ class WorkerNeitherStartsNorReleases(unittest.TestCase):
                                       {'state_dir': temp.name, 'poll_seconds': 300,
                                        'wrapper': '/tmp/guard', 'opencode': '/tmp/opencode'},
                                       threading.Event(), threading.Lock())
+        cdb.register_project(temp.name, 'demo', REPO, '/home/example/repositories/repo')
+        self.addCleanup(lambda: self.worker._db and self.worker._db.close())
         for name in ('ensure_unsafe_group_gone', 'checkout_neutral', 'bootstrap_gate', 'reconcile_legacy_workflow_issues'):
             p = patch.object(self.worker, name, return_value=(True if name == 'checkout_neutral' else False))
             p.start()

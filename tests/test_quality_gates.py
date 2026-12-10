@@ -8,6 +8,7 @@ import threading
 import time
 import unittest
 from unittest.mock import patch
+import controller_db as cdb
 
 spec=importlib.util.spec_from_file_location('quality_controller',str(Path(__file__).resolve().parents[1]/'autonomy-controller.py'))
 m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
@@ -34,6 +35,8 @@ class Gates(unittest.TestCase):
         (root/'checkout').mkdir()
         self.w=m.ProjectWorker(cfg,{'state_dir':str(root/'state'),'opencode':'oc','wrapper':'wrapper'},
                                threading.Event(),threading.Lock())
+        cdb.register_project(root/'state','demo','org/demo',root/'checkout')
+        self.addCleanup(lambda: self.w._db and self.w._db.close())
         self.pr={'number':21,'state':'open','merged_at':None,'draft':False,
                  'head':{'sha':SHA,'repo':{'full_name':'org/demo'}},
                  'base':{'ref':'main'},'merge_commit_sha':None}
@@ -83,10 +86,10 @@ class Gates(unittest.TestCase):
         self.patches()
         for phase in ('ci','merge','postmerge'):
             self.w._cycle('issue',11,URL,self.item)
-            self.assertEqual(m.json_read(self.w.cycle_state)['phase'],phase)
+            self.assertEqual(cdb.read_checkpoint(self.w)['phase'],phase)
             self.w.project.set_status.assert_not_called()
         self.w._cycle('issue',11,URL,self.item)
-        self.assertFalse(self.w.cycle_state.exists())
+        self.assertFalse(bool(cdb.read_checkpoint(self.w)))
         self.w.project.set_status.assert_called_once_with(self.item,'Done')
         self.assertEqual(len(self.agent_calls),1)
         self.assertEqual(self.merge_calls[0][-1],SHA)
@@ -95,14 +98,14 @@ class Gates(unittest.TestCase):
     def test_ci_pending_never_spawns_ai_or_merges(self):
         self.stage('ci');self.patches(ci='pending')
         self.w._cycle('issue',11,URL,None)
-        self.assertEqual(m.json_read(self.w.cycle_state)['phase'],'ci')
+        self.assertEqual(cdb.read_checkpoint(self.w)['phase'],'ci')
         self.assertEqual(self.agent_calls,[])
         self.assertEqual(self.merge_calls,[])
 
     def test_ci_failed_returns_to_omo_fixer_and_oracle(self):
         self.stage('ci');self.patches(ci='failed')
         self.w._cycle('issue',11,URL,None)
-        cp=m.json_read(self.w.cycle_state)
+        cp=cdb.read_checkpoint(self.w)
         self.assertEqual(cp['phase'],'code')
         self.assertIn('CI failed',cp['review_feedback'])
         self.assertIn('issue:11',self.w.retry_map())
@@ -111,7 +114,7 @@ class Gates(unittest.TestCase):
     def test_exact_head_change_restarts_omo_review(self):
         self.stage('merge',ready_sha='d'*40);self.patches()
         self.w._cycle('issue',11,URL,None)
-        cp=m.json_read(self.w.cycle_state)
+        cp=cdb.read_checkpoint(self.w)
         self.assertEqual(cp['phase'],'code')
         self.assertIn('head changed',cp['review_feedback'])
         self.assertFalse(self.merge_calls)
@@ -119,13 +122,13 @@ class Gates(unittest.TestCase):
     def test_ci_rechecked_before_merge_pending(self):
         self.stage('merge',ready_sha=SHA);self.patches(ci='pending')
         self.w._cycle('issue',11,URL,None)
-        self.assertEqual(m.json_read(self.w.cycle_state)['phase'],'ci')
+        self.assertEqual(cdb.read_checkpoint(self.w)['phase'],'ci')
         self.assertFalse(self.merge_calls)
 
     def test_ci_rechecked_before_merge_failed(self):
         self.stage('merge',ready_sha=SHA);self.patches(ci='failed')
         self.w._cycle('issue',11,URL,None)
-        self.assertEqual(m.json_read(self.w.cycle_state)['phase'],'code')
+        self.assertEqual(cdb.read_checkpoint(self.w)['phase'],'code')
         self.assertFalse(self.merge_calls)
 
     def test_green_main_pending_not_done(self):
@@ -133,7 +136,7 @@ class Gates(unittest.TestCase):
         self.pr.update(state='closed',merged_at='now',merge_commit_sha=MERGE)
         self.patches(main='pending')
         self.w._cycle('issue',11,URL,None)
-        self.assertTrue(self.w.cycle_state.exists())
+        self.assertTrue(bool(cdb.read_checkpoint(self.w)))
         self.w.project.set_status.assert_not_called()
 
     def test_red_main_enters_protected_repair(self):
@@ -141,7 +144,7 @@ class Gates(unittest.TestCase):
         self.pr.update(state='closed',merged_at='now',merge_commit_sha=MERGE)
         self.patches(main='failed')
         self.w._cycle('issue',11,URL,None)
-        self.assertEqual(m.json_read(self.w.cycle_state)['phase'],'repair')
+        self.assertEqual(cdb.read_checkpoint(self.w)['phase'],'repair')
         self.w.project.set_status.assert_not_called()
 
     def test_crash_after_merge_before_persist_recovers_without_remerge(self):
@@ -149,7 +152,7 @@ class Gates(unittest.TestCase):
         self.pr.update(state='closed',merged_at='now',merge_commit_sha=MERGE)
         self.patches()
         self.w._cycle('issue',11,URL,None)
-        cp=m.json_read(self.w.cycle_state)
+        cp=cdb.read_checkpoint(self.w)
         self.assertEqual((cp['phase'],cp['merge_commit']),('postmerge',MERGE))
         self.assertEqual(self.merge_calls,[])
         self.assertEqual(self.agent_calls,[])
@@ -171,7 +174,7 @@ class Gates(unittest.TestCase):
         self.pr['draft']=True
         self.patches()
         self.w._cycle('issue',11,URL,None)
-        self.assertEqual(m.json_read(self.w.cycle_state)['phase'],'code')
+        self.assertEqual(cdb.read_checkpoint(self.w)['phase'],'code')
         self.assertIn('issue:11',self.w.retry_map())
         self.assertEqual(self.agent_calls.__len__(),1)
         self.assertFalse(self.merge_calls)
@@ -179,20 +182,20 @@ class Gates(unittest.TestCase):
     def test_draft_pr_in_ci_returns_to_agent(self):
         self.stage('ci');self.pr['draft']=True;self.patches()
         self.w._cycle('issue',11,URL,None)
-        self.assertEqual(m.json_read(self.w.cycle_state)['phase'],'code')
+        self.assertEqual(cdb.read_checkpoint(self.w)['phase'],'code')
         self.assertFalse(self.merge_calls)
 
     def test_draft_pr_in_merge_cannot_merge(self):
         self.stage('merge',ready_sha=SHA);self.pr['draft']=True;self.patches()
         self.w._cycle('issue',11,URL,None)
-        self.assertEqual(m.json_read(self.w.cycle_state)['phase'],'code')
+        self.assertEqual(cdb.read_checkpoint(self.w)['phase'],'code')
         self.assertFalse(self.merge_calls)
 
     def test_dirty_checkout_returns_to_agent_without_merging(self):
         self.stage('ci');self.patches()
         with patch.object(self.w,'checkout_state',return_value=('feature',True)):
             self.w._cycle('issue',11,URL,None)
-        cp=m.json_read(self.w.cycle_state)
+        cp=cdb.read_checkpoint(self.w)
         self.assertEqual(cp['phase'],'code')
         self.assertIn('Checkout is dirty',cp['review_feedback'])
 
@@ -203,7 +206,7 @@ class Gates(unittest.TestCase):
         repair={'number':22,'state':'open','head':{'sha':SHA},'base':{'ref':'main'}}
         with patch.object(m,'repair_pr',return_value=repair):
             self.w._cycle('issue',11,URL,None)
-        cp=m.json_read(self.w.cycle_state)
+        cp=cdb.read_checkpoint(self.w)
         self.assertEqual((cp['phase'],cp['pr_number']),('ci',22))
         self.assertIn('Autocontroller-Repair-For: #21',self.agent_calls[0][0])
         self.assertIn('`oracle`',self.agent_calls[0][0])
@@ -227,16 +230,18 @@ class Gates(unittest.TestCase):
             self.w._cycle('issue',11,URL,None)
         self.assertEqual(len(self.agent_calls),1)
         self.assertIn('Autocontroller-Repair-For: #21',self.agent_calls[0][0])
-        cp=m.json_read(self.w.cycle_state)
+        cp=cdb.read_checkpoint(self.w)
         self.assertEqual((cp['phase'],cp['pr_number'],cp['repairing']),('ci',22,True))
 
     def test_old_completed_review_merge_checkpoint_without_evidence_fails_closed(self):
         # Before issue #48 a completed `reviewed_sha` merge checkpoint merged without stored evidence.
         # Such a checkpoint can no longer prove an oracle reviewed the head tree, so it must not merge.
-        self.stage('merge',reviewed_sha=SHA)
+        # controller.db cannot hold `reviewed_sha` (the importer drops it), so the row is a merge checkpoint with
+        # ready_sha and no stored review evidence: the same missing-evidence state the gate must refuse.
+        self.stage('merge',ready_sha=SHA,review_evidence=None)
         self.patches()
         self.w._cycle('issue',11,URL,None)
-        cp=m.json_read(self.w.cycle_state)
+        cp=cdb.read_checkpoint(self.w)
         self.assertEqual(cp['phase'],'code')
         self.assertNotIn('ready_sha',cp)
         self.assertIn('evidence',cp['review_feedback'])
@@ -249,7 +254,7 @@ class Gates(unittest.TestCase):
         self.patches()
         with patch.object(self.w,'related_pr',side_effect=lambda *a:dict(self.pr)):
             self.w._cycle('renovate',21,'https://github.com/org/demo/pull/21',None)
-        self.assertFalse(self.w.cycle_state.exists())
+        self.assertFalse(bool(cdb.read_checkpoint(self.w)))
 
     def test_terminal_project_status_is_not_candidate(self):
         self.assertIn('done',m.TERMINAL_PROJECT_STATUSES)
@@ -275,7 +280,7 @@ class Gates(unittest.TestCase):
     def test_merge_behind_base_returns_to_omo_reconciliation_not_retry_loop(self):
         self.stage('merge',ready_sha=SHA);self.pr['mergeable_state']='behind';self.patches()
         self.w._cycle('issue',11,URL,None)
-        cp=m.json_read(self.w.cycle_state)
+        cp=cdb.read_checkpoint(self.w)
         self.assertEqual(cp['phase'],'code')
         self.assertNotIn('ready_sha',cp)
         self.assertEqual(cp['diverged_head'],SHA)
@@ -290,7 +295,7 @@ class Gates(unittest.TestCase):
     def test_ci_phase_conflicting_pr_returns_to_code_instead_of_pending(self):
         self.stage('ci');self.pr['mergeable_state']='dirty';self.patches(ci='pending')
         self.w._cycle('issue',11,URL,None)
-        cp=m.json_read(self.w.cycle_state)
+        cp=cdb.read_checkpoint(self.w)
         self.assertEqual(cp['phase'],'code')
         self.assertIn('merge conflict',cp['review_feedback'])
         self.assertNotIn('ready_sha',cp)
@@ -304,7 +309,7 @@ class Gates(unittest.TestCase):
         self.stage('merge',ready_sha=SHA);self.pr['mergeable_state']='clean'
         self.merge_rejects=reject;self.patches()
         self.w._cycle('issue',11,URL,None)  # must not raise
-        cp=m.json_read(self.w.cycle_state)
+        cp=cdb.read_checkpoint(self.w)
         self.assertEqual(cp['phase'],'code')
         self.assertNotIn('ready_sha',cp)
         self.assertIn('behind',cp['review_feedback'])
@@ -323,7 +328,7 @@ class Gates(unittest.TestCase):
                     self.w._cycle('issue',11,URL,None)
                 if state=='blocked':
                     self.assertIn('not branch divergence',str(ctx.exception))
-                cp=m.json_read(self.w.cycle_state)
+                cp=cdb.read_checkpoint(self.w)
                 self.assertEqual((cp['phase'],cp['ready_sha']),('merge',SHA))
                 self.assertNotIn('diverged_head',cp)
                 self.assertEqual(self.agent_calls,[])
@@ -332,18 +337,18 @@ class Gates(unittest.TestCase):
         new='c'*40
         self.stage('merge',ready_sha=SHA);self.pr['mergeable_state']='behind';self.patches(ci='pending')
         self.w._cycle('issue',11,URL,None)
-        self.assertEqual(m.json_read(self.w.cycle_state)['phase'],'code')
+        self.assertEqual(cdb.read_checkpoint(self.w)['phase'],'code')
         # The agent pushes a reconciled head; GitHub now reports it clean.
         self.pr.update(head={'sha':new,'repo':{'full_name':'org/demo'}},mergeable_state='clean')
         self.w._cycle('issue',11,URL,None)
         self.assertEqual(len(self.agent_calls),1)
-        self.assertEqual(m.json_read(self.w.cycle_state)['phase'],'ci')
+        self.assertEqual(cdb.read_checkpoint(self.w)['phase'],'ci')
         self.w._cycle('issue',11,URL,None)  # CI pending on the new head: no merge
-        self.assertEqual(m.json_read(self.w.cycle_state)['phase'],'ci')
+        self.assertEqual(cdb.read_checkpoint(self.w)['phase'],'ci')
         self.assertEqual(self.merge_calls,[])
         with patch.object(m,'pr_ci_state',return_value='passed'):
             self.w._cycle('issue',11,URL,None)
-            self.assertEqual(m.json_read(self.w.cycle_state)['ready_sha'],new)
+            self.assertEqual(cdb.read_checkpoint(self.w)['ready_sha'],new)
             self.w._cycle('issue',11,URL,None)
         self.assertEqual(self.merge_calls[0][-1],new)
         self.assertIn('--match-head-commit',self.merge_calls[0])
@@ -359,9 +364,9 @@ class Gates(unittest.TestCase):
         with patch.object(m,'pr_data',side_effect=lambda repo,n:dict(repair if n==22 else self.pr)):
             with patch.object(m,'linked_issue_pr',return_value={'number':21}):
                 self.w._cycle('issue',11,URL,None)  # ci: dirty repair PR -> code
-                self.assertEqual(m.json_read(self.w.cycle_state)['phase'],'code')
+                self.assertEqual(cdb.read_checkpoint(self.w)['phase'],'code')
                 self.w._cycle('issue',11,URL,None)  # code: agent works the repair PR, not PR #21
-        cp=m.json_read(self.w.cycle_state)
+        cp=cdb.read_checkpoint(self.w)
         self.assertEqual((cp['phase'],cp['pr_number']),('ci',22))
         self.assertEqual(len(self.agent_calls),1)
         self.assertIn('Continue the existing repair PR #22 for the red main',' '.join(self.agent_calls[0][0].split()))
@@ -378,12 +383,12 @@ class Gates(unittest.TestCase):
         with patch.object(m,'pr_data',side_effect=lambda repo,n:dict(closed_repair if n==22 else self.pr)):
             with patch.object(m,'linked_issue_pr',return_value={'number':21}):
                 self.w._cycle('issue',11,URL,None)  # ci: closed repair PR -> code, reopen feedback
-                cp=m.json_read(self.w.cycle_state)
+                cp=cdb.read_checkpoint(self.w)
                 self.assertEqual(cp['phase'],'code')
                 self.assertIn('Repair PR #22 was closed without merge; reopen it',cp['review_feedback'])
                 self.w._cycle('issue',11,URL,None)  # code: agent runs; PR still closed
         self.assertEqual(len(self.agent_calls),1)
-        cp=m.json_read(self.w.cycle_state)
+        cp=cdb.read_checkpoint(self.w)
         self.assertIsNotNone(cp,'main-is-red repair obligation must survive a closed repair PR')
         self.assertEqual((cp['pr_number'],cp['repairing']),(22,True))
         self.assertIn('issue:11',self.w.retry_map())
@@ -402,7 +407,7 @@ class Gates(unittest.TestCase):
             with patch.object(m,'linked_issue_pr',return_value={'number':21}):
                 self.w._cycle('issue',11,URL,None)
         self.assertEqual(len(self.agent_calls),1)
-        cp=m.json_read(self.w.cycle_state)
+        cp=cdb.read_checkpoint(self.w)
         self.assertIsNotNone(cp,'failed repair agent run must not discard the main-is-red obligation')
         self.assertEqual((cp['pr_number'],cp['repairing']),(22,True))
         self.assertIn('issue:11',self.w.retry_map())
@@ -431,14 +436,14 @@ class Gates(unittest.TestCase):
     def assert_resumes_repair_pr(self,fix_up=lambda:None):
         """Bounce to code (no raise, no merge); the agent then works the repair PR and the gate resumes on it."""
         self.renovate_cycle()  # must not raise "already merged before controller's CI/merge gate"
-        self.assertEqual(m.json_read(self.w.cycle_state)['phase'],'code')
+        self.assertEqual(cdb.read_checkpoint(self.w)['phase'],'code')
         fix_up()  # the simulated agent fix happens on the repair PR
         self.renovate_cycle()
         self.assertEqual(len(self.agent_calls),1)
         prompt=' '.join(self.agent_calls[0][0].split())
         self.assertIn('Continue the existing repair PR #22 for the red main',prompt)
         self.assertNotIn('Use the existing Renovate PR',prompt)
-        cp=m.json_read(self.w.cycle_state)
+        cp=cdb.read_checkpoint(self.w)
         self.assertEqual((cp['phase'],cp['pr_number'],cp['repairing']),('ci',22,True))
         self.assertEqual(self.merge_calls,[])
 
@@ -465,10 +470,10 @@ class Gates(unittest.TestCase):
 
     def assert_refused_and_obligation_kept(self):
         self.assertEqual(self.agent_calls,[],'an unverified repair PR never gets an agent')
-        cp=m.json_read(self.w.cycle_state)
+        cp=cdb.read_checkpoint(self.w)
         self.assertEqual((cp['phase'],cp['pr_number'],cp['repairing']),('code',22,True))
         self.assertIn('renovate:68',self.w.retry_map())
-        self.assertIn('repair checkpoint kept',json.loads(self.w.notices_file.read_text())['unverified-renovate:68']['message'])
+        self.assertIn('repair checkpoint kept',self.w.db.load_notices(self.w.name)['unverified-renovate:68']['message'])
         self.assertEqual(self.merge_calls,[])
 
     def test_red_main_renovate_repair_from_fork_is_refused_and_kept(self):
@@ -497,21 +502,21 @@ class Gates(unittest.TestCase):
         self.assertEqual(len(self.agent_calls),1)
         self.assertIn('Autocontroller-Repair-For: #22',self.agent_calls[0][0])
         self.assertNotIn('already merged',' '.join(self.agent_calls[0][0].split()))
-        cp=m.json_read(self.w.cycle_state)
+        cp=cdb.read_checkpoint(self.w)
         self.assertEqual((cp['phase'],cp['pr_number'],cp['repairing']),('ci',33,True))
         self.assertEqual(self.merge_calls,[])
 
     def test_red_main_renovate_repair_closed_unmerged_is_reopened_not_dismissed(self):
         self.renovate_repair('ci');self.pr.update(state='closed')
         self.renovate_cycle()  # closed repair PR: code with reopen feedback, never dismissed
-        cp=m.json_read(self.w.cycle_state)
+        cp=cdb.read_checkpoint(self.w)
         self.assertEqual(cp['phase'],'code')
         self.assertIn('Repair PR #22 was closed without merge; reopen it',cp['review_feedback'])
         self.renovate_cycle()  # still closed: the agent runs on the same repair PR
         self.assertEqual(len(self.agent_calls),1)
-        cp=m.json_read(self.w.cycle_state)
+        cp=cdb.read_checkpoint(self.w)
         self.assertEqual((cp['pr_number'],cp['repairing']),(22,True))
-        self.assertNotIn('dismissed:68',m.json_read(self.w.notices_file,{}))
+        self.assertNotIn('dismissed:68',self.w.db.load_notices(self.w.name))
         self.assertIn('renovate:68',self.w.retry_map())
         self.assertEqual(self.merge_calls,[])
 
@@ -553,7 +558,7 @@ class Gates(unittest.TestCase):
              patch.object(m,'issue_state',return_value='open'), \
              patch.object(m,'pr_data',side_effect=lambda repo,n:dict(replacement if n==40 else self.pr)):
             self.w._cycle('issue',11,URL,None)
-        cp=m.json_read(self.w.cycle_state)
+        cp=cdb.read_checkpoint(self.w)
         self.assertEqual((cp['phase'],cp['pr_number']),('ci',40))
         self.assertEqual(len(self.agent_calls),1)
         self.assertFalse(self.merge_calls)
@@ -601,19 +606,19 @@ class Gates(unittest.TestCase):
         self.assertIn('merge rejected by GitHub',str(ctx.exception))
         self.assertIn('re-read unavailable',str(ctx.exception))
         self.assertIn('merge rejected by GitHub',str(ctx.exception.__cause__))
-        self.assertEqual(m.json_read(self.w.cycle_state)['phase'],'merge')
+        self.assertEqual(cdb.read_checkpoint(self.w)['phase'],'merge')
 
     def test_repeated_divergence_at_same_head_blocks_and_backs_off(self):
         self.stage('merge',ready_sha=SHA,diverged_head=SHA)
         self.pr['mergeable_state']='behind';self.patches()
         before=time.time()
         self.w._cycle('issue',11,URL,None)
-        cp=m.json_read(self.w.cycle_state)
+        cp=cdb.read_checkpoint(self.w)
         self.assertEqual(cp['phase'],'code')
         self.assertEqual(self.agent_calls,[])
         self.assertFalse(self.merge_calls)
         self.assertGreaterEqual(self.w.retry_map()['issue:11']['until'],before+3500)
-        notice=m.json_read(self.w.notices_file)['diverged-unresolved:issue:11']['message']
+        notice=self.w.db.load_notices(self.w.name)['diverged-unresolved:issue:11']['message']
         self.assertIn('BLOCKER',notice)
         self.assertIn('still behind',notice)
 
