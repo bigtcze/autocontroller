@@ -43,11 +43,9 @@ def release_by_id(rid):
             return r
     fail('not found', 1)
 def hook(name):
-    # Test hook: run a named side effect before a given call, e.g. open a blocker.
+    # Test hook: run a named side effect before a given call (e.g. add an extra asset to the draft).
     if name in state.get('hooks', {}):
         action = state['hooks'].pop(name)
-        if action == 'open_blocker':
-            state['issues'].append({'number': 99, 'state': 'open', 'labels': [{'name': 'release-blocker'}]})
         if action == 'add_extra_asset':
             for r in state['releases']:
                 if r.get('draft'):
@@ -59,14 +57,9 @@ if argv[:1] == ['api'] and '--paginate' in argv and '--slurp' in argv and '--jq'
     # The Python side reads pagination itself: --slurp yields an array of pages.
     if state.get('listing_error'):
         fail('HTTP 500', 1)
-    if '/labels?' in path_arg():
-        pages = [[{'name': x} for x in state['labels']]]
-    elif '/issues?' in path_arg():
-        hook('before_issues')
-        rows = [i for i in state['issues'] if i['state'] == 'open'
-                and any(x['name'] == 'release-blocker' for x in i.get('labels', []))]
-        # Pagination fixture: the first page is empty and the blocker sits on the second one.
-        pages = [[], rows] if state.get('split_issue_pages') else [rows]
+    if '/labels?' in path_arg() or '/issues?' in path_arg():
+        # Publish must never reach this branch: the tests assert no Issues or labels call is made.
+        fail('unexpected listing: ' + path_arg(), 2)
     else:
         rows = state['releases']
         if state.get('list_lag', 0) > 0 and state.get('created_draft'):
@@ -155,7 +148,7 @@ class PublishFixture(unittest.TestCase):
         }
         self.notes = base / 'notes.md'
         self.notes.write_text('notes\n', encoding='utf-8')
-        self.state = {'releases': [], 'issues': [], 'labels': ['release-blocker'], 'next_id': 100,
+        self.state = {'releases': [], 'next_id': 100,
                       'digests': dict(self.digests), 'hooks': {}}
         self.save()
         self.env = {'PATH': f'{self.bin}{os.pathsep}{os.environ.get("PATH", "/usr/bin:/bin")}',
@@ -211,6 +204,8 @@ class PublishHappyPathTests(PublishFixture):
         self.assertIn('--draft', argv_list[create])
         self.assertIn(['api', '-X', 'PATCH', f'repos/{REPO}/releases/100', '-F', 'draft=false'], argv_list)
         self.assertFalse(self.load()['releases'][0]['draft'])
+        self.assertFalse(any('/issues' in ' '.join(a) or '/labels' in ' '.join(a) for a in argv_list),
+                         'publish must not read Issues or labels')
 
     def test_publish_is_by_id_not_by_tag_name(self):
         self.publish_cli()
@@ -273,37 +268,6 @@ class PublishRefusalTests(PublishFixture):
         proc = self.publish_cli()
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn('exactly the two release assets', proc.stderr)
-        self.assertFalse(any('PATCH' in a for a in self.calls()))
-        self.assertEqual(self.load()['releases'], [])
-
-    def test_blocker_opened_before_publish_deletes_the_draft(self):
-        # Opened after the draft is verified and during the immediate pre-publish check.
-        self.state['hooks']['before_issues'] = 'open_blocker'
-        self.save()
-        proc = self.publish_cli()
-        self.assertNotEqual(proc.returncode, 0)
-        self.assertIn('release-blocker', proc.stderr)
-        self.assertFalse(any('PATCH' in a for a in self.calls()),
-                         'blocker re-check must happen before un-drafting')
-        self.assertEqual(self.load()['releases'], [], 'the draft must be deleted when a blocker is open')
-
-    def test_missing_blocker_label_refuses_and_deletes_the_draft(self):
-        # GitHub lists no Issues for a missing label, so the absence must be detected, not read as "clear".
-        self.state['labels'] = []
-        self.save()
-        proc = self.publish_cli()
-        self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("label 'release-blocker' does not exist", proc.stderr)
-        self.assertFalse(any('PATCH' in a for a in self.calls()))
-        self.assertEqual(self.load()['releases'], [], 'the draft must be deleted when the label is missing')
-
-    def test_blocker_on_a_later_listing_page_is_refused(self):
-        self.state['issues'].append({'number': 98, 'state': 'open', 'labels': [{'name': 'release-blocker'}]})
-        self.state['split_issue_pages'] = True
-        self.save()
-        proc = self.publish_cli()
-        self.assertNotEqual(proc.returncode, 0)
-        self.assertIn('open release-blocker Issues: #98', proc.stderr)
         self.assertFalse(any('PATCH' in a for a in self.calls()))
         self.assertEqual(self.load()['releases'], [])
 

@@ -5,13 +5,17 @@
 #   qualify    regression (reusable regression.yml with full: true: the full offline
 #              suite in all four distro containers; its jobs carry timeouts)
 #   candidate  SemVer + main ancestry, then release_artifacts.py qualify (read-only): required.yml
-#              push CI on the exact tag commit, no open release-blocker Issues and, for feature
-#              releases, a successful vm-lifecycle.yml run on that commit with all four VM jobs
+#              push CI on the exact tag commit and, for feature releases, a successful
+#              vm-lifecycle.yml run on that commit with all four VM jobs
 #   artifacts  reproducible archive built in four distribution containers (read-only)
 #   publish    the only job with contents: write. Rebuilds, compares the SHA256 with
 #              the artifacts job, creates a DRAFT with the notes from the annotated tag
 #              message, verifies its asset digests, and only then publishes it (never a prerelease).
 #              No per-version repository files are read.
+#
+# Release eligibility is decided before the tag is pushed: admitted Project work and the
+# controller's Kanban checks hold a release, not Issue labels. Once the immutable tag is pushed, this
+# workflow enforces technical checks only, so an Issue opened or admitted afterwards cannot abort it.
 name: release
 on:
   push:
@@ -35,7 +39,6 @@ jobs:
     permissions:
       contents: read
       actions: read
-      issues: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -145,7 +148,6 @@ jobs:
     needs: [qualify, artifacts]
     permissions:
       contents: write
-      issues: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -183,7 +185,7 @@ jobs:
             echo "Rebuilt archive $actual differs from artifacts $EXPECTED_SHA256" >&2
             exit 1
           fi
-      - name: Create verified draft, check blockers, then publish by release ID
+      - name: Create verified draft, then publish by release ID
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -201,7 +203,6 @@ jobs:
             git for-each-ref "refs/tags/$TAG" --format='%(contents)' > "$RUNNER_TEMP/notes.md"
           fi
           # release_artifacts.py publish refuses placeholder or empty notes before any GitHub call, refuses an
-          # existing published release, deletes stale drafts, creates the draft, verifies its two asset digests
-          # and re-checks blockers.
+          # existing published release, deletes stale drafts, creates the draft and verifies its two asset digests.
           python3 release_artifacts.py publish --repo "$GH_REPO" --tag "$TAG" --dist "$dist" \
             --notes-file "$RUNNER_TEMP/notes.md"

@@ -18,12 +18,6 @@ PREV={'tag_name':'v1.2.4','published_at':'2026-11-01T14:00:00Z'}
 RENOVATE_BOT={'login':'renovate[bot]','type':'Bot','id':29139614}
 REPO='org/repo'
 
-def blocker_pages(issues, labels=({'name':'release-blocker'},)):
-    """Fake gh_api_pages: the release-blocker label listing, then the open-issue listing."""
-    def pages(path,*args,**kw):
-        return list(labels) if path.endswith('/labels?per_page=100') else issues
-    return pages
-
 def pr(n, user='renovate[bot]', labels=None, merged='2026-11-15T00:00:00Z'):
     """Live-shaped merged PR: genuine Renovate bot user is the only Renovate identity."""
     account=RENOVATE_BOT if user=='renovate[bot]' else {'login':user,'type':'User','id':1000+n}

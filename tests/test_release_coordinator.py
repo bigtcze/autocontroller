@@ -1905,7 +1905,7 @@ class FailClosedDecisionScenario(CoordinatorHarness):
 
 
 class ReleaseBlockerAndCollisionScenario(CoordinatorHarness):
-    """Blocker label must exist and be readable; an existing tag at another commit is never moved."""
+    """Labels do not gate release: admitted Project work does. An existing tag at another commit is never moved."""
 
     def _to_qualify(self):
         self.set_baseline()
@@ -1916,63 +1916,23 @@ class ReleaseBlockerAndCollisionScenario(CoordinatorHarness):
         self.run_release()
         self.assertEqual(self.coord()['phase'], 'qualify')
 
-    def test_missing_blocker_label_is_created_and_release_advances_to_approval(self):
-        # An already-managed project never got the label from onboarding: the controller creates it itself.
+    def test_labels_do_not_gate_release_missing_label_is_not_created_and_unadmitted_issue_does_not_hold(self):
+        # Labels are not a release gate: a missing label is not created by the release path, and an Issue
+        # outside the Project does not hold the release even with the blocker label. Admitted work holds (below).
         self._to_qualify()
-        self.store.set_labels(REPO, ())            # the release-blocker label does not exist
-        self.run_release()
-        self.assertEqual(self.store.read()['repos'][REPO]['labels'], ['release-blocker'])
-        self.assertEqual(self.coord()['phase'], 'approval', 'the release advances once the label exists')
-        self.run_release()                         # approval step posts the request, as in the approval-path tests
-        self.assertEqual(len(self.mutations_to('issues/2/comments')), 1, 'the approval request is posted once')
-        self.assertIsNone(self.store.tag(REPO, 'v1.3.0'), 'approval, not publication, is the next step')
-
-    def test_transient_label_create_failure_keeps_the_gate_closed_then_releases_on_a_later_cycle(self):
-        self._to_qualify()
-        self.store.set_labels(REPO, ())
-        real = self.store.run_gh
-        def fail_label_create(argv, actor='controller'):
-            if argv[1:3] == ['label', 'create']:
-                raise ctl.ControllerError('Command rc=1: label create: HTTP 503 Service Unavailable')
-            return real(argv, actor=actor)
-        with mock.patch.object(self.store, 'run_gh', side_effect=fail_label_create):
-            # The failure is not swallowed: it reaches the worker loop, which backs off and retries later.
-            with self.assertRaises(ctl.ControllerError):
-                self.run_release()
-        self.assertEqual(self.coord()['phase'], 'qualify', 'a failed label create never reads as no blockers')
-        self.assertEqual(self.mutations_to('issues/2/comments'), [], 'no approval request while the label is unverified')
-        self.assertIsNone(self.store.tag(REPO, 'v1.3.0'))
-        self.assertEqual(self.store.read()['repos'][REPO]['labels'], [], 'the failed create left no label')
-        # The next normal cycle, with GitHub healthy again, creates the label and the release advances.
-        self.run_release()
-        self.assertEqual(self.store.read()['repos'][REPO]['labels'], ['release-blocker'])
-        self.assertEqual(self.coord()['phase'], 'approval')
-        self.run_release()
-        self.assertEqual(len(self.mutations_to('issues/2/comments')), 1)
-
-    def test_existing_blocker_label_is_left_unchanged(self):
-        # The exact label already exists: no create call is made and the release is not affected.
-        self._to_qualify()
-        self.run_release()
-        self.assertEqual(self.label_creates(), [], 'an existing label is never created or edited')
-        self.assertEqual(self.coord()['phase'], 'approval')
-
-    def test_look_alike_blocker_label_fails_closed_and_is_never_created_or_edited(self):
-        # A differently cased label is not the configured label: refuse, and never create or edit one.
-        self._to_qualify()
-        self.store.set_labels(REPO, ('Release-Blocker',))
-        self.run_release()
-        self.assertEqual(self.coord()['phase'], 'qualify', 'no approval request without the exact label')
-        self.assertEqual(self.label_creates(), [])
-        self.assertEqual(self.mutations_to('issues/2/comments'), [])
-        self.assertIsNone(self.store.tag(REPO, 'v1.3.0'))
-
-    def test_open_blocker_issue_holds_the_release_until_it_closes(self):
-        self._to_qualify()
+        # Order matters: applying a label to an Issue re-adds it to the catalog (the fake, like GitHub), so the
+        # Issue is added first and the catalog is emptied after. The label then really does not exist.
         self.store.add_issue(REPO, title='blocker', labels=('release-blocker',), author=OWNER_USER)
+        self.store.set_labels(REPO, ())
         self.run_release()
-        self.assertEqual(self.coord()['phase'], 'qualify')
-        self.assertEqual(self.mutations_to('issues/2/comments'), [])
+        self.assertEqual(self.label_creates(), [], 'the release path never creates the blocker label')
+        self.assertEqual(self.coord()['phase'], 'approval', 'an eligible release advances past the label and the Issue')
+        self.run_release()
+        self.approve(self.coord()['number'], 'v1.3.0', MAIN_A)
+        self.run_release()
+        self.assertEqual(self.coord()['phase'], 'publish')
+        self.run_release()
+        self.assertEqual(self.tag_commit('v1.3.0'), MAIN_A, 'the tag is pushed despite the label and the unadmitted Issue')
 
     def test_existing_tag_at_another_commit_is_refused_not_moved(self):
         # A tag named by the decision already points at a different commit: never overwrite it.
@@ -2181,7 +2141,7 @@ class QualificationRepairScenario(CoordinatorHarness):
         self.assertEqual(self.coord()['phase'], 'qualify')
 
     def test_repair_issue_is_searched_and_created_with_the_configured_blocker_label(self):
-        # With a custom blocker_label the repair Issue must carry that label, so it blocks the release.
+        # With a custom blocker_label the repair Issue must carry that label, so the repair is findable by it.
         # The search for an existing repair Issue must use the same label, not the canonical one.
         self.worker.release_cfg['blocker_label'] = 'ship-blocker'
         self.store.set_labels(REPO, ('release-blocker', 'ship-blocker'))
@@ -2207,9 +2167,8 @@ class QualificationRepairScenario(CoordinatorHarness):
         self.assertNotIn('labels[]=release-blocker', creates[0])
         repair = next(i for i in self.store.read()['repos'][REPO]['issues'].values()
                       if 'autocontroller-release-qualification' in i['body'])
-        self.assertEqual([x['name'] for x in repair['labels']], ['ship-blocker'])
-        self.assertEqual(self.worker.open_blockers()[0]['number'], repair['number'],
-                         'the repair Issue is an open blocker under the configured label')
+        self.assertEqual([x['name'] for x in repair['labels']], ['ship-blocker'],
+                         'the repair Issue carries the configured label, so the repair is findable by that label')
 
     def test_repair_issue_post_response_loss_does_not_duplicate(self):
         # The repair POST commits but its reply is lost. A second, direct repair call must adopt the
@@ -2640,39 +2599,26 @@ class ReleaseVerifyAndBlockerLabelScenario(CoordinatorHarness):
         self.run_release()
         self.assertEqual(self.state(), {}, 'the substituted per-tag asset completes verification')
 
-    def test_custom_blocker_label_is_queried_and_blocks_for_other_repositories(self):
-        self.worker.release_cfg['blocker_label'] = 'ship-blocker'
-        self.store.set_labels(REPO, ('release-blocker', 'ship-blocker'))
-        ignored = self.store.add_issue(REPO, title='Other label', labels=('release-blocker',))
-        blocker = self.store.add_issue(REPO, title='Crash on upgrade', labels=('ship-blocker',))
+    def test_admitted_work_holds_the_tag_push_until_it_finishes(self):
+        # Work admitted during approval and before the tag push holds it through the Kanban check, label or not.
         self.set_baseline()
         self.set_main(MAIN_A)
         self.green_run(MAIN_A)
         self.merged_pr(title='feat: thing', renovate=False)
         self.ai_replies.extend(['FEATURE', 'v1.3.0'])
-        self.run_release()          # decision + version + prepare
-        self.run_release()          # qualify: the configured label blocks
-        number = self.coord()['number']
-        self.assertEqual(self.coord()['phase'], 'qualify')
-        self.assertEqual(self.mutations_to(f'issues/{number}/comments'), [], 'no approval request while blocked')
-        message = self.worker.db.load_notices(self.worker.name)['release-blockers']['message']
-        self.assertIn(f'#{blocker}', message)
-        self.assertNotIn(f'#{ignored}', message, 'the default label is not the configured blocker')
-        self.store.set_issue_state(REPO, blocker, 'closed')
         self.run_release()
-        self.assertEqual(self.coord()['phase'], 'approval', 'closing the configured blocker lets qualification pass')
-        self.run_release()          # approval request posted
-        self.approve(number, 'v1.3.0', MAIN_A)
+        self.run_release()
+        self.run_release()
+        self.approve(self.coord()['number'], 'v1.3.0', MAIN_A)
         self.run_release()
         self.assertEqual(self.coord()['phase'], 'publish')
-        late = self.store.add_issue(REPO, title='Late blocker', labels=('ship-blocker',))
+        admitted = self.store.add_issue(REPO, title='admitted during approval', body='', project=PROJECT,
+                                        status='In Progress')
         self.run_release()
-        self.assertIsNone(self.store.tag(REPO, 'v1.3.0'), 'the configured label also blocks the tag push')
-        self.assertEqual(self.coord()['phase'], 'publish')
-        self.store.set_issue_state(REPO, late, 'closed')
+        self.assertIsNone(self.store.tag(REPO, 'v1.3.0'), 'no tag while the item is admitted')
+        self.store.set_project_status(PROJECT, admitted, 'Done')
         self.run_release()
         self.assertEqual(self.tag_commit('v1.3.0'), MAIN_A)
-        self.assertEqual(self.store.issue(REPO, ignored)['state'], 'open', 'the other label never blocked')
 
     def test_verify_completes_through_one_iteration_while_unrelated_work_is_open(self):
         self._stub_gates()
@@ -2966,6 +2912,30 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
         self.assertEqual(self.coord()['phase'], 'qualify', 'release proceeds as before')
         self.assertEqual(self._repairs(), [], 'a compatible workflow never creates a repair Issue')
         self.assertEqual(self.mutations_to('actions/workflows'), [], 'the workflow is never written')
+
+    def test_repair_issue_creates_the_missing_blocker_label_before_it_carries_it(self):
+        # The release path no longer provisions the label, so the repair Issue that carries it must.
+        self.store.set_labels(REPO, ())
+        self._due_feature()
+        self.store.set_workflow(REPO, 'release.yml', removed=True)
+        self.run_release()
+        self.assertEqual(self.store.read()['repos'][REPO]['labels'], ['release-blocker'], 'the label is created')
+        repairs = self._repairs()
+        self.assertEqual(len(repairs), 1, 'one repair Issue')
+        self.assertEqual([x['name'] for x in repairs[0]['labels']], ['release-blocker'])
+
+    def test_look_alike_blocker_label_stops_the_repair_without_creating_an_issue(self):
+        # A look-alike label fails closed before the POST: no repair Issue, and the look-alike is never edited.
+        self.store.set_labels(REPO, ('Release-Blocker',))
+        self._due_feature()
+        self.store.set_workflow(REPO, 'release.yml', removed=True)
+        # The refusal is a ControllerError that reaches the worker loop, which backs off and retries.
+        with self.assertRaises(ctl.ControllerError):
+            self.run_release()
+        self.assertEqual(self._repairs(), [], 'no repair Issue is created without the exact label')
+        self.assertEqual(self.store.read()['repos'][REPO]['labels'], ['Release-Blocker'], 'the look-alike is untouched')
+        self.assertEqual(self.label_creates(), [], 'the look-alike is never created')
+        self.assertEqual(self.coord().get('number'), None, 'no coordinator Issue is created')
 
     def test_missing_workflow_admits_one_repair_and_never_creates_a_coordinator(self):
         self._due_feature()

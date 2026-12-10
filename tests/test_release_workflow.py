@@ -93,13 +93,19 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertIn('release_artifacts.py build', scripts)
         self.assertIn('[[ "$actual" != "$EXPECTED_SHA256" ]]', scripts)
 
-    def test_publish_job_scopes_are_exactly_contents_write_and_issues_read(self):
-        # N2: the blocker re-check reads Issues, so publish needs issues: read; nothing broader.
+    def test_publish_job_scopes_are_exactly_contents_write(self):
+        # Publish reads no Issues: the Kanban checks happen before the tag, so the job needs contents: write only.
         block = job_block(self.text, 'publish')
         scopes = re.search(r'(?m)^    permissions:\n((?:      \S.*\n)+)', block)
         self.assertIsNotNone(scopes, 'publish job has no permissions block')
-        self.assertEqual(sorted(l.strip() for l in scopes.group(1).splitlines()),
-                         ['contents: write', 'issues: read'])
+        self.assertEqual(sorted(l.strip() for l in scopes.group(1).splitlines()), ['contents: write'])
+
+    def test_no_job_requests_issues_scope_or_reads_issues(self):
+        # The tag workflow never reads Issues: the blocker gate is gone and Project membership is enforced before the tag.
+        self.assertNotIn('issues:', self.text)
+        for job in self.jobs:
+            with self.subTest(job=job):
+                self.assertNotIn('issues/', ' '.join(run_bodies(job_block(self.text, job))))
 
     def test_publish_job_uses_the_python_publish_command_not_raw_api(self):
         scripts = '\n'.join(run_bodies(job_block(self.text, 'publish')))

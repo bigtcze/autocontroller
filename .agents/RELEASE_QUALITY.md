@@ -33,7 +33,9 @@ This file is the release contract. The implemented flow is described in
   on `main`, and must have:
   - a green `required` push run on that commit;
   - reproducible release artifacts with a verified `SHA256SUMS` manifest;
-  - no open `release-blocker` Issues, with a missing label treated as a blocker;
+  - no admitted non-terminal Project work before the tag is pushed (the controller's
+    existing open-work hold, which also covers open Renovate PRs and live retries;
+    Issue labels do not gate release);
   - no partial release, such as source code without verified artifacts.
 - A feature release additionally needs a successful product-qualification run on
   the exact candidate. By default, in AutoController's own repository, that is
@@ -56,35 +58,35 @@ This file is the release contract. The implemented flow is described in
   - `qualify` re-runs the regression matrix (`regression.yml`, `full: true`).
   - `candidate` checks the tag is on `main`, then `release_artifacts.py qualify`
     requires a completed, successful `required.yml` push run on the exact tag
-    commit, no open `release-blocker` Issues and, for feature releases, a
-    successful `vm-lifecycle.yml` run on that commit with all four `vm (<distro>)`
-    jobs.
+    commit and, for feature releases, a successful `vm-lifecycle.yml` run on that
+    commit with all four `vm (<distro>)` jobs. It reads no Issues.
   - `artifacts` builds `autocontroller-<tag>.tar.gz` and `SHA256SUMS` in
     `debian:12`, `debian:13`, `ubuntu:24.04` and `ubuntu:26.04` containers, all
     digest-pinned. The four builds must be byte-identical.
   - `publish` rebuilds on the runner, must match the artifact digest, creates a
     draft with the annotated-tag notes and both assets, checks each asset's
-    GitHub digest against the local SHA256 values, re-checks blockers and only
-    then publishes by release ID. It refuses to replace an existing published
-    release. A blocker opened after qualification keeps the draft unpublished and
-    deletes it.
+    GitHub digest against the local SHA256 values and only then publishes by
+    release ID. It refuses to replace an existing published release. Once the tag
+    is pushed the workflow enforces technical checks only: an Issue opened or
+    admitted after the tag does not abort it.
   - The publish logic lives in `release_artifacts.py publish`. The workflow calls
     it with `--notes-file` (from the tag message). A lightweight tag, or a message
     with no meaningful content, fails the publish job before any GitHub call:
     there is no GitHub-generated or placeholder fallback.
-- Controller: blocks tag creation while `release-blocker` Issues are open (label
-  from `release.blocker_label`). AutoController's own release must use the
-  canonical `release-blocker` label.
-- Controller coordination: while engineering work is open, the coordinator holds
-  every phase except verify. Once the tag is pushed, verify runs without waiting
-  for that work and makes no AI call.
-- Label existence, for all three gates (controller pre-tag,
-  `release_artifacts.py qualify`, and the `publish` recheck): GitHub lists no
-  Issues for a missing label, so a missing blocker label or an unreadable label
-  listing blocks the release. The controller creates the configured
-  `release.blocker_label`, when absent, before the controller pre-tag check;
-  onboarding creates it through the same shared provisioning. An existing label
-  is never changed, and a differently cased look-alike is never created.
+- Controller: membership in the configured GitHub Project is the release
+  authorization boundary. Admitted non-terminal Project work holds the release
+  before the tag is pushed, through the existing Kanban checks (`open_work`,
+  checked again immediately before the tag). An Issue that is not admitted has no
+  effect on release, whatever its labels.
+- Controller coordination: while admitted engineering work is open, the
+  coordinator holds every phase except verify. Once the tag is pushed, verify runs
+  without waiting for that work and makes no AI call.
+- `release-blocker` label (`release.blocker_label`): informational. The controller
+  uses it for the repair Issues it opens (qualification and native-workflow
+  repairs). A repair path creates the configured label when it is absent, through
+  the shared provisioning that onboarding also uses. An existing label is never
+  changed, and a differently cased look-alike is never created; the repair then
+  fails closed. The release gates never read it.
 - Installed-controller lifecycle (`onboarding.py update|rollback|remove|uninstall`):
   - Run lifecycle commands from a normal terminal. They are refused when
     `OPENCODE_SESSION_ID` or any `AUTONOMY_*` marker is set. This is a logical

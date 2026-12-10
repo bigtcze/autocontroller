@@ -67,7 +67,7 @@ These live under `projects[].release`.
 | `maintenance_days` | `14` | Days since the baseline release after which a maintenance release may be due (1–1000). Onboarding writes `14`. |
 | `maintenance_min_renovate_prs` | `3` | Unreleased verified Renovate PRs needed for a maintenance release (1–1000). Onboarding writes `3`. |
 | `required_assets` | `[]` | Asset names the published release must contain. `{tag}` is replaced by the tag. Onboarding writes an empty list. |
-| `blocker_label` | `release-blocker` | Label whose open Issues block a release. Must be `release-blocker` for AutoController's own repository. |
+| `blocker_label` | `release-blocker` | Label the controller puts on the repair Issues it opens, and creates when absent. It does not gate release: admitted Project work does. Must be `release-blocker` for AutoController's own repository. |
 | `qualification_workflow` | unset | Workflow file whose successful run on the exact candidate qualifies a feature release. Unset in AutoController's own repository means `vm-lifecycle.yml`. Elsewhere, unset means no product qualification. |
 | `qualification_jobs` | unset | Non-empty list of job names that must all succeed in that run. Used with `qualification_workflow`. |
 

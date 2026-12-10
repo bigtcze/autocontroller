@@ -1025,7 +1025,6 @@ class ReleaseReadThrottleTests(unittest.TestCase):
         throttle = ctl.GitHubRateLimited("graphql", time.time() + 600, "primary")
         with mock.patch.object(worker, "base_head", return_value="a" * 40), \
              mock.patch.object(worker, "main_ci_state_or_wait", return_value="passed"), \
-             mock.patch.object(worker, "open_blockers", return_value=[]), \
              mock.patch.object(worker, "qualification_config", return_value=("required.yml", ("check",))), \
              mock.patch.object(worker, "save_release_state", side_effect=lambda s: saved.append(dict(s))), \
              mock.patch.object(ctl.releases, "qualification_run", side_effect=throttle):

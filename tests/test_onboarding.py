@@ -150,7 +150,7 @@ class ReleaseBlockerLabelTests(unittest.TestCase):
             o.ensure_release_blocker_label('org/demo')
         pages.assert_called_once_with('repos/org/demo/labels?per_page=100')
         run.assert_called_once_with(['gh','label','create','release-blocker','--repo','org/demo',
-                                     '--color','B60205','--description','Blocks stable release qualification'])
+                                     '--color','B60205','--description','AutoController release repair Issue'])
 
     def test_case_variant_label_is_refused_not_created_or_edited(self):
         with patch.object(o.c,'gh_api_pages',return_value=[{'name':'Release-Blocker'}]),patch.object(o.c,'command') as run:
