@@ -65,6 +65,50 @@ class FollowUpProjectIdentity(unittest.TestCase):
             mod.work_prompt('org/project', 'issue', 42, ISSUE_URL, project_number=7)
 
 
+class ReviewWorkflowContract(unittest.TestCase):
+    """Prompt-contract boundary tests: they prove the instruction text the controller sends, not that a model follows it.
+
+    Code-enforced guarantees (exact-tree outcome, freshness, CI and merge gates) are covered in test_review_evidence_gate.
+    """
+
+    def prompt(self, kind='issue', **kwargs):
+        return ' '.join(mod.work_prompt('org/project', kind, 42, 'url', **PROJECT, **kwargs).split())
+
+    def test_first_oracle_review_is_ordered_after_complete_local_verification(self):
+        p = self.prompt()
+        self.assertNotIn('Full required local verification after review fixes', p)
+        self.assertLess(p.index('passed on the clean candidate'), p.index('Oracle handoff:'))
+        self.assertLess(p.index('BEFORE the first final oracle review'), p.index('passed on the clean candidate'))
+
+    def test_oracle_brief_carries_the_review_principles(self):
+        p = self.prompt()
+        for phrase in ('review by actual impact', 'reuse valid evidence', 'group related reads',
+                       'finish with the outcome', 'never approve with material uncertainty'):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, p.lower())
+
+    def test_correction_loop_requires_a_new_oracle_with_prior_reference_and_correction_diff(self):
+        p = self.prompt()
+        self.assertIn('NEW oracle session for the new tree', p)
+        self.assertIn('previous oracle session reference', p)
+        self.assertIn('git diff <reviewed head>..HEAD', p)
+        self.assertLess(p.index('fixer'), p.index('NEW oracle session'))
+
+    def test_transient_ci_rerun_keeps_the_approve_of_the_unchanged_tree(self):
+        p = self.prompt()
+        self.assertIn('transient external failure', p)
+        self.assertIn('re-run failed jobs', p)
+        self.assertIn('existing approve of that exact tree stays valid', p)
+
+    def test_renovate_block_is_only_in_renovate_prompts(self):
+        renovate = self.prompt(kind='renovate')
+        self.assertIn('focused review of the delta', renovate)
+        self.assertIn('no automatic approval', renovate)
+        self.assertIn('ORACLE_REVIEW_OUTCOME: approve tree=<T>', renovate)
+        self.assertIn('git rev-parse HEAD^{tree}', renovate)
+        self.assertNotIn('focused review of the delta', self.prompt(kind='issue'))
+
+
 class OmoRoleRouting(unittest.TestCase):
     def test_orchestrator_delegates_implementation_to_fixer(self):
         p=mod.work_prompt('org/project','issue',42,ISSUE_URL,**PROJECT)

@@ -119,6 +119,20 @@ class Gates(unittest.TestCase):
         self.assertIn('head changed',cp['review_feedback'])
         self.assertFalse(self.merge_calls)
 
+    def test_head_change_after_stored_approve_feedback_names_the_prior_review(self):
+        # The stored approve (for the old head) is only referenced in feedback: the gate still pops it.
+        ev={'sha':'d'*40,'tree':'t'*40,'session':'ses_prior','root':'ses_root','outcome':'approve'}
+        self.stage('merge',ready_sha='d'*40,review_evidence=ev);self.patches()
+        self.w._cycle('issue',11,URL,None)
+        cp=cdb.read_checkpoint(self.w)
+        self.assertEqual(cp['phase'],'code')
+        self.assertNotIn('review_evidence',cp)
+        self.assertNotIn('ready_sha',cp)
+        self.assertIn('ses_prior',cp['review_feedback'])
+        self.assertIn('dddddddddddd',cp['review_feedback'])
+        self.assertIn('git diff dddddddddddd..HEAD',cp['review_feedback'])
+        self.assertFalse(self.merge_calls)
+
     def test_ci_rechecked_before_merge_pending(self):
         self.stage('merge',ready_sha=SHA);self.patches(ci='pending')
         self.w._cycle('issue',11,URL,None)

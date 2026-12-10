@@ -969,8 +969,17 @@ def work_prompt(repo: str, kind: str, number: int, url: str, feedback: str = "",
                 "links the PR to the Issue.")
     else:
         link = "Use the existing Renovate PR; never create a duplicate dependency PR."
+    renovate_guidance = (
+        "- Renovate PR (no feature implementation): do not manufacture fixer edits or slices if no implementation is needed. "
+        "Still complete the required local verification and the same fresh native `oracle` review of the exact final tree. "
+        "Give oracle the actual dependency/version delta, the expected manifest and lockfile changes, relevant upstream release notes or advisories, "
+        "compatibility and usage evidence, and the exact-candidate test/CI evidence. Routine, well-understood bumps may get a focused review of the delta "
+        "(compatibility, security/supply-chain, transitive changes, relevant usage). Behavior-changing, security-sensitive, build/toolchain, workflow/config, "
+        "transitive or otherwise uncertain updates need deeper review. Oracle decides the scope and must widen it when warranted. "
+        "Renovate metadata, labels, SemVer or green CI alone never establish low risk; there is no automatic approval.\n"
+    ) if kind == "renovate" else ""
     findings_guidance = (
-        "Prior CI/review findings for this task: resolve each via `fixer`; `oracle` re-reviews the corrections. Never ignore them or claim checks that did not run. Findings:\n"
+        "Prior CI/review findings for this task: resolve all legitimate blocking findings via `fixer`, check the corrections with a fresh verifier, then a NEW `oracle` review of the new tree with the prior review reference and correction diff. Reuse valid evidence; never ignore findings or claim checks that did not run. Findings:\n"
         + feedback[:6000]
     ) if feedback else ""
     return f"""You are Mr. Orchestrator, the OMO Slim `orchestrator` for one assigned task in {repo}.
@@ -986,7 +995,7 @@ Roles:
 - Fixer brief: the smallest maintainable solution that fully satisfies the authorized requirements; reuse existing code, interfaces and standard tools. No speculative abstractions, unnecessary infrastructure or duplication; follow the testing rule below.
 - Native OMO Slim `oracle` (OMO-configured; never select a model): INDEPENDENT code review of the real PR diff before you return. Assess acceptance criteria, applicable AGENTS.md/.agents contracts, security, CI claims, unnecessary complexity, duplication, and the sufficiency and relevance of test coverage (not new-test count). Concrete avoidable overengineering (production or test code: unnecessary test abstractions/fixtures, duplicated or low-value tests) introduced by the PR is a blocking finding even if tests and CI pass. Preserve meaningful behavioral/security coverage; distinguish inherited debt from new defects; do not demand unrelated refactoring.
 - Blocking findings: fixer fixes, oracle re-reviews, in this same workflow.
-
+{renovate_guidance}
 Rules:
 - Work only in this existing checkout. Do not clone, create git worktrees, or modify any other project. No controller/runtime edits.
 - Testing (all roles): tests are risk-proportionate. Inspect existing coverage first and reuse or extend it; add tests only for a concrete coverage gap or correctness risk. Bug fixes need meaningful regression evidence (prefer a test that fails before the fix; a suitable existing test may serve). Remove, consolidate or replace redundant, obsolete, brittle or low-value tests within task scope without owner approval, preserving meaningful behavioral/security coverage; never delete or weaken tests to get green CI; explain material coverage changes in the PR. This supersedes a contract rule that only requires owner authorization to remove or consolidate redundant/brittle tests; stronger product-specific test requirements still apply.
@@ -1003,10 +1012,12 @@ Rules:
 - Fresh session per new slice/role; reuse only for same-slice corrections or re-verification.
 - Orchestrator owns AC coverage, decisions, delegation.
 - No fixer-to-fixer delegation.
-- All AC covered → independent oracle review → fix/re-review; reuse the #48/#53 review outcome gate.
-- Full required local verification after review fixes.
-- Expensive checks earlier only if justified.
-- Verification failure → root-cause fix → targeted checks → re-review as needed → full verification.
+- Initial flow: implement (simple = single batch; complex = adaptive slices with independent slice verification). BEFORE the first final oracle review: all AC implemented, applicable slice verification done, whole-ticket coverage checked by you including cross-slice integration (green tests or all slices done are not sufficient alone), and the repository's complete required local verification (AGENTS.md) passed on the clean candidate, committed and pushed to the draft PR. Test or completeness failures go through fixer (and verifier) first, not oracle.
+- Oracle handoff: give oracle concise facts and references, not transcripts: original task/AC and applicable contracts, PR, base/head SHA and tree, diff reference, material decisions, AC coverage, verifier findings and resolutions, actual test commands and outcomes for that candidate, checks not run and limitations; distinguish observed results from claims. No mandatory schema. The handoff is a starting point, never a substitute for oracle's independent judgment; you may point out risks but cannot waive checks or restrict oracle's investigation.
+- Oracle brief must carry these review principles, plus the existing criteria (AC, contracts, security, CI claims, complexity, duplication, test sufficiency, overengineering blocking): (a) review by actual impact: the whole proposed change plus the code, callers, dependencies, shared state, tests and contracts it can affect; widen whenever a concrete relationship, unresolved material risk, missing evidence or uncertainty exists; do not re-audit unrelated unchanged subsystems; pre-existing defects block only when they affect this change's correctness, acceptance, safety or mandatory gates, others are reported separately through the follow-up path and are not merge prerequisites; (b) reuse valid evidence (verifier findings, actual test results, prior oracle review) instead of repeating successful tests, searches or analysis without a concrete reason (suspect evidence, changed inputs, coverage gap, plausible defect); oracle may always reproduce anything material; (c) group related reads and searches rather than one expensive turn per trivial lookup; (d) finish with the outcome once AC, actual impact, review criteria and material risks are assessed with sufficient evidence; do not keep hunting for unrelated defects or demand tests just to raise counts; never approve with material uncertainty: return actionable blocking findings with evidence and affected AC/scope.
+- Correction loop: send ALL legitimate blocking findings together to fixer (fix root causes, keep unaffected completed work), with targeted tests for the corrections and affected integrations. A separate fresh read-only verifier checks the correction against the findings, the affected AC and the test evidence, not fixer claims. Commit and push, then start a NEW oracle session for the new tree, giving it the previous oracle session reference, the previously reviewed head/tree, the findings and their resolution evidence, the correction diff (`git diff <reviewed head>..HEAD`), the full PR diff and any intervening changes. Re-review incrementally only where the prior review was complete and relevant; broaden to partial or full review when prior evidence is incomplete or unavailable, the change is substantial or cross-cutting, base or requirements changed materially, or impact is uncertain. A negative result is never an approval; a consultation or interrupted or partial review is not a completed review. Do not re-request review of unchanged evidence hoping for another verdict. Description-only findings: fix the description and get a fresh oracle review of the same tree, with no artificial commit.
+- After approve: complete required local verification must be valid for the exact final tree. Do not rerun an already-valid run on an unchanged candidate; run it if the candidate changed. If it fails, repair it; any code change requires a fresh oracle review of the new tree (incremental or full as appropriate). For a transient external failure (CI infrastructure, API) with an unchanged tree and valid evidence, retry the failed operation (e.g. re-run failed jobs); an existing approve of that exact tree stays valid, so no new paid review. Never skip or weaken mandatory tests. Mark ready only after the approve for the final tree and valid full local verification.
+- Consulting oracle on hard decisions is allowed but is not the qualifying final review.
 - Push reviewable PR; preserve repo test contracts and required CI gates.
 - AC = acceptance criteria. Implementer brief: scope, AC, constraints, relevant dependencies. Verifier brief: original scope/AC + actual diff reference; verifier checks code/test evidence, not implementer claims; no edits, unrelated refactoring, delegation or new slices. Implementer owns fixes. Avoid micro-slicing; simple work stays single-batch with optional verifier and the final oracle review. Fresh session = new subagent call without a session ID; resume = pass that child's session ID. Unresolvable repeated gap: keep PR draft; resolve actionable gaps autonomously; no unchanged paid retries, no human decision, no false pass.
 - Evidence: never claim a test, Docker image, E2E suite or gate was run or exists unless it actually did.
@@ -2011,7 +2022,7 @@ class ProjectWorker:
         old_feedback=str(cp.get("review_feedback") or "").strip()
         note=("Migrated from the former standalone review stage. Reconcile the "
               "current PR and any previous reviewer findings in its history/"
-              "session logs. Perform a fresh independent OMO `oracle` review "
+              "session logs. Complete required local verification, then perform a fresh independent OMO `oracle` review "
               "inside the main orchestrator workflow, resolving real blockers "
               "through `fixer` before returning.")
         cp["review_feedback"]=(old_feedback+"\n"+note).strip()[-6000:]
@@ -3738,13 +3749,25 @@ class ProjectWorker:
                     f"{kind} #{number} delivered: PR merged with required CI green on resulting main",
                     warning=False)
 
+    @staticmethod
+    def prior_review_note(checkpoint: dict) -> str:
+        """Reference to the stored approve (read before its evidence is popped) for incremental re-review."""
+        ev = checkpoint.get("review_evidence") or {}
+        if ev.get("outcome") == "approve" and re.fullmatch(r"[a-fA-F0-9]{40}", str(ev.get("sha") or "")):
+            return (f"The previous independent oracle review approved reviewed head {ev['sha'][:12]} "
+                    f"(tree {str(ev.get('tree') or '')[:12]}, session {ev.get('session')}). A NEW `oracle` review may be "
+                    f"incremental over `git diff {ev['sha'][:12]}..HEAD` only where that review was complete and relevant; "
+                    "otherwise review the full PR diff.")
+        return "No prior approve is recorded for this PR, so a full review is needed."
+
     def route_new_head(self, checkpoint: dict):
         # A new commit invalidates the orchestrator-led review and old CI
         # verification; ask the orchestrator to review it again.
+        note = self.prior_review_note(checkpoint)
         checkpoint.update(phase="code",review_feedback=(
             "PR head changed after the last agent-led review and CI. "
-            "Reconcile the new diff, obtain an independent OMO `oracle` "
-            "review and return only after fixing blockers."))
+            f"{note} Reconcile the new diff, obtain a NEW independent OMO `oracle` "
+            "review of the new tree and return only after fixing blockers."))
         checkpoint.pop("ready_sha",None)
         checkpoint.pop("review_evidence",None)
         self.save_checkpoint(checkpoint)
@@ -3765,6 +3788,7 @@ class ProjectWorker:
         base=self.base_branch
         reason=("behind the base branch (strict branch protection)" if state=="behind"
                 else "in a merge conflict with the base branch")
+        note=self.prior_review_note(checkpoint)
         checkpoint.update(phase="code",review_feedback=(
             f"PR #{number} is {reason}; GitHub refuses to merge head {head[:12]} "
             f"into {base}. Reconcile the EXISTING PR branch with current origin/{base} "
@@ -3772,7 +3796,7 @@ class ProjectWorker:
             f"origin/{base} into the PR branch (or `gh pr update-branch` when it is only "
             "behind and clean), resolve conflicts preserving legitimate work, run the tests "
             "and push normally. Never force-push, admin-merge, disable protection or create a "
-            "duplicate PR. The new head needs a fresh independent OMO `oracle` review. If a "
+            f"duplicate PR. {note} The new head needs a NEW independent OMO `oracle` review. If a "
             "conflict cannot be resolved safely, keep or mark the PR draft and report the "
             "conflicting files as an explicit blocker."))
         checkpoint.pop("ready_sha",None)
@@ -3934,7 +3958,8 @@ class ProjectWorker:
             "resumed session that also saw an earlier tree does not count. The oracle must end its final message with "
             f"`ORACLE_REVIEW_OUTCOME: approve tree=<T>` or `ORACLE_REVIEW_OUTCOME: changes tree=<T>` (T = the head tree); "
             "do not write that line yourself. Route findings to `fixer`. "
-            "Findings already handled on an unchanged tree do not need a new review.")
+            "A completed review of this exact tree that already approved needs no extra review; if the tree changed, "
+            "a NEW review is needed with the prior review reference and correction diff.")
         checkpoint.update(phase="code", review_missing_head=head, review_feedback=feedback)
         checkpoint.pop("ready_sha", None)
         checkpoint.pop("review_evidence", None)
@@ -4021,11 +4046,13 @@ class ProjectWorker:
             checkpoint["review_negative_body"] = body_hash
         checkpoint["review_negative_seen_body"] = body_hash
         feedback = (
-            f"The latest independent oracle review of tree {tree[:12]} (session {session}) requested changes. "
-            "Route the findings to `fixer`. After a code fix, run a NEW `oracle` session on the new head. "
-            "If the findings concerned only the PR description, correct the description and run a NEW oracle review "
-            "of the same tree, with no artificial commit. Do not request another review of an unchanged tree whose "
-            "findings were not addressed.")
+            f"The latest independent oracle review of head {head[:12]} (tree {tree[:12]}, session {session}) requested changes. "
+            "Route the findings to `fixer`: address all legitimate blocking findings together, then a fresh verifier checks the corrections. "
+            "After a code fix, run a NEW `oracle` session on the new head, giving it session "
+            f"{session}, reviewed head {head[:12]}, the findings' resolution evidence and the correction diff "
+            f"(`git diff {head[:12]}..HEAD`). If the findings concerned only the PR description, correct the description "
+            "and run a NEW oracle review of the same tree, with no artificial commit. Do not request another review of an "
+            "unchanged tree whose findings were not addressed.")
         if described_changed:
             feedback = (
                 f"The PR description changed after the oracle review of tree {tree[:12]} (session {session}) requested "
@@ -4252,8 +4279,8 @@ class ProjectWorker:
             if pr.get("draft"):
                 clear_agent_completion(checkpoint)
                 checkpoint["review_feedback"]=(
-                    "The PR remains draft: continue the same task. Finish implementation and independent "
-                    "OMO `oracle` review before marking it ready for merge. If an approach failed or an "
+                    "The PR remains draft: continue the same task. Finish implementation and complete required local "
+                    "verification, then independent OMO `oracle` review before marking it ready for merge. If an approach failed or an "
                     "obstacle was reported, investigate an alternative authorized approach.")
                 self.save_checkpoint(checkpoint)
                 self.retry(key,"PR is draft / review not complete",min_seconds=600)
@@ -4283,7 +4310,7 @@ class ProjectWorker:
         if phase == "ci":
             if pr.get("draft"):
                 checkpoint.update(phase="code",review_feedback=(
-                    "PR is draft. Finish blockers and native OMO `oracle` "
+                    "PR is draft. Finish blockers, complete required local verification and then the native OMO `oracle` "
                     "review before marking it ready for merge."))
                 self.save_checkpoint(checkpoint)
                 self.retry(key,"PR is draft / review not complete",min_seconds=600)
@@ -4325,9 +4352,11 @@ class ProjectWorker:
                 return
             if ci == "failed":
                 checkpoint.update(phase="code",review_feedback=(
-                    "Required PR CI failed or the required check never appeared. Diagnose the actual checks and workflow triggers; delegate "
-                    "corrections to fixer and independent review to oracle. "
-                    "Do not weaken or fake any required tests."))
+                    "Required PR CI failed or the required check never appeared. Diagnose the actual checks and workflow triggers. "
+                    "If the failure is transient or external and the tree is unchanged, re-run the failed jobs; the existing approve "
+                    "of this exact tree stays valid and no new oracle review is needed. If a code change is needed: fixer fixes, "
+                    "targeted tests, a fresh verifier, complete local verification, then a NEW oracle review of the new tree with the "
+                    "prior review reference and correction diff. Do not weaken or fake any required tests."))
                 self.save_checkpoint(checkpoint)
                 self.retry(key,"Required PR CI failed",min_seconds=600)
                 return
@@ -4385,8 +4414,11 @@ class ProjectWorker:
                 return
             if ci == "failed":
                 checkpoint.update(phase="code",review_feedback=(
-                    "Required PR CI failed after initial verification. Fix with "
-                    "`fixer` and get an independent `oracle` review."))
+                    "Required PR CI failed after initial verification. Diagnose the actual checks. If the failure is transient "
+                    "or external and the tree is unchanged, re-run the failed jobs; the existing approve of this exact tree stays "
+                    "valid and no new oracle review is needed. If a code change is needed: fixer fixes, targeted tests, a fresh "
+                    "verifier, complete local verification, then a NEW `oracle` review of the new tree with the prior review "
+                    "reference and correction diff."))
                 checkpoint.pop("ready_sha",None)
                 self.save_checkpoint(checkpoint)
                 self.retry(key,"Required PR CI failed",min_seconds=600)
