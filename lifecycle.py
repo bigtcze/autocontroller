@@ -1006,9 +1006,10 @@ def _transition(target: Path, action: str, source_tree: Path, source_program: di
         # The drain can take minutes: a controller.db or a JSON-only/schema change that appeared meanwhile must
         # refuse now, after the stop, with the service restored as it was. Our own record is not a refusal here.
         ensure_database_compatible(target, source_tree, action)
-    except Exception:
-        if active:
-            start_service()
+    except Exception as exc:
+        if active and not start_service():
+            _remove(record)
+            raise LifecycleError(f'{exc}; service did not restart; run `autocontroller start`') from exc
         _remove(record)
         raise
     try:

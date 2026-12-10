@@ -1981,6 +1981,7 @@ def sync_projects(tx: "Tx", config: dict) -> int:
 
 
 PROJECT_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")  # same rule as validate_config in v1.0.0
+REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")  # same rule as validate_config (OWNER/REPOSITORY)
 
 
 CONFIG_FILE = "config.json"
@@ -2026,7 +2027,15 @@ def _config_projects(config: dict) -> tuple[dict, list[str]]:
             if missing:
                 notes.append(f"config.json projects[{index}]: disabled and lacks {', '.join(missing)}; not registered")
                 continue
-            name, repo = str(entry["name"]), str(entry["repo"])
+            if not isinstance(entry["name"], str) or not PROJECT_NAME_RE.fullmatch(entry["name"]):
+                notes.append(f"config.json projects[{index}]: disabled and its name is not a valid project name; "
+                             "not registered")
+                continue
+            if not isinstance(entry["repo"], str) or not REPO_RE.fullmatch(entry["repo"]):
+                notes.append(f"config.json projects[{index}] ({entry['name']}): disabled and its repo is not "
+                             "OWNER/REPOSITORY; not registered")
+                continue
+            name, repo = entry["name"], entry["repo"]
             try:
                 checkout = str(Path(str(entry["directory"])).expanduser().resolve())
             except (OSError, RuntimeError, ValueError):
@@ -2064,8 +2073,11 @@ def import_projects(state_dir: Path, config: dict, tx: "Tx") -> dict:
     root = state_dir / "projects"
     names = sorted(p.name for p in root.iterdir() if p.is_dir() and not p.is_symlink()) if root.is_dir() else []
     for name, (entry, checkout) in registered.items():
-        tx.upsert_project({"name": name, "repo": str(entry["repo"]), "checkout": checkout,
-                           "board_owner": entry.get("project_owner"), "board_number": entry.get("project_number")})
+        try:
+            tx.upsert_project({"name": name, "repo": str(entry["repo"]), "checkout": checkout,
+                               "board_owner": entry.get("project_owner"), "board_number": entry.get("project_number")})
+        except sqlite3.IntegrityError as exc:  # backstop: a schema CHECK or UNIQUE the validation above did not cover
+            raise ImportRefused(CONFIG_FILE, f"project {name!r} cannot be registered: {exc}") from exc
         summary["projects"] += 1
     for name in names:
         pdir = root / name

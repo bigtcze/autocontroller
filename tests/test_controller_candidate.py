@@ -329,6 +329,46 @@ class CandidateTest(unittest.TestCase):
         self.assertEqual(self.workers_built, [], "no worker is built in candidate mode")
         self.assertEqual(digest(db), digest_before, "the existing controller.db is unchanged")
 
+    def test_startup_lock_lost_after_the_decision_stays_a_candidate_like_the_normal_gate(self):
+        """Reviewer note 2: startup decides active (lock free), then an operation takes lifecycle.lock before
+        activation. ActivationBusy must give the normal candidate behaviour, not a crash or a half-active start."""
+        import fcntl
+        self.incoming.rmdir()  # startup decides active: no pending marker
+        lock_fd = {}
+        real_become = ctl.become_active
+
+        def lose_the_race(*args, **kwargs):
+            # The lock is taken after the startup probe and before activation, so activation sees it held.
+            fd = os.open(self.state.parent / storage.LIFECYCLE_LOCK_NAME, os.O_RDONLY | os.O_CREAT, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            lock_fd["fd"] = fd
+            self.addCleanup(os.close, fd)
+            return real_become(*args, **kwargs)
+        with mock.patch.object(ctl, "become_active", side_effect=lose_the_race):
+            self.assertEqual(self.run_main(), 0)
+        self.assertEqual(self.workers_built, [], "no workers when startup loses the lock race")
+        observed = readiness.MainReadinessTest.Harness.observed
+        self.assertTrue(observed and observed[0] is not None, "candidate publishes ready.json")
+        self.assertEqual(self.db_artifacts(), [], "no controller.db, tmp or sidecars are written")
+        self.assertTrue(self.legacy_unchanged(), "legacy files are byte-identical")
+        fcntl.flock(lock_fd["fd"], fcntl.LOCK_UN)
+
+    def test_startup_busy_lock_with_a_storage_failure_exits_2_like_the_candidate_gate(self):
+        import fcntl
+        self.incoming.rmdir()
+        real_become = ctl.become_active
+
+        def lose_the_race(*args, **kwargs):
+            fd = os.open(self.state.parent / storage.LIFECYCLE_LOCK_NAME, os.O_RDONLY | os.O_CREAT, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            self.addCleanup(os.close, fd)
+            return real_become(*args, **kwargs)
+        with mock.patch.object(ctl, "become_active", side_effect=lose_the_race), \
+             mock.patch.object(ctl, "check_storage_readiness", side_effect=storage.StorageError("bad storage")):
+            self.assertEqual(self.run_main(), 2)
+        self.assertEqual(self.workers_built, [])
+        self.assertFalse(self.marker.exists(), "no readiness published when the storage gate fails")
+
     def test_candidate_with_live_drain_request_publishes_drain_ready(self):
         self.hold_lifecycle_lock()
         with mock.patch.object(ctl, "INSTALL_ROOT_LOCK", self.state.parent / storage.LIFECYCLE_LOCK_NAME):

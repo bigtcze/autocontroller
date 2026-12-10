@@ -105,6 +105,21 @@ class TransitionGateTest(Base):
         self.assertFalse(self.record_path().exists(), 'the record must be removed on refusal')
         self.assertEqual(self.world.tag(), 'v1.0.0', 'the refused update leaves the installed release unchanged')
 
+    def test_post_drain_refusal_reports_a_failed_restart(self):
+        self.world.on_sleep = lambda seconds: self.create_db(version=1) if not self.db.exists() else None
+        self.publish_next(drop_storage=True)
+        self.service.fail_start_for.add('v1.0.0')  # the restart after the refusal does not come back
+        try:
+            with self.assertRaisesRegex(lc.LifecycleError,
+                                        r'service did not restart; run `autocontroller start`') as ctx:
+                self.update()
+        finally:
+            self.world.on_sleep = None
+            self.service.fail_start_for.discard('v1.0.0')
+        self.assertIn('update to a JSON-only release is unsupported', str(ctx.exception))
+        self.assertFalse(self.service.active)
+        self.assertFalse(self.record_path().exists(), 'the record is removed even when the restart fails')
+
     def test_schema_refusal_for_rollback_happens_before_stop(self):
         self.update()
         self.create_db(version=1)

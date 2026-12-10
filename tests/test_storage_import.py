@@ -264,6 +264,26 @@ class DisabledConfigEntryImportTests(unittest.TestCase):
         self.assertEqual(self.row("a")["repo"], REPO)
         self.assertTrue(any("name already registered" in n for n in summary["notes"]))
 
+    def test_disabled_entries_with_invalid_name_or_repo_import_cleanly_for_dry_run_and_activate(self):
+        """Reviewer re-review: a repo without a slash, a non-string repo and an over-long name are noted and skipped."""
+        bad = [{"name": "noslash", "repo": "legacy", "directory": "/home/example/noslash", "enabled": False},
+               {"name": "dictrepo", "repo": {"a": 1}, "directory": "/home/example/dictrepo", "enabled": False},
+               {"name": "x" * 80, "repo": "example-owner/long", "directory": "/home/example/long", "enabled": False}]
+        config = {"projects": [self.active, *bad]}
+        dry = storage.dry_run_import(self.state, config)
+        self.assertEqual(dry["projects"], 1)
+        self.assertEqual(sum("not registered" in n for n in dry["notes"]), 3)
+        root = self.state.parent / "activate"
+        root.mkdir()
+        (root / "state" / "projects" / "a").mkdir(parents=True)
+        (root / "state" / "projects" / "noslash").mkdir(parents=True)
+        result = storage.activate(root / "state", config, install_root=root)
+        self.assertEqual(result["projects"], 1)
+        self.assertEqual(sum("not registered" in n for n in result["notes"]), 3)
+        store = storage.Store(root / "state" / storage.DB_NAME, readonly=True)
+        self.addCleanup(store.close)
+        self.assertEqual([p["name"] for p in store.load_projects() if p["removed_at"] is None], ["a"])
+
     def test_enabled_entry_without_directory_refuses_with_import_refused(self):
         with self.assertRaises(storage.ImportRefused) as ctx:
             self.run_import([{"name": "b", "repo": "example-owner/b", "enabled": True}])

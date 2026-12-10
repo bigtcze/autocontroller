@@ -4909,8 +4909,15 @@ def main():
                 github_store,quota,probe_adapter=become_active(state_dir,config,stop,quota_lock,workers,admission)
             except ActivationBusy:
                 # Startup lost the race to an operation: stay a candidate and let the loop activate later.
+                # The same candidate gate as startup (above): its storage check, exit 2 on failure, then the GitHub budget.
                 LOG.info("startup activation waits: lifecycle.lock is held; staying a candidate")
-                check_storage_readiness(state_dir,config)  # candidate mode's own check, before any readiness
+                try:
+                    check_storage_readiness(state_dir,config)
+                except storage.StorageError as exc:
+                    LOG.critical("candidate storage check failed; no readiness published: %s",exc)
+                    lockfile.close()
+                    return 2
+                github_api.API.configure(None,stop=stop,admission=admission)  # GitHub budget in memory only
                 candidate=True
         runtime.metric(False)
         runtime.startup()
