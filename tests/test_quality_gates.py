@@ -209,18 +209,38 @@ class Gates(unittest.TestCase):
         first=self.w.retry_map()['issue:11']
         self.assertFalse(bool(cdb.read_checkpoint(self.w)))
         self.assertEqual(len(self.agent_calls),1)
-        # Due again: the subject is re-admitted, and the same head is still pending.
+        # Due again through the real Issue re-entry: OMO selects #11 again (selection is paid and counted apart).
         with self.w.db.write() as tx:
             tx.set_retry('demo','issue',11,failures=first['failures'],until=time.time()-1,reason=first['reason'])
-        with patch.object(self.w,'code_evidence_complete',return_value=True):
-            self.w._cycle('issue',11,URL,None)  # revisit: a fresh checkpoint with the same subject and head
+        selection=[]
+        def fake_selection(prompt,kind,number,**kw):
+            selection.append(kind)
+            return (0,'AUTOCONTROLLER_SELECT_ISSUE #11')
+        with patch.object(self.w,'run_wrapper',side_effect=fake_selection), \
+             patch.object(m,'issue_state',return_value='open'), \
+             patch.object(self.w.project,'item',return_value=self.item), \
+             patch.object(self.w,'selector_signature',return_value={}), \
+             patch.object(self.w,'checkout_neutral',return_value=True), \
+             patch.object(self.w,'code_evidence_complete',return_value=True), \
+             patch.object(self.w,'quota_blocked',return_value=False):
+            self.w.select_next_issue([self.item])
+            self.w._cycle('issue',11,URL,self.item)
         cp=cdb.read_checkpoint(self.w)
+        self.assertEqual(selection,['selection'])
         self.assertEqual(len(self.agent_calls),1,'a healthy revisit with an unchanged head must not run a code pass')
         self.assertEqual((cp['phase'],cp['ci_wait_sha']),('ci',SHA))
         self.assertIn('blocked: vendor outage',cp['ci_wait_findings'])
         self.assertAlmostEqual(cp['ci_wait_since'],since,delta=1)  # clock carried, not restarted at now
         # The revisit did not clear the backoff entry (the code->ci transition's clear_retry would have).
         self.assertIn('issue:11',self.w.retry_map())
+        # The next assessment (now due) is blocked again: the same backoff entry grows, it does not restart at one.
+        self.assertEqual(self.w.retry_map()['issue:11']['failures'],first['failures'])
+        self.w.save_checkpoint({**cdb.read_checkpoint(self.w),'ci_assess_after':time.time()-1})
+        self.agent_output=(0,'AUTOCONTROLLER_CI_WAIT: blocked vendor outage still')
+        with patch.object(m,'gh_call',return_value=(0,self.CHECK_ROWS,'')):
+            self.w._cycle('issue',11,URL,None)  # ci -> code assessment
+            self.w._cycle('issue',11,URL,None)  # code pass: blocked again -> hand-off
+        self.assertEqual(self.w.retry_map()['issue:11']['failures'],first['failures']+1)
 
     def test_blocked_verdict_on_repairing_checkpoint_keeps_checkpoint(self):
         self.stage('code',ci_assessing=True,repairing=True,review_feedback='PROLONGED CI WAIT ASSESSMENT',
@@ -458,6 +478,17 @@ class Gates(unittest.TestCase):
         self.assertFalse(self.merge_calls)
         self.assertEqual(self.agent_calls,[])
         self.assertNotIn('issue:11',self.w.retry_map())
+
+    def test_ci_wait_clock_then_behind_base_routes_to_agent_not_silent_loop(self):
+        # A CI wait clock on the same head must not short-circuit a divergence route back to code (no silent loop).
+        self.stage('ci',ci_wait_sha=SHA,ci_wait_since=time.time()-2*3600,ci_assess_after=time.time()+3600)
+        self.pr['mergeable_state']='behind';self.patches(ci='pending')
+        with patch.object(self.w,'code_evidence_complete',return_value=True):  # the reviewer's loop precondition
+            self.w._cycle('issue',11,URL,None)  # ci -> code with feedback
+            self.assertEqual(cdb.read_checkpoint(self.w)['phase'],'code')
+            self.w._cycle('issue',11,URL,None)  # code must now run the agent, not bounce back to ci
+        self.assertEqual(len(self.agent_calls),1)
+        self.assertIn('behind',self.agent_calls[0][0])
 
     def test_ci_phase_behind_pr_without_stored_evidence_gets_neutral_review_fallback(self):
         # The ci phase routes divergence before review_gate, and the code phase pops review_evidence before each agent

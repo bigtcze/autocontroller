@@ -249,6 +249,19 @@ class CheckpointTests(unittest.TestCase):
             with store.write() as tx:
                 tx.save_checkpoint("demo", {"phase": "ci", "kind": "issue"}, expected_revision=0)
 
+    def test_latest_finished_checkpoint_is_the_newest_row_of_the_subject_only(self):
+        store = seeded_store(self)
+        with store.write() as tx:
+            tx.save_checkpoint("demo", issue_checkpoint(pr_number=21, ci_wait_sha="a" * 40))
+            tx.finish_task("demo", "ci-wait-blocked")
+        self.assertEqual(store.load_latest_finished_checkpoint("demo", "issue", 7)["outcome"], "ci-wait-blocked")
+        with store.write() as tx:
+            tx.save_checkpoint("demo", issue_checkpoint(pr_number=21))
+            tx.finish_task("demo", "merged")
+        # A later finish with another outcome must hide the older blocked row (no stale seed).
+        self.assertEqual(store.load_latest_finished_checkpoint("demo", "issue", 7)["outcome"], "merged")
+        self.assertEqual(store.load_latest_finished_checkpoint("demo", "issue", 99), {})
+
     def test_finish_task_frees_the_owned_slot(self):
         store = seeded_store(self)
         with store.write() as tx:

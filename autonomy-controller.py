@@ -1752,8 +1752,7 @@ class ProjectWorker:
         self.set_selector_idle(None,None)
         self.clear_retry(key)
         # Persist the ownership transition BEFORE starting any new coding call.
-        issue_checkpoint={"kind":"issue","number":chosen,"url":selected["url"],
-                          "phase":"code","started":time.time()}
+        issue_checkpoint=self.new_task_checkpoint("issue",chosen,selected["url"])
         # Keep the model decision persisted until the GitHub status update
         # succeeds. A crash between Project update and checkpoint promotion
         # simply re-applies the same idempotent selected Issue (no AI replay).
@@ -4153,6 +4152,23 @@ class ProjectWorker:
         else:
             self.retry(key, f"Oracle session {session} requested changes for tree {tree[:12]}", min_seconds=600)
 
+    def new_task_checkpoint(self, kind: str, number: int, url: str) -> dict:
+        """A fresh task checkpoint. After a CI-wait hand-off, the same subject resumes in ci with its wait state.
+
+        Only the newest finished row of the subject is considered, so a later task with another outcome never revives
+        a stale wait. The ci phase's own gates (closed, draft, divergence, review, CI) decide everything else.
+        """
+        handed_off = self.db.load_latest_finished_checkpoint(self.name, kind, number)
+        if handed_off.get("outcome") == "ci-wait-blocked" and handed_off.get("pr_number"):
+            live = pr_data(self.repo, int(handed_off["pr_number"]))
+            if live.get("state") != "open" or live.get("merged_at"):
+                return {"kind": kind, "number": number, "url": url, "phase": "code", "started": time.time()}
+            checkpoint = {"kind": kind, "number": number, "url": url, "phase": "ci", "started": time.time(),
+                          "pr_number": int(handed_off["pr_number"]), "retry_same_task": True}
+            checkpoint.update({k: handed_off[k] for k in CI_WAIT_KEYS if k in handed_off and k != "ci_assessing"})
+            return checkpoint
+        return {"kind": kind, "number": number, "url": url, "phase": "code", "started": time.time()}
+
     def ci_wait_due(self, checkpoint: dict, key: str, pr: dict) -> bool:
         """Keep the pending-CI clock for this head; True when a wait assessment was routed to the code phase.
 
@@ -4163,7 +4179,8 @@ class ProjectWorker:
         head = str((pr.get("head") or {}).get("sha") or "")
         now = time.time()
         if checkpoint.get("ci_wait_sha") != head:
-            checkpoint.update(ci_wait_sha=head, ci_wait_since=now, ci_assess_after=now + CI_WAIT_ASSESS_SECONDS)
+            checkpoint.update(ci_wait_sha=head, ci_wait_since=now, ci_assess_after=now + CI_WAIT_ASSESS_SECONDS,
+                              ci_wait_findings="")
             self.save_checkpoint(checkpoint)
         if now < float(checkpoint.get("ci_assess_after") or 0) or self.quota_blocked():
             return False
@@ -4214,11 +4231,7 @@ class ProjectWorker:
         if checkpoint and (checkpoint.get("kind"),checkpoint.get("number")) != (kind,number):
             raise ControllerError(f"{self.name}: cannot start unrelated task with checkpoint present")
         if not checkpoint:
-            checkpoint={"kind":kind,"number":number,"url":url,"phase":"code",
-                        "started":time.time()}
-            # A CI-wait hand-off keeps its clock and findings across the finished task (the same subject, same head).
-            handed_off=self.db.load_finished_checkpoint(self.name,kind,number,"ci-wait-blocked")
-            checkpoint.update({k:handed_off[k] for k in CI_WAIT_KEYS if k in handed_off and k!="ci_assessing"})
+            checkpoint=self.new_task_checkpoint(kind,number,url)
             # A new task never inherits another task's recovery count: the reset and the new task commit together.
             with self.db.write() as tx:
                 tx.clear_recovery(self.name)
@@ -4341,16 +4354,6 @@ class ProjectWorker:
                 tail=self.observed_answer(observed,lambda _text: self.code_evidence_complete(kind,number,pr))
                 if tail is None and self.stopped_root_complete(observed,kind,number,pr):
                     tail=""  # evidence complete without a paid turn; the stopped root is already retired
-            if (tail is None and checkpoint.get("ci_wait_sha") and not checkpoint.get("ci_assessing")
-                    and not self.has_marker() and pr and pr.get("state")=="open" and not pr.get("draft")
-                    and str((pr.get("head") or {}).get("sha") or "")==checkpoint["ci_wait_sha"]
-                    and self.code_evidence_complete(kind,number,pr)):
-                # A CI-wait hand-off revisited on the same head: the wait continues in ci, with no paid code pass.
-                checkpoint.update(phase="ci",pr_number=pr["number"],retry_same_task=True)
-                checkpoint.pop("review_feedback",None)
-                self.save_checkpoint(checkpoint)
-                self.clear_recovery_budget()
-                return
             if tail is None and checkpoint.get("ci_assessing") and not self.has_marker() and pr and pr.get("state")=="open":
                 # The wait may have resolved while the assessment was queued: re-read GitHub, never ask the AI.
                 if pr_ci_state(self.repo,pr["number"],self.cfg.get("required_check","required"))!="pending":
