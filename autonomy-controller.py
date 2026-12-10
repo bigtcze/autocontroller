@@ -4160,8 +4160,11 @@ class ProjectWorker:
         """
         handed_off = self.db.load_latest_finished_checkpoint(self.name, kind, number)
         if handed_off.get("outcome") == "ci-wait-blocked" and handed_off.get("pr_number"):
-            live = pr_data(self.repo, int(handed_off["pr_number"]))
-            if live.get("state") != "open" or live.get("merged_at"):
+            # Resolve the PR exactly as a fresh task would (live Issue linkage, raising on ambiguity): resume in ci only
+            # when that is still the handed-off, open PR; a superseded or relinked PR starts a normal code task.
+            live = self.related_pr(kind, number, {"phase": "code"})
+            if (not live or live.get("number") != int(handed_off["pr_number"]) or live.get("state") != "open"
+                    or live.get("merged_at")):
                 return {"kind": kind, "number": number, "url": url, "phase": "code", "started": time.time()}
             checkpoint = {"kind": kind, "number": number, "url": url, "phase": "ci", "started": time.time(),
                           "pr_number": int(handed_off["pr_number"]), "retry_same_task": True}

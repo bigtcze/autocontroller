@@ -242,6 +242,18 @@ class Gates(unittest.TestCase):
             self.w._cycle('issue',11,URL,None)  # code pass: blocked again -> hand-off
         self.assertEqual(self.w.retry_map()['issue:11']['failures'],first['failures']+1)
 
+    def test_blocked_handoff_resumes_in_ci_only_on_the_live_linked_pr(self):
+        # The seed pins the handed-off PR; a superseded or relinked PR must start a normal code task (live linkage).
+        self.stage('ci',ci_wait_sha=SHA,ci_wait_since=time.time()-3*3600,ci_assess_after=time.time()-1)
+        with self.w.db.write() as tx:
+            tx.finish_task('demo','ci-wait-blocked')
+        for linked,phase in ((dict(self.pr),'ci'),({**self.pr,'number':30},'code'),(None,'code')):
+            with patch.object(self.w,'related_pr',return_value=linked), \
+                 patch.object(m,'pr_data',return_value=dict(self.pr)):  # the handed-off PR itself is still open
+                cp=self.w.new_task_checkpoint('issue',11,URL)
+            self.assertEqual(cp['phase'],phase)
+            self.assertEqual('ci_wait_sha' in cp,phase=='ci')
+
     def test_blocked_verdict_on_repairing_checkpoint_keeps_checkpoint(self):
         self.stage('code',ci_assessing=True,repairing=True,review_feedback='PROLONGED CI WAIT ASSESSMENT',
                    ci_wait_sha=SHA,ci_wait_since=time.time()-3*3600,ci_assess_after=time.time()-1)
