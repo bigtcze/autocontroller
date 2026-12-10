@@ -953,6 +953,16 @@ def main_ci_state(repo: str, sha: str, workflow_file: str = "required.yml", *, m
     return "passed" if latest.get("conclusion") == "success" else "failed"
 
 
+# Routing text for a failed required PR CI check; both ci and merge phases use it (the phase adds its own prefix).
+CI_FAILED_FEEDBACK = (
+    "Diagnose the actual checks and workflow triggers. If the failure is transient or external and the tree is "
+    "unchanged, re-run the failed jobs; the existing approve of this exact tree stays valid and no new oracle review "
+    "is needed. If a code change is needed: fixer fixes, targeted tests, a fresh verifier, complete local verification, "
+    "then a NEW `oracle` review of the new tree with the prior review reference and correction diff. "
+    "Do not weaken or fake any required tests."
+)
+
+
 def work_prompt(repo: str, kind: str, number: int, url: str, feedback: str = "", repair_for: int | None = None, *, project_owner: str, project_number: int, blocker_label: str = releases.RELEASE_BLOCKER_LABEL, resume_repair: int | None = None) -> str:
     mode = "Renovate pull request" if kind == "renovate" else "GitHub Project backlog issue"
     if resume_repair:
@@ -3754,11 +3764,15 @@ class ProjectWorker:
         """Reference to the stored approve (read before its evidence is popped) for incremental re-review."""
         ev = checkpoint.get("review_evidence") or {}
         if ev.get("outcome") == "approve" and re.fullmatch(r"[a-fA-F0-9]{40}", str(ev.get("sha") or "")):
+            tree = str(ev.get("tree") or "")
+            tree_note = f", tree {tree[:12]}" if tree else ""
             return (f"The previous independent oracle review approved reviewed head {ev['sha'][:12]} "
-                    f"(tree {str(ev.get('tree') or '')[:12]}, session {ev.get('session')}). A NEW `oracle` review may be "
+                    f"(session {ev.get('session')}{tree_note}). A NEW `oracle` review may be "
                     f"incremental over `git diff {ev['sha'][:12]}..HEAD` only where that review was complete and relevant; "
                     "otherwise review the full PR diff.")
-        return "No prior approve is recorded for this PR, so a full review is needed."
+        return ("The controller holds no stored approve for this PR. Determine any prior oracle review of an earlier head "
+                "from native session evidence and use it for an incremental re-review only if it was complete and relevant; "
+                "otherwise review the full PR diff.")
 
     def route_new_head(self, checkpoint: dict):
         # A new commit invalidates the orchestrator-led review and old CI
@@ -3943,11 +3957,11 @@ class ProjectWorker:
             return None, problem
         return {"sha": head_sha, "tree": tree, "session": session, "root": root, "outcome": "approve"}, ""
 
-    def route_missing_review(self, checkpoint: dict, key: str, head: str, reason: str):
+    def route_missing_review(self, checkpoint: dict, key: str, head: str, reason: str, note: str = ""):
         """Return the task to the agent until a completed oracle review of this exact tree exists.
 
         A repeat at the same head is a BLOCKER with an hourly retry. A red-main repair returns to the agent
-        on its exact repair PR (related_pr pins it), like any other task.
+        on its exact repair PR (related_pr pins it), like any other task. `note` adds caller-specific guidance.
         """
         repeated = bool(head) and checkpoint.get("review_missing_head") == head
         feedback = (
@@ -3957,9 +3971,7 @@ class ProjectWorker:
             "The final review must be a NEW `oracle` session started after the last commit; a continued or "
             "resumed session that also saw an earlier tree does not count. The oracle must end its final message with "
             f"`ORACLE_REVIEW_OUTCOME: approve tree=<T>` or `ORACLE_REVIEW_OUTCOME: changes tree=<T>` (T = the head tree); "
-            "do not write that line yourself. Route findings to `fixer`. "
-            "A completed review of this exact tree that already approved needs no extra review; if the tree changed, "
-            "a NEW review is needed with the prior review reference and correction diff.")
+            "do not write that line yourself. Route findings to `fixer`. " + (note + " " if note else "")).rstrip()
         checkpoint.update(phase="code", review_missing_head=head, review_feedback=feedback)
         checkpoint.pop("ready_sha", None)
         checkpoint.pop("review_evidence", None)
@@ -3994,7 +4006,10 @@ class ProjectWorker:
                     and checkpoint.get("review_negative_body", body_hash) == body_hash):
                 self.route_missing_review(checkpoint, key, head,
                                           "approve after a negative review of the same tree with no code or "
-                                          "description change")
+                                          "description change",
+                                          note="The earlier negative review's findings must be addressed by a code or "
+                                                "PR description change before a new oracle review; a re-approval of the "
+                                                "unchanged tree and description is not accepted.")
                 return True
             checkpoint["review_evidence"] = evidence
             checkpoint.pop("review_missing_head", None)
@@ -4352,11 +4367,7 @@ class ProjectWorker:
                 return
             if ci == "failed":
                 checkpoint.update(phase="code",review_feedback=(
-                    "Required PR CI failed or the required check never appeared. Diagnose the actual checks and workflow triggers. "
-                    "If the failure is transient or external and the tree is unchanged, re-run the failed jobs; the existing approve "
-                    "of this exact tree stays valid and no new oracle review is needed. If a code change is needed: fixer fixes, "
-                    "targeted tests, a fresh verifier, complete local verification, then a NEW oracle review of the new tree with the "
-                    "prior review reference and correction diff. Do not weaken or fake any required tests."))
+                    "Required PR CI failed or the required check never appeared. " + CI_FAILED_FEEDBACK))
                 self.save_checkpoint(checkpoint)
                 self.retry(key,"Required PR CI failed",min_seconds=600)
                 return
@@ -4414,11 +4425,7 @@ class ProjectWorker:
                 return
             if ci == "failed":
                 checkpoint.update(phase="code",review_feedback=(
-                    "Required PR CI failed after initial verification. Diagnose the actual checks. If the failure is transient "
-                    "or external and the tree is unchanged, re-run the failed jobs; the existing approve of this exact tree stays "
-                    "valid and no new oracle review is needed. If a code change is needed: fixer fixes, targeted tests, a fresh "
-                    "verifier, complete local verification, then a NEW `oracle` review of the new tree with the prior review "
-                    "reference and correction diff."))
+                    "Required PR CI failed after initial verification. " + CI_FAILED_FEEDBACK))
                 checkpoint.pop("ready_sha",None)
                 self.save_checkpoint(checkpoint)
                 self.retry(key,"Required PR CI failed",min_seconds=600)

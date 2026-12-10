@@ -456,6 +456,10 @@ class ReviewGate(unittest.TestCase):
         self.assertNotIn('review_evidence', cp)
         self.assertIn('approve after a negative review of the same tree with no code or description change',
                       self.w.retry_map()['issue:68']['reason'])
+        feedback = ' '.join(cp['review_feedback'].split())
+        self.assertIn('must be addressed by a code or PR description change before a new oracle review', feedback)
+        self.assertIn('a re-approval of the unchanged tree and description is not accepted', feedback)
+        self.assertNotIn('needs no extra review', feedback)
 
     def test_n_repeated_same_negative_session_on_unchanged_tree_is_blocker_with_hourly_retry(self):
         self.candidates = [cand('changes', session='ses_negative')]
