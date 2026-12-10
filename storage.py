@@ -1899,7 +1899,8 @@ LEGACY_GLOBAL_FILES = frozenset({"ai-cooldown.json", "github-api.json", "memory/
 def retire_legacy(state_dir) -> list[str]:
     """Delete the known legacy JSON files and nothing else. Unknown files are logged and kept. Returns deleted paths.
 
-    Not called by activation: retirement runs only in slice 3 (design D6 item 5). Project directories are never removed.
+    Called by the controller only after a successful activation (or on startup of an already-active database), never
+    before the database is published. Project directories are never removed.
     """
     state_dir = Path(state_dir)
     deleted: list[str] = []

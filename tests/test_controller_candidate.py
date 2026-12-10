@@ -1,0 +1,318 @@
+"""Candidate mode, in-process activation and legacy retirement (issue #95 slice 3d, design D6 items 1, 2, 5, 7).
+
+Offline. autonomy-controller.py runs in-process with the MainReadinessTest patching (fake Engram runtime, fake
+workers, no-wait poll). No GitHub, OpenCode, systemctl or the installed controller is touched. Each test owns a
+temporary install root and a copy of the checked-in v1.0.0 state.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import signal
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+TESTS = Path(__file__).resolve().parent
+ROOT = TESTS.parent
+for entry in (str(ROOT), str(TESTS)):
+    if entry not in sys.path:
+        sys.path.insert(0, entry)
+
+import storage  # noqa: E402
+import test_controller_readiness as readiness  # noqa: E402
+
+ctl = readiness.ctl
+FIXTURE = TESTS / "fixtures" / "state_v1_0_0"
+LEGACY_FILES = ("ai-cooldown.json", "projects/alpha/cycle.json", "projects/alpha/cycle.pending",
+                "projects/alpha/retries.json", "projects/alpha/release.json", "projects/alpha/notices.json",
+                "projects/alpha/worker-backoff.json", "projects/alpha/memory-grant.json", "memory/metrics.json")
+
+
+def digest(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+class RecordingEvent(readiness.NoWaitEvent):
+    """NoWaitEvent that remembers itself, so the harness can set the controller's own stop event."""
+    created: list = []
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        RecordingEvent.created.append(self)
+
+
+class CandidateTest(unittest.TestCase):
+    """One fixture: MainReadinessTest's patching over a copy of the checked-in v1.0.0 state (no inherited cases)."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="candidate-")
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name).resolve()
+        install = base / "install"
+        self.state = install / "state"
+        shutil.copytree(FIXTURE, self.state)
+        self.state.chmod(0o700)
+        config = json.loads((self.state / "config.json").read_text())
+        config.pop("state_dir", None)
+        for p in config["projects"]:
+            p["directory"] = str(base / "repositories" / p["name"])
+        self.config_path = base / "config.json"
+        self.config_path.write_text(json.dumps(config))
+        (install / storage.ROLLBACK_INCOMING).mkdir(parents=True)
+        self.incoming = install / storage.ROLLBACK_INCOMING
+        self.legacy = {rel: digest(self.state / rel) for rel in LEGACY_FILES if (self.state / rel).exists()}
+        self.workers_built = []
+        H = readiness.MainReadinessTest
+        H.state = self.state  # the fake Runtime and FakeWorker read the marker path from here
+        H.Harness.observed = []
+        H.Harness.checks_before_stop = 1
+        H.Harness.startup_error = None
+        H.Harness.worker_initialized = True
+        H.Harness.stop_event = None
+        real_worker = H.FakeWorker
+
+        def counting(cfg, global_cfg, stop, quota_lock):
+            self.workers_built.append(cfg["name"])
+            return real_worker(cfg, global_cfg, stop, quota_lock)
+        self.real_runtime = ctl.learning.Runtime  # before the fake replaces it below
+        patches = [mock.patch.object(ctl.github_api, "API", ctl.github_api.Budget()),
+                   mock.patch.object(ctl, "DEFAULT_STATE", self.state),
+                   mock.patch.object(ctl, "INSTALL_ROOT", install),
+                   mock.patch.object(ctl.learning, "Runtime", H.FakeRuntime),
+                   mock.patch.object(ctl, "ProjectWorker", counting),
+                   mock.patch.object(ctl.threading, "Event", readiness.NoWaitEvent),
+                   mock.patch.object(sys, "argv", ["autonomy-controller.py", "--config", str(self.config_path)])]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        old_umask = os.umask(0o077)
+        self.addCleanup(os.umask, old_umask)
+        saved = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM)}
+        self.addCleanup(lambda: [signal.signal(s, h) for s, h in saved.items()])
+        self.marker = self.state / ctl.CONTROLLER_READY
+
+    def db_artifacts(self):
+        return sorted(p.name for p in self.state.iterdir() if p.name.startswith(storage.DB_NAME))
+
+    def legacy_unchanged(self):
+        return {rel: digest(self.state / rel) for rel in self.legacy if (self.state / rel).exists()} == self.legacy
+
+    def run_main(self, on_check=None, max_checks=4):
+        """Runs main(). Each loop's runtime check counts; on_check(n) may return True to stop. Stops at max_checks."""
+        H = readiness.MainReadinessTest
+        RecordingEvent.created = []
+        calls = {"n": 0}
+
+        def stopping_check(runtime, full=False):
+            calls["n"] += 1
+            n = calls["n"]
+            path = self.state / ctl.CONTROLLER_READY
+            H.Harness.observed.append(json.loads(path.read_text()) if path.exists() else None)
+            done = bool(on_check(n)) if on_check else False
+            if done or n >= max_checks:
+                RecordingEvent.created[0].set()
+        with mock.patch.object(ctl.threading, "Event", RecordingEvent), \
+             mock.patch.object(ctl.learning.Runtime, "check", stopping_check):
+            return ctl.main()
+
+    def test_candidate_starts_no_workers_publishes_readiness_and_writes_nothing(self):
+        self.assertEqual(self.run_main(), 0)
+        self.assertEqual(self.workers_built, [], "a candidate constructs no worker")
+        observed = readiness.MainReadinessTest.Harness.observed
+        self.assertTrue(observed and observed[0] is not None, "candidate publishes ready.json")
+        self.assertEqual(self.db_artifacts(), [], "candidate never creates controller.db, tmp or sidecars")
+        self.assertTrue(self.legacy_unchanged(), "legacy files are byte-identical")
+
+    def test_candidate_engram_startup_writes_no_metrics_and_no_database(self):
+        # The real Runtime.startup runs: an upgrade success calls count(), and update_metrics must refuse (slice 3c gate).
+        real_runtime = self.real_runtime
+        with mock.patch.object(ctl.learning, "Runtime", real_runtime), \
+             mock.patch.object(real_runtime, "startup", lambda self: self.count({"upgrade_success_total": 1})), \
+             mock.patch.object(real_runtime, "metric", lambda self, healthy: None), \
+             mock.patch.object(real_runtime, "close", lambda self: None):
+            self.assertEqual(self.run_main(), 0)
+        self.assertEqual(self.db_artifacts(), [], "Engram startup in a candidate never creates controller.db")
+        self.assertTrue(self.legacy_unchanged(), "no counter write reaches metrics.json")
+        self.assertFalse((self.state / "memory" / "memory-operations.prom").exists())
+
+    def test_transition_clear_activates_in_loop_then_starts_workers(self):
+        seen = {}
+
+        def clear_then_inspect(n):
+            if n == 1:
+                self.incoming.rmdir()
+            if n == 2:
+                seen["db"] = (self.state / storage.DB_NAME).is_file()
+                seen["legacy_gone"] = not any((self.state / rel).exists() for rel in self.legacy)
+                seen["projects"] = self.db_projects()
+                return True
+        self.assertEqual(self.run_main(on_check=clear_then_inspect), 0)
+        self.assertTrue(seen["db"], "activation published controller.db in-process")
+        self.assertTrue(seen["legacy_gone"], "legacy files retired after activation")
+        self.assertEqual(self.workers_built, ["alpha"], "only enabled projects start workers, after activation")
+        self.assertEqual(seen["projects"], ["alpha", "beta", "gamma"],
+                         "config projects (disabled too) and the orphan state directory are imported")
+
+    def test_dry_run_failure_publishes_nothing_and_writes_nothing(self):
+        (self.state / "projects/alpha/cycle.json").write_text("{not json")
+        self.legacy["projects/alpha/cycle.json"] = digest(self.state / "projects/alpha/cycle.json")
+        self.assertEqual(self.run_main(), 2)
+        self.assertFalse(self.marker.exists(), "no readiness on a dry-run failure")
+        self.assertEqual(self.db_artifacts(), [], "no controller.db, tmp or sidecars")
+        self.assertTrue(self.legacy_unchanged(), "legacy files are unchanged")
+
+    def build_db(self):
+        """Activate the fixture in the test process (incoming removed first) and restore the pending transition."""
+        self.incoming.rmdir()
+        config = json.loads(self.config_path.read_text())
+        storage.activate(self.state, config, install_root=self.state.parent)
+        storage.Store(self.state / storage.DB_NAME).close()  # one writable open, as production does (WAL mode)
+        self.incoming.mkdir()
+
+    def test_crash_after_replace_retires_leftovers_and_never_reimports(self):
+        self.build_db()
+        self.incoming.rmdir()
+        stale = {"kind": "issue", "number": 999, "url": "https://github.com/example-owner/alpha/issues/999",
+                 "phase": "code", "started": 1.0}
+        (self.state / "projects/alpha/cycle.json").write_text(json.dumps(stale))
+        store = storage.Store(self.state / storage.DB_NAME, readonly=True)
+        try:
+            before = store.load_checkpoint("alpha")
+        finally:
+            store.close()
+        self.assertEqual(before["number"], 42)
+        self.assertEqual(self.run_main(), 0)
+        self.assertFalse((self.state / "projects/alpha/cycle.json").exists(), "the stale leftover is retired")
+        store = storage.Store(self.state / storage.DB_NAME, readonly=True)
+        try:
+            self.assertEqual(store.load_checkpoint("alpha")["number"], 42, "nothing was reimported from JSON")
+        finally:
+            store.close()
+
+    def test_existing_database_with_pending_transition_is_untouched_and_starts_no_workers(self):
+        self.build_db()
+        db = self.state / storage.DB_NAME
+        digest_before, mtime_before = digest(db), db.stat().st_mtime_ns
+        self.assertEqual(self.run_main(), 0)
+        self.assertEqual(digest(db), digest_before, "controller.db bytes unchanged")
+        self.assertEqual(db.stat().st_mtime_ns, mtime_before, "controller.db mtime unchanged")
+        self.assertTrue(self.no_temp_files())
+        self.assertEqual(self.workers_built, [], "no workers while the transition is pending")
+
+    def hold_lifecycle_lock(self):
+        """Hold install/lifecycle.lock exclusively (an updater) until cleanup; returns the lock path."""
+        import fcntl
+        lock = self.state.parent / storage.LIFECYCLE_LOCK_NAME
+        lock.write_text("")
+        fd = os.open(lock, os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        self.addCleanup(fcntl.flock, fd, fcntl.LOCK_UN)
+        return fd
+
+    def test_v1_commit_window_waits_for_lock_release_then_activates(self):
+        import fcntl
+        self.incoming.rmdir()  # no rollback/incoming; only the lifecycle.lock holds the transition open
+        fd = self.hold_lifecycle_lock()
+        seen = {}
+
+        def release_then_inspect(n):
+            if n == 1:
+                seen["db_at_1"] = (self.state / storage.DB_NAME).exists()
+                seen["workers_at_1"] = list(self.workers_built)
+                fcntl.flock(fd, fcntl.LOCK_UN)  # the updater finishes
+            if n == 2:
+                seen["db_at_2"] = (self.state / storage.DB_NAME).is_file()
+                seen["workers_at_2"] = list(self.workers_built)
+                return True
+        self.assertEqual(self.run_main(on_check=release_then_inspect), 0)
+        self.assertFalse(seen["db_at_1"], "no controller.db while the lock is held")
+        self.assertEqual(seen["workers_at_1"], [], "no workers while the lock is held")
+        self.assertTrue(seen["db_at_2"], "activation after the lock is released")
+        self.assertEqual(seen["workers_at_2"], ["alpha"], "workers start once active")
+
+    def test_failed_in_loop_activation_exits_70_without_readiness_or_workers(self):
+        def clear_incoming(n):
+            if n == 1:
+                self.incoming.rmdir()
+        with mock.patch.object(storage, "retire_legacy", side_effect=storage.StorageError("retire failed")):
+            self.assertEqual(self.run_main(on_check=clear_incoming), 70)
+        self.assertFalse(self.marker.exists(), "readiness withdrawn on the fatal path")
+        self.assertEqual(self.workers_built, [], "no workers after a failed activation")
+        self.assertFalse(any(p.name.endswith(".tmp") for p in self.state.rglob("*")), "no .tmp left behind")
+
+    def test_failed_candidate_boot_with_existing_database_exits_70_and_spawns_nothing(self):
+        self.build_db()
+        db = self.state / storage.DB_NAME
+        digest_before = digest(db)
+        readiness.MainReadinessTest.Harness.startup_error = RuntimeError("Engram startup failed")
+        spawn = AssertionError("wrapper must not spawn")
+        with mock.patch.object(ctl.subprocess, "Popen", side_effect=spawn), \
+             mock.patch.object(ctl.subprocess, "run", side_effect=spawn):
+            self.assertEqual(self.run_main(), 70)
+        self.assertEqual(self.workers_built, [], "no worker is built in candidate mode")
+        self.assertEqual(digest(db), digest_before, "the existing controller.db is unchanged")
+
+    def test_candidate_with_live_drain_request_publishes_drain_ready(self):
+        self.hold_lifecycle_lock()
+        with mock.patch.object(ctl, "INSTALL_ROOT_LOCK", self.state.parent / storage.LIFECYCLE_LOCK_NAME):
+            ctl.json_atomic(self.state / ctl.DRAIN_REQUEST, {"nonce": "n-1", "requested_at": 1.0})
+            seen = {}
+
+            def inspect(n):
+                seen["drain"] = (json.loads((self.state / ctl.DRAIN_READY).read_text())
+                                 if (self.state / ctl.DRAIN_READY).exists() else None)
+                return True
+            self.assertEqual(self.run_main(on_check=inspect), 0)
+        self.assertEqual(seen["drain"] and seen["drain"]["nonce"], "n-1", "a candidate acknowledges a live drain")
+        self.assertEqual(self.workers_built, [])
+
+    def run_check(self):
+        # Project validation needs a real checkout and gh; it is stubbed here. The storage gate is what is tested.
+        with mock.patch.object(sys, "argv", ["autonomy-controller.py", "--config", str(self.config_path), "--check"]), \
+             mock.patch.object(readiness.MainReadinessTest.FakeWorker, "validate", lambda self, **kw: None, create=True):
+            return ctl.main()
+
+    def snapshot(self):
+        db = self.state / storage.DB_NAME
+        return ({"db": digest(db), "mtime": db.stat().st_mtime_ns} if db.exists() else None)
+
+    def no_temp_files(self):
+        return not any(p.name.endswith(".tmp") for p in self.state.rglob("*"))
+
+    def test_check_writes_nothing_without_a_database(self):
+        self.incoming.rmdir()  # no transition pending: --check must still write nothing
+        self.assertEqual(self.run_check(), 0)
+        self.assertEqual(self.db_artifacts(), [])
+        self.assertTrue(self.legacy_unchanged())
+
+    def test_check_writes_nothing_with_an_existing_database(self):
+        self.build_db()
+        before = self.snapshot()
+        self.assertEqual(self.run_check(), 0)
+        self.assertEqual(self.snapshot(), before, "main DB digest and mtime unchanged (WAL sidecars allowed)")
+        self.assertTrue(self.no_temp_files())
+        self.assertTrue(self.legacy_unchanged())
+
+    def test_check_writes_nothing_with_a_transition_pending(self):
+        self.assertTrue(self.incoming.exists())
+        self.assertEqual(self.run_check(), 0)
+        self.assertEqual(self.db_artifacts(), [])
+        self.assertTrue(self.legacy_unchanged())
+
+    def test_check_fails_on_corrupt_state_without_a_database(self):
+        (self.state / "projects/alpha/cycle.json").write_text("{not json")
+        self.assertEqual(self.run_check(), 2)
+        self.assertEqual(self.db_artifacts(), [])
+
+    def db_projects(self):
+        store = storage.Store(self.state / storage.DB_NAME, readonly=True)
+        try:
+            return sorted(p["name"] for p in store.load_projects())
+        finally:
+            store.close()

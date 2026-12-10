@@ -125,7 +125,7 @@ class CheckCreatesNoDatabaseTests(unittest.TestCase):
              mock.patch.object(mod, "INSTALL_ROOT", base), \
              mock.patch.object(sys, "argv", ["autonomy-controller.py", "--config", str(config_path), "--check"]), \
              mock.patch.object(mod, "validate_config", lambda cfg: None), \
-             mock.patch.object(mod.storage, "activate", side_effect=AssertionError("--check must not activate")):
+             mock.patch.object(mod, "activate_in_process", side_effect=AssertionError("--check must not activate")):
             rc = mod.main()
         self.assertEqual(rc, 0)
         self.assertFalse((state_dir / storage.DB_NAME).exists(), "--check must not create controller.db")

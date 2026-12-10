@@ -1224,7 +1224,6 @@ class ProjectWorker:
             raise ControllerError(f"{self.name}: nested/different worktree, refusing")
         if not Path(self.wrapper).exists() or not Path(self.openc).exists():
             raise ControllerError(f"{self.name}: OpenCode binary or safe wrapper missing")
-        self.pdir.mkdir(parents=True,exist_ok=True,mode=0o700)
         if not ignore_conflicts:
             for service in self.cfg.get("conflicting_services",[]):
                 old=subprocess.run(["systemctl","--user","is-active","--quiet",service],
@@ -1804,7 +1803,7 @@ class ProjectWorker:
                 kind, _, number = retry_key.partition(":")
                 tx.clear_retry(self.name, kind, int(number))
 
-    # Same-root recovery budget (issue #92). The record lives in recovery.json, so it survives restarts.
+    # Same-root recovery budget (issue #92). The record lives in controller.db, so it survives restarts.
     RECOVERY_PHASES = ("code", "repair")
     RECOVERY_FRESH_AFTER = 2
 
@@ -1987,7 +1986,8 @@ class ProjectWorker:
             raise ControllerError(
                 f"{self.name}: legacy release checkpoint in release-verify for {kind} "
                 f"{checkpoint.get('number')}; a tag may already exist. Inspect the repository and "
-                "release manually, then remove state/projects/" + self.name + "/cycle.json.")
+                "release manually. The unfinished task is recorded in controller.db; run `autocontroller status` "
+                "to see it (slice 4 makes status read the database).")
         self.notice(f"legacy-release:{kind}:{checkpoint.get('number')}",
                     f"dropping legacy release checkpoint {kind}:{checkpoint.get('number')} in phase {phase}; no tag was pushed")
         self.finish_checkpoint("legacy-release-dropped",retry_key=f"{kind}:{checkpoint.get('number')}")
@@ -4755,6 +4755,55 @@ def validate_config(config:dict):
     if not names: raise ControllerError("No enabled projects; configure per-project GitHub Projects before activation")
 
 
+def activate_in_process(state_dir: Path, config: dict) -> storage.Store:
+    """Active path shared by startup and the main loop: build controller.db once, open it writable, retire legacy.
+
+    Raises StorageError or ImportRefused; the caller treats that as the fatal path (readiness withdrawn, exit 70).
+    """
+    built = storage.activate(state_dir, config, install_root=INSTALL_ROOT)
+    if built is not None:
+        LOG.info("controller.db built from legacy state: %s project(s) imported", built.get("projects", 0))
+    store = storage.Store(state_dir / storage.DB_NAME)
+    try:
+        with store.write() as tx:
+            storage.sync_projects(tx, config)
+        retired = storage.retire_legacy(state_dir)
+        LOG.info("retired %d legacy state file(s)", len(retired))
+    except BaseException:
+        store.close()
+        raise
+    return store
+
+
+def become_active(state_dir: Path, config: dict, stop, quota_lock, workers: list, admission):
+    """The one active-path sequence, used at startup and by the main loop after a transition clears (D6 item 1).
+
+    Returns (store, quota, probe_adapter). Any failure closes the store and propagates to the caller.
+    """
+    store = activate_in_process(state_dir, config)
+    try:
+        github_api.API.configure(store, stop=stop, admission=admission)
+        quota, probe_adapter = quota_gate(state_dir, config, workers, quota_lock)
+    except BaseException:
+        store.close()
+        raise
+    return store, quota, probe_adapter
+
+
+def check_storage_readiness(state_dir: Path, config: dict) -> None:
+    """Candidate and --check storage gate (D6 item 2): writes nothing.
+
+    Without controller.db: dry-run the whole import in memory. With it: a read-only schema check (no migration).
+    Raises StorageError (ImportRefused included) on any problem.
+    """
+    db = state_dir / storage.DB_NAME
+    # A read-only open of a WAL database may create -wal/-shm: SQLite's shared-memory files, not state.
+    if db.exists():
+        storage.Store(db, readonly=True).close()
+    else:
+        storage.dry_run_import(state_dir, config)
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config",default=str(INSTALL_ROOT/"config.json"))
@@ -4780,6 +4829,11 @@ def main():
             worker=ProjectWorker(p,config,threading.Event(),threading.Lock())
             worker.validate(ignore_conflicts=True)
             LOG.info("validated %s repo=%s project=%s/%s checkout=%s",p["name"],p["repo"],p["project_owner"],p["project_number"],p["directory"])
+        try:
+            check_storage_readiness(state_dir,config)
+        except storage.StorageError as exc:
+            LOG.critical("storage check failed; nothing was activated or written: %s",exc)
+            return 2
         return 0
     # Running workers validate independently with persistent backoff. A
     # temporary GitHub outage must not kill the whole process or other repos.
@@ -4788,15 +4842,22 @@ def main():
     try: fcntl.flock(lockfile.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
     except BlockingIOError: raise ControllerError("Another autonomous-dev controller is already running") from None
     stop=threading.Event(); quota_lock=threading.Lock()
-    # Interim for slice 2 (slice 3 replaces this with the candidate gate): build controller.db from any legacy
-    # JSON once, then persist the GitHub budget in it. Activation refuses while a transition is pending.
-    storage.activate(state_dir,config,install_root=INSTALL_ROOT)
-    github_store=storage.Store(state_dir/storage.DB_NAME)
-    with github_store.write() as tx:
-        storage.sync_projects(tx,config)
-    github_api.API.configure(github_store,stop=stop,
-                             admission=lambda: drain_requested(state_dir, INSTALL_ROOT_LOCK))
-    quota,probe_adapter=quota_gate(state_dir,config,workers,quota_lock)
+    # A marker from a previous process is never valid for this one: remove it before any startup work.
+    (state_dir/CONTROLLER_READY).unlink(missing_ok=True)
+    admission=lambda: drain_requested(state_dir, INSTALL_ROOT_LOCK)
+    # Startup decision (D6), once per process. Active: activation runs inside the fatal-path try below.
+    # Candidate: validate only; no activation, no writes, no workers, no quota coordinator, no quota tick.
+    github_store=None; quota=probe_adapter=None
+    candidate=storage.transition_pending(INSTALL_ROOT) is not None
+    if candidate:
+        try:
+            check_storage_readiness(state_dir,config)
+        except storage.StorageError as exc:
+            LOG.critical("candidate storage check failed; no readiness published: %s",exc)
+            lockfile.close()
+            return 2
+        github_api.API.configure(None,stop=stop,admission=admission)  # GitHub budget in memory only
+        LOG.info("candidate mode: no workers until the version transition clears")
 
     def probe_mutation_allowed():
         return not stop.is_set() and not drain_requested(state_dir)
@@ -4805,40 +4866,53 @@ def main():
         LOG.warning("received signal %s; stopping workers and preserving checkpoints",signum)
         stop.set()
     signal.signal(signal.SIGINT,stop_signal);signal.signal(signal.SIGTERM,stop_signal)
-    # A marker from a previous process is never valid for this one: remove it before any startup work.
-    (state_dir/CONTROLLER_READY).unlink(missing_ok=True)
     runtime=learning.Runtime(state_dir)
     threads=[]
     running=[]
     failed=False
-    try:
-        runtime.metric(False)
-        runtime.startup()
-        runtime.metric(True)
-        config["_memory_runtime"]=runtime
+
+    def start_workers():
+        """The only worker-start path: startup (active) and the loop (after a transition clears) both call it."""
         for project in workers:
             worker=ProjectWorker(project,config,stop,quota_lock)
             running.append(worker)
             thread=threading.Thread(target=worker.run,name=worker.name,daemon=False)
             threads.append(thread);thread.start()
+    try:
+        if not candidate:
+            github_store,quota,probe_adapter=become_active(state_dir,config,stop,quota_lock,workers,admission)
+        runtime.metric(False)
+        runtime.startup()
+        runtime.metric(True)
+        config["_memory_runtime"]=runtime
+        if not candidate:
+            start_workers()
         next_memory_check=time.monotonic()+30
         next_quota_check=0.0
         previous_quota_status="clear"
         published=False
         while not stop.is_set():
-            # Startup readiness, once per process: reaching this loop means Engram started. The flag is set
-            # only after the marker was actually written; every enabled worker must have initialized first.
+            # Startup readiness, once per process: reaching this loop means Engram started. A candidate has no
+            # workers to wait for; an active process waits for every enabled worker to initialize. Once published,
+            # the marker stays for the process (never withdrawn or rewritten by the loop).
             if not published:
                 published=sync_controller_ready(state_dir,running)
             stop.wait(5)
             if stop.is_set(): break
-            # Publish drain.ready only after every worker has parked (see ProjectWorker.run).
+            if candidate and storage.transition_pending(INSTALL_ROOT) is None:
+                # The transition cleared: activate in-process, then start workers. Failure is the fatal path.
+                github_store,quota,probe_adapter=become_active(state_dir,config,stop,quota_lock,workers,admission)
+                candidate=False
+                start_workers()
+            # Publish drain.ready only after every worker has parked (see ProjectWorker.run). A candidate has no
+            # workers and admits nothing, so an empty set is truthfully parked; a live request implies the lock is held.
             sync_drain_ready(state_dir,running)
             full=time.monotonic()>=next_memory_check
             runtime.check(full=full)
             if stop.is_set(): break
             if full: next_memory_check=time.monotonic()+30
-            if time.monotonic()>=next_quota_check:
+            # A candidate has no quota coordinator and runs no quota tick until activation.
+            if quota is not None and time.monotonic()>=next_quota_check:
                 next_quota_check=time.monotonic()+QUOTA_POLL_SECONDS
                 try:
                     quota_status=quota.tick(probe_adapter,allow_mutation=probe_mutation_allowed)
@@ -4863,14 +4937,18 @@ def main():
         try: runtime.metric(False)
         except OSError: LOG.exception("Cannot write memory health metric")
         for t in threads: t.join()
-        if failed:
+        # A candidate never interrupts at a failed boot: it has no workers and owns no sessions. Any live session
+        # belongs to the previous (v1.0.0) process, which still owns it. Interruption is active-only.
+        if failed and not candidate and (state_dir/storage.DB_NAME).exists():
             _interrupt_owned_at_failed_boot(workers, config, stop, quota_lock)
         for worker in running:
             try: worker.close()
             except Exception: LOG.exception("%s: close failed at shutdown",worker.name)
         try: runtime.close()
         except Exception: LOG.exception("memory runtime close failed at shutdown")
-        quota.close(); github_store.close(); lockfile.close()
+        if quota is not None: quota.close()
+        if github_store is not None: github_store.close()
+        lockfile.close()
     return 70 if failed else 0
 
 
