@@ -417,6 +417,9 @@ class ReleasePolicyTests(unittest.TestCase):
              'level one':good.replace('## Dependencies','# Dependencies'),
              'fabricated PR':good.replace('(#2)','(#9)'),
              'bare title list':good.replace('## Highlights\n- Added the thing (#1)','- Add the thing (#1)'),
+             'indented level one':good.replace('## Dependencies','  # Dependencies'),
+             'setext heading':good.replace('## Dependencies\n','Dependencies\n------------\n'),
+             'indented section name':good.replace('## Highlights','   ## Overview'),
              'uncovered PR':good.replace('\n- Bumped pkg (#2)',''),
              'compare link wrong':good.replace('v1.2.4...v2.0.0','v1.2.3...v2.0.0')}
         for name,text in bad.items():

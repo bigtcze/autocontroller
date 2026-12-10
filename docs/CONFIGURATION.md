@@ -26,8 +26,8 @@ These apply to the whole installation. A key that is absent uses the default sho
 | `drain_timeout_seconds` | `600` | After an agent session exits, how long the worker waits for remaining processes in its process group before sending SIGTERM, then SIGKILL. This is unrelated to the `--drain-timeout` CLI option (default 3600) of `update`, `rollback`, `remove` and `uninstall`. |
 | `retry_max_seconds` | `14400` | Upper bound on the backoff between retries after a failure. |
 | `update_repository` | `bigtcze/autocontroller` | Release source for `autocontroller update`. Use `OWNER/REPOSITORY` only, never a URL. |
-| `release_decision_model` | unset | Optional `provider/model`, passed as `--model` to the controller-owned tool-less agent `autocontroller-decision` for release decision and version calls. |
-| `release_decision_timeout_seconds` | `300` | Time limit for one release decision or version call (30–3600). |
+| `release_decision_model` | unset | Optional `provider/model`, passed as `--model` to the controller-owned tool-less agent `autocontroller-decision` for release decision, version and release-notes calls. |
+| `release_decision_timeout_seconds` | `300` | Time limit for one release decision, version or release-notes call (30–3600). |
 | `projects` | `[]` | List of per-repository objects (below). At least one enabled project is needed to run. |
 
 No new keys were added for GitHub API budgeting. The idle poll spreads each project by a fixed offset of under a tenth of `poll_seconds`, derived from its name; it is not configurable.

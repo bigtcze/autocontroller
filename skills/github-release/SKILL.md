@@ -1,6 +1,6 @@
 ---
 name: github-release
-description: Guidance for writing AutoController GitHub release notes from merged changes and what a release never does. Never publish without the external controller gate.
+description: Guidance for writing consistent AutoController GitHub release notes from merged changes, following SemVer and Keep a Changelog conventions, and for what a release never does. Never publish without the external controller gate.
 compatibility: Requires git and GitHub CLI (gh)
 ---
 

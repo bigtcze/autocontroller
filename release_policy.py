@@ -728,13 +728,13 @@ def compare_line(repo: str, base_tag: str, tag: str) -> str:
 
 
 def clean_notes_body(text: Any) -> str:
-    """Normalise the AI reply: one surrounding ``` fence removed, control characters dropped (newline and tab
-    kept), `@` neutralised so the notes never ping anyone."""
+    """Normalise the AI reply: one surrounding ``` fence removed, control and bidirectional-override characters dropped
+    (newline and tab kept), `@` neutralised so the notes never ping anyone."""
     body = str(text or '').replace('\r\n', '\n').strip()
     fence = re.fullmatch(r'```[^\n]*\n(.*)\n```', body, re.S)
     if fence:
         body = fence.group(1).strip()
-    body = re.sub(r'[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029]', '', body)
+    body = re.sub(r'[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029\u200e\u200f\u202a-\u202e\u2066-\u2069]', '', body)
     return body.replace('@', '@\u200b').strip()
 
 
@@ -763,7 +763,10 @@ def release_notes_errors(notes: Any, tag: str, base_tag: str | None, prs: list[d
         errors.append('the compare link must be the full changelog link of this range, and absent without a baseline')
     current, has_content = None, False
     for number, line in enumerate(lines[1:], start=2):
-        heading = re.match(r'(#{1,6})(?:\s+(.*))?$', line)
+        if re.fullmatch(r' {0,3}(=+|-+)\s*', line):
+            errors.append(f'line {number}: setext headings are not allowed')
+            continue
+        heading = re.match(r' {0,3}(#{1,6})(?:\s+(.*))?$', line)
         if heading:
             level, name = len(heading.group(1)), (heading.group(2) or '').strip()
             if level == 1:
@@ -820,21 +823,26 @@ def changed_files(files: Any) -> list[dict]:
 def notes_prompt(skill_text: str, tag: str, base_tag: str | None, evidence: dict) -> str:
     """The notes prompt: the skill verbatim, the output contract and the evidence as untrusted JSON.
 
-    Bounded: when the encoded prompt is over NOTES_PROMPT_MAX_BYTES, diffs are dropped first, then issue and PR
-    bodies. Titles and PR numbers are never dropped; when they alone do not fit, ValueError is raised.
+    Bounded: when the encoded prompt is over NOTES_PROMPT_MAX_BYTES, the changed files are halved until it fits and
+    then dropped, then the issue and PR bodies. Titles and PR numbers are never dropped; when they alone do not fit,
+    ValueError is raised.
     """
     def trim(row: dict, drop_body: bool) -> dict:
         return {**row, 'title': str(row.get('title') or '')[:NOTES_TITLE_CHARS],
                 'body': '' if drop_body else str(row.get('body') or '')[:NOTES_PR_BODY_CHARS]}
 
-    def shape(drop_diff: bool, drop_bodies: bool) -> dict:
-        return {'pull_requests': [trim(p, drop_bodies) for p in evidence.get('pull_requests') or []],
+    # Each attempt keeps titles and numbers; the diff shrinks first, then the bodies go.
+    files = list(evidence.get('changed_files') or [])
+    attempts = [(files, False)]
+    while files:
+        files = files[:len(files) // 2]
+        attempts.append((files, False))
+    attempts.append(([], True))
+    for diff, drop_bodies in attempts:
+        data = {'pull_requests': [trim(p, drop_bodies) for p in evidence.get('pull_requests') or []],
                 'closed_issues': [trim(i, drop_bodies) for i in evidence.get('closed_issues') or []],
-                'changed_files': [] if drop_diff else list(evidence.get('changed_files') or []),
+                'changed_files': diff,
                 'verified_advisories': list(evidence.get('verified_advisories') or [])}
-
-    for drop_diff, drop_bodies in ((False, False), (True, False), (True, True)):
-        data = shape(drop_diff, drop_bodies)
         text = NOTES_PROMPT.format(tag=tag, base=base_tag or 'none', skill=skill_text,
                                    evidence=json.dumps(data, ensure_ascii=False, sort_keys=True))
         if len(text.encode('utf-8')) <= NOTES_PROMPT_MAX_BYTES:
