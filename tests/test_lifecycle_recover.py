@@ -1,11 +1,17 @@
-"""S3: a leftover rollback/swap blocks update and rollback, shows as a doctor failure, and is
-resolved by `rollback --recover`.
+"""Recovery of an interrupted version transition (issue #95 slice 4b).
+
+A transition leaves updates/transition.json (phase staged or committing) and/or rollback/incoming.
+`recover` (rollback --recover / update --recover) finishes or undoes it. A v1.0.0 leftover
+rollback/swap is refused before anything is stopped; a leftover previous.old is tidied.
 
 Built on tests/test_lifecycle_update.Base (real release archives, fake service, virtual clock).
 Nothing touches systemctl, gh, the network or real HOME.
 """
 from __future__ import annotations
 
+import json
+from types import SimpleNamespace
+from unittest import mock
 import shutil
 import sys
 import tempfile
@@ -17,11 +23,12 @@ ROOT = TESTS.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(TESTS))
 import lifecycle as lc  # noqa: E402
+import storage  # noqa: E402
 from test_lifecycle_update import Base  # noqa: E402
 
 
-class SwapGuardTest(Base):
-    """A leftover swap is refused before anything is stopped, and doctor reports it."""
+class V1SwapGuardTest(Base):
+    """A v1.0.0 leftover rollback/swap is refused before anything is stopped, and doctor reports it."""
 
     def leave_swap(self):
         swap = self.world.install / 'rollback' / 'swap'
@@ -36,7 +43,7 @@ class SwapGuardTest(Base):
         self.assertEqual(self.world.tag(), 'v1.0.0')
 
     def test_rollback_refused_while_swap_exists_and_nothing_stops(self):
-        self.update()  # creates rollback/previous so rollback is otherwise possible
+        self.update()
         self.assertEqual(self.world.tag(), 'v1.1.0')
         self.service.verbs.clear()
         self.leave_swap()
@@ -56,42 +63,51 @@ class SwapGuardTest(Base):
 
 
 class RecoverTest(Base):
-    """`recover` restores the tree a rollback replaced, verifies it, and clears the marker."""
+    """`recover` finishes or undoes a transition left by a crash. Starts at v1.1.0 with v1.0.0 kept."""
 
     def setUp(self):
         super().setUp()
-        self.update()  # install v1.1.0; v1.0.0 kept in rollback/previous
+        self.update()
         self.assertEqual(self.world.tag(), 'v1.1.0')
         self.service.verbs.clear()
+        self.record = self.world.install / storage.TRANSITION_RECORD
+        self.incoming = self.world.install / storage.ROLLBACK_INCOMING
 
-    def interrupt_rollback(self, *, tamper_swap=None):
-        """The state an interrupted rollback leaves: swap holds the current release (v1.1.0) and the
-        install already carries the previous files (v1.0.0), before the rollback could finish."""
+    def write_record(self, phase: str, service_active: bool = True):
+        self.record.parent.mkdir(mode=0o700, exist_ok=True)
+        self.record.write_text(json.dumps({'id': 'x', 'action': 'rollback', 'from': 'v1.1.0', 'to': 'v1.0.0',
+                                           'service_active': service_active, 'phase': phase,
+                                           'created_at': 1}))
+
+    def interrupt_rollback(self, *, tamper_incoming=None):
+        """Crash after the snapshot and the install: incoming holds v1.1.0, the install already has v1.0.0,
+        and the staged record is present."""
         install = self.world.install
         previous = install / 'rollback' / 'previous'
         prev_program, prev_absent = lc.snapshot_program(previous)
-        current = lc.installed_program(install)
-        swap = install / 'rollback' / 'swap'
-        lc.snapshot(install, swap, current)
-        if tamper_swap:
-            tamper_swap(swap)
+        lc.snapshot(install, self.incoming, lc.installed_program(install))
+        if tamper_incoming:
+            tamper_incoming(self.incoming)
         lc.install_program_files(previous, install, prev_program, prev_absent)
+        self.write_record('staged')
         self.assertEqual(self.world.tag(), 'v1.0.0')  # precondition: the interruption really happened
-        return swap
+        return self.incoming
 
     def recover(self, **extra):
         kw = {'environ': {}, 'yes': True, 'ask': lambda prompt: 'y', 'drain_timeout': 60,
-              'sleep': self.world.answering_sleep, 'clock': self.world.clock}
+              'sleep': self.world.answering_sleep, 'clock': self.world.clock, 'check': lambda: True}
         kw.update(extra)
         return lc.recover(self.world.install, **kw)
 
-    def test_recover_restores_the_release_the_rollback_replaced(self):
-        swap = self.interrupt_rollback()
+    def test_staged_recover_restores_the_release_the_transition_replaced(self):
+        self.interrupt_rollback()
         result = self.recover()
         self.assertIn('recovered', result)
         self.assertEqual(self.world.tag(), 'v1.1.0')
         self.assertEqual(self.world.text('autonomy-controller.py'), '# autonomy-controller.py two\n')
-        self.assertFalse(swap.exists() or swap.is_symlink())
+        self.assertFalse(self.incoming.exists())
+        self.assertFalse(self.record.exists())
+        self.assertIsNone(storage.transition_pending(self.world.install))
         self.assertEqual(self.history()[-1]['result'], 'recovered')
 
     def test_recover_with_service_running_stops_drains_and_restarts(self):
@@ -104,39 +120,45 @@ class RecoverTest(Base):
     def test_recover_with_service_stopped_stops_idempotently_and_never_starts(self):
         self.interrupt_rollback()
         self.service.active = False
+        self.write_record('staged', service_active=False)
         self.recover()
         self.assertEqual(self.service.verbs, ['stop'])
-        self.assertNotIn('start', self.service.verbs)
 
-    def test_recover_refuses_when_there_is_no_swap(self):
-        with self.assertRaisesRegex(lc.LifecycleError, 'no rollback/swap to recover'):
+    def test_recover_without_record_or_incoming_refuses_before_stopping(self):
+        with self.assertRaisesRegex(lc.LifecycleError, 'nothing to recover'):
             self.recover()
         self.assertEqual(self.service.verbs, [])
 
-    def test_recover_refuses_an_unreadable_swap_before_stopping_anything(self):
-        swap = self.interrupt_rollback()
-        (swap / lc.SNAPSHOT_RECORD).unlink()
-        with self.assertRaisesRegex(lc.LifecycleError, 'no readable SNAPSHOT.json'):
+    def test_unreadable_record_refuses_before_stopping(self):
+        self.interrupt_rollback()
+        self.record.write_text('{not json')
+        with self.assertRaisesRegex(lc.LifecycleError, 'unreadable'):
             self.recover()
         self.assertEqual(self.service.verbs, [])
         self.assertEqual(self.world.tag(), 'v1.0.0')
-        self.assertTrue(swap.exists())
 
-    def test_tampered_swap_fails_manifest_keeps_swap_and_leaves_service_stopped(self):
-        def tamper(swap):
-            (swap / 'autonomy-controller.py').write_text('# not the release\n')
+    def test_unreadable_incoming_refuses_before_stopping_anything(self):
+        self.interrupt_rollback()
+        (self.incoming / lc.SNAPSHOT_RECORD).unlink()
+        with self.assertRaisesRegex(lc.LifecycleError, 'no readable SNAPSHOT.json'):
+            self.recover()
+        self.assertEqual(self.service.verbs, [])
+        self.assertTrue(self.incoming.exists())
+        self.assertTrue(self.record.exists())
 
-        swap = self.interrupt_rollback(tamper_swap=tamper)
+    def test_tampered_incoming_fails_manifest_keeps_record_and_leaves_service_stopped(self):
+        def tamper(incoming):
+            (incoming / 'autonomy-controller.py').write_text('# not the release\n')
+
+        self.interrupt_rollback(tamper_incoming=tamper)
         self.service.active = True
         with self.assertRaisesRegex(lc.LifecycleError, 'fails MANIFEST verification'):
             self.recover()
-        # Stopped on purpose: a tree that fails MANIFEST must not run. The swap stays for a retry.
         self.assertEqual(self.service.verbs, ['stop'])
-        self.assertTrue(swap.exists())
+        self.assertTrue(self.record.exists())
 
     def test_unhealthy_restored_tree_while_running_raises_and_leaves_service_stopped(self):
-        # Fails without the fix: recover used to return exit 0 and report the service as running/started.
-        swap = self.interrupt_rollback()
+        self.interrupt_rollback()
         self.service.active = True
         before = len(self.history())
         with self.assertRaises(lc.LifecycleError) as ctx:
@@ -145,35 +167,41 @@ class RecoverTest(Base):
         self.assertIn('files were restored', message)
         self.assertIn('service is NOT running', message)
         self.assertFalse(self.service.active, 'an unhealthy restored tree must not be left running')
-        self.assertTrue(swap.exists(), 'swap is kept so a retry restores the same tree')
+        self.assertTrue(self.record.exists(), 'the record is kept so a retry recovers again')
         self.assertEqual(len(self.history()), before, 'no recovered record is written on failure')
 
     def test_restored_tree_failing_its_check_while_stopped_raises(self):
-        # Fails without the fix: a stopped service whose restored tree fails --check exited 0 before.
-        swap = self.interrupt_rollback()
+        self.interrupt_rollback()
         self.service.active = False
+        self.write_record('staged', service_active=False)
         with self.assertRaisesRegex(lc.LifecycleError, 'files were restored .*service is NOT running'):
             self.recover(check=lambda: False)
         self.assertNotIn('start', self.service.verbs)
-        self.assertTrue(swap.exists())
+        self.assertTrue(self.record.exists())
 
     def test_running_service_that_cannot_restart_raises_not_running(self):
-        # "Was running and is now stopped": the restore succeeded but start failed. Must raise, not exit 0.
         self.interrupt_rollback()
         self.service.active = True
-        # swap holds v1.1.0, so recovery restores v1.1.0; that is the tree whose start must fail.
         self.service.fail_start_for = {'v1.1.0'}
         with self.assertRaisesRegex(lc.LifecycleError, 'service is NOT running'):
             self.recover()
         self.assertFalse(self.service.active)
 
-    def test_healthy_recovery_still_exits_zero_and_clears_the_swap(self):
-        swap = self.interrupt_rollback()
+    def test_healthy_recovery_still_exits_zero_and_clears_the_record(self):
+        self.interrupt_rollback()
         self.service.active = True
         result = self.recover(check=lambda: True)
         self.assertIn('service left running', result)
         self.assertTrue(self.service.active)
-        self.assertFalse(swap.exists())
+        self.assertFalse(self.incoming.exists())
+        self.assertFalse(self.record.exists())
+
+    def test_recover_is_idempotent_after_a_completed_recovery(self):
+        self.interrupt_rollback()
+        self.recover()
+        with self.assertRaisesRegex(lc.LifecycleError, 'nothing to recover'):
+            self.recover()
+        self.assertEqual(self.world.tag(), 'v1.1.0')
 
     def test_recover_refused_inside_an_agent_session(self):
         self.interrupt_rollback()
@@ -181,6 +209,94 @@ class RecoverTest(Base):
             self.recover(environ={'OPENCODE_SESSION_ID': 'ses_example'})
         self.assertEqual(self.service.verbs, [])
         self.assertEqual(self.world.tag(), 'v1.0.0')
+
+    def test_bare_incoming_recover_through_the_update_cli_alias_restores_the_tree(self):
+        # onboarding.lifecycle_action is the CLI route for `update --recover`; the CLI tests cover the argument side.
+        self.interrupt_rollback()
+        self.record.unlink()
+        import onboarding
+        args = SimpleNamespace(recover=True, tag=None, yes=True, drain_timeout=60, health_seconds=2,
+                               install_root=self.world.install)
+        real = lc.recover
+        seen = []
+
+        def spy(target, **kw):
+            seen.append(target)
+            return real(target, **kw, sleep=self.world.answering_sleep, clock=self.world.clock, check=lambda: True)
+        with mock.patch.object(lc, 'recover', side_effect=spy), \
+                mock.patch.dict(onboarding.os.environ, {}, clear=True):
+            self.assertIn('recovered', onboarding.lifecycle_action('update', args))
+        self.assertEqual(seen, [self.world.install])
+        self.assertEqual(self.world.tag(), 'v1.1.0')
+
+    def test_bare_v1_incoming_without_record_is_restored(self):
+        # An interrupted v1.0.0 updater leaves rollback/incoming with no record at all.
+        self.interrupt_rollback()
+        self.record.unlink()
+        self.recover()
+        self.assertEqual(self.world.tag(), 'v1.1.0')
+        self.assertFalse(self.incoming.exists())
+        self.assertEqual(self.history()[-1]['result'], 'recovered')
+
+    def test_committing_record_finishes_the_commit_without_restoring(self):
+        # The install already is the target (v1.0.0). Incoming is still present: finish the store move.
+        self.interrupt_rollback()
+        self.write_record('committing')
+        self.recover(check=lambda: True)
+        self.assertEqual(self.world.tag(), 'v1.0.0', 'a committing record must not restore v1.1.0')
+        self.assertFalse(self.incoming.exists())
+        self.assertTrue((self.world.install / 'rollback' / 'previous' / 'VERSION').exists())
+        self.assertFalse(self.record.exists())
+        self.assertIsNone(storage.transition_pending(self.world.install))
+
+    def test_committing_record_with_incoming_already_moved_only_clears_the_record(self):
+        self.interrupt_rollback()
+        self.write_record('committing')
+        previous = self.world.install / 'rollback' / 'previous'
+        shutil.rmtree(previous)
+        self.incoming.rename(previous)
+        self.recover(check=lambda: True)
+        self.assertEqual(self.world.tag(), 'v1.0.0')
+        self.assertFalse(self.record.exists())
+
+    def test_committing_inactive_service_is_not_started_or_checked(self):
+        self.interrupt_rollback()
+        self.write_record('committing', service_active=False)
+        self.service.active = False
+        self.recover(check=lambda: False)
+        self.assertEqual(self.service.verbs, [])
+        self.assertFalse(self.record.exists())
+
+    def test_leftover_previous_old_is_tidied_without_stopping(self):
+        aside = self.world.install / 'rollback' / 'previous.old'
+        aside.mkdir(parents=True, mode=0o700)
+        result = self.recover()
+        self.assertIn('removed the leftover previous.old', result)
+        self.assertFalse(aside.exists())
+        self.assertEqual(self.service.verbs, [])
+        self.assertEqual(self.history()[-1]['result'], 'recovered')
+
+    def test_leftover_v1_swap_is_refused_before_stopping(self):
+        (self.world.install / 'rollback' / 'swap').mkdir(parents=True, mode=0o700)
+        with self.assertRaisesRegex(lc.LifecycleError, 'rollback/swap exists'):
+            self.recover()
+        self.assertEqual(self.service.verbs, [])
+
+
+class RecoverMutationAnchorTest(Base):
+    """Keeps the committing branch observable: a crash after phase=committing must not restore the old tree."""
+
+    def test_committing_branch_keeps_the_installed_target(self):
+        self.update()
+        record = self.world.install / storage.TRANSITION_RECORD
+        record.parent.mkdir(mode=0o700, exist_ok=True)
+        record.write_text(json.dumps({'id': 'x', 'action': 'update', 'from': 'v1.0.0', 'to': 'v1.1.0',
+                                      'service_active': False, 'phase': 'committing', 'created_at': 1}))
+        self.service.active = False
+        lc.recover(self.world.install, environ={}, yes=True, ask=lambda p: 'y', drain_timeout=60,
+                   sleep=self.world.answering_sleep, clock=self.world.clock)
+        self.assertEqual(self.world.tag(), 'v1.1.0')
+        self.assertFalse(record.exists())
 
 
 if __name__ == '__main__':

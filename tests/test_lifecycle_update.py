@@ -207,13 +207,24 @@ class World:
     def cleanup(self):
         self._tmp.cleanup()
 
-    def _commit(self, text: str) -> str:
+    def _commit(self, text: str, *, storage_text: str | None = None, drop_storage: bool = False) -> str:
+        """Commit the program set. storage_text replaces storage.py; drop_storage removes it (a JSON-only tree)."""
         for name in ra.EXECUTABLE_PROGRAM_FILES:
             if name == 'release_artifacts.py':
                 # A release must declare real lists, so the staged set can be read and validated.
-                (self.src_repo / name).write_text((ROOT / 'release_artifacts.py').read_text(encoding='utf-8'))
+                text = (ROOT / 'release_artifacts.py').read_text(encoding='utf-8')
+                if drop_storage:  # a JSON-only release does not declare storage.py in its own program list
+                    text = text.replace("'lifecycle.py', 'storage.py', 'install.sh'", "'lifecycle.py', 'install.sh'")
+                (self.src_repo / name).write_text(text)
                 continue
-            (self.src_repo / name).write_text(f'# {name} {text}\n')
+            if name == 'storage.py' and drop_storage:
+                (self.src_repo / name).unlink(missing_ok=True)
+                continue
+            if name == 'storage.py' and storage_text is not None:
+                (self.src_repo / name).write_text(storage_text, encoding='utf-8')
+                continue
+            body = 'SCHEMA_READ_WRITE = (1,)\n' if name == 'storage.py' else ''
+            (self.src_repo / name).write_text(f'# {name} {text}\n{body}')
         for name in ra.DATA_PROGRAM_FILES:
             (self.src_repo / name).write_text(f'{name} {text}\n')
         for name in ra.DATA_PROGRAM_DIRS:

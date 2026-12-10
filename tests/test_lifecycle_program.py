@@ -80,7 +80,7 @@ class ProgramSetTest(Base):
     def test_failed_health_after_rollback_removes_a_name_only_the_previous_set_declared(self):
         # v1.0.0 (kept in rollback/previous) declares opencode-project-safe.py; the release installed over it
         # (v1.2.0) does not. The rolled-back tree (v1.0.0) fails its check, so the current release is restored.
-        # Only _restore_from_swap's prune of the previous set removes that file again.
+        # Only abort_swap's prune of the failed attempt's set removes that file again.
         dropped = 'opencode-project-safe.py'
         kept = tuple(n for n in ra.EXECUTABLE_PROGRAM_FILES if n != dropped)
         self.publish_v110_with(executable=kept)

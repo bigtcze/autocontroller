@@ -10,6 +10,7 @@ Safety invariants (logical guards, not a sandbox):
 """
 from __future__ import annotations
 
+import ast
 import fcntl
 import hashlib
 import importlib.util
@@ -653,31 +654,90 @@ def _prune(target: Path, old: dict, keep: dict):
             _remove(target / name)
 
 
-# Two-phase swap. stage_swap keeps the pre-swap files in rollback/incoming; only
-# commit_swap (after health passes) moves them to rollback/previous. abort_swap restores
-# incoming, so a failed update leaves the previous release both installed and kept.
+# Two-phase swap used by _transition. The pre-swap files go to rollback/incoming; only commit_swap
+# (after health passes) moves them to rollback/previous. abort_swap restores incoming.
 
 def ensure_no_incoming(target: Path):
     """Refuse before anything is stopped: a leftover incoming snapshot is not ours to restore."""
     incoming = target / 'rollback' / 'incoming'
     if incoming.exists() or incoming.is_symlink():
-        raise LifecycleError('rollback/incoming exists: an earlier update did not finish; inspect it before retrying')
+        raise LifecycleError('rollback/incoming exists: an earlier transition did not finish; '
+                             'run `autocontroller update --recover` first')
 
 
 def ensure_no_swap(target: Path):
-    """S3: a leftover rollback/swap is the only copy of the release a rollback replaced. Refuse to overwrite it."""
+    """A leftover v1.0.0 rollback/swap is the only copy of the release that rollback replaced. Refuse, never overwrite."""
     swap = target / 'rollback' / 'swap'
     if swap.exists() or swap.is_symlink():
-        raise LifecycleError('rollback/swap exists: an earlier rollback did not finish; run `rollback --recover` first')
+        raise LifecycleError('rollback/swap exists: a v1.0.0 rollback did not finish; resolve it with the installed '
+                             "release's `autocontroller rollback --recover` before updating or rolling back")
 
 
-def stage_swap(target: Path, src: Path, new: dict):
-    """Snapshot the current set, then install the verified release's set `new` (read from src)."""
+def ensure_no_record(target: Path):
+    """An unfinished transition (updates/transition.json) is refused before anything is stopped."""
+    if _present(target / storage.TRANSITION_RECORD):
+        raise LifecycleError('an earlier transition did not finish; run `autocontroller update --recover` first')
+
+
+def target_schema_read_write(tree: Path) -> tuple[int, ...] | None:
+    """The SCHEMA_READ_WRITE literal of a tree's storage.py, read with ast (never imported). None: JSON-only tree."""
+    path = tree / 'storage.py'
+    if not path.is_file():
+        return None
+    try:
+        module = ast.parse(path.read_text(encoding='utf-8'), filename=str(path))
+    except (OSError, UnicodeDecodeError, SyntaxError, ValueError, TypeError, RecursionError, MemoryError) as exc:
+        raise LifecycleError(f'target storage.py is unreadable; refusing before any stop: {exc}') from exc
+    for node in module.body:
+        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == 'SCHEMA_READ_WRITE'
+                                                for t in node.targets):
+            try:
+                value = ast.literal_eval(node.value)
+            except (ValueError, TypeError, SyntaxError, RecursionError, MemoryError) as exc:
+                raise LifecycleError('target SCHEMA_READ_WRITE is not a literal; refusing before any stop') from exc
+            if not (isinstance(value, tuple) and all(type(v) is int for v in value)):
+                raise LifecycleError('target SCHEMA_READ_WRITE is not a tuple of integers; refusing before any stop')
+            return value
+    raise LifecycleError('target storage.py declares no SCHEMA_READ_WRITE; refusing before any stop')
+
+
+def current_schema_version(target: Path) -> int | None:
+    """user_version of state/controller.db, read-only. None when no database exists yet."""
+    db = target / 'state' / storage.DB_NAME
+    if not db.exists():
+        return None
+    # Raw read-only open: storage.connect would refuse a version this code cannot read, and the
+    # refusal must name the target's range instead.
+    try:
+        conn = sqlite3.connect(f'{db.resolve().as_uri()}?mode=ro', uri=True,
+                               timeout=storage.BUSY_TIMEOUT_MS / 1000)
+    except sqlite3.Error as exc:
+        raise LifecycleError(f'controller.db unreadable ({exc}); refusing before any stop') from exc
+    try:
+        return int(conn.execute('PRAGMA user_version').fetchone()[0])
+    except (sqlite3.Error, storage.StorageError, TypeError, ValueError) as exc:
+        raise LifecycleError(f'controller.db unreadable ({exc}); refusing before any stop') from exc
+    finally:
+        conn.close()
+
+
+def ensure_transition_allowed(target: Path, tree: Path, verb: str):
+    """Every refusal that can be decided before the service is stopped (D4, D6 items 9 and 14).
+
+    `verb` is 'update' or 'rollback', used in the JSON-only refusal wording. Reads only; never writes.
+    """
     ensure_no_incoming(target)
-    old = installed_program(target)
-    snapshot(target, target / 'rollback' / 'incoming', old)
-    install_program_files(src, target, new)
-    _prune(target, old, new)
+    ensure_no_swap(target)
+    ensure_no_record(target)
+    if not (target / 'state' / storage.DB_NAME).exists():
+        return  # no SQLite state yet: a JSON-only target is allowed (D6 item 14)
+    allowed = target_schema_read_write(tree)
+    if allowed is None:
+        raise LifecycleError(f'{verb} to a JSON-only release is unsupported once SQLite state is authoritative')
+    version = current_schema_version(target)
+    if version not in allowed:
+        raise LifecycleError(f'{verb} refused: controller.db schema {version} is not readable/writable by the target '
+                             f'(supports {list(allowed)}); nothing was stopped')
 
 
 def commit_swap(target: Path):
@@ -903,6 +963,86 @@ def _forget_readiness(target: Path):
     (target / 'state' / CONTROLLER_READY).unlink(missing_ok=True)
 
 
+TRANSITION_RESULTS = {'update': ('rolled_back', 'rollback_unhealthy'),
+                      'rollback': ('failed_restored', 'failed_unhealthy')}
+
+
+def _write_transition(target: Path, doc: dict):
+    path = target / storage.TRANSITION_RECORD
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _write_json(path, doc)
+
+
+def _transition(target: Path, action: str, source_tree: Path, source_program: dict, *, source_absent=(),
+                from_tag: str | None, to_tag: str | None, drain_timeout: float, health_seconds: int, check,
+                sleep, clock, ready_timeout: float):
+    """The one version transition used by update and rollback (D4 steps 1-8).
+
+    Preconditions, then the record (staged), stop, snapshot into rollback/incoming, install and prune,
+    verify. Success: record committing, commit_swap (incoming becomes previous), history, remove record.
+    Failure: stop, abort_swap (restore incoming), verify the restore, history, remove record, raise.
+    """
+    ensure_transition_allowed(target, source_tree, action)
+    current = installed_program(target)
+    doc = {'id': secrets.token_hex(8), 'action': action, 'from': from_tag, 'to': to_tag,
+           'service_active': needs_stop(unit_state()), 'phase': 'staged', 'created_at': int(time.time())}
+    record = target / storage.TRANSITION_RECORD
+    _write_transition(target, doc)
+    try:
+        active = _stop_after_drain(target, drain_timeout, sleep, clock)
+    except Exception:
+        # Nothing was stopped or changed: no record may stay, or the controller would sit in candidate mode.
+        _remove(record)
+        raise
+    try:
+        snapshot(target, target / storage.ROLLBACK_INCOMING, current)
+        install_program_files(source_tree, target, source_program, source_absent)
+        _prune(target, current, source_program)
+    except Exception:
+        # Restore incoming first (a no-op when the snapshot never completed), then start a service that ran.
+        # The record goes only after both, so a failed restore leaves it for recover.
+        abort_swap(target)
+        if active:
+            start_service()
+        _remove(record)
+        raise
+    reasons: list[str] = []
+    ok = verified(target, active=active, health_seconds=health_seconds, check=check, sleep=sleep, clock=clock,
+                  ready_timeout=ready_timeout, reasons=reasons)
+    if ok:
+        _write_transition(target, {**doc, 'phase': 'committing'})
+        commit_swap(target)
+        append_history(target, {'action': action, 'from': from_tag, 'to': to_tag, 'result': 'ok'})
+        _remove(record)
+        return
+    reason = '; '.join(reasons) or 'health check failed'
+    _stop_unhealthy(target)
+    abort_swap(target)
+    restore_reasons: list[str] = []
+    restored = verified(target, active=active, health_seconds=health_seconds, check=check, sleep=sleep,
+                        clock=clock, ready_timeout=ready_timeout, reasons=restore_reasons)
+    restore_reason = '; '.join(restore_reasons) or 'restore health check failed'
+    entry = {'action': action, 'from': from_tag, 'to': to_tag,
+             'result': TRANSITION_RESULTS[action][0 if restored else 1], 'reason': reason}
+    if not restored:
+        entry['restore_reason'] = restore_reason
+    append_history(target, entry)
+    _remove(record)
+    if action == 'update':
+        if active:
+            state = 'restored and running' if restored else 'restored but NOT healthy; inspect the service'
+        else:
+            state = ('restored (service was stopped and is not started; its check passes)' if restored
+                     else 'restored but its check FAILS; inspect the install')
+        if not restored:
+            state += f' ({restore_reason})'
+        raise LifecycleError(f'update to {to_tag} failed its health check ({reason}); '
+                             f'previous {from_tag or "version"} {state}')
+    outcome = ('the current release was restored' if restored else
+               f'the current release was restored but NOT healthy ({restore_reason})')
+    raise LifecycleError(f'rollback to {to_tag} failed its health check ({reason}); {outcome}')
+
+
 def update(target: Path, repo: str, *, gh, tag: str | None = None, yes: bool = False, environ,
            ask=input, drain_timeout: float = DEFAULT_DRAIN_TIMEOUT, health_seconds: int = 30,
            check=None, sleep=time.sleep, clock=time.monotonic, ready_timeout: float = DEFAULT_READY_TIMEOUT) -> str:
@@ -913,6 +1053,7 @@ def update(target: Path, repo: str, *, gh, tag: str | None = None, yes: bool = F
         check_history(target)
         ensure_no_incoming(target)
         ensure_no_swap(target)
+        ensure_no_record(target)
         staging = fresh_staging(target)
         stage = stage_release(gh, repo, staging, tag)
         before = installed_version(target)
@@ -930,51 +1071,13 @@ def update(target: Path, repo: str, *, gh, tag: str | None = None, yes: bool = F
         except LifecycleError:
             _remove(staging)
             raise
-        active = _stop_after_drain(target, drain_timeout, sleep, clock)
         try:
-            stage_swap(target, stage['src'], new_program)
-        except BaseException:
-            # A half-written install must be restored before anything is started again.
-            abort_swap(target)
-            if active: start_service()
-            raise
-        reasons: list[str] = []
-        ok = verified(target, active=active, health_seconds=health_seconds, check=check, sleep=sleep, clock=clock,
-                      ready_timeout=ready_timeout, reasons=reasons)
-        if ok:
-            commit_swap(target)
-            append_history(target, {'action': 'update', 'from': before, 'to': stage['tag'], 'result': 'ok'})
+            _transition(target, 'update', stage['src'], new_program, from_tag=before, to_tag=stage['tag'],
+                        drain_timeout=drain_timeout, health_seconds=health_seconds, check=check, sleep=sleep,
+                        clock=clock, ready_timeout=ready_timeout)
+        finally:
             _remove(staging)
-            return f'updated {before or "unknown"} -> {stage["tag"]}'
-        reason = '; '.join(reasons) or 'health check failed'
-        _stop_unhealthy(target)
-        abort_swap(target)
-        restore_reasons: list[str] = []
-        restored = verified(target, active=active, health_seconds=health_seconds, check=check, sleep=sleep,
-                            clock=clock, ready_timeout=ready_timeout, reasons=restore_reasons)
-        restore_reason = '; '.join(restore_reasons) or 'restore health check failed'
-        entry = {'action': 'update', 'from': before, 'to': stage['tag'],
-                 'result': 'rolled_back' if restored else 'rollback_unhealthy', 'reason': reason}
-        if not restored:
-            entry['restore_reason'] = restore_reason
-        append_history(target, entry)
-        _remove(staging)
-        if active:
-            state = 'restored and running' if restored else 'restored but NOT healthy; inspect the service'
-        else:
-            state = ('restored (service was stopped and is not started; its check passes)' if restored
-                     else 'restored but its check FAILS; inspect the install')
-        if not restored:
-            state += f' ({restore_reason})'
-        raise LifecycleError(f'update to {stage["tag"]} failed its health check ({reason}); '
-                             f'previous {before or "version"} {state}')
-
-
-def _restore_from_swap(target: Path, swap: Path, prev_program: dict, current: dict):
-    """Restore the release held in rollback/swap, then remove names only the previous set declared."""
-    install_program_files(swap, target, *snapshot_program(swap))
-    _prune(target, prev_program, current)
-    _remove(swap)
+        return f'updated {before or "unknown"} -> {stage["tag"]}'
 
 
 def rollback(target: Path, *, yes: bool = False, environ, ask=input, drain_timeout: float = DEFAULT_DRAIN_TIMEOUT,
@@ -987,54 +1090,16 @@ def rollback(target: Path, *, yes: bool = False, environ, ask=input, drain_timeo
         raise LifecycleError('no previous release is kept; nothing to roll back to')
     with operation(target):
         check_history(target)
-        # S3: a leftover swap is refused before anything is stopped; it is resolved by --recover.
         ensure_no_swap(target)
         before = installed_version(target)
         target_version = _read_json(previous / 'VERSION')
         target_tag = target_version.get('tag') if isinstance(target_version, dict) else None
         # Every read that can refuse happens before the service is stopped.
         prev_program, prev_absent = snapshot_program(previous)
-        current = installed_program(target)
-        active = _stop_after_drain(target, drain_timeout, sleep, clock)
-        swap = target / 'rollback' / 'swap'
-        _remove(swap)
-        snapshot(target, swap, current)
-        try:
-            install_program_files(previous, target, prev_program, prev_absent)
-            _prune(target, current, prev_program)
-        except BaseException:
-            # Partly written: put the current release back before anything can start.
-            _restore_from_swap(target, swap, prev_program, current)
-            raise
-        reasons: list[str] = []
-        ok = verified(target, active=active, health_seconds=health_seconds, check=check, sleep=sleep, clock=clock,
-                      ready_timeout=ready_timeout, reasons=reasons)
-        if not ok:
-            reason = '; '.join(reasons) or 'health check failed'
-            _stop_unhealthy(target)
-            _restore_from_swap(target, swap, prev_program, current)
-            restore_reasons: list[str] = []
-            restored = verified(target, active=active, health_seconds=health_seconds, check=check, sleep=sleep,
-                                clock=clock, ready_timeout=ready_timeout, reasons=restore_reasons)
-            restore_reason = '; '.join(restore_reasons) or 'restore health check failed'
-            entry = {'action': 'rollback', 'from': before, 'to': target_tag,
-                     'result': 'failed_restored' if restored else 'failed_unhealthy',
-                     'reason': reason}
-            if not restored:
-                entry['restore_reason'] = restore_reason
-            append_history(target, entry)
-            outcome = ('the current release was restored' if restored else
-                       f'the current release was restored but NOT healthy ({restore_reason})')
-            raise LifecycleError(f'rollback to {target_tag} failed its health check ({reason}); {outcome}')
-        # The previous store now holds the release we just left, so a rollback can itself be undone.
-        # N4: the old store is renamed aside, not deleted first, so a crash at any point leaves a
-        # recoverable state: previous, previous.old or swap always holds the release that was replaced.
-        aside = previous.with_name('previous.old')
-        _remove(aside)
-        os.replace(previous, aside)
-        os.replace(swap, previous)
-        _remove(aside)
-        append_history(target, {'action': 'rollback', 'from': before, 'to': target_tag, 'result': 'ok'})
+        _transition(target, 'rollback', previous, prev_program, source_absent=prev_absent,
+                    from_tag=before, to_tag=target_tag, drain_timeout=drain_timeout,
+                    health_seconds=health_seconds, check=check, sleep=sleep, clock=clock,
+                    ready_timeout=ready_timeout)
         return f'rolled back {before or "unknown"} -> {target_tag or "unknown"}'
 
 
@@ -1042,95 +1107,90 @@ def _present(path: Path) -> bool:
     return path.exists() or path.is_symlink()
 
 
-def _recovery_state(rollback: Path) -> str:
-    """Which leftover a rollback crash left (N4). Each shape maps to exactly one action.
-
-    restore: swap with previous still in place and no previous.old. The crash came before the store
-             commit, so the install may already hold the previous release. The replaced tree in swap
-             is restored and swap removed; previous (the kept store) is not touched.
-    finish:  swap with previous missing, or with previous.old beside it. The rollback passed its health
-             check and was inside the commit, so the install already is the previous release. Only the
-             store moves: swap becomes previous and previous.old is removed.
-    tidy:    previous.old with no swap. The commit completed; only the aside copy is left.
-
-    swap, previous and previous.old together cannot come from this code and are refused.
-    """
-    swap = _present(rollback / 'swap')
-    prev = _present(rollback / 'previous')
-    aside = _present(rollback / 'previous.old')
-    if swap and prev and aside:
-        raise LifecycleError('rollback store is inconsistent (swap, previous and previous.old all present); '
-                             'inspect rollback/ before recovering')
-    if swap and (aside or not prev):
-        return 'finish'
-    if swap:
-        return 'restore'
-    if aside:
-        return 'tidy'
-    raise LifecycleError('no rollback/swap to recover')
+def _read_record(target: Path) -> dict | None:
+    """The transition record, or None when absent. A present but unreadable record refuses (fail closed)."""
+    path = target / storage.TRANSITION_RECORD
+    if not _present(path):
+        return None
+    doc = _read_json(path)
+    if (not isinstance(doc, dict) or doc.get('action') not in TRANSITION_RESULTS
+            or doc.get('phase') not in ('staged', 'committing')):
+        raise LifecycleError('updates/transition.json is unreadable or has an unknown action/phase; '
+                             'inspect it before recovering')
+    return doc
 
 
 def recover(target: Path, *, yes: bool = False, environ, ask=input, drain_timeout: float = DEFAULT_DRAIN_TIMEOUT,
             health_seconds: int = 30, check=None, sleep=time.sleep, clock=time.monotonic,
             ready_timeout: float = DEFAULT_READY_TIMEOUT) -> str:
-    """S3/N4: resolve a leftover rollback by restoring, finishing or tidying it, never by guessing.
+    """Finish or undo an interrupted version transition (`rollback --recover` or `update --recover`).
 
-    `swap` holds the release a rollback replaced, copied before any program file moved. The leftover
-    shape decides the action (see _recovery_state). A leftover `incoming` is not handled here: it is an
-    interrupted update, and it blocks further updates until a human inspects it. abort_swap restores
-    `incoming` only inside the update process that created it.
+    staged (a record in phase staged, or a bare v1.0.0 rollback/incoming): restore incoming, verify, clear the record.
+    committing: the install already is the target. Finish the store move (incoming -> previous) if it is still
+    pending, verify only when the service was active, then clear the record.
+    A leftover v1.0.0 previous.old is deleted. A leftover rollback/swap is refused (v1.0.0 shape).
+    Each step is idempotent: a crash at any point is finished by the next call.
     """
-    refuse_agent(environ, 'rollback --recover')
-    confirm('Recover the interrupted rollback', yes=yes, ask=ask)
-    rollback = target / 'rollback'
-    swap = rollback / 'swap'
-    store = rollback / 'previous'
-    aside = rollback / 'previous.old'
+    refuse_agent(environ, 'recover')
+    confirm('Recover the interrupted version transition', yes=yes, ask=ask)
+    record_path = target / storage.TRANSITION_RECORD
+    incoming = target / storage.ROLLBACK_INCOMING
+    aside = target / 'rollback' / 'previous.old'
     with operation(target):
-        state = _recovery_state(rollback)
-        if state == 'tidy':
-            # Changes no program file, so the service is not stopped.
+        ensure_no_swap(target)
+        doc = _read_record(target)
+        if doc is None and not _present(incoming):
+            if not _present(aside):
+                raise LifecycleError('nothing to recover: no transition record, rollback/incoming or previous.old')
             version = installed_version(target)
             _remove(aside)
             append_history(target, {'action': 'rollback', 'from': version, 'to': version, 'result': 'recovered'})
-            return 'removed the leftover previous.old; the rollback had already completed'
-        # Every read that can refuse happens before the service is stopped.
-        swapped_from = installed_version(swap)
-        if state == 'restore':
-            program, absent = snapshot_program(swap)
-            attempted = installed_program(target)
-        active = _stop_after_drain(target, drain_timeout, sleep, clock)
-        if state == 'restore':
-            # A failure here keeps swap, so a retry restores the same tree again.
-            install_program_files(swap, target, program, absent)
-            _prune(target, attempted, program)
+            return 'removed the leftover previous.old; the transition had already completed'
+        if doc is not None and doc['phase'] == 'committing':
+            # Changes no program file. Verification and any start happen only for a service that was active.
+            active = bool(doc.get('service_active'))
+            if _present(incoming):
+                commit_swap(target)
+            if active:
+                reasons: list[str] = []
+                if not verified(target, active=True, health_seconds=health_seconds, check=check, sleep=sleep,
+                                clock=clock, ready_timeout=ready_timeout, reasons=reasons):
+                    _stop_unhealthy(target)
+                    raise LifecycleError('the committed transition is NOT healthy and the service is NOT running '
+                                         f'({"; ".join(reasons) or "health check failed"}); '
+                                         'transition record kept; inspect before retrying')
+            record_path.unlink(missing_ok=True)
+            _remove(aside)
+            append_history(target, {'action': doc['action'], 'from': doc.get('from'),
+                                    'to': installed_version(target), 'result': 'recovered'})
+            return 'finished the committed transition; service left ' + ('running' if active else 'stopped')
+        # staged: the install may hold a partial set; incoming is the only copy of what it replaced.
+        from_tag = doc.get('from') if doc else installed_version(incoming)
+        if _present(incoming):
+            snapshot_program(incoming)  # every read that can refuse happens before the service is stopped
+            installed_program(target)
+        was_active = _stop_after_drain(target, drain_timeout, sleep, clock)
+        # The record says whether the service ran before the transition; a crash may have stopped it since.
+        active = bool(doc['service_active']) if doc else was_active
+        abort_swap(target)
         problems = manifest_problems(target)
         if problems:
-            # Left stopped on purpose: a tree that fails MANIFEST must not run. swap and aside are kept.
-            raise LifecycleError('tree fails MANIFEST verification (service left stopped); rollback store kept: '
+            raise LifecycleError('tree fails MANIFEST verification (service left stopped); transition record kept: '
                                  + '; '.join(problems[:3]))
-        # Fail closed: the tree must pass the same health rule a rollback applies. Failure stops it again,
-        # keeps the leftovers for a retry, and raises so the exit code is nonzero.
-        reasons: list[str] = []
+        reasons = []
         ok = verified(target, active=active, health_seconds=health_seconds, check=check, sleep=sleep, clock=clock,
                       ready_timeout=ready_timeout, reasons=reasons)
         if not ok:
             reason = '; '.join(reasons) or 'health check failed'
             _stop_unhealthy(target)
-            what = 'recovered files were restored' if state == 'restore' else 'rollback store was not finished'
-            raise LifecycleError(f'{what} (rollback/swap kept) but the service is NOT running: '
-                                 f'the tree failed its health check ({reason}); inspect before retrying')
-        if state == 'restore':
-            _remove(swap)
-        else:
-            _remove(store)
-            os.replace(swap, store)
-            _remove(aside)
-        # `from` is the version the interrupted operation started from (read from swap, before it moved);
-        # `to` is the version now installed.
-        append_history(target, {'action': 'rollback', 'from': swapped_from, 'to': installed_version(target),
-                                'result': 'recovered'})
-    return 'recovered the interrupted rollback; service left ' + ('running' if active else 'stopped')
+            raise LifecycleError('recovered files were restored (transition record kept) but the service is NOT '
+                                 f'running: the tree failed its health check ({reason}); inspect before retrying')
+        record_path.unlink(missing_ok=True)
+        _remove(aside)
+        # The record names the interrupted transition (from -> to); a bare incoming has only its snapshot's version.
+        append_history(target, {'action': doc['action'] if doc else 'update', 'from': from_tag,
+                                'to': doc.get('to') if doc else installed_version(target), 'result': 'recovered'})
+    return 'recovered the interrupted transition; service left ' + ('running' if active else 'stopped')
 
 
 def check_history(target: Path):
@@ -1309,9 +1369,11 @@ def diagnose(target: Path, *, unit_dir: Path, bin_dir: Path) -> tuple[list[str],
         if (target / f'.{name}.new').exists():
             warnings.append(f'interrupted install left .{name}.new; reinstall or remove it')
     if (target / 'rollback' / 'incoming').exists() or (target / 'rollback' / 'incoming').is_symlink():
-        failures.append('rollback/incoming exists: an earlier update did not finish; inspect it before updating')
+        failures.append('rollback/incoming exists: an earlier transition did not finish; '
+                        'run `autocontroller update --recover`')
     if (target / 'rollback' / 'swap').exists() or (target / 'rollback' / 'swap').is_symlink():
-        failures.append('rollback/swap exists: an earlier rollback did not finish; run `autocontroller rollback --recover`')
+        failures.append('rollback/swap exists (v1.0.0 leftover): resolve it with the installed release\'s '
+                        '`autocontroller rollback --recover` before updating or rolling back')
     aside = target / 'rollback' / 'previous.old'
     if aside.exists() or aside.is_symlink():
         # A leftover aside copy with no swap: the rollback finished, only the old store was not removed.
@@ -1580,10 +1642,14 @@ def status_lines(target: Path, *, active: bool | None) -> list[str]:
     kept = rollback.get('tag') if isinstance(rollback, dict) else None
     lines.append(f'previous kept for rollback: {kept or "none"}')
     if (target / 'rollback' / 'incoming').exists():
-        lines.append('rollback/incoming: present (an update did not finish)')
+        lines.append('rollback/incoming: present (an earlier transition did not finish; run `autocontroller update --recover`)')
     reason = storage.transition_pending(target)
     if reason:
         lines.append(f'transition: awaiting commit/recovery ({reason})')
+        doc = _read_json(target / storage.TRANSITION_RECORD)
+        if isinstance(doc, dict):
+            lines.append(f'transition record: action={doc.get("action")} phase={doc.get("phase")} '
+                         f'from={doc.get("from")} to={doc.get("to")}')
     lines.extend(_db_status_lines(target, _disabled_projects(target)))
     drain = [n for n in (DRAIN_REQUEST, DRAIN_READY) if (target / 'state' / n).exists()]
     lines.append(f'drain files: {", ".join(drain) or "none"}')

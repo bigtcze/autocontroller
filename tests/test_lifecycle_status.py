@@ -402,7 +402,8 @@ class StatusTest(unittest.TestCase):
         (self.target / 'rollback' / 'incoming').mkdir()
         lines = self.lines()
         self.assertIn('previous kept for rollback: v0.9.0', lines)
-        self.assertIn('rollback/incoming: present (an update did not finish)', lines)
+        self.assertIn('rollback/incoming: present (an earlier transition did not finish; '
+                      'run `autocontroller update --recover`)', lines)
 
 
 if __name__ == '__main__':
