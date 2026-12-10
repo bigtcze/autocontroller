@@ -549,12 +549,14 @@ class MemoryGrantCleanupTests(SettledBase):
     def test_memory_grant_is_removed_after_a_verified_release(self):
         issue = self.add_backlog('Feature M1')
         self.selection_then_code(issue, self.finish_pr_code(issue))
-        grant = self.world.worker('alpha').pdir / 'memory-grant.json'
         self.drive('alpha', 1)  # selection
-        grant.write_text('{}', encoding='utf-8')  # the grant written for the coding session
+        cdb.seed_memory_grant(self.world.state, 'alpha', {'token': 'tok-settled', 'repo': R, 'kind': 'issue',
+                                                          'number': issue, 'used': 0, 'queries': [], 'returned': [],
+                                                          'records': 0, 'feedback': 0})  # the grant of the coding session
         self.drive('alpha', 1)  # coding settles, the controller releases the marker and the grant
         self.assertFalse(self.pending_marker().exists())
-        self.assertFalse(grant.exists(), 'the memory grant is removed with the released marker')
+        self.assertIsNone(cdb.read_memory_grant(self.world.state, 'alpha'),
+                          'the memory grant is removed with the released marker')
 
 
 class AgentObstacleRetryE2ETests(SettledBase):

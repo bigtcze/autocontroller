@@ -67,6 +67,51 @@ def read_budget(path, default=None):
         store.close()
 
 
+def seed_memory_grant(state_home, project: str, grant: dict | None) -> None:
+    """Set the memory grant row of ``project`` (None clears it). The project must be registered."""
+    store = storage.Store(ensure_db(Path(state_home) / storage.DB_NAME))
+    try:
+        with store.write() as tx:
+            tx.set_memory_grant(project, None if grant is None else dict(grant))
+    finally:
+        store.close()
+
+
+def read_memory_grant(state_home, project: str, default=None):
+    """The memory grant row of ``project`` (load_memory_grant), or ``default`` when absent or controller.db is missing."""
+    try:
+        store = storage.Store(Path(state_home) / storage.DB_NAME, readonly=True)
+    except storage.StorageError:
+        return default
+    try:
+        grant = store.load_memory_grant(project)
+    finally:
+        store.close()
+    return default if grant is None else grant
+
+
+def seed_memory_counters(state_home, increments: dict) -> None:
+    """Add to the operational memory counters in controller.db (created on first use)."""
+    store = storage.Store(ensure_db(Path(state_home) / storage.DB_NAME))
+    try:
+        with store.write() as tx:
+            tx.add_memory_counters(dict(increments))
+    finally:
+        store.close()
+
+
+def read_memory_counters(state_home, default=None):
+    """The operational memory counters (load_memory_counters), or ``default`` when controller.db is missing."""
+    try:
+        store = storage.Store(Path(state_home) / storage.DB_NAME, readonly=True)
+    except storage.StorageError:
+        return default
+    try:
+        return store.load_memory_counters()
+    finally:
+        store.close()
+
+
 def ensure_owned_task(state_home, project: str) -> None:
     """Create the owned unfinished task of ``project`` when none exists (the wrapper's marker needs one)."""
     store = storage.Store(ensure_db(Path(state_home) / storage.DB_NAME))

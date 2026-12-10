@@ -1543,7 +1543,7 @@ class ProjectWorker:
             finally:
                 self.current=None
             if self.global_cfg.get("_memory_runtime") is not None and not self.has_marker():
-                (self.pdir/"memory-grant.json").unlink(missing_ok=True)
+                self.clear_memory_grant()
             # Only a turn the wrapper admitted is an attempt: it increments resume_attempts on the marker. A refusal
             # (quota evidence changed, root not stopped, API outage, live guard) changes nothing and counts nothing.
             if budgeted and self.resume_attempts()>attempts_before and not self.stop.is_set() \
@@ -1727,8 +1727,15 @@ class ProjectWorker:
             self.notice("settled-release",f"settled cycle release refused; {tail}: {str(exc)[:200]}")
             return False
         if self.global_cfg.get("_memory_runtime") is not None:
-            (self.pdir/"memory-grant.json").unlink(missing_ok=True)
+            self.clear_memory_grant()
         return True
+
+    def clear_memory_grant(self):
+        """Drop the project's memory grant row. A failure is logged, never raised: a stale row is rotated by the next grant."""
+        try:
+            with self.db.write() as tx: tx.set_memory_grant(self.name,None)
+        except (storage.StorageError,sqlite3.Error):
+            LOG.exception("%s: cannot clear the memory grant; the next grant rotates it",self.name)
 
     def checkout_head(self) -> str | None:
         """HEAD of the checkout, or None when it cannot be read (the evidence gate then fails closed)."""

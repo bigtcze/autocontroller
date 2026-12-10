@@ -7,6 +7,8 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import storage
+import sys
 import tarfile
 import tempfile
 import threading
@@ -85,10 +87,66 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(self.b.rows,{})
     def test_grant_resume_preserves_budget_and_identity(self):
         with tempfile.TemporaryDirectory() as tmp:
-            p=Path(tmp);token=m.grant(p,p,'own/alpha','issue',1,False);g=m.read(p/'memory-grant.json');g['used']=321;m.atomic(p/'memory-grant.json',g)
-            self.assertEqual(token,m.grant(p,p,'own/alpha','issue',1,True));self.assertEqual(m.read(p/'memory-grant.json')['used'],321)
-            with self.assertRaises(m.MemoryError):m.grant(p,p,'own/alpha','issue',2,True)
-            self.assertNotEqual(token,m.grant(p,p,'own/alpha','issue',1,False))
+            state=Path(tmp)/'state';pdir=state/'projects'/'alpha'
+            cdb.register_project(state,'alpha','own/alpha',Path(tmp)/'alpha')
+            token=m.grant(state,pdir,'own/alpha','issue',1,False)
+            g=cdb.read_memory_grant(state,'alpha');g['used']=321;cdb.seed_memory_grant(state,'alpha',g)
+            self.assertEqual(token,m.grant(state,pdir,'own/alpha','issue',1,True));self.assertEqual(cdb.read_memory_grant(state,'alpha')['used'],321)
+            with self.assertRaises(m.MemoryError):m.grant(state,pdir,'own/alpha','issue',2,True)
+            self.assertNotEqual(token,m.grant(state,pdir,'own/alpha','issue',1,False))
+
+def isolate_install_root(test, tmp):
+    """Point memory.ROOT (the install root for transition and lock checks) at a temp dir, never the checkout."""
+    patcher=patch.object(m,'ROOT',Path(tmp)/'install');Path(tmp, 'install').mkdir(exist_ok=True)
+    patcher.start();test.addCleanup(patcher.stop)
+
+class OperationalCounterTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
+        isolate_install_root(self,self.tmp.name)
+        self.state=Path(self.tmp.name)/'state';self.root=self.state/'memory';self.root.mkdir(parents=True)
+        cdb.ensure_db(self.state/storage.DB_NAME)
+    def test_counters_round_trip_and_prom_textfile_is_generated_from_totals(self):
+        m.update_metrics(self.root,{'search_total':2,'context_bytes_total':10})
+        m.update_metrics(self.root,{'search_total':1,'record_total':1})
+        self.assertEqual(cdb.read_memory_counters(self.state),{'search_total':3,'context_bytes_total':10,'record_total':1})
+        prom=(self.root/'memory-operations.prom').read_text()
+        self.assertIn('autocontroller_memory_search_total 3\n',prom)
+        self.assertIn('autocontroller_memory_record_total 1\n',prom)
+        self.assertFalse((self.root/'metrics.json').exists())
+
+class RuntimeCounterGateTests(unittest.TestCase):
+    """Engram startup before activation (candidate mode, updater health check) must neither fail nor write controller.db."""
+    def setUp(self):
+        self.tmp=Path(tempfile.mkdtemp(prefix='runtime-counters-'));self.addCleanup(lambda:__import__('shutil').rmtree(self.tmp,ignore_errors=True))
+        self.state=self.tmp/'state';self.install=self.tmp/'install';self.install.mkdir()
+        self.sock_dir=self.tmp/'sock';self.sock_dir.mkdir(mode=0o700)
+        for target in (patch.object(m,'socket_path',return_value=self.sock_dir/'engram.sock'),patch.object(m,'ROOT',self.install)):
+            target.start();self.addCleanup(target.stop)
+        self.r=m.Runtime(self.state);self.addCleanup(self.r.close)
+        folder=self.r.root/'gen-0123456789abcdef';folder.mkdir(mode=0o700);(folder/'engram').write_text('old');(folder/'data').mkdir()
+        c=sqlite3.connect(folder/'data/engram.db')
+        try:c.execute('CREATE TABLE knowledge (v TEXT)');c.commit()
+        finally:c.close()
+        m.atomic(self.r.active,{'generation':folder.name,'version':'v3.1.0'})
+    def startup_with_upgrade_unavailable(self):
+        # The existing healthy generation is used; the upgrade lookup fails, which records upgrade_failure_total.
+        with patch.object(self.r,'latest',side_effect=OSError('network')),patch.object(self.r,'start_process',return_value={'version':'3.1.0'}),patch.object(self.r.api,'health',return_value={'version':'3.1.0'}):
+            self.r.startup()
+    def assert_nothing_recorded(self):
+        self.assertFalse((self.r.root/'memory-operations.prom').exists(),'no textfile is generated without controller.db')
+    def test_startup_without_database_is_not_failed_and_creates_nothing(self):
+        self.assertFalse((self.state/storage.DB_NAME).exists())
+        self.startup_with_upgrade_unavailable()
+        self.assertFalse((self.state/storage.DB_NAME).exists(),'startup never creates controller.db')
+        self.assertEqual(self.r.current().name,'gen-0123456789abcdef','the existing generation stays active')
+        self.assert_nothing_recorded()
+    def test_startup_with_transition_pending_is_not_failed_and_writes_no_counters(self):
+        cdb.ensure_db(self.state/storage.DB_NAME)
+        (self.install/'updates').mkdir();(self.install/'updates'/'transition.json').write_text('{}')
+        self.startup_with_upgrade_unavailable()
+        self.assertEqual(cdb.read_memory_counters(self.state,{}),{},'no counter row is written while a transition is pending')
+        self.assert_nothing_recorded()
 
 # Lifecycle tests inject upstream transport/start behavior and real local files.
 class SocketDirectoryTests(unittest.TestCase):
@@ -122,6 +180,8 @@ class SocketDirectoryTests(unittest.TestCase):
 class RuntimeTests(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
+        isolate_install_root(self,self.tmp.name)
+        cdb.ensure_db(Path(self.tmp.name)/storage.DB_NAME)  # production activates controller.db before startup
         # Never touch the real /run/user/<uid> socket: it may belong to the
         # production Engram. Use a private 0700 directory instead.
         self.sock_dir=Path(tempfile.mkdtemp(prefix='engram-test-'));self.sock_dir.chmod(0o700)
@@ -176,6 +236,16 @@ class RuntimeTests(unittest.TestCase):
         old=self.old()
         with patch.object(self.r,'latest',side_effect=OSError('network')) as latest,patch.object(self.r,'start_process',return_value={'version':'3.1.0'}) as start,patch.object(self.r.api,'health',return_value={'version':'3.1.0'}):
             self.r.startup();self.r.startup();latest.assert_called_once();start.assert_called_with(old)
+    def test_successful_upgrade_is_counted(self):
+        old=self.old();release=('v3.2.0','asset','checks','engram.tar.gz')
+        with patch.object(self.r,'latest',return_value=release),patch.object(self.r,'stage',return_value=old) as stage,patch.object(self.r,'start_process',return_value={'version':'3.2.0'}),patch.object(self.r.api,'health',return_value={'version':'3.2.0'}):
+            self.r.startup()
+        stage.assert_called_once()
+        self.assertEqual(cdb.read_memory_counters(self.tmp.name,{}).get('upgrade_success_total'),1)
+        self.assertNotIn('upgrade_failure_total',cdb.read_memory_counters(self.tmp.name,{}))
+    def test_counter_busy_error_is_logged_and_never_raised(self):
+        with patch.object(m,'update_metrics',side_effect=storage.StorageBusy('busy')),self.assertLogs('autocontroller.memory',level='ERROR'):
+            self.r.count({'upgrade_success_total':1})
     def test_first_install_failure_no_fallback(self):
         with patch.object(self.r,'latest',side_effect=OSError('network')):
             with self.assertRaises(m.MemoryError):self.r.startup()
@@ -209,3 +279,31 @@ class ControllerIntegrationTests(unittest.TestCase):
             with patch.object(mod,'verify_v2_service'),patch.object(mod,'load_marker',return_value={}),patch.object(mod,'resolve_pending_root',return_value='root'),patch.object(mod,'active_sessions',side_effect=[['root','child','foreign'],['foreign']]),patch.object(mod,'root_session_id',side_effect=lambda sid:'root' if sid in ('root','child') else 'foreign'),patch.object(mod,'opencode_api') as api,patch.object(mod.time,'sleep'):
                 self.assertEqual(mod.interrupt_owned(),0)
                 self.assertEqual([x.args[1] for x in api.call_args_list],['/api/session/root/interrupt','/api/session/child/interrupt']);self.assertIsNotNone(cdb.read_marker(Path(tmp),'repo'))
+
+
+class CliGuardInProcessTests(unittest.TestCase):
+    """memory.cli() in-process: the token guard is checked around the Engram call, with operation() replaced."""
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
+        self.install=Path(self.tmp.name)/'install';self.state=self.install/'state';self.root=self.state/'memory'
+        self.root.mkdir(parents=True)
+        for target in (patch.object(m,'ROOT',self.install),patch.object(m,'socket_path',return_value=Path(self.tmp.name)/'e.sock')):
+            target.start();self.addCleanup(target.stop)
+        cdb.register_project(self.state,'alpha','own/alpha',Path(self.tmp.name)/'alpha')
+        self.grant=self.state/'projects'/'alpha'/'memory-grant.json'
+        self.row={'token':'tok-old','repo':'own/alpha','kind':'issue','number':1,'used':0,'queries':[],'returned':[],'records':0,'feedback':0}
+        cdb.seed_memory_grant(self.state,'alpha',self.row)
+    def run_cli(self,token='tok-old'):
+        import io
+        import contextlib
+        with patch.object(sys,'argv',['memory.py','--grant',str(self.grant),'--token',token,'search','working directory']),\
+             patch.object(sys,'stdin',io.StringIO('')),contextlib.redirect_stdout(io.StringIO()):
+            m.cli()
+    def test_grant_rotated_during_the_engram_call_is_not_overwritten(self):
+        fresh={**self.row,'token':'tok-new','used':0}
+        def rotate(backend,g,action,arg):
+            cdb.seed_memory_grant(self.state,'alpha',fresh)  # the controller rotates the grant mid-call
+            return []
+        with patch.object(m,'operation',side_effect=rotate):
+            self.run_cli()
+        self.assertEqual(cdb.read_memory_grant(self.state,'alpha'),fresh,'the rotated row is untouched by the old session')

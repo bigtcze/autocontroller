@@ -20,6 +20,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 import memory as learning  # noqa: E402
+import storage  # noqa: E402
+import controller_db as cdb  # noqa: E402
 
 REPO = 'example-owner/demo'
 
@@ -88,7 +90,7 @@ class InspectTest(unittest.TestCase):
         self.root = self.state / 'memory'
         self.root.mkdir(parents=True)
         (self.root / 'active.json').write_text(json.dumps({'generation': 'gen-0123456789abcdef', 'version': 'v3.2.0'}))
-        (self.root / 'metrics.json').write_text(json.dumps({'search_total': 4, 'record_total': 1}))
+        cdb.seed_memory_counters(self.state, {'search_total': 4, 'record_total': 1})
         # AF_UNIX paths are short; keep the socket under the temp root directly.
         self.sock = self.tmp / 'e.sock'
 
@@ -149,8 +151,14 @@ class InspectTest(unittest.TestCase):
         with self.assertRaises(learning.MemoryError):
             learning.inspect(self.state, REPO, query='x', backend=learning.Backend(self.tmp / 'absent.sock'))
 
-    def test_unreadable_metrics_are_reported_not_fatal(self):
-        (self.root / 'metrics.json').write_text('{not json')
+    def test_missing_database_reports_no_counters(self):
+        (self.state / storage.DB_NAME).unlink()
+        lines = learning.inspect(self.state, REPO, backend=self.backend())
+        self.assertIn('operational counters: none recorded', lines)
+        self.assertFalse((self.state / storage.DB_NAME).exists(), 'inspect never creates controller.db')
+
+    def test_unreadable_database_is_reported_not_fatal(self):
+        (self.state / storage.DB_NAME).write_bytes(b'not a sqlite database')
         lines = learning.inspect(self.state, REPO, backend=self.backend())
         self.assertIn('operational counters: unreadable', lines)
 

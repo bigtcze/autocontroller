@@ -30,9 +30,12 @@ def _wait_service(ctx, want_state: str, timeout: float) -> None:
 
 
 def _upgrade_failures(ctx) -> int:
-    """upgrade_failure_total from metrics.json (0 when the file has no such key)."""
-    metrics = ssh_out(ctx, 'tester', ['cat', f'{MEMORY}/metrics.json']).strip()
-    return int(json.loads(metrics).get('upgrade_failure_total', 0))
+    """upgrade_failure_total from the memory-operations.prom textfile, generated from controller.db totals (0 when absent)."""
+    prom = ssh_out(ctx, 'tester', ['sh', '-c', f'cat {MEMORY}/memory-operations.prom 2>/dev/null || true'])
+    for line in prom.splitlines():
+        if line.startswith('autocontroller_memory_upgrade_failure_total '):
+            return int(line.split()[1])
+    return 0
 
 
 def step_engram_upgrade_rollback(ctx) -> str:
@@ -178,7 +181,7 @@ def step_collect_logs(ctx) -> str:
         ('journal-user-unit.txt', ['journalctl', f'_SYSTEMD_USER_UNIT={SERVICE}', '--no-pager', '-n', '2000'], True),
         ('journal-tester-uid.txt', ['journalctl', f'_UID={t}', '--no-pager', '-n', '2000'], True),
         ('systemctl-user-status.txt', _user_bus(ctx, 'status', SERVICE, '--no-pager'), True),
-        ('memory-state.txt', ['sh', '-c', f'ls -la {MEMORY}; for f in metrics.json checked-boot active.json failure; '
+        ('memory-state.txt', ['sh', '-c', f'ls -la {MEMORY}; for f in memory-operations.prom checked-boot active.json failure; '
                                           f'do echo "== $f"; if [ -e {MEMORY}/$f ]; then cat {MEMORY}/$f; '
                                           f'else echo "(absent)"; fi; done; true'], True),
         ('gh-calls.log', ['cat', f'{GUEST_HOME}/.local/state/vmtest/gh-calls.log'], False),

@@ -17,6 +17,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'tests'))
+import controller_db as cdb  # noqa: E402
 import lifecycle as lc  # noqa: E402
 from test_lifecycle_update import World, FakeService  # noqa: E402
 
@@ -58,7 +59,8 @@ class RemoveBase(unittest.TestCase):
         self.pdir = self.world.install / 'state' / 'projects' / 'demo-1234'
         self.pdir.mkdir(parents=True)
         (self.world.install / 'state' / 'memory').mkdir(parents=True)
-        (self.world.install / 'state' / 'memory' / 'metrics.json').write_text('{"search_total": 1}')
+        cdb.register_project(self.world.install / 'state', 'demo-1234', REPO, self.checkout)
+        cdb.seed_memory_counters(self.world.install / 'state', {'search_total': 1})
 
     def fake_systemctl(self, *verb, timeout=120):
         self.calls.append(verb)
@@ -231,13 +233,15 @@ class ConfigAndServiceTest(RemoveBase):
 
 class KeepByDefaultTest(RemoveBase):
     def test_default_keeps_checkout_state_and_memory(self):
-        (self.pdir / 'memory-grant.json').write_text('{}')
+        cdb.seed_memory_grant(self.world.install / 'state', 'demo-1234',
+                              {'token': 'tok-keep', 'repo': REPO, 'kind': 'issue', 'number': 1, 'used': 0,
+                               'queries': [], 'returned': [], 'records': 0, 'feedback': 0})
         result, _ = self.remove()
         self.assertTrue(self.checkout.is_dir())
         self.assertTrue((self.checkout / '.git').is_dir())
         self.assertTrue(self.pdir.is_dir())
-        self.assertEqual(json.loads((self.world.install / 'state' / 'memory' / 'metrics.json').read_text()),
-                         {'search_total': 1})
+        self.assertEqual(cdb.read_memory_counters(self.world.install / 'state'), {'search_total': 1})
+        self.assertIsNotNone(cdb.read_memory_grant(self.world.install / 'state', 'demo-1234'))
         self.assertIn('kept checkout', result)
         self.assertIn('memory and GitHub state kept', result)
 
@@ -250,7 +254,7 @@ class DeleteLocalDataTest(RemoveBase):
         self.assertFalse(self.checkout.exists())
         self.assertFalse(self.pdir.exists())
         self.assertTrue(other.is_dir())
-        self.assertTrue((self.world.install / 'state' / 'memory' / 'metrics.json').exists())
+        self.assertEqual(cdb.read_memory_counters(self.world.install / 'state'), {'search_total': 1})
 
     def test_uncommitted_change_refuses_and_keeps_checkout(self):
         (self.checkout / 'a.txt').write_text('dirty\n')

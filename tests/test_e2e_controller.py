@@ -153,16 +153,16 @@ class MemorySocketGuardTests(E2EBase):
             learning.Runtime.download('https://example.invalid/engram', 1)
 
     def _learning_session(self):
-        """A pdir with a real grant file and the exact instruction text memory.instruction() writes."""
+        """A pdir with a real memory grant row and the exact instruction text memory.instruction() writes."""
         import memory as learning
-        state = self.tmp / 'state'
+        state = self.world.state
         pdir = state / 'projects' / 'alpha'
         pdir.mkdir(parents=True, exist_ok=True)
         (state / 'memory').mkdir(parents=True, exist_ok=True)
+        cdb.register_project(state, 'alpha', R, self.tmp / 'repositories' / 'alpha')
         token = 'tok-' + 'a' * 16
-        (pdir / 'memory-grant.json').write_text(json.dumps(
-            {'token': token, 'kind': 'issue', 'repo': R, 'number': 1, 'used': 0, 'queries': [],
-             'records': 0, 'feedback': 0, 'returned': []}), encoding='utf-8')
+        cdb.seed_memory_grant(state, 'alpha', {'token': token, 'kind': 'issue', 'repo': R, 'number': 1, 'used': 0,
+                                               'queries': [], 'records': 0, 'feedback': 0, 'returned': []})
         return pdir, learning.instruction(pdir, token)
 
     def test_agent_memory_ops_refuse_a_missing_or_production_socket(self):
