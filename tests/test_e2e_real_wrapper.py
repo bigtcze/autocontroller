@@ -16,6 +16,43 @@ from pathlib import Path
 import e2e_world as ew
 
 from test_e2e_controller import E2EBase, R, SHA_ISSUE
+import storage  # noqa: E402
+from controller_db import read_quota, seed_quota  # noqa: E402
+import controller_db as cdb  # noqa: E402
+
+
+class MarkerRow:
+    """The pending marker of one project, as the old ``cycle.pending`` file API (exists/read_text/write_text/unlink).
+
+    Every operation goes through controller.db; ``parent`` is the project's harness folder for legacy callers.
+    """
+
+    def __init__(self, state_home, project):
+        self.state_home = Path(state_home)
+        self.project = project
+        self.parent = self.state_home / 'projects' / project
+
+    def exists(self) -> bool:
+        return cdb.read_marker(self.state_home, self.project) is not None
+
+    def read_text(self, encoding=None) -> str:
+        marker = cdb.read_marker(self.state_home, self.project)
+        if marker is None:
+            raise FileNotFoundError(f'no pending marker for {self.project}')
+        return json.dumps(marker)
+
+    def write_text(self, text: str, encoding=None) -> int:
+        cdb.seed_marker(self.state_home, self.project, json.loads(text))
+        return len(text)
+
+    def unlink(self, missing_ok: bool = False) -> None:
+        if self.exists():
+            cdb.release_marker(self.state_home, self.project)
+        elif not missing_ok:
+            raise FileNotFoundError(f'no pending marker for {self.project}')
+
+    def __str__(self) -> str:
+        return str(self.state_home / storage.DB_NAME)
 
 
 class RealWrapperBase(E2EBase):
@@ -34,7 +71,8 @@ class RealWrapperBase(E2EBase):
         return [r for r in parsed if r.get('kind') == kind]
 
     def pending_marker(self):
-        return self.world.state / 'projects' / 'alpha' / 'cycle.pending'
+        """The project's pending marker as a small file-like view over controller.db (the marker is a DB row)."""
+        return MarkerRow(self.world.state, 'alpha')
 
 
 
@@ -160,7 +198,7 @@ class RealWrapperNativeQuotaTests(RealWrapperBase):
         self.assertTrue(checkpoint.get('retry_same_task'))
         self.assertEqual(len(self.sessions('selection')), 1)
         self.assertEqual(len(self.sessions('code')), 1)
-        gate = json.loads((self.world.state / 'ai-cooldown.json').read_text())
+        gate = read_quota(self.world.state / storage.DB_NAME)
         self.assertTrue(gate.get('models'), 'typed native failure, not prose, blocks the shared quota gate')
         self.assertTrue(self.world.opencode_sessions())
 
@@ -190,7 +228,7 @@ class RealWrapperNativeQuotaTests(RealWrapperBase):
                                                            "id": "fixture-model", "variant": "  "})
         worker = self.world.worker('alpha')
         self.assertTrue(worker.quota_blocked())
-        state = json.loads((self.world.state / 'ai-cooldown.json').read_text())
+        state = read_quota(self.world.state / storage.DB_NAME)
         source = state['sources']['project:alpha']
         self.assertTrue(source['malformed'])
         self.assertIn('ses_', source['malformed'][0])
@@ -208,7 +246,7 @@ class RealWrapperNativeQuotaTests(RealWrapperBase):
                                                            "id": "fixture-model", "variant": "high"})
         worker = self.world.worker('alpha')
         self.assertTrue(worker.quota_blocked())
-        gate = json.loads((self.world.state / 'ai-cooldown.json').read_text())
+        gate = read_quota(self.world.state / storage.DB_NAME)
         attributed = [row for source in gate['sources'].values() for row in source.get('identities', {}).values()]
         self.assertIn(['fixture-provider', 'fixture-model', 'high'], attributed)
         probe = self.Probe(('fixture-provider', 'fixture-model', 'high'), 'turn-high')
@@ -241,7 +279,7 @@ class RealWrapperNativeQuotaTests(RealWrapperBase):
         self.assertEqual(worker.quota.tick(probe), 'cleared')
         self.assertFalse(worker.quota_blocked())
         # The resolver model, not a guess, is what the native terminal was attributed to.
-        gate = json.loads((self.world.state / 'ai-cooldown.json').read_text())
+        gate = read_quota(self.world.state / storage.DB_NAME)
         attributed = [row for source in gate['sources'].values() for row in source.get('identities', {}).values()]
         self.assertIn(['fixture-provider', 'fixture-model', 'default'], attributed)
 
@@ -315,13 +353,13 @@ class RealWrapperNativeQuotaTests(RealWrapperBase):
         self.assertEqual(worker.quota.tick(probe), 'cleared')
         # Removing the project snapshot after a successful global probe must not
         # authorize the wrapper to resume a prior paid root on a default-open gate.
-        gate = self.world.state / 'ai-cooldown.json'
-        state = json.loads(gate.read_text())
+        gate = self.world.state / storage.DB_NAME
+        state = read_quota(gate)
         state['sources'].pop('project:alpha')
         state['unresolved'].pop('project:alpha', None)
         state['models'] = {}
         state['probe'] = None
-        gate.write_text(json.dumps(state), encoding='utf-8')
+        seed_quota(gate, state)
         self.expire_retries('alpha')
         env = self.world.worker('alpha').env()
         rc = subprocess.run([sys.executable, str(ew.REAL_WRAPPER),
@@ -377,7 +415,7 @@ class RealWrapperNativeQuotaTests(RealWrapperBase):
                                                'output': f'AUTOCONTROLLER_SELECT_ISSUE #{issue}'})
         op._execution(self.world.e2e, root, 'succeeded')
         # This marker was written before the restarted turn completed, not after its final response.
-        self.pending_marker().write_text(json.dumps({'status': 'running', 'session_id': root}), encoding='utf-8')
+        cdb.seed_marker(self.world.state, 'alpha', {'status': 'running', 'session_id': root})
         self.drive('alpha', 1)
         self.assertFalse(self.pending_marker().exists())
         self.assertEqual(self.rows('resume'), [], 'deterministic settlement never sends a recovery prompt')
@@ -397,7 +435,7 @@ class PreAdmissionEvidenceRereadTests(RealWrapperBase):
         mod = importlib.util.module_from_spec(spec)
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
                 'AUTONOMY_PROJECT_ROOT': tmp, 'AUTONOMY_PROJECT_NAME': 'repo',
-                'AUTONOMY_PENDING_MARKER': tmp + '/pending.json', 'AUTONOMY_OPENCODE': '/bin/true'}):
+                'AUTONOMY_CONTROLLER_DB': tmp + '/controller.db', 'AUTONOMY_OPENCODE': '/bin/true'}):
             spec.loader.exec_module(mod)
         return mod
 

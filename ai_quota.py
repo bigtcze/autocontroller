@@ -38,9 +38,15 @@ from __future__ import annotations
 import fcntl
 import json
 import secrets
+import sqlite3
+import threading
 import time
-from contextlib import contextmanager
+import weakref
+from contextlib import closing, contextmanager
+from pathlib import Path
 from typing import Any, Callable, Mapping
+
+import storage
 
 # Quota identity is OpenCode's model ref: (provider_id, model_id, variant). OpenCode maps an absent
 # variant to "default", so the default variant is stored explicitly.
@@ -72,13 +78,29 @@ def ref_identity(ref) -> Model | None:
     return provider, model, variant
 
 
-def _lock_path(path):
-    return path.with_name(path.name + ".lock")
+QUOTA_LOCK_NAME = "ai-quota.lock"
+
+
+def _lock_path(db_path: Path) -> Path:
+    """The cross-process admission flock, beside controller.db. Taken before any database transaction."""
+    return Path(db_path).with_name(QUOTA_LOCK_NAME)
+
+
+def _db_state(db_path) -> dict | None:
+    """Quota state read-only from controller.db, or None when the database is missing or unreadable.
+
+    Callers fail closed on None. A database with empty quota tables is a valid open state.
+    """
+    try:
+        with closing(storage.Store(db_path, readonly=True)) as store:
+            return store.load_quota()
+    except (storage.StorageError, sqlite3.Error, ValueError):
+        return None
 
 
 @contextmanager
-def _file_lock(path):
-    lock_path = _lock_path(path)
+def _file_lock(db_path):
+    lock_path = _lock_path(Path(db_path))
     lock_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with lock_path.open("a", encoding="utf-8") as stream:
         try:
@@ -94,24 +116,17 @@ def _file_lock(path):
 
 
 @contextmanager
-def paid_admission(path, *, project_source=None, attempt_id=None, evidence=None):
+def paid_admission(db_path, *, project_source=None, attempt_id=None, evidence=None):
     """Yield whether a new paid CLI turn is allowed, under the shared lock.
 
     Optional project evidence is checked under this same lock before recovery.
-    Callers must hold this context only through the CLI process spawn. Missing
-    state means open; malformed/unknown state fails closed. The lock path is
-    exactly the same one used by :class:`QuotaCoordinator`.
+    Callers must hold this context only through the CLI process spawn. A missing or
+    unreadable controller.db fails closed; an existing database with empty quota
+    tables is open. The lock is the same one used by :class:`QuotaCoordinator`.
     """
-    with _file_lock(path):
-        missing = False
-        try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            raw = None
-            missing = True
-        except (OSError, UnicodeError, json.JSONDecodeError):
-            raw = None
-        allowed = missing or _state_allows_admission(raw)
+    with _file_lock(db_path):
+        raw = _db_state(db_path)
+        allowed = raw is not None and _state_allows_admission(raw)
         if allowed and project_source is not None:
             record = raw.get("sources", {}).get(project_source, {}) if isinstance(raw, dict) else {}
             rows = record.get("identities", {}) if isinstance(record, dict) else {}
@@ -125,13 +140,12 @@ def paid_admission(path, *, project_source=None, attempt_id=None, evidence=None)
         yield allowed
 
 
-def project_attribution(path, source_id: str, attempt_id: str, identities) -> dict:
+def project_attribution(db_path, source_id: str, attempt_id: str, identities) -> dict:
     """Return the gate's explicit model attribution for this attempt's identities (read-only, locked)."""
-    with _file_lock(path):
-        try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, json.JSONDecodeError):
-            return {}
+    with _file_lock(db_path):
+        raw = _db_state(db_path)
+    if raw is None:
+        return {}
     record = raw.get("sources", {}).get(source_id, {}) if isinstance(raw, dict) else {}
     if not isinstance(record, dict) or record.get("attempt") != attempt_id:
         return {}
@@ -300,16 +314,17 @@ class QuotaCoordinator:
 
     RETRY_SECONDS = 60.0
 
-    def __init__(self, path, lock, json_read: Callable, json_atomic: Callable,
+    def __init__(self, db_path, lock: threading.Lock,
                  *, clock: Callable[[], float] = time.time,
                  session_id_factory: Callable[[], str] | None = None,
                  turn_id_factory: Callable[[], str] | None = None,
                  legacy_model_resolver: Callable[[], Model | None] | None = None,
                  release_model_resolver: Callable[[], Model | None] | None = None):
-        self.path = path
+        self.path = Path(db_path)
         self.lock = lock
-        self.json_read = json_read
-        self.json_atomic = json_atomic
+        # Opened on first use, so constructing a coordinator (for example in --check) never creates or opens the DB.
+        self._store: storage.Store | None = None
+        self._store_lock = threading.Lock()
         self.clock = clock
         self.session_id_factory = session_id_factory or (lambda: "ses_" + secrets.token_hex(16))
         self.turn_id_factory = turn_id_factory or (lambda: "msg_" + secrets.token_hex(16))
@@ -318,16 +333,41 @@ class QuotaCoordinator:
         # never from the paid orchestrator/project resolver above.
         self.release_model_resolver = release_model_resolver
 
-    def _read(self) -> dict:
-        if not self.path.exists():
-            return {"schema": 1, "models": {}, "sources": {}, "unresolved": {},
-                    "probe": None, "legacy_blocked": False}
-        raw = self.json_read(self.path)
-        # Existing empty/malformed objects cannot silently disable the gate.
-        return _validate_state(raw)
+    def _db(self) -> storage.Store:
+        with self._store_lock:
+            if self._store is None:
+                self._store = storage.Store(self.path)
+                # Close the connections when this coordinator is collected. The finalizer holds the store, not self.
+                weakref.finalize(self, self._store.close)
+            return self._store
 
-    def _write(self, state: dict) -> None:
-        self.json_atomic(self.path, state)
+    def close(self) -> None:
+        """Close the controller.db connections now (shutdown and tests); a later use reopens them on demand."""
+        with self._store_lock:
+            store, self._store = self._store, None
+        if store is not None:
+            store.close()
+
+    def _read(self) -> dict:
+        # Callers hold the admission flock. A missing or incompatible database raises StorageError, never "open".
+        # Empty quota tables are the valid open state (load_quota returns the schema-1 shape).
+        return _validate_state(self._db().load_quota())
+
+    @contextmanager
+    def _rmw(self):
+        """Yield ``(state, mark)`` for an in-place update; the state is saved only when ``mark()`` was called.
+
+        The load and the save share one BEGIN IMMEDIATE transaction, so no other writer can interleave between
+        them. A no-op path never calls ``mark()`` and writes nothing, as before. Callers hold the admission
+        flock (taken before this transaction, the required lock order). The body must stay pure dict work:
+        no subprocess, network, lifecycle wait or second store transaction.
+        """
+        with self._db().write() as tx:
+            state = _validate_state(tx.load_quota())
+            changed = []
+            yield state, lambda: changed.append(True)
+            if changed:
+                tx.save_quota(state)
 
     @staticmethod
     def _normalize_reports(reports) -> list[dict]:
@@ -353,8 +393,7 @@ class QuotaCoordinator:
         if not isinstance(source_id, str) or not source_id:
             raise ValueError("source_id must be a non-empty stable slot")
         snapshot = self._normalize_reports(reports)
-        with self.lock, _file_lock(self.path):
-            state = self._read()
+        with self.lock, _file_lock(self.path), self._rmw() as (state, mark):
             old_entry = state.setdefault("sources", {}).get(source_id, {})
             old = old_entry.get("reports", []) if isinstance(old_entry, dict) else old_entry
             seen = list(old_entry.get("seen", [])) if isinstance(old_entry, dict) else []
@@ -364,7 +403,7 @@ class QuotaCoordinator:
                 # Already-seen evidence creates no new probe, but a still-pending
                 # model may attribute a legacy block that was left unresolved.
                 if resolves_legacy and _attribute_legacy(state, snapshot):
-                    self._write(state)
+                    mark()
                 return False
             was_seen = {(_model_key(tuple(row["model"])), row["terminal_id"])
                         for previous in seen for row in json.loads(previous)}
@@ -380,7 +419,7 @@ class QuotaCoordinator:
             # attribute the legacy block. The normal probe still has to succeed.
             if resolves_legacy and new_rows:
                 _attribute_legacy(state, new_rows)
-            self._write(state)
+            mark()
             return bool(new_rows)
 
     def report_unresolved(self, source_id: str, attempt_id: str, identities) -> bool:
@@ -401,8 +440,7 @@ class QuotaCoordinator:
         snapshot = sorted(set(values))
         if not snapshot:
             return False
-        with self.lock, _file_lock(self.path):
-            state = self._read()
+        with self.lock, _file_lock(self.path), self._rmw() as (state, mark):
             sources = state.setdefault("sources", {})
             unresolved = state.setdefault("unresolved", {})
             old = sources.get(source_id, {})
@@ -417,7 +455,7 @@ class QuotaCoordinator:
             previous = set(unresolved.get(source_id, [])) if same_attempt else set()
             unresolved[source_id] = sorted(previous | additions)
 
-            self._write(state)
+            mark()
             return True
 
     def report_project_observation(self, source_id: str, attempt_id: str, reports,
@@ -438,8 +476,7 @@ class QuotaCoordinator:
         if set(rows) & set(unknown) or set(malformed_ids) & (set(rows) | set(unknown)):
             raise ValueError("one terminal identity cannot have multiple classifications")
         observed = {**rows, **{identity: None for identity in unknown}}
-        with self.lock, _file_lock(self.path):
-            state = self._read()
+        with self.lock, _file_lock(self.path), self._rmw() as (state, mark):
             sources = state.setdefault("sources", {})
             old = sources.get(source_id, {})
             identities = (dict(old.get("identities", {}))
@@ -477,7 +514,7 @@ class QuotaCoordinator:
                 state["unresolved"].pop(source_id, None)
             attributed = resolves_legacy and known and _attribute_legacy(state, known)
             if changed or attributed or current_unresolved != previous_unresolved:
-                self._write(state)
+                mark()
             return changed or bool(attributed)
 
     def blocked(self) -> bool:
@@ -533,8 +570,7 @@ class QuotaCoordinator:
             if model is None:
                 continue
             _model_key(model)
-            with self.lock, _file_lock(self.path):
-                state = self._read()
+            with self.lock, _file_lock(self.path), self._rmw() as (state, mark):
                 current = dict(state.get("unresolved") or {})
                 owned = {s: ids for s, ids in current.items() if s in sources}
                 resolvable = {s: ids for s, ids in owned.items() if ids}
@@ -562,13 +598,9 @@ class QuotaCoordinator:
                         not s.startswith("release-decision:") for s in state["unresolved"]):
                     state["legacy_blocked"] = False
                     state.pop("legacy", None)
-                self._write(state)
+                mark()
         with self.lock, _file_lock(self.path):
             return self._read()
-
-    def _persist_probe(self, state: dict, probe: dict | None) -> None:
-        state["probe"] = probe
-        self._write(state)
 
     def evidence_sources(self, model) -> list[str] | None:
         """Return source slots for this model's pending generation, not historical evidence.
@@ -612,9 +644,8 @@ class QuotaCoordinator:
 
     def tick(self, adapter, *, allow_mutation: Callable[[], bool] = lambda: True) -> str:
         """Perform one bounded step; return fixed non-sensitive status tokens only."""
-        state = self._resolve_legacy()
-        with self.lock, _file_lock(self.path):
-            state = self._read()
+        self._resolve_legacy()
+        with self.lock, _file_lock(self.path), self._rmw() as (state, mark):
             probe = state.get("probe")
             pending = [(key, rec) for key, rec in state.get("models", {}).items() if _pending(rec)]
             if probe is None:
@@ -625,7 +656,8 @@ class QuotaCoordinator:
                          "session_id": self.session_id_factory(),
                          "turn_id": self.turn_id_factory(), "due_at": 0.0,
                          "phase": "observe", "submit_intent": False}
-                self._persist_probe(state, probe)
+                state["probe"] = probe
+                mark()
             elif probe.get("phase") == "idle":
                 if not pending:
                     return "blocked" if _blocked_state(state) else "clear"
@@ -636,7 +668,7 @@ class QuotaCoordinator:
                 probe["phase"] = "observe"
                 probe["submit_intent"] = False
                 probe["due_at"] = 0.0
-                self._write(state)
+                mark()
             model = tuple(probe["model"])
             session_id, turn_id = probe["session_id"], probe["turn_id"]
             submit_intent = bool(probe.get("submit_intent", False))
@@ -661,8 +693,7 @@ class QuotaCoordinator:
             # Only a positively verified loss after a persisted submission
             # intent warrants rotating identities. Persist before re-admission;
             # the next tick can create/ensure this exact new session ID.
-            with self.lock, _file_lock(self.path):
-                state = self._read()
+            with self.lock, _file_lock(self.path), self._rmw() as (state, mark):
                 current = state.get("probe")
                 if current and current.get("session_id") == session_id and current.get("turn_id") == turn_id:
                     current["session_id"] = self.session_id_factory()
@@ -670,7 +701,7 @@ class QuotaCoordinator:
                     current["due_at"] = 0.0
                     current["phase"] = "observe"
                     current["submit_intent"] = False
-                    self._write(state)
+                    mark()
             return "recreated"
 
         if status == "terminal":
@@ -682,8 +713,7 @@ class QuotaCoordinator:
                          observation.get("response_turn_id") == turn_id)
                 if not valid:
                     return "uncertain"
-                with self.lock, _file_lock(self.path):
-                    state = self._read()
+                with self.lock, _file_lock(self.path), self._rmw() as (state, mark):
                     current = state.get("probe")
                     if not current or current.get("session_id") != session_id or current.get("turn_id") != turn_id:
                         return "stale"
@@ -702,18 +732,16 @@ class QuotaCoordinator:
                         current["due_at"] = 0.0
                         current["phase"] = "observe"
                         current["submit_intent"] = False
-                        self._write(state)
                     else:
                         current["phase"] = "idle"
                         current["generation"] = 0
                         current["turn_id"] = self.turn_id_factory()
                         current["due_at"] = 0.0
                         current["submit_intent"] = False
-                        self._write(state)
+                    mark()
                 return "cleared"
             if outcome == "quota":
-                with self.lock, _file_lock(self.path):
-                    state = self._read()
+                with self.lock, _file_lock(self.path), self._rmw() as (state, mark):
                     current = state.get("probe")
                     if not current or current.get("session_id") != session_id or current.get("turn_id") != turn_id:
                         return "stale"
@@ -725,17 +753,16 @@ class QuotaCoordinator:
                         current["due_at"] = 0.0
                         current["phase"] = "observe"
                         current["submit_intent"] = False
-                        self._write(state)
+                        mark()
                         return "retry-ready"
                     current["due_at"] = self.clock() + self.RETRY_SECONDS
                     current["phase"] = "retry-wait"
-                    self._write(state)
+                    mark()
                 return "quota-wait"
             if outcome in {"other", "interrupted"}:
                 # A known stopped turn is not an ambiguous live turn. Retry
                 # observation/reconciliation after the same bounded technical delay.
-                with self.lock, _file_lock(self.path):
-                    state = self._read()
+                with self.lock, _file_lock(self.path), self._rmw() as (state, mark):
                     current = state.get("probe")
                     if not current or current.get("session_id") != session_id or current.get("turn_id") != turn_id:
                         return "stale"
@@ -746,11 +773,11 @@ class QuotaCoordinator:
                         current["due_at"] = 0.0
                         current["phase"] = "observe"
                         current["submit_intent"] = False
-                        self._write(state)
+                        mark()
                         return "retry-ready"
                     current["due_at"] = self.clock() + self.RETRY_SECONDS
                     current["phase"] = "technical-wait"
-                    self._write(state)
+                    mark()
                 return "technical-wait"
             return "terminal-uncertain"
 
@@ -779,8 +806,7 @@ class QuotaCoordinator:
             if not allow_mutation():
                 return "draining"
             # Persist the deterministic pending identity immediately before POST.
-            with self.lock, _file_lock(self.path):
-                state = self._read()
+            with self.lock, _file_lock(self.path), self._rmw() as (state, mark):
                 current = state.get("probe")
                 if not current or current.get("session_id") != session_id or current.get("turn_id") != turn_id:
                     return "stale"
@@ -791,12 +817,12 @@ class QuotaCoordinator:
                         # stale checked scope; retry next tick with the same deterministic turn.
                         current["due_at"] = 0.0
                         current["phase"] = "observe"
-                        self._write(state)
+                        mark()
                         return "retry-ready"
                     current["generation"] = preflight_generation
                 current["phase"] = "pending-submit"
                 current["submit_intent"] = True
-                self._write(state)
+                mark()
             adapter.submit(model, session_id, turn_id)
         except Exception:
             # Keep the bounded 60 s pacing before the next attempt, with the same identities.
@@ -805,9 +831,8 @@ class QuotaCoordinator:
         return "submitted"
 
     def _pace_retry(self, session_id: str, turn_id: str) -> None:
-        with self.lock, _file_lock(self.path):
-            state = self._read()
+        with self.lock, _file_lock(self.path), self._rmw() as (state, mark):
             current = state.get("probe")
             if current and current.get("session_id") == session_id and current.get("turn_id") == turn_id:
                 current["due_at"] = self.clock() + self.RETRY_SECONDS
-                self._write(state)
+                mark()

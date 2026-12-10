@@ -10,6 +10,7 @@ Safety invariants (logical guards, not a sandbox):
 """
 from __future__ import annotations
 
+import ast
 import fcntl
 import hashlib
 import importlib.util
@@ -27,10 +28,11 @@ from pathlib import Path
 import ai_quota
 import release_artifacts as ra
 import release_policy as releases
+import sqlite3
+
+import storage
 
 ROOT = Path(__file__).resolve().parent
-# The shared quota state file; must match autonomy-controller.py SHARED_QUOTA_FILE.
-SHARED_QUOTA_FILE = 'ai-cooldown.json'
 AGENT_ENV_PREFIX = 'AUTONOMY_'
 AGENT_ENV_NAMES = ('AUTOCONTROLLER_LEARNING_INSTRUCTIONS',)
 LIFECYCLE_LOCK = 'lifecycle.lock'
@@ -652,31 +654,98 @@ def _prune(target: Path, old: dict, keep: dict):
             _remove(target / name)
 
 
-# Two-phase swap. stage_swap keeps the pre-swap files in rollback/incoming; only
-# commit_swap (after health passes) moves them to rollback/previous. abort_swap restores
-# incoming, so a failed update leaves the previous release both installed and kept.
+# Two-phase swap used by _transition. The pre-swap files go to rollback/incoming; only commit_swap
+# (after health passes) moves them to rollback/previous. abort_swap restores incoming.
 
 def ensure_no_incoming(target: Path):
     """Refuse before anything is stopped: a leftover incoming snapshot is not ours to restore."""
     incoming = target / 'rollback' / 'incoming'
     if incoming.exists() or incoming.is_symlink():
-        raise LifecycleError('rollback/incoming exists: an earlier update did not finish; inspect it before retrying')
+        raise LifecycleError('rollback/incoming exists: an earlier transition did not finish; '
+                             'run `autocontroller update --recover` first')
 
 
 def ensure_no_swap(target: Path):
-    """S3: a leftover rollback/swap is the only copy of the release a rollback replaced. Refuse to overwrite it."""
+    """A leftover v1.0.0 rollback/swap is the only copy of the release that rollback replaced. Refuse, never overwrite."""
     swap = target / 'rollback' / 'swap'
     if swap.exists() or swap.is_symlink():
-        raise LifecycleError('rollback/swap exists: an earlier rollback did not finish; run `rollback --recover` first')
+        raise LifecycleError('rollback/swap exists: a v1.0.0 rollback did not finish; resolve it with the installed '
+                             "release's `autocontroller rollback --recover` before updating or rolling back")
 
 
-def stage_swap(target: Path, src: Path, new: dict):
-    """Snapshot the current set, then install the verified release's set `new` (read from src)."""
+def ensure_no_record(target: Path):
+    """An unfinished transition (updates/transition.json) is refused before anything is stopped."""
+    if _present(target / storage.TRANSITION_RECORD):
+        raise LifecycleError('an earlier transition did not finish; run `autocontroller update --recover` first')
+
+
+def target_schema_read_write(tree: Path) -> tuple[int, ...] | None:
+    """The SCHEMA_READ_WRITE literal of a tree's storage.py, read with ast (never imported). None: JSON-only tree."""
+    path = tree / 'storage.py'
+    if not path.is_file():
+        return None
+    try:
+        module = ast.parse(path.read_text(encoding='utf-8'), filename=str(path))
+    except (OSError, UnicodeDecodeError, SyntaxError, ValueError, TypeError, RecursionError, MemoryError) as exc:
+        raise LifecycleError(f'target storage.py is unreadable; refusing before any stop: {exc}') from exc
+    for node in module.body:
+        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == 'SCHEMA_READ_WRITE'
+                                                for t in node.targets):
+            try:
+                value = ast.literal_eval(node.value)
+            except (ValueError, TypeError, SyntaxError, RecursionError, MemoryError) as exc:
+                raise LifecycleError('target SCHEMA_READ_WRITE is not a literal; refusing before any stop') from exc
+            if not (isinstance(value, tuple) and all(type(v) is int for v in value)):
+                raise LifecycleError('target SCHEMA_READ_WRITE is not a tuple of integers; refusing before any stop')
+            return value
+    raise LifecycleError('target storage.py declares no SCHEMA_READ_WRITE; refusing before any stop')
+
+
+def current_schema_version(target: Path) -> int | None:
+    """user_version of state/controller.db, read-only. None when no database exists yet."""
+    db = target / 'state' / storage.DB_NAME
+    if not db.exists():
+        return None
+    # Raw read-only open: storage.connect would refuse a version this code cannot read, and the
+    # refusal must name the target's range instead.
+    try:
+        conn = sqlite3.connect(f'{db.resolve().as_uri()}?mode=ro', uri=True,
+                               timeout=storage.BUSY_TIMEOUT_MS / 1000)
+    except sqlite3.Error as exc:
+        raise LifecycleError(f'controller.db unreadable ({exc}); refusing before any stop') from exc
+    try:
+        return int(conn.execute('PRAGMA user_version').fetchone()[0])
+    except (sqlite3.Error, storage.StorageError, TypeError, ValueError) as exc:
+        raise LifecycleError(f'controller.db unreadable ({exc}); refusing before any stop') from exc
+    finally:
+        conn.close()
+
+
+def ensure_transition_allowed(target: Path, tree: Path, verb: str):
+    """Every refusal that can be decided before the service is stopped (D4, D6 items 9 and 14).
+
+    `verb` is 'update' or 'rollback', used in the JSON-only refusal wording. Reads only; never writes.
+    """
     ensure_no_incoming(target)
-    old = installed_program(target)
-    snapshot(target, target / 'rollback' / 'incoming', old)
-    install_program_files(src, target, new)
-    _prune(target, old, new)
+    ensure_no_swap(target)
+    ensure_no_record(target)
+    ensure_database_compatible(target, tree, verb)
+
+
+def ensure_database_compatible(target: Path, tree: Path, verb: str):
+    """The controller.db part of the gate: a JSON-only target or an unreadable schema refuses (D6 items 9, 14).
+
+    Run before the stop and again after the drain (the drain can take minutes, and activation can publish a database).
+    """
+    if not (target / 'state' / storage.DB_NAME).exists():
+        return  # no SQLite state yet: a JSON-only target is allowed (D6 item 14)
+    allowed = target_schema_read_write(tree)
+    if allowed is None:
+        raise LifecycleError(f'{verb} to a JSON-only release is unsupported once SQLite state is authoritative')
+    version = current_schema_version(target)
+    if version not in allowed:
+        raise LifecycleError(f'{verb} refused: controller.db schema {version} is not readable/writable by the target '
+                             f'(supports {list(allowed)}); nothing was stopped')
 
 
 def commit_swap(target: Path):
@@ -902,6 +971,96 @@ def _forget_readiness(target: Path):
     (target / 'state' / CONTROLLER_READY).unlink(missing_ok=True)
 
 
+TRANSITION_RESULTS = {'update': ('rolled_back', 'rollback_unhealthy'),
+                      'rollback': ('failed_restored', 'failed_unhealthy')}
+
+
+def _write_transition(target: Path, doc: dict):
+    path = target / storage.TRANSITION_RECORD
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _write_json(path, doc)
+
+
+def _transition(target: Path, action: str, source_tree: Path, source_program: dict, *, source_absent=(),
+                from_tag: str | None, to_tag: str | None, drain_timeout: float, health_seconds: int, check,
+                sleep, clock, ready_timeout: float):
+    """The one version transition used by update and rollback (D4 steps 1-8).
+
+    Preconditions, then the record (staged), stop, snapshot into rollback/incoming, install and prune,
+    verify. Success: record committing, commit_swap (incoming becomes previous), history, remove record.
+    Failure: stop, abort_swap (restore incoming), verify the restore, history, remove record, raise.
+    """
+    ensure_transition_allowed(target, source_tree, action)
+    current = installed_program(target)
+    doc = {'id': secrets.token_hex(8), 'action': action, 'from': from_tag, 'to': to_tag,
+           'service_active': needs_stop(unit_state()), 'phase': 'staged', 'created_at': int(time.time())}
+    record = target / storage.TRANSITION_RECORD
+    _write_transition(target, doc)
+    try:
+        active = _stop_after_drain(target, drain_timeout, sleep, clock)
+    except Exception:
+        # Nothing was stopped or changed: no record may stay, or the controller would sit in candidate mode.
+        _remove(record)
+        raise
+    try:
+        # The drain can take minutes: a controller.db or a JSON-only/schema change that appeared meanwhile must
+        # refuse now, after the stop, with the service restored as it was. Our own record is not a refusal here.
+        ensure_database_compatible(target, source_tree, action)
+    except Exception as exc:
+        if active and not start_service():
+            _remove(record)
+            raise LifecycleError(f'{exc}; service did not restart; run `autocontroller start`') from exc
+        _remove(record)
+        raise
+    try:
+        snapshot(target, target / storage.ROLLBACK_INCOMING, current)
+        install_program_files(source_tree, target, source_program, source_absent)
+        _prune(target, current, source_program)
+    except Exception:
+        # Restore incoming first (a no-op when the snapshot never completed), then start a service that ran.
+        # The record goes only after both, so a failed restore leaves it for recover.
+        abort_swap(target)
+        if active:
+            start_service()
+        _remove(record)
+        raise
+    reasons: list[str] = []
+    ok = verified(target, active=active, health_seconds=health_seconds, check=check, sleep=sleep, clock=clock,
+                  ready_timeout=ready_timeout, reasons=reasons)
+    if ok:
+        _write_transition(target, {**doc, 'phase': 'committing'})
+        commit_swap(target)
+        append_history(target, {'action': action, 'from': from_tag, 'to': to_tag, 'result': 'ok'})
+        _remove(record)
+        return
+    reason = '; '.join(reasons) or 'health check failed'
+    _stop_unhealthy(target)
+    abort_swap(target)
+    restore_reasons: list[str] = []
+    restored = verified(target, active=active, health_seconds=health_seconds, check=check, sleep=sleep,
+                        clock=clock, ready_timeout=ready_timeout, reasons=restore_reasons)
+    restore_reason = '; '.join(restore_reasons) or 'restore health check failed'
+    entry = {'action': action, 'from': from_tag, 'to': to_tag,
+             'result': TRANSITION_RESULTS[action][0 if restored else 1], 'reason': reason}
+    if not restored:
+        entry['restore_reason'] = restore_reason
+    append_history(target, entry)
+    _remove(record)
+    if action == 'update':
+        if active:
+            state = 'restored and running' if restored else 'restored but NOT healthy; inspect the service'
+        else:
+            state = ('restored (service was stopped and is not started; its check passes)' if restored
+                     else 'restored but its check FAILS; inspect the install')
+        if not restored:
+            state += f' ({restore_reason})'
+        raise LifecycleError(f'update to {to_tag} failed its health check ({reason}); '
+                             f'previous {from_tag or "version"} {state}')
+    outcome = ('the current release was restored' if restored else
+               f'the current release was restored but NOT healthy ({restore_reason})')
+    raise LifecycleError(f'rollback to {to_tag} failed its health check ({reason}); {outcome}')
+
+
 def update(target: Path, repo: str, *, gh, tag: str | None = None, yes: bool = False, environ,
            ask=input, drain_timeout: float = DEFAULT_DRAIN_TIMEOUT, health_seconds: int = 30,
            check=None, sleep=time.sleep, clock=time.monotonic, ready_timeout: float = DEFAULT_READY_TIMEOUT) -> str:
@@ -912,6 +1071,7 @@ def update(target: Path, repo: str, *, gh, tag: str | None = None, yes: bool = F
         check_history(target)
         ensure_no_incoming(target)
         ensure_no_swap(target)
+        ensure_no_record(target)
         staging = fresh_staging(target)
         stage = stage_release(gh, repo, staging, tag)
         before = installed_version(target)
@@ -929,51 +1089,13 @@ def update(target: Path, repo: str, *, gh, tag: str | None = None, yes: bool = F
         except LifecycleError:
             _remove(staging)
             raise
-        active = _stop_after_drain(target, drain_timeout, sleep, clock)
         try:
-            stage_swap(target, stage['src'], new_program)
-        except BaseException:
-            # A half-written install must be restored before anything is started again.
-            abort_swap(target)
-            if active: start_service()
-            raise
-        reasons: list[str] = []
-        ok = verified(target, active=active, health_seconds=health_seconds, check=check, sleep=sleep, clock=clock,
-                      ready_timeout=ready_timeout, reasons=reasons)
-        if ok:
-            commit_swap(target)
-            append_history(target, {'action': 'update', 'from': before, 'to': stage['tag'], 'result': 'ok'})
+            _transition(target, 'update', stage['src'], new_program, from_tag=before, to_tag=stage['tag'],
+                        drain_timeout=drain_timeout, health_seconds=health_seconds, check=check, sleep=sleep,
+                        clock=clock, ready_timeout=ready_timeout)
+        finally:
             _remove(staging)
-            return f'updated {before or "unknown"} -> {stage["tag"]}'
-        reason = '; '.join(reasons) or 'health check failed'
-        _stop_unhealthy(target)
-        abort_swap(target)
-        restore_reasons: list[str] = []
-        restored = verified(target, active=active, health_seconds=health_seconds, check=check, sleep=sleep,
-                            clock=clock, ready_timeout=ready_timeout, reasons=restore_reasons)
-        restore_reason = '; '.join(restore_reasons) or 'restore health check failed'
-        entry = {'action': 'update', 'from': before, 'to': stage['tag'],
-                 'result': 'rolled_back' if restored else 'rollback_unhealthy', 'reason': reason}
-        if not restored:
-            entry['restore_reason'] = restore_reason
-        append_history(target, entry)
-        _remove(staging)
-        if active:
-            state = 'restored and running' if restored else 'restored but NOT healthy; inspect the service'
-        else:
-            state = ('restored (service was stopped and is not started; its check passes)' if restored
-                     else 'restored but its check FAILS; inspect the install')
-        if not restored:
-            state += f' ({restore_reason})'
-        raise LifecycleError(f'update to {stage["tag"]} failed its health check ({reason}); '
-                             f'previous {before or "version"} {state}')
-
-
-def _restore_from_swap(target: Path, swap: Path, prev_program: dict, current: dict):
-    """Restore the release held in rollback/swap, then remove names only the previous set declared."""
-    install_program_files(swap, target, *snapshot_program(swap))
-    _prune(target, prev_program, current)
-    _remove(swap)
+        return f'updated {before or "unknown"} -> {stage["tag"]}'
 
 
 def rollback(target: Path, *, yes: bool = False, environ, ask=input, drain_timeout: float = DEFAULT_DRAIN_TIMEOUT,
@@ -986,54 +1108,16 @@ def rollback(target: Path, *, yes: bool = False, environ, ask=input, drain_timeo
         raise LifecycleError('no previous release is kept; nothing to roll back to')
     with operation(target):
         check_history(target)
-        # S3: a leftover swap is refused before anything is stopped; it is resolved by --recover.
         ensure_no_swap(target)
         before = installed_version(target)
         target_version = _read_json(previous / 'VERSION')
         target_tag = target_version.get('tag') if isinstance(target_version, dict) else None
         # Every read that can refuse happens before the service is stopped.
         prev_program, prev_absent = snapshot_program(previous)
-        current = installed_program(target)
-        active = _stop_after_drain(target, drain_timeout, sleep, clock)
-        swap = target / 'rollback' / 'swap'
-        _remove(swap)
-        snapshot(target, swap, current)
-        try:
-            install_program_files(previous, target, prev_program, prev_absent)
-            _prune(target, current, prev_program)
-        except BaseException:
-            # Partly written: put the current release back before anything can start.
-            _restore_from_swap(target, swap, prev_program, current)
-            raise
-        reasons: list[str] = []
-        ok = verified(target, active=active, health_seconds=health_seconds, check=check, sleep=sleep, clock=clock,
-                      ready_timeout=ready_timeout, reasons=reasons)
-        if not ok:
-            reason = '; '.join(reasons) or 'health check failed'
-            _stop_unhealthy(target)
-            _restore_from_swap(target, swap, prev_program, current)
-            restore_reasons: list[str] = []
-            restored = verified(target, active=active, health_seconds=health_seconds, check=check, sleep=sleep,
-                                clock=clock, ready_timeout=ready_timeout, reasons=restore_reasons)
-            restore_reason = '; '.join(restore_reasons) or 'restore health check failed'
-            entry = {'action': 'rollback', 'from': before, 'to': target_tag,
-                     'result': 'failed_restored' if restored else 'failed_unhealthy',
-                     'reason': reason}
-            if not restored:
-                entry['restore_reason'] = restore_reason
-            append_history(target, entry)
-            outcome = ('the current release was restored' if restored else
-                       f'the current release was restored but NOT healthy ({restore_reason})')
-            raise LifecycleError(f'rollback to {target_tag} failed its health check ({reason}); {outcome}')
-        # The previous store now holds the release we just left, so a rollback can itself be undone.
-        # N4: the old store is renamed aside, not deleted first, so a crash at any point leaves a
-        # recoverable state: previous, previous.old or swap always holds the release that was replaced.
-        aside = previous.with_name('previous.old')
-        _remove(aside)
-        os.replace(previous, aside)
-        os.replace(swap, previous)
-        _remove(aside)
-        append_history(target, {'action': 'rollback', 'from': before, 'to': target_tag, 'result': 'ok'})
+        _transition(target, 'rollback', previous, prev_program, source_absent=prev_absent,
+                    from_tag=before, to_tag=target_tag, drain_timeout=drain_timeout,
+                    health_seconds=health_seconds, check=check, sleep=sleep, clock=clock,
+                    ready_timeout=ready_timeout)
         return f'rolled back {before or "unknown"} -> {target_tag or "unknown"}'
 
 
@@ -1041,95 +1125,92 @@ def _present(path: Path) -> bool:
     return path.exists() or path.is_symlink()
 
 
-def _recovery_state(rollback: Path) -> str:
-    """Which leftover a rollback crash left (N4). Each shape maps to exactly one action.
-
-    restore: swap with previous still in place and no previous.old. The crash came before the store
-             commit, so the install may already hold the previous release. The replaced tree in swap
-             is restored and swap removed; previous (the kept store) is not touched.
-    finish:  swap with previous missing, or with previous.old beside it. The rollback passed its health
-             check and was inside the commit, so the install already is the previous release. Only the
-             store moves: swap becomes previous and previous.old is removed.
-    tidy:    previous.old with no swap. The commit completed; only the aside copy is left.
-
-    swap, previous and previous.old together cannot come from this code and are refused.
-    """
-    swap = _present(rollback / 'swap')
-    prev = _present(rollback / 'previous')
-    aside = _present(rollback / 'previous.old')
-    if swap and prev and aside:
-        raise LifecycleError('rollback store is inconsistent (swap, previous and previous.old all present); '
-                             'inspect rollback/ before recovering')
-    if swap and (aside or not prev):
-        return 'finish'
-    if swap:
-        return 'restore'
-    if aside:
-        return 'tidy'
-    raise LifecycleError('no rollback/swap to recover')
+def _read_record(target: Path) -> dict | None:
+    """The transition record, or None when absent. A present but unreadable record refuses (fail closed)."""
+    path = target / storage.TRANSITION_RECORD
+    if not _present(path):
+        return None
+    doc = _read_json(path)
+    if (not isinstance(doc, dict) or doc.get('action') not in TRANSITION_RESULTS
+            or doc.get('phase') not in ('staged', 'committing')):
+        raise LifecycleError('updates/transition.json is unreadable or has an unknown action/phase; '
+                             'inspect it before recovering')
+    return doc
 
 
 def recover(target: Path, *, yes: bool = False, environ, ask=input, drain_timeout: float = DEFAULT_DRAIN_TIMEOUT,
             health_seconds: int = 30, check=None, sleep=time.sleep, clock=time.monotonic,
             ready_timeout: float = DEFAULT_READY_TIMEOUT) -> str:
-    """S3/N4: resolve a leftover rollback by restoring, finishing or tidying it, never by guessing.
+    """Finish or undo an interrupted version transition (`rollback --recover` or `update --recover`).
 
-    `swap` holds the release a rollback replaced, copied before any program file moved. The leftover
-    shape decides the action (see _recovery_state). A leftover `incoming` is not handled here: it is an
-    interrupted update, and it blocks further updates until a human inspects it. abort_swap restores
-    `incoming` only inside the update process that created it.
+    staged (a record in phase staged, or a bare v1.0.0 rollback/incoming): restore incoming, verify, clear the record.
+    committing: the install already is the target. Finish the store move (incoming -> previous) if it is still
+    pending, verify only when the service was active, then clear the record.
+    A leftover v1.0.0 previous.old is deleted. A leftover rollback/swap is refused (v1.0.0 shape).
+    Each step is idempotent: a crash at any point is finished by the next call.
     """
-    refuse_agent(environ, 'rollback --recover')
-    confirm('Recover the interrupted rollback', yes=yes, ask=ask)
-    rollback = target / 'rollback'
-    swap = rollback / 'swap'
-    store = rollback / 'previous'
-    aside = rollback / 'previous.old'
+    refuse_agent(environ, 'recover')
+    confirm('Recover the interrupted version transition', yes=yes, ask=ask)
+    record_path = target / storage.TRANSITION_RECORD
+    incoming = target / storage.ROLLBACK_INCOMING
+    aside = target / 'rollback' / 'previous.old'
     with operation(target):
-        state = _recovery_state(rollback)
-        if state == 'tidy':
-            # Changes no program file, so the service is not stopped.
+        ensure_no_swap(target)
+        doc = _read_record(target)
+        if doc is None and not _present(incoming):
+            if not _present(aside):
+                raise LifecycleError('nothing to recover: no transition record, rollback/incoming or previous.old')
             version = installed_version(target)
             _remove(aside)
             append_history(target, {'action': 'rollback', 'from': version, 'to': version, 'result': 'recovered'})
-            return 'removed the leftover previous.old; the rollback had already completed'
-        # Every read that can refuse happens before the service is stopped.
-        swapped_from = installed_version(swap)
-        if state == 'restore':
-            program, absent = snapshot_program(swap)
-            attempted = installed_program(target)
-        active = _stop_after_drain(target, drain_timeout, sleep, clock)
-        if state == 'restore':
-            # A failure here keeps swap, so a retry restores the same tree again.
-            install_program_files(swap, target, program, absent)
-            _prune(target, attempted, program)
+            return 'removed the leftover previous.old; the transition had already completed'
+        if doc is not None and doc['phase'] == 'committing':
+            # Changes no program file. Verification and any start happen only for a service that was active.
+            active = bool(doc.get('service_active'))
+            if _present(incoming):
+                commit_swap(target)
+            if active:
+                reasons: list[str] = []
+                if not verified(target, active=True, health_seconds=health_seconds, check=check, sleep=sleep,
+                                clock=clock, ready_timeout=ready_timeout, reasons=reasons):
+                    _stop_unhealthy(target)
+                    raise LifecycleError('the committed transition is NOT healthy and the service is NOT running '
+                                         f'({"; ".join(reasons) or "health check failed"}); '
+                                         'transition record kept; inspect before retrying')
+            record_path.unlink(missing_ok=True)
+            _remove(aside)
+            append_history(target, {'action': doc['action'], 'from': doc.get('from'),
+                                    'to': installed_version(target), 'result': 'recovered'})
+            return 'finished the committed transition; service left ' + ('running' if active else 'stopped')
+        # staged: the install may hold a partial set; incoming is the only copy of what it replaced.
+        from_tag = doc.get('from') if doc else installed_version(incoming)
+        if _present(incoming):
+            snapshot_program(incoming)  # every read that can refuse happens before the service is stopped
+            installed_program(target)
+            # The snapshot is what recover restores: it must still read controller.db before anything stops.
+            ensure_database_compatible(target, incoming, 'recover')
+        was_active = _stop_after_drain(target, drain_timeout, sleep, clock)
+        # The record says whether the service ran before the transition; a crash may have stopped it since.
+        active = bool(doc['service_active']) if doc else was_active
+        abort_swap(target)
         problems = manifest_problems(target)
         if problems:
-            # Left stopped on purpose: a tree that fails MANIFEST must not run. swap and aside are kept.
-            raise LifecycleError('tree fails MANIFEST verification (service left stopped); rollback store kept: '
+            raise LifecycleError('tree fails MANIFEST verification (service left stopped); transition record kept: '
                                  + '; '.join(problems[:3]))
-        # Fail closed: the tree must pass the same health rule a rollback applies. Failure stops it again,
-        # keeps the leftovers for a retry, and raises so the exit code is nonzero.
-        reasons: list[str] = []
+        reasons = []
         ok = verified(target, active=active, health_seconds=health_seconds, check=check, sleep=sleep, clock=clock,
                       ready_timeout=ready_timeout, reasons=reasons)
         if not ok:
             reason = '; '.join(reasons) or 'health check failed'
             _stop_unhealthy(target)
-            what = 'recovered files were restored' if state == 'restore' else 'rollback store was not finished'
-            raise LifecycleError(f'{what} (rollback/swap kept) but the service is NOT running: '
-                                 f'the tree failed its health check ({reason}); inspect before retrying')
-        if state == 'restore':
-            _remove(swap)
-        else:
-            _remove(store)
-            os.replace(swap, store)
-            _remove(aside)
-        # `from` is the version the interrupted operation started from (read from swap, before it moved);
-        # `to` is the version now installed.
-        append_history(target, {'action': 'rollback', 'from': swapped_from, 'to': installed_version(target),
-                                'result': 'recovered'})
-    return 'recovered the interrupted rollback; service left ' + ('running' if active else 'stopped')
+            raise LifecycleError('recovered files were restored (transition record kept) but the service is NOT '
+                                 f'running: the tree failed its health check ({reason}); inspect before retrying')
+        record_path.unlink(missing_ok=True)
+        _remove(aside)
+        # The record names the interrupted transition (from -> to); a bare incoming has only its snapshot's version.
+        append_history(target, {'action': doc['action'] if doc else 'update', 'from': from_tag,
+                                'to': doc.get('to') if doc else installed_version(target), 'result': 'recovered'})
+    return 'recovered the interrupted transition; service left ' + ('running' if active else 'stopped')
 
 
 def check_history(target: Path):
@@ -1246,13 +1327,21 @@ def manifest_problems(target: Path) -> list[str]:
             return ['MANIFEST.sha256 has a malformed line']
         listed[match.group(2)] = match.group(1)
     problems = []
-    installed = _installed_names(target, listed)
+    # The verified tree's OWN program set (N6): never this running release's lists. Unreadable is a problem and
+    # fails closed for the coverage and directory checks, but the digest checks still run over the manifest.
+    try:
+        own_program = installed_program(target)
+    except LifecycleError as exc:
+        problems.append(str(exc))
+        own_program = {'executable': (), 'data': (), 'dirs': ()}
+    installed = _installed_names(target, listed, own_program)
     for name, digest in sorted(listed.items()):
         if Path(name).is_absolute() or '..' in Path(name).parts:
             problems.append(f'manifest names an unsafe path: {name}')
         elif name in installed and _digest(target / name) != digest:
             problems.append(f'modified or missing: {name}')
-    for name in ra.EXECUTABLE_PROGRAM_FILES + ra.DATA_PROGRAM_FILES:
+    # Files only: program directories are covered by the manifest entries inside them (see _installed_names).
+    for name in own_program['executable'] + own_program['data']:
         if name not in listed:
             problems.append(f'program file not covered by manifest: {name}')
     for name in sorted(_dir_files(target) - set(listed)):
@@ -1277,10 +1366,10 @@ def _dir_files(target: Path) -> set[str]:
     return found
 
 
-def _installed_names(target: Path, listed: dict[str, str]) -> set[str]:
+def _installed_names(target: Path, listed: dict[str, str], own: dict) -> set[str]:
     """The installed set: program files, manifest entries inside program directories, and files found there."""
-    names = set(ra.EXECUTABLE_PROGRAM_FILES + ra.DATA_PROGRAM_FILES)
-    names |= {n for n in listed if n.split('/', 1)[0] in ra.DATA_PROGRAM_DIRS}
+    names = set(own['executable'] + own['data'])
+    names |= {n for n in listed if n.split('/', 1)[0] in own['dirs']}
     names |= _dir_files(target)
     # Generated release files (VERSION, PROGRAM.json) are installed too: a listed one must still match.
     names |= {n for n in listed if n in ra.GENERATED_FILES}
@@ -1308,9 +1397,11 @@ def diagnose(target: Path, *, unit_dir: Path, bin_dir: Path) -> tuple[list[str],
         if (target / f'.{name}.new').exists():
             warnings.append(f'interrupted install left .{name}.new; reinstall or remove it')
     if (target / 'rollback' / 'incoming').exists() or (target / 'rollback' / 'incoming').is_symlink():
-        failures.append('rollback/incoming exists: an earlier update did not finish; inspect it before updating')
+        failures.append('rollback/incoming exists: an earlier transition did not finish; '
+                        'run `autocontroller update --recover`')
     if (target / 'rollback' / 'swap').exists() or (target / 'rollback' / 'swap').is_symlink():
-        failures.append('rollback/swap exists: an earlier rollback did not finish; run `autocontroller rollback --recover`')
+        failures.append('rollback/swap exists (v1.0.0 leftover): resolve it with the installed release\'s '
+                        '`autocontroller rollback --recover` before updating or rolling back')
     aside = target / 'rollback' / 'previous.old'
     if aside.exists() or aside.is_symlink():
         # A leftover aside copy with no swap: the rollback finished, only the old store was not removed.
@@ -1328,7 +1419,39 @@ def diagnose(target: Path, *, unit_dir: Path, bin_dir: Path) -> tuple[list[str],
                             f'remove it with: rm {request}')
     if (target / 'state' / 'memory' / 'failure').exists():
         warnings.append('memory failure marker recorded (state/memory/failure); memory is blocked')
+    db_failures, db_warnings = _db_problems(target)
+    failures.extend(db_failures)
+    warnings.extend(db_warnings)
+    reason = storage.transition_pending(target)
+    if reason:
+        warnings.append(f'transition: awaiting commit/recovery ({reason})')
     return failures, warnings
+
+
+def _db_problems(target: Path) -> tuple[list[str], list[str]]:
+    """controller.db checks for doctor: read-only quick_check and schema gate. Never writes or creates the file."""
+    db = target / 'state' / storage.DB_NAME
+    if not db.is_file():
+        return [], ['controller.db not activated yet']
+    try:
+        store = storage.Store(db, readonly=True)
+    except (storage.StorageError, sqlite3.Error, OSError) as exc:
+        return [f'controller.db cannot be opened read-only: {exc}'], []
+    try:
+        conn = store.read()
+        check = conn.execute('PRAGMA quick_check').fetchone()
+        version = storage.user_version(conn)
+    except sqlite3.Error as exc:
+        return [f'controller.db quick_check failed: {exc}'], []
+    finally:
+        store.close()
+    failures = []
+    if not (check and check[0] == 'ok'):
+        failures.append(f'controller.db quick_check failed: {check[0] if check else "no result"}')
+    if version not in storage.SCHEMA_READ_WRITE:
+        failures.append(f'controller.db schema {version} is not in this release\'s readable set '
+                        f'{list(storage.SCHEMA_READ_WRITE)}')
+    return failures, []
 
 
 GITHUB_API_STALE_SECONDS = 900
@@ -1338,9 +1461,36 @@ def _iso_utc(stamp: float) -> str:
     return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(stamp))
 
 
-def github_api_lines(path: Path, now: float | None = None) -> list[str]:
-    """Read-only GitHub budget view from state/github-api.json. No API call; stale or missing data is said so."""
-    data = _read_json(path)
+def _store_view(store: storage.Store, loader: str, *args):
+    """One status view read through an open read-only Store; None when unreadable."""
+    try:
+        return getattr(store, loader)(*args)
+    except (storage.StorageError, sqlite3.Error, ValueError, TypeError, KeyError):
+        return None
+
+
+def _status_store_load(db_path: Path, loader: str):
+    """Read one status view from controller.db with a read-only connection; None when missing or unreadable.
+
+    Never creates, migrates or writes the database: status readers must not change state.
+    """
+    try:
+        store = storage.Store(db_path, readonly=True)
+    except (storage.StorageError, sqlite3.Error, OSError):
+        return None
+    try:
+        return _store_view(store, loader)
+    finally:
+        store.close()
+
+
+def github_api_lines(db_path: Path, now: float | None = None) -> list[str]:
+    """Read-only GitHub budget view from controller.db. No API call; stale or missing data is said so."""
+    return budget_lines(_status_store_load(Path(db_path), 'load_budget'), now)
+
+
+def budget_lines(data, now: float | None = None) -> list[str]:
+    """Format a loaded GitHub budget snapshot (None when unreadable) for status."""
     if not isinstance(data, dict):
         return ['github api: unknown (no state recorded yet)']
     now = time.time() if now is None else now
@@ -1352,6 +1502,9 @@ def github_api_lines(path: Path, now: float | None = None) -> list[str]:
     for name in ('core', 'graphql', 'search'):
         obs = resources.get(name) if isinstance(resources.get(name), dict) else {}
         reset = obs.get('reset')
+        # controller.db stores epoch times as REAL; show whole seconds as before (1900, not 1900.0).
+        if isinstance(reset, float) and reset.is_integer():
+            reset = int(reset)
         observed = obs.get('observed_at')
         seen = _iso_utc(float(observed)) if isinstance(observed, (int, float)) else 'unknown'
         resource_age = now - float(observed) if isinstance(observed, (int, float)) else None
@@ -1398,13 +1551,13 @@ def _disabled_projects(target: Path) -> set[str]:
             if isinstance(p, dict) and not p.get('enabled', True) and isinstance(p.get('name'), str)}
 
 
-def shared_quota_blocked(state_dir: Path) -> bool:
-    """Read-only mirror of the controller's shared AI quota gate: True when ai-cooldown.json blocks paid work.
+def _quota_blocked(store: storage.Store) -> bool:
+    """Read-only mirror of the controller's shared AI quota gate: True when controller.db blocks paid work.
 
-    Reuses ai_quota's own validator and predicate, so the rule is not duplicated. Missing or unreadable state is
-    not a block here (status reads never fail the command); the controller itself stays the authority.
+    Reuses ai_quota's own predicate, so the rule is not duplicated. Unreadable state is not a block
+    here (status reads never fail the command); the controller itself stays the authority.
     """
-    raw = _read_json(state_dir / SHARED_QUOTA_FILE)
+    raw = _store_view(store, 'load_quota')
     if raw is None:
         return False
     try:
@@ -1413,7 +1566,54 @@ def shared_quota_blocked(state_dir: Path) -> bool:
         return False
 
 
-def project_state(pdir: Path, *, disabled: bool = False, quota_blocked: bool = False, now: float | None = None) -> str:
+def _project_views(store: storage.Store, name: str) -> dict:
+    """The per-project inputs of project_state, all read through the one status Store."""
+    return {'checkpoint': store.load_checkpoint(name), 'marker': store.load_marker(name),
+            'retries': store.load_retries(name), 'recovery': store.load_recovery(name)}
+
+
+def _open_status_store(db_path: Path):
+    """(Store, None) for a readable controller.db, else (None, 'not activated yet' | 'unreadable')."""
+    if not db_path.is_file():
+        return None, 'not activated yet'
+    try:
+        store = storage.Store(db_path, readonly=True)
+    except (storage.StorageError, sqlite3.Error, OSError):
+        return None, 'unreadable'
+    if _store_view(store, 'load_projects') is None:
+        store.close()
+        return None, 'unreadable'
+    return store, None
+
+
+def _db_status_lines(target: Path, disabled: set[str]) -> list[str]:
+    """Project and GitHub budget lines from ONE read-only Store. Legacy JSON is never read here."""
+    store, problem = _open_status_store(target / 'state' / storage.DB_NAME)
+    if store is None:
+        return [f'project state: controller.db {problem}', *budget_lines(None)]
+    try:
+        names = [p['name'] for p in _store_view(store, 'load_projects') if p['removed_at'] is None]
+        quota_blocked = _quota_blocked(store)
+        lines = []
+        for name in names:
+            views = _project_views(store, name)
+            checkpoint = views['checkpoint']
+            phase = checkpoint.get('phase', 'unknown') if checkpoint else 'idle'
+            pending = ' (wrapper execution pending)' if views['marker'] is not None else ''
+            lines.append(f'project {name}: phase {phase}{pending}')
+            lines.append(f'project {name}: state '
+                         f'{project_state(views, disabled=name in disabled, quota_blocked=quota_blocked)}')
+        if not names:
+            lines.append('projects: none with state')
+        lines.extend(budget_lines(_store_view(store, 'load_budget')))
+        return lines
+    except (storage.StorageError, sqlite3.Error, ValueError, TypeError, KeyError):
+        return ['project state: controller.db unreadable', *budget_lines(None)]
+    finally:
+        store.close()
+
+
+def project_state(views: dict, *, disabled: bool = False, quota_blocked: bool = False, now: float | None = None) -> str:
     """One derived execution state per project, computed from existing files only (no persisted state machine).
 
     Decision order: DISABLED, then RUNNING (a present wrapper marker: an admitted run whose settlement the controller
@@ -1425,13 +1625,12 @@ def project_state(pdir: Path, *, disabled: bool = False, quota_blocked: bool = F
     if disabled:
         return 'DISABLED'
     now = time.time() if now is None else now
-    cycle = _read_json(pdir / 'cycle.json')
-    checkpoint = cycle if isinstance(cycle, dict) else {}
+    checkpoint = views.get('checkpoint') if isinstance(views.get('checkpoint'), dict) else {}
     phase = checkpoint.get('phase')
-    if (pdir / 'cycle.pending').exists():
+    if views.get('marker') is not None:
+        # The wrapper's unreleased execution: settlement is not reconciled yet.
         return 'RUNNING'
-    retries = _read_json(pdir / 'retries.json')
-    retries = retries if isinstance(retries, dict) else {}
+    retries = views.get('retries') if isinstance(views.get('retries'), dict) else {}
     key = f"{checkpoint.get('kind')}:{checkpoint.get('number')}" if checkpoint else 'selection:0'
     entry = retries.get(key) if isinstance(retries.get(key), dict) else None
     if entry is not None:
@@ -1449,7 +1648,7 @@ def project_state(pdir: Path, *, disabled: bool = False, quota_blocked: bool = F
     if quota_blocked and phase in RECOVERY_STATUS_PHASES:
         # code/repair never start a paid run while the shared quota is blocked.
         return f'WAITING for the shared AI quota ({QUOTA_WAIT_REASON})'
-    if phase in RECOVERY_STATUS_PHASES and (entry is not None or (pdir / 'recovery.json').exists()):
+    if phase in RECOVERY_STATUS_PHASES and (entry is not None or views.get('recovery')):
         return 'RECOVERING'
     if phase is None:
         return 'IDLE'
@@ -1471,20 +1670,15 @@ def status_lines(target: Path, *, active: bool | None) -> list[str]:
     kept = rollback.get('tag') if isinstance(rollback, dict) else None
     lines.append(f'previous kept for rollback: {kept or "none"}')
     if (target / 'rollback' / 'incoming').exists():
-        lines.append('rollback/incoming: present (an update did not finish)')
-    projects = target / 'state' / 'projects'
-    names = sorted(p.name for p in projects.iterdir() if p.is_dir()) if projects.is_dir() else []
-    disabled = _disabled_projects(target)
-    quota_blocked = shared_quota_blocked(target / 'state')
-    for name in names:
-        cycle = _read_json(projects / name / 'cycle.json')
-        phase = cycle.get('phase', 'unknown') if isinstance(cycle, dict) else 'idle'
-        pending = ' (cycle.pending present)' if (projects / name / 'cycle.pending').exists() else ''
-        lines.append(f'project {name}: phase {phase}{pending}')
-        lines.append(f'project {name}: state {project_state(projects / name, disabled=name in disabled, quota_blocked=quota_blocked)}')
-    if not names:
-        lines.append('projects: none with state')
-    lines.extend(github_api_lines(target / 'state' / 'github-api.json'))
+        lines.append('rollback/incoming: present (an earlier transition did not finish; run `autocontroller update --recover`)')
+    reason = storage.transition_pending(target)
+    if reason:
+        lines.append(f'transition: awaiting commit/recovery ({reason})')
+        doc = _read_json(target / storage.TRANSITION_RECORD)
+        if isinstance(doc, dict):
+            lines.append(f'transition record: action={doc.get("action")} phase={doc.get("phase")} '
+                         f'from={doc.get("from")} to={doc.get("to")}')
+    lines.extend(_db_status_lines(target, _disabled_projects(target)))
     drain = [n for n in (DRAIN_REQUEST, DRAIN_READY) if (target / 'state' / n).exists()]
     lines.append(f'drain files: {", ".join(drain) or "none"}')
     failure = target / 'state' / 'memory' / 'failure'
@@ -1543,9 +1737,30 @@ def _project(doc: dict, repo: str) -> dict:
 
 
 def in_flight(state: Path, name: str) -> list[str]:
-    """cycle.json/cycle.pending: an unfinished task. Removing it without --force would strand work."""
-    pdir = state / 'projects' / name
-    return [n for n in ('cycle.json', 'cycle.pending') if (pdir / n).exists() or (pdir / n).is_symlink()]
+    """Unfinished work that removal would strand: an owned unfinished task or an unreleased execution.
+
+    Without controller.db the legacy cycle files are still authoritative (fail-closed guard, nothing is persisted).
+    """
+    db = state / storage.DB_NAME
+    if not db.exists() and not db.is_symlink():
+        pdir = state / 'projects' / name
+        # Pre-activation only: the legacy files stay authoritative until controller.db exists.
+        return [n for n in ('cycle.json', 'cycle.pending') if (pdir / n).exists() or (pdir / n).is_symlink()]
+    try:
+        store = storage.Store(db, readonly=True)
+    except (storage.StorageError, sqlite3.Error, OSError):
+        return ['controller.db unreadable']
+    try:
+        busy = []
+        if store.load_checkpoint(name):
+            busy.append('unfinished task')
+        if store.load_marker(name) is not None:
+            busy.append('wrapper execution')
+        return busy
+    except (storage.StorageError, sqlite3.Error, ValueError, TypeError, KeyError):
+        return ['controller.db unreadable']
+    finally:
+        store.close()
 
 
 def _git_out(checkout: Path, *args: str) -> str:
@@ -1604,6 +1819,28 @@ def check_deletable(directory, repo: str, repositories: Path):
         raise LifecycleError('checkout has linked worktrees; refusing to delete it')
 
 
+def _mark_project_removed(db: Path, name: str) -> float:
+    """Set removed_at on the project's active row. Returns the stamp so a later failure can undo exactly this write."""
+    stamp = time.time()
+    store = storage.Store(db)
+    try:
+        with store.write() as tx:
+            tx.conn.execute("UPDATE projects SET removed_at = ? WHERE name = ? AND removed_at IS NULL", (stamp, name))
+    finally:
+        store.close()
+    return stamp
+
+
+def _unmark_project_removed(db: Path, name: str, stamp: float):
+    """Undo _mark_project_removed (only the row carrying that stamp)."""
+    store = storage.Store(db)
+    try:
+        with store.write() as tx:
+            tx.conn.execute("UPDATE projects SET removed_at = NULL WHERE name = ? AND removed_at = ?", (name, stamp))
+    finally:
+        store.close()
+
+
 def remove(target: Path, repo_arg: str, *, environ, yes: bool = False, force: bool = False,
            delete_local_data: bool = False, ask=input, repositories: Path | None = None,
            drain_timeout: float = DEFAULT_DRAIN_TIMEOUT, sleep=time.sleep, clock=time.monotonic) -> str:
@@ -1639,11 +1876,18 @@ def remove(target: Path, repo_arg: str, *, environ, yes: bool = False, force: bo
             if was_active and not start_service():
                 raise LifecycleError(f'{exc}; the service did not restart, run autocontroller start') from exc
             raise
-        doc['projects'] = [p for p in doc['projects'] if p is not entry]
+        db = target / 'state' / storage.DB_NAME
+        marked = None
         try:
+            if delete_local_data and db.is_file():  # never create controller.db here: an un-activated install has no rows
+                # Marked before any deletion: if this write fails, the checkout and state directory are still intact.
+                marked = _mark_project_removed(db, name)
+            doc['projects'] = [p for p in doc['projects'] if p is not entry]
             _write_json(target / 'config.json', doc)
         except BaseException:
-            # The old config is still in place: bring the service back as it was before raising.
+            # The old config is still in place: undo the row mark, bring the service back as it was, then raise.
+            if marked is not None:
+                _unmark_project_removed(db, name, marked)
             if was_active:
                 start_service()
             raise
@@ -1656,5 +1900,7 @@ def remove(target: Path, repo_arg: str, *, environ, yes: bool = False, force: bo
             shutil.rmtree(Path(directory))
             _remove(target / 'state' / 'projects' / name)
     if delete_local_data:
-        return f'removed {repo}; deleted checkout {directory} and state/projects/{name}; memory and GitHub state kept'
-    return f'removed {repo}; kept checkout {directory}, state/projects/{name}; memory and GitHub state kept'
+        return (f'removed {repo}; deleted checkout {directory}, state/projects/{name} and its controller.db rows '
+                f'(marked removed); memory and GitHub state kept')
+    return (f'removed {repo}; kept checkout {directory}, state/projects/{name} and controller.db rows; '
+            f'memory and GitHub state kept')

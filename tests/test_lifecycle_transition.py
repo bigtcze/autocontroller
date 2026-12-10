@@ -1,0 +1,219 @@
+"""Version-transition gates decided before the service is stopped (issue #95 slice 4b).
+
+JSON-only targets and schema-incompatible targets are refused before any stop, for update and rollback.
+A later SQLite-to-SQLite update and rollback on a database with data leave the database bytes untouched.
+
+Built on tests/test_lifecycle_update.Base (real release archives, fake service, virtual clock).
+Nothing touches systemctl, gh, the network or real HOME.
+"""
+from __future__ import annotations
+
+import sys
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / 'tests'))
+import lifecycle as lc  # noqa: E402
+import storage  # noqa: E402
+from test_lifecycle_update import Base  # noqa: E402
+
+
+def sqlite_storage_source(schema_rw: tuple[int, ...]) -> str:
+    """A target tree's storage.py for a focused test: the real literal shape, nothing else is imported."""
+    return f'SCHEMA_READ_WRITE = {schema_rw!r}\n'
+
+
+class TransitionGateTest(Base):
+    """Refusals decided before any stop: the JSON-only rule and the schema rule."""
+
+    def setUp(self):
+        super().setUp()
+        self.install = self.world.install
+        self.db = self.install / 'state' / storage.DB_NAME
+
+    def create_db(self, version: int = 1):
+        storage.create_database(self.db, origin='fresh')
+        if version != storage.SCHEMA_VERSION:
+            import sqlite3
+            conn = sqlite3.connect(self.db)
+            conn.execute(f'PRAGMA user_version = {version}')
+            conn.commit()
+            conn.close()
+
+    def write_target_storage(self, tree: Path, text: str):
+        tree.mkdir(parents=True, exist_ok=True)
+        (tree / 'storage.py').write_text(text, encoding='utf-8')
+
+    def drop_storage_from_previous(self):
+        """Make the kept previous release a JSON-only tree: no storage.py, and not in its recorded program set."""
+        previous = self.install / 'rollback' / 'previous'
+        program, absent = lc.snapshot_program(previous)
+        program = {**program, 'executable': tuple(n for n in program['executable'] if n != 'storage.py')}
+        (previous / 'storage.py').unlink(missing_ok=True)
+        lc.write_program_record(previous, program, [n for n in absent if n != 'storage.py'])
+
+    def test_json_only_rollback_target_is_refused_before_stop_once_db_exists(self):
+        self.update()
+        self.create_db()
+        self.drop_storage_from_previous()
+        self.service.verbs.clear()
+        before = self.world.text('autonomy-controller.py')
+        with self.assertRaisesRegex(lc.LifecycleError, 'rollback to a JSON-only release is unsupported once SQLite '
+                                                       'state is authoritative'):
+            self.rollback()
+        self.assertEqual(self.service.verbs, [])
+        self.assertEqual(self.world.text('autonomy-controller.py'), before)
+        self.assertFalse(self.record_path().exists())
+
+    def publish_next(self, *, storage_text: str | None = None, drop_storage: bool = False):
+        """Publish a newer v1.1.0 whose storage.py is storage_text, or absent when drop_storage is set."""
+        commit = self.world._commit('next', storage_text=storage_text, drop_storage=drop_storage)
+        self.world.gh.publish('v1.1.0', commit)
+
+    def test_json_only_update_target_is_refused_through_update_before_stop(self):
+        self.create_db()
+        self.publish_next(drop_storage=True)
+        before = (self.install / 'autonomy-controller.py').read_bytes()
+        with self.assertRaisesRegex(lc.LifecycleError, 'update to a JSON-only release is unsupported'):
+            self.update()
+        self.assertEqual(self.service.verbs, [])
+        self.assertEqual((self.install / 'autonomy-controller.py').read_bytes(), before)
+        self.assertEqual(self.world.tag(), 'v1.0.0')
+        self.assertFalse(self.record_path().exists())
+
+    def test_json_only_rollback_is_allowed_while_controller_db_is_absent(self):
+        self.update()
+        self.drop_storage_from_previous()
+        self.assertFalse(self.db.exists())
+        self.assertIn('rolled back', self.rollback())
+        self.assertEqual(self.world.tag(), 'v1.0.0')
+
+    def test_database_created_during_the_drain_refuses_after_stop_and_restarts_service(self):
+        # Fix 1 defence: a controller.db that appears while the drain runs is re-checked after the stop.
+        # Start at v1.0.0 with no database; the JSON-only v1.1.0 target passes the pre-stop gate.
+        self.world.on_sleep = lambda seconds: self.create_db(version=1) if not self.db.exists() else None
+        self.publish_next(drop_storage=True)
+        try:
+            with self.assertRaisesRegex(lc.LifecycleError, 'update to a JSON-only release is unsupported'):
+                self.update()
+        finally:
+            self.world.on_sleep = None
+        self.assertEqual(self.service.verbs, ['stop', 'start'])
+        self.assertTrue(self.service.active, 'the service was active before and must be restarted')
+        self.assertFalse(self.record_path().exists(), 'the record must be removed on refusal')
+        self.assertEqual(self.world.tag(), 'v1.0.0', 'the refused update leaves the installed release unchanged')
+
+    def test_post_drain_refusal_reports_a_failed_restart(self):
+        self.world.on_sleep = lambda seconds: self.create_db(version=1) if not self.db.exists() else None
+        self.publish_next(drop_storage=True)
+        self.service.fail_start_for.add('v1.0.0')  # the restart after the refusal does not come back
+        try:
+            with self.assertRaisesRegex(lc.LifecycleError,
+                                        r'service did not restart; run `autocontroller start`') as ctx:
+                self.update()
+        finally:
+            self.world.on_sleep = None
+            self.service.fail_start_for.discard('v1.0.0')
+        self.assertIn('update to a JSON-only release is unsupported', str(ctx.exception))
+        self.assertFalse(self.service.active)
+        self.assertFalse(self.record_path().exists(), 'the record is removed even when the restart fails')
+
+    def test_schema_refusal_for_rollback_happens_before_stop(self):
+        self.update()
+        self.create_db(version=1)
+        previous = self.install / 'rollback' / 'previous'
+        self.write_target_storage(previous, sqlite_storage_source((2,)))
+        self.service.verbs.clear()
+        with self.assertRaisesRegex(lc.LifecycleError, 'rollback refused: controller.db schema 1 is not'):
+            self.rollback()
+        self.assertEqual(self.service.verbs, [])
+        self.assertEqual(self.world.tag(), 'v1.1.0')
+
+    def test_schema_refusal_for_update_happens_through_update_before_stop(self):
+        self.create_db(version=1)
+        self.publish_next(storage_text=sqlite_storage_source((2,)))
+        before = (self.install / 'autonomy-controller.py').read_bytes()
+        with self.assertRaisesRegex(lc.LifecycleError, 'update refused: controller.db schema 1'):
+            self.update()
+        self.assertEqual(self.service.verbs, [])
+        self.assertEqual((self.install / 'autonomy-controller.py').read_bytes(), before)
+        self.assertEqual(self.world.tag(), 'v1.0.0')
+        self.assertFalse(self.record_path().exists())
+
+    def test_leftover_transition_record_refuses_update_and_rollback_before_stop(self):
+        self.update()
+        self.record_path().parent.mkdir(mode=0o700, exist_ok=True)
+        self.record_path().write_text('{"action": "update", "phase": "staged"}')
+        self.service.verbs.clear()
+        for call in (self.update, self.rollback):
+            with self.subTest(call=call.__name__):
+                with self.assertRaisesRegex(lc.LifecycleError, 'an earlier transition did not finish; '
+                                                               'run `autocontroller update --recover` first'):
+                    call()
+        self.assertEqual(self.service.verbs, [])
+        self.assertEqual(self.world.tag(), 'v1.1.0')
+
+    def test_corrupt_controller_db_refuses_before_stop_with_a_clear_reason(self):
+        self.create_db(version=1)
+        self.db.write_bytes(b'not a sqlite database' * 200)
+        self.service.verbs.clear()
+        with self.assertRaisesRegex(lc.LifecycleError, 'controller.db unreadable .*refusing before any stop'):
+            self.update()
+        self.assertEqual(self.service.verbs, [])
+        self.assertEqual(self.world.tag(), 'v1.0.0')
+
+    def test_ast_read_of_a_hostile_target_refuses_as_a_lifecycle_error(self):
+        # An unhashable tuple element makes literal_eval raise TypeError; the read must refuse, not crash.
+        self.write_target_storage(self.world.src_repo, 'SCHEMA_READ_WRITE = ({[1]: 2},)\n')
+        with self.assertRaisesRegex(lc.LifecycleError, 'not a literal|not a tuple of integers'):
+            lc.target_schema_read_write(self.world.src_repo)
+        self.write_target_storage(self.world.src_repo, 'SCHEMA_READ_WRITE = (1,)\x00\n')
+        with self.assertRaisesRegex(lc.LifecycleError, 'unreadable'):
+            lc.target_schema_read_write(self.world.src_repo)
+
+    def test_target_storage_read_uses_ast_and_never_executes_the_target(self):
+        marker = self.world.src_repo / 'executed.txt'
+        self.write_target_storage(self.world.src_repo,
+                                  f"open({str(marker)!r}, 'w').write('ran')\nSCHEMA_READ_WRITE = (1,)\n")
+        self.assertEqual(lc.target_schema_read_write(self.world.src_repo), (1,))
+        self.assertFalse(marker.exists(), 'the target module must never be executed')
+
+    def test_non_literal_target_schema_refuses(self):
+        self.write_target_storage(self.world.src_repo, 'SCHEMA_READ_WRITE = tuple(range(1))\n')
+        with self.assertRaisesRegex(lc.LifecycleError, 'not a literal'):
+            lc.target_schema_read_write(self.world.src_repo)
+
+    def test_missing_schema_declaration_refuses(self):
+        self.write_target_storage(self.world.src_repo, 'SCHEMA_VERSION = 1\n')
+        with self.assertRaisesRegex(lc.LifecycleError, 'declares no SCHEMA_READ_WRITE'):
+            lc.target_schema_read_write(self.world.src_repo)
+
+    def test_leftover_incoming_refuses_before_stop(self):
+        (self.install / 'rollback' / 'incoming').mkdir(parents=True, mode=0o700)
+        with self.assertRaisesRegex(lc.LifecycleError, 'rollback/incoming exists'):
+            self.update()
+        self.assertEqual(self.service.verbs, [])
+
+    def record_path(self) -> Path:
+        return self.install / storage.TRANSITION_RECORD
+
+
+class SqliteRoundTripTest(Base):
+    """A later SQLite-to-SQLite update and rollback on data: lifecycle never changes the database bytes."""
+
+    def test_update_then_rollback_leaves_database_bytes_untouched_and_both_commit(self):
+        install = self.world.install
+        db = install / 'state' / storage.DB_NAME
+        storage.create_database(db, origin='fresh')
+        before = db.read_bytes()
+        self.assertIn('v1.0.0 -> v1.1.0', self.update())
+        self.assertEqual(db.read_bytes(), before, 'lifecycle must not write controller.db on update')
+        self.assertIn('rolled back', self.rollback())
+        self.assertEqual(db.read_bytes(), before, 'lifecycle must not write controller.db on rollback')
+        self.assertEqual(self.world.tag(), 'v1.0.0')
+
+
+if __name__ == '__main__':
+    unittest.main()

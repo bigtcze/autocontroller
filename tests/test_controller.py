@@ -5,6 +5,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import controller_db as cdb
+
 SPEC=importlib.util.spec_from_file_location("autonomy_controller",str(Path(__file__).resolve().parents[1]/"autonomy-controller.py"))
 m=importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(m)
@@ -153,6 +155,8 @@ class WorkerTests(unittest.TestCase):
         global_cfg={"state_dir":self.tmp.name,"wrapper":"/tmp/wrapper","opencode":"/tmp/opencode"}
         import threading
         self.w=m.ProjectWorker(cfg,global_cfg,threading.Event(),threading.Lock())
+        cdb.register_project(Path(self.tmp.name),"example-project","example-owner/example-project",cfg["directory"])
+        self.addCleanup(self.w.close)
         self.checkout=patch.object(self.w,"checkout_neutral",return_value=True)
         self.checkout.start();self.addCleanup(self.checkout.stop)
         # The one-time legacy reconciliation has its own offline tests (test_release_coordinator.py).
@@ -179,8 +183,8 @@ class WorkerTests(unittest.TestCase):
         # Post-cycle, CI and release delays keep their configured values: the offset is idle-only.
         self.w.global_cfg={"state_dir":self.tmp.name,"ci_poll_seconds":90,"post_cycle_seconds":15}
         self.assertEqual(self.w.next_cycle_delay(),15)
-        self.w.cycle_state.parent.mkdir(parents=True,exist_ok=True)
-        self.w.cycle_state.write_text(json.dumps({"kind":"issue","number":1,"phase":"ci"}),encoding="utf-8")
+        cdb.seed_checkpoint(self.w,{"kind":"issue","number":1,"phase":"ci",
+                                    "url":"https://github.com/example-owner/example-project/issues/1"})
         self.assertEqual(self.w.next_cycle_delay(),90)
         self.assertNotEqual(self.w.idle_poll_seconds(),self.w.interval)
     def test_renovate_has_priority_over_backlog(self):
@@ -190,8 +194,8 @@ class WorkerTests(unittest.TestCase):
             cycle.assert_called_once_with("renovate",42,pr["html_url"],None)
             items.assert_not_called()  # an existing Renovate PR does not depend on the board
     def test_pending_cycle_recovery_first(self):
-        m.json_atomic(self.w.cycle_state,{"kind":"issue","number":3,"url":"https://github.com/example-owner/example-project/issues/3"})
-        m.json_atomic(self.w.pending,{'status':'resuming','session_id':'ses-test'})
+        cdb.seed_checkpoint(self.w,{"kind":"issue","number":3,"url":"https://github.com/example-owner/example-project/issues/3"})
+        cdb.seed_marker(self.w.state_home,self.w.name,{'status':'resuming','session_id':'ses-test'})
         with patch.object(self.w,"quota_blocked",return_value=False),patch.object(self.w,'observe_pending',return_value={'state':'settled','evidence':[],'text':''}),patch.object(self.w,"_cycle") as cycle,patch.object(self.w.project,"active_items") as items:
             self.w.one_iteration()
             cycle.assert_called_once()
@@ -201,6 +205,7 @@ class WorkerTests(unittest.TestCase):
             {'model': ('provider-x', 'model-y', 'default'), 'terminal_id': 'ses-test/msg-test'}])
         restarted=m.ProjectWorker(self.w.cfg, {'state_dir': self.tmp.name, 'wrapper':'/tmp/wrapper',
                                               'opencode':'/tmp/opencode'}, self.w.stop, self.w.quota.lock)
+        self.addCleanup(restarted.close)
         self.assertTrue(restarted.quota_blocked())
     def test_run_cycle_no_auto_done_if_issue_remains_open(self):
         with patch.object(self.w,"related_pr",return_value=None),patch.object(self.w,"run_wrapper",return_value=(0,"")),patch.object(m,"issue_state",return_value="open"),patch.object(self.w,"retry") as retry:

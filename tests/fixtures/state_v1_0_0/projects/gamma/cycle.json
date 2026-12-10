@@ -1,0 +1,9 @@
+{
+  "kind": "issue",
+  "number": 3,
+  "url": "https://github.com/example-owner/gamma/issues/3",
+  "phase": "release-verify",
+  "pr_number": 12,
+  "retry_same_task": false,
+  "started": 1797900000.0
+}

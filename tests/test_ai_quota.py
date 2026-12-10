@@ -1,27 +1,62 @@
-"""Offline tests for shared AI quota coordination and paid-admission locking."""
+"""Offline tests for shared AI quota coordination and paid-admission locking (state in controller.db)."""
 import json
 from pathlib import Path
+import sys
 import tempfile
 import threading
 import unittest
 
-from ai_quota import QuotaCoordinator, paid_admission
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import ai_quota  # noqa: E402
+import storage  # noqa: E402
+from ai_quota import QuotaCoordinator, paid_admission  # noqa: E402
 
 
 class Store:
+    """Quota state in a real controller.db, with the JSON-shaped read/write the assertions use.
+
+    ``write`` takes a state in the ai_quota shape (or a legacy ai-cooldown record) and replaces the quota
+    tables through storage.Tx.save_quota, exactly as the importer does. ``read`` returns load_quota.
+    """
+
     def __init__(self, path):
-        self.path = path
+        self.path = Path(path)
 
     def read(self, path, default=None):
         try:
-            return json.loads(Path(path).read_text())
-        except FileNotFoundError:
+            store = storage.Store(Path(path), readonly=True)
+        except storage.StorageError:
             return default
+        try:
+            return store.load_quota()
+        finally:
+            store.close()
 
     def write(self, path, value):
         path = Path(path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(value))
+        if not path.exists():
+            storage.create_database(path, origin="fresh")
+        state = ai_quota.validate_state(value, legacy_ok=True)
+        for record in state.get("models", {}).values():
+            # The importer's rule for a pre-feature pending record (storage.import_globals).
+            if "pending_sources" not in record and ai_quota._pending(record):
+                record["pending_sources"] = [ai_quota.UNKNOWN_PENDING_SOURCE]
+        if state.get("legacy_blocked"):
+            # save_quota stores the exact {until, failures, recorded_at} record; a seed without failures is the
+            # same legacy block the importer would produce from a complete v1.0.0 record.
+            legacy = dict(state["legacy"])
+            legacy.setdefault("failures", 1)
+            legacy.setdefault("recorded_at", legacy.get("until", 0))
+            state = {**state, "legacy": legacy}
+        store = storage.Store(path)
+        try:
+            with store.write() as tx:
+                tx.save_quota(state)
+        finally:
+            store.close()
 
 
 class Adapter:
@@ -55,7 +90,9 @@ class QuotaTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.path = Path(self.tmp.name) / "state" / "ai-cooldown.json"
+        self.path = Path(self.tmp.name) / "state" / storage.DB_NAME
+        self.path.parent.mkdir(parents=True)
+        storage.create_database(self.path, origin="fresh")
         self.store = Store(self.path)
         self.lock = threading.Lock()
         self.now = [1000.0]
@@ -70,8 +107,7 @@ class QuotaTests(unittest.TestCase):
         self.session_id = session_id
         self.turn_id = turn_id
         self.coordinator = QuotaCoordinator(
-            self.path, self.lock, self.store.read, self.store.write,
-            clock=lambda: self.now[0], session_id_factory=session_id,
+            self.path, self.lock, clock=lambda: self.now[0], session_id_factory=session_id,
             turn_id_factory=turn_id)
         self.adapter = Adapter()
         self.model = ("provider", "model-a", "default")
@@ -151,8 +187,7 @@ class QuotaTests(unittest.TestCase):
         self.coordinator.report_failures("project:one", [{"model": self.model, "terminal_id": "idle-1"}])
         self.assertEqual(self.coordinator.tick(self.adapter), "submitted")
         first = self.adapter.submissions[-1]
-        restarted = QuotaCoordinator(self.path, threading.Lock(), self.store.read,
-                                     self.store.write, clock=lambda: self.now[0],
+        restarted = QuotaCoordinator(self.path, threading.Lock(), clock=lambda: self.now[0],
                                      session_id_factory=lambda: "ses-new",
                                      turn_id_factory=lambda: "msg-new")
         self.assertEqual(restarted.tick(self.adapter), "active")
@@ -346,8 +381,7 @@ class QuotaTests(unittest.TestCase):
 
     def test_legacy_is_fail_closed_until_explicitly_attributed_report(self):
         self.store.write(self.path, {"until": 1, "recorded_at": 10})
-        coord = QuotaCoordinator(self.path, self.lock, self.store.read, self.store.write,
-                                 clock=lambda: 10000)
+        coord = QuotaCoordinator(self.path, self.lock, clock=lambda: 10000)
         self.assertFalse(self._admission())
         self.assertEqual(coord.tick(self.adapter), "blocked")
         coord.report_failures("project:one", [
@@ -357,8 +391,7 @@ class QuotaTests(unittest.TestCase):
 
     def _legacy_store(self, now=10000):
         self.store.write(self.path, {"until": 1, "recorded_at": 10, "failures": 2})
-        return QuotaCoordinator(self.path, self.lock, self.store.read, self.store.write,
-                                clock=lambda: now, session_id_factory=self.session_id,
+        return QuotaCoordinator(self.path, self.lock, clock=lambda: now, session_id_factory=self.session_id,
                                 turn_id_factory=self.turn_id)
 
     def test_legacy_owned_evidence_attributes_block_then_probe_must_succeed(self):
@@ -386,8 +419,7 @@ class QuotaTests(unittest.TestCase):
             seen.append(True)
             return self.model
         self.store.write(self.path, {"until": 1, "recorded_at": 10})
-        coord = QuotaCoordinator(self.path, self.lock, self.store.read, self.store.write,
-                                 clock=lambda: 10000, session_id_factory=self.session_id,
+        coord = QuotaCoordinator(self.path, self.lock, clock=lambda: 10000, session_id_factory=self.session_id,
                                  turn_id_factory=self.turn_id, legacy_model_resolver=resolver)
         self.assertEqual(coord.tick(self.adapter), "submitted")
         self.assertEqual(seen, [True])
@@ -417,8 +449,7 @@ class QuotaTests(unittest.TestCase):
             with self.subTest(resolver=name):
                 self.store.write(self.path, {"until": 1, "recorded_at": 10})
                 self.adapter.submissions.clear()
-                coord = QuotaCoordinator(self.path, self.lock, self.store.read, self.store.write,
-                                         clock=lambda: 10000, session_id_factory=self.session_id,
+                coord = QuotaCoordinator(self.path, self.lock, clock=lambda: 10000, session_id_factory=self.session_id,
                                          turn_id_factory=self.turn_id, legacy_model_resolver=resolver)
                 self.assertEqual(coord.tick(self.adapter), "blocked")
                 self.assertEqual(self.adapter.submissions, [])
@@ -456,8 +487,7 @@ class QuotaTests(unittest.TestCase):
     def test_unresolved_block_clears_only_through_resolver_model_probe(self):
         self.coordinator.report_unresolved("project:alpha", "ses_1", ["ses_1"])
         self.assertFalse(self._admission())
-        coord = QuotaCoordinator(self.path, self.lock, self.store.read, self.store.write,
-                                 clock=lambda: self.now[0], session_id_factory=self.session_id,
+        coord = QuotaCoordinator(self.path, self.lock, clock=lambda: self.now[0], session_id_factory=self.session_id,
                                  turn_id_factory=self.turn_id, legacy_model_resolver=lambda: self.model)
         self.assertEqual(coord.tick(self.adapter), "submitted")
         self.assertEqual(self.adapter.submissions[-1][0], self.model)
@@ -474,8 +504,7 @@ class QuotaTests(unittest.TestCase):
         # Finding 3: the paid agent's model (self.model here) must not clear a release-decision
         # identity whose decision model was never proven.
         self.coordinator.report_unresolved("release-decision:alpha", "ses_1", ["ses_1"])
-        coord = QuotaCoordinator(self.path, self.lock, self.store.read, self.store.write,
-                                 clock=lambda: self.now[0], session_id_factory=self.session_id,
+        coord = QuotaCoordinator(self.path, self.lock, clock=lambda: self.now[0], session_id_factory=self.session_id,
                                  turn_id_factory=self.turn_id, legacy_model_resolver=lambda: self.model)
         self.assertEqual(coord.tick(self.adapter), "blocked")
         self.assertTrue(coord.blocked())
@@ -485,29 +514,43 @@ class QuotaTests(unittest.TestCase):
 
     def test_project_observation_and_resolver_record_pending_source_scope(self):
         self.coordinator.report_project_observation("project:observe", "ses_root", [], ["idle"])
-        coord = QuotaCoordinator(self.path, self.lock, self.store.read, self.store.write,
-                                 clock=lambda: self.now[0], session_id_factory=self.session_id,
+        coord = QuotaCoordinator(self.path, self.lock, clock=lambda: self.now[0], session_id_factory=self.session_id,
                                  turn_id_factory=self.turn_id, legacy_model_resolver=lambda: self.model)
         self.assertEqual(coord.tick(self.adapter), "submitted")
         self.assertEqual(coord.evidence_sources(self.model), ["project:observe"])
 
         release = ("decision-provider", "model-b", "default")
-        release_path = self.path.parent / "release-quota.json"
-        release_coord = QuotaCoordinator(release_path, self.lock, self.store.read, self.store.write,
-                                         clock=lambda: self.now[0], session_id_factory=self.session_id,
+        # Production shares one controller.db: the release slot lives beside the project slots in the same quota state.
+        release_coord = QuotaCoordinator(self.path, self.lock, clock=lambda: self.now[0], session_id_factory=self.session_id,
                                          turn_id_factory=self.turn_id,
                                          release_model_resolver=lambda: release)
         release_coord.report_unresolved("release-decision:alpha", "ses_1", ["ses_1"])
         release_adapter = Adapter()
-        self.assertEqual(release_coord.tick(release_adapter), "submitted")
+        # tick() is one bounded step and probes the first pending model; the project's pending model can come
+        # first, so drive bounded ticks until the release model itself is submitted.
+        submitted = []
+        for _ in range(16):
+            release_coord.tick(release_adapter)
+            submitted = [model for model, _sid, _tid in release_adapter.submissions]
+            if release in submitted:
+                break
+            # Each probe completes successfully before the next pending model is probed (the real lifecycle).
+            # A successful clear needs the response evidence that matches the probed model and turn.
+            for submission in release_adapter.submissions:
+                model, sid, tid = submission
+                if release_adapter.sessions.get(sid, {}).get(tid, {}).get("state") == "active":
+                    release_adapter.finish(submission, "succeeded", response_model=model[1],
+                                           response_provider=model[0], response_variant=model[2],
+                                           response_turn_id=tid)
+        self.assertNotEqual(release, self.model)
+        self.assertIn(release, submitted, "the release probe must run against the release decision model")
         self.assertEqual(release_coord.evidence_sources(release), [])
 
     def test_malformed_variant_cannot_be_attributed_by_paid_or_release_resolver(self):
         identity = "ses_variant/msg_rate_limit"
         self.coordinator.report_project_observation(
             "project:alpha", "ses_variant", [], [], malformed=[identity])
-        resolver = QuotaCoordinator(self.path, threading.Lock(), self.store.read, self.store.write,
-                                   clock=lambda: self.now[0], session_id_factory=self.session_id,
+        resolver = QuotaCoordinator(self.path, threading.Lock(), clock=lambda: self.now[0], session_id_factory=self.session_id,
                                    turn_id_factory=self.turn_id,
                                    legacy_model_resolver=lambda: self.model,
                                    release_model_resolver=lambda: self.model)
@@ -554,8 +597,7 @@ class QuotaTests(unittest.TestCase):
         self.coordinator.report_project_observation(
             "project:alpha", "ses_variant", [], [], malformed=[identity])
         self.assertTrue(self.coordinator.blocked())
-        restarted = QuotaCoordinator(self.path, threading.Lock(), self.store.read, self.store.write,
-                                     clock=lambda: self.now[0], session_id_factory=self.session_id,
+        restarted = QuotaCoordinator(self.path, threading.Lock(), clock=lambda: self.now[0], session_id_factory=self.session_id,
                                      turn_id_factory=self.turn_id,
                                      legacy_model_resolver=lambda: self.model)
         self.assertEqual(restarted.tick(self.adapter), "blocked")
@@ -595,8 +637,7 @@ class QuotaTests(unittest.TestCase):
     def test_legacy_block_is_attributed_to_the_variant_configured_resolver_model(self):
         high = ("provider", "model-a", "high")
         self.store.write(self.path, {"until": 1, "recorded_at": 10})
-        coord = QuotaCoordinator(self.path, self.lock, self.store.read, self.store.write,
-                                 clock=lambda: self.now[0], session_id_factory=self.session_id,
+        coord = QuotaCoordinator(self.path, self.lock, clock=lambda: self.now[0], session_id_factory=self.session_id,
                                  turn_id_factory=self.turn_id, legacy_model_resolver=lambda: high)
         self.assertEqual(coord.tick(self.adapter), "submitted")
         self.assertEqual(self.adapter.submissions[-1][0], high)
@@ -611,8 +652,7 @@ class QuotaTests(unittest.TestCase):
         # the release resolver's own decision model B is the only one that may clear it.
         decision_model = ("decision-provider", "model-b", "default")
         self.coordinator.report_unresolved("release-decision:alpha", "ses_1", ["ses_1"])
-        coord = QuotaCoordinator(self.path, self.lock, self.store.read, self.store.write,
-                                 clock=lambda: self.now[0], session_id_factory=self.session_id,
+        coord = QuotaCoordinator(self.path, self.lock, clock=lambda: self.now[0], session_id_factory=self.session_id,
                                  turn_id_factory=self.turn_id, legacy_model_resolver=lambda: self.model,
                                  release_model_resolver=lambda: decision_model)
         self.assertEqual(coord.tick(self.adapter), "submitted")
@@ -629,8 +669,7 @@ class QuotaTests(unittest.TestCase):
 
     def test_release_resolver_none_keeps_release_block_and_never_probes_paid_model(self):
         self.coordinator.report_unresolved("release-decision:alpha", "ses_1", ["ses_1"])
-        coord = QuotaCoordinator(self.path, self.lock, self.store.read, self.store.write,
-                                 clock=lambda: self.now[0], session_id_factory=self.session_id,
+        coord = QuotaCoordinator(self.path, self.lock, clock=lambda: self.now[0], session_id_factory=self.session_id,
                                  turn_id_factory=self.turn_id, legacy_model_resolver=lambda: self.model,
                                  release_model_resolver=lambda: None)
         self.assertEqual(coord.tick(self.adapter), "blocked")
@@ -657,8 +696,7 @@ class QuotaTests(unittest.TestCase):
         self.assertEqual(self.store.read(self.path)["models"][key]["pending_sources"], [])
 
         # Restart against the same persisted state; a later generation is owned only by beta.
-        restarted = QuotaCoordinator(self.path, threading.Lock(), self.store.read, self.store.write,
-                                     clock=lambda: self.now[0], session_id_factory=self.session_id,
+        restarted = QuotaCoordinator(self.path, threading.Lock(), clock=lambda: self.now[0], session_id_factory=self.session_id,
                                      turn_id_factory=self.turn_id)
         restarted.report_failures("project:beta", [{"model": self.model, "terminal_id": "idle-beta"}])
         self.assertEqual(restarted.evidence_sources(self.model), ["project:beta"])
@@ -679,12 +717,13 @@ class QuotaTests(unittest.TestCase):
 
     def test_legacy_fallback_keeps_unknown_scope_when_release_unresolved_exists(self):
         self.store.write(self.path, {
-            "schema": 1, "models": {}, "sources": {},
+            "schema": 1, "models": {},
+            # An unresolved identity always sits on a recorded source (save_quota refuses it otherwise).
+            "sources": {"release-decision:alpha": {"reports": [], "seen": []}},
             "unresolved": {"release-decision:alpha": ["ses_decision"]},
             "probe": None, "legacy_blocked": True, "legacy": {"until": 1},
         })
-        coord = QuotaCoordinator(self.path, self.lock, self.store.read, self.store.write,
-                                 clock=lambda: self.now[0], session_id_factory=self.session_id,
+        coord = QuotaCoordinator(self.path, self.lock, clock=lambda: self.now[0], session_id_factory=self.session_id,
                                  turn_id_factory=self.turn_id, legacy_model_resolver=lambda: self.model,
                                  release_model_resolver=lambda: None)
         self.assertEqual(coord.tick(self.adapter), "submitted")
@@ -719,8 +758,7 @@ class QuotaTests(unittest.TestCase):
         configured = ("decision-provider", "model-b", "default")
         self.coordinator.report_unresolved("release-decision:alpha", "ses_1", ["ses_1"])
         self.assertEqual(self.coordinator.tick(self.adapter), "blocked", "no configured model: no probe")
-        coord = QuotaCoordinator(self.path, self.lock, self.store.read, self.store.write,
-                                 clock=lambda: self.now[0], session_id_factory=self.session_id,
+        coord = QuotaCoordinator(self.path, self.lock, clock=lambda: self.now[0], session_id_factory=self.session_id,
                                  turn_id_factory=self.turn_id, legacy_model_resolver=lambda: self.model,
                                  release_model_resolver=lambda: configured)
         self.assertEqual(coord.tick(self.adapter), "submitted")
@@ -738,8 +776,7 @@ class QuotaTests(unittest.TestCase):
         self.coordinator.report_unresolved("release-decision:alpha", "ses_1", ["ses_1"])
         for resolver in (lambda: None, lambda: 1 / 0):
             with self.subTest(resolver=resolver):
-                coord = QuotaCoordinator(self.path, self.lock, self.store.read, self.store.write,
-                                         clock=lambda: self.now[0], session_id_factory=self.session_id,
+                coord = QuotaCoordinator(self.path, self.lock, clock=lambda: self.now[0], session_id_factory=self.session_id,
                                          turn_id_factory=self.turn_id, legacy_model_resolver=resolver)
                 self.assertEqual(coord.tick(self.adapter), "blocked")
                 self.assertTrue(coord.blocked())
@@ -749,8 +786,7 @@ class QuotaTests(unittest.TestCase):
 
     def test_unresolved_report_during_in_flight_probe_is_not_cleared_by_its_success(self):
         self.coordinator.report_unresolved("project:alpha", "ses_A", ["ses_A"])
-        resolver_coord = QuotaCoordinator(self.path, self.lock, self.store.read, self.store.write,
-                                          clock=lambda: self.now[0], session_id_factory=self.session_id,
+        resolver_coord = QuotaCoordinator(self.path, self.lock, clock=lambda: self.now[0], session_id_factory=self.session_id,
                                           turn_id_factory=self.turn_id, legacy_model_resolver=lambda: self.model)
         self.assertEqual(resolver_coord.tick(self.adapter), "submitted")
         older = self.adapter.submissions[-1]
@@ -779,8 +815,7 @@ class QuotaTests(unittest.TestCase):
     def test_project_identity_return_after_many_changes_remains_deduplicated(self):
         source, attempt = "project:app", "ses_root"
         self.coordinator.report_project_observation(source, attempt, [], ["old/msg"])
-        coord = QuotaCoordinator(self.path, self.lock, self.store.read, self.store.write,
-                                 clock=lambda: self.now[0], session_id_factory=self.session_id,
+        coord = QuotaCoordinator(self.path, self.lock, clock=lambda: self.now[0], session_id_factory=self.session_id,
                                  turn_id_factory=self.turn_id, legacy_model_resolver=lambda: self.model)
         for index in range(40):
             coord.report_project_observation(source, attempt, [], [f"child-{index}/msg"])
@@ -815,8 +850,7 @@ class QuotaTests(unittest.TestCase):
     def test_project_unresolved_attribution_is_attempt_scoped_and_current_probe_clears(self):
         source, attempt = "project:app", "ses_root"
         self.coordinator.report_project_observation(source, attempt, [], ["child/msg"])
-        coord = QuotaCoordinator(self.path, self.lock, self.store.read, self.store.write,
-                                 clock=lambda: self.now[0], session_id_factory=self.session_id,
+        coord = QuotaCoordinator(self.path, self.lock, clock=lambda: self.now[0], session_id_factory=self.session_id,
                                  turn_id_factory=self.turn_id, legacy_model_resolver=lambda: self.model)
         self.assertEqual(coord.tick(self.adapter), "submitted")
         state = self.store.read(self.path)
@@ -829,8 +863,7 @@ class QuotaTests(unittest.TestCase):
         self.assertTrue(self._admission())
 
     def test_repeated_unresolved_rereports_start_exactly_one_probe(self):
-        resolver_coord = QuotaCoordinator(self.path, self.lock, self.store.read, self.store.write,
-                                          clock=lambda: self.now[0], session_id_factory=self.session_id,
+        resolver_coord = QuotaCoordinator(self.path, self.lock, clock=lambda: self.now[0], session_id_factory=self.session_id,
                                           turn_id_factory=self.turn_id, legacy_model_resolver=lambda: self.model)
         for _ in range(10):
             self.coordinator.report_unresolved("project:alpha", "ses_root", ["ses_root/msg_idle"])
@@ -849,8 +882,7 @@ class QuotaTests(unittest.TestCase):
         self.assertEqual(self.store.read(self.path), state_before, "a re-report changes no state")
 
     def test_release_unresolved_is_per_attempt_and_bounded_without_fifo(self):
-        resolver_coord = QuotaCoordinator(self.path, self.lock, self.store.read, self.store.write,
-                                          clock=lambda: self.now[0], session_id_factory=self.session_id,
+        resolver_coord = QuotaCoordinator(self.path, self.lock, clock=lambda: self.now[0], session_id_factory=self.session_id,
                                           turn_id_factory=self.turn_id, legacy_model_resolver=lambda: self.model,
                                           release_model_resolver=lambda: None)
         source = "release-decision:alpha"

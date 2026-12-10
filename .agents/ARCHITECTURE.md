@@ -32,12 +32,11 @@
 
 ## Storage
 
-All outside repositories under the install root: `config.json`,
-`state/projects/<name>/` (checkpoints, retry map, pending marker, logs, memory
-grant), `state/memory/` (Engram generations, active pointer, failure marker),
+All outside repositories under the install root: `config.json` (the only desired configuration),
+`state/controller.db` (all controller state: checkpoints, retries, executions, memory grants, quota, GitHub budget and counters; see docs/ARCHITECTURE.md "State storage"), `state/projects/<name>/` (per-project cycle logs), `state/memory/` (Engram generations, active pointer, failure marker),
 `state/ready.json` (startup readiness of the running controller process: pid and start ticks; written after Engram and worker initialization, removed on startup and shutdown), `state/drain.request` and `state/drain.ready` (drain handshake between the lifecycle
-commands and the running workers), `updates/` (staging and `history.json`),
-`rollback/previous/` (the one kept earlier release), and `lifecycle.lock` /
+commands and the running workers), `updates/` (`history.json` and the transition record `transition.json`),
+`rollback/previous/` (the one kept earlier release), `rollback/incoming` (the snapshot during a transition), and `lifecycle.lock` /
 `onboarding.lock` (operation locks).
 The Engram socket lives in `/run/user/<uid>/autocontroller-memory/`.
 

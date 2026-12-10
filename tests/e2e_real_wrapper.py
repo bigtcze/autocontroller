@@ -42,7 +42,7 @@ def load_wrapper():
 
 
 def main(argv: list[str]) -> int:
-    for name in ('AUTONOMY_PROJECT_ROOT', 'AUTONOMY_PROJECT_NAME', 'AUTONOMY_PENDING_MARKER',
+    for name in ('AUTONOMY_PROJECT_ROOT', 'AUTONOMY_PROJECT_NAME', 'AUTONOMY_CONTROLLER_DB',
                  'AUTONOMY_OPENCODE'):
         if not os.environ.get(name):
             print(f'E2E real-wrapper launcher: {name} is unset', file=sys.stderr)

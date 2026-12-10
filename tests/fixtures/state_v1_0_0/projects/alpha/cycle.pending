@@ -1,0 +1,16 @@
+{
+  "title": "alpha issue 42 repair",
+  "requested_title": "alpha issue 42 repair",
+  "session_id": "ses_9f3c1e2d4b5a60718293a4b5c6d7e8f9",
+  "session_allocated": true,
+  "agent": "orchestrator",
+  "model": "example-provider/example-model",
+  "pid": 4242,
+  "boot_id": "11111111-2222-3333-4444-555555555555",
+  "status": "running",
+  "started": 1797999000.0,
+  "resume_attempts": 0,
+  "checkpointed_at": 1797999500.0,
+  "checkpointed_legacy": false,
+  "session_checkpointed_at": 1797999500.0
+}

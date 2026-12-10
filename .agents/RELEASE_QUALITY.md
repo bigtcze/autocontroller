@@ -89,13 +89,14 @@ This file is the release contract. The implemented flow is described in
   - Run lifecycle commands from a normal terminal. They are refused when
     `OPENCODE_SESSION_ID` or any `AUTONOMY_*` marker is set. This is a logical
     guard against an agent running them, not a sandbox.
-  - `rollback --recover` resolves an interrupted rollback. A leftover
-    `rollback/swap` blocks `update` and `rollback`, and `doctor` reports it as a
-    failure. Recovery restores the release the rollback replaced and verifies it
-    against `MANIFEST.sha256` before the marker is removed. When the rollback had
-    already replaced the old store, recovery finishes the commit. A leftover
-    `rollback/previous.old` with no swap is deleted by the same command; `doctor`
-    warns about it until then.
+  - `update --recover` and `rollback --recover` run the same recovery of the
+    unified transition record (`updates/transition.json`). A `staged` record
+    restores `rollback/incoming`; a `committing` record finishes the rename. Each
+    restored tree is verified against `MANIFEST.sha256` before the record is removed.
+    Recovery is idempotent. A leftover v1.0.0 `rollback/swap` blocks `update` and
+    `rollback`, and `doctor` reports it as a failure until the installed release's
+    `rollback --recover` resolves it. A leftover v1.0.0 `rollback/previous.old` is
+    deleted by `rollback --recover`; `doctor` warns about it until then.
   - A drain request counts only while an operation holds `lifecycle.lock`. A
     `state/drain.request` without that lock is stale: workers ignore it and
     `doctor` fails with the `rm` command to remove it. Remove it by hand only
@@ -103,11 +104,10 @@ This file is the release contract. The implemented flow is described in
   - Restart risk (not tested live): onboarding enables `autocontroller.service`.
     A swap stops the unit first, but if the machine reboots while a swap is in
     progress, the enabled unit can start on a partly replaced tree. `doctor`
-    reports a leftover `rollback/swap` or `rollback/incoming`, and
-    `rollback --recover` restores the pre-rollback tree from `swap`. A leftover
-    `incoming` (an interrupted update) is not restored by any command yet; it
-    blocks further updates until a human inspects it. Nothing here prevents a
-    boot-time start.
+    reports a leftover transition record or `rollback/incoming`, and
+    `update --recover` finishes or undoes it. A leftover v1.0.0 `rollback/swap` is
+    resolved by the installed release's `rollback --recover`. Nothing here prevents
+    a boot-time start.
 - `required_assets` entries may use the `{tag}` placeholder.
 
 Known limitation: `update` and `rollback` have not yet been exercised between two

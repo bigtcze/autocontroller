@@ -7,6 +7,8 @@ import time
 import unittest
 from unittest.mock import patch
 
+import controller_db as cdb
+
 SPEC=importlib.util.spec_from_file_location('ac_continuity',str(Path(__file__).resolve().parents[1]/'autonomy-controller.py'))
 m=importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(m)
@@ -21,10 +23,12 @@ class Continuity(unittest.TestCase):
                   'project_owner':'org','project_number':1}
         self.gl={'state_dir':str(self.base/'state'),'wrapper':str(self.base/'wrapper.py'),
                  'opencode':str(self.base/'opencode'),'poll_seconds':300}
+        cdb.register_project(Path(self.gl['state_dir']),'app','org/app',self.cfg['directory'])
         self.w=self.make_worker()
 
     def make_worker(self):
         w=m.ProjectWorker(self.cfg,self.gl,threading.Event(),threading.Lock())
+        self.addCleanup(lambda: w.close())
         w.pdir.mkdir(parents=True,exist_ok=True)
         # Preserve old retry tests without actual network access. The new
         # independent PR verification is covered in test_quality_gates.py.
@@ -82,7 +86,7 @@ class Continuity(unittest.TestCase):
 
     def test_neutral_checkpoint_resumes_target_before_renovate(self):
         checkpoint={'kind':'issue','number':28,'url':'https://github.com/org/app/issues/28'}
-        m.json_atomic(self.w.cycle_state,checkpoint)
+        cdb.seed_checkpoint(self.w,checkpoint)
         with patch.object(self.w,'checkout_neutral',return_value=True), \
              patch.object(self.w,'quota_blocked',return_value=False), \
              patch.object(self.w.project,'active_items',return_value=[]), \
@@ -97,7 +101,7 @@ class Continuity(unittest.TestCase):
              patch.object(self.w,'run_wrapper',return_value=(0,'ok')), \
              patch.object(m,'issue_state',return_value='open'):
             self.w._cycle('issue',19,url,None)
-        self.assertFalse(self.w.cycle_state.exists())
+        self.assertFalse(cdb.read_checkpoint(self.w))
         self.assertGreater(self.w.retry_map()['issue:19']['until'],time.time())
         with patch.object(self.w,'checkout_neutral',return_value=True), \
              patch.object(self.w,'quota_blocked',return_value=False), \
@@ -115,7 +119,7 @@ class Continuity(unittest.TestCase):
              patch.object(self.w,'run_wrapper',return_value=(0,'ok')), \
              patch.object(m,'issue_state',return_value='open'):
             self.w._cycle('issue',19,'https://github.com/org/app/issues/19',None)
-        self.assertTrue(self.w.cycle_state.exists())
+        self.assertTrue(cdb.read_checkpoint(self.w))
         with patch.object(self.w,'checkout_neutral',return_value=False), \
              patch.object(self.w,'quota_blocked',return_value=False), \
              patch.object(self.w.project,'active_items',return_value=[]), \
@@ -127,13 +131,14 @@ class Continuity(unittest.TestCase):
     def test_failed_attempt_with_owned_marker_remembers_original_task_across_restart(self):
         url='https://github.com/org/app/issues/23'
         observation={'state':'stopped','evidence':[],'text':''}
-        m.json_atomic(self.w.pending,{'status':'running','session_id':'ses_native'})
+        cdb.seed_checkpoint(self.w,{'kind':'issue','number':23,'url':url,'phase':'code'})
+        cdb.seed_marker(self.w.state_home,self.w.name,{'status':'running','session_id':'ses_native'})
         with patch.object(self.w,'checkout_neutral',return_value=True), \
              patch.object(self.w,'observe_pending',return_value=observation), \
              patch.object(self.w,'run_wrapper',return_value=(78,'Agent process failed')), \
              patch.object(m,'issue_state',return_value='open'):
             self.w._cycle('issue',23,url,None)
-        self.assertEqual(m.json_read(self.w.cycle_state)['number'],23)
+        self.assertEqual(cdb.read_checkpoint(self.w)['number'],23)
         second=self.make_worker()
         with patch.object(second,'checkout_neutral',return_value=True), \
              patch.object(second,'observe_pending',return_value=observation), \
@@ -155,19 +160,19 @@ class Continuity(unittest.TestCase):
              patch.object(self.w,'run_wrapper',return_value=(0,'HTTP 429 Too Many Requests. Rate limit exceeded in OAuth regression test.')), \
              patch.object(self.w,'observe_pending',return_value={'state':'settled','evidence':[], 'text':'HTTP 429 Too Many Requests. Rate limit exceeded in OAuth regression test.'}) as observe:
             self.w._cycle('issue',23,url,None)
-        self.assertEqual(m.json_read(self.w.cycle_state)['phase'],'ci')
+        self.assertEqual(cdb.read_checkpoint(self.w)['phase'],'ci')
         self.assertFalse(self.w.quota_blocked())
         observe.assert_not_called()
 
     def test_closed_issue_without_pr_evidence_never_spends_model_tokens(self):
         url='https://github.com/org/app/issues/23'
-        m.json_atomic(self.w.cycle_state,{'kind':'issue','number':23,'url':url})
+        cdb.seed_checkpoint(self.w,{'kind':'issue','number':23,'url':url})
         with patch.object(self.w,'checkout_neutral',return_value=True), \
              patch.object(m,'issue_state',return_value='closed'), \
              patch.object(self.w,'run_wrapper') as run:
             self.w._cycle('issue',23,url,None)
         run.assert_not_called()
-        self.assertFalse(self.w.cycle_state.exists())
+        self.assertFalse(cdb.read_checkpoint(self.w))
         self.assertIn('issue:23',self.w.retry_map())
 
     def test_project_name_cannot_escape_state_directory(self):
@@ -181,18 +186,18 @@ class Continuity(unittest.TestCase):
              patch.object(self.w,'run_wrapper',return_value=(78,'Agent not found')), \
              patch.object(m,'issue_state',return_value='open'):
             self.w._cycle('issue',10,'https://github.com/org/app/issues/10',None)
-        self.assertFalse(self.w.cycle_state.exists())
+        self.assertFalse(cdb.read_checkpoint(self.w))
         self.assertGreater(self.w.retry_map()['issue:10']['until'],time.time())
 
     def test_pre_session_marker_salvage_is_retried_after_outage(self):
         url='https://github.com/org/app/issues/9'
-        m.json_atomic(self.w.cycle_state,{'kind':'issue','number':9,'url':url})
-        m.json_atomic(self.w.pending,{'status':'starting','title':'unique-guard-title'})
+        cdb.seed_checkpoint(self.w,{'kind':'issue','number':9,'url':url})
+        cdb.seed_marker(self.w.state_home,self.w.name,{'status':'starting','title':'unique-guard-title'})
         calls=[]
         def fake_command(argv,**kwargs):
             calls.append(argv)
             if argv[-1]=='--clear-unstarted':
-                self.w.pending.unlink()
+                cdb.release_marker(self.w.state_home,self.w.name)
             return ''
         with patch.object(self.w,'quota_blocked',return_value=False), \
              patch.object(self.w.project,'active_items',return_value=[]), \
@@ -201,34 +206,34 @@ class Continuity(unittest.TestCase):
              patch.object(m,'command',side_effect=fake_command), \
              patch.object(self.w,'_cycle') as cycle:
             self.w.one_iteration()
-            self.assertTrue(self.w.pending.exists())
+            self.assertTrue(self.w.has_marker())
             cycle.assert_not_called()
             self.w.one_iteration()
-        self.assertFalse(self.w.pending.exists())
+        self.assertFalse(self.w.has_marker())
         self.assertEqual(sum(call[-1]=='--clear-unstarted' for call in calls),1)
         cycle.assert_called_once_with('issue',9,url,None)
 
     def test_unverified_marker_is_never_deleted(self):
-        m.json_atomic(self.w.pending,{'status':'starting','title':'unique'})
+        cdb.seed_marker(self.w.state_home,self.w.name,{'status':'starting','title':'unique'})
         with patch.object(m,'command',side_effect=m.ControllerError('API unavailable')):
             self.assertFalse(self.w.clear_verified_unstarted_marker())
-        self.assertTrue(self.w.pending.exists())
+        self.assertTrue(self.w.has_marker())
 
     def test_unresolved_real_session_is_not_deleted(self):
-        m.json_atomic(self.w.pending,{'status':'resuming','session_id':'ses01'})
+        cdb.seed_marker(self.w.state_home,self.w.name,{'status':'resuming','session_id':'ses01'})
         with patch.object(m,'command') as cmd:
             self.assertFalse(self.w.clear_verified_unstarted_marker())
             cmd.assert_not_called()
-        self.assertTrue(self.w.pending.exists())
+        self.assertTrue(self.w.has_marker())
 
     def test_unsafe_process_group_blocks_tasks_until_gone(self):
         boot=Path('/proc/sys/kernel/random/boot_id').read_text().strip()
-        m.json_atomic(self.w.unsafe_file,{'pgid':999999,'boot_id':boot})
+        cdb.seed_runtime(self.w,{'unsafe_pgid':999999,'unsafe_boot_id':boot})
         with patch.object(self.w,'group_alive',return_value=True):
             with self.assertRaises(m.FatalWorkerError):self.w.ensure_unsafe_group_gone()
         with patch.object(self.w,'group_alive',return_value=False):
             self.w.ensure_unsafe_group_gone()
-        self.assertFalse(self.w.unsafe_file.exists())
+        self.assertFalse(cdb.read_runtime(self.w).get('unsafe_pgid'))
 
     def test_installed_default_paths_stay_outside_all_repos(self):
         self.assertEqual(str(m.INSTALL_ROOT),str(Path.home()/'scripts/autocontroller'))

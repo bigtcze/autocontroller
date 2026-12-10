@@ -3,7 +3,7 @@
 Only `memory.ROOT` (the world tmp dir) and `memory.socket_path()` (the private stand-in socket) are
 redirected by the launcher. Everything else is product code: the grant path shape, the token
 check, the selection refusal, the `failure` marker, the 4096-byte stdin cap, the JSON-object
-check, the `operation()` budgets, the `metrics.json` counters and the exit-code mapping.
+check, the `operation()` budgets, the controller.db grant row and counters and the exit-code mapping.
 """
 import json
 import os
@@ -13,7 +13,9 @@ import sys
 import unittest
 import unittest.mock
 
+import controller_db as cdb
 import e2e_world as ew
+import storage
 from test_e2e_controller import E2EBase, R
 
 LAUNCHER = ew.TESTS / 'e2e_memory_cli.py'
@@ -27,16 +29,19 @@ class MemoryCliBase(E2EBase):
         self.pdir = self.world.state / 'projects' / 'alpha'
         self.pdir.mkdir(parents=True, exist_ok=True)
         self.token = 'tok-' + 'b' * 24
+        # The grant argument is an identifier only: the grant itself is the memory_grants row of project alpha.
         self.grant_path = self.pdir / 'memory-grant.json'
+        cdb.register_project(self.world.state, 'alpha', R, self.tmp / 'repositories' / 'alpha')
         self._write_grant('issue', 1)
 
-    def _write_grant(self, kind: str, number: int, path=None):
+    def _write_grant(self, kind: str, number: int):
         grant = {'token': self.token, 'repo': R, 'kind': kind, 'number': number, 'used': 0,
                  'queries': [], 'records': 0, 'feedback': 0, 'returned': []}
-        target = path or self.grant_path
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(json.dumps(grant), encoding='utf-8')
+        cdb.seed_memory_grant(self.world.state, 'alpha', grant)
         return grant
+
+    def grant_row(self):
+        return cdb.read_memory_grant(self.world.state, 'alpha')
 
     def cli(self, *args, stdin: str | None = None, grant=None, token=None):
         argv = [sys.executable, str(LAUNCHER), '--grant', str(grant or self.grant_path),
@@ -73,7 +78,7 @@ class MemoryCliRefusalTests(MemoryCliBase):
         self.assertEqual(proc.returncode, 1, (proc.stdout, proc.stderr))
         self.assertIn('Input too large', proc.stderr)
         self.assertEqual(proc.stdout, '', 'an oversized record never prints a result')
-        self.assertEqual(json.loads((self.grant_path).read_text(encoding='utf-8'))['records'], 0,
+        self.assertEqual(self.grant_row()['records'], 0,
                          'an oversized record never counts against the grant')
 
     def test_non_object_json_on_stdin_is_refused(self):
@@ -83,17 +88,24 @@ class MemoryCliRefusalTests(MemoryCliBase):
 
     def test_grant_outside_the_projects_layout_is_refused(self):
         misplaced = self.world.state / 'other' / 'alpha' / 'memory-grant.json'
-        self._write_grant('issue', 1, path=misplaced)
         proc = self.cli('search', 'x', grant=misplaced)
         self.assertEqual(proc.returncode, 1, (proc.stdout, proc.stderr))
         self.assertIn('Invalid controller grant path', proc.stderr)
 
+    def test_missing_grant_row_is_refused_as_invalid_session_grant_and_no_failure_marker(self):
+        cdb.seed_memory_grant(self.world.state, 'alpha', None)
+        proc = self.cli('search', 'x')
+        self.assertEqual(proc.returncode, 1, (proc.stdout, proc.stderr))
+        self.assertIn('Memory operation refused: Invalid session grant', proc.stderr)
+        self.assertEqual(proc.stdout, '')
+        self.assertFalse((self.world.state / 'memory' / 'failure').exists(), 'a missing grant is not a backend failure')
+
     def test_wrong_token_is_refused_and_the_grant_is_untouched(self):
-        before = self.grant_path.read_text(encoding='utf-8')
+        before = self.grant_row()
         proc = self.cli('search', 'x', token='tok-wrong')
         self.assertEqual(proc.returncode, 1, (proc.stdout, proc.stderr))
         self.assertIn('Invalid session grant', proc.stderr)
-        self.assertEqual(self.grant_path.read_text(encoding='utf-8'), before)
+        self.assertEqual(self.grant_row(), before)
 
     def test_selection_grant_cannot_search_or_record(self):
         self._write_grant('selection', 0)
@@ -255,10 +267,56 @@ class MemoryCliMetricsTests(MemoryCliBase):
         ])
         self.drive('alpha', 2)
         self.drive('beta', 2)
-        metrics = json.loads((self.world.state / 'memory' / 'metrics.json').read_text(encoding='utf-8'))
+        metrics = cdb.read_memory_counters(self.world.state, {})
         for key in ('search_total', 'record_total', 'feedback_total', 'context_bytes_total', 'reuse_total'):
             self.assertGreaterEqual(metrics.get(key, 0), 1, f'{key} must be counted: {metrics}')
         self.assertEqual(metrics['record_total'], 1)
         self.assertEqual(metrics['feedback_total'], 1)
         self.assertEqual(metrics['reuse_total'], 1)
         self.assertGreater(metrics['context_bytes_total'], 0)
+
+
+class MemoryCliActivationTests(MemoryCliBase):
+    """D6 item 6: before activation the CLI refuses as a non-MemoryError and never touches `failure`."""
+
+    def assert_refused_before_activation(self, proc):
+        self.assertEqual(proc.returncode, 1, (proc.stdout, proc.stderr))
+        self.assertIn('Memory operation refused: state migration in progress', proc.stderr)
+        self.assertEqual(proc.stdout, '')
+        self.assertFalse((self.world.state / 'memory' / 'failure').exists(), 'a migration refusal is not a backend failure')
+
+    def test_missing_controller_db_refuses_and_does_not_create_failure(self):
+        (self.world.state / storage.DB_NAME).unlink()
+        self.assert_refused_before_activation(self.cli('search', 'x'))
+
+    def test_pending_version_transition_refuses_and_does_not_create_failure(self):
+        (self.tmp / 'updates').mkdir()
+        (self.tmp / 'updates' / 'transition.json').write_text('{}', encoding='utf-8')
+        self.assert_refused_before_activation(self.cli('search', 'x'))
+
+    def test_held_lifecycle_lock_refuses_the_cli_and_does_not_create_failure(self):
+        import fcntl
+        lock = (self.tmp / 'lifecycle.lock')
+        lock.touch()
+        with lock.open('r') as held:
+            fcntl.flock(held, fcntl.LOCK_EX)  # a drain, update or remove in another process
+            self.assert_refused_before_activation(self.cli('search', 'x'))
+
+
+class MemoryCliConcurrencyTests(MemoryCliBase):
+    def test_two_concurrent_cli_processes_lose_no_counter_or_grant_update(self):
+        queries = ('working directory', 'cwd mismatch')
+        procs = [subprocess.Popen([sys.executable, str(LAUNCHER), '--grant', str(self.grant_path),
+                                   '--token', self.token, 'search', q],
+                                  stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  text=True, env=os.environ.copy())
+                 for q in queries]
+        for proc in procs:
+            out, err = proc.communicate(timeout=60)
+            self.assertEqual(proc.returncode, 0, (out, err))
+        self.assertEqual(cdb.read_memory_counters(self.world.state)['search_total'], 2)
+        grant = self.grant_row()
+        self.assertEqual(sorted(grant['queries']), sorted(q.casefold() for q in queries),
+                         'each process persisted its own query on the grant row')
+        # Each empty-result search adds len('[]')+1 = 3 bytes to the grant budget: two searches, exactly 6.
+        self.assertEqual(grant['used'], 6)

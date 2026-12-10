@@ -1,0 +1,11 @@
+{
+  "saved_at": 1797999900.0,
+  "resources": {
+    "core": {"limit": 5000, "remaining": 4321, "reset": 1798003600.0, "observed_at": 1797999900.0}
+  },
+  "cooldowns": {},
+  "failures": {},
+  "counters": {
+    "alpha": {"410000": {"cli": 3, "http": 12, "no_headers": 0, "points": 4}}
+  }
+}

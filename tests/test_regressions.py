@@ -5,6 +5,7 @@ import tempfile
 import threading
 import unittest
 from unittest.mock import patch
+import controller_db as cdb
 import json
 import subprocess
 import sys
@@ -26,6 +27,12 @@ def renovate_pr(number,**kw):
     pr.update(kw);return pr
 
 
+def set_fresh_root(worker, reason):
+    """Request a fresh root on the owned task, as the timeout or budget path writes it (keeps any count)."""
+    record = worker.recovery_record() or {'task': 'issue:1', 'phase': 'code', 'evidence': worker.recovery_evidence(), 'count': 0}
+    cdb.seed_recovery(worker, {**record, 'fresh_root_due': reason})
+
+
 class Regressions(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
@@ -35,6 +42,8 @@ class Regressions(unittest.TestCase):
         cfg={'name':'example','repo':'own/repo','directory':str(self.repo),'project_owner':'own','project_number':1}
         global_cfg={'state_dir':str(Path(self.tmp.name)/'state'),'wrapper':str(Path(self.tmp.name)/'wrapper.py'),'opencode':str(Path(self.tmp.name)/'opencode')}
         self.w=m.ProjectWorker(cfg,global_cfg,threading.Event(),threading.Lock())
+        cdb.register_project(Path(self.tmp.name)/'state','example','own/repo',self.repo)
+        self.addCleanup(lambda: self.w._db and self.w._db.close())
         self.w.pdir.mkdir(parents=True)
         # The one-time legacy reconciliation has its own offline tests (test_release_coordinator.py).
         self.w.reconcile_legacy_workflow_issues=lambda: None
@@ -51,7 +60,7 @@ class Regressions(unittest.TestCase):
             with self.assertRaises(m.ControllerError):self.w.project.active_items()
 
     def test_retry_item_omitted_from_agent_candidates(self):
-        m.json_atomic(self.w.retries_file,{'issue:1':{'until':time.time()+500}})
+        cdb.seed_retry(self.w,'issue:1',{'until':time.time()+500})
         with patch.object(self.w,'quota_blocked',return_value=False), \
              patch.object(m,'renovate_prs',return_value=[]), \
              patch.object(self.w.project,'active_items',return_value=[issue(1)]), \
@@ -60,9 +69,9 @@ class Regressions(unittest.TestCase):
             select.assert_not_called()
 
     def test_pending_error_backoff_is_obeyed(self):
-        m.json_atomic(self.w.cycle_state,{'kind':'issue','number':1,'url':issue(1)['url']})
-        m.json_atomic(self.w.retries_file,{'issue:1':{'until':time.time()+500}})
-        m.json_atomic(self.w.pending,{'status':'resuming','session_id':'ses-test'})
+        cdb.seed_checkpoint(self.w,{'kind':'issue','number':1,'url':issue(1)['url']})
+        cdb.seed_retry(self.w,'issue:1',{'until':time.time()+500})
+        cdb.seed_marker(self.w.state_home,self.w.name,{'status':'resuming','session_id':'ses-test'})
         with patch.object(self.w,'quota_blocked',return_value=False),patch.object(self.w,'observe_pending',return_value={'state':'stopped','evidence':[],'text':''}),patch.object(self.w,'_cycle') as cycle, \
              patch.object(self.w.project,'active_items',return_value=[]):
             value=self.w.one_iteration()
@@ -70,8 +79,8 @@ class Regressions(unittest.TestCase):
             cycle.assert_not_called()
 
     def test_pending_recovers_when_retry_due(self):
-        m.json_atomic(self.w.cycle_state,{'kind':'issue','number':1,'url':issue(1)['url']})
-        m.json_atomic(self.w.pending,{'status':'resuming','session_id':'ses-test'})
+        cdb.seed_checkpoint(self.w,{'kind':'issue','number':1,'url':issue(1)['url']})
+        cdb.seed_marker(self.w.state_home,self.w.name,{'status':'resuming','session_id':'ses-test'})
         with patch.object(self.w,'quota_blocked',return_value=False),patch.object(self.w,'observe_pending',return_value={'state':'settled','evidence':[],'text':''}),patch.object(self.w,'_cycle') as cycle, \
              patch.object(self.w.project,'active_items',return_value=[]):
             self.w.one_iteration();cycle.assert_called_once()
@@ -84,7 +93,7 @@ class Regressions(unittest.TestCase):
 
     def test_dirty_checkout_resumes_same_target_only(self):
         (self.repo/'unfinished.txt').write_text('work')
-        m.json_atomic(self.w.cycle_state,{'kind':'issue','number':17,'url':issue(17)['url']})
+        cdb.seed_checkpoint(self.w,{'kind':'issue','number':17,'url':issue(17)['url']})
         with patch.object(self.w,'quota_blocked',return_value=False),patch.object(self.w,'_cycle') as cycle,patch.object(m,'renovate_prs') as prs, \
              patch.object(self.w.project,'active_items',return_value=[]):
             self.w.one_iteration();cycle.assert_called_once_with('issue',17,issue(17)['url'],None)
@@ -92,13 +101,13 @@ class Regressions(unittest.TestCase):
 
     def test_nondefault_branch_requires_same_checkpoint(self):
         subprocess.run(['git','-C',str(self.repo),'checkout','-q','-b','feature'],check=True)
-        m.json_atomic(self.w.cycle_state,{'kind':'renovate','number':2,'url':'https://github.com/own/repo/pull/2'})
+        cdb.seed_checkpoint(self.w,{'kind':'renovate','number':2,'url':'https://github.com/own/repo/pull/2'})
         with patch.object(self.w,'quota_blocked',return_value=False),patch.object(self.w,'_cycle') as cycle, \
              patch.object(self.w.project,'active_items',return_value=[]):
             self.w.one_iteration();cycle.assert_called_once_with('renovate',2,'https://github.com/own/repo/pull/2',None)
 
     def test_pre_session_quota_retry_keeps_exact_target(self):
-        m.json_atomic(self.w.cycle_state,{'kind':'issue','number':9,'url':issue(9)['url'],'retry_same_task':True})
+        cdb.seed_checkpoint(self.w,{'kind':'issue','number':9,'url':issue(9)['url'],'retry_same_task':True})
         with patch.object(self.w,'quota_blocked',return_value=False),patch.object(self.w,'_cycle') as cycle,patch.object(m,'renovate_prs') as prs, \
              patch.object(self.w.project,'active_items',return_value=[]):
             self.w.one_iteration();cycle.assert_called_once_with('issue',9,issue(9)['url'],None);prs.assert_not_called()
@@ -109,7 +118,7 @@ class Regressions(unittest.TestCase):
              self.assertLogs('autonomous-dev',level='INFO') as logs:
             self.w._cycle('renovate',8,'https://github.com/own/repo/pull/8',None)
         self.assertIn('WITHOUT merge',' '.join(logs.output))
-        self.assertFalse(self.w.cycle_state.exists())
+        self.assertFalse(bool(cdb.read_checkpoint(self.w)))
         run.assert_not_called()
 
     def test_open_pr_proceeds_to_review_but_not_done(self):
@@ -117,27 +126,28 @@ class Regressions(unittest.TestCase):
         with patch.object(self.w,'related_pr',return_value=pr),patch.object(self.w,'run_wrapper',return_value=(0,'')), \
              patch.object(self.w,'quota_blocked',return_value=False):
             self.w._cycle('renovate',8,'https://github.com/own/repo/pull/8',None)
-        self.assertEqual(m.json_read(self.w.cycle_state)['phase'],'ci')
+        self.assertEqual(cdb.read_checkpoint(self.w)['phase'],'ci')
 
     def test_dirty_checkout_after_verified_merge_prevents_done(self):
         pr=renovate_pr(8,state='closed',merged_at='2026-11-24T10:00:00Z',merge_commit_sha='b'*40)
-        m.json_atomic(self.w.cycle_state,{'kind':'renovate','number':8,'url':'https://github.com/own/repo/pull/8',
-                                          'phase':'postmerge','pr_number':8,'merge_commit':'b'*40,'reviewed_sha':'a'*40})
+        cdb.seed_checkpoint(self.w,{'kind':'renovate','number':8,'url':'https://github.com/own/repo/pull/8',
+                                          'phase':'postmerge','pr_number':8,'merge_commit':'b'*40})
         (self.repo/'temp.txt').write_text('uncommitted')
         with patch.object(self.w,'related_pr',return_value=pr),patch.object(m,'main_ci_state',return_value='passed'), \
              patch.object(self.w.project,'set_status') as status:
             with self.assertRaises(m.ControllerError):
                 self.w._cycle('renovate',8,'https://github.com/own/repo/pull/8',None)
         status.assert_not_called()
-        self.assertTrue(self.w.cycle_state.exists())
+        self.assertTrue(bool(cdb.read_checkpoint(self.w)))
 
     def test_nonquota_error_preserves_pending_and_defers_retry(self):
-        m.json_atomic(self.w.pending,{'status':'resuming','session_id':'ses-test'})
+        cdb.seed_checkpoint(self.w,{'kind':'renovate','number':5,'url':'https://github.com/own/repo/pull/5','phase':'code'})
+        cdb.seed_marker(self.w.state_home,self.w.name,{'status':'resuming','session_id':'ses-test'})
         with patch.object(self.w,'related_pr',return_value=renovate_pr(5)), \
              patch.object(self.w,'observe_pending',return_value={'state':'stopped','evidence':[],'text':''}), \
              patch.object(self.w,'run_wrapper',return_value=(78,'Agent not found: orchestrator')):
             self.w._cycle('renovate',5,'https://github.com/own/repo/pull/5',None)
-            self.assertTrue(self.w.pending.exists())
+            self.assertTrue(self.w.has_marker())
             self.assertGreater(self.w.retry_map()['renovate:5']['until'],time.time()+500)
             self.assertFalse(self.w.quota_blocked())
 
@@ -156,14 +166,14 @@ class Regressions(unittest.TestCase):
     def test_postmerge_gate_uses_the_configured_workflow_and_names_it(self):
         self.w.cfg['required_workflow']='ci.yml'
         pr=renovate_pr(8,state='closed',merged_at='2026-11-24T10:00:00Z',merge_commit_sha='b'*40)
-        m.json_atomic(self.w.cycle_state,{'kind':'renovate','number':8,'url':'https://github.com/own/repo/pull/8',
-                                          'phase':'postmerge','pr_number':8,'merge_commit':'b'*40,'reviewed_sha':'a'*40})
+        cdb.seed_checkpoint(self.w,{'kind':'renovate','number':8,'url':'https://github.com/own/repo/pull/8',
+                                          'phase':'postmerge','pr_number':8,'merge_commit':'b'*40,'ready_sha':'a'*40})
         with patch.object(self.w,'related_pr',return_value=pr),patch.object(m,'main_ci_state',return_value='pending') as ci, \
              patch.object(self.w.project,'set_status') as status:
             self.w._cycle('renovate',8,'https://github.com/own/repo/pull/8',None)
         ci.assert_called_with('own/repo','b'*40,'ci.yml')
         status.assert_not_called()
-        self.assertIn('ci.yml on merged main commit',m.json_read(self.w.notices_file)['main-ci:renovate:8']['message'])
+        self.assertIn('ci.yml on merged main commit',self.w.db.load_notices(self.w.name)['main-ci:renovate:8']['message'])
 
     def test_main_ci_state_error_names_the_workflow_it_could_not_read(self):
         with patch.object(m,'gh_json',return_value={'total_count':0}):
@@ -198,8 +208,10 @@ class FreshRootFlagTests(unittest.TestCase):
                     'opencode':str(Path(self.tmp.name)/'opencode'),'cycle_timeout_seconds':1}
         self.stop=threading.Event()
         self.w=m.ProjectWorker(cfg,global_cfg,self.stop,threading.Lock())
+        cdb.register_project(Path(self.tmp.name)/'state','example','own/repo',self.repo)
+        self.addCleanup(lambda: self.w._db and self.w._db.close())
+        cdb.seed_checkpoint(self.w,{'kind':'issue','number':1,'url':'https://github.com/own/repo/issues/1'})
         self.w.pdir.mkdir(parents=True)
-        self.flag=self.w.pdir/'fresh-root-due'
         # The fake process pid must never reach a real os.killpg on this host.
         killpg=patch.object(m.os,'killpg');killpg.start();self.addCleanup(killpg.stop)
 
@@ -210,7 +222,7 @@ class FreshRootFlagTests(unittest.TestCase):
         def wait(self,timeout=None): return -15
 
     def run_once(self,*,marker,stop_during=False,timeout=1):
-        if marker: self.w.pending.write_text(json.dumps({'status':'running','title':'t'}))
+        if marker: cdb.seed_marker(self.w.state_home,self.w.name,{'status':'running','title':'t'})
         def launch(*args, **kwargs):
             if stop_during: self.stop.set()
             return self._Proc()
@@ -224,18 +236,18 @@ class FreshRootFlagTests(unittest.TestCase):
 
     def test_timeout_of_a_recovery_run_sets_the_flag(self):
         self.assertEqual(self.run_once(marker=True),124)
-        self.assertTrue(self.flag.exists())
+        self.assertTrue((self.w.fresh_root_due() is not None))
 
     def test_timeout_of_the_initial_run_does_not_set_the_flag(self):
         self.assertEqual(self.run_once(marker=False),124)
-        self.assertFalse(self.flag.exists(), 'no recovery marker means a plain retry, not a fresh root')
+        self.assertFalse((self.w.fresh_root_due() is not None), 'no recovery marker means a plain retry, not a fresh root')
 
     def test_stop_during_a_recovery_run_does_not_set_the_flag(self):
         self.assertEqual(self.run_once(marker=True,stop_during=True),124)
-        self.assertFalse(self.flag.exists(), 'controller shutdown is not a recovery timeout')
+        self.assertFalse((self.w.fresh_root_due() is not None), 'controller shutdown is not a recovery timeout')
 
     def test_failed_retire_defers_the_fresh_root_and_keeps_the_flag(self):
-        self.flag.write_text('recovery timeout\n')
+        set_fresh_root(self.w,'timeout')
         with patch.object(m.subprocess,'run',return_value=subprocess.CompletedProcess([],2,'','not verified')) as run, \
              patch.object(m.subprocess,'Popen') as popen, patch.object(self.w,'memory_gate'), \
              patch.object(self.w,'env',return_value={}):
@@ -243,7 +255,7 @@ class FreshRootFlagTests(unittest.TestCase):
         self.assertEqual(rc,75)
         self.assertIn('fresh root deferred',tail)
         self.assertFalse(popen.called, 'no fresh root may start while the old root is unverified')
-        self.assertTrue(self.flag.exists())
+        self.assertTrue((self.w.fresh_root_due() is not None))
         self.assertIn('--retire-timed-out-root',run.call_args.args[0])
 
     def test_quota_or_other_exit_during_a_recovery_run_returns_its_rc_and_sets_no_flag(self):
@@ -255,8 +267,8 @@ class FreshRootFlagTests(unittest.TestCase):
             def wait(self,timeout=None): return self.rc
         for rc in (1,78):
             with self.subTest(rc=rc):
-                self.flag.unlink(missing_ok=True)
-                self.w.pending.write_text(json.dumps({'status':'running','title':'t'}))
+                self.w.set_recovery_record(None)
+                cdb.seed_marker(self.w.state_home,self.w.name,{'status':'running','title':'t'})
                 def fake_popen(argv,cwd=None,env=None,stdout=None,stderr=None,start_new_session=None,*,rc=rc,**kw):
                     stdout.write('HTTP 429 Too Many Requests: quota reached\n')
                     return Exited(rc,stdout)
@@ -267,16 +279,16 @@ class FreshRootFlagTests(unittest.TestCase):
                     got,tail=self.w.run_wrapper('PROMPT','issue',1,timeout_seconds=60)
                 self.assertEqual(got,rc)
                 self.assertIn('429',tail)
-                self.assertFalse(self.flag.exists(), 'a non-timeout exit never requests a fresh root')
+                self.assertFalse((self.w.fresh_root_due() is not None), 'a non-timeout exit never requests a fresh root')
 
     def test_successful_retire_clears_the_flag_before_the_fresh_root(self):
-        self.flag.write_text('recovery timeout\n')
+        set_fresh_root(self.w,'timeout')
         with patch.object(m.subprocess,'run',return_value=subprocess.CompletedProcess([],0,'','')), \
              patch.object(m.subprocess,'Popen',return_value=self._Proc()) as popen, \
              patch.object(self.w,'drain_group'), patch.object(self.w,'prune_logs'), \
              patch.object(self.w,'memory_gate'), patch.object(self.w,'env',return_value={}):
             self.w.run_wrapper('PROMPT','issue',1,timeout_seconds=1)
-        self.assertFalse(self.flag.exists())
+        self.assertFalse((self.w.fresh_root_due() is not None))
         self.assertTrue(popen.called)
 
 
@@ -300,16 +312,20 @@ class SameRootRecoveryBudgetTests(unittest.TestCase):
         self.real_run=subprocess.run
         self.real_popen=subprocess.Popen
         self.retires=[]
+        cdb.register_project(Path(self.tmp.name)/'state','example','own/repo',self.repo)
+        self.addCleanup(lambda: self.w._db and self.w._db.close())
         self.w=self.worker()
         self.w.pdir.mkdir(parents=True)
         self.url='https://github.com/own/repo/issues/1'
-        self.w.pending.write_text(json.dumps({'status':'running','title':'t'}))
-        m.json_atomic(self.w.cycle_state,{'kind':'issue','number':1,'url':self.url,'phase':'code'})
-        m.json_atomic(self.w.retries_file,{'issue:1':{'failures':1,'until':0,'reason':'OpenCode exit 1'}})
+        cdb.seed_marker(self.w.state_home,self.w.name,{'status':'running','title':'t'})
+        cdb.seed_checkpoint(self.w,{'kind':'issue','number':1,'url':self.url,'phase':'code'})
+        cdb.seed_retry(self.w,'issue:1',{'failures':1,'until':0,'reason':'OpenCode exit 1'})
 
     def worker(self):
-        """A new ProjectWorker over the same state directory (a process restart)."""
-        return m.ProjectWorker(self.cfg,self.global_cfg,threading.Event(),threading.Lock())
+        """A new ProjectWorker over the same state directory (a process restart); its database handle is closed on cleanup."""
+        worker=m.ProjectWorker(self.cfg,self.global_cfg,threading.Event(),threading.Lock())
+        self.addCleanup(lambda: worker._db and worker._db.close())
+        return worker
 
     class _Exited:
         pid=4300
@@ -329,15 +345,15 @@ class SameRootRecoveryBudgetTests(unittest.TestCase):
             prompts.append(argv[-1])
             # The wrapper records an admitted recovery turn on the marker (resume_turn increments resume_attempts).
             # A fresh root (after a retirement) starts with no marker yet, so there is nothing to increment.
-            if worker.pending.exists():
-                marker=json.loads(worker.pending.read_text())
+            if worker.has_marker():
+                marker=cdb.read_marker(worker.state_home,worker.name)
                 marker['resume_attempts']=int(marker.get('resume_attempts',0))+1
-                worker.pending.write_text(json.dumps(marker))
+                cdb.seed_marker(worker.state_home,worker.name,marker)
             return self._Exited(1)
         def fake_run(argv,**kw):
             if '--retire-timed-out-root' in argv:
                 self.retires.append(argv)
-                worker.pending.unlink(missing_ok=True)  # the wrapper removes the marker only after a verified retire
+                cdb.release_marker(worker.state_home,worker.name)  # the wrapper removes the marker only after a verified retire
                 return subprocess.CompletedProcess(argv,0,'','')
             return real_run(argv,**kw)
         with patch.object(m.subprocess,'Popen',side_effect=fake_popen), patch.object(m.subprocess,'run',side_effect=fake_run), \
@@ -348,6 +364,10 @@ class SameRootRecoveryBudgetTests(unittest.TestCase):
         return prompts[-1]
 
     retire_refused=False
+
+    def _identity(self):
+        """The owned checkpoint without its revision: what the task identity assertions compare."""
+        cp=cdb.read_checkpoint(self.w);cp.pop('revision',None);return cp
 
     def fake_wrapper_run(self,worker,*,admit):
         """One run through run_wrapper. admit=True: the wrapper spawns a recovery turn (resume_attempts increments).
@@ -361,16 +381,16 @@ class SameRootRecoveryBudgetTests(unittest.TestCase):
             if argv[1:2]!=[str(self.w.wrapper)]:
                 return real_popen(argv,*args,**kw)
             if admit:
-                marker=json.loads(worker.pending.read_text())
+                marker=cdb.read_marker(worker.state_home,worker.name)
                 marker['resume_attempts']=int(marker.get('resume_attempts',0))+1
-                worker.pending.write_text(json.dumps(marker))
+                cdb.seed_marker(worker.state_home,worker.name,marker)
             return self._Exited(1)
         def fake_run(argv,**kw):
             if '--retire-timed-out-root' in argv:
                 self.retires.append(argv)
                 if self.retire_refused:
                     return subprocess.CompletedProcess(argv,2,'','refused')
-                worker.pending.unlink(missing_ok=True)
+                cdb.release_marker(worker.state_home,worker.name)
                 return subprocess.CompletedProcess(argv,0,'','')
             return real_run(argv,**kw)
         with patch.object(m.subprocess,'Popen',side_effect=fake_popen), patch.object(m.subprocess,'run',side_effect=fake_run), \
@@ -398,7 +418,7 @@ class SameRootRecoveryBudgetTests(unittest.TestCase):
 
     def test_two_ineffective_recovery_attempts_force_a_fresh_root_after_a_restart(self):
         (self.repo/'notes.txt').write_text('uncommitted\n')
-        checkpoint_before=self.w.cycle_state.read_text()
+        checkpoint_before=self._identity()
         self.assertEqual(self.run_recovery(self.w),'PROMPT')           # attempt 1 (count 1 after it returns)
         self.assertEqual(self.run_recovery(self.w),'PROMPT')           # attempt 2 (count 2 after it returns)
         self.assertEqual(self.retires,[],'two ineffective attempts alone do not retire the root')
@@ -410,9 +430,9 @@ class SameRootRecoveryBudgetTests(unittest.TestCase):
         self.assertIn('OpenCode exit 1',prompt,'the last retry reason is carried into the fresh prompt')
         self.assertTrue(prompt.endswith('PROMPT'),'the original work prompt is kept after the context')
         self.assertEqual((self.repo/'notes.txt').read_text(),'uncommitted\n','dirty changes survive the replacement')
-        self.assertEqual(self.w.cycle_state.read_text(),checkpoint_before,'task identity and checkpoint are unchanged')
-        self.assertFalse(self.w.recovery_file.exists(),'the count is reset once the fresh root is admitted')
-        self.assertFalse((self.w.pdir/'fresh-root-due').exists())
+        self.assertEqual(self._identity(),checkpoint_before,'task identity and checkpoint are unchanged')
+        self.assertFalse((self.w.recovery_record() is not None),'the count is reset once the fresh root is admitted')
+        self.assertFalse((self.w.fresh_root_due() is not None))
 
     def test_material_evidence_change_resets_the_count_and_forces_no_fresh_root(self):
         self.run_recovery(self.w)
@@ -421,15 +441,15 @@ class SameRootRecoveryBudgetTests(unittest.TestCase):
         prompt=self.run_recovery(self.w)
         self.assertEqual(self.retires,[],'a new commit is material progress: the root is not replaced')
         self.assertNotIn('Recovery context',prompt)
-        self.assertEqual(m.json_read(self.w.recovery_file)['count'],1,'the new signature restarts the count at 1')
+        self.assertEqual(self.w.recovery_record()['count'],1,'the new signature restarts the count at 1')
 
     def test_active_root_is_never_counted_or_retired(self):
         """An active owned root is waited on: no reconciliation, no recovery count, no retirement.
 
         Seeds a real count first, so an implementation that counted or retired an active root would change it.
         """
-        m.json_atomic(self.w.recovery_file,{'task':'issue:1','phase':'code','evidence':{'head':'x','status':'y'},'count':1})
-        before=self.w.recovery_file.read_text()
+        cdb.seed_recovery(self.w,{'task':'issue:1','phase':'code','evidence':{'head':'x','status':'y'},'count':1})
+        before=self.w.recovery_record()
         with patch.object(self.w,'quota_blocked',return_value=False),patch.object(self.w,'_cycle') as cycle, \
              patch.object(self.w,'run_wrapper') as run, \
              patch.object(self.w,'observe_pending',return_value={'state':'active','evidence':[],'text':''}), \
@@ -438,25 +458,25 @@ class SameRootRecoveryBudgetTests(unittest.TestCase):
             self.assertEqual(self.w.one_iteration(),m.QUOTA_POLL_SECONDS)
         cycle.assert_not_called()
         run.assert_not_called()
-        self.assertEqual(self.w.recovery_file.read_text(),before,'an active root leaves the recovery count untouched')
-        self.assertFalse((self.w.pdir/'fresh-root-due').exists())
+        self.assertEqual(self.w.recovery_record(),before,'an active root leaves the recovery count untouched')
+        self.assertFalse((self.w.fresh_root_due() is not None))
         self.assertEqual(self.retires,[],'an active root is never retired')
 
     def test_refused_wrapper_admission_does_not_count_as_an_attempt(self):
         """Finding 3: a run the wrapper refuses (no resume_attempts increment) is not a recovery attempt."""
-        self.w.recovery_file.unlink(missing_ok=True)
+        self.w.set_recovery_record(None)
         self.run_refused(self.w)
         self.run_refused(self.w)
         self.run_refused(self.w)
-        record=m.json_read(self.w.recovery_file,None) or {}
+        record=(self.w.recovery_record() or {})
         self.assertEqual(record.get('count',0),0,'refused admissions never count, however many run')
         self.assertEqual(self.retires,[],'refusals alone never force a fresh root')
-        self.assertFalse((self.w.pdir/'fresh-root-due').exists())
+        self.assertFalse((self.w.fresh_root_due() is not None))
 
     def test_admitted_turn_counts_even_when_the_run_returns_nonzero(self):
         """Finding 3 counterpart: the wrapper's own resume_attempts increment is what counts."""
         self.run_admitted(self.w)
-        self.assertEqual(m.json_read(self.w.recovery_file)['count'],1)
+        self.assertEqual(self.w.recovery_record()['count'],1)
 
     def test_retire_refused_budget_flag_is_dropped_and_the_next_run_is_a_same_root_recovery(self):
         """Finding 2: when the budget-created fresh-root flag cannot be retired, it is dropped with the budget reset.
@@ -467,28 +487,53 @@ class SameRootRecoveryBudgetTests(unittest.TestCase):
         self.retire_refused=True
         rc=self.run_admitted_expect_rc(self.w)
         self.assertEqual(rc,75,'the refused retirement defers this admission only')
-        self.assertFalse((self.w.pdir/'fresh-root-due').exists(),'the budget-created flag is dropped')
-        self.assertFalse(self.w.recovery_file.exists() and m.json_read(self.w.recovery_file,{}).get('count',0)>0,
+        self.assertFalse((self.w.fresh_root_due() is not None),'the budget-created flag is dropped')
+        self.assertFalse((self.w.recovery_record() is not None) and (self.w.recovery_record() or {}).get('count',0)>0,
                          'the budget is reset')
         self.retire_refused=False
         self.assertEqual(self.run_admitted(self.w),1,'the same root gets another recovery continuation')
-        self.assertEqual(m.json_read(self.w.recovery_file)['count'],1)
+        self.assertEqual(self.w.recovery_record()['count'],1)
 
     def test_retire_refused_timeout_flag_from_issue_85_is_kept_unchanged(self):
         """The #85 timeout flag keeps its behaviour: a refused retirement keeps it."""
-        self.w.recovery_file.unlink(missing_ok=True)
-        (self.w.pdir/'fresh-root-due').write_text('recovery timeout\n')
+        self.w.set_recovery_record(None)
+        set_fresh_root(self.w,'timeout')
         self.retire_refused=True
         self.assertEqual(self.run_admitted_expect_rc(self.w),75)
-        self.assertTrue((self.w.pdir/'fresh-root-due').exists(),'a timeout flag is never dropped by the budget path')
+        self.assertTrue((self.w.fresh_root_due() is not None),'a timeout flag is never dropped by the budget path')
+
+    def test_timeout_request_survives_changed_evidence_and_admit_recovery(self):
+        """A timeout fresh-root request is an independent obligation: a changed-evidence reset must not drop it.
+
+        Before the fix admit_recovery rewrote the row without fresh_root_due, so the retire path never ran (the old
+        fresh-root-due file survived these resets). Mutation check: dropping carry_timeout_request from admit_recovery
+        makes fresh_root_due() None below and this test fails.
+        """
+        ev = self.w.recovery_evidence()
+        cdb.seed_recovery(self.w, {'task': 'issue:1', 'phase': 'code', 'evidence': ev, 'count': 1})
+        set_fresh_root(self.w, 'timeout')
+        (self.repo / 'agent-work.txt').write_text('agent wrote this during the timed-out run')
+        self.w.admit_recovery('issue', 1, 'code')
+        self.assertEqual(self.w.fresh_root_due(), 'timeout', 'the changed-evidence reset keeps the timeout request')
+        self.assertEqual(self.w.recovery_record()['count'], 0, 'the count still restarts for the new evidence')
+        self.retire_refused = False
+        self.run_refused(self.w)  # run_wrapper reads fresh_root_due(): the retire path must run for the timeout request
+        self.assertEqual(len(self.retires), 1, 'the existing retire path runs before the fresh root')
+
+    def test_clear_recovery_budget_keeps_a_timeout_request(self):
+        """The budget clear drops a budget request and its count, but never a timeout request."""
+        cdb.seed_recovery(self.w, {'task': 'issue:1', 'phase': 'code', 'evidence': {'head': 'x', 'status': 'y'},
+                                   'count': 2, 'fresh_root_due': 'timeout'})
+        self.w.clear_recovery_budget()
+        self.assertEqual(self.w.fresh_root_due(), 'timeout')
+        self.assertEqual(self.w.recovery_record()['count'], 0)
 
     def test_completing_the_code_phase_clears_a_stale_fresh_root_flag_and_budget(self):
         """Finding 8: code→ci clears both the flag and the budget record."""
-        (self.w.pdir/'fresh-root-due').write_text('recovery attempts without progress\n')
-        m.json_atomic(self.w.recovery_file,{'task':'issue:1','phase':'code','evidence':{'head':'x','status':'y'},'count':2})
+        cdb.seed_recovery(self.w,{'task':'issue:1','phase':'code','evidence':{'head':'x','status':'y'},'count':2,'fresh_root_due':'budget'})
         self.w.clear_recovery_budget()
-        self.assertFalse((self.w.pdir/'fresh-root-due').exists())
-        self.assertFalse(self.w.recovery_file.exists())
+        self.assertFalse((self.w.fresh_root_due() is not None))
+        self.assertFalse((self.w.recovery_record() is not None))
 
     def test_stopped_root_with_complete_evidence_advances_without_a_paid_turn(self):
         pr={'number':7,'state':'open','draft':False,'merged_at':None,'base':{'ref':'main'},'head':{'sha':'a'*40}}
@@ -496,7 +541,7 @@ class SameRootRecoveryBudgetTests(unittest.TestCase):
         def fake_run(argv,**kw):
             if '--retire-timed-out-root' in argv:
                 self.retires.append(argv)
-                self.w.pending.unlink(missing_ok=True)
+                cdb.release_marker(self.w.state_home,self.w.name)
                 return subprocess.CompletedProcess(argv,0,'','')
             return real_run(argv,**kw)
         with patch.object(m.subprocess,'run',side_effect=fake_run),patch.object(self.w,'related_pr',return_value=pr), \
@@ -505,4 +550,4 @@ class SameRootRecoveryBudgetTests(unittest.TestCase):
             self.w._cycle('issue',1,self.url,None,observed={'state':'stopped','evidence':[],'text':''})
         run.assert_not_called()
         self.assertEqual(len(self.retires),1,'the stopped root is retired through the existing path')
-        self.assertEqual(m.json_read(self.w.cycle_state)['phase'],'ci')
+        self.assertEqual(cdb.read_checkpoint(self.w)['phase'],'ci')

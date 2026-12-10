@@ -13,11 +13,15 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'tests'))
+import controller_db as cdb  # noqa: E402
 import lifecycle as lc  # noqa: E402
+import storage  # noqa: E402
 from test_lifecycle_update import World, FakeService  # noqa: E402
 
 GIT_ENV = {'GIT_AUTHOR_NAME': 't', 'GIT_AUTHOR_EMAIL': 't@example.invalid',
@@ -58,7 +62,25 @@ class RemoveBase(unittest.TestCase):
         self.pdir = self.world.install / 'state' / 'projects' / 'demo-1234'
         self.pdir.mkdir(parents=True)
         (self.world.install / 'state' / 'memory').mkdir(parents=True)
-        (self.world.install / 'state' / 'memory' / 'metrics.json').write_text('{"search_total": 1}')
+        self.db = cdb.register_project(self.world.install / 'state', 'demo-1234', REPO, self.checkout)
+        cdb.seed_memory_counters(self.world.install / 'state', {'search_total': 1})
+
+    def seed_task(self, checkpoint=None, marker=None):
+        """Seed the owned task (and an unreleased execution) of demo-1234 in controller.db."""
+        store = storage.Store(self.db)
+        self.addCleanup(store.close)
+        worker = SimpleNamespace(name='demo-1234', db=store)
+        if checkpoint is not None:
+            cdb.seed_checkpoint(worker, {'url': '', 'kind': 'issue', 'number': 1, **checkpoint})
+        if marker is not None:
+            cdb.seed_marker(self.world.install / 'state', 'demo-1234', marker)
+
+    def project_row(self):
+        store = storage.Store(self.db, readonly=True)
+        try:
+            return next(p for p in store.load_projects() if p['name'] == 'demo-1234')
+        finally:
+            store.close()
 
     def fake_systemctl(self, *verb, timeout=120):
         self.calls.append(verb)
@@ -143,32 +165,52 @@ class GuardAndParseTest(RemoveBase):
 
 
 class InFlightTest(RemoveBase):
-    def test_cycle_json_refuses_without_force(self):
-        (self.pdir / 'cycle.json').write_text('{"phase": "ci"}')
-        with self.assertRaisesRegex(lc.LifecycleError, 'in-flight cycle.*cycle.json'):
+    def test_unfinished_task_refuses_without_force(self):
+        self.seed_task(checkpoint={'phase': 'ci'})
+        with self.assertRaisesRegex(lc.LifecycleError, 'in-flight cycle.*unfinished task'):
             self.remove()
         self.assertEqual(len(self.config()['projects']), 1)
         self.assertEqual(self.calls, [])
         self.assertTrue(self.service.active)
 
-    def test_cycle_pending_refuses_without_force(self):
-        (self.pdir / 'cycle.pending').write_text('')
-        with self.assertRaisesRegex(lc.LifecycleError, 'in-flight cycle'):
+    def test_wrapper_execution_refuses_without_force(self):
+        # The marker is an unreleased execution: it refuses even when no checkpoint is left.
+        self.seed_task(marker={'title': 'demo issue 1', 'status': 'running'})
+        with self.assertRaisesRegex(lc.LifecycleError, 'in-flight cycle.*wrapper execution'):
             self.remove()
+        self.assertEqual(len(self.config()['projects']), 1)
 
-    def test_force_removes_but_keeps_cycle_files(self):
-        (self.pdir / 'cycle.json').write_text('{"phase": "ci"}')
-        (self.pdir / 'cycle.pending').write_text('')
+    def test_force_removes_and_keeps_the_rows(self):
+        self.seed_task(checkpoint={'phase': 'ci'}, marker={'title': 'demo issue 1', 'status': 'running'})
         self.remove(force=True)
         self.assertEqual(self.config()['projects'], [])
-        self.assertTrue((self.pdir / 'cycle.json').exists())
-        self.assertTrue((self.pdir / 'cycle.pending').exists())
+        self.assertIsNone(self.project_row()['removed_at'])
+        store = storage.Store(self.db, readonly=True)
+        try:
+            self.assertEqual(store.load_checkpoint('demo-1234').get('phase'), 'ci')
+            self.assertIsNotNone(store.load_marker('demo-1234'))
+        finally:
+            store.close()
 
     def test_force_cannot_combine_with_local_data_deletion(self):
-        (self.pdir / 'cycle.json').write_text('{}')
+        self.seed_task(checkpoint={'phase': 'ci'})
         with self.assertRaisesRegex(lc.LifecycleError, 'cannot run while a cycle is in flight'):
             self.remove(force=True, delete_local_data=True)
         self.assertTrue(self.checkout.exists())
+
+
+class InFlightWithoutDbTest(RemoveBase):
+    """Before activation the legacy cycle files still guard removal; controller.db does not exist yet."""
+
+    def test_legacy_cycle_file_refuses_without_a_database(self):
+        (self.pdir / 'cycle.pending').write_text('')
+        (self.world.install / 'state' / storage.DB_NAME).unlink()
+        self.assertEqual(lc.in_flight(self.world.install / 'state', 'demo-1234'), ['cycle.pending'])
+
+    def test_removal_without_a_database_never_creates_one(self):
+        (self.world.install / 'state' / storage.DB_NAME).unlink()
+        self.remove(delete_local_data=True)
+        self.assertFalse((self.world.install / 'state' / storage.DB_NAME).exists())
 
 
 class ConfigAndServiceTest(RemoveBase):
@@ -231,13 +273,15 @@ class ConfigAndServiceTest(RemoveBase):
 
 class KeepByDefaultTest(RemoveBase):
     def test_default_keeps_checkout_state_and_memory(self):
-        (self.pdir / 'memory-grant.json').write_text('{}')
+        cdb.seed_memory_grant(self.world.install / 'state', 'demo-1234',
+                              {'token': 'tok-keep', 'repo': REPO, 'kind': 'issue', 'number': 1, 'used': 0,
+                               'queries': [], 'returned': [], 'records': 0, 'feedback': 0})
         result, _ = self.remove()
         self.assertTrue(self.checkout.is_dir())
         self.assertTrue((self.checkout / '.git').is_dir())
         self.assertTrue(self.pdir.is_dir())
-        self.assertEqual(json.loads((self.world.install / 'state' / 'memory' / 'metrics.json').read_text()),
-                         {'search_total': 1})
+        self.assertEqual(cdb.read_memory_counters(self.world.install / 'state'), {'search_total': 1})
+        self.assertIsNotNone(cdb.read_memory_grant(self.world.install / 'state', 'demo-1234'))
         self.assertIn('kept checkout', result)
         self.assertIn('memory and GitHub state kept', result)
 
@@ -250,7 +294,11 @@ class DeleteLocalDataTest(RemoveBase):
         self.assertFalse(self.checkout.exists())
         self.assertFalse(self.pdir.exists())
         self.assertTrue(other.is_dir())
-        self.assertTrue((self.world.install / 'state' / 'memory' / 'metrics.json').exists())
+        self.assertEqual(cdb.read_memory_counters(self.world.install / 'state'), {'search_total': 1})
+
+    def test_delete_local_data_marks_the_project_row_removed(self):
+        self.remove(delete_local_data=True)
+        self.assertIsNotNone(self.project_row()['removed_at'])
 
     def test_uncommitted_change_refuses_and_keeps_checkout(self):
         (self.checkout / 'a.txt').write_text('dirty\n')
@@ -369,12 +417,47 @@ class DeleteLocalDataTest(RemoveBase):
         self.assertFalse(self.checkout.exists())
 
 
+class MarkBeforeDeleteTest(RemoveBase):
+    """Item 4: removed_at is written before the checkout and state are deleted, and a failed write deletes nothing."""
+
+    def test_failed_row_mark_deletes_nothing_and_restarts_the_service(self):
+        def failing_mark(db, name):
+            raise storage.StorageBusy('controller database busy: test mark')
+        with mock.patch.object(lc, '_mark_project_removed', side_effect=failing_mark):
+            with self.assertRaises(storage.StorageBusy):
+                self.remove(delete_local_data=True)
+        self.assertTrue(self.checkout.is_dir(), 'nothing may be deleted when the mark fails')
+        self.assertTrue(self.pdir.is_dir(), 'state/projects must survive a failed mark')
+        self.assertEqual(len(self.config()['projects']), 1, 'config must not be written')
+        self.assertTrue(self.service.active, 'the service must be restarted when it was active')
+        self.assertIsNone(self.project_row()['removed_at'])
+
+    def test_mark_happens_before_the_checkout_is_deleted(self):
+        order = []
+        real_rmtree = shutil.rmtree
+        real_mark = lc._mark_project_removed
+
+        def recording_mark(db, name):
+            order.append(('mark', name))
+            return real_mark(db, name)
+
+        def recording_rmtree(path, *a, **kw):
+            order.append(('rmtree', Path(path)))
+            return real_rmtree(path, *a, **kw)
+        with mock.patch.object(lc, '_mark_project_removed', side_effect=recording_mark), \
+             mock.patch.object(lc.shutil, 'rmtree', side_effect=recording_rmtree):
+            self.remove(delete_local_data=True)
+        self.assertEqual(order[0], ('mark', 'demo-1234'), 'the row is marked before anything is deleted')
+        self.assertIn(('rmtree', self.checkout), order[1:], 'the checkout is deleted after the mark')
+        self.assertIsNotNone(self.project_row()['removed_at'])
+
+
 class RecheckAfterDrainTest(RemoveBase):
     """B5: the drain runs between confirmation and the config write; a change during it must refuse."""
 
     def test_cycle_appearing_during_drain_refuses_restarts_and_keeps_config(self):
         def cycle_appears(seconds):
-            (self.pdir / 'cycle.json').write_text('{}')
+            self.seed_task(checkpoint={'phase': 'ci'})
         self.world.on_sleep = cycle_appears
         try:
             with self.assertRaisesRegex(lc.LifecycleError, 'in-flight cycle while draining'):
@@ -410,7 +493,7 @@ class RecheckAfterDrainTest(RemoveBase):
         # NIT: --force keeps cycle files, but --delete-local-data must still refuse a cycle that appears
         # while draining. Before the fix the post-drain re-check was skipped under --force.
         def cycle_appears(seconds):
-            (self.pdir / 'cycle.json').write_text('{}')
+            self.seed_task(checkpoint={'phase': 'ci'})
         self.world.on_sleep = cycle_appears
         try:
             with self.assertRaisesRegex(lc.LifecycleError, 'in-flight cycle while draining'):
@@ -420,12 +503,12 @@ class RecheckAfterDrainTest(RemoveBase):
         self.assertEqual(len(self.config()['projects']), 1, 'config must not be written')
         self.assertTrue(self.checkout.is_dir(), 'the checkout must not be deleted')
         self.assertTrue(self.service.active, 'the service must be restarted when it was active')
-        self.assertTrue((self.pdir / 'cycle.json').exists(), 'cycle files are kept')
+        self.assertEqual(self.project_row()['removed_at'], None, 'the rows are not marked removed')
 
     def test_force_without_local_data_still_removes_under_a_cycle_that_starts_during_the_drain(self):
         # The post-drain refusal is scoped to --delete-local-data; plain --force keeps its documented behaviour.
         def cycle_appears(seconds):
-            (self.pdir / 'cycle.json').write_text('{}')
+            self.seed_task(checkpoint={'phase': 'ci'})
         self.world.on_sleep = cycle_appears
         try:
             self.remove(force=True)

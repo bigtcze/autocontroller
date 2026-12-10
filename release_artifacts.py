@@ -29,7 +29,7 @@ import release_policy as releases
 # Source of truth for install.sh. tests/test_release_artifacts.py checks install.sh against these lists.
 EXECUTABLE_PROGRAM_FILES = ('autonomy-controller.py', 'opencode-project-safe.py', 'opencode_probe.py', 'ai_quota.py',
                             'release_policy.py', 'release_artifacts.py', 'memory.py', 'bootstrap_policy.py',
-                            'github_api.py', 'onboarding.py', 'lifecycle.py', 'install.sh')
+                            'github_api.py', 'onboarding.py', 'lifecycle.py', 'storage.py', 'install.sh')
 DATA_PROGRAM_FILES = ('README.md', 'config.example.json', 'autocontroller.service')
 DATA_PROGRAM_DIRS = ('skills', 'standards', 'tests')
 GENERATED_FILES = ('VERSION', 'MANIFEST.sha256', 'PROGRAM.json')

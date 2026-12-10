@@ -12,6 +12,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import controller_db as cdb
+
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location('pagination_controller', str(ROOT / 'autonomy-controller.py'))
 m = importlib.util.module_from_spec(SPEC)
@@ -258,8 +260,7 @@ class ProjectReads(unittest.TestCase):
         # Budget probes once after an unheadered throttle; the first subprocess call is the GraphQL response.
         body = json.dumps({'errors': [{'type': 'RATE_LIMITED', 'message': 'API rate limit exceeded'}], 'data': None})
         budget = m.github_api.Budget()
-        budget.configure(Path(tempfile.gettempdir()) / 'test-github-api.json', stop=threading.Event(),
-                         write=lambda *_: None, read=lambda *_: None)
+        budget.configure(None, stop=threading.Event())  # memory-only: this test never persists the budget
         with patch.object(m.github_api, 'API', budget), \
              patch.object(budget, '_exec', side_effect=[(0, body, ''), (0, '{}', '')]) as execute:
             with self.assertRaises(m.GitHubRateLimited):
@@ -528,6 +529,8 @@ class WorkerNeitherStartsNorReleases(unittest.TestCase):
                                       {'state_dir': temp.name, 'poll_seconds': 300,
                                        'wrapper': '/tmp/guard', 'opencode': '/tmp/opencode'},
                                       threading.Event(), threading.Lock())
+        cdb.register_project(temp.name, 'demo', REPO, '/home/example/repositories/repo')
+        self.addCleanup(lambda: self.worker._db and self.worker._db.close())
         for name in ('ensure_unsafe_group_gone', 'checkout_neutral', 'bootstrap_gate', 'reconcile_legacy_workflow_issues'):
             p = patch.object(self.worker, name, return_value=(True if name == 'checkout_neutral' else False))
             p.start()

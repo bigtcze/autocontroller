@@ -70,9 +70,27 @@ Repositories that cannot use branch protection or rulesets cannot be onboarded u
 
 ## `doctor` reports a leftover operation
 
-- Leftover `rollback/swap`, or `rollback/previous.old`: run `autocontroller rollback --recover` ([details](OPERATIONS.md#interrupted-operations-and---recover)).
-- Leftover `rollback/incoming`: no command restores it; inspect it before retrying ([details](OPERATIONS.md#interrupted-operations-and---recover)).
+- Leftover v1.0.0 `rollback/swap`: run the installed release's `autocontroller rollback --recover` ([details](OPERATIONS.md#interrupted-operations-and---recover)).
+- Leftover `rollback/previous.old`: run `autocontroller rollback --recover` to delete it ([details](OPERATIONS.md#interrupted-operations-and---recover)).
+- `transition: awaiting commit/recovery (...)` in `status`, or a leftover `rollback/incoming` or `updates/transition.json`: run `autocontroller update --recover` ([details](OPERATIONS.md#interrupted-operations-and---recover)).
 - Stale `state/drain.request` with no update running: remove the file with the `rm` command `doctor` prints ([details](OPERATIONS.md#interrupted-operations-and---recover)).
+
+## State database and migration
+
+State is in `state/controller.db`. The controller never rebuilds it from JSON once it exists, and it never falls back to JSON.
+
+- **`project state: controller.db not activated yet`** (`status`) or **`controller.db not activated yet`** (`doctor` warning): the first upgrade from v1.0.0 has not finished activation. This is expected while a transition is pending or the new release has just started. See [OPERATIONS.md](OPERATIONS.md#cutover-from-v100-json-state).
+- **`transition: awaiting commit/recovery (<reason>)`**: a version transition did not finish. The reason names the cause: `rollback/incoming exists`, `updates/transition.json exists (transition not committed)`, or `lifecycle.lock is held` (an update, rollback or remove is running; wait for it to finish). Run `autocontroller update --recover` only when no lifecycle command is running. Until the transition clears, the controller stays in candidate mode: it starts no workers and creates no database.
+- **`controller.db unreadable` or `controller.db cannot be opened read-only`**: `status` and `doctor` show this when the file exists but cannot be read. Read-only checks fail closed: paid AI admission is denied, `remove` refuses, and `update` and `rollback` refuse before anything is stopped (`controller.db unreadable ...; refusing before any stop`).
+- **`controller.db quick_check failed`** or **`controller.db schema N is not in this release's readable set`** (`doctor` failure): the file is corrupt, or it was written by a newer release. Do not delete it, and do not copy an older database or JSON over it. Stop the service, keep a copy of `state/` for inspection, and contact the owner. Rollback to a JSON-only release is refused once the database exists.
+- **Activation failure while running** (the controller exits 70 and publishes no readiness): read `autocontroller logs` for the `StorageError` or `ImportRefused` message, which names the legacy file that was malformed. Fix or remove that file only after confirming its contents with the owner, then restart.
+- **Candidate `--check` or startup failure** (exit 2, `candidate storage check failed; no readiness published`): the dry-run import of the legacy state failed, so the v1.0.0 updater restores the previous release on its own health check. Read the logged reason; no state was written.
+- **Backups:** stop the service before copying `state/`. No `.backup` command or backup job is installed.
+
+## Memory during migration
+
+- **`memory operational counters not recorded: state migration in progress`** (log line): memory is running before activation. Counters are skipped until the controller activates. This is not a failure.
+- **`state migration in progress`** (refusal of `memory` learning commands): the grant is refused until `controller.db` exists and no transition is pending. Wait for `autocontroller status` to show the project state, then retry from a task. Memory does not create the failure marker for this refusal.
 
 ## Memory is blocked
 
@@ -93,7 +111,7 @@ Repositories that cannot use branch protection or rulesets cannot be onboarded u
 
 Quota pauses are coordinated across repositories using private controller state. Check `autocontroller logs` for the wait notice; workers recheck on a bounded 60-second interval. A quota result from the neutral availability probe is retried in its same native session after 60 seconds.
 
-The controller reconciles the probe's saved session, inbox and execution log before retrying. It clears only the matching quota reports after a verified success. Elapsed time, an ambiguous outcome, or a successful probe for a different route does not clear a report. A legacy or project report without a model can use the paid agent's model only when OpenCode resolves it unambiguously across enabled projects. An unresolved release-decision report instead needs `release_decision_model`; release evidence that already names its model does not. A non-default variant (for example `high`) is probed under its own identity and clears only through a probe on that exact variant. A malformed variant value (non-string, empty or blank) is never probed or attributed. It fails closed: no probe, resolver or new paid attempt can clear it, because paid work stays blocked while it is recorded, so it does not age out. A valid non-default session variant on the release-decision fallback path is treated the same way (malformed, fail closed); this is unreachable today because `release_decision_model` forbids variants. Clearing a malformed marker needs operator action. No documented command clears it: the owner removes the source's `malformed` entry from `ai-cooldown.json` under `state/` while the controller is stopped, then confirms with `autocontroller status` and `autocontroller doctor`.
+The controller reconciles the probe's saved session, inbox and execution log before retrying. It clears only the matching quota reports after a verified success. Elapsed time, an ambiguous outcome, or a successful probe for a different route does not clear a report. A legacy or project report without a model can use the paid agent's model only when OpenCode resolves it unambiguously across enabled projects. An unresolved release-decision report instead needs `release_decision_model`; release evidence that already names its model does not. A non-default variant (for example `high`) is probed under its own identity and clears only through a probe on that exact variant. A malformed variant value (non-string, empty or blank) is never probed or attributed. It fails closed: no probe, resolver or new paid attempt can clear it, because paid work stays blocked while it is recorded, so it does not age out. A valid non-default session variant on the release-decision fallback path is treated the same way (malformed, fail closed); this is unreachable today because `release_decision_model` forbids variants. Clearing a malformed marker needs operator action. No documented command clears it. Quota state now lives in `state/controller.db`; `ai-cooldown.json` is read only by the one-time import into a new `controller.db`.
 
 A persistent isolation or route-check failure is logged as `shared OpenCode quota: uncertain (<reason>)`. Common reasons:
 

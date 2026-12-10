@@ -48,7 +48,7 @@ def main() -> int:
     memory.socket_path = lambda: Path(sock)
     try:
         memory.cli()
-    except (memory.MemoryError, ValueError, KeyError, TypeError, OSError) as exc:
+    except (memory.MemoryError, ValueError, KeyError, TypeError, OSError, memory.storage.StorageError) as exc:
         print(f'Memory operation refused: {exc}', file=sys.stderr)  # same mapping as memory.py __main__
         return 1
     return 0

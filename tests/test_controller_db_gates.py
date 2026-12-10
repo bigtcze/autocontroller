@@ -1,0 +1,265 @@
+"""controller.db gates: fail-closed admission, cross-process quota writes, --check, budget flush, status freshness.
+
+Offline. Nothing here starts OpenCode, calls GitHub or a provider, or touches the installed controller.
+"""
+from __future__ import annotations
+
+import importlib.util
+import json
+import logging
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+import controller_db as cdb
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+TESTS = Path(__file__).resolve().parent
+for entry in (str(ROOT), str(TESTS)):
+    if entry not in sys.path:
+        sys.path.insert(0, entry)
+
+import ai_quota  # noqa: E402
+import github_api as gapi  # noqa: E402
+import lifecycle as lc  # noqa: E402
+import storage  # noqa: E402
+from controller_db import ensure_db, read_quota, seed_budget  # noqa: E402
+
+MODEL = ("acme", "model-x", "default")
+
+
+def _tmp_state(prefix: str) -> Path:
+    """A private temporary directory, removed after the test."""
+    return Path(tempfile.mkdtemp(prefix=prefix))
+
+
+class MissingDatabaseFailsClosedTests(unittest.TestCase):
+    """A missing or unreadable controller.db is never an open quota gate (paid admission fails closed)."""
+
+    def setUp(self):
+        self.base = _tmp_state("gate-missing-")
+        self.addCleanup(shutil.rmtree, self.base, True)
+        self.db = self.base / "state" / storage.DB_NAME
+        self.db.parent.mkdir(parents=True)
+
+    def test_missing_database_denies_paid_admission(self):
+        self.assertFalse(self.db.exists())
+        with ai_quota.paid_admission(self.db) as admitted:
+            self.assertFalse(admitted)
+
+    def test_present_database_with_empty_quota_is_open(self):
+        # The valid open state: a real database whose quota tables are empty.
+        ensure_db(self.db)
+        with ai_quota.paid_admission(self.db) as admitted:
+            self.assertTrue(admitted)
+
+    def test_unreadable_database_denies_paid_admission(self):
+        self.db.write_bytes(b"not a sqlite database at all")
+        with ai_quota.paid_admission(self.db) as admitted:
+            self.assertFalse(admitted)
+
+    def test_missing_database_is_not_created_by_admission_checks(self):
+        with ai_quota.paid_admission(self.db) as admitted:
+            self.assertFalse(admitted)
+        self.assertFalse(self.db.exists(), "a read-only admission check must never create controller.db")
+
+
+class TwoProcessQuotaWriteTests(unittest.TestCase):
+    """Two real processes merge into one controller.db through the admission flock: no lost update."""
+
+    CHILD = (
+        "import sys\n"
+        "sys.path[:0] = [{root!r}, {tests!r}]\n"
+        "import threading\n"
+        "from pathlib import Path\n"
+        "import ai_quota\n"
+        "db = Path(sys.argv[1]); slot = sys.argv[2]; rounds = int(sys.argv[3])\n"
+        "coord = ai_quota.QuotaCoordinator(db, threading.Lock())\n"
+        "for i in range(rounds):\n"
+        "    coord.report_failures(slot, [{{'model': ['acme', 'model-x', 'default'],\n"
+        "                                 'terminal_id': slot + '-' + str(i)}}])\n"
+    )
+
+    def _run_children(self, db: Path, rounds: int):
+        code = self.CHILD.format(root=str(ROOT), tests=str(TESTS))
+        procs = [subprocess.Popen([sys.executable, "-c", code, str(db), slot, str(rounds)],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                 for slot in ("project:one", "project:two")]
+        for proc in procs:
+            _out, err = proc.communicate(timeout=120)
+            self.assertEqual(proc.returncode, 0, err)
+
+    def test_concurrent_processes_lose_no_source_update(self):
+        base = _tmp_state("gate-two-proc-")
+        self.addCleanup(lambda: shutil.rmtree(base, True))
+        db = base / "state" / storage.DB_NAME
+        ensure_db(db)
+        self._run_children(db, rounds=6)
+        state = read_quota(db)
+        for slot in ("project:one", "project:two"):
+            self.assertIn(slot, state["sources"], f"{slot} update was lost")
+            self.assertTrue(state["sources"][slot]["reports"], f"{slot} reports were lost")
+        # Each slot keeps its own latest batch (one terminal id per slot, the last round).
+        self.assertEqual(state["sources"]["project:one"]["reports"][0]["terminal_id"], "project:one-5")
+        self.assertEqual(state["sources"]["project:two"]["reports"][0]["terminal_id"], "project:two-5")
+
+
+class CheckCreatesNoDatabaseTests(unittest.TestCase):
+    """`autonomy-controller.py --check` validates and writes nothing: it must not create controller.db."""
+
+    def test_check_returns_before_any_database_write(self):
+        spec = importlib.util.spec_from_file_location("ac_check", str(ROOT / "autonomy-controller.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        base = _tmp_state("gate-check-")
+        self.addCleanup(lambda: shutil.rmtree(base, True))
+        state_dir = base / "state"
+        config = {"state_dir": str(state_dir), "projects": []}
+        config_path = base / "config.json"
+        config_path.write_text(json.dumps(config), encoding="utf-8")
+        with mock.patch.object(mod, "DEFAULT_STATE", state_dir), \
+             mock.patch.object(mod, "INSTALL_ROOT", base), \
+             mock.patch.object(sys, "argv", ["autonomy-controller.py", "--config", str(config_path), "--check"]), \
+             mock.patch.object(mod, "validate_config", lambda cfg: None), \
+             mock.patch.object(mod, "activate_in_process", side_effect=AssertionError("--check must not activate")):
+            rc = mod.main()
+        self.assertEqual(rc, 0)
+        self.assertFalse((state_dir / storage.DB_NAME).exists(), "--check must not create controller.db")
+
+
+class BudgetFlushStorageErrorTests(unittest.TestCase):
+    """A storage failure while persisting the GitHub budget is warned about and never raised."""
+
+    def test_flush_storage_error_warns_and_does_not_raise(self):
+        base = _tmp_state("gate-flush-")
+        self.addCleanup(lambda: shutil.rmtree(base, True))
+        db = base / storage.DB_NAME
+        ensure_db(db)
+        store = storage.Store(db)
+        self.addCleanup(store.close)
+        budget = gapi.Budget(clock=lambda: 1000.0, runner=lambda argv, **kw: (0, "{}", ""))
+        budget.configure(store, stop=threading.Event())
+        with budget._cv:
+            budget._save(force=True)
+        with mock.patch.object(storage.Store, "write", side_effect=storage.StorageError("disk full")), \
+             self.assertLogs(gapi.LOG, level=logging.WARNING) as logs:
+            budget._flush()  # must not raise
+        self.assertTrue(any("Cannot persist GitHub API state" in line for line in logs.output), logs.output)
+
+
+class BusyStoreDoesNotStopControllerTests(unittest.TestCase):
+    """A busy or failing controller.db must not stop the controller: the checkpoint is retained and the loop continues.
+
+    The main loop's quota tick and the wrapper_failed path both catch StorageError (StorageBusy included).
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location("ac_busy", str(ROOT / "autonomy-controller.py"))
+        cls.ctl = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.ctl)
+
+    def setUp(self):
+        self.base = _tmp_state("gate-busy-")
+        self.addCleanup(shutil.rmtree, self.base, True)
+        self.state = self.base / "state"
+        self.state.mkdir(mode=0o700)
+        cfg = {"name": "app", "repo": "example-owner/app", "directory": str(self.base / "checkout"),
+               "project_owner": "example-owner", "project_number": 7}
+        glob = {"state_dir": str(self.state), "wrapper": str(self.base / "wrapper"),
+                "opencode": str(self.base / "oc"), "poll_seconds": 300}
+        cdb.register_project(self.state, "app", "example-owner/app", self.base / "checkout")
+        self.worker = self.ctl.ProjectWorker(cfg, glob, threading.Event(), threading.Lock())
+        self.addCleanup(self.worker.close)
+        self.worker.pdir.mkdir(parents=True, exist_ok=True)
+        ensure_db(self.state / storage.DB_NAME)
+
+    def test_wrapper_failed_with_busy_store_retains_checkpoint_and_returns_true(self):
+        cdb.seed_marker(self.worker.state_home, self.worker.name, {"started": 1.0, "status": "running"})
+        busy = storage.StorageBusy("controller database busy: test")
+        with mock.patch.object(self.worker, "observe_pending", side_effect=busy), \
+             mock.patch.object(self.worker, "notice") as notice:
+            self.assertTrue(self.worker.wrapper_failed(), "a busy store must defer, not report a clean failure")
+        notice.assert_called_once()
+        self.assertEqual(notice.call_args.args[0], "pending-observation")
+
+    def test_wrapper_failed_with_busy_marker_read_defers_not_clean_failure(self):
+        # The marker read itself (has_marker) is inside the same catch: a busy store there must also defer.
+        busy = storage.StorageBusy("controller database busy: marker read")
+        with mock.patch.object(self.worker, "has_marker", side_effect=busy), \
+             mock.patch.object(self.worker, "notice") as notice:
+            self.assertTrue(self.worker.wrapper_failed(), "a busy marker read must defer, not report a clean failure")
+        self.assertEqual(notice.call_args.args[0], "pending-observation")
+
+    def test_failed_boot_cleanup_isolates_a_project_whose_marker_read_fails(self):
+        # One project's failing marker read must not skip the other project's interruption or any close().
+        bad, good = mock.MagicMock(name="bad"), mock.MagicMock(name="good")
+        bad.name, good.name = "bad", "good"
+        bad.has_marker.side_effect = storage.StorageBusy("busy: bad marker")
+        good.has_marker.return_value = True
+        built = {"bad": bad, "good": good}
+        with mock.patch.object(self.ctl, "ProjectWorker", side_effect=lambda p, *a: built[p]):
+            self.ctl._interrupt_owned_at_failed_boot(["bad", "good"], {}, threading.Event(), threading.Lock())
+        good.interrupt_memory_session.assert_called_once_with()
+        bad.interrupt_memory_session.assert_called_once_with()  # has=True on the failed read: --interrupt-owned decides
+        bad.close.assert_called_once_with()
+        good.close.assert_called_once_with()
+
+    def test_failed_boot_cleanup_survives_a_worker_that_cannot_open(self):
+        good = mock.MagicMock(name="good")
+        good.name = "good"
+        good.has_marker.return_value = True
+
+        def build(project, *a):
+            if project == "broken":
+                raise RuntimeError("cannot open")
+            return good
+        with mock.patch.object(self.ctl, "ProjectWorker", side_effect=build):
+            self.ctl._interrupt_owned_at_failed_boot(["broken", "good"], {}, threading.Event(), threading.Lock())
+        good.interrupt_memory_session.assert_called_once_with()
+        good.close.assert_called_once_with()
+
+    def test_quota_tick_busy_is_in_the_main_loop_catch_set(self):
+        # The main loop catches quota.tick failures with this exact tuple (autonomy-controller.py, quota_status).
+        # StorageBusy must be a member, or a busy database would raise out of the controller loop.
+        source = (ROOT / "autonomy-controller.py").read_text(encoding="utf-8")
+        self.assertIn("except (OSError,ValueError,ControllerError,storage.StorageError,sqlite3.Error):", source)
+        self.assertTrue(issubclass(storage.StorageBusy, storage.StorageError))
+
+
+class StatusSavedAtFreshnessTests(unittest.TestCase):
+    """`saved_at` drives the status freshness word: fresh within the window, stale beyond it, unknown when absent."""
+
+    def setUp(self):
+        base = _tmp_state("gate-status-")
+        self.addCleanup(lambda: shutil.rmtree(base, True))
+        self.db = base / storage.DB_NAME
+        ensure_db(self.db)
+        self.now = 100_000.0
+
+    def _text(self):
+        return "\n".join(lc.github_api_lines(self.db, now=self.now))
+
+    def test_fresh_stale_and_unknown_follow_saved_at(self):
+        seed_budget(self.db, {"saved_at": self.now - 10, "resources": {}, "cooldowns": {}, "failures": {},
+                              "counters": {}})
+        self.assertIn("github api state: fresh", self._text())
+        seed_budget(self.db, {"saved_at": self.now - lc.GITHUB_API_STALE_SECONDS - 60, "resources": {},
+                              "cooldowns": {}, "failures": {}, "counters": {}})
+        self.assertIn("github api state: stale", self._text())
+        seed_budget(self.db, {"resources": {}, "cooldowns": {}, "failures": {}, "counters": {}})
+        self.assertIn("github api state: unknown", self._text())
+
+    def test_missing_database_reports_unknown_without_creating_it(self):
+        missing = self.db.with_name("absent.db")
+        text = "\n".join(lc.github_api_lines(missing, now=self.now))
+        self.assertIn("unknown (no state recorded yet)", text)
+        self.assertFalse(missing.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

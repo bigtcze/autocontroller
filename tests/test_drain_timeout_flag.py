@@ -95,8 +95,8 @@ class DrainTimeoutFlagTest(unittest.TestCase):
         self.assertEqual(kwargs['drain_timeout'], 30.0)
 
     def test_recover_is_refused_for_any_other_action(self):
-        with self.assertRaisesRegex(ValueError, '--recover applies to rollback only'):
-            self.run_main('update', '--recover', '--yes')
+        with self.assertRaisesRegex(ValueError, '--recover applies to update and rollback only'):
+            self.run_main('status', '--recover', '--yes')
 
 
 if __name__ == '__main__':

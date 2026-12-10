@@ -4,6 +4,20 @@ This page covers the managed lifecycle of an installed controller: updating, rol
 
 Run every command on this page from a normal terminal, not from inside an OpenCode session.
 
+## Cutover from v1.0.0 JSON state
+
+Releases after v1.0.0 keep state in `state/controller.db`. The first upgrade from v1.0.0 imports the JSON state once.
+
+1. **Candidate mode.** The new release is installed with the existing transition record or `rollback/incoming` still present. While either exists, the controller starts no workers and creates no database. It runs a dry-run import into memory, publishes readiness and waits. A failed dry run exits 2 with no readiness, and the v1.0.0 updater restores the previous release.
+2. **Activation.** Once no transition is pending and `lifecycle.lock` is free, the running controller builds `state/controller.db.tmp`, imports and writes its metadata in one transaction, runs integrity and foreign-key checks, and publishes the file with an atomic rename. A leftover `.tmp` file is deleted before each build, so a retry imports the JSON as it is then.
+3. **Retirement.** Only after a successful publish are the known legacy files deleted. Unknown files are kept and logged. Project directories are kept.
+
+A failed activation while the service is running is fatal: the controller exits 70 with no workers started. A database that already exists and is corrupt is refused, never rebuilt from JSON.
+
+**Rollback boundary.** A rollback to a JSON-only release is allowed only while `state/controller.db` does not exist. Once it exists, `update` and `rollback` refuse to a JSON-only target before anything is stopped. They also refuse a target whose `SCHEMA_READ_WRITE` does not include the database's `user_version`. Rollback never restores a historical database or JSON.
+
+**Before you copy `state/`.** Stop the service first, then copy. No backup job or `.backup` command is installed or documented, so a copy taken while the service runs may not be consistent.
+
 ## Release updates with `update`
 
 `autocontroller update` installs the latest stable release from `update_repository` (see [CONFIGURATION.md](CONFIGURATION.md)), or the release given by `--tag vX.Y.Z`.
@@ -17,6 +31,10 @@ Run every command on this page from a normal terminal, not from inside an OpenCo
 7. **Restore on failure.** If any check fails, the controller stops the new code, restores the previous release, and starts it again. The command exits with an error that names the failed check.
 
 A successful update keeps exactly one previous release in `rollback/previous/`.
+
+**Unified transition.** Update and rollback use one mechanism, recorded in `updates/transition.json` (phases `staged`, then `committing`). The record is written before the stop. The steps are: check preconditions (including the schema gate above) before stopping; drain and stop; snapshot the current release into `rollback/incoming`; install the target; verify; then commit by renaming `incoming` to `rollback/previous/` and removing the record. A failed verification restores `incoming`, verifies the restored tree and removes the record. `rollback/swap` and `rollback/previous.old` are no longer created. `update --recover` and `rollback --recover` run the same recovery function.
+
+While a transition is pending, `autocontroller status` prints `transition: awaiting commit/recovery (<reason>)` and a `transition record:` line with the action, phase and versions. `doctor` reports the same condition as a warning.
 
 ## Health checks
 
@@ -38,9 +56,18 @@ An update or rollback with zero enabled projects does not start a service that v
 
 ## Interrupted operations and `--recover`
 
-- **Interrupted rollback (`rollback/swap`).** A leftover `rollback/swap` blocks `update` and `rollback`, and `doctor` fails until it is resolved. Run `autocontroller rollback --recover`. It restores the release that the rollback replaced and checks it against `MANIFEST.sha256`. If that check fails, the service stays stopped and the swap is kept.
-- **Old store already replaced.** If the rollback had already replaced the old store, recovery finishes the commit. A leftover `rollback/previous.old` with no swap is deleted by the same command. `doctor` warns about it until then.
-- **Interrupted update (`rollback/incoming`).** A leftover `rollback/incoming` blocks further updates and is reported by `doctor`. No command restores it yet. Inspect it before you retry.
+- **Interrupted transition (`updates/transition.json`).** Run `autocontroller update --recover` (or `rollback --recover`, the same function). A record in phase `staged` restores `rollback/incoming`, verifies the tree against `MANIFEST.sha256` and the health checks, then removes the record. A record in phase `committing` finishes the rename, verifies only if the service was active, then removes the record. Recovery is idempotent. If the check fails, the service stays stopped (or is stopped again) and the record is kept. `--install-root` applies only with `--recover`.
+- **Leftover v1.0.0 `rollback/incoming` with no record.** This is the state an interrupted v1.0.0 updater leaves. `update --recover` restores it through the same path. Run it from the extracted, verified release archive for the install (see the next section).
+- **Leftover v1.0.0 `rollback/swap`.** `update`, `rollback` and `doctor` refuse it. Resolve it with the installed release's `rollback --recover` before updating or rolling back.
+- **Leftover v1.0.0 `rollback/previous.old`.** `rollback --recover` deletes it. `doctor` warns until then.
+
+**Manual route for an interrupted v1.0.0 update.** Extract the verified release archive, then run its lifecycle recovery against the install:
+
+```sh
+python3 <extracted-release>/onboarding.py update --recover --install-root ~/scripts/autocontroller
+```
+
+Run it from the extracted archive, not from the installed copy. Without `--yes` it asks for confirmation. Only the updater's own tree is used; no state file is edited by hand.
 - **Stale drain request.** A `state/drain.request` file with no update holding `lifecycle.lock` is ignored by the controller. `doctor` reports it as a failure. Confirm that no update is running, then remove the file with the `rm` command that `doctor` prints.
 
 ## Draining
@@ -94,7 +121,7 @@ For `--install-only` from a source checkout, see [INSTALLATION.md](INSTALLATION.
 
 - Service logs: `autocontroller logs`, which follows the user journal.
 - Per-project cycle logs are kept under the installed controller's state. They are pruned by `log_keep_days`, `log_keep_count` and `log_max_bytes`. See [CONFIGURATION.md](CONFIGURATION.md).
-- An agent session that exceeds `cycle_timeout_seconds` gets SIGTERM for its process group, then SIGKILL after 30 seconds. The first timeout of a task is recovered in the same root; if that recovery also times out, the next retry verifies the old root inactive (interrupting it if needed; the checkout and checkpoint are kept) and starts a fresh root for the same task. Likewise, after two consecutive same-root recovery runs of one task and phase leave the HEAD and `git status` unchanged, the third admission replaces the root the same way; the count is kept in `recovery.json` across restarts and resets on any change of those facts.
+- An agent session that exceeds `cycle_timeout_seconds` gets SIGTERM for its process group, then SIGKILL after 30 seconds. The first timeout of a task is recovered in the same root; if that recovery also times out, the next retry verifies the old root inactive (interrupting it if needed; the checkout and checkpoint are kept) and starts a fresh root for the same task. Likewise, after two consecutive same-root recovery runs of one task and phase leave the HEAD and `git status` unchanged, the third admission replaces the root the same way; the count is kept in the `task_recovery` table of `state/controller.db` across restarts and resets on any change of those facts.
 
 ## Checking state
 
@@ -102,7 +129,7 @@ Use `autocontroller status` and `autocontroller doctor` as described in [USAGE.m
 
 ## Memory and the daily startup
 
-Memory is mandatory. If Engram becomes unusable, development stops and checkpoints are preserved. No separate backup job is installed, and the updater's staged database copy is not a backup. See [MEMORY.md](MEMORY.md).
+Memory is mandatory. If Engram becomes unusable, development stops and checkpoints are preserved. No separate backup job is installed. The updater does not keep a copy of `state/controller.db`, so the release archive is not a backup of state. See [MEMORY.md](MEMORY.md).
 
 ## Startup config changes
 

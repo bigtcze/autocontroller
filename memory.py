@@ -16,6 +16,7 @@ import shutil
 import socket
 import sqlite3
 import stat
+import storage
 import subprocess
 import sys
 import tarfile
@@ -223,22 +224,27 @@ class Runtime:
                 else: raise MemoryError('Existing Engram process still owns the memory store')
         if old:
             try:
-                with sqlite3.connect((old/'data/engram.db').as_uri()+'?mode=ro',uri=True,timeout=5) as conn:
+                conn=sqlite3.connect((old/'data/engram.db').as_uri()+'?mode=ro',uri=True,timeout=5)
+                try:
                     if conn.execute('PRAGMA quick_check').fetchall()!=[('ok',)]: raise MemoryError('Engram database integrity check failed')
+                finally: conn.close()
             except sqlite3.Error as exc: raise MemoryError('Engram database cannot be checked') from exc
         checked=self.boot.exists() and self.boot.read_text()==boot
         if not checked or old is None:
+            upgraded=False
             try:
                 release=self.latest()
                 if not old or tuple(map(int,release[0][1:].split('.')))>tuple(map(int,read(self.active)['version'][1:].split('.'))):
                     old=self.stage(old,release)
+                    upgraded=True
                     LOG.info('Engram installed/upgraded to %s',release[0])
-                    update_metrics(self.root,{'upgrade_success_total':1})
             except Exception as exc:
                 LOG.error('Engram upgrade failed; previous generation required: %s',exc)
-                update_metrics(self.root,{'upgrade_failure_total':1})
+                self.count({'upgrade_failure_total':1})
                 old=self.current()
                 if old is None: raise MemoryError('No usable Engram installation') from exc
+            # Outside the try: a counter problem is never reported as an upgrade failure.
+            if upgraded: self.count({'upgrade_success_total':1})
             self.boot.write_text(boot)
         if self.proc is None: self.start_process(old)
         # Clean abandoned staging directories only after active store validated.
@@ -246,6 +252,10 @@ class Runtime:
             if p!=old and re.fullmatch(r'gen-[a-f0-9]{16}',p.name): shutil.rmtree(p,ignore_errors=True)
         self.failed.unlink(missing_ok=True)
         LOG.info('Engram ready, version=%s',self.api.health().get('version'))
+    def count(self, increments):
+        """Operational counters for the startup path. Never raises: a counter failure must not fail Engram startup."""
+        try: update_metrics(self.root,increments)
+        except Exception: LOG.exception('Cannot update memory operational counters')
     def metric(self, healthy):
         # Textfile collector can be configured to scrape this file; no host
         # monitoring config is modified by the installer.
@@ -260,29 +270,50 @@ class Runtime:
         if self.proc is None or self.proc.poll() is not None or self.failed.exists(): raise MemoryError('Engram failed or adapter recorded backend failure')
         return self.api.probe() if full else self.api.health()
 
-def update_metrics(root, increments):
-    """Persistent operational counters; no knowledge or prompts stored here."""
-    root=Path(root)
-    with (root/'metrics.lock').open('a') as lock:
-        fcntl.flock(lock,fcntl.LOCK_EX)
-        path=root/'metrics.json'
-        values=read(path) if path.exists() else {}
-        for key,amount in increments.items(): values[key]=int(values.get(key,0))+amount
-        atomic(path,values)
-        dest=root/'memory-operations.prom'; tmp=root/'memory-operations.tmp'
-        tmp.write_text(''.join(f'# TYPE autocontroller_memory_{k} counter\nautocontroller_memory_{k} {v}\n' for k,v in sorted(values.items())))
-        os.replace(tmp,dest)
+MIGRATION_PENDING='state migration in progress'
 
-# Session grants are controller-owned operational metadata, not a second memory store.
+def migration_pending(state):
+    """Activation gate (D6 item 6): no controller.db yet, or a version transition is pending.
+
+    transition_pending also refuses while lifecycle.lock is held (a drain or update): passive learning is optional, so refusing it then is intentional.
+    """
+    return not (Path(state)/storage.DB_NAME).is_file() or storage.transition_pending(ROOT) is not None
+
+def update_metrics(root, increments):
+    """Persistent operational counters in controller.db; no knowledge or prompts stored here.
+
+    Before activation (no controller.db, or a version transition pending) nothing is written: Engram can
+    start during an update's health check, and that path must never write the database.
+    """
+    root=Path(root); state=root.parent
+    if migration_pending(state):
+        LOG.info('memory operational counters not recorded: state migration in progress'); return
+    store=storage.Store(state/storage.DB_NAME)
+    try:
+        with (root/'metrics.lock').open('a') as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX)
+            with store.write() as tx: tx.add_memory_counters(increments)
+            values=store.load_memory_counters()
+            dest=root/'memory-operations.prom'; tmp=root/'memory-operations.tmp'
+            tmp.write_text(''.join(f'# TYPE autocontroller_memory_{k} counter\nautocontroller_memory_{k} {v}\n' for k,v in sorted(values.items())))
+            os.replace(tmp,dest)
+    finally: store.close()
+
+# Session grants are controller-owned rows of controller.db (memory_grants), not a second memory store.
+# The project is the grant's identity; `pdir` is state/projects/<name>.
 def grant(state,pdir,repo,kind,number,pending):
-    path=Path(pdir)/'memory-grant.json'
-    if pending and path.exists():
-        obj=read(path)
-        if (obj['repo'],obj['kind'],obj['number'])!=(repo,kind,number): raise MemoryError('Memory grant belongs to another task')
-    else:
-        obj={'token':secrets.token_hex(24),'repo':repo,'kind':kind,'number':number,'used':0,'queries':[],'returned':[],'records':0,'feedback':0}
-        atomic(path,obj)
-    return obj['token']
+    name=Path(pdir).name
+    store=storage.Store(Path(state)/storage.DB_NAME)
+    try:
+        with store.write() as tx:
+            current=store.load_memory_grant(name)  # same connection: sees this transaction's view
+            if pending and current is not None:
+                if (current['repo'],current['kind'],current['number'])!=(repo,kind,number): raise MemoryError('Memory grant belongs to another task')
+                return current['token']
+            obj={'token':secrets.token_hex(24),'repo':repo,'kind':kind,'number':number,'used':0,'queries':[],'returned':[],'records':0,'feedback':0}
+            tx.set_memory_grant(name,obj)
+            return obj['token']
+    finally: store.close()
 
 def instruction(pdir,token):
     import shlex
@@ -363,28 +394,38 @@ def cli():
     p=argparse.ArgumentParser(); p.add_argument('--grant',required=True); p.add_argument('--token',required=True); p.add_argument('action',choices=['search','record','feedback']); p.add_argument('query',nargs='?'); a=p.parse_args()
     path=Path(a.grant).resolve(); state=path.parent.parent.parent; root=state/'memory'
     if path.name!='memory-grant.json' or path.parent.parent.name!='projects' or state!=ROOT/'state': raise ValueError('Invalid controller grant path')
+    name=path.parent.name
+    # Before activation the grant row and counters do not exist yet: refuse as a non-MemoryError, never touch `failure`.
+    if migration_pending(state): raise ValueError(MIGRATION_PENDING)
+    # Lock order: adapter.lock flock first, then each short DB transaction. No transaction is held across Engram I/O.
     with (root/'adapter.lock').open('a') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX)
-        g=read(path)
-        if not secrets.compare_digest(g['token'],a.token): raise ValueError('Invalid session grant')
-        if g['kind']=='selection': raise ValueError('No learning during selection')
-        if root.joinpath('failure').exists(): raise MemoryError('Memory blocked')
-        b=Backend(socket_path())
-        if a.action=='search': arg=a.query
-        else:
-            raw=sys.stdin.read(4097)
-            if len(raw)>4096: raise ValueError('Input too large')
-            arg=json.loads(raw)
-            if not isinstance(arg,dict): raise ValueError('JSON object required')
-        try: result=operation(b,g,a.action,arg)
-        except MemoryError:
-            root.joinpath('failure').touch(); raise
-        atomic(path,g)
+        store=storage.Store(state/storage.DB_NAME)
+        try:
+            g=store.load_memory_grant(name)
+            if g is None or not secrets.compare_digest(g['token'],a.token): raise ValueError('Invalid session grant')
+            if g['kind']=='selection': raise ValueError('No learning during selection')
+            if root.joinpath('failure').exists(): raise MemoryError('Memory blocked')
+            b=Backend(socket_path())
+            if a.action=='search': arg=a.query
+            else:
+                raw=sys.stdin.read(4097)
+                if len(raw)>4096: raise ValueError('Input too large')
+                arg=json.loads(raw)
+                if not isinstance(arg,dict): raise ValueError('JSON object required')
+            try: result=operation(b,g,a.action,arg)
+            except MemoryError:
+                root.joinpath('failure').touch(); raise
+            # Persist only while the same grant is still current: a grant cleared by the controller meanwhile stays cleared.
+            with store.write() as tx:
+                current=store.load_memory_grant(name)
+                if current is not None and current['token']==g['token']: tx.set_memory_grant(name,g)
+        finally: store.close()
         increments={a.action+'_total':1}
         if a.action=='search': increments['context_bytes_total']=len(json.dumps(result,ensure_ascii=False).encode())+1
         if a.action=='feedback': increments['reuse_total' if arg['result']=='confirmed' else 'conflicts_total']=1
         try: update_metrics(root,increments)
-        except (OSError,ValueError): LOG.exception('Cannot update memory operational counters')
+        except (OSError,ValueError,storage.StorageError,sqlite3.Error): LOG.exception('Cannot update memory operational counters')
         print(json.dumps(result,ensure_ascii=False))
 
 # Read-only operator inspection. Never calls register, save or probe: no write can reach Engram
@@ -398,11 +439,16 @@ def inspect(state, repo, *, query=None, shared=False, backend=None):
         try: version=str(read(root/'active.json')['version'])
         except (ValueError,OSError,KeyError,TypeError): version='unreadable'
     lines=[f'engram version: {version}']
-    if (root/'metrics.json').exists():
-        try: counters=read(root/'metrics.json')
-        except (ValueError,OSError): counters=None
-        if not isinstance(counters,dict): lines.append('operational counters: unreadable')
-        else: lines += [f'{k}: {counters[k]}' for k in sorted(counters) if isinstance(counters[k],int)]
+    db=Path(state)/storage.DB_NAME
+    if db.is_file():
+        try:
+            store=storage.Store(db,readonly=True)
+            try: counters=store.load_memory_counters()
+            finally: store.close()
+        except (storage.StorageError,sqlite3.Error): counters=None
+        if counters is None: lines.append('operational counters: unreadable')
+        elif not counters: lines.append('operational counters: none recorded')
+        else: lines += [f'{k}: {counters[k]}' for k in sorted(counters)]
     else: lines.append('operational counters: none recorded')
     if query is None: return lines
     text=clean(query,200)
@@ -425,5 +471,5 @@ if __name__=='__main__':
             if (ROOT/'state/memory/failure').exists(): raise MemoryError('Adapter failure recorded')
             print(json.dumps(Backend(socket_path()).probe(),indent=2))
         else: cli()
-    except (MemoryError,ValueError,KeyError,TypeError,OSError) as e:
+    except (MemoryError,ValueError,KeyError,TypeError,OSError,storage.StorageError,sqlite3.Error) as e:
         print(f'Memory operation refused: {e}',file=sys.stderr); sys.exit(1)

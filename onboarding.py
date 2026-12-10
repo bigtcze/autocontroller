@@ -428,14 +428,24 @@ def onboard(url=None):
     print(f'\nOnboarded {repo}. Bootstrap issue: https://github.com/{repo}/issues/{bootstrap}\nBacklog: {project_url}\nEnable Renovate for this repository: https://github.com/apps/renovate\nUse autocontroller status and autocontroller logs to monitor startup. Add future real GitHub Issues to this Project; no manual Ready state is needed.')
 
 
+def install_root_arg(value):
+    """--install-root DIR (recovery only): an existing directory with config.json and VERSION or rollback/."""
+    path=Path(value).expanduser().resolve()
+    if not path.is_dir() or not (path/'config.json').is_file() or not ((path/'VERSION').exists() or (path/'rollback').is_dir()):
+        raise ValueError('--install-root must name an existing install directory (config.json and VERSION or rollback/)')
+    return path
+
+
 def lifecycle_action(action, args):
     """update/rollback: agent refusal first, then confirmation, then locks inside lifecycle.operation."""
     lifecycle.refuse_agent(os.environ, action)
+    if args.recover:
+        if args.tag: raise ValueError('--tag does not apply to --recover')
+        root=args.install_root or ROOT
+        return lifecycle.recover(root,yes=args.yes,environ=os.environ,drain_timeout=args.drain_timeout,
+                                 health_seconds=args.health_seconds)
     if action=='rollback':
         if args.tag: raise ValueError('--tag applies to update only')
-        if args.recover:
-            return lifecycle.recover(ROOT,yes=args.yes,environ=os.environ,drain_timeout=args.drain_timeout,
-                                     health_seconds=args.health_seconds)
         return lifecycle.rollback(ROOT,yes=args.yes,environ=os.environ,health_seconds=args.health_seconds,
                                   drain_timeout=args.drain_timeout)
     tag=args.tag
@@ -527,12 +537,15 @@ def main():
     parser.add_argument('--tag',help='update to this stable vX.Y.Z release instead of the latest')
     parser.add_argument('--health-seconds',type=_positive_seconds,default=30,help='seconds the service must stay active after update/rollback (finite, > 0)')
     parser.add_argument('--purge',action='store_true',help='uninstall: also delete config.json and state/ (requires typing "purge")')
-    parser.add_argument('--recover',action='store_true',help='rollback: resolve an interrupted rollback by restoring the release it replaced (rollback/swap)')
+    parser.add_argument('--install-root',type=install_root_arg,default=None,help='update/rollback --recover only: run recovery against this install directory (default: the release this command belongs to)')
+    parser.add_argument('--recover',action='store_true',help='update/rollback: finish or undo an interrupted version transition (updates/transition.json)')
     parser.add_argument('--drain-timeout',type=_positive_seconds,default=lifecycle.DEFAULT_DRAIN_TIMEOUT,help='update/rollback/remove/uninstall: seconds to wait for workers to drain before stopping (default 3600; finite, > 0)')
     args=parser.parse_args()
     os.umask(0o077)
-    if args.recover and args.action!='rollback':
-        raise ValueError('--recover applies to rollback only')
+    if args.recover and args.action not in ('update','rollback'):
+        raise ValueError('--recover applies to update and rollback only')
+    if args.install_root is not None and not (args.recover and args.action in ('update','rollback')):
+        raise ValueError('--install-root applies only to update or rollback with --recover')
     if args.action in ('update','rollback'):
         print(lifecycle_action(args.action,args)); return
     if args.action=='uninstall':

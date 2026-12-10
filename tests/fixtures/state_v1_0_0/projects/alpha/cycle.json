@@ -1,0 +1,14 @@
+{
+  "kind": "issue",
+  "number": 42,
+  "url": "https://github.com/example-owner/alpha/issues/42",
+  "phase": "ci",
+  "pr_number": 108,
+  "repairing": true,
+  "retry_same_task": true,
+  "started": 1798000000.0,
+  "review_negative_tree": "tree-neg-1",
+  "review_negative_session": "ses_review_1",
+  "review_negative_body": "body-hash-1",
+  "review_negative_seen_body": "body-hash-0"
+}

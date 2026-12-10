@@ -10,6 +10,8 @@ OpenCode V2 completion semantics are not verified here (not verified live).
 import json
 import time
 
+import controller_db as cdb
+
 import e2e_world as ew
 from test_e2e_active_sessions import ActiveSessionBase, WRAPPER_RC_BLOCKED, pr_action
 from test_e2e_controller import R, SHA_ISSUE
@@ -372,7 +374,7 @@ class RepairFastPathTests(SettledBase):
         self.assertEqual(cp['pr_number'], original)
         self.assertNotIn('agent_blocked_reason', cp)
         self.assertNotIn('settled_blocker', cp)
-        entry = json.loads(self.world.worker('alpha').retries_file.read_text())['issue:1']
+        entry = cdb.read_retries(self.world.worker('alpha'))['issue:1']
         self.assertNotIn('parked', entry)
         self.assertNotIn('blocked', entry)
         self.assertGreater(entry['until'], time.time(), 'the generic repair retry backoff applies')
@@ -487,7 +489,9 @@ class EvidenceFaultTests(SettledBase):
         r = self._evidence_fault_pass(patch_target=fault)
         self.assertEqual(r['marker'], 'settled', 'the settled marker is kept')
         self.assertEqual(r['cp_after'].get('agent_completed_phase'), 'code', 'completed wrapper phase is retained')
-        self.assertEqual({k: v for k, v in r['cp_after'].items() if k != 'agent_completed_phase'}, r['cp_before'])
+        # revision is DB bookkeeping: the completed-phase write it records is asserted above.
+        self.assertEqual({k: v for k, v in r['cp_after'].items() if k not in ('agent_completed_phase', 'revision')},
+                         {k: v for k, v in r['cp_before'].items() if k != 'revision'})
         self.assertEqual(r['new_resumes'], 0, 'no resume or reconciliation turn started in that pass')
         self.assertEqual(r['new_sessions'], 1, 'only the scripted coding session ran; no extra session')
 
@@ -534,7 +538,9 @@ class EvidenceFaultTests(SettledBase):
         r = self._evidence_fault_pass(patch_target=fault)
         self.assertEqual(r['marker'], 'settled', 'the settled marker is kept')
         self.assertEqual(r['cp_after'].get('agent_completed_phase'), 'code', 'completed wrapper phase is retained')
-        self.assertEqual({k: v for k, v in r['cp_after'].items() if k != 'agent_completed_phase'}, r['cp_before'])
+        # revision is DB bookkeeping: the completed-phase write it records is asserted above.
+        self.assertEqual({k: v for k, v in r['cp_after'].items() if k not in ('agent_completed_phase', 'revision')},
+                         {k: v for k, v in r['cp_before'].items() if k != 'revision'})
         self.assertEqual(r['new_resumes'], 0, 'no resume or reconciliation turn started in that pass')
         self.assertEqual(r['new_sessions'], 1, 'only the scripted coding session ran; no extra session')
 
@@ -543,12 +549,14 @@ class MemoryGrantCleanupTests(SettledBase):
     def test_memory_grant_is_removed_after_a_verified_release(self):
         issue = self.add_backlog('Feature M1')
         self.selection_then_code(issue, self.finish_pr_code(issue))
-        grant = self.world.worker('alpha').pdir / 'memory-grant.json'
         self.drive('alpha', 1)  # selection
-        grant.write_text('{}', encoding='utf-8')  # the grant written for the coding session
+        cdb.seed_memory_grant(self.world.state, 'alpha', {'token': 'tok-settled', 'repo': R, 'kind': 'issue',
+                                                          'number': issue, 'used': 0, 'queries': [], 'returned': [],
+                                                          'records': 0, 'feedback': 0})  # the grant of the coding session
         self.drive('alpha', 1)  # coding settles, the controller releases the marker and the grant
         self.assertFalse(self.pending_marker().exists())
-        self.assertFalse(grant.exists(), 'the memory grant is removed with the released marker')
+        self.assertIsNone(cdb.read_memory_grant(self.world.state, 'alpha'),
+                          'the memory grant is removed with the released marker')
 
 
 class AgentObstacleRetryE2ETests(SettledBase):
@@ -570,17 +578,15 @@ class AgentObstacleRetryE2ETests(SettledBase):
         self.assertIsNotNone(cp, 'the checkpoint is kept')
         self.assertEqual(cp['phase'], 'code', 'not advanced, parked or completed')
         self.assertIn('alternative authorized approach', cp.get('review_feedback', ''))
-        entry = json.loads(self.world.worker('alpha').retries_file.read_text())[f'issue:{issue}']
+        entry = cdb.read_retries(self.world.worker('alpha'))[f'issue:{issue}']
         self.assertGreater(entry['until'], time.time(), 'the generic backoff applies')
         self.assertNotIn('parked', entry)
         self.assertNotIn('blocked', entry)
         self.drive('alpha', 1)
         self.assertEqual(len(self.sessions('code')), 1, 'the backoff prevents an immediate rerun')
-        retries = self.world.worker('alpha').retries_file
-        doc = json.loads(retries.read_text())
-        for value in doc.values():
-            value['until'] = 0
-        retries.write_text(json.dumps(doc, sort_keys=True))
+        worker = self.world.worker('alpha')
+        for key, entry in cdb.read_retries(worker).items():
+            cdb.seed_retry(worker, key, {**entry, 'until': 0})
         self.world.script('alpha', [{'root_final': {'outcome': 'succeeded', 'finish': 'stop'},
                                      'output': 'continued the same task'}])
         self.drive('alpha', 1)
@@ -593,7 +599,7 @@ class AgentObstacleRetryE2ETests(SettledBase):
         self.selection_then_code(issue, self.finish_pr_code(issue, pr=False, output=obstacle), resume_plans=[{}])
         self.drive('alpha', 3)  # selection; coding (no PR, evidence incomplete); same-root reconciliation
         self.assertEqual(len(self.sessions('code')), 1, 'the obstacle never starts a second code session')
-        retries = json.loads(self.world.worker('alpha').retries_file.read_text())
+        retries = cdb.read_retries(self.world.worker('alpha'))
         entry = retries[f'issue:{issue}']
         # Not suspended: no parked or blocked record, only a normal generic backoff.
         self.assertNotIn('parked', entry)
@@ -605,7 +611,8 @@ class AgentObstacleRetryE2ETests(SettledBase):
         # The backoff expires: the same Issue is eligible again and gets another agent run.
         for value in retries.values():
             value['until'] = 0
-        self.world.worker('alpha').retries_file.write_text(json.dumps(retries, sort_keys=True))
+        for key, entry in retries.items():
+            cdb.seed_retry(self.world.worker('alpha'), key, entry)
         self.world.script('alpha', [{'output': 'AUTOCONTROLLER_SELECT_ISSUE #%d' % issue},
                                     {'root_final': {'outcome': 'succeeded', 'finish': 'stop'},
                                      'output': 'continued the same task'}])

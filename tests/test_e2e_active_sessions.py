@@ -19,6 +19,8 @@ import e2e_world as ew
 from test_e2e_real_wrapper import RealWrapperBase
 from test_e2e_controller import R, SHA_ISSUE
 from e2e_world import git as e2e_git
+import storage  # noqa: E402
+import controller_db as cdb  # noqa: E402
 
 WRAPPER_RC_BLOCKED = 78
 WRAPPER_RC_REFUSED_CHECKPOINT = 2
@@ -95,12 +97,14 @@ class ActiveSessionBase(RealWrapperBase):
 
     # ----- the REAL wrapper, invoked directly (refusals, --checkpoint, --interrupt-owned) ----
     def direct(self, *argv: str, timeout: int = 60, quota: bool = False) -> tuple[int, str]:
+        # The controller saves the owned task before every wrapper run (owner rule); mirror that here.
+        cdb.ensure_owned_task(self.world.state, 'alpha')
         env = {'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'HOME': str(self.tmp),
                'AUTONOMY_PROJECT_ROOT': self.checkout, 'AUTONOMY_PROJECT_NAME': 'alpha',
-               'AUTONOMY_PENDING_MARKER': str(self.pending_marker()),
+               'AUTONOMY_CONTROLLER_DB': str(self.world.state / storage.DB_NAME),
                'AUTONOMY_OPENCODE': str(self.world.opencode), 'AUTONOMY_PHASE': 'code'}
         if quota:
-            env['AUTONOMY_QUOTA_STATE'] = str(self.world.state / 'ai-cooldown.json')
+            env['AUTONOMY_QUOTA_STATE'] = str(self.world.state / storage.DB_NAME)
         proc = subprocess.run([sys.executable, str(ew.REAL_WRAPPER), *argv], cwd=self.checkout, env=env,
                               capture_output=True, text=True, timeout=timeout, check=False)
         return proc.returncode, proc.stdout + proc.stderr
@@ -208,7 +212,7 @@ class InterruptionRestartTests(ActiveSessionBase):
         self.assertEqual(self.marker_doc()['status'], 'running', 'the checkpointed marker survives the kill')
         self.assertEqual(self.checkpoint()['kind'], 'issue')
         self.assertEqual(self.checkpoint()['number'], first)
-        retry = json.loads(self.world.worker('alpha').retries_file.read_text(encoding='utf-8'))
+        retry = cdb.read_retries(self.world.worker('alpha'))
         self.assertIn('OpenCode exit 124', retry[f'issue:{first}']['reason'])
         self.assertEqual(self.world.opencode_sessions()[root]['active_polls'], -1, 'the root is still active')
 
@@ -531,8 +535,16 @@ class FreshRootAfterRecoveryTimeoutTests(ActiveSessionBase):
     """Issue #85: a timed-out recovery root is retired (interrupted and proven inactive), then a fresh
     root starts for the same task. The old root session is kept, never deleted."""
 
+    class _FreshRootRequest:
+        """The fresh-root request of the owned task, read from controller.db (task_recovery.fresh_root_due)."""
+        def __init__(self, worker):
+            self.worker = worker
+
+        def exists(self):
+            return self.worker.fresh_root_due() is not None
+
     def fresh_flag(self):
-        return self.world.worker('alpha').pdir / 'fresh-root-due'
+        return self._FreshRootRequest(self.world.worker('alpha'))
 
     def script_task(self, issue: int):
         self.world.script('alpha', [
@@ -655,7 +667,7 @@ class FreshRootAfterRecoveryTimeoutTests(ActiveSessionBase):
         self.world.set_active_polls(root, 0)
         self.world.set_active_polls(self.world_child_id('explore'), 0)
         self.pending_marker().unlink()
-        self.fresh_flag().write_text('recovery timeout\n', encoding='utf-8')
+        self.world.worker('alpha').request_fresh_root('timeout')
         self.expire_retries('alpha')
 
         self.world.cycle_timeout_seconds = 60

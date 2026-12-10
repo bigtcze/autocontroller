@@ -1,0 +1,12 @@
+{
+  "kind": "issue",
+  "number": 8,
+  "url": "https://github.com/example-owner/beta/issues/8",
+  "phase": "review",
+  "pr_number": 31,
+  "retry_same_task": false,
+  "started": 1797950000.0,
+  "reviewed_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "reviewed_at": 1797960000.0,
+  "review_feedback": "earlier reviewer note"
+}

@@ -157,6 +157,11 @@ class SyncControllerReadyTest(unittest.TestCase):
 class WorkerStartupTest(DrainFixture):
     """ProjectWorker.run: initialization for readiness, including a backoff persisted by a previous process."""
 
+    def start(self, worker):
+        # Cleanups run last-in-first-out: register close first so it runs after the thread has joined.
+        self.addCleanup(worker.close)
+        return super().start(worker)
+
     def make(self, iteration):
         w = ctl.ProjectWorker(dict(self.cfg), self.global_cfg, self.stop, threading.Lock())
         w.lock_path = self.lock
@@ -177,7 +182,8 @@ class WorkerStartupTest(DrainFixture):
             counts['validate'] += 1
         w.validate = validate
         w.pdir.mkdir(parents=True, exist_ok=True)
-        w.worker_backoff.write_text(json.dumps({'failures': 3, 'until': time.time() + 3600, 'reason': 'old'}))
+        with w.db.write() as tx:  # the persisted backoff of a previous process (project_runtime)
+            tx.set_backoff('alpha', failures=3, until=time.time() + 3600, reason='old')
         self.start(w)
         self.assertTrue(wait_until(w.initialized.is_set), 'validation must run before the persisted backoff')
         self.assertEqual(counts['validate'], 1)
@@ -192,7 +198,8 @@ class WorkerStartupTest(DrainFixture):
             raise ctl.ControllerError('github unreachable')
         w.validate = validate
         self.start(w)
-        self.assertTrue(wait_until(w.worker_backoff.exists), 'a failure must go through worker_pause')
+        self.assertTrue(wait_until(lambda: w.db.load_backoff('alpha')['failures'] > 0),
+                        'a failure must go through worker_pause')
         time.sleep(0.3)
         self.assertEqual(counts['validate'], 1)
         self.assertFalse(w.initialized.is_set())
@@ -204,7 +211,7 @@ class WorkerStartupTest(DrainFixture):
         self.start(w)
         self.assertTrue(wait_until(w.initialized.is_set))
         self.assertTrue(wait_until(lambda: seen))
-        self.assertFalse(w.worker_backoff.exists())
+        self.assertEqual(w.db.load_backoff('alpha')['failures'], 0)
 
 
 REAL_EVENT = threading.Event
@@ -263,13 +270,18 @@ class MainReadinessTest(unittest.TestCase):
             self.name = str(cfg['name'])
             self.stop = stop
             MainReadinessTest.Harness.stop_event = stop
-            self.pending = Path(global_cfg['state_dir']) / 'no-such-marker'
             self.initialized = threading.Event()
             if MainReadinessTest.Harness.worker_initialized:
                 self.initialized.set()
 
+        def has_marker(self):
+            return False
+
         def run(self):
             self.stop.wait(60)
+
+        def close(self):
+            pass
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix='main-ready-')
@@ -292,6 +304,7 @@ class MainReadinessTest(unittest.TestCase):
         patches = [mock.patch.object(ctl.github_api, 'API', ctl.github_api.Budget()),
                    mock.patch.object(ctl, 'DEFAULT_STATE', MainReadinessTest.state),
                    mock.patch.object(ctl, 'INSTALL_ROOT', install),
+                   mock.patch.object(ctl, 'INSTALL_ROOT_LOCK', install / 'lifecycle.lock'),
                    mock.patch.object(ctl.learning, 'Runtime', MainReadinessTest.FakeRuntime),
                    mock.patch.object(ctl, 'ProjectWorker', MainReadinessTest.FakeWorker),
                    mock.patch.object(ctl.threading, 'Event', NoWaitEvent),

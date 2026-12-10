@@ -441,7 +441,6 @@ def run_new(folder: Path, opts: dict, prompt: str, allocated_sid: str | None = N
         raise Unmodelled('run without --title')
     project = os.environ['AUTONOMY_PROJECT_NAME']
     phase = os.environ.get('AUTONOMY_PHASE', 'code')
-    marker = Path(os.environ['AUTONOMY_PENDING_MARKER'])
     step = agent.pop_step(folder, project)
     if step is None:
         print(f'UNSCRIPTED AI SESSION for project {project} phase {phase}', file=sys.stderr)
@@ -476,7 +475,7 @@ def run_new(folder: Path, opts: dict, prompt: str, allocated_sid: str | None = N
         'argv': sys.argv[1:], 'learning_instructions': learning_present(prompt),
         'env': {k: os.environ.get(k) for k in agent.ENV_KEYS}, 'pid': os.getpid(), 'at': time.time(),
     })
-    rc = agent.perform_step(folder, marker.parent, project, step, title, None)
+    rc = agent.perform_step(folder, agent.marker_project_dir(project), project, step, title, None)
     _spawn(folder, directory, sid, late)
     if step.get('root_final'):
         _finish_root(folder, sid, step)
@@ -575,7 +574,7 @@ def run_resume(folder: Path, opts: dict, prompt: str) -> int:
     early, late = _split_descendants(plan.get('descendants', []))
     _spawn(folder, session['location']['directory'], sid, early)
     # The recovery turn finishes the work: its scripted GitHub actions (e.g. the PR) apply here.
-    pdir = Path(os.environ['AUTONOMY_PENDING_MARKER']).parent
+    pdir = agent.marker_project_dir(project)
     agent.perform_step(folder, pdir, project, {'actions': plan.get('actions', [])}, session['title'], None)
     _spawn(folder, session['location']['directory'], sid, late)
     nonces = NONCE.findall(prompt)
@@ -587,7 +586,7 @@ def run_resume(folder: Path, opts: dict, prompt: str) -> int:
 
 def main(argv: list[str]) -> int:
     try:
-        folder = agent.e2e_dir(os.environ['AUTONOMY_PENDING_MARKER'])
+        folder = agent.e2e_dir(os.environ['AUTONOMY_CONTROLLER_DB'])
         if argv[:1] == ['api']:
             return api(folder, argv)
         if argv[:1] == ['run']:
