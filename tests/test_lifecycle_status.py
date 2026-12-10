@@ -12,6 +12,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -20,6 +21,7 @@ import lifecycle as lc  # noqa: E402
 import release_artifacts as ra  # noqa: E402
 from test_lifecycle_update import World  # noqa: E402
 import storage  # noqa: E402
+import controller_db as cdb  # noqa: E402
 from controller_db import seed_budget, seed_quota  # noqa: E402
 
 
@@ -125,6 +127,22 @@ class IntegrityTest(unittest.TestCase):
         failures, warnings = self.diagnose()
         self.assertEqual(failures, [])
         self.assertTrue(any('rollback/previous.old is left over' in w for w in warnings), warnings)
+
+    def test_doctor_warns_when_controller_db_is_not_activated(self):
+        _, warnings = self.diagnose()
+        self.assertIn('controller.db not activated yet', warnings)
+
+    def test_doctor_fails_on_a_corrupt_controller_db(self):
+        (self.target / 'state').mkdir(exist_ok=True)
+        (self.target / 'state' / storage.DB_NAME).write_bytes(b'this is not a sqlite database' * 200)
+        failures, _ = self.diagnose()
+        self.assertTrue(any('controller.db' in f for f in failures), failures)
+
+    def test_doctor_warns_about_a_pending_transition(self):
+        (self.target / 'updates').mkdir(exist_ok=True)
+        (self.target / 'updates' / 'transition.json').write_text('{}')
+        _, warnings = self.diagnose()
+        self.assertTrue(any(w.startswith('transition: awaiting commit/recovery') for w in warnings), warnings)
 
     def test_diagnose_is_read_only(self):
         before = sorted(str(p.relative_to(self.target)) for p in self.target.rglob('*'))
@@ -270,49 +288,49 @@ class StatusTest(unittest.TestCase):
         self.assertIn('last update: none recorded', lines)
         self.assertIn('previous kept for rollback: none', lines)
 
+    def seed_project(self, name, checkpoint=None, marker=None):
+        """Register ``name`` in controller.db and seed its owned task and marker (the post-activation state)."""
+        db = cdb.register_project(self.target / 'state', name, f'example-owner/{name}', self.target / name)
+        if checkpoint is not None:
+            worker = SimpleNamespace(name=name, db=storage.Store(db))
+            self.addCleanup(worker.db.close)
+            cdb.seed_checkpoint(worker, {'url': '', **checkpoint})
+        if marker is not None:
+            cdb.seed_marker(self.target / 'state', name, marker)
+        return db
+
     def test_reports_project_phase_and_pending_marker(self):
-        pdir = self.target / 'state' / 'projects' / 'demo-1234'
-        pdir.mkdir(parents=True)
-        (pdir / 'cycle.json').write_text(json.dumps({'phase': 'ci'}))
-        (pdir / 'cycle.pending').write_text('')
-        self.assertIn('project demo-1234: phase ci (cycle.pending present)', self.lines())
+        self.seed_project('demo-1234', {'kind': 'issue', 'number': 1, 'phase': 'ci'},
+                          marker={'title': 'demo issue 1', 'status': 'running'})
+        lines = self.lines()
+        self.assertIn('project demo-1234: phase ci (wrapper execution pending)', lines)
+        self.assertIn('project demo-1234: state RUNNING', lines)
 
     def test_derived_execution_state_for_checkpoint_retry_and_disabled_projects(self):
         now = 5_000.0
-        projects = self.target / 'state' / 'projects'
-        (projects / 'ver').mkdir(parents=True)
-        (projects / 'ver' / 'cycle.json').write_text(json.dumps({'phase': 'ci', 'kind': 'issue', 'number': 7}))
-        self.assertEqual(lc.project_state(projects / 'ver', now=now), 'VERIFYING')
 
-        (projects / 'pend').mkdir()
-        (projects / 'pend' / 'cycle.json').write_text(json.dumps({'phase': 'ci', 'kind': 'issue', 'number': 8}))
-        (projects / 'pend' / 'cycle.pending').write_text('')
-        self.assertEqual(lc.project_state(projects / 'pend', now=now), 'RUNNING')
+        def view(phase, kind='issue', number=1, **extra):
+            return {'checkpoint': {'phase': phase, 'kind': kind, 'number': number}, 'marker': None,
+                    'retries': {}, 'recovery': None, **extra}
+        self.assertEqual(lc.project_state(view('ci', number=7), now=now), 'VERIFYING')
+        self.assertEqual(lc.project_state(view('ci', number=8, marker={'title': 't'}), now=now), 'RUNNING')
 
         # A future retry is WAITING with its bounded reason and next eligible time.
-        (projects / 'wait').mkdir()
-        (projects / 'wait' / 'cycle.json').write_text(json.dumps({'phase': 'code', 'kind': 'issue', 'number': 9}))
         long_reason = 'x' * 500
-        (projects / 'wait' / 'retries.json').write_text(json.dumps(
-            {'issue:9': {'failures': 1, 'until': now + 600, 'reason': long_reason}}))
-        state = lc.project_state(projects / 'wait', now=now)
+        retry = {'issue:9': {'failures': 1, 'until': now + 600, 'reason': long_reason, 'hold_settled': False}}
+        state = lc.project_state(view('code', number=9, retries=retry), now=now)
         self.assertTrue(state.startswith('WAITING until 1970-01-01T01:33:20Z ('), state)
         self.assertLessEqual(len(state), len('WAITING until 1970-01-01T01:33:20Z (') + lc.STATUS_REASON_LIMIT + 1)
 
-        # A code checkpoint with recovery evidence after its retry expired is RECOVERING.
-        (projects / 'rec').mkdir()
-        (projects / 'rec' / 'cycle.json').write_text(json.dumps({'phase': 'repair', 'kind': 'renovate', 'number': 3}))
-        (projects / 'rec' / 'recovery.json').write_text(json.dumps({'phase': 'repair'}))
-        self.assertEqual(lc.project_state(projects / 'rec', now=now), 'RECOVERING')
+        # A repair checkpoint with recovery evidence after its retry expired is RECOVERING.
+        rec = {'task': 'renovate:3', 'phase': 'repair', 'evidence': {'head': 'a', 'status': 'x'}, 'count': 1}
+        self.assertEqual(lc.project_state(view('repair', 'renovate', 3, recovery=rec), now=now), 'RECOVERING')
 
         # Config `enabled: false` is DISABLED even when a checkpoint is left behind.
         (self.target / 'config.json').write_text(json.dumps({'projects': [
             {'name': 'off', 'enabled': False}, {'name': 'on'}]}))
         self.assertEqual(lc._disabled_projects(self.target), {'off'})
-        self.assertEqual(lc.project_state(projects / 'ver', disabled=True, now=now), 'DISABLED')
-        lines = self.lines()
-        self.assertIn('project ver: state VERIFYING', lines)
-        self.assertIn('project pend: state RUNNING', lines)
+        self.assertEqual(lc.project_state(view('ci'), disabled=True, now=now), 'DISABLED')
 
     def test_falsy_enabled_values_are_disabled_like_the_controller_gate(self):
         """Finding 7: any falsy `enabled` disables a project, matching the controller's `if not p.get("enabled",True)`."""
@@ -323,32 +341,46 @@ class StatusTest(unittest.TestCase):
 
     def test_shared_quota_block_is_waiting_with_a_bounded_reason(self):
         """Finding 7: a checkpoint held only by the shared AI quota is WAITING, not RUNNING or IDLE."""
-        projects = self.target / 'state' / 'projects'
-        (projects / 'quota').mkdir(parents=True)
-        (projects / 'quota' / 'cycle.json').write_text(json.dumps({'phase': 'code', 'kind': 'issue', 'number': 4}))
+        self.seed_project('quota', {'kind': 'issue', 'number': 4, 'phase': 'code'})
         # A model with a pending generation is the shared quota block that ai_quota's gate reads.
         seed_quota(self.target / 'state' / storage.DB_NAME, {
             'schema': 1, 'models': {json.dumps(['p', 'x', 'default']): {'generation': 2, 'cleared': 1}},
             'sources': {}, 'unresolved': {}, 'probe': None, 'legacy_blocked': False})
-        state = lc.project_state(projects / 'quota', now=5_000.0, quota_blocked=lc.shared_quota_blocked(self.target / 'state'))
+        views = {'checkpoint': {'kind': 'issue', 'number': 4, 'phase': 'code'}, 'marker': None,
+                 'retries': {}, 'recovery': None}
+        store = storage.Store(self.target / 'state' / storage.DB_NAME, readonly=True)
+        self.addCleanup(store.close)
+        state = lc.project_state(views, now=5_000.0, quota_blocked=lc._quota_blocked(store))
         self.assertTrue(state.startswith('WAITING'), state)
         self.assertIn('shared AI quota', state)
         self.assertLessEqual(len(state), 200, 'the reason stays bounded')
 
     def test_pending_marker_stays_running_and_is_documented_as_admitted_only(self):
         """Finding 7: a present marker is RUNNING. It is not claimed to observe OpenCode."""
-        projects = self.target / 'state' / 'projects'
-        (projects / 'marker').mkdir(parents=True)
-        (projects / 'marker' / 'cycle.json').write_text(json.dumps({'phase': 'code', 'kind': 'issue', 'number': 5}))
-        (projects / 'marker' / 'cycle.pending').write_text('{}')
-        self.assertEqual(lc.project_state(projects / 'marker', now=5_000.0), 'RUNNING')
+        views = {'checkpoint': {'phase': 'code', 'kind': 'issue', 'number': 5}, 'marker': {'title': 'm'},
+                 'retries': {}, 'recovery': None}
+        self.assertEqual(lc.project_state(views, now=5_000.0), 'RUNNING')
 
     def test_code_checkpoint_without_retry_quota_or_marker_is_a_due_action_not_recovering(self):
         """Finding 7: no retry, no block and no marker is a due action (no prior recovery evidence)."""
-        projects = self.target / 'state' / 'projects'
-        (projects / 'due').mkdir(parents=True)
-        (projects / 'due' / 'cycle.json').write_text(json.dumps({'phase': 'code', 'kind': 'issue', 'number': 6}))
-        self.assertEqual(lc.project_state(projects / 'due', now=5_000.0), 'DUE')
+        views = {'checkpoint': {'phase': 'code', 'kind': 'issue', 'number': 6}, 'marker': None,
+                 'retries': {}, 'recovery': None}
+        self.assertEqual(lc.project_state(views, now=5_000.0), 'DUE')
+
+    def test_without_controller_db_status_says_not_activated_and_ignores_legacy_json(self):
+        pdir = self.target / 'state' / 'projects' / 'legacy-1'
+        pdir.mkdir(parents=True)
+        (pdir / 'cycle.json').write_text(json.dumps({'phase': 'ci'}))
+        (pdir / 'cycle.pending').write_text('')
+        lines = self.lines()
+        self.assertIn('project state: controller.db not activated yet', lines)
+        self.assertFalse(any(line.startswith('project legacy-1') for line in lines), lines)
+
+    def test_pending_transition_is_reported_in_status_and_doctor(self):
+        (self.target / 'updates').mkdir(exist_ok=True)
+        (self.target / 'updates' / 'transition.json').write_text('{}')
+        self.assertIn('transition: awaiting commit/recovery (updates/transition.json exists '
+                      '(transition not committed))', self.lines())
 
     def test_reports_drain_files_and_memory_marker(self):
         (self.target / 'state' / lc.DRAIN_REQUEST).write_text('{}')

@@ -1329,7 +1329,39 @@ def diagnose(target: Path, *, unit_dir: Path, bin_dir: Path) -> tuple[list[str],
                             f'remove it with: rm {request}')
     if (target / 'state' / 'memory' / 'failure').exists():
         warnings.append('memory failure marker recorded (state/memory/failure); memory is blocked')
+    db_failures, db_warnings = _db_problems(target)
+    failures.extend(db_failures)
+    warnings.extend(db_warnings)
+    reason = storage.transition_pending(target)
+    if reason:
+        warnings.append(f'transition: awaiting commit/recovery ({reason})')
     return failures, warnings
+
+
+def _db_problems(target: Path) -> tuple[list[str], list[str]]:
+    """controller.db checks for doctor: read-only quick_check and schema gate. Never writes or creates the file."""
+    db = target / 'state' / storage.DB_NAME
+    if not db.is_file():
+        return [], ['controller.db not activated yet']
+    try:
+        store = storage.Store(db, readonly=True)
+    except (storage.StorageError, sqlite3.Error, OSError) as exc:
+        return [f'controller.db cannot be opened read-only: {exc}'], []
+    try:
+        conn = store.read()
+        check = conn.execute('PRAGMA quick_check').fetchone()
+        version = storage.user_version(conn)
+    except sqlite3.Error as exc:
+        return [f'controller.db quick_check failed: {exc}'], []
+    finally:
+        store.close()
+    failures = []
+    if not (check and check[0] == 'ok'):
+        failures.append(f'controller.db quick_check failed: {check[0] if check else "no result"}')
+    if version not in storage.SCHEMA_READ_WRITE:
+        failures.append(f'controller.db schema {version} is not in this release\'s readable set '
+                        f'{list(storage.SCHEMA_READ_WRITE)}')
+    return failures, []
 
 
 GITHUB_API_STALE_SECONDS = 900
@@ -1337,6 +1369,14 @@ GITHUB_API_STALE_SECONDS = 900
 
 def _iso_utc(stamp: float) -> str:
     return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(stamp))
+
+
+def _store_view(store: storage.Store, loader: str, *args):
+    """One status view read through an open read-only Store; None when unreadable."""
+    try:
+        return getattr(store, loader)(*args)
+    except (storage.StorageError, sqlite3.Error, ValueError, TypeError, KeyError):
+        return None
 
 
 def _status_store_load(db_path: Path, loader: str):
@@ -1349,16 +1389,18 @@ def _status_store_load(db_path: Path, loader: str):
     except (storage.StorageError, sqlite3.Error, OSError):
         return None
     try:
-        return getattr(store, loader)()
-    except (storage.StorageError, sqlite3.Error, ValueError, TypeError, KeyError):
-        return None
+        return _store_view(store, loader)
     finally:
         store.close()
 
 
 def github_api_lines(db_path: Path, now: float | None = None) -> list[str]:
     """Read-only GitHub budget view from controller.db. No API call; stale or missing data is said so."""
-    data = _status_store_load(Path(db_path), 'load_budget')
+    return budget_lines(_status_store_load(Path(db_path), 'load_budget'), now)
+
+
+def budget_lines(data, now: float | None = None) -> list[str]:
+    """Format a loaded GitHub budget snapshot (None when unreadable) for status."""
     if not isinstance(data, dict):
         return ['github api: unknown (no state recorded yet)']
     now = time.time() if now is None else now
@@ -1419,13 +1461,13 @@ def _disabled_projects(target: Path) -> set[str]:
             if isinstance(p, dict) and not p.get('enabled', True) and isinstance(p.get('name'), str)}
 
 
-def shared_quota_blocked(state_dir: Path) -> bool:
+def _quota_blocked(store: storage.Store) -> bool:
     """Read-only mirror of the controller's shared AI quota gate: True when controller.db blocks paid work.
 
-    Reuses ai_quota's own predicate, so the rule is not duplicated. Missing or unreadable state is not a block
+    Reuses ai_quota's own predicate, so the rule is not duplicated. Unreadable state is not a block
     here (status reads never fail the command); the controller itself stays the authority.
     """
-    raw = _status_store_load(Path(state_dir) / storage.DB_NAME, 'load_quota')
+    raw = _store_view(store, 'load_quota')
     if raw is None:
         return False
     try:
@@ -1434,7 +1476,54 @@ def shared_quota_blocked(state_dir: Path) -> bool:
         return False
 
 
-def project_state(pdir: Path, *, disabled: bool = False, quota_blocked: bool = False, now: float | None = None) -> str:
+def _project_views(store: storage.Store, name: str) -> dict:
+    """The per-project inputs of project_state, all read through the one status Store."""
+    return {'checkpoint': store.load_checkpoint(name), 'marker': store.load_marker(name),
+            'retries': store.load_retries(name), 'recovery': store.load_recovery(name)}
+
+
+def _open_status_store(db_path: Path):
+    """(Store, None) for a readable controller.db, else (None, 'not activated yet' | 'unreadable')."""
+    if not db_path.is_file():
+        return None, 'not activated yet'
+    try:
+        store = storage.Store(db_path, readonly=True)
+    except (storage.StorageError, sqlite3.Error, OSError):
+        return None, 'unreadable'
+    if _store_view(store, 'load_projects') is None:
+        store.close()
+        return None, 'unreadable'
+    return store, None
+
+
+def _db_status_lines(target: Path, disabled: set[str]) -> list[str]:
+    """Project and GitHub budget lines from ONE read-only Store. Legacy JSON is never read here."""
+    store, problem = _open_status_store(target / 'state' / storage.DB_NAME)
+    if store is None:
+        return [f'project state: controller.db {problem}', *budget_lines(None)]
+    try:
+        names = [p['name'] for p in _store_view(store, 'load_projects') if p['removed_at'] is None]
+        quota_blocked = _quota_blocked(store)
+        lines = []
+        for name in names:
+            views = _project_views(store, name)
+            checkpoint = views['checkpoint']
+            phase = checkpoint.get('phase', 'unknown') if checkpoint else 'idle'
+            pending = ' (wrapper execution pending)' if views['marker'] is not None else ''
+            lines.append(f'project {name}: phase {phase}{pending}')
+            lines.append(f'project {name}: state '
+                         f'{project_state(views, disabled=name in disabled, quota_blocked=quota_blocked)}')
+        if not names:
+            lines.append('projects: none with state')
+        lines.extend(budget_lines(_store_view(store, 'load_budget')))
+        return lines
+    except (storage.StorageError, sqlite3.Error, ValueError, TypeError, KeyError):
+        return ['project state: controller.db unreadable', *budget_lines(None)]
+    finally:
+        store.close()
+
+
+def project_state(views: dict, *, disabled: bool = False, quota_blocked: bool = False, now: float | None = None) -> str:
     """One derived execution state per project, computed from existing files only (no persisted state machine).
 
     Decision order: DISABLED, then RUNNING (a present wrapper marker: an admitted run whose settlement the controller
@@ -1446,13 +1535,12 @@ def project_state(pdir: Path, *, disabled: bool = False, quota_blocked: bool = F
     if disabled:
         return 'DISABLED'
     now = time.time() if now is None else now
-    cycle = _read_json(pdir / 'cycle.json')
-    checkpoint = cycle if isinstance(cycle, dict) else {}
+    checkpoint = views.get('checkpoint') if isinstance(views.get('checkpoint'), dict) else {}
     phase = checkpoint.get('phase')
-    if (pdir / 'cycle.pending').exists():
+    if views.get('marker') is not None:
+        # The wrapper's unreleased execution: settlement is not reconciled yet.
         return 'RUNNING'
-    retries = _read_json(pdir / 'retries.json')
-    retries = retries if isinstance(retries, dict) else {}
+    retries = views.get('retries') if isinstance(views.get('retries'), dict) else {}
     key = f"{checkpoint.get('kind')}:{checkpoint.get('number')}" if checkpoint else 'selection:0'
     entry = retries.get(key) if isinstance(retries.get(key), dict) else None
     if entry is not None:
@@ -1470,7 +1558,7 @@ def project_state(pdir: Path, *, disabled: bool = False, quota_blocked: bool = F
     if quota_blocked and phase in RECOVERY_STATUS_PHASES:
         # code/repair never start a paid run while the shared quota is blocked.
         return f'WAITING for the shared AI quota ({QUOTA_WAIT_REASON})'
-    if phase in RECOVERY_STATUS_PHASES and (entry is not None or (pdir / 'recovery.json').exists()):
+    if phase in RECOVERY_STATUS_PHASES and (entry is not None or views.get('recovery')):
         return 'RECOVERING'
     if phase is None:
         return 'IDLE'
@@ -1493,19 +1581,10 @@ def status_lines(target: Path, *, active: bool | None) -> list[str]:
     lines.append(f'previous kept for rollback: {kept or "none"}')
     if (target / 'rollback' / 'incoming').exists():
         lines.append('rollback/incoming: present (an update did not finish)')
-    projects = target / 'state' / 'projects'
-    names = sorted(p.name for p in projects.iterdir() if p.is_dir()) if projects.is_dir() else []
-    disabled = _disabled_projects(target)
-    quota_blocked = shared_quota_blocked(target / 'state')
-    for name in names:
-        cycle = _read_json(projects / name / 'cycle.json')
-        phase = cycle.get('phase', 'unknown') if isinstance(cycle, dict) else 'idle'
-        pending = ' (cycle.pending present)' if (projects / name / 'cycle.pending').exists() else ''
-        lines.append(f'project {name}: phase {phase}{pending}')
-        lines.append(f'project {name}: state {project_state(projects / name, disabled=name in disabled, quota_blocked=quota_blocked)}')
-    if not names:
-        lines.append('projects: none with state')
-    lines.extend(github_api_lines(target / 'state' / storage.DB_NAME))
+    reason = storage.transition_pending(target)
+    if reason:
+        lines.append(f'transition: awaiting commit/recovery ({reason})')
+    lines.extend(_db_status_lines(target, _disabled_projects(target)))
     drain = [n for n in (DRAIN_REQUEST, DRAIN_READY) if (target / 'state' / n).exists()]
     lines.append(f'drain files: {", ".join(drain) or "none"}')
     failure = target / 'state' / 'memory' / 'failure'
@@ -1564,9 +1643,30 @@ def _project(doc: dict, repo: str) -> dict:
 
 
 def in_flight(state: Path, name: str) -> list[str]:
-    """cycle.json/cycle.pending: an unfinished task. Removing it without --force would strand work."""
-    pdir = state / 'projects' / name
-    return [n for n in ('cycle.json', 'cycle.pending') if (pdir / n).exists() or (pdir / n).is_symlink()]
+    """Unfinished work that removal would strand: an owned unfinished task or an unreleased execution.
+
+    Without controller.db the legacy cycle files are still authoritative (fail-closed guard, nothing is persisted).
+    """
+    db = state / storage.DB_NAME
+    if not db.exists() and not db.is_symlink():
+        pdir = state / 'projects' / name
+        # Pre-activation only: the legacy files stay authoritative until controller.db exists.
+        return [n for n in ('cycle.json', 'cycle.pending') if (pdir / n).exists() or (pdir / n).is_symlink()]
+    try:
+        store = storage.Store(db, readonly=True)
+    except (storage.StorageError, sqlite3.Error, OSError):
+        return ['controller.db unreadable']
+    try:
+        busy = []
+        if store.load_checkpoint(name):
+            busy.append('unfinished task')
+        if store.load_marker(name) is not None:
+            busy.append('wrapper execution')
+        return busy
+    except (storage.StorageError, sqlite3.Error, ValueError, TypeError, KeyError):
+        return ['controller.db unreadable']
+    finally:
+        store.close()
 
 
 def _git_out(checkout: Path, *args: str) -> str:
@@ -1676,6 +1776,16 @@ def remove(target: Path, repo_arg: str, *, environ, yes: bool = False, force: bo
         if delete_local_data:
             shutil.rmtree(Path(directory))
             _remove(target / 'state' / 'projects' / name)
+            db = target / 'state' / storage.DB_NAME
+            if db.is_file():  # never create controller.db here: an un-activated install has no rows to mark
+                store = storage.Store(db)
+                try:
+                    with store.write() as tx:
+                        tx.retire_project(name)
+                finally:
+                    store.close()
     if delete_local_data:
-        return f'removed {repo}; deleted checkout {directory} and state/projects/{name}; memory and GitHub state kept'
-    return f'removed {repo}; kept checkout {directory}, state/projects/{name}; memory and GitHub state kept'
+        return (f'removed {repo}; deleted checkout {directory}, state/projects/{name} and its controller.db rows '
+                f'(marked removed); memory and GitHub state kept')
+    return (f'removed {repo}; kept checkout {directory}, state/projects/{name} and controller.db rows; '
+            f'memory and GitHub state kept')
