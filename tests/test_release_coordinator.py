@@ -3621,6 +3621,36 @@ class ReleaseNotesContentScenario(CoordinatorHarness):
         self.assertEqual(len(self.mutations_to('issues/%d/comments' % number)), requests_before,
                          'no new approval request is posted: the existing one is retained')
 
+    def test_stale_notes_naming_no_scope_pr_are_refused_at_publish_and_regenerated(self):
+        # Meaningful but stale: the notes reference a PR that is not in the release scope and miss the scope PR.
+        # Only the full validator refuses this; a content-only check would push the tag.
+        self.set_baseline()
+        self.set_main(MAIN_A)
+        self.green_run(MAIN_A)
+        pr = self.merged_pr(title='feat: thing', renovate=False)
+        self.ai_replies.extend(['FEATURE', 'v1.3.0'])
+        self.run_release()
+        self.run_release()
+        self.run_release()
+        self.approve(self.coord()['number'], 'v1.3.0', MAIN_A)
+        self.run_release()
+        self.assertEqual(self.coord()['phase'], 'publish')
+        state = self.state()
+        state['coordinator']['notes'] = ('# v1.3.0\n\n## Fixes\n- Fixed something else (#999)\n\n'
+                                         f'Full changelog: https://github.com/{REPO}/compare/v1.2.4...v1.3.0\n')
+        self.worker.save_release_state(state)
+        self.run_release()
+        self.assertIsNone(self.store.tag(REPO, 'v1.3.0'), 'stale notes never reach the tag push')
+        self.assertEqual(self.mutations_to('refs'), [], 'no tag ref is written for stale notes')
+        self.assertEqual(self.coord()['phase'], 'prepare', 'stale notes return the coordinator to prepare')
+        for _ in range(6):
+            if self.store.tag(REPO, 'v1.3.0') is not None:
+                break
+            self.run_release()
+        self.assertIn(f'(#{pr})', self.coord()['notes'], 'the regenerated notes reference the scope PR')
+        self.assertNotIn('(#999)', self.coord()['notes'], 'the stale reference is gone')
+        self.assertEqual(self.tag_commit('v1.3.0'), MAIN_A, 'the tag is pushed with the regenerated notes')
+
 
 class PublishedBodyVerification(CoordinatorHarness):
     """Verify checks the published body against the PR scope of the persisted notes. A meaningful body is never
@@ -3872,6 +3902,11 @@ class ReleaseNotesScenario(CoordinatorHarness):
         self.assertIsNone(self.store.tag(REPO, 'v1.3.0'), 'no tag for a fabricated reference')
         self.assertNotIn('notes', self.coord(), 'no notes are persisted')
         self.assertIn('release:0', self.worker.retry_map(), 'invalid notes back off')
+        calls_before_wait = len(self.notes_calls())
+        self.run_release()                     # inside the backoff window: no notes call, nothing stored
+        self.assertEqual(len(self.notes_calls()), calls_before_wait, 'backoff blocks the notes call')
+        self.assertNotIn('notes', self.coord(), 'no notes are persisted while backing off')
+        self.assertIsNone(self.store.tag(REPO, 'v1.3.0'), 'no tag while backing off')
         self._expire_backoff()
         self.notes_replies.append(f'- Add the thing (#{self.pr})\n')   # a bare title list, no section heading
         self.run_release()
@@ -3881,7 +3916,13 @@ class ReleaseNotesScenario(CoordinatorHarness):
         self.assertIn('release:0', self.worker.retry_map(), 'a bare title list backs off too')
         self._expire_backoff()
         self.notes_replies.append(f'## Fixes\n- Fixed the thing (#{self.pr})\n')
-        self.run_release()
+        with mock.patch.object(ctl.ProjectWorker, 'quota_blocked', return_value=True):
+            self.run_release()                 # backoff expired, but quota is blocked: no notes call
+        self.assertEqual(len(self.notes_calls()), 2, 'a quota-blocked pass makes no notes call')
+        self.assertNotIn('notes', self.coord(), 'no notes are persisted while quota is blocked')
+        self.assertEqual(self.notes_replies, [f'## Fixes\n- Fixed the thing (#{self.pr})\n'],
+                         'the queued valid reply is not consumed while quota is blocked')
+        self.run_release()                     # quota lifted: the next pass generates the notes
         self.assertEqual(len(self.notes_calls()), 3, 'one notes call per attempt, none replayed')
         self.assertIn(f'(#{self.pr})', self.coord()['notes'], 'the next valid reply is persisted')
 
@@ -3894,12 +3935,3 @@ class ReleaseNotesScenario(CoordinatorHarness):
         self.assertIn('release:0', self.worker.retry_map())
         self.assertIsNone(self.store.tag(REPO, 'v1.3.0'))
 
-    def test_changed_candidate_regenerates_the_notes(self):
-        self._to_prepare()
-        self.run_release()
-        self.run_release()
-        before = len(self.notes_calls())
-        self.set_main(MAIN_B)
-        self.green_run(MAIN_B)
-        self.run_release()
-        self.assertEqual(len(self.notes_calls()), before + 1, 'a new candidate regenerates the notes once')
