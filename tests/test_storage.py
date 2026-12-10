@@ -196,7 +196,9 @@ class CheckpointTests(unittest.TestCase):
             legacy_review_resume=False,
             review_evidence={"sha": "a" * 40, "tree": "t" * 40, "session": "ses_1", "root": "r", "outcome": "approve"},
             review_negative_tree="t" * 40, review_negative_session="ses_2",
-            review_negative_body="h1", review_negative_seen_body="h2")
+            review_negative_body="h1", review_negative_seen_body="h2",
+            ci_wait_sha="a" * 40, ci_wait_since=4.0, ci_assess_after=5.0, ci_assessing=True,
+            ci_wait_findings="2026-12-10T00:00:00Z legacy: legitimate")
         with store.write() as tx:
             tx.save_checkpoint("demo", checkpoint)
         loaded = store.load_checkpoint("demo")
@@ -246,6 +248,19 @@ class CheckpointTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             with store.write() as tx:
                 tx.save_checkpoint("demo", {"phase": "ci", "kind": "issue"}, expected_revision=0)
+
+    def test_latest_finished_checkpoint_is_the_newest_row_of_the_subject_only(self):
+        store = seeded_store(self)
+        with store.write() as tx:
+            tx.save_checkpoint("demo", issue_checkpoint(pr_number=21, ci_wait_sha="a" * 40))
+            tx.finish_task("demo", "ci-wait-blocked")
+        self.assertEqual(store.load_latest_finished_checkpoint("demo", "issue", 7)["outcome"], "ci-wait-blocked")
+        with store.write() as tx:
+            tx.save_checkpoint("demo", issue_checkpoint(pr_number=21))
+            tx.finish_task("demo", "merged")
+        # A later finish with another outcome must hide the older blocked row (no stale seed).
+        self.assertEqual(store.load_latest_finished_checkpoint("demo", "issue", 7)["outcome"], "merged")
+        self.assertEqual(store.load_latest_finished_checkpoint("demo", "issue", 99), {})
 
     def test_finish_task_frees_the_owned_slot(self):
         store = seeded_store(self)

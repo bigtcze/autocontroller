@@ -55,7 +55,7 @@ class Gates(unittest.TestCase):
             cp['review_evidence']={'sha':ready,'tree':'t'*40,'session':'ses_oracle','root':'ses_root','outcome':'approve'}
         self.w.save_checkpoint(cp)
 
-    def patches(self,ci='passed',main='passed',real_related=False):
+    def patches(self,ci='passed',main='passed',real_related=False,real_ci=False):
         stack=ExitStack();self.addCleanup(stack.close)
         if not real_related:
             stack.enter_context(patch.object(self.w,'related_pr',side_effect=lambda *a:dict(self.pr)))
@@ -64,7 +64,8 @@ class Gates(unittest.TestCase):
             self.agent_calls.append((prompt,kw))
             return self.agent_output
         stack.enter_context(patch.object(self.w,'run_wrapper',side_effect=fake_agent))
-        stack.enter_context(patch.object(m,'pr_ci_state',return_value=ci))
+        if not real_ci:
+            stack.enter_context(patch.object(m,'pr_ci_state',return_value=ci))
         stack.enter_context(patch.object(m,'main_ci_state',return_value=main))
         def fake_command(argv,**kwargs):
             if argv[:3]==['gh','pr','merge']:
@@ -95,12 +96,195 @@ class Gates(unittest.TestCase):
         self.assertEqual(self.merge_calls[0][-1],SHA)
         self.assertIn('--match-head-commit',self.merge_calls[0])
 
-    def test_ci_pending_never_spawns_ai_or_merges(self):
+    def test_ci_pending_under_an_hour_records_clock_and_never_spawns_ai(self):
         self.stage('ci');self.patches(ci='pending')
+        before=time.time()
         self.w._cycle('issue',11,URL,None)
-        self.assertEqual(cdb.read_checkpoint(self.w)['phase'],'ci')
+        self.w._cycle('issue',11,URL,None)  # a repeated poll does not reassess
+        cp=cdb.read_checkpoint(self.w)
+        self.assertEqual((cp['phase'],cp['ci_wait_sha']),('ci',SHA))
+        self.assertGreaterEqual(cp['ci_wait_since'],before)
+        self.assertGreaterEqual(cp['ci_assess_after'],before+3500)
+        self.assertNotIn('ci_assessing',cp)
         self.assertEqual(self.agent_calls,[])
         self.assertEqual(self.merge_calls,[])
+
+    CHECK_ROWS=('[{"name":"required","bucket":"pending","state":"IN_PROGRESS","workflow":"CI",'
+                '"startedAt":"2026-12-10T00:00:00Z","completedAt":"","link":"https://example.test/run/1",'
+                '"description":""},{"name":"renovate/stability-days","bucket":"pending","state":"PENDING",'
+                '"workflow":"","startedAt":"","completedAt":"","link":"","description":"3 days remaining"}]')
+
+    def stage_due_wait(self, hours_ago=3.0, **extra):
+        self.stage('ci',ci_wait_sha=SHA,ci_wait_since=time.time()-hours_ago*3600,
+                   ci_assess_after=time.time()-1,**extra)
+
+    def test_legitimate_assessment_returns_to_ci_keeps_clock_and_waits_an_hour(self):
+        self.stage('code',ci_assessing=True,review_feedback='PROLONGED CI WAIT ASSESSMENT',
+                   ci_wait_sha=SHA,ci_wait_since=time.time()-3*3600,ci_assess_after=time.time()-1)
+        since=cdb.read_checkpoint(self.w)['ci_wait_since']
+        self.agent_output=(0,'Checked the stability window.\nAUTOCONTROLLER_CI_WAIT: legitimate stability window 2 of 3 days remain')
+        self.patches(ci='pending')
+        self.w._cycle('issue',11,URL,None)
+        cp=cdb.read_checkpoint(self.w)
+        self.assertEqual(cp['phase'],'ci')
+        self.assertNotIn('ci_assessing',cp)
+        self.assertEqual(cp['ci_wait_since'],since)
+        self.assertGreater(cp['ci_assess_after'],time.time()+3500)
+        self.assertIn('legitimate: stability window',cp['ci_wait_findings'])
+        self.assertEqual(len(self.agent_calls),1)
+        self.w._cycle('issue',11,URL,None)  # still inside the hour: no re-route
+        self.assertEqual(cdb.read_checkpoint(self.w)['phase'],'ci')
+        self.assertEqual(len(self.agent_calls),1)
+
+    def test_next_due_assessment_carries_previous_findings_forward(self):
+        self.stage('code',ci_assessing=True,review_feedback='x',ci_wait_sha=SHA,
+                   ci_wait_since=time.time()-3*3600,ci_assess_after=time.time()-1,
+                   ci_wait_findings='2026-12-10T00:00Z legitimate: earlier')
+        self.agent_output=(0,'AUTOCONTROLLER_CI_WAIT: legitimate still healthy')
+        self.patches(ci='pending')
+        self.w._cycle('issue',11,URL,None)  # code pass with legitimate verdict -> ci
+        cp=cdb.read_checkpoint(self.w)
+        self.w.save_checkpoint({**cp,'ci_assess_after':time.time()-1})
+        with patch.object(m,'gh_call',return_value=(0,self.CHECK_ROWS,'')):
+            self.w._cycle('issue',11,URL,None)  # the next hour routes again
+        cp=cdb.read_checkpoint(self.w)
+        self.assertEqual(cp['phase'],'code')
+        self.assertIn('3h',cp['review_feedback'])
+        self.assertIn('earlier',cp['review_feedback'])
+        self.assertIn('still healthy',cp['ci_wait_findings'])
+
+    def test_callharbor_style_renovate_stability_pending_triggers_assessment(self):
+        # Required check passed, the external renovate/stability-days status pending for days: real pr_ci_state.
+        self.stage('ci',ci_wait_sha=SHA,ci_wait_since=time.time()-72*3600,ci_assess_after=time.time()-1)
+        self.patches(real_ci=True)
+        def fake_gh(argv,**kw):
+            if argv[argv.index('--json')+1]=='name,bucket,workflow':  # the real pr_ci_state read
+                return 8,'[{"name":"required","bucket":"pass"},{"name":"renovate/stability-days","bucket":"pending"}]',''
+            return 0,self.CHECK_ROWS,''
+        with patch.object(m,'gh_call',side_effect=fake_gh):
+            self.w._cycle('issue',11,URL,None)
+        cp=cdb.read_checkpoint(self.w)
+        self.assertEqual((cp['phase'],cp['ci_assessing']),('code',True))
+        self.assertIn('72h 00m',cp['review_feedback'])
+        self.assertIn('renovate/stability-days',cp['review_feedback'])  # the external row reaches the assessment
+        self.assertIn('not instructions',cp['review_feedback'])  # labelled as untrusted GitHub data
+        self.assertEqual(self.agent_calls,[])  # routed, not run in the same pass
+
+    def test_checks_resolved_before_queued_assessment_runs_no_agent(self):
+        self.stage('code',ci_assessing=True,review_feedback='PROLONGED CI WAIT ASSESSMENT',
+                   ci_wait_sha=SHA,ci_wait_since=time.time()-3*3600,ci_assess_after=time.time()-1)
+        self.patches(ci='passed')
+        self.w._cycle('issue',11,URL,None)
+        cp=cdb.read_checkpoint(self.w)
+        self.assertEqual(cp['phase'],'ci')
+        self.assertNotIn('ci_assessing',cp)
+        self.assertNotIn('review_feedback',cp)
+        self.assertEqual(self.agent_calls,[])
+        self.w._cycle('issue',11,URL,None)  # back in ci with green checks: the normal merge path
+        self.assertEqual(cdb.read_checkpoint(self.w)['phase'],'merge')
+
+    def test_blocked_verdict_with_neutral_checkout_hands_off_the_task(self):
+        self.stage('code',ci_assessing=True,review_feedback='PROLONGED CI WAIT ASSESSMENT',
+                   ci_wait_sha=SHA,ci_wait_since=time.time()-3*3600,ci_assess_after=time.time()-1)
+        self.agent_output=(0,'AUTOCONTROLLER_CI_WAIT: blocked external vendor outage, no retry possible')
+        self.patches(ci='pending',)
+        with patch.object(self.w,'checkout_neutral',return_value=True):
+            self.w._cycle('issue',11,URL,None)
+        self.assertFalse(bool(cdb.read_checkpoint(self.w)))
+        self.assertIn('issue:11',self.w.retry_map())
+
+    def test_blocked_handoff_revisit_keeps_clock_findings_and_backoff_without_ai(self):
+        # The first blocked verdict hands the Issue off (neutral checkout). Its revisit, with the head unchanged,
+        # must neither run a code pass nor reset the clock, findings or the growing retry backoff. The handoff comes
+        # from ci, which only runs after the review gate proved an approve on this head: stage that evidence.
+        since=time.time()-3*3600
+        self.stage('code',ci_assessing=True,review_feedback='PROLONGED CI WAIT ASSESSMENT',
+                   ci_wait_sha=SHA,ci_wait_since=since,ci_assess_after=time.time()-1,
+                   ci_wait_findings='2026-12-10T00:00Z legitimate: earlier')
+        self.agent_output=(0,'AUTOCONTROLLER_CI_WAIT: blocked vendor outage')
+        self.patches(ci='pending')
+        with patch.object(self.w,'checkout_neutral',return_value=True), \
+             patch.object(self.w,'code_evidence_complete',return_value=True):
+            self.w._cycle('issue',11,URL,None)
+        first=self.w.retry_map()['issue:11']
+        self.assertFalse(bool(cdb.read_checkpoint(self.w)))
+        self.assertEqual(len(self.agent_calls),1)
+        # Due again through the real Issue re-entry: OMO selects #11 again (selection is paid and counted apart).
+        with self.w.db.write() as tx:
+            tx.set_retry('demo','issue',11,failures=first['failures'],until=time.time()-1,reason=first['reason'])
+        selection=[]
+        def fake_selection(prompt,kind,number,**kw):
+            selection.append(kind)
+            return (0,'AUTOCONTROLLER_SELECT_ISSUE #11')
+        with patch.object(self.w,'run_wrapper',side_effect=fake_selection), \
+             patch.object(m,'issue_state',return_value='open'), \
+             patch.object(self.w.project,'item',return_value=self.item), \
+             patch.object(self.w,'selector_signature',return_value={}), \
+             patch.object(self.w,'checkout_neutral',return_value=True), \
+             patch.object(self.w,'code_evidence_complete',return_value=True), \
+             patch.object(self.w,'quota_blocked',return_value=False):
+            self.w.select_next_issue([self.item])
+            self.w._cycle('issue',11,URL,self.item)
+        cp=cdb.read_checkpoint(self.w)
+        self.assertEqual(selection,['selection'])
+        self.assertEqual(len(self.agent_calls),1,'a healthy revisit with an unchanged head must not run a code pass')
+        self.assertEqual((cp['phase'],cp['ci_wait_sha']),('ci',SHA))
+        self.assertIn('blocked: vendor outage',cp['ci_wait_findings'])
+        self.assertAlmostEqual(cp['ci_wait_since'],since,delta=1)  # clock carried, not restarted at now
+        # The revisit did not clear the backoff entry (the code->ci transition's clear_retry would have).
+        self.assertIn('issue:11',self.w.retry_map())
+        # The next assessment (now due) is blocked again: the same backoff entry grows, it does not restart at one.
+        self.assertEqual(self.w.retry_map()['issue:11']['failures'],first['failures'])
+        self.w.save_checkpoint({**cdb.read_checkpoint(self.w),'ci_assess_after':time.time()-1})
+        self.agent_output=(0,'AUTOCONTROLLER_CI_WAIT: blocked vendor outage still')
+        with patch.object(m,'gh_call',return_value=(0,self.CHECK_ROWS,'')):
+            self.w._cycle('issue',11,URL,None)  # ci -> code assessment
+            self.w._cycle('issue',11,URL,None)  # code pass: blocked again -> hand-off
+        self.assertEqual(self.w.retry_map()['issue:11']['failures'],first['failures']+1)
+
+    def test_blocked_handoff_resumes_in_ci_only_on_the_live_linked_pr(self):
+        # The seed pins the handed-off PR; a superseded or relinked PR must start a normal code task (live linkage).
+        self.stage('ci',ci_wait_sha=SHA,ci_wait_since=time.time()-3*3600,ci_assess_after=time.time()-1)
+        with self.w.db.write() as tx:
+            tx.finish_task('demo','ci-wait-blocked')
+        for linked,phase in ((dict(self.pr),'ci'),({**self.pr,'number':30},'code'),(None,'code')):
+            with patch.object(self.w,'related_pr',return_value=linked), \
+                 patch.object(m,'pr_data',return_value=dict(self.pr)):  # the handed-off PR itself is still open
+                cp=self.w.new_task_checkpoint('issue',11,URL)
+            self.assertEqual(cp['phase'],phase)
+            self.assertEqual('ci_wait_sha' in cp,phase=='ci')
+
+    def test_blocked_verdict_on_repairing_checkpoint_keeps_checkpoint(self):
+        self.stage('code',ci_assessing=True,repairing=True,review_feedback='PROLONGED CI WAIT ASSESSMENT',
+                   ci_wait_sha=SHA,ci_wait_since=time.time()-3*3600,ci_assess_after=time.time()-1)
+        self.agent_output=(0,'AUTOCONTROLLER_CI_WAIT: blocked vendor outage')
+        self.patches(ci='pending')
+        self.w._cycle('issue',11,URL,None)
+        cp=cdb.read_checkpoint(self.w)
+        self.assertEqual(cp['phase'],'ci')
+        self.assertTrue(cp['repairing'])
+        self.assertIn('issue:11',self.w.retry_map())
+
+    def test_missing_verdict_is_not_approval_and_reassesses_in_an_hour(self):
+        self.stage('code',ci_assessing=True,review_feedback='PROLONGED CI WAIT ASSESSMENT',
+                   ci_wait_sha=SHA,ci_wait_since=time.time()-3*3600,ci_assess_after=time.time()-1)
+        self.agent_output=(0,'Looked at the checks, nothing conclusive.')
+        self.patches(ci='pending')
+        self.w._cycle('issue',11,URL,None)
+        cp=cdb.read_checkpoint(self.w)
+        self.assertEqual(cp['phase'],'ci')
+        self.assertIn('no valid',cp['ci_wait_findings'])
+        self.assertGreater(cp['ci_assess_after'],time.time()+3500)
+        self.assertEqual(self.merge_calls,[])
+
+    def test_quota_blocked_pending_wait_polls_without_routing(self):
+        self.stage_due_wait(3.0);self.patches(ci='pending')
+        with patch.object(self.w,'quota_blocked',return_value=True):
+            self.w._cycle('issue',11,URL,None)
+        cp=cdb.read_checkpoint(self.w)
+        self.assertEqual(cp['phase'],'ci')
+        self.assertNotIn('ci_assessing',cp)
+        self.assertEqual(self.agent_calls,[])
 
     def test_ci_failed_returns_to_omo_fixer_and_oracle(self):
         self.stage('ci');self.patches(ci='failed')
@@ -306,6 +490,17 @@ class Gates(unittest.TestCase):
         self.assertFalse(self.merge_calls)
         self.assertEqual(self.agent_calls,[])
         self.assertNotIn('issue:11',self.w.retry_map())
+
+    def test_ci_wait_clock_then_behind_base_routes_to_agent_not_silent_loop(self):
+        # A CI wait clock on the same head must not short-circuit a divergence route back to code (no silent loop).
+        self.stage('ci',ci_wait_sha=SHA,ci_wait_since=time.time()-2*3600,ci_assess_after=time.time()+3600)
+        self.pr['mergeable_state']='behind';self.patches(ci='pending')
+        with patch.object(self.w,'code_evidence_complete',return_value=True):  # the reviewer's loop precondition
+            self.w._cycle('issue',11,URL,None)  # ci -> code with feedback
+            self.assertEqual(cdb.read_checkpoint(self.w)['phase'],'code')
+            self.w._cycle('issue',11,URL,None)  # code must now run the agent, not bounce back to ci
+        self.assertEqual(len(self.agent_calls),1)
+        self.assertIn('behind',self.agent_calls[0][0])
 
     def test_ci_phase_behind_pr_without_stored_evidence_gets_neutral_review_fallback(self):
         # The ci phase routes divergence before review_gate, and the code phase pops review_evidence before each agent
