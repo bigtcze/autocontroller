@@ -407,37 +407,65 @@ class ReleasePolicyTests(unittest.TestCase):
             rp.verified_high_severity(['ghsa-abcd-1234-wxyz'],broken)
 
     # ---- release notes ----------------------------------------------------
-    def test_release_notes_split_changes_and_dependencies_with_compare_link(self):
-        prs=[pr(1,'example-owner'),pr(2)]
-        prs[0]['title']='Add the thing'; prs[0]['number']=1
-        prs[1]['title']='Bump pkg'; prs[1]['number']=2
-        text=rp.release_notes('v2.0.0','v1.2.4',prs,REPO)
-        self.assertIn('## Changes\n- Add the thing (#1)',text)
-        self.assertIn('## Dependencies\n- Bump pkg (#2)',text)
-        self.assertIn(f'https://github.com/{REPO}/compare/v1.2.4...v2.0.0',text)
+    def test_validator_requires_title_compare_link_allowed_sections_and_full_pr_coverage(self):
+        scope=[{'number':1,'title':'Add the thing','body':''},{'number':2,'title':'Bump pkg','body':''}]
+        link=f'Full changelog: https://github.com/{REPO}/compare/v1.2.4...v2.0.0'
+        good=f'# v2.0.0\n\n## Highlights\n- Added the thing (#1)\n\n## Dependencies\n- Bumped pkg (#2)\n\n{link}\n'
+        self.assertEqual(rp.release_notes_errors(good,'v2.0.0','v1.2.4',scope,REPO),[])
+        bad={'wrong title':good.replace('# v2.0.0','# v2.0.1',1),
+             'bad heading':good.replace('## Highlights','## Overview'),
+             'level one':good.replace('## Dependencies','# Dependencies'),
+             'fabricated PR':good.replace('(#2)','(#9)'),
+             'bare title list':good.replace('## Highlights\n- Added the thing (#1)','- Add the thing (#1)'),
+             'indented level one':good.replace('## Dependencies','  # Dependencies'),
+             'setext heading':good.replace('## Dependencies\n','Dependencies\n------------\n'),
+             'indented section name':good.replace('## Highlights','   ## Overview'),
+             'uncovered PR':good.replace('\n- Bumped pkg (#2)',''),
+             'compare link wrong':good.replace('v1.2.4...v2.0.0','v1.2.3...v2.0.0')}
+        for name,text in bad.items():
+            with self.subTest(name):
+                self.assertTrue(rp.release_notes_errors(text,'v2.0.0','v1.2.4',scope,REPO))
 
-    def test_release_notes_sanitise_untrusted_titles(self):
-        p=pr(3,'example-owner'); p['number']=3
-        p['title']='# Heading\n@maintainer evil\x07 '+('x'*300)
-        text=rp.release_notes('v2.0.0',None,[p],REPO)
-        self.assertNotIn('\n# Heading',text)
-        self.assertNotIn('@maintainer',text)
-        self.assertIn('@\u200bmaintainer',text)
-        self.assertNotIn('\x07',text)
-        bullet=[x for x in text.splitlines() if x.startswith('- ')][0]
-        title=bullet[len('- '):-len(' (#3)')]
-        self.assertLessEqual(len(title.replace('\u200b','')),200)
-        self.assertNotIn(f'https://github.com/{REPO}/compare/',text)
+    def test_grouped_references_count_for_every_number_and_a_placeholder_is_never_valid(self):
+        scope=[{'number':n,'title':f't{n}','body':''} for n in (1,2,12)]
+        grouped='# v2.0.0\n\n## Fixes\n- Fixed the crash and the lock (#1, #2)\n- Added the parser (#12)\n'
+        self.assertEqual(rp.release_notes_errors(grouped,'v2.0.0',None,scope,REPO),[])
+        placeholder=rp.release_notes_errors('# v2.0.0\n\nRelease v2.0.0\n','v2.0.0',None,scope,REPO)
+        self.assertTrue(any('no release-note content' in e for e in placeholder))
 
-    def test_release_notes_refuse_non_semver_tags_and_bad_numbers(self):
-        with self.assertRaises(ValueError):
-            rp.release_notes('v2.0',None,[],REPO)
-        with self.assertRaises(ValueError):
-            rp.release_notes('v2.0.0',None,[{'number':'1','title':'x','user':None}],REPO)
+    def test_fabricated_pr_reference_and_unsupported_cve_are_refused(self):
+        scope=[{'number':1,'title':'Bump lib','body':'Fixes GHSA-aaaa-bbbb-cccc'}]
+        fabricated='# v2.0.0\n\n## Fixes\n- Fixed it (#1) and (#77)\n'
+        self.assertTrue(any('outside the release scope' in e for e in rp.release_notes_errors(fabricated,'v2.0.0',None,scope,REPO)))
+        cve='# v2.0.0\n\n## Security\n- Fixed CVE-2026-1234 (#1)\n'
+        self.assertTrue(any('advisories' in e for e in rp.release_notes_errors(cve,'v2.0.0',None,scope,REPO)))
+        ghsa='# v2.0.0\n\n## Security\n- Fixed GHSA-aaaa-bbbb-cccc (#1)\n'
+        self.assertEqual(rp.release_notes_errors(ghsa,'v2.0.0',None,scope,REPO),[])
 
-    def test_release_notes_contain_no_version_pin_or_extra_claims(self):
-        text=rp.release_notes('v2.0.0',None,[],REPO)
-        self.assertEqual(text.strip(),'# v2.0.0')
+    def test_compose_adds_title_and_link_and_normalises_untrusted_reply(self):
+        composed=rp.compose_notes('v2.0.0','v1.2.4',REPO,'```markdown\n## Fixes\n- Thing @maintainer (#1)\x07\u202e\n```')
+        self.assertEqual(composed.splitlines()[0],'# v2.0.0')
+        self.assertIn('## Fixes\n- Thing @\u200bmaintainer (#1)\n',composed)
+        self.assertNotIn('\x07',composed)
+        self.assertNotIn('\u202e',composed)
+        self.assertNotIn('```',composed)
+        self.assertTrue(composed.rstrip().endswith(f'Full changelog: https://github.com/{REPO}/compare/v1.2.4...v2.0.0'))
+        self.assertNotIn('/compare/',rp.compose_notes('v2.0.0',None,REPO,'## Fixes\n- x (#1)'))
+
+    def test_notes_prompt_is_bounded_and_keeps_titles_when_bodies_are_dropped(self):
+        big=[{'number':n,'title':f'title {n}','body':'x'*5000,'renovate':False} for n in range(1,60)]
+        prompt=rp.notes_prompt('SKILL TEXT','v2.0.0','v1.2.4',{'pull_requests':big,'closed_issues':[],
+                                                             'changed_files':[{'filename':'a','patch':'p'*9000}]})
+        self.assertLessEqual(len(prompt.encode('utf-8')),rp.NOTES_PROMPT_MAX_BYTES)
+        self.assertIn('SKILL TEXT',prompt)
+        self.assertIn('title 59',prompt)
+        self.assertNotIn('x'*5000,prompt)
+
+    def test_closing_keywords_and_changed_files_are_bounded(self):
+        self.assertEqual(rp.closing_issue_numbers('Fixes #4 and resolved #5; see #6, owner/repo#7'),{4,5})
+        rows=rp.changed_files([{'filename':'a.py','status':'modified','additions':1,'deletions':0,'patch':'p'*5000}])
+        self.assertLessEqual(len(rows[0]['patch']),rp.NOTES_PATCH_CHARS)
+        self.assertEqual(rp.changed_files(None),[])
 
     def test_tag_push_refuses_empty_or_placeholder_notes_with_no_api_write(self):
         for message in ['', '# v1.2.3', 'Release v1.2.3']:
@@ -458,9 +486,8 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertEqual(rp.notes_content('_Full changelog_: https://github.com/o/r/compare/v1.2.2...v1.2.3'),[])
         self.assertEqual(rp.notes_content('#123 fixed crash'),['#123 fixed crash'])
 
-    def test_pr_numbers_come_from_controller_bullets_and_match_with_word_boundaries(self):
-        notes = '# v1.3.0\n\n## Changes\n- Add the thing (#1)\n- Fix crash (#12)\n\nFull changelog: https://x'
-        self.assertEqual(rp.notes_pr_numbers(notes),{1,12})
+    def test_pr_references_match_with_word_boundaries_in_any_style(self):
+        self.assertEqual(rp.pr_references('- Fix crash (#1, #12)'),{1,12})
         self.assertEqual(rp.body_references_prs('see https://github.com/o/r/pull/12',{1,12}),{12})
         self.assertEqual(rp.body_references_prs('fixed in #12 and #1 also',{1,12}),{1,12})
         self.assertEqual(rp.body_references_prs('issue #123 only',{1,12}),set())
@@ -468,7 +495,7 @@ class ReleasePolicyTests(unittest.TestCase):
     def test_real_notes_have_meaningful_content_in_any_bullet_style(self):
         self.assertEqual(rp.notes_content('Release v1.2.3\n\n- Add the thing (#1)\n'),['- Add the thing (#1)'])
         self.assertEqual(rp.notes_content('Shipped the fix\r\n'),['Shipped the fix'])
-        self.assertTrue(rp.notes_content(rp.release_notes('v2.0.0','v1.2.4',[{'number':1,'title':'x','user':None}],REPO)))
+        self.assertTrue(rp.notes_content(rp.compose_notes('v2.0.0','v1.2.4',REPO,'## Fixes\n- x (#1)')))
 
 
 if __name__=='__main__':unittest.main()

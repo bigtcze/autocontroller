@@ -9,16 +9,21 @@ This file is the release contract. The implemented flow is described in
 - Versions are stable SemVer tags `vMAJOR.MINOR.PATCH`, chosen by the
   controller. No pre-release tags or releases are published, and no pre-release
   tag triggers publication.
-- Release notes must have meaningful content (`release_policy.notes_content`): a
-  heading, a bare version title or a compare link alone is a placeholder. The
-  coordinator waits in prepare when no merged PR gives factual notes. Verify
+- Release notes are AI-authored from the bundled `skills/github-release/SKILL.md`
+  and bounded, untrusted evidence (merged PRs, closed Issues, source diff,
+  verified advisories). The controller validates them before any tag push
+  (`release_policy.release_notes_errors`): the `# tag` title, the exact compare
+  link, only the allowed sections, meaningful content, a reference to every
+  release PR and no other PR, and no advisory that no release PR mentions.
+  Invalid or failed output waits under `release:0` backoff. The coordinator
+  waits in prepare when no merged PR gives factual notes. Verify
   completes only when the published body references every PR of the notes
   (`#N` or `/pull/N`). An empty or placeholder body is replaced once with the
   notes; a meaningful body missing PR references gets the missing note lines
   appended once. A meaningful body is never overwritten, and a persistent
   mismatch after that one repair waits with a warning.
 - Release notes come from the annotated tag message that the controller writes
-  from the merged scope. No per-version file is kept in the repository, and no
+  from the validated AI notes for the candidate. No per-version file is kept in the repository, and no
   release file is read from the repository.
 - Tags are created only by the controller or the owner, at a commit on `main`
   whose `required` push CI is green. The controller never moves an existing tag.

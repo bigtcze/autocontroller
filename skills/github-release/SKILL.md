@@ -1,7 +1,7 @@
 ---
 name: github-release
-description: Reference for how AutoController prepares GitHub release notes and what it never does during a release. Never publish without the external controller gate.
-compatibility: Requires git and GitHub CLI (gh)
+description: Guidance for writing consistent AutoController GitHub release notes from merged changes, following SemVer and Keep a Changelog conventions, and for what a release never does. Never publish without the external controller gate.
+compatibility: Tool-less; the controller supplies all evidence, so no git or gh is needed
 ---
 
 # GitHub release preparation
@@ -11,17 +11,18 @@ Source: https://github.com/github/awesome-copilot/tree/main/skills/github-releas
 
 ## Scope and authority
 
-This skill prepares a release candidate **in the existing checkout**. It does NOT own scheduling, approval, merging, tags or publishing. AutoController owns those operations outside all repositories. Never ask for human input during preparation, and never impersonate approval. A feature release requires only the controller's explicit owner acceptance gate before publication. Maintenance patches do not require human acceptance.
+This skill guides the release notes for one release candidate. It does NOT own scheduling, approval, merging, tags or publishing. AutoController owns those operations outside all repositories. Never ask for human input during preparation, and never impersonate approval. A feature release requires only the controller's explicit owner acceptance gate before publication. Maintenance patches do not require human acceptance.
 
-Follow the project's AGENTS.md and release/engineering contracts first. Do not modify, weaken, or replace them with this generic skill. Use existing native versioning and release automation; do not introduce a new release pipeline or controller files into the repository.
+Follow the project's AGENTS.md and release/engineering contracts first. Do not modify, weaken, or replace them with this generic skill. Do not introduce a new release pipeline or release files into the repository.
 
 ## Release preparation
 
-1. Verify authenticated `gh`, clean checkout, stable SemVer release tag and the most recent published release. Compare the **actual changes** since the previous release, including merged PR titles, bodies and the source diff; never infer behavior from commit titles alone.
-2. Use the version the release coordinator assigns: a feature release uses its authorized major or minor version, and a technical release is a PATCH increment. Never silently promote a technical release to a feature release.
-3. Do not write a per-version release file. The controller builds the release notes deterministically from the merged PR titles (Changes and Dependencies sections, plus a compare link) and stores them in the annotated tag message. Do not replace them with generated or hand-written notes unless the controller asks for it.
+1. The controller gathers the evidence: the merged pull requests since the previous release (titles, bodies, and whether each is a verified Renovate PR), the Issues those pull requests close, the source diff since the previous release, and any verified high or critical advisories. Compare the **actual changes**, including PR titles, bodies and the source diff; never infer behavior from commit titles alone.
+2. The version is assigned by the release coordinator: a feature release uses its authorized major or minor version, and a technical release is a PATCH increment. Never silently promote a technical release to a feature release.
+3. Write the notes as Markdown sections only. The controller adds the `# vX.Y.Z` title and the full compare link, stores the notes, shows them in the coordinator Issue, and uses them as the annotated tag message. Keep sections consistent: `## Highlights` when there are actual user-visible changes, `## Fixes`, `## Security`, `## Dependencies` and `## Upgrade notes` when applicable. Omit empty sections. Describe the actual changes in professional, concise English. Explain user-facing impacts, not internal commit-message jargon. Group related changes instead of copying PR titles mechanically, and avoid inflated marketing language. Give PR references as `(#N)`, note meaningful breaking changes or upgrade/migration impacts, and never invent them.
 4. For a dependency-only technical patch, describe meaningful dependency/security fixes and update impact; never claim product features, vulnerability remediation, platform tests, or image artifacts without evidence. Where upgrade impacts are unknown, say so rather than inventing them.
-5. Release preparation does not open a release PR. The controller qualifies the candidate commit, obtains the owner's approval for a feature release, and pushes the tag. If a requirement cannot be verified, report the blocker rather than declare success.
+5. Never claim a feature, a fix, a CVE, a validation result or a compatibility guarantee that the evidence does not support. Every pull request in the release scope must be referenced. Do not reference pull requests outside the scope.
+6. Release preparation does not open a release PR. The controller qualifies the candidate commit, obtains the owner's approval for a feature release, and pushes the tag. If a requirement cannot be verified, report the blocker rather than declare success.
 
 ## Prohibited actions
 

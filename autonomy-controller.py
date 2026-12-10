@@ -2587,6 +2587,10 @@ class ProjectWorker:
         # The publish refusal resets without a candidate and keeps it, so the next pass does not re-read.
         if candidate is not None and not keep_refusal:
             coord.pop("attribution_refused", None)
+        # Notes are authored for one candidate: a different candidate regenerates them. The notes text does not name the
+        # SHA, so validation alone cannot catch this.
+        if candidate is not None and candidate != coord.get("candidate"):
+            coord.pop("notes", None)
         if candidate is not None:
             coord["candidate"] = candidate
 
@@ -2734,20 +2738,89 @@ class ProjectWorker:
             coord["tag"] = None
             self.save_release_state(state)
             return
-        notes = releases.release_notes(tag, base_tag, prs, self.repo)
-        if not releases.notes_content(notes):
-            # Defensive only: a non-empty PR scope always yields at least one `- title (#N)` bullet.
-            self.notice(f"release-notes:{coord['number']}",
-                        f"{coord['type']} coordinator #{coord['number']} waits: no merged PR is attributed to "
-                        f"{tag} for the release notes", warning=False, period=7 * 24 * 3600)
-            self.save_release_state(state)
-            return
+        notes = coord.get("notes")
+        if releases.release_notes_errors(notes, tag, base_tag, prs, self.repo):
+            notes = self.generate_release_notes(state, tag, base_tag, prs, ai_allowed)
+            if notes is None:
+                return
         coord["notes"] = notes
+        self.save_release_state(state)
         gh_json("api", "--method", "PATCH", f"repos/{self.repo}/issues/{coord['number']}",
                 "-f", f"title=Release coordination: {coord['type']} release",
                 "-f", f"body={self.coordinator_body(coord, notes)}")
         coord["phase"] = "qualify"
         self.save_release_state(state)
+
+    def generate_release_notes(self, state: dict, tag: str, base_tag: str | None, prs: list[dict],
+                               ai_allowed: bool) -> str | None:
+        """AI-authored notes from the bundled skill and untrusted evidence. None (and a wait) when not generated.
+
+        One isolated tool-less call through `ai_text`, like the decision. Failures and invalid output back off under
+        `release:0`; nothing is persisted, so no placeholder or title list is ever published.
+        """
+        backoff = float(self.retry_map().get("release:0", {}).get("until", 0))
+        if not ai_allowed or self.quota_blocked() or backoff > time.time():
+            self.save_release_state(state)
+            return None
+        try:
+            skill = (Path(__file__).resolve().parent / "skills" / "github-release" / "SKILL.md").read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            self.retry("release:0", f"release notes skill unreadable: {exc}")
+            self.save_release_state(state)
+            return None
+        try:
+            evidence = self.release_notes_evidence(state, prs, base_tag, tag)
+            prompt = releases.notes_prompt(skill, tag, base_tag, evidence)
+        except GitHubRateLimited:
+            raise
+        except (ControllerError, ValueError) as exc:
+            self.retry("release:0", f"release notes evidence failed: {exc}")
+            self.save_release_state(state)
+            return None
+        try:
+            reply = self.ai_text(prompt, "release notes")
+        except GitHubRateLimited:
+            raise
+        except ControllerError as exc:
+            self.retry("release:0", f"release notes call failed: {exc}")
+            self.save_release_state(state)
+            return None
+        notes = releases.compose_notes(tag, base_tag, self.repo, reply)
+        errors = releases.release_notes_errors(notes, tag, base_tag, prs, self.repo)
+        if errors:
+            self.retry("release:0", "release notes invalid: " + "; ".join(errors))
+            self.save_release_state(state)
+            return None
+        return notes
+
+    def release_notes_evidence(self, state: dict, prs: list[dict], base_tag: str | None, tag: str) -> dict:
+        """Bounded, untrusted evidence for the notes: scope PRs, the Issues they close, the source diff, advisories."""
+        pull_requests = [{"number": p["number"], "title": p.get("title"), "body": p.get("body"),
+                          "renovate": releases.renovate_pr(p, self.repo)} for p in prs]
+        closing = sorted({n for p in prs for n in releases.closing_issue_numbers(p.get("body"))})[:40]
+        closed_issues = []
+        for number in closing:
+            if len(closed_issues) >= 20:
+                break
+            item = self.project.item(number)
+            if item is None:
+                continue
+            try:
+                issue = gh_json("api", f"repos/{self.repo}/issues/{number}")
+            except GitHubRateLimited:
+                raise
+            except ControllerError:
+                continue
+            if isinstance(issue, dict) and not issue.get("pull_request"):
+                closed_issues.append({"number": number, "title": issue.get("title"), "body": issue.get("body")})
+        changed = []
+        if base_tag:
+            data = gh_json("api", f"repos/{self.repo}/compare/{base_tag}...{state['coordinator']['candidate']}")
+            changed = releases.changed_files(data.get("files") if isinstance(data, dict) else None)
+        facts = (state.get("decision") or {}).get("facts", {})
+        advisories = facts.get("security") if isinstance(facts.get("security"), list) else []
+        return {"pull_requests": pull_requests, "closed_issues": closed_issues, "changed_files": changed,
+                "verified_advisories": [a for a in advisories if isinstance(a, dict)]}
 
     def blocker_label(self) -> str:
         """The configured `release.blocker_label`; the canonical `release-blocker` when unset."""
@@ -2914,8 +2987,9 @@ class ProjectWorker:
         if not self.publish_rechecks_pass(state, viewer, baseline, sha):
             return
         notes = coord.get("notes")
-        if not releases.notes_content(notes):
-            # Legacy or corrupt state with no meaningful notes: regenerate them in prepare; no tag is pushed.
+        scope = self.release_prs_for_notes(baseline)
+        if releases.release_notes_errors(notes, tag, baseline["tag_name"] if baseline else None, scope, self.repo):
+            # Missing or stale notes (legacy state, or a scope that moved): regenerate in prepare; no tag is pushed.
             self.notice(f"release-notes:{coord['number']}",
                         f"{coord['type']} coordinator #{coord['number']} has no meaningful release notes; "
                         f"regenerating them before any tag", warning=False, period=7 * 24 * 3600)
@@ -3069,7 +3143,7 @@ class ProjectWorker:
         coord = state["coordinator"]
         body = published.get("body") or ""
         body_ok = bool(releases.notes_content(body))
-        expected = releases.notes_pr_numbers(coord.get("notes"))
+        expected = releases.pr_references(coord.get("notes"))
         if not releases.notes_content(coord.get("notes")):
             # Legacy notes cannot say what to repair. A meaningful body is accepted; otherwise wait for an owner.
             if body_ok:

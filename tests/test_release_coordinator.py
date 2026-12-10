@@ -63,7 +63,8 @@ class CoordinatorHarness(unittest.TestCase):
         self.checkout = tmp / 'checkout'
         self.checkout.mkdir()
         self.ai_calls: list[tuple[str, str]] = []
-        self.ai_replies: list = []        # scripted: str to return, or Exception to raise
+        self.ai_replies: list = []        # scripted decision and version replies: str to return, or Exception to raise
+        self.notes_replies: list = []     # scripted release-notes replies; an empty queue uses a valid default
         self.ai_patch = mock.patch.object(ctl.ProjectWorker, 'ai_text', autospec=True,
                                           side_effect=self._fake_ai)
         self.ai_patch.start()
@@ -92,6 +93,13 @@ class CoordinatorHarness(unittest.TestCase):
     # --- AI seam ------------------------------------------------------------
     def _fake_ai(self, worker, prompt, title):
         self.ai_calls.append((prompt, title))
+        if title == 'release notes':
+            if not self.notes_replies:
+                return eg.notes_reply(prompt)
+            reply = self.notes_replies.pop(0)
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
         if not self.ai_replies:
             raise AssertionError(f'unscripted ai_text call: {title}')
         reply = self.ai_replies.pop(0)
@@ -101,6 +109,10 @@ class CoordinatorHarness(unittest.TestCase):
 
     def ai_count(self) -> int:
         return len(self.ai_calls)
+
+    def notes_calls(self) -> list[str]:
+        """The prompts of the release-notes calls, in order."""
+        return [prompt for prompt, title in self.ai_calls if title == 'release notes']
 
     # --- world helpers -----------------------------------------------------------
     def set_main(self, sha: str):
@@ -152,6 +164,29 @@ class CoordinatorHarness(unittest.TestCase):
         """Owner approval in the same-account model (design §3): a comment by the viewer's numeric id."""
         return self.store.add_owner_comment(REPO, issue, f'APPROVE FEATURE RELEASE {tag} {sha}',
                                             user_id=VIEWER['id'], login=VIEWER['login'], **stamps)
+
+    def _technical_baseline(self, *, renovate_prs: int = 3, body: str = ''):
+        # 20 days since the baseline and enough Renovate PRs: maintenance is eligible on facts.
+        self.set_baseline(days_ago=20)
+        self.set_main(MAIN_A)
+        self.green_run(MAIN_A)
+        numbers = [self.merged_pr(title=RENOVATE_TITLE, renovate=True, body=body) for _ in range(renovate_prs)]
+        # Each Renovate PR is its own commit on main after the baseline, so every commit is attributable.
+        self.attribute_main(OLD, MAIN_A, numbers)
+
+
+    def _publish_patch(self, decision: str):
+        # Technical releases take the next patch from the baseline; the AI calls are the decision and the prepared patch's notes.
+        self.ai_replies.append(decision)
+        self.run_release()             # decision, then prepare the patch coordinator
+        self.run_release()             # qualify: technical types skip product qualification
+        self.run_release()             # publish: no approval step exists for a technical release
+
+    def _expire_backoff(self):
+        for key in cdb.read_retries(self.worker):
+            kind, _, number = key.partition(':')
+            with self.worker.db.write() as tx:
+                tx.clear_retry(self.worker.name, kind, int(number))
 
     def state(self) -> dict:
         """The release state as the controller reads it (coordinator and decision parts, empty when absent)."""
@@ -214,7 +249,7 @@ class FirstReleaseScenario(CoordinatorHarness):
         self.merged_pr(title='feat: thing', renovate=False)
         self.ai_replies.extend(['FEATURE', 'v1.3.0'])
         self.run_release()
-        self.assertEqual(self.ai_count(), 2)
+        self.assertEqual(self.ai_count(), 3, 'decision, version proposal and one notes call; then none while idle')
         coord = self.coord()
         self.assertEqual((coord['type'], coord['tag'], coord['phase']), ('FEATURE', 'v1.3.0', 'qualify'))
         # Qualification passes only with a successful vm run; this repo has none configured, so the
@@ -224,13 +259,15 @@ class FirstReleaseScenario(CoordinatorHarness):
         # Owner approval is required before publication. Idle polls make no AI call.
         self.run_release()
         self.run_release()
-        self.assertEqual(self.ai_count(), 2, 'idle polls must not call AI')
+        self.assertEqual(self.ai_count(), 3, 'idle polls must not call AI (the notes call was made once, in prepare)')
+        self.assertEqual(len(self.notes_calls()), 1, 'idle polls reuse the persisted notes for the unchanged candidate')
         self.assertEqual(self.coord()['phase'], 'approval')
         request_id = self.coord()['request']['id']
         # Restart: a fresh worker over the same state directory resumes without AI.
         self.worker = self._restart_worker()
         self.run_release()
-        self.assertEqual(self.ai_count(), 2, 'restart must not call AI')
+        self.assertEqual(self.ai_count(), 3, 'restart must not call AI again (decision, version, one notes call)')
+        self.assertEqual(len(self.notes_calls()), 1, 'a restart reuses the persisted notes, no second notes call')
         self.assertEqual(self.coord()['request']['id'], request_id, 'restart must not repost the request')
         # Owner approval lands and publish happens exactly once.
         self.approve(coord['number'], 'v1.3.0', MAIN_A)
@@ -417,7 +454,7 @@ class ResponseLossScenario(CoordinatorHarness):
         self.assertEqual(len(issues), 1, 'recovery must adopt the existing ticket, not create a second one')
         self.assertEqual(self.coord()['number'], created[0]['number'])
         self.assertEqual(self.coord()['phase'], 'qualify')
-        self.assertEqual(self.ai_count(), 2, 'exactly one decision and one version proposal in total')
+        self.assertEqual(self.ai_count(), 3, 'exactly one decision, one version proposal and one notes call in total')
 
 
 class NonceRecoveryScenario(CoordinatorHarness):
@@ -769,7 +806,7 @@ class NoPriorReleaseScenario(CoordinatorHarness):
         self.merged_pr(title='feat: first thing', renovate=False)
         self.ai_replies.extend(['FEATURE', 'v1.0.0'])
         self.run_release()
-        self.assertEqual(self.ai_count(), 2)
+        self.assertEqual(self.ai_count(), 3, "decision, version proposal and one notes call")
         self.assertIsNone(self.state().get('decision', {}).get('facts', {}).get('baseline'))
         self.assertEqual((self.coord()['type'], self.coord()['tag']), ('FEATURE', 'v1.0.0'))
         self.run_release()                       # qualify: no vm workflow configured here
@@ -777,7 +814,7 @@ class NoPriorReleaseScenario(CoordinatorHarness):
         self.run_release()                       # the request is posted for the exact candidate
         self.assertIsNotNone(self.coord()['request'])
         self.assertEqual(self.coord()['tag'], 'v1.0.0')
-        self.assertEqual(self.ai_count(), 2, 'idle waiting makes no AI call, including with no baseline')
+        self.assertEqual(self.ai_count(), 3, 'idle waiting makes no AI call, including with no baseline (one notes call)')
         self.approve(self.coord()['number'], 'v1.0.0', MAIN_A)
         self.run_release()                       # approval observed
         self.run_release()                       # publish: one annotated tag
@@ -801,7 +838,7 @@ class DecisionFactsScenario(CoordinatorHarness):
             self.merged_pr(title='feat: many', renovate=False)
         self.ai_replies.extend(['FEATURE', 'v1.3.0'])
         self.run_release()
-        self.assertEqual(self.ai_count(), 2, 'a backlog over the row cap is decided, not stuck forever')
+        self.assertEqual(self.ai_count(), 3, 'a backlog over the row cap is decided, not stuck forever (one notes call)')
         self.assertEqual(self.ai_calls[0][1], 'release decision')
         prompt = self.ai_calls[0][0]
         start = prompt.index('{')
@@ -847,17 +884,19 @@ class DecisionFactsScenario(CoordinatorHarness):
         self.attribute_main(OLD, MAIN_A, [pr])
         self.ai_replies.append('MAINTENANCE')
         self.run_release()                          # decision on the unverified advisory: MAINTENANCE stays
-        self.assertEqual(self.ai_count(), 1)
+        self.assertEqual(self.ai_count(), 1, 'the decision only: no coordinator, so no notes yet')
         self.store.set_advisory('CVE-2026-7777', 'critical')   # the advisory is rated later; main is the same
         self.ai_replies.append('HOTFIX')
         self.run_release()                          # the stored advisory ids are verified again: one new decision
-        self.assertEqual(self.ai_count(), 2, 'one new decision on the changed advisory verdict')
+        decisions = [t for _, t in self.ai_calls if t == 'release decision']
+        self.assertEqual(len(decisions), 2, 'one new decision on the changed advisory verdict')
         self.assertEqual(self.state()['decision']['outcome'], 'HOTFIX')
         self.assertEqual(self.coord().get('type'), 'HOTFIX', 'the HOTFIX path is taken without a main change')
         self.run_release()
         self.run_release()
         self.assertEqual(self.tag_commit('v1.2.5'), MAIN_A, 'the verified HOTFIX ships')
-        self.assertEqual(self.ai_count(), 2, 'no further decisions once the verdict is stable')
+        self.assertEqual(sum(1 for _, t in self.ai_calls if t == 'release decision'), 2,
+                         'no further decisions once the verdict is stable')
 
     def test_advisory_lookup_failure_makes_no_decision_and_no_ai_call(self):
         # M: a failed advisory lookup is "facts unavailable": no AI call, no persisted decision.
@@ -1258,23 +1297,6 @@ class IdleReleaseCacheScenario(CoordinatorHarness):
 class TechnicalReleaseScenario(CoordinatorHarness):
     """Scenario 7 (technical): MAINTENANCE and HOTFIX publish a patch without an approval request."""
 
-    def _technical_baseline(self, *, renovate_prs: int = 3, body: str = ''):
-        # 20 days since the baseline and enough Renovate PRs: maintenance is eligible on facts.
-        self.set_baseline(days_ago=20)
-        self.set_main(MAIN_A)
-        self.green_run(MAIN_A)
-        numbers = [self.merged_pr(title=RENOVATE_TITLE, renovate=True, body=body) for _ in range(renovate_prs)]
-        # Each Renovate PR is its own commit on main after the baseline, so every commit is attributable.
-        self.attribute_main(OLD, MAIN_A, numbers)
-
-
-    def _publish_patch(self, decision: str):
-        # Technical releases take the next patch from the baseline; the only AI call is the decision.
-        self.ai_replies.append(decision)
-        self.run_release()             # decision, then prepare the patch coordinator
-        self.run_release()             # qualify: technical types skip product qualification
-        self.run_release()             # publish: no approval step exists for a technical release
-
     def test_direct_commit_beside_a_renovate_pr_is_refused_at_publish(self):
         # Item 1: gate_decision passes (one verified Renovate PR, commits_ahead > 0), but a direct commit on main
         # has no PR to attribute it to. The publish gate refuses; no technical tag is pushed.
@@ -1610,7 +1632,8 @@ class TechnicalReleaseScenario(CoordinatorHarness):
         self.assertEqual(self.coord().get('type'), 'MAINTENANCE')
         self.assertIsNone(self.coord().get('request'), 'a technical release never requests approval')
         self.assertEqual(self.tag_commit('v1.2.5'), MAIN_A)
-        self.assertEqual(self.ai_count(), 1, 'the decision is the only AI call; the patch is computed')
+        self.assertEqual(self.ai_count(), 2, 'one decision and one notes call; no version proposal for a patch')
+        self.assertEqual(len(self.notes_calls()), 1, 'the technical patch is noted through the same AI path')
         self.assertEqual(self.mutations_to('issues/2/comments'), [], 'no approval request comment is posted')
 
     def test_verified_high_cve_renovate_publishes_a_hotfix_patch(self):
@@ -1618,9 +1641,10 @@ class TechnicalReleaseScenario(CoordinatorHarness):
         self._technical_baseline(renovate_prs=1, body='Security fix for CVE-2026-1111')
         self._publish_patch('HOTFIX')
         self.assertEqual(self.coord().get('type'), 'HOTFIX')
-        self.assertEqual(self.ai_count(), 1)
+        self.assertEqual(self.ai_count(), 2, 'one decision and one notes call')
+        self.assertEqual(len(self.notes_calls()), 1, 'the dependency-only patch is noted through the same AI path')
         self.assertEqual(self.tag_commit('v1.2.5'), MAIN_A)
-        self.assertIsNone(self.coord().get('request'))
+        self.assertIsNone(self.coord().get('request'), 'no approval request for a technical patch')
 
     def test_search_lag_cannot_ship_a_feature_as_maintenance(self):
         # M-A: the first facts read misses a feature PR (search indexing lag), so the cached facts say
@@ -1768,7 +1792,9 @@ class TechnicalReleaseScenario(CoordinatorHarness):
         self.run_release()                 # qualify: technical types skip product qualification
         self.run_release()                 # publish
         self.assertEqual(self.tag_commit('v1.2.5'), MAIN_B)
-        self.assertEqual(self.ai_count(), 2, 'one decision per facts change, no extra calls')
+        self.assertEqual(sum(1 for _, t in self.ai_calls if t == 'release decision'), 2,
+                         'one decision per facts change')
+        self.assertEqual(len(self.notes_calls()), 2, 'notes are regenerated once per candidate (main moved)')
         self.assertIsNone(self.coord().get('request'), 'a technical switch never requests approval')
 
     def test_hotfix_coordinator_switches_to_maintenance_when_the_advisory_stops_qualifying(self):
@@ -1786,7 +1812,7 @@ class TechnicalReleaseScenario(CoordinatorHarness):
         self.run_release()
         self.run_release()
         self.assertEqual(self.tag_commit('v1.2.5'), MAIN_A)
-        self.assertEqual(self.ai_count(), 2)
+        self.assertEqual(self.ai_count(), 3, "HOTFIX decision, its notes call, then the MAINTENANCE switch decision")
 
     def test_low_severity_renovate_cannot_be_a_hotfix_and_the_gate_rejects_it(self):
         self.store.set_advisory('CVE-2026-2222', 'low')
@@ -1816,7 +1842,7 @@ class PendingFeatureCriticalScenario(CoordinatorHarness):
         self.set_baseline(days_ago=20)
         self.set_main(MAIN_A)
         self.green_run(MAIN_A)
-        self.merged_pr(title='feat: thing', renovate=False)
+        feature_pr = self.merged_pr(title='feat: thing', renovate=False)
         self.ai_replies.extend(['FEATURE', 'v1.3.0'])
         self.run_release()
         self.run_release()
@@ -1827,12 +1853,16 @@ class PendingFeatureCriticalScenario(CoordinatorHarness):
         self.merged_pr(title=RENOVATE_TITLE, renovate=True, body='Fixes GHSA-crit-aaaa-bbbb')
         self.set_main(MAIN_B)
         self.green_run(MAIN_B)
-        self.ai_replies.append('HOTFIX')
+        self.ai_replies.append('HOTFIX')   # must stay unconsumed: no technical decision may be asked
         self.run_release()
         self.assertEqual(self.coord()['type'], 'FEATURE', 'a pending feature must never be replaced by a HOTFIX')
         self.assertIsNone(self.store.tag(REPO, 'v1.2.5'), 'no technical patch may be published')
         self.assertEqual(self.coord()['candidate'], MAIN_B, 'the same coordinator requalifies on the new SHA')
-        self.assertEqual(self.ai_count(), 2, 'a pending FEATURE asks no technical decision (only the two FEATURE calls)')
+        self.assertEqual(self.ai_replies, ['HOTFIX'], 'the scripted HOTFIX is never consumed')
+        self.assertEqual(sum(1 for _, t in self.ai_calls if t == 'release decision'), 1, 'only the FEATURE decision')
+        # Notes are regenerated for MAIN_B, and the valid default reply is stored for it.
+        self.assertEqual(len(self.notes_calls()), 2, 'notes are regenerated once per candidate (MAIN_A, then MAIN_B)')
+        self.assertIn(f'(#{feature_pr})', self.coord()['notes'], 'MAIN_B ends with valid notes')
 
     def test_gate_refuses_a_technical_outcome_while_a_feature_is_pending(self):
         # The pure gate is the enforcement point: with a pending feature, HOTFIX is refused even on a
@@ -1854,12 +1884,6 @@ class FailClosedDecisionScenario(CoordinatorHarness):
         self.set_main(MAIN_A)
         self.green_run(MAIN_A)
         self.merged_pr(title='feat: thing', renovate=False)
-
-    def _expire_backoff(self):
-        for key in cdb.read_retries(self.worker):
-            kind, _, number = key.partition(':')
-            with self.worker.db.write() as tx:
-                tx.clear_retry(self.worker.name, kind, int(number))
 
     def test_invalid_enum_reply_fails_closed_with_backoff_and_no_replay(self):
         self._baseline()
@@ -1883,7 +1907,9 @@ class FailClosedDecisionScenario(CoordinatorHarness):
         self._expire_backoff()
         self.ai_replies.extend(['FEATURE', 'v1.3.0'])
         self.run_release()
-        self.assertEqual(self.ai_count(), 3, 'after backoff expires exactly one new decision is made')
+        self.assertEqual(sum(1 for _, t in self.ai_calls if t == 'release decision'), 2,
+                         'after backoff expires exactly one new decision is made (the failed one was not replayed)')
+        self.assertEqual(len(self.notes_calls()), 1, 'one notes call for the coordinator that follows')
         self.assertEqual(self.coord()['type'], 'FEATURE')
         numbers = [i for i in self.store.read()['repos'][REPO]['issues'].values()
                    if 'autocontroller-release-coordinator' in i['body']]
@@ -3595,6 +3621,36 @@ class ReleaseNotesContentScenario(CoordinatorHarness):
         self.assertEqual(len(self.mutations_to('issues/%d/comments' % number)), requests_before,
                          'no new approval request is posted: the existing one is retained')
 
+    def test_stale_notes_naming_no_scope_pr_are_refused_at_publish_and_regenerated(self):
+        # Meaningful but stale: the notes reference a PR that is not in the release scope and miss the scope PR.
+        # Only the full validator refuses this; a content-only check would push the tag.
+        self.set_baseline()
+        self.set_main(MAIN_A)
+        self.green_run(MAIN_A)
+        pr = self.merged_pr(title='feat: thing', renovate=False)
+        self.ai_replies.extend(['FEATURE', 'v1.3.0'])
+        self.run_release()
+        self.run_release()
+        self.run_release()
+        self.approve(self.coord()['number'], 'v1.3.0', MAIN_A)
+        self.run_release()
+        self.assertEqual(self.coord()['phase'], 'publish')
+        state = self.state()
+        state['coordinator']['notes'] = ('# v1.3.0\n\n## Fixes\n- Fixed something else (#999)\n\n'
+                                         f'Full changelog: https://github.com/{REPO}/compare/v1.2.4...v1.3.0\n')
+        self.worker.save_release_state(state)
+        self.run_release()
+        self.assertIsNone(self.store.tag(REPO, 'v1.3.0'), 'stale notes never reach the tag push')
+        self.assertEqual(self.mutations_to('refs'), [], 'no tag ref is written for stale notes')
+        self.assertEqual(self.coord()['phase'], 'prepare', 'stale notes return the coordinator to prepare')
+        for _ in range(6):
+            if self.store.tag(REPO, 'v1.3.0') is not None:
+                break
+            self.run_release()
+        self.assertIn(f'(#{pr})', self.coord()['notes'], 'the regenerated notes reference the scope PR')
+        self.assertNotIn('(#999)', self.coord()['notes'], 'the stale reference is gone')
+        self.assertEqual(self.tag_commit('v1.3.0'), MAIN_A, 'the tag is pushed with the regenerated notes')
+
 
 class PublishedBodyVerification(CoordinatorHarness):
     """Verify checks the published body against the PR scope of the persisted notes. A meaningful body is never
@@ -3783,3 +3839,121 @@ class PublishedBodyVerification(CoordinatorHarness):
         self.assertEqual(self._patches(), [], 'the published body is never edited for legacy notes')
         notices = self.worker.db.load_notices(self.worker.name)
         self.assertIn('completing with the published body', notices['release-notes-legacy:v1.3.0']['message'])
+
+
+class ReleaseNotesScenario(CoordinatorHarness):
+    """AI-authored notes: the skill and real evidence reach the prompt, the same notes are previewed, tagged and
+    published, invalid or failed output waits with backoff (never a title list), and notes are not regenerated for an
+    unchanged candidate."""
+
+    def _to_prepare(self, *, feature: bool = True):
+        self.set_baseline()
+        self.set_main(MAIN_A)
+        self.green_run(MAIN_A)
+        issue = self.store.add_issue(REPO, title='Thing is slow', body='the thing is slow for big repos',
+                                     project=PROJECT, status='Done')
+        self.store.set_project_status(PROJECT, issue, 'Done')
+        self.pr = self.merged_pr(title='feat: thing', renovate=False, body=f'Adds the thing.\n\nFixes #{issue}')
+        if feature:
+            self.ai_replies.extend(['FEATURE', 'v1.3.0'])
+
+    def _tag_message(self, tag: str) -> str:
+        """The annotated tag message the controller sent to GitHub (the git/tags POST body)."""
+        posts = [m['argv'] for m in self.store.mutations() if 'git/tags' in ' '.join(m['argv'])]
+        self.assertEqual(len(posts), 1, 'exactly one annotated tag object is created')
+        message = next(a for a in posts[0] if a.startswith('message='))
+        return message[len('message='):]
+
+    def test_skill_and_real_evidence_reach_the_notes_prompt(self):
+        self._to_prepare()
+        self.store.set_compare_files(REPO, [{'filename': 'src/thing.py', 'status': 'modified', 'additions': 1,
+                                             'deletions': 0, 'patch': '+SPEED_FIX = True'}])
+        self.run_release()
+        self.run_release()
+        prompt = self.notes_calls()[0]
+        skill = (ctl.Path(ctl.__file__).resolve().parent / 'skills' / 'github-release' / 'SKILL.md').read_text(encoding='utf-8')
+        self.assertIn(skill, prompt, 'the bundled skill text is embedded verbatim')
+        self.assertIn('Adds the thing.', prompt, 'the PR body is evidence')
+        self.assertIn('Thing is slow', prompt, 'the admitted Issue closed by the PR is evidence')
+        self.assertIn('src/thing.py', prompt, 'the changed filename from the source diff is evidence')
+        self.assertIn('+SPEED_FIX = True', prompt, 'the changed file patch from the source diff is evidence')
+
+    def test_preview_tag_message_and_published_body_are_the_same_ai_notes(self):
+        self._to_prepare()
+        self.run_release()
+        self.run_release()
+        notes = self.coord()['notes']
+        self.assertIn(notes, self.store.issue(REPO, self.coord()['number'])['body'],
+                      'the coordinator Issue previews the stored notes')
+        self.run_release()
+        self.approve(self.coord()['number'], 'v1.3.0', MAIN_A)
+        self.run_release()
+        self.run_release()
+        self.assertEqual(self._tag_message('v1.3.0'), notes, 'the annotated tag carries the same notes')
+        self.publish_release('v1.3.0', body=notes)
+        self.run_release()
+        self.assertEqual(self.state(), {}, 'the published body that matches is accepted and the coordinator finishes')
+
+    def test_invalid_notes_wait_with_backoff_publish_nothing_then_a_valid_reply_proceeds(self):
+        self._to_prepare(feature=False)
+        self.ai_replies.extend(['FEATURE', 'v1.3.0'])
+        self.notes_replies.append('# v1.3.0\n\n## Fixes\n- Fixed it (#999)\n')   # a fabricated PR reference
+        self.run_release()
+        self.assertIsNone(self.store.tag(REPO, 'v1.3.0'), 'no tag for a fabricated reference')
+        self.assertNotIn('notes', self.coord(), 'no notes are persisted')
+        self.assertIn('release:0', self.worker.retry_map(), 'invalid notes back off')
+        calls_before_wait = len(self.notes_calls())
+        self.run_release()                     # inside the backoff window: no notes call, nothing stored
+        self.assertEqual(len(self.notes_calls()), calls_before_wait, 'backoff blocks the notes call')
+        self.assertNotIn('notes', self.coord(), 'no notes are persisted while backing off')
+        self.assertIsNone(self.store.tag(REPO, 'v1.3.0'), 'no tag while backing off')
+        self._expire_backoff()
+        self.notes_replies.append(f'- Add the thing (#{self.pr})\n')   # a bare title list, no section heading
+        self.run_release()
+        self.assertEqual(self.notes_replies, [], 'the bare title list was asked for and consumed')
+        self.assertIsNone(self.store.tag(REPO, 'v1.3.0'), 'no tag for a bare title list')
+        self.assertNotIn('notes', self.coord(), 'no title list is persisted')
+        self.assertIn('release:0', self.worker.retry_map(), 'a bare title list backs off too')
+        self._expire_backoff()
+        self.notes_replies.append(f'## Fixes\n- Fixed the thing (#{self.pr})\n')
+        with mock.patch.object(ctl.ProjectWorker, 'quota_blocked', return_value=True):
+            self.run_release()                 # backoff expired, but quota is blocked: no notes call
+        self.assertEqual(len(self.notes_calls()), 2, 'a quota-blocked pass makes no notes call')
+        self.assertNotIn('notes', self.coord(), 'no notes are persisted while quota is blocked')
+        self.assertEqual(self.notes_replies, [f'## Fixes\n- Fixed the thing (#{self.pr})\n'],
+                         'the queued valid reply is not consumed while quota is blocked')
+        self.run_release()                     # quota lifted: the next pass generates the notes
+        self.assertEqual(len(self.notes_calls()), 3, 'one notes call per attempt, none replayed')
+        self.assertIn(f'(#{self.pr})', self.coord()['notes'], 'the next valid reply is persisted')
+
+    def test_changed_candidate_regenerates_the_notes(self):
+        self._to_prepare()
+        self.run_release()
+        self.run_release()
+        before = len(self.notes_calls())
+        self.set_main(MAIN_B)
+        self.green_run(MAIN_B)
+        self.run_release()
+        self.assertEqual(len(self.notes_calls()), before + 1, 'a new candidate regenerates the notes once')
+
+    def test_notes_saved_before_a_failed_coordinator_patch_are_reused_without_a_second_call(self):
+        self._to_prepare()
+        self.store.fail_next('--method PATCH', 1)   # the coordinator body PATCH fails once (the create POST is not hit)
+        with self.assertRaises(ctl.ControllerError):
+            self.run_release()
+        self.assertEqual(len(self.notes_calls()), 1, 'the notes call was made once')
+        self.assertIn('notes', self.coord(), 'generated notes are persisted before the PATCH')
+        self.assertEqual(self.coord().get('phase'), 'prepare', 'the PATCH failed, so prepare is not complete')
+        self.run_release()
+        self.assertEqual(len(self.notes_calls()), 1, 'the next pass completes prepare with no second notes call')
+        self.assertEqual(self.coord().get('phase'), 'qualify')
+
+    def test_ai_failure_waits_with_backoff_and_never_falls_back_to_a_title_list(self):
+        self._to_prepare(feature=False)
+        self.ai_replies.extend(['FEATURE', 'v1.3.0'])
+        self.notes_replies.append(ctl.ControllerError('provider down'))
+        self.run_release()
+        self.assertNotIn('notes', self.coord(), 'no title list is persisted after a failed call')
+        self.assertIn('release:0', self.worker.retry_map())
+        self.assertIsNone(self.store.tag(REPO, 'v1.3.0'))
+
