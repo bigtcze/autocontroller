@@ -9,7 +9,7 @@
 | `onboarding.py` | Interactive/resumable enrollment; CLI entry point |
 | `autonomy-controller.py` | Main loop, `ProjectWorker` per repository, GitHub/CI/merge/release orchestration, checkpoint recovery |
 | `opencode-project-safe.py` | Wrapper around the OpenCode V2 CLI/API owning exactly one root session per task |
-| `release_policy.py` | Pure release decisions (SemVer, release-type gates, approval identity, maintenance eligibility, Renovate identity, qualification validation and repair-label provisioning) |
+| `release_policy.py` | Pure release decisions (SemVer, release-type gates, approval identity, maintenance eligibility, Renovate identity, qualification validation and repair-label provisioning); release-notes prompt, output normalisation and validation |
 | `release_artifacts.py` | Reproducible `autocontroller-<tag>.tar.gz` and `SHA256SUMS` from a git commit; validated extraction and verification; `qualify` CLI for the release workflow |
 | `lifecycle.py` | Installed-controller lifecycle: agent guard, locks, drain handshake, verified update and rollback, remove, uninstall, status, doctor and memory inspect helpers |
 | `bootstrap_policy.py` | Golden Standard prompt and exact-commit contract verification |

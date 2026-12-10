@@ -47,6 +47,13 @@ class _GhFailure(ctl.ControllerError):
         self.message, self.stdout = message, stdout
 
 
+def notes_reply(prompt: str) -> str:
+    """A valid AI reply for the release-notes call: one Fixes line per PR in the prompt's evidence, all referenced."""
+    evidence = json.loads(prompt[prompt.index('Evidence (JSON):') + len('Evidence (JSON):'):])
+    lines = [f'- {pr["title"]} (#{pr["number"]})' for pr in evidence['pull_requests']]
+    return '## Fixes\n' + '\n'.join(lines) + '\n'
+
+
 def _sha(*parts: str) -> str:
     return hashlib.sha1('|'.join(parts).encode()).hexdigest()
 
@@ -340,6 +347,10 @@ class FakeGitHub:
             (lag.add if lagging else lag.discard)(number)
             d['repos'][repo]['search_lag'] = sorted(lag)
         self._txn(change)
+
+    def set_compare_files(self, repo: str, files: list[dict]):
+        """Test-side: the `files` list the compare endpoint returns for this repository (absent unless set)."""
+        self._txn(lambda d: d['repos'][repo].__setitem__('compare_files', files))
 
     def set_advisory(self, ident: str, severity: str):
         """Test-side: a global advisory with a severity (GHSA or CVE identifier)."""
@@ -744,9 +755,12 @@ class FakeGitHub:
             page = int(query.get('page', 1) or 1)
             limit = min(per_page, 250)
             window = full[(page - 1) * limit: page * limit] if 'page' in query else full[:250]
-            return {'status': 'ahead' if ahead else 'identical', 'ahead_by': len(full) if full else (1 if ahead else 0),
-                    'total_commits': len(full),
-                    'commits': [{'sha': c['sha'], 'commit': {'message': c['sha']}} for c in window]}
+            answer = {'status': 'ahead' if ahead else 'identical', 'ahead_by': len(full) if full else (1 if ahead else 0),
+                      'total_commits': len(full),
+                      'commits': [{'sha': c['sha'], 'commit': {'message': c['sha']}} for c in window]}
+            if 'compare_files' in r:
+                answer['files'] = r['compare_files']
+            return answer
         if rest[:1] == ['commits'] and len(rest) == 3 and rest[2] == 'pulls':
             # Merged PRs that introduced the commit: the attribution recorded for it (none for a direct commit).
             return [self._public_pr(r['prs'][str(n)]) for n in self._attributed(r, rest[1])]

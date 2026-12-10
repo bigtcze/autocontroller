@@ -932,6 +932,8 @@ class ReleaseWhileBugWorkTests(E2EBase):
         calls, pending = [], list(replies)
         def fake_ai(worker, prompt, title):
             calls.append(title)
+            if title == 'release notes' and not pending:
+                return eg.notes_reply(prompt)
             if not pending:
                 raise AssertionError(f'unscripted ai_text call: {title}')
             return pending.pop(0)
