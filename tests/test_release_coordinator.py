@@ -1920,8 +1920,10 @@ class ReleaseBlockerAndCollisionScenario(CoordinatorHarness):
         # Labels are not a release gate: a missing label is not created by the release path, and an Issue
         # outside the Project does not hold the release even with the blocker label. Admitted work holds (below).
         self._to_qualify()
-        self.store.set_labels(REPO, ())            # the release-blocker label does not exist
+        # Order matters: applying a label to an Issue re-adds it to the catalog (the fake, like GitHub), so the
+        # Issue is added first and the catalog is emptied after. The label then really does not exist.
         self.store.add_issue(REPO, title='blocker', labels=('release-blocker',), author=OWNER_USER)
+        self.store.set_labels(REPO, ())
         self.run_release()
         self.assertEqual(self.label_creates(), [], 'the release path never creates the blocker label')
         self.assertEqual(self.coord()['phase'], 'approval', 'an eligible release advances past the label and the Issue')
@@ -2909,6 +2911,7 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
         self.run_release()
         self.assertEqual(self.coord()['phase'], 'qualify', 'release proceeds as before')
         self.assertEqual(self._repairs(), [], 'a compatible workflow never creates a repair Issue')
+        self.assertEqual(self.mutations_to('actions/workflows'), [], 'the workflow is never written')
 
     def test_repair_issue_creates_the_missing_blocker_label_before_it_carries_it(self):
         # The release path no longer provisions the label, so the repair Issue that carries it must.
@@ -2933,7 +2936,6 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
         self.assertEqual(self.store.read()['repos'][REPO]['labels'], ['Release-Blocker'], 'the look-alike is untouched')
         self.assertEqual(self.label_creates(), [], 'the look-alike is never created')
         self.assertEqual(self.coord().get('number'), None, 'no coordinator Issue is created')
-        self.assertEqual(self.mutations_to('actions/workflows'), [], 'the workflow is never written')
 
     def test_missing_workflow_admits_one_repair_and_never_creates_a_coordinator(self):
         self._due_feature()
