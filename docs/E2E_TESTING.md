@@ -100,7 +100,7 @@ The controller starts a maintenance release only when all of these hold (from
 - there are at least `maintenance_min_renovate_prs` verified Renovate PRs unreleased (default 3);
 - every unreleased change is such a PR, and there is no pending feature coordinator.
 
-The due tests assert that the release decision is the only AI call. The "not due" negatives assert no AI call at all.
+The due tests assert that the release decision (and the version proposal, for a feature) and, once a release is prepared, its one release-notes call are the only AI calls. The "not due" negatives assert no AI call at all.
 
 ## Simulated versus verified
 

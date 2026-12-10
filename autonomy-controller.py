@@ -2744,6 +2744,7 @@ class ProjectWorker:
             if notes is None:
                 return
         coord["notes"] = notes
+        self.save_release_state(state)
         gh_json("api", "--method", "PATCH", f"repos/{self.repo}/issues/{coord['number']}",
                 "-f", f"title=Release coordination: {coord['type']} release",
                 "-f", f"body={self.coordinator_body(coord, notes)}")
@@ -2796,7 +2797,7 @@ class ProjectWorker:
         """Bounded, untrusted evidence for the notes: scope PRs, the Issues they close, the source diff, advisories."""
         pull_requests = [{"number": p["number"], "title": p.get("title"), "body": p.get("body"),
                           "renovate": releases.renovate_pr(p, self.repo)} for p in prs]
-        closing = sorted({n for p in prs for n in releases.closing_issue_numbers(p.get("body"))})
+        closing = sorted({n for p in prs for n in releases.closing_issue_numbers(p.get("body"))})[:40]
         closed_issues = []
         for number in closing:
             if len(closed_issues) >= 20:

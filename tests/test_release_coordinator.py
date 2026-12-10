@@ -176,7 +176,7 @@ class CoordinatorHarness(unittest.TestCase):
 
 
     def _publish_patch(self, decision: str):
-        # Technical releases take the next patch from the baseline; the only AI call is the decision.
+        # Technical releases take the next patch from the baseline; the AI calls are the decision and the prepared patch's notes.
         self.ai_replies.append(decision)
         self.run_release()             # decision, then prepare the patch coordinator
         self.run_release()             # qualify: technical types skip product qualification
@@ -3925,6 +3925,28 @@ class ReleaseNotesScenario(CoordinatorHarness):
         self.run_release()                     # quota lifted: the next pass generates the notes
         self.assertEqual(len(self.notes_calls()), 3, 'one notes call per attempt, none replayed')
         self.assertIn(f'(#{self.pr})', self.coord()['notes'], 'the next valid reply is persisted')
+
+    def test_changed_candidate_regenerates_the_notes(self):
+        self._to_prepare()
+        self.run_release()
+        self.run_release()
+        before = len(self.notes_calls())
+        self.set_main(MAIN_B)
+        self.green_run(MAIN_B)
+        self.run_release()
+        self.assertEqual(len(self.notes_calls()), before + 1, 'a new candidate regenerates the notes once')
+
+    def test_notes_saved_before_a_failed_coordinator_patch_are_reused_without_a_second_call(self):
+        self._to_prepare()
+        self.store.fail_next('--method PATCH', 1)   # the coordinator body PATCH fails once (the create POST is not hit)
+        with self.assertRaises(ctl.ControllerError):
+            self.run_release()
+        self.assertEqual(len(self.notes_calls()), 1, 'the notes call was made once')
+        self.assertIn('notes', self.coord(), 'generated notes are persisted before the PATCH')
+        self.assertEqual(self.coord().get('phase'), 'prepare', 'the PATCH failed, so prepare is not complete')
+        self.run_release()
+        self.assertEqual(len(self.notes_calls()), 1, 'the next pass completes prepare with no second notes call')
+        self.assertEqual(self.coord().get('phase'), 'qualify')
 
     def test_ai_failure_waits_with_backoff_and_never_falls_back_to_a_title_list(self):
         self._to_prepare(feature=False)

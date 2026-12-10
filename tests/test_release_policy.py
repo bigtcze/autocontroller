@@ -443,10 +443,11 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertEqual(rp.release_notes_errors(ghsa,'v2.0.0',None,scope,REPO),[])
 
     def test_compose_adds_title_and_link_and_normalises_untrusted_reply(self):
-        composed=rp.compose_notes('v2.0.0','v1.2.4',REPO,'```markdown\n## Fixes\n- Thing @maintainer (#1)\x07\n```')
+        composed=rp.compose_notes('v2.0.0','v1.2.4',REPO,'```markdown\n## Fixes\n- Thing @maintainer (#1)\x07\u202e\n```')
         self.assertEqual(composed.splitlines()[0],'# v2.0.0')
         self.assertIn('## Fixes\n- Thing @\u200bmaintainer (#1)\n',composed)
         self.assertNotIn('\x07',composed)
+        self.assertNotIn('\u202e',composed)
         self.assertNotIn('```',composed)
         self.assertTrue(composed.rstrip().endswith(f'Full changelog: https://github.com/{REPO}/compare/v1.2.4...v2.0.0'))
         self.assertNotIn('/compare/',rp.compose_notes('v2.0.0',None,REPO,'## Fixes\n- x (#1)'))
