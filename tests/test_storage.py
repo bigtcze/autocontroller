@@ -196,7 +196,9 @@ class CheckpointTests(unittest.TestCase):
             legacy_review_resume=False,
             review_evidence={"sha": "a" * 40, "tree": "t" * 40, "session": "ses_1", "root": "r", "outcome": "approve"},
             review_negative_tree="t" * 40, review_negative_session="ses_2",
-            review_negative_body="h1", review_negative_seen_body="h2")
+            review_negative_body="h1", review_negative_seen_body="h2",
+            ci_wait_sha="a" * 40, ci_wait_since=4.0, ci_assess_after=5.0, ci_assessing=True,
+            ci_wait_findings="2026-12-10T00:00:00Z legacy: legitimate")
         with store.write() as tx:
             tx.save_checkpoint("demo", checkpoint)
         loaded = store.load_checkpoint("demo")

@@ -122,6 +122,11 @@ CREATE TABLE tasks (
   bootstrap_ci_since REAL,
   bootstrap_main_sha TEXT,
   bootstrap_main_since REAL,
+  ci_wait_sha TEXT,
+  ci_wait_since REAL,
+  ci_assess_after REAL,
+  ci_assessing INTEGER CHECK (ci_assessing IN (0, 1)),
+  ci_wait_findings TEXT,
   legacy_restored INTEGER CHECK (legacy_restored IN (0, 1)),
   legacy_review_resume INTEGER CHECK (legacy_review_resume IN (0, 1)),
   legacy_hold_reason TEXT,
@@ -581,7 +586,7 @@ class Store:
             if value is None:
                 continue
             out[key] = bool(value) if column in ("repairing", "retry_same_task", "legacy_restored",
-                                                 "legacy_review_resume") else value
+                                                 "legacy_review_resume", "ci_assessing") else value
         for kind, sha, tree, session, root, outcome, body_hash, seen_body in conn.execute(
                 "SELECT type, sha, tree, session, root, outcome, body_hash, seen_body_hash FROM task_evidence "
                 "WHERE task_id = ?", (data["id"],)):
@@ -895,7 +900,9 @@ CHECKPOINT_COLUMNS = {
     "chosen_issue": "chosen_issue", "selection_head": "selection_head", "diverged_head": "diverged_head",
     "review_missing_head": "review_missing_head", "bootstrap_ci_sha": "bootstrap_ci_sha",
     "bootstrap_ci_since": "bootstrap_ci_since", "bootstrap_main_sha": "bootstrap_main_sha",
-    "bootstrap_main_since": "bootstrap_main_since", "legacy_restored": "legacy_restored",
+    "bootstrap_main_since": "bootstrap_main_since", "ci_wait_sha": "ci_wait_sha",
+    "ci_wait_since": "ci_wait_since", "ci_assess_after": "ci_assess_after",
+    "ci_assessing": "ci_assessing", "ci_wait_findings": "ci_wait_findings", "legacy_restored": "legacy_restored",
     "legacy_review_resume": "legacy_review_resume", "started": "started_at", "outcome": "outcome",
     "legacy_hold_reason": "legacy_hold_reason",
 }
@@ -907,7 +914,7 @@ CHECKPOINT_READ_ONLY = frozenset({"reviewed_sha", "reviewed_at", "settled_blocke
 REVIEW_EVIDENCE_KEY = "review_evidence"
 REVIEW_NEGATIVE_KEYS = {"review_negative_tree": "tree", "review_negative_session": "session",
                         "review_negative_body": "body_hash", "review_negative_seen_body": "seen_body_hash"}
-BOOL_COLUMNS = frozenset({"repairing", "retry_same_task", "legacy_restored", "legacy_review_resume"})
+BOOL_COLUMNS = frozenset({"repairing", "retry_same_task", "legacy_restored", "legacy_review_resume", "ci_assessing"})
 
 
 class Tx:

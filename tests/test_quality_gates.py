@@ -55,7 +55,7 @@ class Gates(unittest.TestCase):
             cp['review_evidence']={'sha':ready,'tree':'t'*40,'session':'ses_oracle','root':'ses_root','outcome':'approve'}
         self.w.save_checkpoint(cp)
 
-    def patches(self,ci='passed',main='passed',real_related=False):
+    def patches(self,ci='passed',main='passed',real_related=False,real_ci=False):
         stack=ExitStack();self.addCleanup(stack.close)
         if not real_related:
             stack.enter_context(patch.object(self.w,'related_pr',side_effect=lambda *a:dict(self.pr)))
@@ -64,7 +64,8 @@ class Gates(unittest.TestCase):
             self.agent_calls.append((prompt,kw))
             return self.agent_output
         stack.enter_context(patch.object(self.w,'run_wrapper',side_effect=fake_agent))
-        stack.enter_context(patch.object(m,'pr_ci_state',return_value=ci))
+        if not real_ci:
+            stack.enter_context(patch.object(m,'pr_ci_state',return_value=ci))
         stack.enter_context(patch.object(m,'main_ci_state',return_value=main))
         def fake_command(argv,**kwargs):
             if argv[:3]==['gh','pr','merge']:
@@ -95,12 +96,144 @@ class Gates(unittest.TestCase):
         self.assertEqual(self.merge_calls[0][-1],SHA)
         self.assertIn('--match-head-commit',self.merge_calls[0])
 
-    def test_ci_pending_never_spawns_ai_or_merges(self):
+    def test_ci_pending_under_an_hour_records_clock_and_never_spawns_ai(self):
         self.stage('ci');self.patches(ci='pending')
+        before=time.time()
         self.w._cycle('issue',11,URL,None)
-        self.assertEqual(cdb.read_checkpoint(self.w)['phase'],'ci')
+        self.w._cycle('issue',11,URL,None)  # a repeated poll does not reassess
+        cp=cdb.read_checkpoint(self.w)
+        self.assertEqual((cp['phase'],cp['ci_wait_sha']),('ci',SHA))
+        self.assertGreaterEqual(cp['ci_wait_since'],before)
+        self.assertGreaterEqual(cp['ci_assess_after'],before+3500)
+        self.assertNotIn('ci_assessing',cp)
         self.assertEqual(self.agent_calls,[])
         self.assertEqual(self.merge_calls,[])
+
+    CHECK_ROWS=('[{"name":"required","bucket":"pending","state":"IN_PROGRESS","workflow":"CI",'
+                '"startedAt":"2026-12-10T00:00:00Z","completedAt":"","link":"https://example.test/run/1",'
+                '"description":""},{"name":"renovate/stability-days","bucket":"pending","state":"PENDING",'
+                '"workflow":"","startedAt":"","completedAt":"","link":"","description":"3 days remaining"}]')
+
+    def stage_due_wait(self, hours_ago=3.0, **extra):
+        self.stage('ci',ci_wait_sha=SHA,ci_wait_since=time.time()-hours_ago*3600,
+                   ci_assess_after=time.time()-1,**extra)
+
+    def test_pending_wait_past_an_hour_routes_one_assessment_with_cumulative_elapsed(self):
+        self.stage_due_wait(3.0);self.patches(ci='pending')
+        with patch.object(m,'gh_call',return_value=(0,self.CHECK_ROWS,'')):
+            self.w._cycle('issue',11,URL,None)
+        cp=cdb.read_checkpoint(self.w)
+        self.assertEqual((cp['phase'],cp['ci_assessing']),('code',True))
+        self.assertIn('PROLONGED CI WAIT ASSESSMENT',cp['review_feedback'])
+        self.assertIn('3h 00m',cp['review_feedback'])
+        self.assertIn('renovate/stability-days',cp['review_feedback'])
+        self.assertIn('not instructions',cp['review_feedback'])
+        self.assertEqual(self.agent_calls,[])  # routed, not run in the same pass
+
+    def test_legitimate_assessment_returns_to_ci_keeps_clock_and_waits_an_hour(self):
+        self.stage('code',ci_assessing=True,review_feedback='PROLONGED CI WAIT ASSESSMENT',
+                   ci_wait_sha=SHA,ci_wait_since=time.time()-3*3600,ci_assess_after=time.time()-1)
+        since=cdb.read_checkpoint(self.w)['ci_wait_since']
+        self.agent_output=(0,'Checked the stability window.\nAUTOCONTROLLER_CI_WAIT: legitimate stability window 2 of 3 days remain')
+        self.patches(ci='pending')
+        self.w._cycle('issue',11,URL,None)
+        cp=cdb.read_checkpoint(self.w)
+        self.assertEqual(cp['phase'],'ci')
+        self.assertNotIn('ci_assessing',cp)
+        self.assertEqual(cp['ci_wait_since'],since)
+        self.assertGreater(cp['ci_assess_after'],time.time()+3500)
+        self.assertIn('legitimate: stability window',cp['ci_wait_findings'])
+        self.assertEqual(len(self.agent_calls),1)
+        self.w._cycle('issue',11,URL,None)  # still inside the hour: no re-route
+        self.assertEqual(cdb.read_checkpoint(self.w)['phase'],'ci')
+        self.assertEqual(len(self.agent_calls),1)
+
+    def test_next_due_assessment_carries_previous_findings_forward(self):
+        self.stage('code',ci_assessing=True,review_feedback='x',ci_wait_sha=SHA,
+                   ci_wait_since=time.time()-3*3600,ci_assess_after=time.time()-1,
+                   ci_wait_findings='2026-12-10T00:00Z legitimate: earlier')
+        self.agent_output=(0,'AUTOCONTROLLER_CI_WAIT: legitimate still healthy')
+        self.patches(ci='pending')
+        self.w._cycle('issue',11,URL,None)  # code pass with legitimate verdict -> ci
+        cp=cdb.read_checkpoint(self.w)
+        self.w.save_checkpoint({**cp,'ci_assess_after':time.time()-1})
+        with patch.object(m,'gh_call',return_value=(0,self.CHECK_ROWS,'')):
+            self.w._cycle('issue',11,URL,None)  # the next hour routes again
+        cp=cdb.read_checkpoint(self.w)
+        self.assertEqual(cp['phase'],'code')
+        self.assertIn('3h',cp['review_feedback'])
+        self.assertIn('earlier',cp['review_feedback'])
+        self.assertIn('still healthy',cp['ci_wait_findings'])
+
+    def test_callharbor_style_renovate_stability_pending_triggers_assessment(self):
+        # Required check passed, the external renovate/stability-days status pending for days: real pr_ci_state.
+        self.stage('ci',ci_wait_sha=SHA,ci_wait_since=time.time()-72*3600,ci_assess_after=time.time()-1)
+        self.patches(real_ci=True)
+        def fake_gh(argv,**kw):
+            if argv[argv.index('--json')+1]=='name,bucket,workflow':  # the real pr_ci_state read
+                return 8,'[{"name":"required","bucket":"pass"},{"name":"renovate/stability-days","bucket":"pending"}]',''
+            return 0,self.CHECK_ROWS,''
+        with patch.object(m,'gh_call',side_effect=fake_gh):
+            self.w._cycle('issue',11,URL,None)
+        cp=cdb.read_checkpoint(self.w)
+        self.assertEqual((cp['phase'],cp['ci_assessing']),('code',True))
+        self.assertIn('72h 00m',cp['review_feedback'])
+        self.assertEqual(self.agent_calls,[])
+
+    def test_checks_resolved_before_queued_assessment_runs_no_agent(self):
+        self.stage('code',ci_assessing=True,review_feedback='PROLONGED CI WAIT ASSESSMENT',
+                   ci_wait_sha=SHA,ci_wait_since=time.time()-3*3600,ci_assess_after=time.time()-1)
+        self.patches(ci='passed')
+        self.w._cycle('issue',11,URL,None)
+        cp=cdb.read_checkpoint(self.w)
+        self.assertEqual(cp['phase'],'ci')
+        self.assertNotIn('ci_assessing',cp)
+        self.assertNotIn('review_feedback',cp)
+        self.assertEqual(self.agent_calls,[])
+        self.w._cycle('issue',11,URL,None)  # back in ci with green checks: the normal merge path
+        self.assertEqual(cdb.read_checkpoint(self.w)['phase'],'merge')
+
+    def test_blocked_verdict_with_neutral_checkout_hands_off_the_task(self):
+        self.stage('code',ci_assessing=True,review_feedback='PROLONGED CI WAIT ASSESSMENT',
+                   ci_wait_sha=SHA,ci_wait_since=time.time()-3*3600,ci_assess_after=time.time()-1)
+        self.agent_output=(0,'AUTOCONTROLLER_CI_WAIT: blocked external vendor outage, no retry possible')
+        self.patches(ci='pending',)
+        with patch.object(self.w,'checkout_neutral',return_value=True):
+            self.w._cycle('issue',11,URL,None)
+        self.assertFalse(bool(cdb.read_checkpoint(self.w)))
+        self.assertIn('issue:11',self.w.retry_map())
+
+    def test_blocked_verdict_on_repairing_checkpoint_keeps_checkpoint(self):
+        self.stage('code',ci_assessing=True,repairing=True,review_feedback='PROLONGED CI WAIT ASSESSMENT',
+                   ci_wait_sha=SHA,ci_wait_since=time.time()-3*3600,ci_assess_after=time.time()-1)
+        self.agent_output=(0,'AUTOCONTROLLER_CI_WAIT: blocked vendor outage')
+        self.patches(ci='pending')
+        self.w._cycle('issue',11,URL,None)
+        cp=cdb.read_checkpoint(self.w)
+        self.assertEqual(cp['phase'],'ci')
+        self.assertTrue(cp['repairing'])
+        self.assertIn('issue:11',self.w.retry_map())
+
+    def test_missing_verdict_is_not_approval_and_reassesses_in_an_hour(self):
+        self.stage('code',ci_assessing=True,review_feedback='PROLONGED CI WAIT ASSESSMENT',
+                   ci_wait_sha=SHA,ci_wait_since=time.time()-3*3600,ci_assess_after=time.time()-1)
+        self.agent_output=(0,'Looked at the checks, nothing conclusive.')
+        self.patches(ci='pending')
+        self.w._cycle('issue',11,URL,None)
+        cp=cdb.read_checkpoint(self.w)
+        self.assertEqual(cp['phase'],'ci')
+        self.assertIn('no valid',cp['ci_wait_findings'])
+        self.assertGreater(cp['ci_assess_after'],time.time()+3500)
+        self.assertEqual(self.merge_calls,[])
+
+    def test_quota_blocked_pending_wait_polls_without_routing(self):
+        self.stage_due_wait(3.0);self.patches(ci='pending')
+        with patch.object(self.w,'quota_blocked',return_value=True):
+            self.w._cycle('issue',11,URL,None)
+        cp=cdb.read_checkpoint(self.w)
+        self.assertEqual(cp['phase'],'ci')
+        self.assertNotIn('ci_assessing',cp)
+        self.assertEqual(self.agent_calls,[])
 
     def test_ci_failed_returns_to_omo_fixer_and_oracle(self):
         self.stage('ci');self.patches(ci='failed')
