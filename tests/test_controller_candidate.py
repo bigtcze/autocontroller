@@ -153,6 +153,7 @@ class CandidateTest(unittest.TestCase):
         patches = [mock.patch.object(ctl.github_api, "API", ctl.github_api.Budget()),
                    mock.patch.object(ctl, "DEFAULT_STATE", self.state),
                    mock.patch.object(ctl, "INSTALL_ROOT", install),
+                   mock.patch.object(ctl, "INSTALL_ROOT_LOCK", install / "lifecycle.lock"),
                    mock.patch.object(ctl.learning, "Runtime", H.FakeRuntime),
                    mock.patch.object(ctl, "ProjectWorker", counting),
                    mock.patch.object(ctl.threading, "Event", readiness.NoWaitEvent),
