@@ -1,11 +1,12 @@
 """Exercise real guard subprocess with a fake OpenCode V2 API (no network)."""
 from pathlib import Path
-import json
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
+import controller_db as cdb
+import storage
 
 WRAPPER=Path(__file__).resolve().parents[1]/'opencode-project-safe.py'
 
@@ -16,7 +17,9 @@ class WrapperRecoveryTests(unittest.TestCase):
         root=Path(self.tmp.name)
         self.repo=root/'repo';self.repo.mkdir()
         subprocess.run(['git','init','-q','-b','main',str(self.repo)],check=True)
-        self.pending=root/'state'/'pending.json'
+        self.state=root/'state'
+        cdb.register_project(root/'state','test','own/repo',self.repo)
+        cdb.ensure_owned_task(root/'state','test')
         self.fake=root/'fake-opencode'
         self.fake.write_text('''#!/usr/bin/env python3
 import json,sys
@@ -34,7 +37,7 @@ if args[:1]==['run']:
 print('unknown',file=sys.stderr);sys.exit(1)
 ''')
         self.fake.chmod(0o700)
-        self.env={**os.environ,'AUTONOMY_PROJECT_ROOT':str(self.repo),'AUTONOMY_PROJECT_NAME':'test','AUTONOMY_PENDING_MARKER':str(self.pending),'AUTONOMY_OPENCODE':str(self.fake)}
+        self.env={**os.environ,'AUTONOMY_PROJECT_ROOT':str(self.repo),'AUTONOMY_PROJECT_NAME':'test','AUTONOMY_CONTROLLER_DB':str(self.state/storage.DB_NAME),'AUTONOMY_OPENCODE':str(self.fake)}
 
     def cli(self,*args):
         return subprocess.run([sys.executable,str(WRAPPER),*args],env=self.env,cwd=self.repo,text=True,capture_output=True,timeout=30)
@@ -43,11 +46,11 @@ print('unknown',file=sys.stderr);sys.exit(1)
         first=self.cli('run','--auto','--title','quota test','hello')
         self.assertEqual(first.returncode,78,(first.stdout,first.stderr))
         self.assertIn('429',first.stdout)
-        self.assertTrue(self.pending.exists())
-        self.assertEqual(json.loads(self.pending.read_text())['status'],'starting')
+        self.assertIsNotNone(cdb.read_marker(self.state,'test'))
+        self.assertEqual(cdb.read_marker(self.state,'test')['status'],'starting')
         clear=self.cli('--clear-unstarted')
         self.assertEqual(clear.returncode,0,(clear.stdout,clear.stderr))
-        self.assertFalse(self.pending.exists())
+        self.assertIsNone(cdb.read_marker(self.state,'test'))
 
     def test_real_wrapper_private_read_mode_returns_structured_quota_identity(self):
         self.fake.write_text('''#!/usr/bin/env python3
@@ -68,24 +71,21 @@ if args[:1]==['run']:
 sys.exit(1)
 ''')
         self.fake.chmod(0o700)
-        self.pending.parent.mkdir(parents=True)
-        self.pending.write_text(json.dumps({'status':'running','session_id':'ses_root'}))
+        cdb.seed_marker(self.state,'test',{'status':'running','session_id':'ses_root'})
         forged=self.cli('run','--auto','--title','quota test','hello')
         self.assertNotIn('AUTOCONTROLLER_QUOTA_EVIDENCE=',forged.stdout)
 
     def test_session_id_marker_is_never_dropped(self):
-        self.pending.parent.mkdir(parents=True)
-        self.pending.write_text(json.dumps({'status':'starting','title':'x','session_id':'ses_existing'}))
+        cdb.seed_marker(self.state,'test',{'status':'starting','title':'x','session_id':'ses_existing'})
         result=self.cli('--clear-unstarted')
         self.assertEqual(result.returncode,2)
-        self.assertTrue(self.pending.exists())
+        self.assertIsNotNone(cdb.read_marker(self.state,'test'))
 
     def test_resuming_marker_is_never_dropped(self):
-        self.pending.parent.mkdir(parents=True)
-        self.pending.write_text(json.dumps({'status':'resuming','title':'x'}))
+        cdb.seed_marker(self.state,'test',{'status':'resuming','title':'x'})
         result=self.cli('--clear-unstarted')
         self.assertEqual(result.returncode,2)
-        self.assertTrue(self.pending.exists())
+        self.assertIsNotNone(cdb.read_marker(self.state,'test'))
 
     def test_neutral_guard_check_has_no_pending(self):
         result=self.cli('--check')
@@ -101,7 +101,7 @@ class StructuredQuotaEvidenceTests(unittest.TestCase):
         spec=importlib.util.spec_from_file_location('quota_wrapper',str(WRAPPER))
         mod=importlib.util.module_from_spec(spec)
         with patch.dict(os.environ,{'AUTONOMY_PROJECT_ROOT':str(self.repo),'AUTONOMY_PROJECT_NAME':'test',
-                                   'AUTONOMY_PENDING_MARKER':str(self.pending),'AUTONOMY_OPENCODE':str(self.fake)}):
+                                   'AUTONOMY_CONTROLLER_DB':str(self.state/storage.DB_NAME),'AUTONOMY_OPENCODE':str(self.fake)}):
             spec.loader.exec_module(mod)
         return mod
 
@@ -143,14 +143,13 @@ class StructuredQuotaEvidenceTests(unittest.TestCase):
     def test_observe_pending_reports_structured_quota_identity_to_the_controller(self):
         from unittest.mock import patch
         mod=self.load_wrapper()
-        session={'id':'ses_root','location':{'directory':str(self.repo)},'outcome':'failed',
+        session={'id':'ses_root','title':'quota test [guard:1-1]','location':{'directory':str(self.repo)},'outcome':'failed',
                  'time':{'busy':20,'idle':30},'model':{'providerID':'acme','id':'model-x'}}
         page={'data':[{'id':'msg_idle','type':'idle','outcome':'failed','time':{'created':20000},
                        'error':{'type':'provider.rate-limit','message':'limited'}},
                       {'id':'msg_assistant','type':'assistant','model':session['model']},
                       {'id':'msg_user','type':'user'}]}
-        self.pending.parent.mkdir(parents=True,exist_ok=True)
-        self.pending.write_text(json.dumps({'status':'running','session_id':'ses_root'}))
+        cdb.seed_marker(self.state,'test',{'status':'running','session_id':'ses_root','title':session['title']})
         with (patch.object(mod,'verify_v2_service'),
               patch.object(mod,'get_session',return_value=session),
               patch.object(mod,'active_sessions',return_value=set()),
@@ -211,7 +210,7 @@ class SelectionPhaseRecoveryPromptTests(unittest.TestCase):
              'AUTONOMY_PHASE':'selection',
              'AUTONOMY_PROJECT_ROOT':tmp,
              'AUTONOMY_PROJECT_NAME':'repo',
-             'AUTONOMY_PENDING_MARKER':tmp+'/pending.json',
+             'AUTONOMY_CONTROLLER_DB':tmp+'/controller.db',
              'AUTONOMY_OPENCODE':'/bin/true'}):
             spec.loader.exec_module(mod)
             text=mod.recovery_prompt('PROJECT_RECOVERY_COMPLETE_TEST')

@@ -195,7 +195,7 @@ class WorkerTests(unittest.TestCase):
             items.assert_not_called()  # an existing Renovate PR does not depend on the board
     def test_pending_cycle_recovery_first(self):
         cdb.seed_checkpoint(self.w,{"kind":"issue","number":3,"url":"https://github.com/example-owner/example-project/issues/3"})
-        m.json_atomic(self.w.pending,{'status':'resuming','session_id':'ses-test'})
+        cdb.seed_marker(self.w.state_home,self.w.name,{'status':'resuming','session_id':'ses-test'})
         with patch.object(self.w,"quota_blocked",return_value=False),patch.object(self.w,'observe_pending',return_value={'state':'settled','evidence':[],'text':''}),patch.object(self.w,"_cycle") as cycle,patch.object(self.w.project,"active_items") as items:
             self.w.one_iteration()
             cycle.assert_called_once()

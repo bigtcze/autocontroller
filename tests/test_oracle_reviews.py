@@ -17,7 +17,7 @@ HEAD_TREE = 'a' * 40
 
 def load_wrapper(tmp):
     env = {'AUTONOMY_PROJECT_ROOT': tmp, 'AUTONOMY_PROJECT_NAME': PROJECT,
-           'AUTONOMY_PENDING_MARKER': tmp + '/pending.json', 'AUTONOMY_OPENCODE': '/bin/true'}
+           'AUTONOMY_CONTROLLER_DB': tmp + '/controller.db', 'AUTONOMY_OPENCODE': '/bin/true'}
     with patch.dict(os.environ, env):
         spec = importlib.util.spec_from_file_location('oracle_wrapper', str(WRAPPER))
         mod = importlib.util.module_from_spec(spec)
@@ -253,7 +253,7 @@ class OracleReviewsTests(unittest.TestCase):
         import subprocess
         import sys
         env = {**os.environ, 'AUTONOMY_PROJECT_ROOT': self.tmp, 'AUTONOMY_PROJECT_NAME': PROJECT,
-               'AUTONOMY_PENDING_MARKER': self.tmp + '/pending.json', 'AUTONOMY_OPENCODE': '/bin/false'}
+               'AUTONOMY_CONTROLLER_DB': self.tmp + '/controller.db', 'AUTONOMY_OPENCODE': '/bin/false'}
         proc = subprocess.run([sys.executable, str(WRAPPER), '--oracle-reviews', 'kind', '5', HEAD_TREE],
                               env=env, cwd=self.tmp, text=True, capture_output=True, timeout=30)
         self.assertNotEqual(proc.returncode, 0)

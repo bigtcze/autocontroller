@@ -44,8 +44,8 @@ class ReviewTransition(unittest.TestCase):
         (pdir/'cycle.json').write_text(json.dumps(cp),encoding='utf-8')
         if retries is not None:
             (pdir/'retries.json').write_text(json.dumps(retries),encoding='utf-8')
-        if pending is not None:  # the pre-upgrade wrapper marker exists when the import runs (legacy_review_resume)
-            self.w.pending.write_text(json.dumps(pending),encoding='utf-8')
+        if pending is not None:  # the pre-upgrade v1.0.0 cycle.pending file, read by the import (legacy_review_resume)
+            (pdir/'cycle.pending').write_text(json.dumps(pending),encoding='utf-8')
         store=storage.Store(self.w.state_home/storage.DB_NAME)
         self.addCleanup(store.close)
         config={'projects':[{'name':'demo','repo':'org/demo','directory':str(self.w.cfg['directory'])}]}
@@ -94,7 +94,7 @@ class ReviewTransition(unittest.TestCase):
     def test_legacy_pending_review_is_drained_before_new_agent_work(self):
         self.checkpoint(pending={'status':'resuming','session_id':'ses-review'})
         self.patches()
-        with patch.object(self.w,'run_wrapper',side_effect=lambda prompt,*args,**kw:(self.prompts.append(prompt),self.w.pending.unlink(),(0,'Old read-only reviewer output'))[-1]):
+        with patch.object(self.w,'run_wrapper',side_effect=lambda prompt,*args,**kw:(self.prompts.append(prompt),cdb.release_marker(self.w.state_home,self.w.name),(0,'Old read-only reviewer output'))[-1]):
             self.w._cycle('issue',68,URL,None)
         saved=cdb.read_checkpoint(self.w)
         self.assertEqual(saved['phase'],'code')

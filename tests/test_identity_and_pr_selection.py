@@ -74,7 +74,7 @@ class RenovateCycleRefusalTests(unittest.TestCase):
         fork=renovate_pr(8,head={'ref':'renovate/pkg-8','sha':SHA,'repo':{'full_name':'attacker/repo'}})
         checkpoint={'kind':'renovate','number':8,'url':URL,'phase':'code','started':0}
         cdb.seed_checkpoint(self.w,checkpoint)
-        m.json_atomic(self.w.pending,{'status':'resuming','session_id':'ses-test'})
+        cdb.seed_marker(self.w.state_home,self.w.name,{'status':'resuming','session_id':'ses-test'})
         with patch.object(self.w,'related_pr',return_value=fork),patch.object(self.w,'run_wrapper') as run:
             self.w._cycle('renovate',8,URL,None)
         run.assert_not_called()

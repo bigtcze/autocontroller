@@ -13,6 +13,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import controller_db as cdb
 from pathlib import Path
 from unittest import mock
 
@@ -171,19 +172,56 @@ class BusyStoreDoesNotStopControllerTests(unittest.TestCase):
                "project_owner": "example-owner", "project_number": 7}
         glob = {"state_dir": str(self.state), "wrapper": str(self.base / "wrapper"),
                 "opencode": str(self.base / "oc"), "poll_seconds": 300}
+        cdb.register_project(self.state, "app", "example-owner/app", self.base / "checkout")
         self.worker = self.ctl.ProjectWorker(cfg, glob, threading.Event(), threading.Lock())
+        self.addCleanup(self.worker.close)
         self.worker.pdir.mkdir(parents=True, exist_ok=True)
         ensure_db(self.state / storage.DB_NAME)
 
     def test_wrapper_failed_with_busy_store_retains_checkpoint_and_returns_true(self):
-        self.worker.pending.parent.mkdir(parents=True, exist_ok=True)
-        self.worker.pending.write_text("{}", encoding="utf-8")
+        cdb.seed_marker(self.worker.state_home, self.worker.name, {"started": 1.0, "status": "running"})
         busy = storage.StorageBusy("controller database busy: test")
         with mock.patch.object(self.worker, "observe_pending", side_effect=busy), \
              mock.patch.object(self.worker, "notice") as notice:
             self.assertTrue(self.worker.wrapper_failed(), "a busy store must defer, not report a clean failure")
         notice.assert_called_once()
         self.assertEqual(notice.call_args.args[0], "pending-observation")
+
+    def test_wrapper_failed_with_busy_marker_read_defers_not_clean_failure(self):
+        # The marker read itself (has_marker) is inside the same catch: a busy store there must also defer.
+        busy = storage.StorageBusy("controller database busy: marker read")
+        with mock.patch.object(self.worker, "has_marker", side_effect=busy), \
+             mock.patch.object(self.worker, "notice") as notice:
+            self.assertTrue(self.worker.wrapper_failed(), "a busy marker read must defer, not report a clean failure")
+        self.assertEqual(notice.call_args.args[0], "pending-observation")
+
+    def test_failed_boot_cleanup_isolates_a_project_whose_marker_read_fails(self):
+        # One project's failing marker read must not skip the other project's interruption or any close().
+        bad, good = mock.MagicMock(name="bad"), mock.MagicMock(name="good")
+        bad.name, good.name = "bad", "good"
+        bad.has_marker.side_effect = storage.StorageBusy("busy: bad marker")
+        good.has_marker.return_value = True
+        built = {"bad": bad, "good": good}
+        with mock.patch.object(self.ctl, "ProjectWorker", side_effect=lambda p, *a: built[p]):
+            self.ctl._interrupt_owned_at_failed_boot(["bad", "good"], {}, threading.Event(), threading.Lock())
+        good.interrupt_memory_session.assert_called_once_with()
+        bad.interrupt_memory_session.assert_called_once_with()  # has=True on the failed read: --interrupt-owned decides
+        bad.close.assert_called_once_with()
+        good.close.assert_called_once_with()
+
+    def test_failed_boot_cleanup_survives_a_worker_that_cannot_open(self):
+        good = mock.MagicMock(name="good")
+        good.name = "good"
+        good.has_marker.return_value = True
+
+        def build(project, *a):
+            if project == "broken":
+                raise RuntimeError("cannot open")
+            return good
+        with mock.patch.object(self.ctl, "ProjectWorker", side_effect=build):
+            self.ctl._interrupt_owned_at_failed_boot(["broken", "good"], {}, threading.Event(), threading.Lock())
+        good.interrupt_memory_session.assert_called_once_with()
+        good.close.assert_called_once_with()
 
     def test_quota_tick_busy_is_in_the_main_loop_catch_set(self):
         # The main loop catches quota.tick failures with this exact tuple (autonomy-controller.py, quota_status).

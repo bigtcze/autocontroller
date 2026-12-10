@@ -9,15 +9,18 @@ import sys
 import tempfile
 import time
 import urllib.parse
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path, PurePosixPath
 
+import storage
 from ai_quota import QUOTA_ERROR_TYPES, paid_admission, project_attribution, ref_identity, variant_of
 
 ROOT = Path(os.environ["AUTONOMY_PROJECT_ROOT"]).expanduser().resolve()
 PROJECT_NAME = os.environ["AUTONOMY_PROJECT_NAME"]
 REAL = os.environ.get("AUTONOMY_OPENCODE", str(Path.home() / ".opencode/bin/opencode"))
-STATE = Path(os.environ["AUTONOMY_PENDING_MARKER"]).expanduser()
+# controller.db for the pending marker (the project's unreleased execution row). Opened per operation, never cached.
+# Separate from AUTONOMY_QUOTA_STATE, which only opts into quota-managed mode.
+DB_PATH = os.environ.get("AUTONOMY_CONTROLLER_DB")
 
 QUIET_SECONDS = 60
 # How long --interrupt-owned waits for the owned sessions to drain before failing closed.
@@ -297,81 +300,63 @@ def current_boot_id():
         return None
 
 
-def load_marker():
+@contextmanager
+def marker_store():
+    """controller.db for one marker operation: opened and closed per call, never shared across calls."""
+    if not DB_PATH:
+        raise RuntimeError("Controller database path is not configured; pending cycle state is unavailable")
+    store = storage.Store(DB_PATH)
     try:
-        marker = json.loads(STATE.read_text())
-    except OSError as exc:
+        yield store
+    finally:
+        store.close()
+
+
+def marker_exists():
+    with marker_store() as store:
+        return store.load_marker(PROJECT_NAME) is not None
+
+
+def load_marker():
+    with marker_store() as store:
+        marker = store.load_marker(PROJECT_NAME)
+    if marker is None:
         raise RuntimeError(
             "Cannot read pending cycle marker"
-        ) from exc
-    except json.JSONDecodeError as exc:
-        raise RuntimeError(
-            "Pending cycle marker contains invalid JSON"
-        ) from exc
-
-    if not isinstance(marker, dict):
-        raise RuntimeError(
-            "Pending cycle marker is not an object"
         )
-
     return marker
 
 
+def release_marker():
+    """Unlink: release the project's pending execution (one transaction)."""
+    with marker_store() as store:
+        with store.write() as tx:
+            tx.release_marker(PROJECT_NAME)
+
+
 def save_marker(marker, exclusive=False):
-    STATE.parent.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
+    """Exclusive create (one unreleased execution per project) or whole-marker replace, each one transaction.
 
-    payload = (
-        json.dumps(
-            marker,
-            ensure_ascii=False,
-            sort_keys=True,
-        )
-        + "\n"
-    )
-
-    if exclusive:
-        fd = os.open(
-            STATE,
-            os.O_CREAT | os.O_EXCL | os.O_WRONLY,
-            0o600,
-        )
-
-        with os.fdopen(fd, "w") as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-
-        return
-
-    temporary = STATE.with_name(
-        f".{STATE.name}.{os.getpid()}.tmp"
-    )
-
-    fd = os.open(
-        temporary,
-        os.O_CREAT | os.O_TRUNC | os.O_WRONLY,
-        0o600,
-    )
-
-    try:
-        with os.fdopen(fd, "w") as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-
-        os.replace(
-            temporary,
-            STATE,
-        )
-
-    finally:
-        try:
-            temporary.unlink()
-        except FileNotFoundError:
-            pass
+    Lost exclusivity raises FileExistsError, the same error the O_EXCL create raised before.
+    """
+    with marker_store() as store:
+        if exclusive:
+            if not marker.get("title"):
+                raise RuntimeError("a new pending marker needs a unique title")
+            try:
+                with store.write() as tx:
+                    tx.create_marker(PROJECT_NAME, marker)
+            except storage.MarkerExists as exc:
+                raise FileExistsError(str(exc)) from exc
+            return
+        with store.write() as tx:
+            exists, title = tx.marker_title(PROJECT_NAME)
+            if not exists:
+                raise RuntimeError("Cannot read pending cycle marker")
+            try:
+                tx.replace_marker(PROJECT_NAME, marker, expected_title=title)
+            except storage.StorageError as exc:
+                raise RuntimeError("Cannot read pending cycle marker") from exc
 
 
 def previous_guard_alive(marker):
@@ -806,7 +791,7 @@ def finish_recovery(session_id, marker, quota_context=None):
             "Repository is not ready after recovery"
         )
 
-    STATE.unlink()
+    release_marker()
 
     log(
         "Recovered cycle completed; "
@@ -1041,7 +1026,7 @@ def recover_pending_cycle():
 def checkpoint_pending_marker():
     verify_v2_service()
 
-    if not STATE.exists():
+    if not marker_exists():
         print("No pending marker.")
         return 0
 
@@ -1163,7 +1148,7 @@ def guard_check():
 
     sessions = active_sessions()
     ready = repo_ready()
-    pending = STATE.exists()
+    pending = marker_exists()
 
     print("Repository ready:", ready)
     print("Pending marker:", pending)
@@ -1191,7 +1176,7 @@ def clear_unstarted():
     The controller will retry the same task (never pick unrelated work).
     """
     verify_v2_service()
-    if not STATE.exists():
+    if not marker_exists():
         raise RuntimeError("No quota marker to clear")
     marker=load_marker()
     if marker.get("session_id") and os.environ.get("AUTONOMY_QUOTA_STATE"):
@@ -1212,7 +1197,7 @@ def clear_unstarted():
             raise RuntimeError("Pending root title is not unique; refusing removal")
         if active_sessions() or not repo_ready():
             raise RuntimeError("Session active or checkout not safe to retry; refusing removal")
-        STATE.unlink()
+        release_marker()
         log("Cleared verified unstarted session marker; same task may retry")
         return 0
     if marker.get("status")!="starting" or previous_guard_alive(marker):
@@ -1229,12 +1214,12 @@ def clear_unstarted():
             _verify_preallocated_session(existing,session_id,title)
             if not repo_ready():
                 raise RuntimeError("Checkout not safe to retry")
-            STATE.unlink()
+            release_marker()
             log("Cleared exact owned but unstarted session marker; same task may retry")
             return 0
     if not repo_ready():
         raise RuntimeError("Checkout not safe to retry")
-    STATE.unlink()
+    release_marker()
     log("Cleared verified pre-session marker; same task may retry")
     return 0
 
@@ -1242,7 +1227,7 @@ def clear_unstarted():
 def interrupt_owned():
     """Interrupt only the root and descendants proven by this guard's marker."""
     verify_v2_service()
-    if not STATE.exists(): return 0
+    if not marker_exists(): return 0
     marker=load_marker()
     root=resolve_pending_root(marker)
     if root is None:
@@ -1267,7 +1252,7 @@ def retire_timed_out_root():
     and the checkout is in a safe state. Any ambiguity preserves the marker and fails closed.
     """
     verify_v2_service()
-    if not STATE.exists(): return 0
+    if not marker_exists(): return 0
     marker=load_marker()
     if previous_guard_alive(marker):
         raise RuntimeError("Previous guard process is still running: PID " + str(marker.get("pid")))
@@ -1279,7 +1264,7 @@ def retire_timed_out_root():
     interrupt_owned()
     if active_sessions(): raise RuntimeError("Project sessions still active after interrupt; marker preserved")
     if not repo_ready(): raise RuntimeError("Checkout not safe to replace the timed-out root")
-    STATE.unlink()
+    release_marker()
     log("Retired timed-out recovery root " + str(retired) + "; fresh root may start for the same task")
     return 0
 
@@ -1629,7 +1614,7 @@ def _native_execution_state(session_id, session=None, *, allow_closed_worker=Fal
 
 def observe_pending():
     verify_v2_service()
-    if not STATE.exists():
+    if not marker_exists():
         return {"state": "unstarted", "evidence": [], "text": "", "head_before": None}
     marker = load_marker()
     root_id = marker.get("session_id")
@@ -1917,7 +1902,7 @@ def release_settled():
             raise RuntimeError("Durable settlement no longer matches accepted message")
     if not repo_ready():
         raise RuntimeError("Checkout not safe to release")
-    STATE.unlink()
+    release_marker()
     log("Settled cycle released; next cycle permitted")
     return 0
 
@@ -1998,12 +1983,12 @@ def main():
 
         # A previous cycle always wins over fresh roadmap work.
         reuse_session = None
-        if STATE.exists():
+        if marker_exists():
             recovery_result = recover_pending_cycle()
             if recovery_result is True:
                 sys.exit(0)
             reuse_session = (load_marker().get("session_id")
-                             if STATE.exists() and recovery_result != "absent" else None)
+                             if marker_exists() and recovery_result != "absent" else None)
 
         if not repo_ready():
             raise RuntimeError(
@@ -2056,7 +2041,7 @@ def main():
             "--title",
         )
 
-        retry_marker = load_marker() if STATE.exists() and os.environ.get("AUTONOMY_QUOTA_STATE") else {}
+        retry_marker = load_marker() if marker_exists() and os.environ.get("AUTONOMY_QUOTA_STATE") else {}
         retry_preallocation = (retry_marker.get("status") == "starting"
                                and retry_marker.get("session_allocated") is False)
         unique_title = (
@@ -2077,7 +2062,7 @@ def main():
         )
 
         quota_managed = bool(os.environ.get("AUTONOMY_QUOTA_STATE"))
-        session_id = reuse_session or (load_marker().get("session_id") if STATE.exists() and quota_managed else None) or ("ses_" + secrets.token_hex(16) if quota_managed else None)
+        session_id = reuse_session or (load_marker().get("session_id") if marker_exists() and quota_managed else None) or ("ses_" + secrets.token_hex(16) if quota_managed else None)
         marker = load_marker() if reuse_session or retry_preallocation else {
             "started": time.time(),
             "pid": os.getpid(),

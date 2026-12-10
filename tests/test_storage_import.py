@@ -93,6 +93,17 @@ class ImportSmokeTests(unittest.TestCase):
             "SELECT COUNT(*) FROM tasks t JOIN projects p ON p.id = t.project_id "
             "WHERE p.name = 'gamma' AND t.owned = 1").fetchone()[0], 0)
 
+    def test_title_less_cycle_pending_imports_without_a_title(self):
+        # A v1.0.0 marker may lack a title: it imports as an absent title, never an invented legacy:<project> one.
+        _write(self.pdir / "cycle.json", {"kind": "issue", "number": 7, "url": "u", "phase": "code", "started": 1.0})
+        _write(self.pdir / "cycle.pending", {"status": "running", "pid": 4, "session_id": "ses_1", "started": 2.0})
+        self.run_import()
+        marker = self.store.load_marker("demo")
+        self.assertEqual(marker["status"], "running")
+        self.assertEqual(marker["session_id"], "ses_1")
+        self.assertNotIn("title", marker)
+        self.assertNotIn("title", self.store.load_execution("demo"))
+
     def test_release_verify_hold_loads_and_survives_save(self):
         _write(self.pdir / "cycle.json", {"kind": "issue", "number": 3, "url": "u", "phase": "release-verify",
                                           "started": 1.0})

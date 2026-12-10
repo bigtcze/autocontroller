@@ -54,7 +54,7 @@ class UnifiedRecoveryBase(unittest.TestCase):
                                       threading.Event(), threading.Lock())
         self.addCleanup(lambda: self.worker._db and self.worker._db.close())
         # A fresh state directory has no pending wrapper marker, so the restore sees a clean checkout.
-        self.assertFalse(self.worker.pending.exists())
+        self.assertFalse(self.worker.has_marker())
 
     def import_legacy(self, *, retries=None, cycle=None):
         """Write v1.0.0 files for this project and import them into controller.db, as activation does."""
@@ -348,7 +348,7 @@ class PromptContractTests(unittest.TestCase):
                                                       str(ROOT / 'opencode-project-safe.py'))
         wrapper = importlib.util.module_from_spec(spec)
         with patch.dict('os.environ', {'AUTONOMY_PROJECT_ROOT': str(ROOT), 'AUTONOMY_PROJECT_NAME': 'demo',
-                                       'AUTONOMY_PENDING_MARKER': '/tmp/unified-recovery-marker.json',
+                                       'AUTONOMY_CONTROLLER_DB': '/tmp/unified-recovery-controller.db',
                                        'AUTONOMY_OPENCODE': '/tmp/opencode'}):
             spec.loader.exec_module(wrapper)
         text = wrapper.recovery_prompt('nonce-1')

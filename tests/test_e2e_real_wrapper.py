@@ -18,6 +18,41 @@ import e2e_world as ew
 from test_e2e_controller import E2EBase, R, SHA_ISSUE
 import storage  # noqa: E402
 from controller_db import read_quota, seed_quota  # noqa: E402
+import controller_db as cdb  # noqa: E402
+
+
+class MarkerRow:
+    """The pending marker of one project, as the old ``cycle.pending`` file API (exists/read_text/write_text/unlink).
+
+    Every operation goes through controller.db; ``parent`` is the project's harness folder for legacy callers.
+    """
+
+    def __init__(self, state_home, project):
+        self.state_home = Path(state_home)
+        self.project = project
+        self.parent = self.state_home / 'projects' / project
+
+    def exists(self) -> bool:
+        return cdb.read_marker(self.state_home, self.project) is not None
+
+    def read_text(self, encoding=None) -> str:
+        marker = cdb.read_marker(self.state_home, self.project)
+        if marker is None:
+            raise FileNotFoundError(f'no pending marker for {self.project}')
+        return json.dumps(marker)
+
+    def write_text(self, text: str, encoding=None) -> int:
+        cdb.seed_marker(self.state_home, self.project, json.loads(text))
+        return len(text)
+
+    def unlink(self, missing_ok: bool = False) -> None:
+        if self.exists():
+            cdb.release_marker(self.state_home, self.project)
+        elif not missing_ok:
+            raise FileNotFoundError(f'no pending marker for {self.project}')
+
+    def __str__(self) -> str:
+        return str(self.state_home / storage.DB_NAME)
 
 
 class RealWrapperBase(E2EBase):
@@ -36,7 +71,8 @@ class RealWrapperBase(E2EBase):
         return [r for r in parsed if r.get('kind') == kind]
 
     def pending_marker(self):
-        return self.world.state / 'projects' / 'alpha' / 'cycle.pending'
+        """The project's pending marker as a small file-like view over controller.db (the marker is a DB row)."""
+        return MarkerRow(self.world.state, 'alpha')
 
 
 
@@ -379,7 +415,7 @@ class RealWrapperNativeQuotaTests(RealWrapperBase):
                                                'output': f'AUTOCONTROLLER_SELECT_ISSUE #{issue}'})
         op._execution(self.world.e2e, root, 'succeeded')
         # This marker was written before the restarted turn completed, not after its final response.
-        self.pending_marker().write_text(json.dumps({'status': 'running', 'session_id': root}), encoding='utf-8')
+        cdb.seed_marker(self.world.state, 'alpha', {'status': 'running', 'session_id': root})
         self.drive('alpha', 1)
         self.assertFalse(self.pending_marker().exists())
         self.assertEqual(self.rows('resume'), [], 'deterministic settlement never sends a recovery prompt')
@@ -399,7 +435,7 @@ class PreAdmissionEvidenceRereadTests(RealWrapperBase):
         mod = importlib.util.module_from_spec(spec)
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
                 'AUTONOMY_PROJECT_ROOT': tmp, 'AUTONOMY_PROJECT_NAME': 'repo',
-                'AUTONOMY_PENDING_MARKER': tmp + '/pending.json', 'AUTONOMY_OPENCODE': '/bin/true'}):
+                'AUTONOMY_CONTROLLER_DB': tmp + '/controller.db', 'AUTONOMY_OPENCODE': '/bin/true'}):
             spec.loader.exec_module(mod)
         return mod
 

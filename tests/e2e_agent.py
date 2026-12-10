@@ -39,9 +39,24 @@ QUOTA_RC = 78
 UNMODELLED_RC = 97
 
 
-def e2e_dir(pending_marker: str) -> Path:
-    # <state_home>/projects/<name>/cycle.pending  ->  <state_home>/e2e
-    return Path(pending_marker).resolve().parents[2] / 'e2e'
+def e2e_dir(controller_db: str) -> Path:
+    # <state_home>/controller.db  ->  <state_home>/e2e  (the state home holds controller.db and e2e/)
+    return Path(controller_db).resolve().parent / 'e2e'
+
+
+def marker_project_dir(project: str) -> Path:
+    """The harness folder for ``project``'s marker: <state_home>/projects/<project> (state home from AUTONOMY_CONTROLLER_DB)."""
+    return Path(os.environ['AUTONOMY_CONTROLLER_DB']).resolve().parent / 'projects' / project
+
+
+def read_marker_row(project: str) -> dict | None:
+    """The pending marker of ``project`` from controller.db, read-only, closed before returning (None when absent)."""
+    import storage  # test-only import: the e2e harness reads the same DB the wrapper writes
+    store = storage.Store(Path(os.environ['AUTONOMY_CONTROLLER_DB']), readonly=True)
+    try:
+        return store.load_marker(project)
+    finally:
+        store.close()
 
 
 def pop_step(folder: Path, project: str) -> dict | None:
@@ -67,13 +82,19 @@ def log_invocation(folder: Path, record: dict):
             out.write(json.dumps(record, sort_keys=True) + '\n')
 
 
-def clear_unstarted_quota(marker: Path) -> int:
-    if not marker.exists():
+def clear_unstarted_quota(project: str) -> int:
+    data = read_marker_row(project)
+    if data is None:
         return 0
-    data = json.loads(marker.read_text(encoding='utf-8'))
     if data.get('status') != 'starting' or data.get('session_id'):
         return 2
-    marker.unlink()
+    import storage  # test-only: release the same row the wrapper would unlink
+    store = storage.Store(Path(os.environ['AUTONOMY_CONTROLLER_DB']))
+    try:
+        with store.write() as tx:
+            tx.release_marker(project)
+    finally:
+        store.close()
     return 0
 
 
@@ -187,7 +208,7 @@ def record_oracle_review(folder: Path, project: str, kind: str, number: str, *, 
 
 
 def perform_step(folder: Path, pdir: Path, project: str, step: dict, title: str,
-                 marker: Path | None) -> int:
+                 marker: str | None) -> int:
     """The single step engine shared by both modes. Returns the session rc."""
     from e2e_github import FakeGitHub, tree_of  # imported lazily: only needed when a step touches GitHub
     if step.get('actions') or step.get('outage_after') or step.get('oracle_review'):
@@ -230,7 +251,13 @@ def perform_step(folder: Path, pdir: Path, project: str, step: dict, title: str,
         if marker is None:
             print('scripted marker is not available in real-wrapper mode', file=sys.stderr)
             return UNMODELLED_RC
-        marker.write_text(json.dumps({'status': 'starting', 'title': title}), encoding='utf-8')
+        import storage  # test-only: the scripted wrapper's marker is the same controller.db row
+        store = storage.Store(Path(os.environ['AUTONOMY_CONTROLLER_DB']))
+        try:
+            with store.write() as tx:
+                tx.create_marker(marker, {'status': 'starting', 'title': title})
+        finally:
+            store.close()
     if step.get('output'):
         print(step['output'])
     return int(step.get('rc', 0))
@@ -238,15 +265,10 @@ def perform_step(folder: Path, pdir: Path, project: str, step: dict, title: str,
 
 def run_session(argv: list[str]) -> int:
     """Scripted-wrapper mode: the controller started this file where the wrapper would run."""
-    marker = Path(os.environ['AUTONOMY_PENDING_MARKER'])
-    folder = e2e_dir(str(marker))
+    project = os.environ['AUTONOMY_PROJECT_NAME']
+    folder = e2e_dir(os.environ['AUTONOMY_CONTROLLER_DB'])
     if argv[:1] == ['--observe-pending']:
-        state = {}
-        if marker.exists():
-            try:
-                state = json.loads(marker.read_text(encoding='utf-8'))
-            except (OSError, json.JSONDecodeError):
-                state = {}
+        state = read_marker_row(project) or {}
         result = state.get('observe_pending', {
             'state': 'unstarted' if not state.get('session_id') else 'unresolved',
             'evidence': [], 'text': '', 'head_before': state.get('head_before'),
@@ -254,7 +276,7 @@ def run_session(argv: list[str]) -> int:
         print(json.dumps(result, sort_keys=True))
         return 0
     if argv[:1] == ['--clear-unstarted']:
-        rc = clear_unstarted_quota(marker)
+        rc = clear_unstarted_quota(project)
         log_invocation(folder, {'kind': 'clear_unstarted', 'project': os.environ.get('AUTONOMY_PROJECT_NAME'), 'rc': rc})
         return rc
     if argv[:1] == ['--interrupt-owned']:
@@ -285,7 +307,7 @@ def run_session(argv: list[str]) -> int:
     if step is None:
         print(f'UNSCRIPTED AI SESSION for project {project} phase {phase}', file=sys.stderr)
         return 97
-    return perform_step(folder, marker.parent, project, step, title, marker)
+    return perform_step(folder, marker_project_dir(project), project, step, title, project)
 
 
 if __name__ == '__main__':

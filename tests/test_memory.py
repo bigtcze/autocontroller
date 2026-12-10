@@ -1,5 +1,6 @@
 """Offline tests for the Engram policy and lifecycle; upstream binary not mocked as real."""
 import hashlib
+import controller_db as cdb
 import importlib.util
 import io
 import json
@@ -132,7 +133,9 @@ class RuntimeTests(unittest.TestCase):
         self.addCleanup(self.r.close)
     def old(self):
         p=self.r.root/'gen-0123456789abcdef';p.mkdir();(p/'engram').write_text('old');(p/'data').mkdir()
-        with sqlite3.connect(p/'data/engram.db') as c:c.execute('CREATE TABLE knowledge (v TEXT)');c.execute("INSERT INTO knowledge VALUES ('lesson')")
+        c=sqlite3.connect(p/'data/engram.db')
+        try:c.execute('CREATE TABLE knowledge (v TEXT)');c.execute("INSERT INTO knowledge VALUES ('lesson')");c.commit()
+        finally:c.close()
         m.atomic(self.r.active,{'generation':p.name,'version':'v3.1.0'});return p
     def archive(self):
         stream=io.BytesIO()
@@ -144,7 +147,9 @@ class RuntimeTests(unittest.TestCase):
         def dl(url,max_bytes):return data if url=='asset' else (hashlib.sha256(data).hexdigest()+'  engram.tar.gz\n').encode()
         def start(folder):
             self.assertTrue(old.exists());self.assertEqual(self.r.current(),old)
-            with sqlite3.connect(folder/'data/engram.db') as c:self.assertEqual(c.execute('SELECT v FROM knowledge').fetchone(),('lesson',))
+            c=sqlite3.connect(folder/'data/engram.db')
+            try:self.assertEqual(c.execute('SELECT v FROM knowledge').fetchone(),('lesson',))
+            finally:c.close()
             return {'version':'3.2.0'}
         with patch.object(self.r,'download',side_effect=dl),patch.object(self.r,'start_process',side_effect=start):new=self.r.stage(old,release)
         self.assertEqual(self.r.current(),new);self.assertFalse(old.exists())
@@ -160,7 +165,9 @@ class RuntimeTests(unittest.TestCase):
             (folder/'data/engram.db').write_bytes(b'broken');raise m.MemoryError('failed migration')
         with patch.object(self.r,'download',side_effect=dl),patch.object(self.r,'start_process',side_effect=broken):
             with self.assertRaises(m.MemoryError):self.r.stage(old,('v3.2.0','asset','checks','engram.tar.gz'))
-        with sqlite3.connect(old/'data/engram.db') as c:self.assertEqual(c.execute('SELECT v FROM knowledge').fetchone(),('lesson',))
+        c=sqlite3.connect(old/'data/engram.db')
+        try:self.assertEqual(c.execute('SELECT v FROM knowledge').fetchone(),('lesson',))
+        finally:c.close()
         self.assertEqual(self.r.current(),old)
     def test_missing_active_database_fails_closed(self):
         old=self.old();(old/'data/engram.db').unlink()
@@ -194,8 +201,11 @@ class ControllerIntegrationTests(unittest.TestCase):
             self.assertTrue(runtime.failed.exists())
     def test_interrupt_uses_only_owned_sessions_and_preserves_marker(self):
         spec=importlib.util.spec_from_file_location('memory_guard',str(Path(__file__).resolve().parents[1]/'opencode-project-safe.py'));mod=importlib.util.module_from_spec(spec)
-        with tempfile.TemporaryDirectory() as tmp,patch.dict(os.environ,{'AUTONOMY_PROJECT_ROOT':tmp,'AUTONOMY_PROJECT_NAME':'repo','AUTONOMY_PENDING_MARKER':tmp+'/marker','AUTONOMY_OPENCODE':'/bin/true'}):
-            spec.loader.exec_module(mod);mod.STATE.touch()
+        with tempfile.TemporaryDirectory() as tmp,patch.dict(os.environ,{'AUTONOMY_PROJECT_ROOT':tmp,'AUTONOMY_PROJECT_NAME':'repo','AUTONOMY_CONTROLLER_DB':tmp+'/controller.db','AUTONOMY_OPENCODE':'/bin/true'}):
+            cdb.register_project(Path(tmp),'repo','own/repo',Path(tmp))
+            cdb.ensure_owned_task(Path(tmp),'repo')
+            cdb.seed_marker(Path(tmp),'repo',{'status':'running','session_id':'ses_root','title':'repo [guard:1-1]'})
+            spec.loader.exec_module(mod)
             with patch.object(mod,'verify_v2_service'),patch.object(mod,'load_marker',return_value={}),patch.object(mod,'resolve_pending_root',return_value='root'),patch.object(mod,'active_sessions',side_effect=[['root','child','foreign'],['foreign']]),patch.object(mod,'root_session_id',side_effect=lambda sid:'root' if sid in ('root','child') else 'foreign'),patch.object(mod,'opencode_api') as api,patch.object(mod.time,'sleep'):
                 self.assertEqual(mod.interrupt_owned(),0)
-                self.assertEqual([x.args[1] for x in api.call_args_list],['/api/session/root/interrupt','/api/session/child/interrupt']);self.assertTrue(mod.STATE.exists())
+                self.assertEqual([x.args[1] for x in api.call_args_list],['/api/session/root/interrupt','/api/session/child/interrupt']);self.assertIsNotNone(cdb.read_marker(Path(tmp),'repo'))

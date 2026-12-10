@@ -88,6 +88,44 @@ class _UnknownIssue(Exception):
     """GitHub answered NOT_FOUND for `repository.issue`: the Issue was deleted or transferred away."""
 
 
+def _interrupt_owned_at_failed_boot(workers, config, stop, quota_lock) -> None:
+    """At a failed boot, interrupt only marker-proven roots of ``workers``; each project is isolated."""
+    # At a failed boot there can still be sessions owned by a previous
+    # controller process. Interrupt only marker-proven roots, not the
+    # shared OpenCode server or unrelated human sessions.
+    interrupters=[]; opened=[]
+    try:
+        for project in workers:
+            try:
+                w=ProjectWorker(project,config,stop,quota_lock)
+            except Exception as exc:
+                LOG.critical("%s: cannot open project at failed boot; no interruption attempted: %s",project,exc)
+                continue
+            opened.append(w)
+            try:
+                has=w.has_marker()
+            except Exception as exc:
+                LOG.critical("%s: cannot read pending marker at failed boot; interruption decided by --interrupt-owned: %s",
+                             project,exc)
+                has=True
+            if has:
+                t=threading.Thread(target=_interrupt_at_failed_boot,args=(w,))
+                t.start(); interrupters.append(t)
+    finally:
+        for t in interrupters: t.join()
+        for w in opened:
+            try: w.close()
+            except Exception: LOG.exception("%s: close failed at failed boot",w.name)
+
+
+def _interrupt_at_failed_boot(worker) -> None:
+    """Interrupt one project's marker-proven session at a failed boot; a failure stays with that project."""
+    try:
+        worker.interrupt_memory_session()
+    except Exception:
+        LOG.critical("%s: interruption at failed boot raised; checkpoint retained", worker.name, exc_info=True)
+
+
 def _is_unknown_issue(payload: object) -> bool:
     """True only for GitHub's answer to a missing Issue: every error is NOT_FOUND on `repository.issue` and that
     Issue is null. Any other error, or a missing repository, is not this answer and fails closed."""
@@ -1099,8 +1137,6 @@ class ProjectWorker:
         self.lock_path=INSTALL_ROOT_LOCK
         self.park_poll=PARK_POLL_SECONDS
         self.pdir=self.state_home/"projects"/self.name
-        self.pending=self.pdir/"cycle.pending"
-        # Still file-backed until their readers convert (slice 3a in progress); the DB-backed ones are gone.
         # One shared Store per worker, opened on first use: construction (--check) never opens or creates the DB.
         self._db=None
         self._db_lock=threading.Lock()  # the lazy open is shared by the worker thread and any caller
@@ -1202,8 +1238,16 @@ class ProjectWorker:
 
     def env(self)->dict:
         return {**os.environ,"AUTONOMY_PROJECT_ROOT":str(self.directory),
-                "AUTONOMY_PROJECT_NAME":self.name,"AUTONOMY_PENDING_MARKER":str(self.pending),
-                "AUTONOMY_OPENCODE":self.openc,"AUTONOMY_QUOTA_STATE":str(self.state_home/storage.DB_NAME)}
+                "AUTONOMY_PROJECT_NAME":self.name,
+                "AUTONOMY_OPENCODE":self.openc,"AUTONOMY_QUOTA_STATE":str(self.state_home/storage.DB_NAME),
+                "AUTONOMY_CONTROLLER_DB":str(self.state_home/storage.DB_NAME)}
+
+    def marker(self)->dict|None:
+        """The wrapper's pending marker (the project's unreleased execution row), or None."""
+        return self.db.load_marker(self.name)
+
+    def has_marker(self)->bool:
+        return self.marker() is not None
 
     def retry_map(self)->dict:
         return self.db.load_retries(self.name)
@@ -1303,9 +1347,9 @@ class ProjectWorker:
 
     def wrapper_failed(self) -> bool:
         """Return whether failure handling must defer to the already-owned execution."""
-        if not self.pending.exists():
-            return self.quota_blocked() or drain_requested(self.state_home,self.lock_path)
         try:
+            if not self.has_marker():
+                return self.quota_blocked() or drain_requested(self.state_home,self.lock_path)
             observation=self.observe_pending()
         except (ControllerError,storage.StorageError,sqlite3.Error):
             self.notice("pending-observation","OpenCode pending execution could not be verified; checkpoint retained")
@@ -1402,7 +1446,7 @@ class ProjectWorker:
             tx.set_runtime(self.name,{"memory_interrupt_pending":1 if pending else 0})
 
     def interrupt_memory_session(self):
-        if not self.pending.exists():
+        if not self.has_marker():
             self.set_memory_interrupt(False)
             return
         self.set_memory_interrupt(True)
@@ -1437,7 +1481,7 @@ class ProjectWorker:
         env=self.env()
         env["AUTONOMY_PHASE"]=phase
         self.memory_gate()
-        recovering=self.pending.exists()
+        recovering=self.has_marker()
         budgeted=recovering and phase in self.RECOVERY_PHASES
         if budgeted:
             self.admit_recovery(kind,number,phase)
@@ -1458,14 +1502,14 @@ class ProjectWorker:
                     return 75,"fresh-root request refused; budget reset, same-root recovery retried"
                 LOG.critical("%s: timed-out recovery root not verified inactive; fresh root deferred, checkpoint retained: %s",self.name,exc)
                 return 75,"previous root not verified inactive; fresh root deferred, checkpoint retained"
-            recovering=self.pending.exists()
+            recovering=self.has_marker()
             budgeted=False  # the retired root is gone: this admission is a fresh root, not a recovery attempt
             # Only a replaced root carries the failure context; the record is consumed either way.
             prompt=self.consume_recovery_context(kind,number)+prompt
         elif not recovering:
             self.set_recovery_record(None)
         if self.global_cfg.get("_memory_runtime") is not None and phase != "selection":
-            token=learning.grant(self.state_home,self.pdir,self.repo,kind,number,self.pending.exists())
+            token=learning.grant(self.state_home,self.pdir,self.repo,kind,number,self.has_marker())
             instructions=learning.instruction(self.pdir,token)
             env["AUTOCONTROLLER_LEARNING_INSTRUCTIONS"]=instructions
             prompt+=instructions
@@ -1498,7 +1542,7 @@ class ProjectWorker:
                 self.drain_group(process.pid)
             finally:
                 self.current=None
-            if self.global_cfg.get("_memory_runtime") is not None and not self.pending.exists():
+            if self.global_cfg.get("_memory_runtime") is not None and not self.has_marker():
                 (self.pdir/"memory-grant.json").unlink(missing_ok=True)
             # Only a turn the wrapper admitted is an attempt: it increments resume_attempts on the marker. A refusal
             # (quota evidence changed, root not stopped, API outage, live guard) changes nothing and counts nothing.
@@ -1507,7 +1551,7 @@ class ProjectWorker:
                 self.count_recovery_attempt(kind,number,phase)
             if stopped:
                 self.prune_logs()
-                if recovering and not self.stop.is_set() and self.pending.exists():
+                if recovering and not self.stop.is_set() and self.has_marker():
                     # A recovery execution timed out: the next run starts a fresh root instead of resuming it.
                     self.request_fresh_root("timeout")
                 if self.stop.is_set() and self.global_cfg.get("_memory_runtime") is not None:
@@ -1562,7 +1606,7 @@ class ProjectWorker:
         if not retry_due and not (observed and observed["state"]=="settled"):
             return
         # On resume use the current board (not a stale pre-reboot snapshot).
-        if not self.pending.exists() and not self.checkout_neutral():
+        if not self.has_marker() and not self.checkout_neutral():
             raise ControllerError("Cannot select a new task with a dirty/non-main checkout")
         if "decision" not in checkpoint:
             tail=self.observed_answer(observed,lambda text: self.selection_evidence_complete(
@@ -1575,7 +1619,7 @@ class ProjectWorker:
                 if previous:
                     prompt += ("\nPrevious selection attempt could not be applied: "
                                + previous[:250] + "\nRecheck live state and choose a valid alternative or NO_ACTION.\n")
-                if not self.pending.exists():
+                if not self.has_marker():
                     checkpoint["selection_head"]=self.checkout_head()
                     self.save_checkpoint(checkpoint)
                 rc,tail=self.run_wrapper(prompt,"selection",0,phase="selection",
@@ -1584,7 +1628,7 @@ class ProjectWorker:
                     if not self.stop.is_set() and not self.wrapper_failed():
                         self.retry(key,f"OMO selection exited {rc}",min_seconds=900)
                     return
-            if self.pending.exists() and (not self.settled_pending() or not self.selection_evidence_complete(
+            if self.has_marker() and (not self.settled_pending() or not self.selection_evidence_complete(
                     tail,checkpoint.get("selection_head"))):
                 return  # the next pass can reconcile the same root
             try:
@@ -1592,7 +1636,7 @@ class ProjectWorker:
             except ControllerError as exc:
                 self.retry(key,str(exc),min_seconds=900)
                 return
-        if self.pending.exists() and not self.release_settled():
+        if self.has_marker() and not self.release_settled():
             return
         if checkpoint["decision"]=="none":
             signature=self.selector_signature(board)
@@ -1655,9 +1699,9 @@ class ProjectWorker:
 
     def clear_verified_unstarted_marker(self) -> bool:
         """Retry the same task only after the guard proves no turn was admitted."""
-        if not self.pending.exists():
+        if not self.has_marker():
             return False
-        marker=json_read(self.pending,{}) or {}
+        marker=self.marker() or {}
         if marker.get("status")!="starting" or marker.get("session_id"):
             return False
         try:
@@ -1669,7 +1713,7 @@ class ProjectWorker:
         return True
 
     def settled_pending(self) -> bool:
-        return self.pending.exists() and (json_read(self.pending,{}) or {}).get("status")=="settled"
+        return self.has_marker() and (self.marker() or {}).get("status")=="settled"
 
     def release_settled(self, *, reconciling: bool = True) -> bool:
         """Remove a settled wrapper marker after the wrapper re-verified the same root. Failure keeps it.
@@ -1759,7 +1803,7 @@ class ProjectWorker:
 
     def resume_attempts(self) -> int:
         """The wrapper's count of admitted recovery turns on the pending marker (0 when absent or unreadable)."""
-        marker = json_read(self.pending, {})
+        marker = (self.marker() or {})
         try:
             return int(marker.get("resume_attempts", 0)) if isinstance(marker, dict) else 0
         except (TypeError, ValueError):
@@ -1793,7 +1837,8 @@ class ProjectWorker:
         if not record:
             checkpoint = self.load_checkpoint()
             if not checkpoint:
-                # 3b: scoped owner for release/selection fresh-root obligations; until then, mirror the old flag-file skip.
+                # Every wrapper execution is owned by the project's unfinished task (the marker needs one), so this is
+                # reached only when that task finished concurrently. Nothing to retire: skip, as the flag-file path did.
                 LOG.warning("%s: fresh-root request (%s) skipped: no owned task", self.name, reason)
                 return False
             record = {"task": f"{checkpoint.get('kind')}:{checkpoint.get('number')}",
@@ -1955,7 +2000,7 @@ class ProjectWorker:
         cp=dict(checkpoint)
         cp["phase"]="code"
         cp["retry_same_task"]=True
-        cp["legacy_review_resume"]=self.pending.exists()
+        cp["legacy_review_resume"]=self.has_marker()
         old_feedback=str(cp.get("review_feedback") or "").strip()
         note=("Migrated from the former standalone review stage. Reconcile the "
               "current PR and any previous reviewer findings in its history/"
@@ -1984,7 +2029,7 @@ class ProjectWorker:
         The promotion and its ``legacy_restored`` flag are one transaction; the restored task is checked against GitHub
         before any agent pass (see _cycle). Parked subjects stay excluded from selection until then.
         """
-        if self.load_checkpoint() or self.pending.exists() or not self.db.parked_subjects(self.name):
+        if self.load_checkpoint() or self.has_marker() or not self.db.parked_subjects(self.name):
             return None
         if not self.checkout_neutral():
             return None
@@ -3962,7 +4007,7 @@ class ProjectWorker:
         if item is not None and item["status"].lower() not in ("in progress", "review"):
             self.project.set_status(item,"In Progress")
         phase=checkpoint.get("phase","code")
-        if phase=="ci" and self.pending.exists() and not self.release_settled():
+        if phase=="ci" and self.has_marker() and not self.release_settled():
             return
         if (self.quota_blocked() and (not observed or observed["state"]!="settled")
                 and phase not in QUOTA_RECONCILED_PHASES):
@@ -4014,7 +4059,7 @@ class ProjectWorker:
                 self.retry(key,reason,min_seconds=3600)
                 # A repair checkpoint carries the main-is-red obligation: never discard it.
                 # A code checkpoint is cleared only when no work is pending in the checkout.
-                if phase=="code" and not checkpoint.get("repairing") and not self.pending.exists() and self.checkout_neutral():
+                if phase=="code" and not checkpoint.get("repairing") and not self.has_marker() and self.checkout_neutral():
                     self.finish_checkpoint("unverified-renovate-cleared")
                 return
 
@@ -4047,7 +4092,7 @@ class ProjectWorker:
                     if not self.release_settled(reconciling=False):
                         self.retry(key,"settled marker on closed Issue not released",min_seconds=900,hold_settled=True)
                         return
-                elif observed and observed["state"]=="unstarted" and self.pending.exists():
+                elif observed and observed["state"]=="unstarted" and self.has_marker():
                     try:
                         self.clear_unstarted_marker()
                     except ControllerError as exc:
@@ -4055,7 +4100,7 @@ class ProjectWorker:
                                     f"unstarted marker on closed Issue not cleared; backing off: {str(exc)[:200]}")
                         self.retry(key,"unstarted marker on closed Issue not cleared",min_seconds=900)
                         return
-                elif observed and observed["state"]=="stopped" and self.pending.exists():
+                elif observed and observed["state"]=="stopped" and self.has_marker():
                     try:
                         self.retire_root()
                     except ControllerError as exc:
@@ -4066,7 +4111,7 @@ class ProjectWorker:
                 self.notice(f"closed-unverified:{number}",
                             f"Issue #{number} is closed but has no linked reviewed PR; NOT Done")
                 finish="closed-without-pr" if not checkpoint.get("repairing") and self.checkout_neutral() \
-                    and not self.pending.exists() else None
+                    and not self.has_marker() else None
                 self.retry(key,"Issue closed without linked PR evidence",min_seconds=900,finish_outcome=finish)
                 return
             resuming_agent = checkpoint.get("agent_completed_phase") == "code"
@@ -4096,7 +4141,7 @@ class ProjectWorker:
                     if not defer or (rc==124 and not self.quota_blocked()):
                         # Only an ordinary, marker-less failure on a neutral checkout can hand off.
                         handoff=(not checkpoint.get("retry_same_task") and not checkpoint.get("repairing")
-                                 and not self.pending.exists() and self.checkout_neutral())
+                                 and not self.has_marker() and self.checkout_neutral())
                         self.retry(key,f"OpenCode exit {rc}",min_seconds=900,
                                    finish_outcome="agent-exit-handoff" if handoff else None)
                     return
@@ -4113,7 +4158,7 @@ class ProjectWorker:
                 remember_agent_completion(checkpoint,"code")
                 self.save_checkpoint(checkpoint)
             pr=self.related_pr(kind,number,checkpoint)
-            if self.pending.exists():
+            if self.has_marker():
                 # Release the settled marker before the CI checkpoint is saved, so a crash in between cannot leave a
                 # completed, verified pass that would be re-run.
                 complete=self.settled_pending() and self.code_evidence_complete(kind,number,pr)
@@ -4131,7 +4176,7 @@ class ProjectWorker:
                 clear_agent_completion(checkpoint)
                 # A repair checkpoint carries the main-is-red obligation: never discard it. Otherwise the generic
                 # retry entry alone holds the Issue; selection re-picks it when the backoff ends, as on main.
-                handoff=not checkpoint.get("repairing") and not self.pending.exists() and self.checkout_neutral()
+                handoff=not checkpoint.get("repairing") and not self.has_marker() and self.checkout_neutral()
                 self.retry(key,"No open linked PR ready for verification (closing an Issue alone is insufficient)",
                            min_seconds=600,finish_outcome="no-open-pr" if handoff else None)
                 if not handoff:
@@ -4388,7 +4433,7 @@ class ProjectWorker:
             elif not resuming_agent:
                 remember_agent_completion(checkpoint,"repair")
                 self.save_checkpoint(checkpoint)
-            if self.pending.exists():
+            if self.has_marker():
                 complete=self.settled_pending() and self.code_evidence_complete(kind,number,repair_candidate)
                 if not complete:
                     if self.settled_pending():
@@ -4452,7 +4497,7 @@ class ProjectWorker:
         self.restore_parked()
         checkpoint=self.migrate_legacy_review(self.load_checkpoint() or None)
         observed=None
-        if self.pending.exists():
+        if self.has_marker():
             if not checkpoint:
                 raise ControllerError(f"{self.name}: pending wrapper marker but no task checkpoint; refusing new task")
             try:
@@ -4478,7 +4523,7 @@ class ProjectWorker:
                 return QUOTA_POLL_SECONDS
         if not blocked:
             if (observed and observed["state"]=="unstarted" and
-                    not (json_read(self.pending,{}) or {}).get("session_id")):
+                    not (self.marker() or {}).get("session_id")):
                 if not self.clear_verified_unstarted_marker():
                     return QUOTA_POLL_SECONDS
                 observed=None
@@ -4812,20 +4857,12 @@ def main():
         except OSError: LOG.exception("Cannot write memory health metric")
         for t in threads: t.join()
         if failed:
-            # At a failed boot there can still be sessions owned by a previous
-            # controller process. Interrupt only marker-proven roots, not the
-            # shared OpenCode server or unrelated human sessions.
-            interrupters=[]; opened=[]
-            for project in workers:
-                w=ProjectWorker(project,config,stop,quota_lock)
-                opened.append(w)
-                if w.pending.exists():
-                    t=threading.Thread(target=w.interrupt_memory_session)
-                    t.start(); interrupters.append(t)
-            for t in interrupters: t.join()
-            for w in opened: w.close()
-        for worker in running: worker.close()
-        runtime.close()
+            _interrupt_owned_at_failed_boot(workers, config, stop, quota_lock)
+        for worker in running:
+            try: worker.close()
+            except Exception: LOG.exception("%s: close failed at shutdown",worker.name)
+        try: runtime.close()
+        except Exception: LOG.exception("memory runtime close failed at shutdown")
         quota.close(); github_store.close(); lockfile.close()
     return 70 if failed else 0
 

@@ -1147,14 +1147,14 @@ class CheckpointAndQuotaTests(E2EBase):
     def test_unstarted_coding_recovers_same_task_without_quota_gate(self):
         self.world.add_project('alpha', R, 1)
         issue = self.gh.add_issue(R, title='Feature Q', body='q', project='example-owner/1', status='Backlog')
-        marker = self.world.state / 'projects' / 'alpha' / 'cycle.pending'
+        marker_row = lambda: cdb.read_marker(self.world.state, 'alpha')
         self.world.script('alpha', [
             {'output': 'AUTOCONTROLLER_SELECT_ISSUE #%d' % issue},
             {'output': 'CLI failed before creating a session; HTTP 429 mentioned in log',
              'rc': 1, 'marker': 'starting'},
         ])
         self.drive('alpha', 2)
-        self.assertTrue(marker.exists(), 'the failed dispatch retains its marker until it is verified')
+        self.assertIsNotNone(marker_row(), 'the failed dispatch retains its marker until it is verified')
         checkpoint = self.checkpoint()
         self.assertEqual((checkpoint['kind'], checkpoint['number']), ('issue', issue))
         self.assertFalse(self.world.worker('alpha').quota_blocked())
@@ -1163,7 +1163,7 @@ class CheckpointAndQuotaTests(E2EBase):
         # During ordinary error backoff, even a verified unstarted marker must not re-admit the task.
         self.drive('alpha', 1)
         self.assertEqual(len(self.sessions()), 2)
-        self.assertFalse(marker.exists(), 'the wrapper verified that the prior attempt never became a session')
+        self.assertIsNone(marker_row(), 'the wrapper verified that the prior attempt never became a session')
         clears = [json.loads(line) for line in (self.world.e2e / 'invocations.jsonl').read_text().splitlines()
                   if '"kind": "clear_unstarted"' in line]
         self.assertEqual([c['rc'] for c in clears], [0])

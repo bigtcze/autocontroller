@@ -97,9 +97,11 @@ class ActiveSessionBase(RealWrapperBase):
 
     # ----- the REAL wrapper, invoked directly (refusals, --checkpoint, --interrupt-owned) ----
     def direct(self, *argv: str, timeout: int = 60, quota: bool = False) -> tuple[int, str]:
+        # The controller saves the owned task before every wrapper run (owner rule); mirror that here.
+        cdb.ensure_owned_task(self.world.state, 'alpha')
         env = {'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'HOME': str(self.tmp),
                'AUTONOMY_PROJECT_ROOT': self.checkout, 'AUTONOMY_PROJECT_NAME': 'alpha',
-               'AUTONOMY_PENDING_MARKER': str(self.pending_marker()),
+               'AUTONOMY_CONTROLLER_DB': str(self.world.state / storage.DB_NAME),
                'AUTONOMY_OPENCODE': str(self.world.opencode), 'AUTONOMY_PHASE': 'code'}
         if quota:
             env['AUTONOMY_QUOTA_STATE'] = str(self.world.state / storage.DB_NAME)

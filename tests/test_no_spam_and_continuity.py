@@ -131,7 +131,8 @@ class Continuity(unittest.TestCase):
     def test_failed_attempt_with_owned_marker_remembers_original_task_across_restart(self):
         url='https://github.com/org/app/issues/23'
         observation={'state':'stopped','evidence':[],'text':''}
-        m.json_atomic(self.w.pending,{'status':'running','session_id':'ses_native'})
+        cdb.seed_checkpoint(self.w,{'kind':'issue','number':23,'url':url,'phase':'code'})
+        cdb.seed_marker(self.w.state_home,self.w.name,{'status':'running','session_id':'ses_native'})
         with patch.object(self.w,'checkout_neutral',return_value=True), \
              patch.object(self.w,'observe_pending',return_value=observation), \
              patch.object(self.w,'run_wrapper',return_value=(78,'Agent process failed')), \
@@ -191,12 +192,12 @@ class Continuity(unittest.TestCase):
     def test_pre_session_marker_salvage_is_retried_after_outage(self):
         url='https://github.com/org/app/issues/9'
         cdb.seed_checkpoint(self.w,{'kind':'issue','number':9,'url':url})
-        m.json_atomic(self.w.pending,{'status':'starting','title':'unique-guard-title'})
+        cdb.seed_marker(self.w.state_home,self.w.name,{'status':'starting','title':'unique-guard-title'})
         calls=[]
         def fake_command(argv,**kwargs):
             calls.append(argv)
             if argv[-1]=='--clear-unstarted':
-                self.w.pending.unlink()
+                cdb.release_marker(self.w.state_home,self.w.name)
             return ''
         with patch.object(self.w,'quota_blocked',return_value=False), \
              patch.object(self.w.project,'active_items',return_value=[]), \
@@ -205,25 +206,25 @@ class Continuity(unittest.TestCase):
              patch.object(m,'command',side_effect=fake_command), \
              patch.object(self.w,'_cycle') as cycle:
             self.w.one_iteration()
-            self.assertTrue(self.w.pending.exists())
+            self.assertTrue(self.w.has_marker())
             cycle.assert_not_called()
             self.w.one_iteration()
-        self.assertFalse(self.w.pending.exists())
+        self.assertFalse(self.w.has_marker())
         self.assertEqual(sum(call[-1]=='--clear-unstarted' for call in calls),1)
         cycle.assert_called_once_with('issue',9,url,None)
 
     def test_unverified_marker_is_never_deleted(self):
-        m.json_atomic(self.w.pending,{'status':'starting','title':'unique'})
+        cdb.seed_marker(self.w.state_home,self.w.name,{'status':'starting','title':'unique'})
         with patch.object(m,'command',side_effect=m.ControllerError('API unavailable')):
             self.assertFalse(self.w.clear_verified_unstarted_marker())
-        self.assertTrue(self.w.pending.exists())
+        self.assertTrue(self.w.has_marker())
 
     def test_unresolved_real_session_is_not_deleted(self):
-        m.json_atomic(self.w.pending,{'status':'resuming','session_id':'ses01'})
+        cdb.seed_marker(self.w.state_home,self.w.name,{'status':'resuming','session_id':'ses01'})
         with patch.object(m,'command') as cmd:
             self.assertFalse(self.w.clear_verified_unstarted_marker())
             cmd.assert_not_called()
-        self.assertTrue(self.w.pending.exists())
+        self.assertTrue(self.w.has_marker())
 
     def test_unsafe_process_group_blocks_tasks_until_gone(self):
         boot=Path('/proc/sys/kernel/random/boot_id').read_text().strip()

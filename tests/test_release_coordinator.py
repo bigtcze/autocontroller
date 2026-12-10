@@ -3164,12 +3164,12 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
         self.store.set_issue_state(REPO, n, 'closed')
         cdb.seed_checkpoint(self.worker, {'kind': 'issue', 'number': n, 'url': f'https://github.com/{REPO}/issues/{n}',
                                                   'phase': 'code', 'started': 1.0})
-        ctl.json_atomic(self.worker.pending, {'status': 'settled', 'session_id': 'ses-1', 'settled_message': 'msg-1'})
+        cdb.seed_marker(self.worker.state_home,self.worker.name,{'status': 'settled', 'session_id': 'ses-1', 'settled_message': 'msg-1'})
         released = []
 
         def release(worker, **kwargs):
             released.append(True)
-            worker.pending.unlink(missing_ok=True)
+            cdb.release_marker(worker.state_home,worker.name)
             return True
         runs = []
         with mock.patch.object(ctl.ProjectWorker, 'observe_pending',
@@ -3194,7 +3194,7 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
         # Item 1: a refused release records a backoff (no 15 s polling) and an accurate notice. The backoff holds on
         # the next pass too: a persistent settled observation makes exactly one --release-settled call in two passes.
         n = self._closed_hand_issue_with_checkpoint()
-        ctl.json_atomic(self.worker.pending, {'status': 'settled', 'session_id': 'ses-1', 'settled_message': 'msg-1'})
+        cdb.seed_marker(self.worker.state_home,self.worker.name,{'status': 'settled', 'session_id': 'ses-1', 'settled_message': 'msg-1'})
         releases = []
         real_command = ctl.command
 
@@ -3215,7 +3215,7 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
         self.assertEqual(len(releases), 1, 'the refused release is attempted once while its backoff holds')
         entry = self.worker.retry_map().get(f'issue:{n}', {})
         self.assertGreater(float(entry.get('until', 0)), time.time() + 800, 'a retry is recorded with backoff')
-        self.assertTrue(self.worker.pending.exists(), 'the refused marker is kept')
+        self.assertTrue(self.worker.has_marker(), 'the refused marker is kept')
         notices = self.worker.db.load_notices(self.worker.name)
         self.assertIn('backing off before the next attempt', notices['settled-release']['message'])
         self.assertNotIn('reconciling in the same root session', notices['settled-release']['message'])
@@ -3223,25 +3223,25 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
     def test_stopped_marker_on_a_closed_issue_is_retired_and_the_checkpoint_dropped(self):
         # Item 3: a positively stopped root is retired through the wrapper; then the checkpoint drops with no paid run.
         self._closed_hand_issue_with_checkpoint()
-        ctl.json_atomic(self.worker.pending, {'status': 'running', 'session_id': 'ses-1'})
+        cdb.seed_marker(self.worker.state_home,self.worker.name,{'status': 'running', 'session_id': 'ses-1'})
         retired = []
         with mock.patch.object(ctl.ProjectWorker, 'observe_pending',
                                return_value={'state': 'stopped', 'evidence': [], 'text': ''}), \
                 mock.patch.object(ctl.ProjectWorker, 'retire_root', autospec=True,
-                                  side_effect=lambda w: (retired.append(True), w.pending.unlink(missing_ok=True))), \
+                                  side_effect=lambda w: (retired.append(True), cdb.release_marker(w.state_home,w.name))), \
                 mock.patch.object(ctl.ProjectWorker, 'release_settled', autospec=True,
                                   side_effect=AssertionError('a stopped marker is never settled-released')), \
                 mock.patch.object(ctl.ProjectWorker, 'run_wrapper', autospec=True,
                                   side_effect=AssertionError('no paid run')):
             self.worker.one_iteration()
         self.assertEqual(retired, [True], 'the stopped root is retired once')
-        self.assertFalse(self.worker.pending.exists(), 'no marker remains')
+        self.assertFalse(self.worker.has_marker(), 'no marker remains')
         self.assertFalse(cdb.read_checkpoint(self.worker), 'the checkpoint is dropped')
 
     def test_stopped_marker_retire_failure_keeps_the_marker_and_backs_off(self):
         # Item 3 failure path: a refused retirement keeps the marker and records a backoff.
         n = self._closed_hand_issue_with_checkpoint()
-        ctl.json_atomic(self.worker.pending, {'status': 'running', 'session_id': 'ses-1'})
+        cdb.seed_marker(self.worker.state_home,self.worker.name,{'status': 'running', 'session_id': 'ses-1'})
         with mock.patch.object(ctl.ProjectWorker, 'observe_pending',
                                return_value={'state': 'stopped', 'evidence': [], 'text': ''}), \
                 mock.patch.object(ctl.ProjectWorker, 'retire_root', autospec=True,
@@ -3249,14 +3249,14 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
                 mock.patch.object(ctl.ProjectWorker, 'run_wrapper', autospec=True,
                                   side_effect=AssertionError('no paid run')):
             self.worker.one_iteration()
-        self.assertTrue(self.worker.pending.exists(), 'the marker is kept when retirement is refused')
+        self.assertTrue(self.worker.has_marker(), 'the marker is kept when retirement is refused')
         self.assertGreater(float(self.worker.retry_map().get(f'issue:{n}', {}).get('until', 0)), time.time() + 800)
 
     def test_stopped_marker_is_never_settled_released_by_the_settled_guard(self):
         # Item 2: the settled_pending() guard. A stopped marker (status running) is not a settled marker, so
         # release_settled must never be called. Dropping the guard makes this test fail.
         self._closed_hand_issue_with_checkpoint()
-        ctl.json_atomic(self.worker.pending, {'status': 'running', 'session_id': 'ses-1'})
+        cdb.seed_marker(self.worker.state_home,self.worker.name,{'status': 'running', 'session_id': 'ses-1'})
         with mock.patch.object(ctl.ProjectWorker, 'observe_pending',
                                return_value={'state': 'stopped', 'evidence': [], 'text': ''}), \
                 mock.patch.object(ctl.ProjectWorker, 'retire_root', autospec=True, return_value=None), \
@@ -3268,14 +3268,14 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
         # Item 2 (#99): an unstarted marker that names a session is cleared by the wrapper's verified path. The
         # checkpoint then drops with no paid run. Retirement is for stopped roots only, so retire_root never runs.
         self._closed_hand_issue_with_checkpoint()
-        ctl.json_atomic(self.worker.pending, {'status': 'starting', 'session_id': 'ses-1', 'title': 'x'})
+        cdb.seed_marker(self.worker.state_home,self.worker.name,{'status': 'starting', 'session_id': 'ses-1', 'title': 'x'})
         cleared = []
         real_command = ctl.command
 
         def clear_as_the_wrapper_does(argv, **kwargs):
             if '--clear-unstarted' in argv:
                 cleared.append(argv)
-                self.worker.pending.unlink(missing_ok=True)
+                cdb.release_marker(self.worker.state_home,self.worker.name)
                 return ''
             return real_command(argv, **kwargs)
         with mock.patch.object(ctl.ProjectWorker, 'observe_pending',
@@ -3287,12 +3287,12 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
                                   side_effect=AssertionError('no paid run')):
             self.worker.one_iteration()
         self.assertEqual(len(cleared), 1, 'the wrapper clears the marker once')
-        self.assertFalse(self.worker.pending.exists())
+        self.assertFalse(self.worker.has_marker())
         self.assertFalse(cdb.read_checkpoint(self.worker), 'the checkpoint for the closed Issue is dropped')
 
     def test_refused_unstarted_clear_on_a_closed_issue_keeps_the_marker_and_backs_off(self):
         n = self._closed_hand_issue_with_checkpoint()
-        ctl.json_atomic(self.worker.pending, {'status': 'starting', 'session_id': 'ses-1', 'title': 'x'})
+        cdb.seed_marker(self.worker.state_home,self.worker.name,{'status': 'starting', 'session_id': 'ses-1', 'title': 'x'})
         attempts = []
         real_command = ctl.command
 
@@ -3308,7 +3308,7 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
                                   side_effect=AssertionError('no paid run on a refused clear')):
             self.worker.one_iteration()
         self.assertEqual(len(attempts), 1, 'the wrapper clear is attempted once and refused')
-        self.assertTrue(self.worker.pending.exists(), 'the refused marker is kept')
+        self.assertTrue(self.worker.has_marker(), 'the refused marker is kept')
         self.assertGreater(float(self.worker.retry_map().get(f'issue:{n}', {}).get('until', 0)), time.time() + 800)
 
     def test_active_marker_on_a_closed_issue_is_never_released(self):
@@ -3318,13 +3318,13 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
         self.store.set_issue_state(REPO, n, 'closed')
         cdb.seed_checkpoint(self.worker, {'kind': 'issue', 'number': n, 'url': f'https://github.com/{REPO}/issues/{n}',
                                                   'phase': 'code', 'started': 1.0})
-        ctl.json_atomic(self.worker.pending, {'status': 'running', 'session_id': 'ses-1'})
+        cdb.seed_marker(self.worker.state_home,self.worker.name,{'status': 'running', 'session_id': 'ses-1'})
         with mock.patch.object(ctl.ProjectWorker, 'observe_pending',
                                return_value={'state': 'active', 'evidence': [], 'text': ''}), \
                 mock.patch.object(ctl.ProjectWorker, 'release_settled', autospec=True,
                                   side_effect=AssertionError('an active marker is never released')):
             self.worker.one_iteration()
-        self.assertTrue(self.worker.pending.exists())
+        self.assertTrue(self.worker.has_marker())
         self.assertTrue(cdb.read_checkpoint(self.worker))
 
     def _identity_issue(self, body, *, author=None, title='Release workflow needs repair'):

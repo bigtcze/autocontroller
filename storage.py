@@ -56,6 +56,10 @@ class StaleState(StorageError):
     """A row revision changed since it was loaded. The caller reloads and retries its decision."""
 
 
+class MarkerExists(StorageError):
+    """The project already has an unreleased execution (its pending marker). Exactly one may exist."""
+
+
 class ImportRefused(StorageError):
     """Malformed authoritative legacy input. Carries the path and a short reason."""
 
@@ -174,17 +178,18 @@ CREATE TABLE executions (
   purpose TEXT NOT NULL CHECK (purpose IN ('task', 'release', 'release-decision', 'legacy')),
   task_id INTEGER,
   release_id INTEGER,
-  title TEXT NOT NULL UNIQUE,
+  title TEXT UNIQUE,
   requested_title TEXT,
   session_id TEXT UNIQUE,
   session_allocated INTEGER CHECK (session_allocated IN (0, 1)),
   status TEXT NOT NULL CHECK (status IN ({_CHECK_EXECUTION_STATUS})),
   agent TEXT,
   model TEXT,
+  opencode TEXT,
   pid INTEGER,
   boot_id TEXT,
   head_before TEXT,
-  resume_attempts INTEGER NOT NULL DEFAULT 0 CHECK (resume_attempts >= 0),
+  resume_attempts INTEGER CHECK (resume_attempts IS NULL OR resume_attempts >= 0),
   last_resume REAL,
   adopted_at REAL,
   checkpointed_at REAL,
@@ -680,12 +685,18 @@ class Store:
         """The current unreleased execution of ``project`` (at most one by schema), or None."""
         cursor = self._conn().execute(
             "SELECT e.* FROM executions e JOIN projects p ON p.id = e.project_id "
-            "WHERE p.name = ? AND p.removed_at IS NULL AND e.released_at IS NULL", (project,))
+            "WHERE p.name = ? AND p.removed_at IS NULL AND e.released_at IS NULL "
+            "AND e.purpose IN ('task', 'release', 'legacy')", (project,))
         row = cursor.fetchone()
         if row is None:
             return None
         names = [d[0] for d in cursor.description]
         return {k: v for k, v in zip(names, row, strict=True) if k != "project_id" and v is not None}
+
+    def load_marker(self, project: str) -> dict | None:
+        """The wrapper's pending marker as the dict the wrapper and controller read (None when absent)."""
+        row = self.load_execution(project)
+        return None if row is None else _marker_view(row)
 
     def load_notices(self, project: str) -> dict:
         """Notices keyed as the controller keys them: ``{key: {message, at}}``."""
@@ -1091,7 +1102,7 @@ class Tx:
         """Insert an execution row. ``row`` uses column names (purpose, task_id|release_id, title, status, ...)."""
         pid = self._project_id(project)
         allowed = {"purpose", "task_id", "release_id", "title", "requested_title", "session_id",
-                   "session_allocated", "status", "agent", "model", "pid", "boot_id", "head_before",
+                   "session_allocated", "status", "agent", "model", "opencode", "pid", "boot_id", "head_before",
                    "resume_attempts", "last_resume", "adopted_at", "checkpointed_at", "checkpointed_legacy",
                    "session_checkpointed_at", "settled_message", "settled_at", "started_at"}
         unknown = set(row) - allowed
@@ -1103,26 +1114,73 @@ class Tx:
                                 [data[c] for c in cols])
         return int(cur.lastrowid)
 
-    def update_execution(self, execution_id: int, fields: dict) -> None:
-        allowed = {"status", "session_id", "session_allocated", "pid", "boot_id", "head_before", "resume_attempts",
-                   "last_resume", "adopted_at", "checkpointed_at", "checkpointed_legacy",
-                   "session_checkpointed_at", "settled_message", "settled_at", "requested_title", "agent", "model"}
-        unknown = set(fields) - allowed
-        if unknown:
-            raise ValueError(f"unknown execution fields: {sorted(unknown)}")
-        if not fields:
-            return
-        assignments = ", ".join(f"{c} = ?" for c in fields)
-        cur = self.conn.execute(f"UPDATE executions SET {assignments} WHERE id = ? AND released_at IS NULL",
-                                [*fields.values(), int(execution_id)])
-        if cur.rowcount != 1:
-            raise StorageError(f"execution {execution_id} is missing or already released")
+    # --- the wrapper's pending marker: one unreleased execution per project -------------------------
+    def create_marker(self, project: str, marker: dict) -> int:
+        """O_EXCL create: insert ``marker`` as the project's unreleased task execution.
 
-    def release_execution(self, execution_id: int, *, now: float | None = None) -> None:
-        cur = self.conn.execute("UPDATE executions SET released_at = ? WHERE id = ? AND released_at IS NULL",
-                                (time.time() if now is None else float(now), int(execution_id)))
+        The owner is the project's owned unfinished task, read in this same transaction; without one nothing is
+        inserted. A concurrent unreleased execution violates ``executions_one_unreleased`` and raises MarkerExists.
+        """
+        pid = self._project_id(project)
+        owner = self.conn.execute("SELECT id FROM tasks WHERE project_id = ? AND owned = 1 AND finished_at IS NULL",
+                                  (pid,)).fetchone()
+        if owner is None:
+            raise StorageError(f"no owned unfinished task for {project!r}; refusing a pending marker")
+        columns = _marker_columns(marker)
+        # NOT NULL column: an absent ``started`` is stored as the 0.0 sentinel and read back as absent (see _marker_view).
+        columns["started_at"] = columns["started_at"] if columns["started_at"] is not None else 0.0
+        row = {**columns, "project_id": pid, "purpose": "task", "task_id": int(owner[0])}
+        cols = list(row)
+        try:
+            cur = self.conn.execute(f"INSERT INTO executions ({','.join(cols)}) VALUES ({','.join('?' * len(cols))})",
+                                    [row[c] for c in cols])
+        except sqlite3.IntegrityError as exc:
+            if self._unreleased_exists(pid):
+                raise MarkerExists(f"pending marker already exists for {project!r}") from exc
+            raise StorageError(f"pending marker refused: {exc}") from exc
+        return int(cur.lastrowid)
+
+    def marker_title(self, project: str) -> tuple[bool, str | None]:
+        """(exists, title) of the project's unreleased execution, read inside this transaction."""
+        pid = self._project_id(project)
+        row = self.conn.execute("SELECT title FROM executions WHERE project_id = ? AND released_at IS NULL "
+                                "AND purpose IN ('task', 'release', 'legacy')", (pid,)).fetchone()
+        return (row is not None, None if row is None else row[0])
+
+    def replace_marker(self, project: str, marker: dict, *, expected_title: str | None = None) -> None:
+        """Atomic replace: write every marker column of the project's unreleased execution (absent keys -> NULL).
+
+        ``expected_title`` is the title of the marker the caller loaded (None = the legacy title-less marker). The
+        write matches that row only, so a writer holding a stale view of a replaced marker raises instead of
+        overwriting the newer one.
+        """
+        pid = self._project_id(project)
+        columns = _marker_columns(marker)
+        if columns["started_at"] is None:
+            del columns["started_at"]  # NOT NULL: a marker without ``started`` keeps its stored start time
+        assignments = ", ".join(f"{c} = ?" for c in columns)
+        try:
+            cur = self.conn.execute(
+                f"UPDATE executions SET {assignments} WHERE project_id = ? AND released_at IS NULL "
+                "AND purpose IN ('task', 'release', 'legacy') AND title IS ?",
+                [*columns.values(), pid, expected_title])
+        except sqlite3.IntegrityError as exc:
+            raise StorageError(f"pending marker update refused: {exc}") from exc
         if cur.rowcount != 1:
-            raise StorageError(f"execution {execution_id} is missing or already released")
+            raise StorageError(f"no pending marker for {project!r}")
+
+    def release_marker(self, project: str, *, now: float | None = None) -> None:
+        """Unlink: release the project's unreleased execution (it stays as history)."""
+        pid = self._project_id(project)
+        cur = self.conn.execute("UPDATE executions SET released_at = ? WHERE project_id = ? AND released_at IS NULL "
+                                "AND purpose IN ('task', 'release', 'legacy')",
+                                (time.time() if now is None else float(now), pid))
+        if cur.rowcount != 1:
+            raise StorageError(f"no pending marker for {project!r}")
+
+    def _unreleased_exists(self, pid: int) -> bool:
+        return self.conn.execute("SELECT 1 FROM executions WHERE project_id = ? AND released_at IS NULL",
+                                 (pid,)).fetchone() is not None
 
     # --- retries / notices / runtime ----------------------------------------------------------------
     def set_notice(self, project: str, key: str, message: str, *, at: float) -> None:
@@ -1970,7 +2028,32 @@ MARKER_FIELDS = {"title": "title", "requested_title": "requested_title", "sessio
                  "resume_attempts": "resume_attempts", "last_resume": "last_resume", "adopted_at": "adopted_at",
                  "checkpointed_at": "checkpointed_at", "checkpointed_legacy": "checkpointed_legacy",
                  "session_checkpointed_at": "session_checkpointed_at", "settled_message": "settled_message",
-                 "settled_at": "settled_at", "started": "started_at"}
+                 "settled_at": "settled_at", "started": "started_at", "opencode": "opencode"}
+MARKER_BOOLEANS = ("session_allocated", "checkpointed_legacy")
+_MARKER_KEY_OF = {column: key for key, column in MARKER_FIELDS.items()}
+
+
+def _marker_columns(marker: dict) -> dict:
+    """Marker dict (the wrapper's old cycle.pending shape) -> every execution column; absent keys become None."""
+    unknown = set(marker) - set(MARKER_FIELDS)
+    if unknown:
+        raise ValueError(f"unknown marker keys: {sorted(unknown)}")
+    columns = {column: None for column in MARKER_FIELDS.values()}
+    for key, value in marker.items():
+        if value is None:
+            continue
+        columns[MARKER_FIELDS[key]] = (1 if value else 0) if key in MARKER_BOOLEANS else value
+    return columns
+
+
+def _marker_view(row: dict) -> dict:
+    """An unreleased execution row (NULLs already omitted) -> the marker dict the wrapper and controller read."""
+    marker = {}
+    for column, value in row.items():
+        key = _MARKER_KEY_OF.get(column)
+        if key is not None and not (key == "started" and value == 0.0):  # 0.0 = absent (see create_marker)
+            marker[key] = bool(value) if key in MARKER_BOOLEANS else value
+    return marker
 
 
 def _import_marker(project: str, pdir: Path, checkpoint: dict | None, tx: "Tx", summary: dict,
@@ -1992,7 +2075,9 @@ def _import_marker(project: str, pdir: Path, checkpoint: dict | None, tx: "Tx", 
     for column in ("pid", "resume_attempts"):
         if column in row and (isinstance(row[column], bool) or not isinstance(row[column], int)):
             raise ImportRefused(path, f"marker {column} must be an integer")
-    row["title"] = row.get("title") or f"legacy:{project}"
+    # A v1.0.0 cycle.pending may lack a title: it stays NULL (absent), and the wrapper's title-less branch handles it.
+    if not row.get("title"):
+        row.pop("title", None)
     row["started_at"] = row.get("started_at") or 0.0
     task = None
     if checkpoint is not None and not orphan:

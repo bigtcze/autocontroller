@@ -71,7 +71,7 @@ class Regressions(unittest.TestCase):
     def test_pending_error_backoff_is_obeyed(self):
         cdb.seed_checkpoint(self.w,{'kind':'issue','number':1,'url':issue(1)['url']})
         cdb.seed_retry(self.w,'issue:1',{'until':time.time()+500})
-        m.json_atomic(self.w.pending,{'status':'resuming','session_id':'ses-test'})
+        cdb.seed_marker(self.w.state_home,self.w.name,{'status':'resuming','session_id':'ses-test'})
         with patch.object(self.w,'quota_blocked',return_value=False),patch.object(self.w,'observe_pending',return_value={'state':'stopped','evidence':[],'text':''}),patch.object(self.w,'_cycle') as cycle, \
              patch.object(self.w.project,'active_items',return_value=[]):
             value=self.w.one_iteration()
@@ -80,7 +80,7 @@ class Regressions(unittest.TestCase):
 
     def test_pending_recovers_when_retry_due(self):
         cdb.seed_checkpoint(self.w,{'kind':'issue','number':1,'url':issue(1)['url']})
-        m.json_atomic(self.w.pending,{'status':'resuming','session_id':'ses-test'})
+        cdb.seed_marker(self.w.state_home,self.w.name,{'status':'resuming','session_id':'ses-test'})
         with patch.object(self.w,'quota_blocked',return_value=False),patch.object(self.w,'observe_pending',return_value={'state':'settled','evidence':[],'text':''}),patch.object(self.w,'_cycle') as cycle, \
              patch.object(self.w.project,'active_items',return_value=[]):
             self.w.one_iteration();cycle.assert_called_once()
@@ -141,12 +141,13 @@ class Regressions(unittest.TestCase):
         self.assertTrue(bool(cdb.read_checkpoint(self.w)))
 
     def test_nonquota_error_preserves_pending_and_defers_retry(self):
-        m.json_atomic(self.w.pending,{'status':'resuming','session_id':'ses-test'})
+        cdb.seed_checkpoint(self.w,{'kind':'renovate','number':5,'url':'https://github.com/own/repo/pull/5','phase':'code'})
+        cdb.seed_marker(self.w.state_home,self.w.name,{'status':'resuming','session_id':'ses-test'})
         with patch.object(self.w,'related_pr',return_value=renovate_pr(5)), \
              patch.object(self.w,'observe_pending',return_value={'state':'stopped','evidence':[],'text':''}), \
              patch.object(self.w,'run_wrapper',return_value=(78,'Agent not found: orchestrator')):
             self.w._cycle('renovate',5,'https://github.com/own/repo/pull/5',None)
-            self.assertTrue(self.w.pending.exists())
+            self.assertTrue(self.w.has_marker())
             self.assertGreater(self.w.retry_map()['renovate:5']['until'],time.time()+500)
             self.assertFalse(self.w.quota_blocked())
 
@@ -221,7 +222,7 @@ class FreshRootFlagTests(unittest.TestCase):
         def wait(self,timeout=None): return -15
 
     def run_once(self,*,marker,stop_during=False,timeout=1):
-        if marker: self.w.pending.write_text(json.dumps({'status':'running','title':'t'}))
+        if marker: cdb.seed_marker(self.w.state_home,self.w.name,{'status':'running','title':'t'})
         def launch(*args, **kwargs):
             if stop_during: self.stop.set()
             return self._Proc()
@@ -267,7 +268,7 @@ class FreshRootFlagTests(unittest.TestCase):
         for rc in (1,78):
             with self.subTest(rc=rc):
                 self.w.set_recovery_record(None)
-                self.w.pending.write_text(json.dumps({'status':'running','title':'t'}))
+                cdb.seed_marker(self.w.state_home,self.w.name,{'status':'running','title':'t'})
                 def fake_popen(argv,cwd=None,env=None,stdout=None,stderr=None,start_new_session=None,*,rc=rc,**kw):
                     stdout.write('HTTP 429 Too Many Requests: quota reached\n')
                     return Exited(rc,stdout)
@@ -316,7 +317,7 @@ class SameRootRecoveryBudgetTests(unittest.TestCase):
         self.w=self.worker()
         self.w.pdir.mkdir(parents=True)
         self.url='https://github.com/own/repo/issues/1'
-        self.w.pending.write_text(json.dumps({'status':'running','title':'t'}))
+        cdb.seed_marker(self.w.state_home,self.w.name,{'status':'running','title':'t'})
         cdb.seed_checkpoint(self.w,{'kind':'issue','number':1,'url':self.url,'phase':'code'})
         cdb.seed_retry(self.w,'issue:1',{'failures':1,'until':0,'reason':'OpenCode exit 1'})
 
@@ -344,15 +345,15 @@ class SameRootRecoveryBudgetTests(unittest.TestCase):
             prompts.append(argv[-1])
             # The wrapper records an admitted recovery turn on the marker (resume_turn increments resume_attempts).
             # A fresh root (after a retirement) starts with no marker yet, so there is nothing to increment.
-            if worker.pending.exists():
-                marker=json.loads(worker.pending.read_text())
+            if worker.has_marker():
+                marker=cdb.read_marker(worker.state_home,worker.name)
                 marker['resume_attempts']=int(marker.get('resume_attempts',0))+1
-                worker.pending.write_text(json.dumps(marker))
+                cdb.seed_marker(worker.state_home,worker.name,marker)
             return self._Exited(1)
         def fake_run(argv,**kw):
             if '--retire-timed-out-root' in argv:
                 self.retires.append(argv)
-                worker.pending.unlink(missing_ok=True)  # the wrapper removes the marker only after a verified retire
+                cdb.release_marker(worker.state_home,worker.name)  # the wrapper removes the marker only after a verified retire
                 return subprocess.CompletedProcess(argv,0,'','')
             return real_run(argv,**kw)
         with patch.object(m.subprocess,'Popen',side_effect=fake_popen), patch.object(m.subprocess,'run',side_effect=fake_run), \
@@ -380,16 +381,16 @@ class SameRootRecoveryBudgetTests(unittest.TestCase):
             if argv[1:2]!=[str(self.w.wrapper)]:
                 return real_popen(argv,*args,**kw)
             if admit:
-                marker=json.loads(worker.pending.read_text())
+                marker=cdb.read_marker(worker.state_home,worker.name)
                 marker['resume_attempts']=int(marker.get('resume_attempts',0))+1
-                worker.pending.write_text(json.dumps(marker))
+                cdb.seed_marker(worker.state_home,worker.name,marker)
             return self._Exited(1)
         def fake_run(argv,**kw):
             if '--retire-timed-out-root' in argv:
                 self.retires.append(argv)
                 if self.retire_refused:
                     return subprocess.CompletedProcess(argv,2,'','refused')
-                worker.pending.unlink(missing_ok=True)
+                cdb.release_marker(worker.state_home,worker.name)
                 return subprocess.CompletedProcess(argv,0,'','')
             return real_run(argv,**kw)
         with patch.object(m.subprocess,'Popen',side_effect=fake_popen), patch.object(m.subprocess,'run',side_effect=fake_run), \
@@ -540,7 +541,7 @@ class SameRootRecoveryBudgetTests(unittest.TestCase):
         def fake_run(argv,**kw):
             if '--retire-timed-out-root' in argv:
                 self.retires.append(argv)
-                self.w.pending.unlink(missing_ok=True)
+                cdb.release_marker(self.w.state_home,self.w.name)
                 return subprocess.CompletedProcess(argv,0,'','')
             return real_run(argv,**kw)
         with patch.object(m.subprocess,'run',side_effect=fake_run),patch.object(self.w,'related_pr',return_value=pr), \

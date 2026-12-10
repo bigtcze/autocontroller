@@ -67,6 +67,65 @@ def read_budget(path, default=None):
         store.close()
 
 
+def ensure_owned_task(state_home, project: str) -> None:
+    """Create the owned unfinished task of ``project`` when none exists (the wrapper's marker needs one)."""
+    store = storage.Store(ensure_db(Path(state_home) / storage.DB_NAME))
+    try:
+        with store.write() as tx:
+            if not tx.conn.execute("SELECT 1 FROM tasks t JOIN projects p ON p.id = t.project_id "
+                                   "WHERE p.name = ? AND t.owned = 1 AND t.finished_at IS NULL", (project,)).fetchone():
+                tx.save_checkpoint(project, {"kind": "issue", "number": 1, "url": "", "phase": "code"})
+    finally:
+        store.close()
+
+
+def seed_marker(state_home, project: str, marker: dict) -> None:
+    """Set the pending marker of ``project`` (the wrapper's old cycle.pending dict) in controller.db.
+
+    The marker is the project's unreleased execution, so it needs an owned unfinished task: one is created when absent.
+    An existing marker is replaced whole, as the wrapper's atomic replace does. A seed without a title stays
+    title-less (the v1 legacy shape); only the wrapper's exclusive create requires a title.
+    """
+    store = storage.Store(ensure_db(Path(state_home) / storage.DB_NAME))
+    try:
+        with store.write() as tx:
+            if not tx.conn.execute("SELECT 1 FROM tasks t JOIN projects p ON p.id = t.project_id "
+                                   "WHERE p.name = ? AND t.owned = 1 AND t.finished_at IS NULL", (project,)).fetchone():
+                tx.save_checkpoint(project, {"kind": "issue", "number": 1, "url": "", "phase": "code"})
+        with store.write() as tx:
+            exists, title = tx.marker_title(project)
+            if not exists:
+                tx.create_marker(project, dict(marker))
+            else:
+                tx.replace_marker(project, dict(marker), expected_title=title)
+    finally:
+        store.close()
+
+
+def release_marker(state_home, project: str) -> None:
+    """Release (unlink) the pending marker of ``project``; no-op when absent."""
+    store = storage.Store(ensure_db(Path(state_home) / storage.DB_NAME))
+    try:
+        if store.load_marker(project) is not None:
+            with store.write() as tx:
+                tx.release_marker(project)
+    finally:
+        store.close()
+
+
+def read_marker(state_home, project: str, default=None):
+    """The pending marker of ``project`` as the wrapper reads it (None when absent or controller.db is missing)."""
+    try:
+        store = storage.Store(Path(state_home) / storage.DB_NAME, readonly=True)
+    except storage.StorageError:
+        return default
+    try:
+        marker = store.load_marker(project)
+    finally:
+        store.close()
+    return default if marker is None else marker
+
+
 def register_project(state_home, name: str, repo: str, checkout) -> Path:
     """Create controller.db under ``state_home`` and register ``name`` (an active row), as production activation does.
 

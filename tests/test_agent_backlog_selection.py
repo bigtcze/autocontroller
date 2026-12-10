@@ -123,14 +123,14 @@ class AgentBacklogSelection(unittest.TestCase):
         w=self.worker
         cdb.seed_checkpoint(w,{'kind':'selection','number':0,'phase':'selection',
                                'url':'https://github.com/org/repo'})
-        m.json_atomic(w.pending,{'status':'resuming','session_id':'ses-demo'})
+        cdb.seed_marker(w.state_home,w.name,{'status':'resuming','session_id':'ses-demo'})
         with patch.object(w,'select_next_issue') as select,patch.object(m,'renovate_prs') as prs, \
              patch.object(w,'observe_pending',return_value={'state':'active','evidence':[],'text':''}), \
              patch.object(w.project,'active_items',return_value=[issue(77)]):
             self.assertEqual(w.one_iteration(),m.QUOTA_POLL_SECONDS)
         select.assert_not_called()
         prs.assert_not_called()
-        self.assertTrue(w.pending.exists())
+        self.assertTrue(w.has_marker())
         self.assertEqual(cdb.read_checkpoint(w)['kind'],'selection')
 
     def test_selector_failure_cooldown_and_checkpoint_survive_restart(self):

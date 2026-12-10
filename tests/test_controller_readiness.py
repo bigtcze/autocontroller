@@ -270,10 +270,12 @@ class MainReadinessTest(unittest.TestCase):
             self.name = str(cfg['name'])
             self.stop = stop
             MainReadinessTest.Harness.stop_event = stop
-            self.pending = Path(global_cfg['state_dir']) / 'no-such-marker'
             self.initialized = threading.Event()
             if MainReadinessTest.Harness.worker_initialized:
                 self.initialized.set()
+
+        def has_marker(self):
+            return False
 
         def run(self):
             self.stop.wait(60)
