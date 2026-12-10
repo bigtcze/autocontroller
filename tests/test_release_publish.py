@@ -43,11 +43,9 @@ def release_by_id(rid):
             return r
     fail('not found', 1)
 def hook(name):
-    # Test hook: run a named side effect before a given call, e.g. open a blocker.
+    # Test hook: run a named side effect before a given call (e.g. add an extra asset to the draft).
     if name in state.get('hooks', {}):
         action = state['hooks'].pop(name)
-        if action == 'open_blocker':
-            state['issues'].append({'number': 99, 'state': 'open', 'labels': [{'name': 'release-blocker'}]})
         if action == 'add_extra_asset':
             for r in state['releases']:
                 if r.get('draft'):
@@ -150,7 +148,7 @@ class PublishFixture(unittest.TestCase):
         }
         self.notes = base / 'notes.md'
         self.notes.write_text('notes\n', encoding='utf-8')
-        self.state = {'releases': [], 'issues': [], 'labels': ['release-blocker'], 'next_id': 100,
+        self.state = {'releases': [], 'next_id': 100,
                       'digests': dict(self.digests), 'hooks': {}}
         self.save()
         self.env = {'PATH': f'{self.bin}{os.pathsep}{os.environ.get("PATH", "/usr/bin:/bin")}',
@@ -206,6 +204,8 @@ class PublishHappyPathTests(PublishFixture):
         self.assertIn('--draft', argv_list[create])
         self.assertIn(['api', '-X', 'PATCH', f'repos/{REPO}/releases/100', '-F', 'draft=false'], argv_list)
         self.assertFalse(self.load()['releases'][0]['draft'])
+        self.assertFalse(any('/issues' in ' '.join(a) or '/labels' in ' '.join(a) for a in argv_list),
+                         'publish must not read Issues or labels')
 
     def test_publish_is_by_id_not_by_tag_name(self):
         self.publish_cli()
@@ -270,27 +270,6 @@ class PublishRefusalTests(PublishFixture):
         self.assertIn('exactly the two release assets', proc.stderr)
         self.assertFalse(any('PATCH' in a for a in self.calls()))
         self.assertEqual(self.load()['releases'], [])
-
-    def test_open_labelled_issue_does_not_abort_publish_or_touch_issues(self):
-        # Once the tag is pushed the workflow enforces technical checks only: an Issue opened after the tag,
-        # with or without the release-blocker label, neither aborts publication nor is listed.
-        self.state['issues'].append({'number': 99, 'state': 'open', 'labels': [{'name': 'release-blocker'}]})
-        self.state['labels'] = []
-        self.save()
-        proc = self.publish_cli()
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertTrue(self.load()['releases'][0]['id'] == 100 and not self.load()['releases'][0]['draft'])
-        self.assertFalse(any('/issues' in ' '.join(a) or '/labels' in ' '.join(a) for a in self.calls()),
-                         'publish must not read Issues or labels')
-
-    def test_blocker_opened_mid_publish_does_not_abort_the_published_release(self):
-        # The Issue opens after the draft is verified, just before the un-draft: the release still publishes.
-        self.state['hooks']['before_patch'] = 'open_blocker'
-        self.save()
-        proc = self.publish_cli()
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertFalse(self.load()['releases'][0]['draft'])
-        self.assertTrue(any(i['state'] == 'open' for i in self.load()['issues']), 'the Issue really opened mid-publish')
 
     def test_failed_undraft_on_a_still_draft_release_deletes_it(self):
         # N5: the PATCH failed and the release is still a draft: it is ours to delete.

@@ -30,7 +30,7 @@ Status: stable releases are published on GitHub (see the Releases page). Develop
 - **Release artifacts** (`release_artifacts.py`, `.github/workflows/release.yml`;
   published on GitHub since v1.0.0): reproducible `autocontroller-<tag>.tar.gz`
   and `SHA256SUMS` built from a git commit; the tag commit is qualified (green push
-  CI, no admitted open Project work before the tag, product qualification for feature releases), built in the
+  CI, product qualification for feature releases; the controller also holds the tag while admitted Project work is open), built in the
   four supported containers, and published only after asset digest verification.
 - **Lifecycle CLI** (`lifecycle.py`; offline-tested; `update`/`rollback` between
   published releases not yet exercised, see below): `update` and `rollback`

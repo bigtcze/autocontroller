@@ -319,10 +319,10 @@ def ensure_release_blocker_label(repo: str, pages: Callable, create: Callable, l
     names = [str(x.get('name') or '') for x in labels if isinstance(x, dict)]
     if label in names:
         return
-    # A look-alike label (different case) is not created: the owner must rename it, or the gate would never match.
+    # A look-alike label (different case) is not created: repair Issue search and identity match the exact label, so the owner must rename it.
     if any(name.lower() == label.lower() for name in names):
         raise ValueError(f"Label '{label}' is needed but a differently cased label exists in {repo}; rename it to '{label}'")
-    create(['gh', 'label', 'create', label, '--repo', repo, '--color', 'B60205', '--description', 'Blocks stable release qualification'])
+    create(['gh', 'label', 'create', label, '--repo', repo, '--color', 'B60205', '--description', 'AutoController release repair Issue'])
 
 
 

@@ -33,8 +33,9 @@ This file is the release contract. The implemented flow is described in
   on `main`, and must have:
   - a green `required` push run on that commit;
   - reproducible release artifacts with a verified `SHA256SUMS` manifest;
-  - no admitted non-terminal Project work before the tag is pushed (the existing
-    Kanban checks; Issue labels do not gate release);
+  - no admitted non-terminal Project work before the tag is pushed (the controller's
+    existing open-work hold, which also covers open Renovate PRs and live retries;
+    Issue labels do not gate release);
   - no partial release, such as source code without verified artifacts.
 - A feature release additionally needs a successful product-qualification run on
   the exact candidate. By default, in AutoController's own repository, that is

@@ -1916,45 +1916,21 @@ class ReleaseBlockerAndCollisionScenario(CoordinatorHarness):
         self.run_release()
         self.assertEqual(self.coord()['phase'], 'qualify')
 
-    def test_missing_blocker_label_does_not_block_and_is_not_created_by_the_release_path(self):
-        # The release path never provisions the label: Project membership, not a label, decides what holds release.
+    def test_labels_do_not_gate_release_missing_label_is_not_created_and_unadmitted_issue_does_not_hold(self):
+        # Labels are not a release gate: a missing label is not created by the release path, and an Issue
+        # outside the Project does not hold the release even with the blocker label. Admitted work holds (below).
         self._to_qualify()
         self.store.set_labels(REPO, ())            # the release-blocker label does not exist
-        self.run_release()
-        self.assertEqual(self.label_creates(), [], 'the release path never creates the blocker label')
-        self.assertEqual(self.coord()['phase'], 'approval', 'an otherwise eligible release advances without the label')
-        self.run_release()                         # approval step posts the request, as in the approval-path tests
-        self.assertEqual(len(self.mutations_to('issues/2/comments')), 1, 'the approval request is posted once')
-        self.assertIsNone(self.store.tag(REPO, 'v1.3.0'), 'approval, not publication, is the next step')
-
-    def test_open_labelled_issue_outside_the_project_does_not_hold_the_release(self):
-        # An Issue that is not admitted to the Project has no effect on release, even with the blocker label.
-        self._to_qualify()
         self.store.add_issue(REPO, title='blocker', labels=('release-blocker',), author=OWNER_USER)
         self.run_release()
-        self.assertEqual(self.coord()['phase'], 'approval')
+        self.assertEqual(self.label_creates(), [], 'the release path never creates the blocker label')
+        self.assertEqual(self.coord()['phase'], 'approval', 'an eligible release advances past the label and the Issue')
         self.run_release()
         self.approve(self.coord()['number'], 'v1.3.0', MAIN_A)
         self.run_release()
         self.assertEqual(self.coord()['phase'], 'publish')
         self.run_release()
-        self.assertEqual(self.tag_commit('v1.3.0'), MAIN_A, 'the tag is pushed despite the unadmitted labelled Issue')
-
-    def test_admitted_work_without_the_label_holds_the_release_until_it_is_finished(self):
-        # Membership and non-terminal status are the boundary: an admitted item holds the release with no label at all.
-        # Qualify and approval run past it; the publish phase is where open work holds the tag (see the test below).
-        self._to_qualify()
-        self.run_release()
-        self.assertEqual(self.coord()['phase'], 'approval')
-        self.run_release()
-        unlabelled = self.store.add_issue(REPO, title='queued', body='', project=f'{OWNER}/7', status='Backlog')
-        self.approve(self.coord()['number'], 'v1.3.0', MAIN_A)
-        self.run_release()
-        self.assertEqual(self.coord()['phase'], 'publish')
-        self.assertIsNone(self.store.tag(REPO, 'v1.3.0'), 'admitted unlabelled work holds the tag push')
-        self.store.set_project_status(PROJECT, unlabelled, 'Done')
-        self.run_release()
-        self.assertEqual(self.tag_commit('v1.3.0'), MAIN_A)
+        self.assertEqual(self.tag_commit('v1.3.0'), MAIN_A, 'the tag is pushed despite the label and the unadmitted Issue')
 
     def test_existing_tag_at_another_commit_is_refused_not_moved(self):
         # A tag named by the decision already points at a different commit: never overwrite it.
@@ -2163,7 +2139,7 @@ class QualificationRepairScenario(CoordinatorHarness):
         self.assertEqual(self.coord()['phase'], 'qualify')
 
     def test_repair_issue_is_searched_and_created_with_the_configured_blocker_label(self):
-        # With a custom blocker_label the repair Issue must carry that label, so it blocks the release.
+        # With a custom blocker_label the repair Issue must carry that label, so the repair is findable by it.
         # The search for an existing repair Issue must use the same label, not the canonical one.
         self.worker.release_cfg['blocker_label'] = 'ship-blocker'
         self.store.set_labels(REPO, ('release-blocker', 'ship-blocker'))
@@ -2189,7 +2165,6 @@ class QualificationRepairScenario(CoordinatorHarness):
         self.assertNotIn('labels[]=release-blocker', creates[0])
         repair = next(i for i in self.store.read()['repos'][REPO]['issues'].values()
                       if 'autocontroller-release-qualification' in i['body'])
-        self.assertEqual([x['name'] for x in repair['labels']], ['ship-blocker'])
         self.assertEqual([x['name'] for x in repair['labels']], ['ship-blocker'],
                          'the repair Issue carries the configured label, so the repair is findable by that label')
 
@@ -2621,30 +2596,6 @@ class ReleaseVerifyAndBlockerLabelScenario(CoordinatorHarness):
         self.publish_release('v1.3.0', assets=['autocontroller-v1.3.0.tar.gz', 'SHA256SUMS'], days_ago=0)
         self.run_release()
         self.assertEqual(self.state(), {}, 'the substituted per-tag asset completes verification')
-
-    def test_configured_blocker_label_neither_holds_nor_is_provisioned_by_the_release_path(self):
-        # A labelled Issue outside the Project never holds the release, whatever label it carries. The
-        # configured label is not created by the release path either: only the repair Issues provision it.
-        self.worker.release_cfg['blocker_label'] = 'ship-blocker'
-        self.store.set_labels(REPO, ('release-blocker',))
-        self.store.add_issue(REPO, title='Crash on upgrade', labels=('ship-blocker',))
-        self.set_baseline()
-        self.set_main(MAIN_A)
-        self.green_run(MAIN_A)
-        self.merged_pr(title='feat: thing', renovate=False)
-        self.ai_replies.extend(['FEATURE', 'v1.3.0'])
-        self.run_release()          # decision + version + prepare
-        self.run_release()          # qualify passes
-        number = self.coord()['number']
-        self.assertEqual(self.coord()['phase'], 'approval', 'an unadmitted labelled Issue does not hold qualification')
-        self.assertEqual(self.label_creates(), [], 'the release path does not create the configured label')
-        self.run_release()          # approval request posted
-        self.approve(number, 'v1.3.0', MAIN_A)
-        self.run_release()
-        self.assertEqual(self.coord()['phase'], 'publish')
-        self.store.add_issue(REPO, title='Late blocker', labels=('ship-blocker',))
-        self.run_release()
-        self.assertEqual(self.tag_commit('v1.3.0'), MAIN_A, 'a labelled Issue opened before the tag does not stop it')
 
     def test_admitted_work_holds_the_tag_push_until_it_finishes(self):
         # Work admitted during approval and before the tag push holds it through the Kanban check, label or not.
