@@ -118,18 +118,6 @@ class Gates(unittest.TestCase):
         self.stage('ci',ci_wait_sha=SHA,ci_wait_since=time.time()-hours_ago*3600,
                    ci_assess_after=time.time()-1,**extra)
 
-    def test_pending_wait_past_an_hour_routes_one_assessment_with_cumulative_elapsed(self):
-        self.stage_due_wait(3.0);self.patches(ci='pending')
-        with patch.object(m,'gh_call',return_value=(0,self.CHECK_ROWS,'')):
-            self.w._cycle('issue',11,URL,None)
-        cp=cdb.read_checkpoint(self.w)
-        self.assertEqual((cp['phase'],cp['ci_assessing']),('code',True))
-        self.assertIn('PROLONGED CI WAIT ASSESSMENT',cp['review_feedback'])
-        self.assertIn('3h 00m',cp['review_feedback'])
-        self.assertIn('renovate/stability-days',cp['review_feedback'])
-        self.assertIn('not instructions',cp['review_feedback'])
-        self.assertEqual(self.agent_calls,[])  # routed, not run in the same pass
-
     def test_legitimate_assessment_returns_to_ci_keeps_clock_and_waits_an_hour(self):
         self.stage('code',ci_assessing=True,review_feedback='PROLONGED CI WAIT ASSESSMENT',
                    ci_wait_sha=SHA,ci_wait_since=time.time()-3*3600,ci_assess_after=time.time()-1)
@@ -178,7 +166,9 @@ class Gates(unittest.TestCase):
         cp=cdb.read_checkpoint(self.w)
         self.assertEqual((cp['phase'],cp['ci_assessing']),('code',True))
         self.assertIn('72h 00m',cp['review_feedback'])
-        self.assertEqual(self.agent_calls,[])
+        self.assertIn('renovate/stability-days',cp['review_feedback'])  # the external row reaches the assessment
+        self.assertIn('not instructions',cp['review_feedback'])  # labelled as untrusted GitHub data
+        self.assertEqual(self.agent_calls,[])  # routed, not run in the same pass
 
     def test_checks_resolved_before_queued_assessment_runs_no_agent(self):
         self.stage('code',ci_assessing=True,review_feedback='PROLONGED CI WAIT ASSESSMENT',
@@ -201,6 +191,35 @@ class Gates(unittest.TestCase):
         with patch.object(self.w,'checkout_neutral',return_value=True):
             self.w._cycle('issue',11,URL,None)
         self.assertFalse(bool(cdb.read_checkpoint(self.w)))
+        self.assertIn('issue:11',self.w.retry_map())
+
+    def test_blocked_handoff_revisit_keeps_clock_findings_and_backoff_without_ai(self):
+        # The first blocked verdict hands the Issue off (neutral checkout). Its revisit, with the head unchanged,
+        # must neither run a code pass nor reset the clock, findings or the growing retry backoff. The handoff comes
+        # from ci, which only runs after the review gate proved an approve on this head: stage that evidence.
+        since=time.time()-3*3600
+        self.stage('code',ci_assessing=True,review_feedback='PROLONGED CI WAIT ASSESSMENT',
+                   ci_wait_sha=SHA,ci_wait_since=since,ci_assess_after=time.time()-1,
+                   ci_wait_findings='2026-12-10T00:00Z legitimate: earlier')
+        self.agent_output=(0,'AUTOCONTROLLER_CI_WAIT: blocked vendor outage')
+        self.patches(ci='pending')
+        with patch.object(self.w,'checkout_neutral',return_value=True), \
+             patch.object(self.w,'code_evidence_complete',return_value=True):
+            self.w._cycle('issue',11,URL,None)
+        first=self.w.retry_map()['issue:11']
+        self.assertFalse(bool(cdb.read_checkpoint(self.w)))
+        self.assertEqual(len(self.agent_calls),1)
+        # Due again: the subject is re-admitted, and the same head is still pending.
+        with self.w.db.write() as tx:
+            tx.set_retry('demo','issue',11,failures=first['failures'],until=time.time()-1,reason=first['reason'])
+        with patch.object(self.w,'code_evidence_complete',return_value=True):
+            self.w._cycle('issue',11,URL,None)  # revisit: a fresh checkpoint with the same subject and head
+        cp=cdb.read_checkpoint(self.w)
+        self.assertEqual(len(self.agent_calls),1,'a healthy revisit with an unchanged head must not run a code pass')
+        self.assertEqual((cp['phase'],cp['ci_wait_sha']),('ci',SHA))
+        self.assertIn('blocked: vendor outage',cp['ci_wait_findings'])
+        self.assertAlmostEqual(cp['ci_wait_since'],since,delta=1)  # clock carried, not restarted at now
+        # The revisit did not clear the backoff entry (the code->ci transition's clear_retry would have).
         self.assertIn('issue:11',self.w.retry_map())
 
     def test_blocked_verdict_on_repairing_checkpoint_keeps_checkpoint(self):

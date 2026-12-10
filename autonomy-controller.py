@@ -881,8 +881,10 @@ def pr_check_summary(repo: str, number: int) -> str:
     lines = []
     for row in rows[:40]:
         if isinstance(row, dict):
-            lines.append(" | ".join(str(row.get(k) or "")[:160] for k in
-                                    ("name", "bucket", "state", "workflow", "startedAt", "completedAt", "link", "description")))
+            # External status text must not start a line: a newline could forge a line-start AUTOCONTROLLER_CI_WAIT verdict.
+            fields = [" ".join(str(row.get(k) or "").split())[:160] for k in
+                      ("name", "bucket", "state", "workflow", "startedAt", "completedAt", "link", "description")]
+            lines.append(" | ".join(fields))
     text = "\n".join(lines) or "(no check rows reported)"
     return text[:2000] + (" ...(truncated)" if len(text) > 2000 else "")
 
@@ -4154,7 +4156,9 @@ class ProjectWorker:
     def ci_wait_due(self, checkpoint: dict, key: str, pr: dict) -> bool:
         """Keep the pending-CI clock for this head; True when a wait assessment was routed to the code phase.
 
-        The clock restarts only on a new head SHA. A quota block defers the assessment, never the polling.
+        The clock restarts only on a new head SHA. A quota block defers the routing and the hourly check continues
+        to poll on the normal cadence. A routed task that is then quota-blocked in code, or a blocked hand-off waiting
+        for its retry, defers the CI poll until that gate clears.
         """
         head = str((pr.get("head") or {}).get("sha") or "")
         now = time.time()
@@ -4212,6 +4216,9 @@ class ProjectWorker:
         if not checkpoint:
             checkpoint={"kind":kind,"number":number,"url":url,"phase":"code",
                         "started":time.time()}
+            # A CI-wait hand-off keeps its clock and findings across the finished task (the same subject, same head).
+            handed_off=self.db.load_finished_checkpoint(self.name,kind,number,"ci-wait-blocked")
+            checkpoint.update({k:handed_off[k] for k in CI_WAIT_KEYS if k in handed_off and k!="ci_assessing"})
             # A new task never inherits another task's recovery count: the reset and the new task commit together.
             with self.db.write() as tx:
                 tx.clear_recovery(self.name)
@@ -4334,6 +4341,16 @@ class ProjectWorker:
                 tail=self.observed_answer(observed,lambda _text: self.code_evidence_complete(kind,number,pr))
                 if tail is None and self.stopped_root_complete(observed,kind,number,pr):
                     tail=""  # evidence complete without a paid turn; the stopped root is already retired
+            if (tail is None and checkpoint.get("ci_wait_sha") and not checkpoint.get("ci_assessing")
+                    and not self.has_marker() and pr and pr.get("state")=="open" and not pr.get("draft")
+                    and str((pr.get("head") or {}).get("sha") or "")==checkpoint["ci_wait_sha"]
+                    and self.code_evidence_complete(kind,number,pr)):
+                # A CI-wait hand-off revisited on the same head: the wait continues in ci, with no paid code pass.
+                checkpoint.update(phase="ci",pr_number=pr["number"],retry_same_task=True)
+                checkpoint.pop("review_feedback",None)
+                self.save_checkpoint(checkpoint)
+                self.clear_recovery_budget()
+                return
             if tail is None and checkpoint.get("ci_assessing") and not self.has_marker() and pr and pr.get("state")=="open":
                 # The wait may have resolved while the assessment was queued: re-read GitHub, never ask the AI.
                 if pr_ci_state(self.repo,pr["number"],self.cfg.get("required_check","required"))!="pending":

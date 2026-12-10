@@ -565,6 +565,17 @@ class Store:
         """Read-only view on this thread's connection (no BEGIN; autocommit reads are consistent)."""
         return self._conn()
 
+    def load_finished_checkpoint(self, project: str, kind: str, number: int, outcome: str) -> dict:
+        """The newest finished task of this subject and outcome, as a checkpoint dict (empty when none)."""
+        conn = self._conn()
+        row = conn.execute("SELECT t.id FROM tasks t JOIN projects p ON p.id = t.project_id "
+                           "WHERE p.name = ? AND p.removed_at IS NULL AND t.kind = ? AND t.number = ? "
+                           "AND t.outcome = ? AND t.finished_at IS NOT NULL ORDER BY t.finished_at DESC, t.id DESC LIMIT 1",
+                           (project, kind, number, outcome)).fetchone()
+        if row is None:
+            return {}
+        return self._task_checkpoint(conn, int(row[0]))
+
     def load_checkpoint(self, project: str) -> dict:
         """The owned unfinished task as a controller checkpoint dict (empty when none)."""
         conn = self._conn()
