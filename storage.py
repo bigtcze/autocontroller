@@ -1831,11 +1831,12 @@ def _fsync_dir(path: Path) -> None:
         os.close(fd)
 
 
-def activate(state_dir, config: dict, *, install_root) -> dict | None:
+def activate(state_dir, config: dict, *, install_root, lock_held_by_caller: bool = False) -> dict | None:
     """Build and atomically publish ``controller.db`` from the legacy JSON (design D6 item 7).
 
     Returns None when ``controller.db`` already exists (no re-import). Raises StorageError while
     ``transition_pending(install_root)`` reports a transition, and refuses WAL/SHM files without a database.
+    ``lock_held_by_caller``: the controller holds lifecycle.lock itself (see transition_pending).
     The build runs in a DELETE-journal temp file and is published only after integrity and FK checks pass.
     """
     state_dir = Path(state_dir)
@@ -1843,7 +1844,7 @@ def activate(state_dir, config: dict, *, install_root) -> dict | None:
     tmp = state_dir / (DB_NAME + ".tmp")
     if db.exists():
         return None
-    pending = transition_pending(install_root)
+    pending = transition_pending(install_root, lock_held_by_caller=lock_held_by_caller)
     if pending is not None:
         raise StorageError(f"activation refused: {pending}")
     if (state_dir / (DB_NAME + "-wal")).exists() or (state_dir / (DB_NAME + "-shm")).exists():
@@ -1982,20 +1983,88 @@ def sync_projects(tx: "Tx", config: dict) -> int:
 PROJECT_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")  # same rule as validate_config in v1.0.0
 
 
+CONFIG_FILE = "config.json"
+
+
+def _config_projects(config: dict) -> tuple[dict, list[str]]:
+    """Config entries to register, plus notes for disabled entries that were not registered.
+
+    Returns (name -> (entry, checkout) for every registered entry, notes). Enabled entries are strict: malformed or
+    duplicate input refuses with ImportRefused. A disabled entry that is well-formed (name, repo, directory) and
+    clashes with nothing registered before it (name, repo case-insensitive, resolved checkout) is registered as an
+    active row, so its legacy state resumes when it is re-enabled. Any other disabled entry is skipped with a note;
+    its state directory then follows the orphan path. Never a bare KeyError or IntegrityError.
+    """
+    found: dict = {}
+    repos: dict = {}
+    checkouts: dict = {}
+    notes: list[str] = []
+    projects = config.get("projects", [])
+    if not isinstance(projects, list):
+        raise ImportRefused(CONFIG_FILE, "projects is not a list")
+    # Enabled entries are registered first, so a disabled entry can never clash with one by being seen first.
+    def is_enabled(item) -> bool:
+        return not isinstance(item[1], dict) or bool(item[1].get("enabled", True))
+    ordered = sorted(enumerate(projects), key=lambda item: not is_enabled(item))
+    for index, entry in ordered:
+        if not isinstance(entry, dict):
+            raise ImportRefused(CONFIG_FILE, f"projects[{index}] is not an object")
+        enabled = entry.get("enabled", True)
+        missing = [key for key in ("name", "repo", "directory") if not entry.get(key)]
+        if enabled:
+            if missing:
+                raise ImportRefused(CONFIG_FILE, f"projects[{index}] is enabled but lacks {', '.join(missing)}")
+            name, repo = str(entry["name"]), str(entry["repo"])
+            checkout = str(Path(str(entry["directory"])).expanduser().resolve())
+            if name in found:
+                raise ImportRefused(CONFIG_FILE, f"project name {name!r} is enabled more than once")
+            if repo.lower() in repos:
+                raise ImportRefused(CONFIG_FILE, f"repository {repo!r} is enabled for more than one project")
+            if checkout in checkouts:
+                raise ImportRefused(CONFIG_FILE, f"checkout {checkout!r} is enabled for more than one project")
+        else:
+            if missing:
+                notes.append(f"config.json projects[{index}]: disabled and lacks {', '.join(missing)}; not registered")
+                continue
+            name, repo = str(entry["name"]), str(entry["repo"])
+            try:
+                checkout = str(Path(str(entry["directory"])).expanduser().resolve())
+            except (OSError, RuntimeError, ValueError):
+                notes.append(f"config.json projects[{index}] ({name}): disabled with an unusable directory; not registered")
+                continue
+            if name in found:
+                notes.append(f"config.json projects[{index}] ({name}): disabled; name already registered; not registered")
+                continue
+            if repo.lower() in repos:
+                notes.append(f"config.json projects[{index}] ({name}): disabled; repository {repo!r} already registered "
+                             f"for {repos[repo.lower()]!r}; not registered")
+                continue
+            if checkout in checkouts:
+                notes.append(f"config.json projects[{index}] ({name}): disabled; checkout {checkout!r} already registered "
+                             f"for {checkouts[checkout]!r}; not registered")
+                continue
+        found[name] = (entry, checkout)
+        repos[repo.lower()] = name
+        checkouts[checkout] = name
+    return found, notes
+
+
 def import_projects(state_dir: Path, config: dict, tx: "Tx") -> dict:
     """Import every ``state_dir/projects/<name>`` directory into ``tx``. Returns a summary (counts, notes; no tokens).
 
-    Authoritative malformed files raise ImportRefused naming the path. Config projects are imported active (enabled
-    and disabled alike). A directory whose name is not in config is imported with a placeholder repo and retired.
+    Authoritative malformed files raise ImportRefused naming the path. Enabled config projects are imported active;
+    disabled entries are not imported (their state directories are orphans). A directory whose name is not in
+    config is imported with a placeholder repo and retired.
     """
     state_dir = Path(state_dir)
     summary: dict = {"projects": 0, "orphans": 0, "notes": []}
-    entries = {str(p["name"]): p for p in config.get("projects", [])}
+    registered, skip_notes = _config_projects(config)
+    summary["notes"].extend(skip_notes)
+    entries = {name: entry for name, (entry, _checkout) in registered.items()}
     root = state_dir / "projects"
     names = sorted(p.name for p in root.iterdir() if p.is_dir() and not p.is_symlink()) if root.is_dir() else []
-    for name, entry in entries.items():
-        tx.upsert_project({"name": name, "repo": entry["repo"],
-                           "checkout": str(Path(entry["directory"]).expanduser().resolve()),
+    for name, (entry, checkout) in registered.items():
+        tx.upsert_project({"name": name, "repo": str(entry["repo"]), "checkout": checkout,
                            "board_owner": entry.get("project_owner"), "board_number": entry.get("project_number")})
         summary["projects"] += 1
     for name in names:
@@ -2145,13 +2214,17 @@ def _lock_held(lock_path: Path) -> bool:
         os.close(fd)
 
 
-def transition_pending(install_root) -> str | None:
-    """Reason a version transition is pending in ``install_root``, or None when activation may proceed."""
+def transition_pending(install_root, *, lock_held_by_caller: bool = False) -> str | None:
+    """Reason a version transition is pending in ``install_root``, or None when activation may proceed.
+
+    ``lock_held_by_caller``: the caller holds lifecycle.lock exclusively itself (controller activation), so the
+    lock probe must not refuse on its own flock. Record and incoming are still checked.
+    """
     root = Path(install_root)
     if (root / ROLLBACK_INCOMING).exists():
         return "rollback/incoming exists (interrupted update or rollback)"
     if (root / TRANSITION_RECORD).exists():
         return "updates/transition.json exists (transition not committed)"
-    if _lock_held(root / LIFECYCLE_LOCK_NAME):
+    if not lock_held_by_caller and _lock_held(root / LIFECYCLE_LOCK_NAME):
         return "lifecycle.lock is held (updater, rollback or remove running)"
     return None

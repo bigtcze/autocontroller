@@ -187,6 +187,123 @@ class ImportSmokeTests(unittest.TestCase):
         self.assertEqual(self.store.load_checkpoint("demo")["number"], 7)
 
 
+class DisabledConfigEntryImportTests(unittest.TestCase):
+    """Fix 2 (rework): a well-formed disabled entry registers active so its legacy work resumes on re-enable.
+
+    A disabled entry that is malformed or clashes with an already-registered entry is not registered: its state
+    directory follows the orphan path (unowned, retired) and the skip is noted. Enabled entries stay strict.
+    """
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.state = Path(tmp.name) / "state"
+        (self.state / "projects" / "a").mkdir(parents=True)
+        self.active = {"name": "a", "repo": REPO, "directory": CHECKOUT, "project_owner": "example-owner",
+                       "project_number": 1, "enabled": True}
+        self.db = Path(tmp.name) / storage.DB_NAME
+        storage.create_database(self.db, origin="v1-json", now=1.0)
+        self.store = storage.Store(self.db)
+        self.addCleanup(self.store.close)
+
+    def run_import(self, projects):
+        with self.store.write() as tx:
+            return storage.import_projects(self.state, {"projects": projects}, tx)
+
+    def row(self, name):
+        return next((p for p in self.store.load_projects() if p["name"] == name), None)
+
+    def test_well_formed_disabled_project_imports_active(self):
+        summary = self.run_import([self.active, {"name": "b", "repo": "example-owner/b",
+                                                 "directory": "/home/example/b", "enabled": False}])
+        self.assertEqual(summary["projects"], 2)
+        self.assertIsNone(self.row("b")["removed_at"])
+
+    def test_disabled_entry_without_directory_is_orphaned_retired_and_noted(self):
+        (self.state / "projects" / "b").mkdir()
+        summary = self.run_import([self.active, {"name": "b", "repo": "example-owner/b", "enabled": False}])
+        self.assertEqual(self.row("a")["repo"], REPO)
+        self.assertIsNone(self.row("a")["removed_at"])
+        self.assertIsNotNone(self.row("b")["removed_at"], "the state directory is an orphan, retired")
+        self.assertEqual(summary["orphans"], 1)
+        self.assertTrue(any("config.json projects[1]" in n and "not registered" in n for n in summary["notes"]))
+
+    def test_disabled_entry_duplicating_an_enabled_repo_is_orphaned_retired_and_noted(self):
+        (self.state / "projects" / "a-old").mkdir()
+        summary = self.run_import([self.active, {"name": "a-old", "repo": REPO.upper(),
+                                                 "directory": "/home/example/a-old", "enabled": False}])
+        self.assertEqual(self.row("a")["checkout"], CHECKOUT)
+        self.assertIsNone(self.row("a")["removed_at"])
+        self.assertIsNotNone(self.row("a-old")["removed_at"])
+        self.assertEqual(summary["orphans"], 1)
+        self.assertTrue(any("already registered" in n and "a-old" in n for n in summary["notes"]))
+
+    def test_disabled_entry_duplicating_an_enabled_checkout_is_orphaned_retired_and_noted(self):
+        (self.state / "projects" / "b").mkdir()
+        summary = self.run_import([self.active, {"name": "b", "repo": "example-owner/b",
+                                                 "directory": CHECKOUT, "enabled": False}])
+        self.assertEqual(self.row("a")["checkout"], CHECKOUT)
+        self.assertIsNone(self.row("a")["removed_at"])
+        self.assertIsNotNone(self.row("b")["removed_at"])
+        self.assertEqual(summary["orphans"], 1)
+        self.assertTrue(any("checkout" in n and "already registered" in n for n in summary["notes"]))
+
+    def test_disabled_entry_duplicating_another_disabled_repo_is_not_registered(self):
+        (self.state / "projects" / "c").mkdir()
+        (self.state / "projects" / "d").mkdir()
+        summary = self.run_import([self.active,
+                                   {"name": "c", "repo": "example-owner/c", "directory": "/home/example/c", "enabled": False},
+                                   {"name": "d", "repo": "example-owner/c", "directory": "/home/example/d", "enabled": False}])
+        self.assertIsNone(self.row("c")["removed_at"])
+        self.assertIsNotNone(self.row("d")["removed_at"])
+        self.assertTrue(any("(d)" in n and "already registered" in n for n in summary["notes"]))
+
+    def test_disabled_entry_with_a_registered_name_is_not_registered(self):
+        summary = self.run_import([self.active, {"name": "a", "repo": "example-owner/other",
+                                                 "directory": "/home/example/other", "enabled": False}])
+        self.assertEqual(self.row("a")["repo"], REPO)
+        self.assertTrue(any("name already registered" in n for n in summary["notes"]))
+
+    def test_enabled_entry_without_directory_refuses_with_import_refused(self):
+        with self.assertRaises(storage.ImportRefused) as ctx:
+            self.run_import([{"name": "b", "repo": "example-owner/b", "enabled": True}])
+        self.assertIn("config.json", str(ctx.exception))
+
+    def test_two_enabled_entries_for_one_repo_refuse_with_import_refused(self):
+        twin = {**self.active, "name": "twin", "directory": "/home/example/twin"}
+        with self.assertRaises(storage.ImportRefused):
+            self.run_import([self.active, twin])
+
+    def test_two_enabled_entries_for_one_checkout_refuse_with_import_refused(self):
+        twin = {"name": "b", "repo": "example-owner/b", "directory": CHECKOUT, "enabled": True}
+        with self.assertRaises(storage.ImportRefused):
+            self.run_import([self.active, twin])
+
+    def test_disabled_project_with_checkpoint_resumes_the_same_row_on_reenable(self):
+        """AC4: a disabled, well-formed project keeps its checkpoint; re-enabling syncs the same row, no loss."""
+        disabled = {"name": "b", "repo": "example-owner/b", "directory": "/home/example/b", "enabled": False}
+        pdir = self.state / "projects" / "b"
+        pdir.mkdir()
+        _write(pdir / "cycle.json", {"kind": "issue", "number": 7,
+                                     "url": "https://github.com/example-owner/b/issues/7", "phase": "code",
+                                     "started": 1.0, "legacy_restored": False})
+        self.run_import([self.active, disabled])
+        before = self.row("b")
+        self.assertIsNone(before["removed_at"])
+        checkpoint_before = self.store.load_checkpoint("b")
+        self.assertEqual(checkpoint_before["number"], 7)
+
+        reenabled = {**disabled, "enabled": True}
+        with self.store.write() as tx:
+            storage.sync_projects(tx, {"projects": [self.active, reenabled]})
+
+        after = self.row("b")
+        self.assertEqual(after["removed_at"], None)
+        self.assertEqual(self.store.load_checkpoint("b")["number"], 7, "the imported checkpoint still resumes")
+        ids = self.store.read().execute("SELECT COUNT(*) FROM projects WHERE name = 'b'").fetchone()[0]
+        self.assertEqual(ids, 1, "re-enabling must not insert a duplicate row")
+
+
 class GlobalsAndActivationTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -423,12 +540,12 @@ class V1FixtureTests(unittest.TestCase):
         unowned = s.read().execute("SELECT t.number FROM tasks t JOIN projects p ON p.id = t.project_id "
                                    "WHERE p.name = 'alpha' AND t.owned = 0 ORDER BY t.number").fetchall()
         self.assertEqual(unowned, [(17,)])  # matching parked 42 dropped; non-matching 17 restored, unowned
-        # beta: the review checkpoint becomes a code checkpoint with the migration note.
-        beta = s.load_checkpoint("beta")
-        self.assertEqual(beta["phase"], "code")
-        self.assertTrue(beta["retry_same_task"])
-        self.assertIn("Migrated from the former standalone review stage", beta["review_feedback"])
-        self.assertNotIn("reviewed_sha", beta)
+        # beta is a well-formed disabled entry: registered active so its state resumes when re-enabled.
+        self.assertIsNone(next(p for p in s.load_projects() if p["name"] == "beta")["removed_at"])
+        self.assertEqual(s.load_checkpoint("beta")["phase"], "code")
+        self.assertTrue(s.load_checkpoint("beta")["retry_same_task"])
+        self.assertIn("Migrated from the former standalone review stage", s.load_checkpoint("beta")["review_feedback"])
+        self.assertNotIn("reviewed_sha", s.load_checkpoint("beta"))
         # gamma: retired with the release-verify hold intact.
         self.assertIsNotNone(next(p for p in s.load_projects() if p["name"] == "gamma")["removed_at"])
         self.assertEqual(s.load_checkpoint("gamma"), {})  # orphan: not loadable by name (B5)

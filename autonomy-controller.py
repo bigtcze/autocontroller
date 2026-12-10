@@ -4755,24 +4755,49 @@ def validate_config(config:dict):
     if not names: raise ControllerError("No enabled projects; configure per-project GitHub Projects before activation")
 
 
-def activate_in_process(state_dir: Path, config: dict) -> storage.Store:
+class ActivationBusy(Exception):
+    """lifecycle.lock is held by an updater, rollback or remove: activation waits as a candidate, never races it."""
+
+
+@contextlib.contextmanager
+def lifecycle_lock_exclusive(lock_path: Path):
+    """Hold lifecycle.lock exclusively for one activation (non-blocking). Raises ActivationBusy when another holds it.
+
+    The same flock the lifecycle operations take, so a rollback that has begun cannot interleave with activation,
+    and an activation in progress makes the operation wait (lifecycle `operation` blocks on lifecycle.lock).
+    """
+    lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with lock_path.open("a") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ActivationBusy("lifecycle.lock is held by an updater, rollback or remove") from None
+        try:
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def activate_in_process(state_dir: Path, config: dict, lock_path: Path | None = None) -> storage.Store:
     """Active path shared by startup and the main loop: build controller.db once, open it writable, retire legacy.
 
+    Holds lifecycle.lock for the whole activation (raises ActivationBusy instead of racing a transition).
     Raises StorageError or ImportRefused; the caller treats that as the fatal path (readiness withdrawn, exit 70).
     """
-    built = storage.activate(state_dir, config, install_root=INSTALL_ROOT)
-    if built is not None:
-        LOG.info("controller.db built from legacy state: %s project(s) imported", built.get("projects", 0))
-    store = storage.Store(state_dir / storage.DB_NAME)
-    try:
-        with store.write() as tx:
-            storage.sync_projects(tx, config)
-        retired = storage.retire_legacy(state_dir)
-        LOG.info("retired %d legacy state file(s)", len(retired))
-    except BaseException:
-        store.close()
-        raise
-    return store
+    with lifecycle_lock_exclusive(lock_path or INSTALL_ROOT_LOCK):
+        built = storage.activate(state_dir, config, install_root=INSTALL_ROOT, lock_held_by_caller=True)
+        if built is not None:
+            LOG.info("controller.db built from legacy state: %s project(s) imported", built.get("projects", 0))
+        store = storage.Store(state_dir / storage.DB_NAME)
+        try:
+            with store.write() as tx:
+                storage.sync_projects(tx, config)
+            retired = storage.retire_legacy(state_dir)
+            LOG.info("retired %d legacy state file(s)", len(retired))
+        except BaseException:
+            store.close()
+            raise
+        return store
 
 
 def become_active(state_dir: Path, config: dict, stop, quota_lock, workers: list, admission):
@@ -4848,7 +4873,7 @@ def main():
     # Startup decision (D6), once per process. Active: activation runs inside the fatal-path try below.
     # Candidate: validate only; no activation, no writes, no workers, no quota coordinator, no quota tick.
     github_store=None; quota=probe_adapter=None
-    candidate=storage.transition_pending(INSTALL_ROOT) is not None
+    candidate=storage.transition_pending(INSTALL_ROOT) is not None or lifecycle_lock_held(INSTALL_ROOT_LOCK)
     if candidate:
         try:
             check_storage_readiness(state_dir,config)
@@ -4880,7 +4905,13 @@ def main():
             threads.append(thread);thread.start()
     try:
         if not candidate:
-            github_store,quota,probe_adapter=become_active(state_dir,config,stop,quota_lock,workers,admission)
+            try:
+                github_store,quota,probe_adapter=become_active(state_dir,config,stop,quota_lock,workers,admission)
+            except ActivationBusy:
+                # Startup lost the race to an operation: stay a candidate and let the loop activate later.
+                LOG.info("startup activation waits: lifecycle.lock is held; staying a candidate")
+                check_storage_readiness(state_dir,config)  # candidate mode's own check, before any readiness
+                candidate=True
         runtime.metric(False)
         runtime.startup()
         runtime.metric(True)
@@ -4901,9 +4932,14 @@ def main():
             if stop.is_set(): break
             if candidate and storage.transition_pending(INSTALL_ROOT) is None:
                 # The transition cleared: activate in-process, then start workers. Failure is the fatal path.
-                github_store,quota,probe_adapter=become_active(state_dir,config,stop,quota_lock,workers,admission)
-                candidate=False
-                start_workers()
+                # A held lifecycle.lock (a rollback or update has begun) keeps the candidate and retries next loop.
+                try:
+                    github_store,quota,probe_adapter=become_active(state_dir,config,stop,quota_lock,workers,admission)
+                except ActivationBusy:
+                    LOG.info("activation waits: lifecycle.lock is held; staying a candidate")
+                else:
+                    candidate=False
+                    start_workers()
             # Publish drain.ready only after every worker has parked (see ProjectWorker.run). A candidate has no
             # workers and admits nothing, so an empty set is truthfully parked; a live request implies the lock is held.
             sync_drain_ready(state_dir,running)

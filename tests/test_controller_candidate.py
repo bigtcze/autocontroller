@@ -46,6 +46,76 @@ class RecordingEvent(readiness.NoWaitEvent):
         RecordingEvent.created.append(self)
 
 
+class ActivationLockTest(unittest.TestCase):
+    """Fix 1: activation takes lifecycle.lock exclusively and non-blocking; a held lock is a busy candidate, not a race."""
+
+    def setUp(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("ac_lock", str(ROOT / "autonomy-controller.py"))
+        self.ctl = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.ctl)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.state = self.root / "state"
+        self.state.mkdir(mode=0o700)
+        self.lock = self.root / storage.LIFECYCLE_LOCK_NAME
+
+    def hold(self):
+        import fcntl
+        self.lock.write_text("")
+        fd = os.open(self.lock, os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return fd
+
+    def test_held_lock_raises_busy_and_builds_no_database(self):
+        import fcntl
+        fd = self.hold()
+        with mock.patch.object(storage, "activate", side_effect=AssertionError("must not activate")):
+            with self.assertRaises(self.ctl.ActivationBusy):
+                self.ctl.activate_in_process(self.state, {"projects": []}, self.lock)
+        self.assertFalse((self.state / storage.DB_NAME).exists())
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+    def test_free_lock_is_taken_during_activation_and_released_after(self):
+        import fcntl
+        seen = {}
+
+        def probe(state_dir, config, *, install_root, lock_held_by_caller=False):
+            # While activation runs, the lock is held by this process: a second non-blocking taker must fail.
+            fd = os.open(self.lock, os.O_RDONLY)
+            try:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    seen["held"] = False
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except BlockingIOError:
+                    seen["held"] = True
+            finally:
+                os.close(fd)
+            seen["caller"] = lock_held_by_caller
+            storage.create_database(state_dir / storage.DB_NAME, origin="v1-json", now=1.0)
+            return {"projects": 0}
+        self.lock.write_text("")
+        with mock.patch.object(storage, "activate", side_effect=probe), \
+             mock.patch.object(storage, "retire_legacy", return_value=[]):
+            store = self.ctl.activate_in_process(self.state, {"projects": []}, self.lock)
+            store.close()
+        self.assertTrue(seen["held"], "activation holds lifecycle.lock while it runs")
+        self.assertTrue(seen["caller"], "activate() is told the caller holds the lock")
+        fd = os.open(self.lock, os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # released after activation: no BlockingIOError
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+    def test_storage_pending_check_still_sees_a_real_holder_without_the_caller_flag(self):
+        self.hold()
+        self.assertIn("lifecycle.lock", storage.transition_pending(self.root))
+        self.assertIsNone(storage.transition_pending(self.root, lock_held_by_caller=True),
+                          "the caller's own lock must not refuse its own activation")
+
+
 class CandidateTest(unittest.TestCase):
     """One fixture: MainReadinessTest's patching over a copy of the checked-in v1.0.0 state (no inherited cases)."""
 

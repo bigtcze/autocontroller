@@ -276,6 +276,25 @@ class RecoverTest(Base):
         self.assertEqual(self.service.verbs, [])
         self.assertEqual(self.history()[-1]['result'], 'recovered')
 
+    def test_staged_recover_refuses_an_incompatible_schema_before_any_stop_and_keeps_leftovers(self):
+        self.interrupt_rollback()
+        self.write_record('staged')
+        db = self.world.install / 'state' / storage.DB_NAME
+        storage.create_database(db, origin='fresh')
+        import sqlite3
+        conn = sqlite3.connect(db)
+        conn.execute('PRAGMA user_version = 1')
+        conn.commit()
+        conn.close()
+        # The incoming snapshot's own storage.py must read controller.db: make it accept only schema 2.
+        (self.incoming / 'storage.py').write_text('SCHEMA_READ_WRITE = (2,)\n', encoding='utf-8')
+        self.service.verbs.clear()
+        with self.assertRaisesRegex(lc.LifecycleError, 'recover refused: controller.db schema 1'):
+            self.recover()
+        self.assertEqual(self.service.verbs, [], 'nothing may be stopped')
+        self.assertTrue(self.incoming.is_dir(), 'the incoming snapshot is kept')
+        self.assertTrue(self.record.exists(), 'the transition record is kept')
+
     def test_leftover_v1_swap_is_refused_before_stopping(self):
         (self.world.install / 'rollback' / 'swap').mkdir(parents=True, mode=0o700)
         with self.assertRaisesRegex(lc.LifecycleError, 'rollback/swap exists'):

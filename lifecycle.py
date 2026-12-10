@@ -729,6 +729,14 @@ def ensure_transition_allowed(target: Path, tree: Path, verb: str):
     ensure_no_incoming(target)
     ensure_no_swap(target)
     ensure_no_record(target)
+    ensure_database_compatible(target, tree, verb)
+
+
+def ensure_database_compatible(target: Path, tree: Path, verb: str):
+    """The controller.db part of the gate: a JSON-only target or an unreadable schema refuses (D6 items 9, 14).
+
+    Run before the stop and again after the drain (the drain can take minutes, and activation can publish a database).
+    """
     if not (target / 'state' / storage.DB_NAME).exists():
         return  # no SQLite state yet: a JSON-only target is allowed (D6 item 14)
     allowed = target_schema_read_write(tree)
@@ -995,6 +1003,15 @@ def _transition(target: Path, action: str, source_tree: Path, source_program: di
         _remove(record)
         raise
     try:
+        # The drain can take minutes: a controller.db or a JSON-only/schema change that appeared meanwhile must
+        # refuse now, after the stop, with the service restored as it was. Our own record is not a refusal here.
+        ensure_database_compatible(target, source_tree, action)
+    except Exception:
+        if active:
+            start_service()
+        _remove(record)
+        raise
+    try:
         snapshot(target, target / storage.ROLLBACK_INCOMING, current)
         install_program_files(source_tree, target, source_program, source_absent)
         _prune(target, current, source_program)
@@ -1169,6 +1186,8 @@ def recover(target: Path, *, yes: bool = False, environ, ask=input, drain_timeou
         if _present(incoming):
             snapshot_program(incoming)  # every read that can refuse happens before the service is stopped
             installed_program(target)
+            # The snapshot is what recover restores: it must still read controller.db before anything stops.
+            ensure_database_compatible(target, incoming, 'recover')
         was_active = _stop_after_drain(target, drain_timeout, sleep, clock)
         # The record says whether the service ran before the transition; a crash may have stopped it since.
         active = bool(doc['service_active']) if doc else was_active
@@ -1799,6 +1818,28 @@ def check_deletable(directory, repo: str, repositories: Path):
         raise LifecycleError('checkout has linked worktrees; refusing to delete it')
 
 
+def _mark_project_removed(db: Path, name: str) -> float:
+    """Set removed_at on the project's active row. Returns the stamp so a later failure can undo exactly this write."""
+    stamp = time.time()
+    store = storage.Store(db)
+    try:
+        with store.write() as tx:
+            tx.conn.execute("UPDATE projects SET removed_at = ? WHERE name = ? AND removed_at IS NULL", (stamp, name))
+    finally:
+        store.close()
+    return stamp
+
+
+def _unmark_project_removed(db: Path, name: str, stamp: float):
+    """Undo _mark_project_removed (only the row carrying that stamp)."""
+    store = storage.Store(db)
+    try:
+        with store.write() as tx:
+            tx.conn.execute("UPDATE projects SET removed_at = NULL WHERE name = ? AND removed_at = ?", (name, stamp))
+    finally:
+        store.close()
+
+
 def remove(target: Path, repo_arg: str, *, environ, yes: bool = False, force: bool = False,
            delete_local_data: bool = False, ask=input, repositories: Path | None = None,
            drain_timeout: float = DEFAULT_DRAIN_TIMEOUT, sleep=time.sleep, clock=time.monotonic) -> str:
@@ -1834,11 +1875,18 @@ def remove(target: Path, repo_arg: str, *, environ, yes: bool = False, force: bo
             if was_active and not start_service():
                 raise LifecycleError(f'{exc}; the service did not restart, run autocontroller start') from exc
             raise
-        doc['projects'] = [p for p in doc['projects'] if p is not entry]
+        db = target / 'state' / storage.DB_NAME
+        marked = None
         try:
+            if delete_local_data and db.is_file():  # never create controller.db here: an un-activated install has no rows
+                # Marked before any deletion: if this write fails, the checkout and state directory are still intact.
+                marked = _mark_project_removed(db, name)
+            doc['projects'] = [p for p in doc['projects'] if p is not entry]
             _write_json(target / 'config.json', doc)
         except BaseException:
-            # The old config is still in place: bring the service back as it was before raising.
+            # The old config is still in place: undo the row mark, bring the service back as it was, then raise.
+            if marked is not None:
+                _unmark_project_removed(db, name, marked)
             if was_active:
                 start_service()
             raise
@@ -1850,14 +1898,6 @@ def remove(target: Path, repo_arg: str, *, environ, yes: bool = False, force: bo
         if delete_local_data:
             shutil.rmtree(Path(directory))
             _remove(target / 'state' / 'projects' / name)
-            db = target / 'state' / storage.DB_NAME
-            if db.is_file():  # never create controller.db here: an un-activated install has no rows to mark
-                store = storage.Store(db)
-                try:
-                    with store.write() as tx:
-                        tx.retire_project(name)
-                finally:
-                    store.close()
     if delete_local_data:
         return (f'removed {repo}; deleted checkout {directory}, state/projects/{name} and its controller.db rows '
                 f'(marked removed); memory and GitHub state kept')

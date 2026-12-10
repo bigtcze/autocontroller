@@ -14,6 +14,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -414,6 +415,41 @@ class DeleteLocalDataTest(RemoveBase):
         git(self.checkout, 'fetch', '-q', 'origin')
         self.remove(delete_local_data=True)
         self.assertFalse(self.checkout.exists())
+
+
+class MarkBeforeDeleteTest(RemoveBase):
+    """Item 4: removed_at is written before the checkout and state are deleted, and a failed write deletes nothing."""
+
+    def test_failed_row_mark_deletes_nothing_and_restarts_the_service(self):
+        def failing_mark(db, name):
+            raise storage.StorageBusy('controller database busy: test mark')
+        with mock.patch.object(lc, '_mark_project_removed', side_effect=failing_mark):
+            with self.assertRaises(storage.StorageBusy):
+                self.remove(delete_local_data=True)
+        self.assertTrue(self.checkout.is_dir(), 'nothing may be deleted when the mark fails')
+        self.assertTrue(self.pdir.is_dir(), 'state/projects must survive a failed mark')
+        self.assertEqual(len(self.config()['projects']), 1, 'config must not be written')
+        self.assertTrue(self.service.active, 'the service must be restarted when it was active')
+        self.assertIsNone(self.project_row()['removed_at'])
+
+    def test_mark_happens_before_the_checkout_is_deleted(self):
+        order = []
+        real_rmtree = shutil.rmtree
+        real_mark = lc._mark_project_removed
+
+        def recording_mark(db, name):
+            order.append(('mark', name))
+            return real_mark(db, name)
+
+        def recording_rmtree(path, *a, **kw):
+            order.append(('rmtree', Path(path)))
+            return real_rmtree(path, *a, **kw)
+        with mock.patch.object(lc, '_mark_project_removed', side_effect=recording_mark), \
+             mock.patch.object(lc.shutil, 'rmtree', side_effect=recording_rmtree):
+            self.remove(delete_local_data=True)
+        self.assertEqual(order[0], ('mark', 'demo-1234'), 'the row is marked before anything is deleted')
+        self.assertIn(('rmtree', self.checkout), order[1:], 'the checkout is deleted after the mark')
+        self.assertIsNotNone(self.project_row()['removed_at'])
 
 
 class RecheckAfterDrainTest(RemoveBase):

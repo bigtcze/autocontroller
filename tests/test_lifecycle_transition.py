@@ -90,6 +90,21 @@ class TransitionGateTest(Base):
         self.assertIn('rolled back', self.rollback())
         self.assertEqual(self.world.tag(), 'v1.0.0')
 
+    def test_database_created_during_the_drain_refuses_after_stop_and_restarts_service(self):
+        # Fix 1 defence: a controller.db that appears while the drain runs is re-checked after the stop.
+        # Start at v1.0.0 with no database; the JSON-only v1.1.0 target passes the pre-stop gate.
+        self.world.on_sleep = lambda seconds: self.create_db(version=1) if not self.db.exists() else None
+        self.publish_next(drop_storage=True)
+        try:
+            with self.assertRaisesRegex(lc.LifecycleError, 'update to a JSON-only release is unsupported'):
+                self.update()
+        finally:
+            self.world.on_sleep = None
+        self.assertEqual(self.service.verbs, ['stop', 'start'])
+        self.assertTrue(self.service.active, 'the service was active before and must be restarted')
+        self.assertFalse(self.record_path().exists(), 'the record must be removed on refusal')
+        self.assertEqual(self.world.tag(), 'v1.0.0', 'the refused update leaves the installed release unchanged')
+
     def test_schema_refusal_for_rollback_happens_before_stop(self):
         self.update()
         self.create_db(version=1)
