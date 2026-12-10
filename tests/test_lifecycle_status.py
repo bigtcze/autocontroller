@@ -34,6 +34,52 @@ def write_manifest(target: Path):
     (target / 'MANIFEST.sha256').write_text('\n'.join(lines) + '\n')
 
 
+class OwnProgramSetCoverageTest(unittest.TestCase):
+    """manifest_problems judges a tree by ITS OWN program set (N6), not the running release's ra lists.
+
+    A v1.0.0-shaped tree (PROGRAM.json lists fewer files than this release declares) is healthy; a tree missing a
+    file that its own PROGRAM.json lists is not. Both trees are built directly, without the running ra lists.
+    """
+    V1_EXECUTABLE = ('autonomy-controller.py', 'opencode-project-safe.py', 'release_policy.py', 'release_artifacts.py',
+                     'memory.py', 'bootstrap_policy.py', 'onboarding.py', 'lifecycle.py', 'install.sh')
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix='own-program-')
+        self.addCleanup(self.tmp.cleanup)
+        self.target = Path(self.tmp.name) / 'install'
+        self.target.mkdir()
+        for name in self.V1_EXECUTABLE:
+            (self.target / name).write_text(f'# {name}\n')
+        (self.target / 'README.md').write_text('readme\n')
+        (self.target / 'config.example.json').write_text('{}\n')
+        (self.target / 'autocontroller.service').write_text('[Unit]\n')
+        (self.target / 'PROGRAM.json').write_text(json.dumps({
+            'schema': 1, 'executable': list(self.V1_EXECUTABLE),
+            'data': ['README.md', 'config.example.json', 'autocontroller.service'], 'dirs': []}) + '\n')
+        self.write_manifest()
+
+    def write_manifest(self):
+        names = [p.name for p in self.target.iterdir() if p.is_file() and p.name != 'MANIFEST.sha256']
+        lines = [f'{hashlib.sha256((self.target / n).read_bytes()).hexdigest()}  {n}' for n in sorted(names)]
+        (self.target / 'MANIFEST.sha256').write_text('\n'.join(lines) + '\n')
+
+    def test_v1_shaped_tree_with_a_smaller_own_set_reports_no_coverage_problem(self):
+        # This release's ra declares ai_quota.py, github_api.py, opencode_probe.py; the v1.0.0 tree does not.
+        self.assertTrue(set(ra.EXECUTABLE_PROGRAM_FILES) - set(self.V1_EXECUTABLE))
+        self.assertEqual([p for p in lc.manifest_problems(self.target) if 'not covered' in p], [])
+        self.assertEqual(lc.manifest_problems(self.target), [])
+
+    def test_tree_missing_a_file_its_own_program_json_lists_still_fails(self):
+        (self.target / 'lifecycle.py').unlink()
+        self.write_manifest()  # the manifest now omits lifecycle.py, which the tree's own PROGRAM.json still lists
+        self.assertIn('program file not covered by manifest: lifecycle.py', lc.manifest_problems(self.target))
+
+    def test_program_json_listing_a_file_absent_from_the_manifest_fails_coverage(self):
+        lines = (self.target / 'MANIFEST.sha256').read_text().splitlines()
+        (self.target / 'MANIFEST.sha256').write_text('\n'.join(l for l in lines if not l.endswith('  memory.py')) + '\n')
+        self.assertIn('program file not covered by manifest: memory.py', lc.manifest_problems(self.target))
+
+
 class IntegrityTest(unittest.TestCase):
     def setUp(self):
         self.world = World()

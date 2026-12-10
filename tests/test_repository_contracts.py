@@ -547,5 +547,21 @@ class SyntaxScriptTests(unittest.TestCase):
             self.assertNotIn('gone.py', proc.stdout)
 
 
+class ReleaseFixtureContractTests(unittest.TestCase):
+    """tests/fixtures/release_v1_0_0 must be the v1.0.0 updater, byte for byte (Issue #95 AC5, D6 item 12)."""
+    FILES = ('lifecycle.py', 'release_artifacts.py', 'release_policy.py')
+
+    def test_v1_0_0_updater_fixture_matches_the_tag(self):
+        probe = subprocess.run(['git', '-C', str(ROOT), 'rev-parse', '--verify', '-q', 'v1.0.0^{commit}'],
+                               capture_output=True, text=True)
+        if probe.returncode != 0:
+            self.skipTest('tag v1.0.0 is not available in this clone; the fixture cannot be verified')
+        fixture = ROOT / 'tests' / 'fixtures' / 'release_v1_0_0'
+        for name in self.FILES:
+            proc = subprocess.run(['git', '-C', str(ROOT), 'show', f'v1.0.0:{name}'],
+                                  capture_output=True, check=True)
+            self.assertEqual((fixture / name).read_bytes(), proc.stdout, f'{name} differs from v1.0.0')
+
+
 if __name__ == '__main__':
     unittest.main()

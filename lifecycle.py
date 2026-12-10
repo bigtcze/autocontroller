@@ -1307,13 +1307,21 @@ def manifest_problems(target: Path) -> list[str]:
             return ['MANIFEST.sha256 has a malformed line']
         listed[match.group(2)] = match.group(1)
     problems = []
-    installed = _installed_names(target, listed)
+    # The verified tree's OWN program set (N6): never this running release's lists. Unreadable is a problem and
+    # fails closed for the coverage and directory checks, but the digest checks still run over the manifest.
+    try:
+        own_program = installed_program(target)
+    except LifecycleError as exc:
+        problems.append(str(exc))
+        own_program = {'executable': (), 'data': (), 'dirs': ()}
+    installed = _installed_names(target, listed, own_program)
     for name, digest in sorted(listed.items()):
         if Path(name).is_absolute() or '..' in Path(name).parts:
             problems.append(f'manifest names an unsafe path: {name}')
         elif name in installed and _digest(target / name) != digest:
             problems.append(f'modified or missing: {name}')
-    for name in ra.EXECUTABLE_PROGRAM_FILES + ra.DATA_PROGRAM_FILES:
+    # Files only: program directories are covered by the manifest entries inside them (see _installed_names).
+    for name in own_program['executable'] + own_program['data']:
         if name not in listed:
             problems.append(f'program file not covered by manifest: {name}')
     for name in sorted(_dir_files(target) - set(listed)):
@@ -1338,10 +1346,10 @@ def _dir_files(target: Path) -> set[str]:
     return found
 
 
-def _installed_names(target: Path, listed: dict[str, str]) -> set[str]:
+def _installed_names(target: Path, listed: dict[str, str], own: dict) -> set[str]:
     """The installed set: program files, manifest entries inside program directories, and files found there."""
-    names = set(ra.EXECUTABLE_PROGRAM_FILES + ra.DATA_PROGRAM_FILES)
-    names |= {n for n in listed if n.split('/', 1)[0] in ra.DATA_PROGRAM_DIRS}
+    names = set(own['executable'] + own['data'])
+    names |= {n for n in listed if n.split('/', 1)[0] in own['dirs']}
     names |= _dir_files(target)
     # Generated release files (VERSION, PROGRAM.json) are installed too: a listed one must still match.
     names |= {n for n in listed if n in ra.GENERATED_FILES}
