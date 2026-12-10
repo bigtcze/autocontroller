@@ -119,6 +119,21 @@ class Gates(unittest.TestCase):
         self.assertIn('head changed',cp['review_feedback'])
         self.assertFalse(self.merge_calls)
 
+    def test_head_change_after_stored_approve_feedback_names_the_prior_review(self):
+        # The stored approve (for the old head) is only referenced in feedback: the gate still pops it.
+        ev={'sha':'d'*40,'tree':'t'*40,'session':'ses_prior','root':'ses_root','outcome':'approve'}
+        self.stage('merge',ready_sha='d'*40,review_evidence=ev);self.patches()
+        self.w._cycle('issue',11,URL,None)
+        cp=cdb.read_checkpoint(self.w)
+        self.assertEqual(cp['phase'],'code')
+        self.assertNotIn('review_evidence',cp)
+        self.assertNotIn('ready_sha',cp)
+        self.assertIn('ses_prior',cp['review_feedback'])
+        self.assertIn('tree tttttttttttt',cp['review_feedback'])
+        self.assertIn('dddddddddddd',cp['review_feedback'])
+        self.assertIn('git diff dddddddddddd..HEAD',cp['review_feedback'])
+        self.assertFalse(self.merge_calls)
+
     def test_ci_rechecked_before_merge_pending(self):
         self.stage('merge',ready_sha=SHA);self.patches(ci='pending')
         self.w._cycle('issue',11,URL,None)
@@ -291,6 +306,21 @@ class Gates(unittest.TestCase):
         self.assertFalse(self.merge_calls)
         self.assertEqual(self.agent_calls,[])
         self.assertNotIn('issue:11',self.w.retry_map())
+
+    def test_ci_phase_behind_pr_without_stored_evidence_gets_neutral_review_fallback(self):
+        # The ci phase routes divergence before review_gate, and the code phase pops review_evidence before each agent
+        # pass. No evidence is injected here, so the feedback must use the neutral fallback, not claim a full review.
+        self.stage('ci');self.pr['mergeable_state']='behind';self.patches()
+        self.w._cycle('issue',11,URL,None)
+        cp=cdb.read_checkpoint(self.w)
+        self.assertEqual(cp['phase'],'code')
+        self.assertNotIn('review_evidence',cp)
+        self.assertIn('holds no stored approve',cp['review_feedback'])
+        self.assertIn('native session evidence',cp['review_feedback'])
+        self.assertIn('otherwise review the full PR diff',cp['review_feedback'])
+        self.assertNotIn('No prior approve is recorded',cp['review_feedback'])
+        self.assertNotIn('a full review is needed',cp['review_feedback'])
+        self.assertEqual(self.agent_calls,[])
 
     def test_ci_phase_conflicting_pr_returns_to_code_instead_of_pending(self):
         self.stage('ci');self.pr['mergeable_state']='dirty';self.patches(ci='pending')

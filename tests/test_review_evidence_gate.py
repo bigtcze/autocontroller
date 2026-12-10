@@ -259,6 +259,8 @@ class ReviewGate(unittest.TestCase):
         self.assertIn('requested changes', cp['review_feedback'])
         self.assertIn('Route the findings to `fixer`', cp['review_feedback'])
         self.assertIn('ses_negative', cp['review_feedback'])
+        self.assertIn(SHA[:12], cp['review_feedback'], 'the feedback names the reviewed head')
+        self.assertIn('NEW `oracle` session', cp['review_feedback'])
         # Fixer commit: new head tree, then a NEW oracle session approves that tree.
         self.trees[NEW] = TREE2
         self.pr['head']['sha'] = NEW
@@ -454,6 +456,10 @@ class ReviewGate(unittest.TestCase):
         self.assertNotIn('review_evidence', cp)
         self.assertIn('approve after a negative review of the same tree with no code or description change',
                       self.w.retry_map()['issue:68']['reason'])
+        feedback = ' '.join(cp['review_feedback'].split())
+        self.assertIn('must be addressed by a code or PR description change before a new oracle review', feedback)
+        self.assertIn('a re-approval of the unchanged tree and description is not accepted', feedback)
+        self.assertNotIn('needs no extra review', feedback)
 
     def test_n_repeated_same_negative_session_on_unchanged_tree_is_blocker_with_hourly_retry(self):
         self.candidates = [cand('changes', session='ses_negative')]
@@ -527,6 +533,29 @@ class ReviewGate(unittest.TestCase):
         self.assertEqual(cp['phase'], 'code')
         self.assertEqual(cp.get('review_negative_session'), 'ses_newer_changes')
         self.assertNotIn('review_evidence', cp)
+
+    def test_ci_rerun_on_unchanged_tree_keeps_the_existing_approve_without_a_new_review(self):
+        # Transient CI failure, tree unchanged: the agent pass adds no oracle session and no commit. The stored approve
+        # of this exact tree is still valid, so the task proceeds to merge with no new paid review.
+        self.candidates = [cand('approve', session='ses_ok', idle=2)]
+        self.checkpoint('ci', review_evidence=self.stored(SHA, TREE1, 'approve'))
+        self.checkpoint_ci_state = 'failed'
+        ci_patch = patch.object(m, 'pr_ci_state', side_effect=lambda *a, **k: self.checkpoint_ci_state)
+        ci_patch.start()
+        self.addCleanup(ci_patch.stop)
+
+        def ci_recovers_on_rerun():
+            self.checkpoint_ci_state = 'passed'
+        self.on_agent = ci_recovers_on_rerun
+        self.cycle()  # ci: failed -> code (no agent pass yet)
+        self.assertEqual(self.cp()['phase'], 'code')
+        self.assertIn('no new oracle review is needed', self.cp()['review_feedback'])
+        self.assertEqual(self.lookups, [], 'routing to code does not look up a new review')
+        self.w.clear_retry('issue:68')
+        self.finish()  # code: agent pass (no commit, no new session); ci passes; merge
+        self.assertEqual(len(self.prompts), 1)
+        self.assertEqual(len(self.merges), 1)
+        self.assertEqual(self.merges[0][-1], SHA, 'the exact tree that the existing approve covers merges')
 
     # ----- (B3) the newest oracle session covering the head tree decides ----------------
     def test_b3_older_fresh_approve_loses_to_newer_continued_changes_on_the_head_tree(self):
@@ -677,6 +706,20 @@ class ReviewGate(unittest.TestCase):
         self.assertGreater(self.w.retry_map()['renovate:68']['until'] - m.time.time(), 3000,
                            'the hourly retry applies to a repeated missing repair review')
         self.assertEqual(self.merges, [])
+
+    def test_renovate_pr_without_oracle_evidence_is_never_merged_on_green_ci(self):
+        # Every Renovate candidate still needs the exact-tree native oracle gate: green CI alone must not merge it.
+        self.candidates = []
+        self.repair_setup()
+        self.w.save_checkpoint({'kind': 'renovate', 'number': 68, 'url': 'https://github.com/org/demo/pull/68',
+                                'phase': 'ci', 'pr_number': 68, 'retry_same_task': True, 'started': m.time.time()})
+        self.pr_store[68] = dict(self.pr_store[68], state='open', merged_at=None, merge_commit_sha=None,
+                                 head={'sha': SHA, 'repo': {'full_name': 'org/demo'}})
+        self.cycle_renovate()
+        self.assertEqual(self.cp()['phase'], 'code')
+        self.assertNotIn('ready_sha', self.cp())
+        self.assertEqual(self.merges, [])
+        self.assertEqual(self.prompts, [], 'the detecting cycle makes no agent call')
 
     def test_b2_repair_negative_review_returns_to_agent_then_merges_the_fixed_repair_head(self):
         self.candidates = [cand('changes')]
