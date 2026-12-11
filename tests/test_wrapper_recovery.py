@@ -119,9 +119,9 @@ class StructuredQuotaEvidenceTests(unittest.TestCase):
             ({"outcome": "succeeded", "time": {"busy": 30, "idle": 20}}, [], "unresolved"),
         ]
         for session, messages, expected in cases:
-            with self.subTest(session=session, messages=messages), (
-                    patch.object(mod, "_session_log", return_value=sync),
-                    patch.object(mod, "opencode_api", return_value={"data": messages})):
+            with (self.subTest(session=session, messages=messages),
+                  patch.object(mod, "_session_log", return_value=sync),
+                  patch.object(mod, "opencode_api", return_value={"data": messages})):
                 self.assertEqual(mod._native_execution_state("ses_root", session)[0], expected)
 
     def test_settled_root_without_durable_events_can_release(self):
