@@ -1614,7 +1614,7 @@ def _native_execution_state(session_id, session=None, *, allow_closed_worker=Fal
                 and worker.get("childID") == session_id and worker.get("structured") is False
                 and worker.get("closed") is True):
             return "stopped", None
-        if busy is not None or idle is not None or session.get("outcome") is not None:
+        if watermark != 0 or busy is not None or idle is not None or session.get("outcome") is not None:
             return "unresolved", None
         page = opencode_api("GET", f"/api/session/{urllib.parse.quote(session_id, safe='')}/message?limit=20", envelope=True)
         if not isinstance(page, dict) or not isinstance(page.get("data"), list):
@@ -2148,9 +2148,9 @@ def main():
             if not allowed:
                 raise RuntimeError("Shared AI quota state blocks paid project admission")
             if reuse_session:
-                marker.update(pid=os.getpid(), boot_id=current_boot_id(),
-                              resume_attempts=int(marker.get("resume_attempts", 0)) + 1,
-                              last_resume=time.time())
+                # A verified unstarted allocation can retry its original prompt.
+                # Record the current guard, not a fictional recovery turn.
+                marker.update(pid=os.getpid(), boot_id=current_boot_id())
                 save_marker(marker)
             process = subprocess.Popen(command, cwd=ROOT)
 
