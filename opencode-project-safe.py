@@ -1596,7 +1596,32 @@ def _native_execution_state(session_id, session=None, *, allow_closed_worker=Fal
         raise RuntimeError("Session log lacks a valid synchronized watermark")
     latest = max((row for row in executions if row[0] <= watermark), default=None)
     if latest is None:
-        return "unstarted", None
+        # A synchronized but empty experimental log is not proof of no execution.
+        # OpenCode can omit historical events even for a completed session.
+        session = session if isinstance(session, dict) else get_session(session_id)
+        times = session.get("time", {})
+        if not isinstance(times, dict):
+            return "unresolved", None
+        idle, busy = times.get("idle"), times.get("busy")
+        valid_time = lambda value: isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0
+        if busy is not None and (not valid_time(busy) or not valid_time(idle) or busy > idle):
+            return "unresolved", None
+        if valid_time(idle) and session.get("outcome") in {"succeeded", "failed", "interrupted"}:
+            return "stopped", None
+        metadata = session.get("metadata")
+        worker = metadata.get("codemodeAgent") if isinstance(metadata, dict) else None
+        if (allow_closed_worker and valid_time(idle) and isinstance(worker, dict)
+                and worker.get("childID") == session_id and worker.get("structured") is False
+                and worker.get("closed") is True):
+            return "stopped", None
+        if busy is not None or idle is not None or session.get("outcome") is not None:
+            return "unresolved", None
+        page = opencode_api("GET", f"/api/session/{urllib.parse.quote(session_id, safe='')}/message?limit=20", envelope=True)
+        if not isinstance(page, dict) or not isinstance(page.get("data"), list):
+            raise RuntimeError("Invalid message page for unstarted session probe")
+        # Empty history plus an empty message page and no execution timestamps.
+        # Root ownership and any previously accepted work are checked by observe_pending.
+        return ("unstarted", None) if not page["data"] and not (page.get("cursor") or {}).get("next") else ("unresolved", None)
     _, typ, data = latest
     metadata = session.get("metadata") if isinstance(session, dict) else None
     marker = metadata.get("codemodeAgent") if isinstance(metadata, dict) else None
@@ -1686,7 +1711,12 @@ def observe_pending():
               for index, (sid, session) in enumerate(tree)]
     if any(state == "active" for state, _ in states):
         return {"state": "active", **base}
+    if any(state == "unresolved" for state, _ in states):
+        return {"state": "unresolved", **base}
     if states[0][0] == "unstarted":
+        if (len(tree) != 1 or evidence or marker.get("settled_message") or marker.get("last_resume")
+                or marker.get("resume_attempts")):
+            return {"state": "unresolved", **base}
         return {"state": "unstarted", **base}
     if unresolved_ids:
         return {"state": "unresolved", **base}
@@ -1954,7 +1984,7 @@ def main():
         try:
             sys.exit(release_settled())
         except Exception as exc:
-            print("SETTLED MARKER PRESERVED:", exc)
+            print("SETTLED MARKER PRESERVED:", exc, file=sys.stderr)
             sys.exit(2)
 
     if sys.argv[1:] == ["--observe-pending"]:
@@ -2117,6 +2147,11 @@ def main():
         with _paid_admission() as allowed:
             if not allowed:
                 raise RuntimeError("Shared AI quota state blocks paid project admission")
+            if reuse_session:
+                marker.update(pid=os.getpid(), boot_id=current_boot_id(),
+                              resume_attempts=int(marker.get("resume_attempts", 0)) + 1,
+                              last_resume=time.time())
+                save_marker(marker)
             process = subprocess.Popen(command, cwd=ROOT)
 
         session_id = None
@@ -2207,10 +2242,17 @@ def main():
 
         message_id = normal_completion(session_id, saw_descendant)
         if message_id:
-            marker["status"] = "settled"
-            marker["settled_message"] = message_id
-            marker["settled_at"] = time.time()
-            save_marker(marker)
+            if quota_managed:
+                # Use the same proof at acceptance and release. An uncertain
+                # native observation is not a reason to run another paid turn.
+                observation = observe_pending()
+                if observation["state"] != "settled" or observation.get("settled_message") != message_id:
+                    raise RuntimeError("Normal completion not yet verified by pending observation: " + observation["state"])
+            else:
+                marker["status"] = "settled"
+                marker["settled_message"] = message_id
+                marker["settled_at"] = time.time()
+                save_marker(marker)
             log(
                 "Normal completion verified; skipping reconciliation turn; "
                 "controller verifies phase evidence before release"
