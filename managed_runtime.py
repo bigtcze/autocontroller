@@ -368,6 +368,9 @@ def _write_private(path: Path, text: str) -> None:
 TOOL_ENV_FILE = 'tool-env'
 # The only names tool-env may carry: plain shell identifiers. Anything else is never sourced.
 TOOL_ENV_NAME_RE = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
+# bash read-only variables: `export NAME=...` fails under `set -e` in managed-runtime-shell, so every tool command
+# would exit 1. A caller with one of these in its environment must not break tools.
+BASH_READONLY_NAMES = frozenset({'BASHOPTS', 'BASH_VERSINFO', 'EUID', 'PPID', 'SHELLOPTS', 'UID'})
 
 
 def _shell_quote(value: str) -> str:
@@ -390,9 +393,10 @@ def _write_tool_env(base: Path, originals: dict, unset_names: list) -> None:
         value = originals[name]
         # bash sources this file, so only plain names are written. A name such as `my-var` or
         # `x$(cmd)` would break or execute code in every tool command. A bash function export
-        # (BASH_FUNC_*) is skipped, and so is any value with a newline or NUL: skipped, never fatal,
-        # so `runtime serve` does not refuse to start because of the caller's environment.
-        if not TOOL_ENV_NAME_RE.fullmatch(name) or name.startswith('BASH_FUNC_'):
+        # (BASH_FUNC_*) and bash read-only names (BASH_READONLY_NAMES) are skipped, and so is any value with
+        # a newline or NUL: skipped, never fatal, so `runtime serve` does not refuse to start because of the
+        # caller's environment.
+        if not TOOL_ENV_NAME_RE.fullmatch(name) or name.startswith('BASH_FUNC_') or name in BASH_READONLY_NAMES:
             continue
         if '\n' in value or '\0' in value:
             continue

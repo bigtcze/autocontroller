@@ -390,6 +390,21 @@ class ManagedEnvTests(unittest.TestCase):
             if line.startswith('AUTOCONTROLLER_TOOL_'):
                 self.assertRegex(line, r"^AUTOCONTROLLER_TOOL_(ORIG|UNSET)_[A-Za-z_][A-Za-z0-9_]*=")
 
+    def test_bash_readonly_caller_names_do_not_break_tool_commands(self):
+        # bash refuses to export these (`export SHELLOPTS=x` is "readonly variable"), so replaying them
+        # from tool-env under `set -e` would exit 1 for every tool command.
+        base = {'PATH': '/usr/bin', 'SSH_AUTH_SOCK': '/run/ssh.sock', 'SHELLOPTS': 'braceexpand:hashall',
+                'BASHOPTS': 'cmdhist', 'BASH_VERSINFO': 'x', 'EUID': '1000', 'PPID': '1', 'UID': '1000'}
+        env = mr.managed_env(base, self.root, write_tool_env=True)
+        result = subprocess.run([str(SHELL), '-c', 'env'], env=env, capture_output=True, text=True,
+                                timeout=30, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        seen = dict(line.split('=', 1) for line in result.stdout.splitlines() if '=' in line)
+        self.assertEqual(seen['SSH_AUTH_SOCK'], '/run/ssh.sock')
+        text = (self.state / 'tool-env').read_text(encoding='utf-8')
+        for name in ('SHELLOPTS', 'BASHOPTS', 'BASH_VERSINFO', 'EUID', 'PPID', 'UID'):
+            self.assertNotIn(f'AUTOCONTROLLER_TOOL_ORIG_{name}=', text)
+
     def test_a_bash_function_export_does_not_stop_runtime_serve_from_starting(self):
         env = mr.managed_env({'PATH': '/usr/bin', 'BASH_FUNC_ls%%': '() { echo x; }'}, self.root,
                              write_tool_env=True)
