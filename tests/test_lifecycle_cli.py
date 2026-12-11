@@ -22,6 +22,7 @@ sys.path.insert(0, str(TESTS))
 sys.path.insert(0, str(ROOT))
 import lifecycle as lc  # noqa: E402
 import release_artifacts as ra  # noqa: E402
+import release_fixture as rf  # noqa: E402
 from onboarding_harness import World  # noqa: E402
 
 GIT_ENV = {'GIT_AUTHOR_NAME': 't', 'GIT_AUTHOR_EMAIL': 't@example.invalid',
@@ -46,6 +47,7 @@ class CliWorld(World):
         self.src.mkdir()
         git(self.src, 'init', '-q', '-b', 'main')
         self.commits = {}
+        self.runtime_assets: dict[str, dict[str, bytes]] = {}  # tag -> fake runtime archives the release carries
         # Both releases are REAL copies of the checkout's program set, differing only by a
         # marker line. Stub files would leave the installed CLI unable to run its own commands.
         # JSON files get no marker: appending text makes config.example.json invalid JSON.
@@ -55,6 +57,11 @@ class CliWorld(World):
                 if not name.endswith('.json'):
                     body += f'\n# release marker {text}\n'.encode()
                 (self.src / name).write_bytes(body)
+            # The checkout's runtime.lock.json pins the REAL OpenCode and Engram packages, which an offline suite
+            # must never download. Each release carries fake archives instead, and its lock pins those.
+            archives, lock = rf.runtime_packages(text)
+            (self.src / 'runtime.lock.json').write_text(json.dumps(lock, sort_keys=True, indent=2) + '\n')
+            self.runtime_assets[tag] = {rf.LOCK_ASSETS[n][0]: data for n, data in archives.items()}
             for name in ra.DATA_PROGRAM_DIRS:
                 if (self.src / name).exists():
                     shutil.rmtree(self.src / name)
@@ -66,6 +73,8 @@ class CliWorld(World):
             self.commits[tag] = commit
             out = self.asset_dir / tag
             out.mkdir(parents=True)
+            for name, data in self.runtime_assets[tag].items():
+                (out / name).write_bytes(data)
             ra.build(self.src, tag, commit, out)
         self.mutate_gh(self._publish_all)
 
@@ -75,7 +84,8 @@ class CliWorld(World):
         state['tags'] = dict(self.commits)
         for tag in self.commits:
             assets = []
-            for name in (ra.ARCHIVE_NAME.format(tag=tag), 'SHA256SUMS'):
+            names = [ra.ARCHIVE_NAME.format(tag=tag), 'SHA256SUMS', *self.runtime_assets[tag]]
+            for name in names:
                 digest = hashlib.sha256((self.asset_dir / tag / name).read_bytes()).hexdigest()
                 assets.append({'name': name, 'digest': f'sha256:{digest}'})
             state['releases'][tag] = {'tag_name': tag, 'draft': False, 'prerelease': False,

@@ -107,7 +107,9 @@ def _remove(path: Path):
 # release_artifacts.py lists), and a snapshot's from its SNAPSHOT.json; never the running code's.
 # An update installs exactly what the verified release declares; a rollback restores exactly
 # the set its snapshot held (names a newer release added are removed, dropped ones restored).
-PROTECTED_NAMES = frozenset({'config.json', 'state', 'updates', 'rollback', 'VERSION', 'MANIFEST.sha256',
+# 'runtime' is the managed OpenCode/Engram package directory (installed by `managed_runtime.py runtime install`),
+# not a program file: a release must never declare it.
+PROTECTED_NAMES = frozenset({'config.json', 'state', 'updates', 'rollback', 'runtime', 'VERSION', 'MANIFEST.sha256',
                              'PROGRAM.json', 'SNAPSHOT.json', LIFECYCLE_LOCK, ONBOARDING_LOCK})
 
 
@@ -570,7 +572,94 @@ def stage_release(gh, repo: str, staging: Path, tag: str | None = None) -> dict:
     src = staging / 'src'
     _artifact(ra.safe_extract, dist / ra.ARCHIVE_NAME.format(tag=name), src)
     verify_extracted(src, name, commit)
-    return {'tag': name, 'commit': commit, 'src': src}
+    return {'tag': name, 'commit': commit, 'src': src, 'dist': dist, 'release': release}
+
+
+# ---- managed runtime packages (issue #117) ----------------------------------------
+# A release that carries runtime.lock.json pins OpenCode and Engram archives as release assets. Each is fetched and
+# checked here, then installed by the staged tree's own managed_runtime.py under the install root, before any stop.
+RUNTIME_LOCK = 'runtime.lock.json'
+RUNTIME_UNIT = 'autocontroller-runtime.service'
+RUNTIME_INSTALL_TIMEOUT = 900
+SHA256_HEX = re.compile(r'[0-9a-f]{64}')
+
+
+def _runtime_pins(doc) -> list[dict]:
+    """The pinned archives of a release's lock: asset name, lock SHA256, size and pinned URL. Refuses anything else."""
+    components = doc.get('components') if isinstance(doc, dict) else None
+    if not isinstance(components, dict) or not components:
+        raise LifecycleError(f'release {RUNTIME_LOCK} has no components')
+    pins = []
+    for name in sorted(components):
+        comp = components[name]
+        if not isinstance(comp, dict):
+            raise LifecycleError(f'release {RUNTIME_LOCK} has an invalid {name} entry')
+        pin = {'name': name, 'asset': comp.get('asset'), 'sha256': comp.get('archive_sha256'),
+               'size': comp.get('archive_size'), 'url': comp.get('url')}
+        asset = pin['asset']
+        if not (isinstance(asset, str) and asset and '/' not in asset and asset not in ('.', '..')
+                and isinstance(pin['sha256'], str) and SHA256_HEX.fullmatch(pin['sha256'])
+                and type(pin['size']) is int and pin['size'] > 0 and isinstance(pin['url'], str)):
+            raise LifecycleError(f'release {RUNTIME_LOCK} has an invalid {name} entry')
+        pins.append(pin)
+    return pins
+
+
+def _fetch_runtime_archive(gh, repo: str, tag: str, pin: dict, assets: dict, dist: Path, download):
+    """One pinned archive into dist: the release asset when the release has it, else its pinned URL.
+
+    A release asset must also match its GitHub digest. Either way the bytes must match the lock's SHA256 and size.
+    """
+    asset = pin['asset']
+    if asset in assets:
+        expected = _asset_sha256(assets[asset])
+        gh.download(repo, tag, asset, dist)
+        path = dist / asset
+        if path.is_symlink() or not path.is_file():
+            raise LifecycleError(f'{asset} was not downloaded as a regular file')
+        data = path.read_bytes()
+        if hashlib.sha256(data).hexdigest() != expected:
+            raise LifecycleError(f'{asset} does not match its release digest')
+    else:
+        import managed_runtime  # the bounded HTTPS reader that `runtime install` itself uses
+        if download is None:
+            download = managed_runtime._default_download
+        try:
+            data = download(pin['url'], pin['size'])
+        except managed_runtime.ManagedRuntimeError as exc:  # a failed fetch: refuse before any change
+            raise LifecycleError(f'{asset} is not in release {tag} and its pinned download failed: {exc}') from exc
+    if len(data) != pin['size'] or hashlib.sha256(data).hexdigest() != pin['sha256']:
+        raise LifecycleError(f'{asset} does not match {RUNTIME_LOCK}')
+    path = dist / asset
+    if path.is_symlink():
+        path.unlink()
+    path.write_bytes(data)
+
+
+def install_runtime_packages(target: Path, stage: dict, repo: str, gh, download=None):
+    """Install the staged release's pinned runtime packages under target/runtime. No lock means nothing to install.
+
+    The staged tree's managed_runtime.py does the installing: its lock and licenses come from the staged tree and its
+    packages go under target. Every archive is fetched and checked first. Any failure raises here, before any stop or
+    program swap. Older package directories are kept, so a rollback still has its own (garbage collection: follow-up).
+    """
+    src, dist = stage['src'], stage['dist']
+    if not _present(src / RUNTIME_LOCK):
+        return
+    pins = _runtime_pins(_read_json(src / RUNTIME_LOCK))
+    assets = {a.get('name'): a for a in (stage['release'].get('assets') or []) if isinstance(a, dict)}
+    for pin in pins:
+        _fetch_runtime_archive(gh, repo, stage['tag'], pin, assets, dist, download)
+    command = [sys.executable, str(src / 'managed_runtime.py'), 'runtime', 'install',
+               '--archives', str(dist), '--target', str(target)]
+    try:
+        proc = subprocess.run(command, capture_output=True, text=True, timeout=RUNTIME_INSTALL_TIMEOUT, check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise LifecycleError(f'runtime install did not finish: {exc}; nothing changed') from exc
+    if proc.returncode != 0:
+        lines = (proc.stderr or proc.stdout).strip().splitlines()
+        reason = lines[-1] if lines else f'exit {proc.returncode}'
+        raise LifecycleError(f'runtime install failed: {reason}; nothing changed')
 
 
 def fresh_staging(target: Path) -> Path:
@@ -1063,7 +1152,8 @@ def _transition(target: Path, action: str, source_tree: Path, source_program: di
 
 def update(target: Path, repo: str, *, gh, tag: str | None = None, yes: bool = False, environ,
            ask=input, drain_timeout: float = DEFAULT_DRAIN_TIMEOUT, health_seconds: int = 30,
-           check=None, sleep=time.sleep, clock=time.monotonic, ready_timeout: float = DEFAULT_READY_TIMEOUT) -> str:
+           check=None, sleep=time.sleep, clock=time.monotonic, ready_timeout: float = DEFAULT_READY_TIMEOUT,
+           runtime_download=None) -> str:
     refuse_agent(environ, 'update')
     confirm('Update AutoController from the latest release' if tag is None else f'Update AutoController to {tag}',
             yes=yes, ask=ask)
@@ -1086,6 +1176,8 @@ def update(target: Path, repo: str, *, gh, tag: str | None = None, yes: bool = F
         # The new release's own list decides what is installed; read and validated before any stop.
         try:
             new_program = program_set(stage['src'])
+            # Runtime packages are installed before any stop or program swap: a failure changes nothing.
+            install_runtime_packages(target, stage, repo, gh, runtime_download)
         except LifecycleError:
             _remove(staging)
             raise
@@ -1278,12 +1370,12 @@ def uninstall(target: Path, *, unit_dir: Path, bin_dir: Path, environ, yes: bool
         _stop_after_drain(target, drain_timeout, sleep, clock)
         if systemctl('disable') != 0:
             raise LifecycleError('systemctl disable failed; program files left in place')
-        for link in (unit_dir / UNIT, bin_dir / 'autocontroller'):
+        for link in (unit_dir / UNIT, unit_dir / RUNTIME_UNIT, bin_dir / 'autocontroller'):
             if _owned_link(link, target):
                 link.unlink()
         for name in ra.EXECUTABLE_PROGRAM_FILES + ra.DATA_PROGRAM_FILES + ra.GENERATED_FILES:
             (target / name).unlink(missing_ok=True)
-        for name in ra.DATA_PROGRAM_DIRS + ('updates', 'rollback'):
+        for name in ra.DATA_PROGRAM_DIRS + ('updates', 'rollback', 'runtime'):
             _remove(target / name)
         if purge:
             (target / 'config.json').unlink(missing_ok=True)
@@ -1386,7 +1478,11 @@ def diagnose(target: Path, *, unit_dir: Path, bin_dir: Path) -> tuple[list[str],
     """
     failures = manifest_problems(target)
     warnings: list[str] = []
-    for label, link in (('unit link', unit_dir / UNIT), ('CLI link', bin_dir / 'autocontroller')):
+    links = [('unit link', unit_dir / UNIT), ('CLI link', bin_dir / 'autocontroller')]
+    if (target / RUNTIME_UNIT).exists() or (unit_dir / RUNTIME_UNIT).is_symlink():
+        # Only a release that ships the runtime unit is expected to link it (older trees have none).
+        links.insert(1, ('runtime unit link', unit_dir / RUNTIME_UNIT))
+    for label, link in links:
         if link.is_symlink() and not link.exists():
             (failures if _owned_link(link, target) else warnings).append(f'{label} is dangling: {link}')
         elif link.is_symlink() and not _owned_link(link, target):

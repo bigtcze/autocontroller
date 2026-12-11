@@ -7,13 +7,15 @@ AutoController keeps repository-scoped memory in an Engram backend that the cont
 - **Engram** is a local memory backend. The controller installs and runs it as a child process of the service.
 - **Memory is mandatory.** If it becomes unusable, development stops, and the recovery mechanism preserves checkpoints.
 - The controller owns the backend. No global OpenCode configuration is changed, no independent backup job is installed, and no LLM calls are made by the memory adapter.
-- Engram is installed on the first service start. Its stable release is checked against GitHub at each boot.
+- Engram is the binary pinned in `runtime.lock.json` (see [RUNTIME.md](RUNTIME.md)). It is staged on the first service start from the verified runtime package. There is no latest-release lookup and no independent upgrade.
 
 ## Installation and updates
 
-- Only stable Engram core releases (`vX.Y.Z`, not draft or prerelease) are accepted.
-- The release asset must come from the expected `Gentleman-Programming/engram` release URL. The checksum file is verified. Unexpected asset URLs are refused.
-- The download maps the host CPU type to a matching Engram release asset. AutoController supports and tests amd64 only (see [INSTALLATION.md](INSTALLATION.md)).
+- Each generation is a copy of the pinned binary. Its SHA256 is checked against the lock after the copy, and a functional probe must report the pinned version before the generation becomes active.
+- If the runtime package is missing or corrupt, startup installs the pinned Engram package once (pinned URL, checked against the lock's SHA256). If that fails, an already staged generation with the exact pinned version and SHA256 still starts; otherwise memory is unavailable.
+- An active generation with an older version is upgraded to the pinned version when the controller release changes the pin. A failed candidate keeps the previous generation.
+- An active generation with a different binary SHA256 is restaged, never run. Data recorded by a newer Engram than the pinned one is refused: an older Engram is never pointed at newer data.
+- Only Linux amd64 is pinned. AutoController supports and tests amd64 only (see [INSTALLATION.md](INSTALLATION.md)).
 - The updater stages a transient copy of the database to test a new binary's migrations before it activates the binary. That staged copy is **not a retained backup**.
 - Before reading or copying a store, startup refuses to proceed if another Engram process still owns the socket.
 
@@ -60,6 +62,6 @@ Evidence is provided by the agent. Deterministic policy checks structure, limits
 
 ## What is not verified
 
-- The live Engram release and asset path are verified only by the VM suite's checksum-verified download, on disposable VMs. Real Engram behaviour beyond that is not verified.
+- The pinned Engram archive is fetched and checksum-verified in Required CI, and its install is covered by the VM suite on disposable VMs. Real Engram behaviour beyond the opt-in real-binary run in [E2E_TESTING.md](E2E_TESTING.md) is not verified.
 - Evidence quality, causal correctness of recorded lessons, and whether agents follow the grant rules are not checked by automated tests.
 - The adapter uses logical scopes. Do not treat repository scoping as isolation against an agent that can run shell commands as your user.

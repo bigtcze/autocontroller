@@ -178,6 +178,7 @@ See the [security documentation](docs/SECURITY.md) for details on authorization,
 | [Configuration](docs/CONFIGURATION.md) | Project and release configuration |
 | [Architecture](docs/ARCHITECTURE.md) | Internal design and development workflow |
 | [Memory](docs/MEMORY.md) | Project memory and knowledge sharing |
+| [Managed runtime](docs/RUNTIME.md) | Pinned OpenCode and Engram, isolation and version updates |
 | [Operations](docs/OPERATIONS.md) | Updates, lifecycle and recovery |
 | [Security](docs/SECURITY.md) | Security model and trust boundaries |
 | [Troubleshooting](docs/TROUBLESHOOTING.md) | Diagnostics and problem resolution |

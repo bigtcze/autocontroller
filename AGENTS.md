@@ -36,14 +36,19 @@ Never, from this checkout, in code, tests, scripts or workflows:
   against real configuration, or invoke `systemctl`/`loginctl`/`sudo`;
 - read, write, restart or replace the installed controller, its state,
   configuration, Engram socket/database or service unit;
-- call the real GitHub API, OpenCode, AI providers or network from tests.
+- call the real GitHub API, AI providers or network from tests, or any
+  OpenCode other than the pinned package in `runtime.lock.json`, which only
+  `tests/test_real_runtime_e2e.py` runs, offline, against a local model
+  fixture (issue #117; see `docs/RUNTIME.md`).
 
 Changes reach production only through a reviewed release installed by the
 owner (see `.agents/RELEASE_QUALITY.md`).
 
 ## Local verification
 
-Requires `python3` ≥ 3.11, `bash` and `git`. Fully offline.
+Requires `python3` ≥ 3.11, `bash` and `git`, plus the pinned runtime packages
+for the real-runtime E2E suite (one-time `python3 managed_runtime.py runtime
+fetch --out DIR` and `runtime install --archives DIR`). The tests run offline.
 
 ```sh
 mise run ci                  # syntax + Ruff lint + full offline regression suite

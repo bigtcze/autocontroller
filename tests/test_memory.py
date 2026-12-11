@@ -2,14 +2,12 @@
 import hashlib
 import controller_db as cdb
 import importlib.util
-import io
 import json
 import os
 from pathlib import Path
 import sqlite3
 import storage
 import sys
-import tarfile
 import tempfile
 import threading
 import unittest
@@ -100,6 +98,31 @@ def isolate_install_root(test, tmp):
     patcher=patch.object(m,'ROOT',Path(tmp)/'install');Path(tmp, 'install').mkdir(exist_ok=True)
     patcher.start();test.addCleanup(patcher.stop)
 
+PINNED_BYTES=b'pinned-engram-3.7.2'
+PINNED_SHA=hashlib.sha256(PINNED_BYTES).hexdigest()
+
+class FakeBundle:
+    """Stand-in for managed_runtime (its own lane): a pinned lock, a bundle binary that can be missing, and install()."""
+    class ManagedRuntimeError(RuntimeError): pass
+    def __init__(self, path, *, present=True, install=None):
+        self.path=path; self.present=present
+        self.install=Mock(side_effect=install)
+    def binary(self, component, root=None, *, verify=False):
+        if component!='engram' or not self.present: raise self.ManagedRuntimeError('bundle binary missing')
+        return self.path
+    def load_lock(self, root=None):
+        return {'components':{'engram':{'version':'3.7.2','tag':'v3.7.2','binary_sha256':PINNED_SHA}}}
+
+def pinned_bundle(test, path, **kwargs):
+    """Route `import managed_runtime` inside memory.py to a FakeBundle for the duration of the test."""
+    import types
+    bundle=FakeBundle(path,**kwargs)
+    module=types.ModuleType('managed_runtime')
+    module.ManagedRuntimeError=FakeBundle.ManagedRuntimeError
+    module.binary=bundle.binary; module.load_lock=bundle.load_lock; module.install=bundle.install
+    patcher=patch.dict(sys.modules,{'managed_runtime':module});patcher.start();test.addCleanup(patcher.stop)
+    return bundle
+
 class OperationalCounterTests(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
@@ -124,14 +147,15 @@ class RuntimeCounterGateTests(unittest.TestCase):
         for target in (patch.object(m,'socket_path',return_value=self.sock_dir/'engram.sock'),patch.object(m,'ROOT',self.install)):
             target.start();self.addCleanup(target.stop)
         self.r=m.Runtime(self.state);self.addCleanup(self.r.close)
-        folder=self.r.root/'gen-0123456789abcdef';folder.mkdir(mode=0o700);(folder/'engram').write_text('old');(folder/'data').mkdir()
+        folder=self.r.root/'gen-0123456789abcdef';folder.mkdir(mode=0o700);(folder/'engram').write_bytes(PINNED_BYTES);(folder/'data').mkdir()
         c=sqlite3.connect(folder/'data/engram.db')
         try:c.execute('CREATE TABLE knowledge (v TEXT)');c.commit()
         finally:c.close()
-        m.atomic(self.r.active,{'generation':folder.name,'version':'v3.1.0'})
+        m.atomic(self.r.active,{'generation':folder.name,'version':'v3.7.2'})
+        self.bundle=pinned_bundle(self,self.install/'missing-engram',present=False)
     def startup_with_upgrade_unavailable(self):
-        # The existing healthy generation is used; the upgrade lookup fails, which records upgrade_failure_total.
-        with patch.object(self.r,'latest',side_effect=OSError('network')),patch.object(self.r,'start_process',return_value={'version':'3.1.0'}),patch.object(self.r.api,'health',return_value={'version':'3.1.0'}):
+        # The pinned bundle is missing and the active generation is the pinned version: it still starts; the bundle failure records upgrade_failure_total.
+        with patch.object(self.r,'start_process',return_value={'version':'3.7.2'}),patch.object(self.r.api,'health',return_value={'version':'3.7.2'}):
             self.r.startup()
     def assert_nothing_recorded(self):
         self.assertFalse((self.r.root/'memory-operations.prom').exists(),'no textfile is generated without controller.db')
@@ -191,40 +215,45 @@ class RuntimeTests(unittest.TestCase):
         self.r=m.Runtime(Path(self.tmp.name))
         self.assertNotIn('/run/user',str(self.r.sock))
         self.addCleanup(self.r.close)
-    def old(self):
-        p=self.r.root/'gen-0123456789abcdef';p.mkdir();(p/'engram').write_text('old');(p/'data').mkdir()
+        self.bundle_path=Path(self.tmp.name)/'bundle'/'engram';self.bundle_path.parent.mkdir()
+        self.bundle_path.write_bytes(PINNED_BYTES)
+        self.bundle=pinned_bundle(self,self.bundle_path)
+    def create_db_on_start(self,folder):
+        """Fake functional start for a fresh data directory: creates the store and reports the pinned version."""
+        c=sqlite3.connect(folder/'data/engram.db')
+        try:c.execute('CREATE TABLE IF NOT EXISTS knowledge (v TEXT)');c.commit()
+        finally:c.close()
+        return {'version':'3.7.2'}
+    def old(self,version='v3.1.0',binary=b'old'):
+        p=self.r.root/'gen-0123456789abcdef';p.mkdir();(p/'engram').write_bytes(binary);(p/'data').mkdir()
         c=sqlite3.connect(p/'data/engram.db')
         try:c.execute('CREATE TABLE knowledge (v TEXT)');c.execute("INSERT INTO knowledge VALUES ('lesson')");c.commit()
         finally:c.close()
-        m.atomic(self.r.active,{'generation':p.name,'version':'v3.1.0'});return p
-    def archive(self):
-        stream=io.BytesIO()
-        with tarfile.open(fileobj=stream,mode='w:gz') as tar:
-            info=tarfile.TarInfo('engram');data=b'new-binary';info.size=len(data);tar.addfile(info,io.BytesIO(data))
-        return stream.getvalue()
+        m.atomic(self.r.active,{'generation':p.name,'version':version});return p
     def test_upgrade_candidate_copy_then_atomic_commit(self):
-        old=self.old();data=self.archive();release=('v3.2.0','asset','checks','engram.tar.gz')
-        def dl(url,max_bytes):return data if url=='asset' else (hashlib.sha256(data).hexdigest()+'  engram.tar.gz\n').encode()
+        old=self.old();
         def start(folder):
             self.assertTrue(old.exists());self.assertEqual(self.r.current(),old)
             c=sqlite3.connect(folder/'data/engram.db')
             try:self.assertEqual(c.execute('SELECT v FROM knowledge').fetchone(),('lesson',))
             finally:c.close()
-            return {'version':'3.2.0'}
-        with patch.object(self.r,'download',side_effect=dl),patch.object(self.r,'start_process',side_effect=start):new=self.r.stage(old,release)
+            return {'version':'3.7.2'}
+        with patch.object(self.r,'start_process',side_effect=start):new=self.r.stage(old,self.bundle_path)
         self.assertEqual(self.r.current(),new);self.assertFalse(old.exists())
-    def test_checksum_failure_preserves_original(self):
+        self.assertEqual((new/'engram').read_bytes(),PINNED_BYTES)
+    def test_stage_refuses_a_bundle_whose_copy_does_not_match_the_pinned_sha(self):
         old=self.old()
-        with patch.object(self.r,'download',return_value=b'wrong'):
-            with self.assertRaises(m.MemoryError):self.r.stage(old,('v3.2.0','asset','checks','engram.tar.gz'))
+        self.bundle_path.write_bytes(b'tampered-after-verify')
+        with patch.object(self.r,'start_process') as start:
+            with self.assertRaises(m.MemoryError):self.r.stage(old,self.bundle_path)
+        start.assert_not_called()
         self.assertEqual(self.r.current(),old);self.assertEqual(list(self.r.root.glob('gen-*')),[old])
     def test_failed_migration_preserves_old_database(self):
-        old=self.old();data=self.archive()
-        def dl(url,max_bytes):return data if url=='asset' else (hashlib.sha256(data).hexdigest()+'  engram.tar.gz\n').encode()
+        old=self.old()
         def broken(folder):
             (folder/'data/engram.db').write_bytes(b'broken');raise m.MemoryError('failed migration')
-        with patch.object(self.r,'download',side_effect=dl),patch.object(self.r,'start_process',side_effect=broken):
-            with self.assertRaises(m.MemoryError):self.r.stage(old,('v3.2.0','asset','checks','engram.tar.gz'))
+        with patch.object(self.r,'start_process',side_effect=broken):
+            with self.assertRaises(m.MemoryError):self.r.stage(old,self.bundle_path)
         c=sqlite3.connect(old/'data/engram.db')
         try:self.assertEqual(c.execute('SELECT v FROM knowledge').fetchone(),('lesson',))
         finally:c.close()
@@ -232,32 +261,95 @@ class RuntimeTests(unittest.TestCase):
     def test_missing_active_database_fails_closed(self):
         old=self.old();(old/'data/engram.db').unlink()
         with self.assertRaises(m.MemoryError): self.r.current()
-    def test_unavailable_update_uses_existing_healthy_version_once_per_boot(self):
-        old=self.old()
-        with patch.object(self.r,'latest',side_effect=OSError('network')) as latest,patch.object(self.r,'start_process',return_value={'version':'3.1.0'}) as start,patch.object(self.r.api,'health',return_value={'version':'3.1.0'}):
-            self.r.startup();self.r.startup();latest.assert_called_once();start.assert_called_with(old)
-    def test_successful_upgrade_is_counted(self):
-        old=self.old();release=('v3.2.0','asset','checks','engram.tar.gz')
-        with patch.object(self.r,'latest',return_value=release),patch.object(self.r,'stage',return_value=old) as stage,patch.object(self.r,'start_process',return_value={'version':'3.2.0'}),patch.object(self.r.api,'health',return_value={'version':'3.2.0'}):
-            self.r.startup()
-        stage.assert_called_once()
-        self.assertEqual(cdb.read_memory_counters(self.tmp.name,{}).get('upgrade_success_total'),1)
-        self.assertNotIn('upgrade_failure_total',cdb.read_memory_counters(self.tmp.name,{}))
     def test_counter_busy_error_is_logged_and_never_raised(self):
         with patch.object(m,'update_metrics',side_effect=storage.StorageBusy('busy')),self.assertLogs('autocontroller.memory',level='ERROR'):
             self.r.count({'upgrade_success_total':1})
-    def test_first_install_failure_no_fallback(self):
-        with patch.object(self.r,'latest',side_effect=OSError('network')):
-            with self.assertRaises(m.MemoryError):self.r.startup()
     def test_runtime_failure_marker_blocks_even_if_process_alive(self):
         self.r.proc=Mock();self.r.proc.poll.return_value=None; self.r.failed.touch()
         with self.assertRaises(m.MemoryError):self.r.check()
         self.r.proc=None
     def test_corrupt_db_no_reinitialization(self):
-        old=self.old();(old/'data/engram.db').write_bytes(b'corrupted')
-        with patch.object(self.r,'latest') as latest,patch.object(self.r,'start_process') as start:
+        old=self.old(version='v3.7.2');(old/'data/engram.db').write_bytes(b'corrupted')
+        with patch.object(self.r,'stage') as stage,patch.object(self.r,'start_process') as start:
             with self.assertRaises(m.MemoryError):self.r.startup()
-            latest.assert_not_called();start.assert_not_called()
+            stage.assert_not_called();start.assert_not_called()
+    def test_first_install_from_pinned_bundle(self):
+        with patch.object(self.r,'start_process',side_effect=lambda folder:self.create_db_on_start(folder)),patch.object(self.r.api,'health',return_value={'version':'3.7.2'}):
+            self.r.startup()
+        self.assertEqual(self.r.current().name[:4],'gen-')
+        self.assertEqual((self.r.current()/'engram').read_bytes(),PINNED_BYTES)
+        self.assertEqual(json.loads(self.r.active.read_text()),{'generation':self.r.current().name,'version':'v3.7.2'})
+        self.assertEqual(cdb.read_memory_counters(self.tmp.name,{}).get('upgrade_success_total'),1)
+        self.bundle.install.assert_not_called()
+    def test_same_version_with_matching_binary_does_not_restage(self):
+        old=self.old(version='v3.7.2',binary=PINNED_BYTES)
+        with patch.object(self.r,'stage') as stage,patch.object(self.r,'start_process',return_value={'version':'3.7.2'}) as start,patch.object(self.r.api,'health',return_value={'version':'3.7.2'}):
+            self.r.startup()
+        stage.assert_not_called();start.assert_called_once_with(old)
+    def test_tampered_generation_binary_is_restaged_from_pinned_bundle(self):
+        old=self.old(version='v3.7.2',binary=b'tampered')
+        def start(folder):
+            self.assertEqual((folder/'engram').read_bytes(),PINNED_BYTES)
+            return {'version':'3.7.2'}
+        with patch.object(self.r,'start_process',side_effect=start),patch.object(self.r.api,'health',return_value={'version':'3.7.2'}):
+            self.r.startup()
+        self.assertNotEqual(self.r.current(),old)
+        self.assertFalse(old.exists())
+        self.assertEqual((self.r.current()/'engram').read_bytes(),PINNED_BYTES)
+    def test_upgrade_from_older_version_copies_data_and_counts_success(self):
+        old=self.old(version='v3.1.0')
+        with patch.object(self.r,'start_process',side_effect=lambda folder:{'version':'3.7.2'}),patch.object(self.r.api,'health',return_value={'version':'3.7.2'}):
+            self.r.startup()
+        self.assertEqual(json.loads(self.r.active.read_text())['version'],'v3.7.2')
+        self.assertFalse(old.exists())
+        self.assertEqual(cdb.read_memory_counters(self.tmp.name,{}).get('upgrade_success_total'),1)
+        self.assertNotIn('upgrade_failure_total',cdb.read_memory_counters(self.tmp.name,{}))
+    def test_failed_candidate_keeps_old_generation_and_counts_failure(self):
+        old=self.old(version='v3.1.0')
+        with patch.object(self.r,'start_process',side_effect=[m.MemoryError('candidate failed'),{'version':'3.1.0'}]),patch.object(self.r.api,'health',return_value={'version':'3.1.0'}):
+            self.r.startup()
+        self.assertEqual(self.r.current(),old)
+        self.assertEqual(json.loads(self.r.active.read_text())['version'],'v3.1.0')
+        self.assertEqual(cdb.read_memory_counters(self.tmp.name,{}).get('upgrade_failure_total'),1)
+        self.assertNotIn('upgrade_success_total',cdb.read_memory_counters(self.tmp.name,{}))
+    def test_newer_active_version_is_refused(self):
+        old=self.old(version='v3.8.0',binary=PINNED_BYTES)
+        with patch.object(self.r,'stage') as stage,patch.object(self.r,'start_process') as start:
+            with self.assertRaisesRegex(m.MemoryError,'newer than the pinned runtime'):self.r.startup()
+        stage.assert_not_called();start.assert_not_called()
+        self.assertEqual(self.r.current(),old)
+    def test_bundle_missing_with_matching_generation_still_starts(self):
+        self.bundle.present=False
+        old=self.old(version='v3.7.2',binary=PINNED_BYTES)
+        with patch.object(self.r,'start_process',return_value={'version':'3.7.2'}) as start,patch.object(self.r.api,'health',return_value={'version':'3.7.2'}):
+            self.r.startup()
+        start.assert_called_once_with(old)
+        self.assertEqual(cdb.read_memory_counters(self.tmp.name,{}).get('upgrade_failure_total'),1)
+    def test_bundle_missing_without_generation_fails_closed(self):
+        self.bundle.present=False
+        with patch.object(self.r,'start_process') as start:
+            with self.assertRaisesRegex(m.MemoryError,'No usable Engram installation'):self.r.startup()
+        start.assert_not_called()
+    def test_bundle_missing_install_called_once_then_succeeds(self):
+        self.bundle.present=False
+        def install(root=None,components=None,**_):
+            self.assertEqual(components,('engram',))
+            self.bundle.present=True
+        self.bundle.install.side_effect=install
+        with patch.object(self.r,'start_process',side_effect=lambda folder:self.create_db_on_start(folder)),patch.object(self.r.api,'health',return_value={'version':'3.7.2'}),self.assertLogs('autocontroller.memory',level='INFO') as logs:
+            self.r.startup()
+        self.bundle.install.assert_called_once()
+        self.assertEqual((self.r.current()/'engram').read_bytes(),PINNED_BYTES)
+        self.assertTrue(any('installing the pinned component' in line for line in logs.output))
+    def test_install_raises_existing_matching_generation_still_starts(self):
+        self.bundle.present=False
+        self.bundle.install.side_effect=RuntimeError('network down')
+        old=self.old(version='v3.7.2',binary=PINNED_BYTES)
+        with patch.object(self.r,'start_process',return_value={'version':'3.7.2'}) as start,patch.object(self.r.api,'health',return_value={'version':'3.7.2'}):
+            self.r.startup()
+        self.bundle.install.assert_called_once()
+        start.assert_called_once_with(old)
+        self.assertEqual(cdb.read_memory_counters(self.tmp.name,{}).get('upgrade_failure_total'),1)
 
 class ControllerIntegrationTests(unittest.TestCase):
     def test_memory_gate_failure_and_no_iteration(self):

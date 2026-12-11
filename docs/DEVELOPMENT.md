@@ -31,13 +31,14 @@ Without `mise`, you can run the syntax checks and the test suite, but not Ruff. 
 - no GitHub or provider tokens;
 - blocking shims for `gh`, `opencode`, `systemctl`, `loginctl`, `sudo`, `curl` and `engram`.
 
-The tests use a simulated GitHub, OpenCode and Engram backend. They spend no AI tokens and never write to GitHub.
+The tests use a simulated GitHub and Engram backend, and mostly a simulated OpenCode. `tests/test_real_runtime_e2e.py` runs the real pinned OpenCode against a local model fixture. It needs the pinned packages installed (`python3 managed_runtime.py runtime fetch --out DIR` then `runtime install --archives DIR`; see [RUNTIME.md](RUNTIME.md)) and fails without them. The tests spend no AI tokens, need no network beyond that one-time fetch, and never write to GitHub.
 
 ## Test suites
 
 | Suite | Where it runs | What it covers |
 | --- | --- | --- |
 | Regression (`tests/`) | Every PR and `main` push, via `mise run ci` | Controller, lifecycle, release policy, onboarding and repository contracts, against simulated services |
+| Real OpenCode E2E (`tests/test_real_runtime_e2e.py`) | Inside the regression suite; CI installs the exact pinned packages first | The real pinned OpenCode through the managed launcher and the real safe wrapper, against a local model fixture. See [RUNTIME.md](RUNTIME.md#test-coverage) |
 | End-to-end (`tests/test_e2e_*.py`) | Inside the regression suite | The real controller against stateful GitHub and OMO agent doubles, through the real safe wrapper and `memory.cli()`. See [E2E_TESTING.md](E2E_TESTING.md) |
 | Onboarding simulation | Inside the regression suite | The real `onboarding.py` against fake `gh`, `opencode` and `systemctl`, including fault injection. See [ONBOARDING_TESTING.md](ONBOARDING_TESTING.md) |
 | Compatibility smoke (`scripts/compat-smoke.sh`) | Clean Debian 12/13 and Ubuntu 24.04/26.04 containers, on every PR | Python version, module imports, `--help` entry points and the example config. It is not a systemd test |
@@ -57,6 +58,7 @@ The `required` GitHub check is the aggregate of the regression jobs. See `.githu
 | Config keys and defaults | [CONFIGURATION.md](CONFIGURATION.md) |
 | Components, gates and review protocol | [ARCHITECTURE.md](ARCHITECTURE.md) |
 | Engram memory | [MEMORY.md](MEMORY.md) |
+| Pinned OpenCode/Engram runtime, version updates | [RUNTIME.md](RUNTIME.md) |
 | Threat model and trust boundaries | [SECURITY.md](SECURITY.md) |
 | Update, rollback, removal and recovery | [OPERATIONS.md](OPERATIONS.md) |
 | Symptoms and fixes | [TROUBLESHOOTING.md](TROUBLESHOOTING.md) |

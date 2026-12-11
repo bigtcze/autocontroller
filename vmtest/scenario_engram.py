@@ -9,9 +9,7 @@ import time
 from .runner import ScenarioAbort
 from .scenario import (GUEST_HOME, INSTALL, REPO_SRC, SERVICE, require, save, ssh_out,
                        sudo_out)
-from .scenario_persist import (MEMORY, _hosts_blackhole, _hosts_restore, _service_show)
-
-GH_HOSTS = ['github.com']  # release download host; api.github.com stays reachable
+from .scenario_persist import (MEMORY, _bundle_block, _bundle_restore, _service_show)
 
 
 def _sha256(ctx, path: str) -> str:
@@ -39,7 +37,10 @@ def _upgrade_failures(ctx) -> int:
 
 
 def step_engram_upgrade_rollback(ctx) -> str:
-    """Force an upgrade attempt: latest() succeeds, staging fails (github.com blackholed)."""
+    """Older active generation (v0.0.1) while the pinned bundle is unavailable: the upgrade must be
+    refused fail-closed. The active generation and its data stay untouched, no candidate is
+    committed, upgrade_failure_total gains exactly one, and the controller exits 70 rather than run
+    a non-pinned Engram. The bundle and the original pin are restored afterwards."""
     ctx.ssh.run('tester', ['systemctl', '--user', 'stop', SERVICE], timeout=180, check=False)
     _wait_service(ctx, 'inactive', 200)
     active_path = f'{MEMORY}/active.json'
@@ -50,34 +51,43 @@ def step_engram_upgrade_rollback(ctx) -> str:
     ctx.ssh.run('tester', ['mkdir', '-p', f'{GUEST_HOME}/.local/state/vmtest'], timeout=30)
     ctx.ssh.run('tester', ['sh', '-c', f'cat > {GUEST_HOME}/.local/state/vmtest/set_active_version.py'],
                 timeout=60, stdin=helper)
-    ctx.ssh.run('tester', ['sh', '-c', f'rm -f {MEMORY}/checked-boot'], timeout=30)
     ctx.ssh.run('tester', ['python3', f'{GUEST_HOME}/.local/state/vmtest/set_active_version.py',
                            active_path, 'v0.0.1'], timeout=60)
     failures_before = _upgrade_failures(ctx)
     # Guest clock at step start bounds the journal window, so older lines cannot satisfy the checks.
     since = ssh_out(ctx, 'tester', ['date', '+%Y-%m-%d %H:%M:%S']).strip()
-    _hosts_blackhole(ctx, GH_HOSTS)
+    _bundle_block(ctx)
     try:
-        ctx.ssh.run('tester', ['systemctl', '--user', 'start', SERVICE], timeout=120)
-        time.sleep(60 * ctx.data.get('wait_factor', 1))
+        ctx.ssh.run('tester', ['systemctl', '--user', 'start', SERVICE], timeout=120, check=False)
+        deadline = time.monotonic() + 300 * ctx.data.get('wait_factor', 1)
+        status = ''
+        while time.monotonic() < deadline:
+            status = _service_show(ctx, 'ExecMainStatus')
+            if status == '70':
+                break
+            time.sleep(5)
+        require(status == '70', f'upgrade without the pinned bundle did not exit 70 (ExecMainStatus={status!r})')
     finally:
-        _hosts_restore(ctx)
-    _wait_service(ctx, 'active', 300)
+        _bundle_restore(ctx)
     after = ssh_out(ctx, 'tester', ['cat', active_path]).strip()
-    require(json.loads(after)['generation'] == generation_before, 'active generation changed on failed upgrade')
+    require(json.loads(after)['generation'] == generation_before, 'active generation changed on refused upgrade')
     gens = ssh_out(ctx, 'tester', ['sh', '-c', f'ls -1 {MEMORY} | grep -c "^gen-" || true']).strip()
     require(gens in ('0', '1'), f'leftover gen-* directories: {gens}')
     failures_after = _upgrade_failures(ctx)
     require(failures_after - failures_before == 1,
             f'upgrade_failure_total delta {failures_after - failures_before}, expected exactly +1')
     journal = ssh_out(ctx, 'tester', ['sh', '-c', f'journalctl --user -u {SERVICE} --no-pager --since "{since}" || true'])
-    require('Engram upgrade failed; previous generation required' in journal,
-            'upgrade attempt (rollback journal line) missing inside step window')
+    require('Engram upgrade blocked, pinned bundle unavailable' in journal,
+            'refused-upgrade journal line missing inside step window')
     save(ctx, 'journal-upgrade-rollback.txt', journal)
-    # Restore the original pin; the version is re-checked on next boot.
+    # Restore the original pin, then the service must come back with the pinned runtime.
     ctx.ssh.run('tester', ['python3', f'{GUEST_HOME}/.local/state/vmtest/set_active_version.py',
                            active_path, json.loads(original)['version']], timeout=60)
-    return f'upgrade failed as designed; generation {generation_before} unchanged; metrics and journal recorded'
+    ctx.ssh.run('tester', ['systemctl', '--user', 'reset-failed', SERVICE], timeout=60, check=False)
+    ctx.ssh.run('tester', ['systemctl', '--user', 'start', SERVICE], timeout=120, check=False)
+    _wait_service(ctx, 'active', 300)
+    return (f'upgrade refused fail-closed without the pinned bundle; generation {generation_before} unchanged; '
+            'metrics and journal recorded; service back on the pinned runtime')
 
 
 def _wait_engram_ready(ctx, *, pid: str, deadline: float) -> None:
@@ -181,7 +191,7 @@ def step_collect_logs(ctx) -> str:
         ('journal-user-unit.txt', ['journalctl', f'_SYSTEMD_USER_UNIT={SERVICE}', '--no-pager', '-n', '2000'], True),
         ('journal-tester-uid.txt', ['journalctl', f'_UID={t}', '--no-pager', '-n', '2000'], True),
         ('systemctl-user-status.txt', _user_bus(ctx, 'status', SERVICE, '--no-pager'), True),
-        ('memory-state.txt', ['sh', '-c', f'ls -la {MEMORY}; for f in memory-operations.prom checked-boot active.json failure; '
+        ('memory-state.txt', ['sh', '-c', f'ls -la {MEMORY}; for f in memory-operations.prom active.json failure; '
                                           f'do echo "== $f"; if [ -e {MEMORY}/$f ]; then cat {MEMORY}/$f; '
                                           f'else echo "(absent)"; fi; done; true'], True),
         ('gh-calls.log', ['cat', f'{GUEST_HOME}/.local/state/vmtest/gh-calls.log'], False),

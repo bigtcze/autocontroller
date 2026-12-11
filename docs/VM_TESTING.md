@@ -88,12 +88,12 @@ Steps run in order. The first failure skips later steps. `j` always runs.
 | b fake opencode | The deterministic OpenCode stand-in is installed on PATH |
 | c clean install | Full APT install of git/gh/mise, linger enabled, unit linked, `GH_TOKEN` refused with exit 1 before any GitHub contact |
 | d stand-in project | Harness-written `config.json` (no `bootstrap_issue`) and stand-in project, gh installed |
-| d first-install failure | Engram cannot be staged (`api.github.com` blackholed); the service fails closed, the failure marker exists, and no controller-origin gh calls happen during the window |
-| d recovery | After restoring DNS, Engram is healthy, the controller runs as `tester` with `NoNewPrivileges`, and controller-origin gh calls (including `project view`) appear |
+| d first-install failure | After a normal repeated install, the pinned Engram bundle is made unusable (`runtime/` replaced by a plain file) and `active.json` is removed; the service exits 70 and fails closed, the failure marker exists, and no controller-origin gh calls happen during the window |
+| d recovery | After the bundle and `active.json` are restored, Engram is healthy, the controller runs as `tester` with `NoNewPrivileges`, and controller-origin gh calls (including `project view`) appear |
 | d marker cleared | `startup()` removes the failure marker after successful startup |
 | e logout | Terminates every `Class=user` login session of `tester` (a harness-held login is used); linger is kept, the controller PID is unchanged |
-| f reboot | After a real reboot the boot ID changed, no tester login session is open, the service is active through lingering, and the checked-boot record matches |
-| g upgrade rollback | With `github.com` blackholed and a newer version forced, the upgrade fails, the previous generation stays active, and the upgrade-failure metric and journal record it |
+| f reboot | After a real reboot the boot ID changed, no tester login session is open, and the service is active through lingering |
+| g upgrade rollback | With the pinned bundle unusable and an older active version forced (`v0.0.1`), the upgrade is refused fail-closed: the controller exits 70, the active generation and its data stay unchanged, no candidate is committed, and the upgrade-failure metric and journal record it. The bundle and the original pin are restored, and the service returns on the pinned runtime |
 | h crash recovery | Killing the Engram process makes the controller exit; systemd restarts it, the startup finishes, and `memory --health` is healthy again |
 | i repeated install | `install.sh` while active is refused; `--install-only` leaves `config.json` and `active.json` byte-identical |
 | j collect | Gathers the journal, unit status, memory state, stand-in logs and cloud-init. Any failed or empty mandatory file fails the step |
@@ -106,7 +106,7 @@ Steps run in order. The first failure skips later steps. `j` always runs.
 | GitHub CLI | Real from the vendor APT repository (`cli.github.com`) for the installer; a deterministic **stand-in** replaces the controller's `gh` on PATH after install |
 | mise | Real, from the vendor APT repository (`mise.jdx.dev`) enabled via extrepo |
 | systemd user manager, lingering, logout, reboot | Real |
-| Engram release binary | Real, downloaded from GitHub by `memory.py` with checksum verification |
+| Engram release binary | Real, the pinned `engram` v3.7.2 from `runtime.lock.json`, installed by `install.sh` through `managed_runtime.py runtime install` (pinned download, SHA256 verified). `memory.py` only runs the verified bundle copy and never downloads Engram itself |
 | OpenCode V2 API | **Stand-in**: answers `/api/info` and three agent endpoints, refuses `run` with exit 3, no model calls |
 | GitHub API used by the controller | **Stand-in** `gh`: answers the Project and pull-request reads it uses, refuses everything else with exit 4 |
 | GitHub authentication, onboarding against live GitHub | **Not exercised** |
@@ -120,15 +120,16 @@ controller activity.
 
 ## Injected failures
 
-- `api.github.com` in `/etc/hosts` (between `# vmtest-begin` and `# vmtest-end`) to force
-  the first Engram install failure (step d). It is removed afterwards.
-- `github.com` in `/etc/hosts` for the upgrade rollback (step g; the release download host).
-  `api.github.com` stays reachable in step g. It is removed afterwards.
+- `runtime/` under the installed controller replaced by a plain file, with the real package
+  moved aside and restored afterwards, to make the pinned Engram bundle unusable (steps d and g).
+  No `/etc/hosts` entry is changed; the guest's network is not blocked.
+- `active.json` removed for the first-install failure (step d), and the original file restored
+  afterwards from a copy.
 - Killing the Engram process with `SIGKILL` (step h).
 - A real `systemctl reboot` (step f).
 - `loginctl terminate-session` on `tester` login sessions (step e).
 - Rewriting only the `version` field of `memory/active.json` through the guest helper
-  `set_active_version.py` to force an upgrade attempt (step g). The generation pointer is never touched.
+  `set_active_version.py` to force a refused upgrade (step g). The generation pointer is never touched.
 
 ## Artifact layout
 

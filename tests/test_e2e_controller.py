@@ -147,10 +147,13 @@ class MemorySocketGuardTests(E2EBase):
                 # Built from the running UID so any /run/user/<uid> path is exercised, not only 1000.
                 sock.connect(f'/run/user/{os.getuid()}/autocontroller-memory/engram.sock')
 
-    def test_download_of_engram_is_refused(self):
+    def test_engram_has_no_download_path_and_network_fetch_is_refused(self):
         import memory as learning
+        import urllib.request
+        self.assertFalse(hasattr(learning.Runtime, 'download'))
+        self.assertFalse(hasattr(learning.Runtime, 'latest'))
         with self.assertRaises(ew._ForbiddenConnect):
-            learning.Runtime.download('https://example.invalid/engram', 1)
+            urllib.request.urlopen('https://example.invalid/engram', timeout=1)
 
     def _learning_session(self):
         """A pdir with a real memory grant row and the exact instruction text memory.instruction() writes."""

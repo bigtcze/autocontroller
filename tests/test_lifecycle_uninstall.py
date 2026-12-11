@@ -157,6 +157,20 @@ class OwnedLinkTest(UninstallBase):
         self.assertTrue(cli.is_symlink())
         self.assertEqual(Path(cli.readlink()), elsewhere)
 
+    def test_runtime_unit_link_into_install_root_is_removed(self):
+        runtime_unit = self.unit_dir / lc.RUNTIME_UNIT
+        runtime_unit.symlink_to(self.world.install / lc.RUNTIME_UNIT)
+        self.uninstall(yes=True)
+        self.assertFalse(runtime_unit.is_symlink())
+
+    def test_runtime_unit_link_pointing_elsewhere_is_left_alone(self):
+        elsewhere = Path(self.bin_dir.parent) / 'other.service'
+        elsewhere.write_text('x')
+        runtime_unit = self.unit_dir / lc.RUNTIME_UNIT
+        runtime_unit.symlink_to(elsewhere)
+        self.uninstall(yes=True)
+        self.assertEqual(Path(runtime_unit.readlink()), elsewhere)
+
     def test_regular_file_at_link_path_is_left_alone(self):
         cli = self.bin_dir / 'autocontroller'
         cli.write_text('user file')

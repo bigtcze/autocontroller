@@ -34,8 +34,9 @@ and coordinates gated releases.
 ## Boundaries
 
 AutoController is not an AI provider, agent framework, sandbox, issue tracker,
-CI system or deployment tool. It does not install or configure OpenCode/OMO or
-providers.
+CI system or deployment tool. It does not install or configure the operator's
+OpenCode/OMO or providers. It ships its own pinned, unmodified OpenCode and
+Engram runtime (`runtime.lock.json`); agent sessions do not use it until #118.
 
 ## Ownership of decisions
 

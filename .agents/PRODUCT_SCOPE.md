@@ -23,8 +23,16 @@ Status: stable releases are published on GitHub (see the Releases page). Develop
   bound to tag+SHA from the controller's account, technical maintenance cadence after
   verified Renovate updates, native tag-triggered publication verification. One
   coordinator Issue per release.
-- **Memory** (`memory.py`): controller-owned Engram runtime with staged,
-  checksum-verified updates; scoped, bounded learning adapter for agents.
+- **Memory** (`memory.py`): controller-owned Engram runtime, pinned in
+  `runtime.lock.json`, with no self-upgrade; a missing or corrupt bundle is
+  repaired once from the pinned package with SHA256 checked; scoped, bounded
+  learning adapter for agents.
+- **Managed runtime** (`managed_runtime.py`, `managed-runtime-shell`,
+  `autocontroller-runtime.service` (linked, not enabled), `runtime.lock.json`,
+  real OpenCode E2E suite in `tests/test_real_runtime_e2e.py`): ships a pinned,
+  unmodified OpenCode and Engram in the release, isolated from the operator's
+  OpenCode. Status: not used for agent sessions until #118; agent sessions still
+  use the operator's OpenCode V2 + OMO Slim service. See `docs/RUNTIME.md`.
 - **Bootstrap policy** (`bootstrap_policy.py`, `standards/GOLDEN_STANDARD.md`):
   versioned repository contract verified at the exact merged commit.
 - **Release artifacts** (`release_artifacts.py`, `.github/workflows/release.yml`;

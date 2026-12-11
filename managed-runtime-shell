@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# Shell for OpenCode tool commands run by the managed runtime. The server runs with an allow-listed
+# environment (managed_runtime.py SERVER_ENV_ALLOW). Credentials (managed_runtime.is_credential_env) are
+# not in the server, not in tool-env and not restored here: gh and git use the operator's HOME-based
+# login. Other caller variables (SSH_AUTH_SOCK, GIT_*, MISE_*, ...) are restored from tool-env, written
+# only by `runtime serve`. The HOME/XDG restore and the marker and password removal are unchanged.
+#
+# What this does NOT protect: the secret file (state/runtime/secret) and tool-env are readable by the same
+# user, and a tool command can drive the managed API. The trust boundary is the uid; see docs/RUNTIME.md
+# ("Trust boundary", issue #118 input).
+# Invoked by OpenCode as `<shell> -c <cmd>`.
+set -euo pipefail
+
+state_dir="${AUTOCONTROLLER_RUNTIME_STATE:-}"
+tool_env=""
+if [[ -n "$state_dir" ]]; then
+  case "$state_dir" in
+    /*) ;;
+    *) echo "managed-runtime-shell: AUTOCONTROLLER_RUNTIME_STATE must be absolute" >&2; exit 70 ;;
+  esac
+  tool_env="$state_dir/tool-env"
+fi
+# The tool-env path must stay inside the state dir: refuse a symlink or a path that escapes it.
+if [[ -n "$tool_env" && ( -e "$tool_env" || -L "$tool_env" ) ]]; then
+  if [[ -L "$tool_env" || ! -f "$tool_env" ]]; then
+    echo "managed-runtime-shell: tool-env is not a regular file; refusing" >&2
+    exit 70
+  fi
+  real_state="$(cd "$state_dir" && pwd -P)"
+  real_env="$(cd "$(dirname "$tool_env")" && pwd -P)/$(basename "$tool_env")"
+  if [[ "$real_env" != "$real_state/tool-env" ]]; then
+    echo "managed-runtime-shell: tool-env is outside the state dir; refusing" >&2
+    exit 70
+  fi
+  # shellcheck source=/dev/null
+  . "$tool_env"
+fi
+
+# Restore HOME and XDG_*, then every dropped caller variable that the launcher recorded.
+for name in HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME; do
+  orig="AUTOCONTROLLER_TOOL_ORIG_$name"
+  unset_marker="AUTOCONTROLLER_TOOL_UNSET_$name"
+  if [[ -n "${!orig+x}" ]]; then
+    export "$name=${!orig}"
+  elif [[ -n "${!unset_marker:-}" ]]; then
+    unset "$name"
+  fi
+done
+
+while IFS= read -r var; do
+  name="${var#AUTOCONTROLLER_TOOL_ORIG_}"
+  # Credentials never come from tool-env (the launcher does not write them); refuse them here as well.
+  # HOME and the four XDG_* names above are restored by the first loop; every other name is restored here.
+  if [[ "$name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] \
+     && [[ "$name" != HOME && "$name" != XDG_CONFIG_HOME && "$name" != XDG_DATA_HOME \
+           && "$name" != XDG_STATE_HOME && "$name" != XDG_CACHE_HOME ]] \
+     && ! [[ "$name" =~ (API_KEY|TOKEN|SECRET|PASSWORD|PASSWD|ACCESS_KEY|PRIVATE_KEY|CREDENTIAL) ]] \
+     && ! [[ "$name" =~ ^(AWS_|AZURE_|ANTHROPIC_|OPENAI_|OPENROUTER_|VERTEX|GOOGLE_APPLICATION_CREDENTIALS) ]]; then
+    export "$name=${!var}"
+  fi
+done < <(compgen -v | grep -E '^AUTOCONTROLLER_TOOL_ORIG_' || true)
+
+while IFS= read -r var; do
+  unset "$var"
+done < <(compgen -v | grep -E '^AUTOCONTROLLER_(TOOL_ORIG|TOOL_UNSET|ORIG|UNSET)_' || true)
+unset OPENCODE_CONFIG_DIR OPENCODE_CONFIG_CONTENT OPENCODE_SERVER_PASSWORD OPENCODE_PASSWORD
+unset tool_env
+
+exec /bin/bash "$@"

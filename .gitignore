@@ -1,5 +1,6 @@
 /config.json
 /state/
+/runtime/
 /onboarding.lock
 /lifecycle.lock
 __pycache__/

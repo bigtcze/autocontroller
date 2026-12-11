@@ -15,6 +15,7 @@ from pathlib import Path
 from unittest import mock
 
 import release_artifacts as ra
+import release_fixture
 
 ROOT = Path(__file__).resolve().parents[1]
 TAG = 'v1.0.0'
@@ -337,8 +338,7 @@ class ProgramJsonTests(ArchiveFixture):
     def test_build_takes_lists_from_the_building_commit_not_from_the_running_code(self):
         # The commit declares a DIFFERENT set; PROGRAM.json must reflect the commit, not this checkout.
         text = (ROOT / 'release_artifacts.py').read_text(encoding='utf-8')
-        text = text.replace("DATA_PROGRAM_FILES = ('README.md', 'config.example.json', 'autocontroller.service')",
-                            "DATA_PROGRAM_FILES = ('config.example.json', 'autocontroller.service')")
+        text = text.replace("DATA_PROGRAM_FILES = ('README.md', ", "DATA_PROGRAM_FILES = (")
         self.assertNotEqual(text, (ROOT / 'release_artifacts.py').read_text(encoding='utf-8'))
         (self.repo / 'release_artifacts.py').write_text(text, encoding='utf-8')
         git(self.repo, 'add', '-A')
@@ -407,13 +407,82 @@ class ProgramJsonTests(ArchiveFixture):
 
 
 
+class RuntimeAssetTests(unittest.TestCase):
+    """The runtime archives a release publishes: named by the verified archive's lock, checked before GitHub."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dist = Path(tmp.name) / 'dist'
+        self.archives = release_fixture.write_release(self.dist, TAG)
+        self.assets = {release_fixture.LOCK_ASSETS[n][0]: d for n, d in self.archives.items()}
+
+    def test_sha256sums_stays_exactly_one_line(self):
+        # v1.0.0 and v1.1.x verify requires SHA256SUMS to list exactly one archive; runtime archives are not in it.
+        lines = (self.dist / 'SHA256SUMS').read_text(encoding='utf-8').splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(lines[0].split('  ')[1], ra.ARCHIVE_NAME.format(tag=TAG))
+
+    def test_runtime_assets_are_the_archive_lock_pins(self):
+        entries = ra.runtime_assets(self.dist, TAG)
+        self.assertEqual(sorted(e['asset'] for e in entries), sorted(self.assets))
+        for entry in entries:
+            self.assertEqual(entry['archive_sha256'], hashlib.sha256(self.assets[entry['asset']]).hexdigest())
+
+    def test_missing_runtime_archive_is_refused_before_any_github_call(self):
+        (self.dist / release_fixture.LOCK_ASSETS['engram'][0]).unlink()
+        with self.assertRaisesRegex(ra.ArtifactError, 'is missing or does not match'):
+            ra.runtime_assets(self.dist, TAG)
+
+    def test_wrong_runtime_archive_is_refused(self):
+        (self.dist / release_fixture.LOCK_ASSETS['opencode'][0]).write_bytes(b'x' * 10)
+        with self.assertRaisesRegex(ra.ArtifactError, 'is missing or does not match'):
+            ra.runtime_assets(self.dist, TAG)
+
+    def test_fetch_downloads_only_missing_or_mismatched_archives(self):
+        keep = release_fixture.LOCK_ASSETS['engram'][0]
+        drop = release_fixture.LOCK_ASSETS['opencode'][0]
+        (self.dist / drop).unlink()
+        calls = []
+
+        def download(url, limit):
+            calls.append(url)
+            return self.assets[drop]
+        self.assertEqual(ra.fetch_runtime(self.dist, TAG, download=download), [drop])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual((self.dist / keep).read_bytes(), self.assets[keep])
+
+    def test_fetch_refuses_a_download_that_does_not_match_the_lock(self):
+        drop = release_fixture.LOCK_ASSETS['opencode'][0]
+        (self.dist / drop).unlink()
+        with self.assertRaisesRegex(ra.ArtifactError, 'does not match runtime.lock.json'):
+            ra.fetch_runtime(self.dist, TAG, download=lambda url, limit: b'not pinned')
+        self.assertFalse((self.dist / drop).exists())
+
+    def test_fetch_is_a_noop_when_every_archive_is_present(self):
+        self.assertEqual(ra.fetch_runtime(self.dist, TAG, download=lambda url, limit: self.fail('no download')), [])
+
+    def test_publish_refuses_a_release_archive_with_no_lock(self):
+        # A verified release whose archive carries no runtime.lock.json: publish must refuse, not publish lock-free.
+        lockless = Path(self.dist.parent) / 'lockless'
+        files = {'VERSION': b'{}\n'}
+        with mock.patch.object(ra, 'verify', return_value=files):
+            with self.assertRaisesRegex(ra.ArtifactError, 'has no runtime.lock.json'):
+                ra._lock_from_archive(lockless, TAG)
+
+    def test_managed_runtime_is_imported_lazily(self):
+        # v1-style use of release_artifacts (verify, extract, lists) never imports managed_runtime.
+        source = (ROOT / 'release_artifacts.py').read_text(encoding='utf-8')
+        top_level = [line for line in source.splitlines() if line.startswith(('import ', 'from '))]
+        self.assertFalse(any('managed_runtime' in line for line in top_level), top_level)
+
+
 class PublishThrottleTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.dist = Path(tmp.name)
-        (self.dist / ra.ARCHIVE_NAME.format(tag=TAG)).write_bytes(b'archive')
-        (self.dist / 'SHA256SUMS').write_bytes(b'sums')
+        release_fixture.write_release(self.dist, TAG)
         self.notes = self.dist / 'notes'
         self.notes.write_text('Meaningful release notes', encoding='utf-8')
         self.throttle = ra.github_api.RateLimited('core', 2000000000, 'test')

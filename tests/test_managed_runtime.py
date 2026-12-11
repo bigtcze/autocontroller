@@ -1,0 +1,833 @@
+"""Offline tests for managed_runtime: lock validation, install from archives, verification, isolation,
+client injection, the managed shell wrapper and the user unit.
+
+Temporary roots and tiny fake tar.gz archives only: no network, no real OpenCode or Engram binaries.
+"""
+import hashlib
+import io
+import json
+import os
+import shutil
+import subprocess
+import tarfile
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import managed_runtime as mr
+
+ROOT = Path(__file__).resolve().parents[1]
+SHELL = ROOT / 'managed-runtime-shell'
+OC_ASSET = 'opencode-linux-x64.tar.gz'
+EG_ASSET = 'engram_3.7.2_linux_amd64.tar.gz'
+OC_BIN = b'#!/bin/sh\necho fake-opencode\n' + b'x' * 64
+EG_BIN = b'#!/bin/sh\necho fake-engram\n' + b'y' * 64
+
+
+def _tgz(files=(), links=()):
+    """A tar.gz with regular files (name, bytes) and symlinks (name, target)."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode='w:gz') as tar:
+        for name, data in files:
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            info.mode = 0o755
+            tar.addfile(info, io.BytesIO(data))
+        for name, target in links:
+            info = tarfile.TarInfo(name)
+            info.type = tarfile.SYMTYPE
+            info.linkname = target
+            tar.addfile(info)
+    return buf.getvalue()
+
+
+def _entry(name, version, asset, member, archive, binary, license_file):
+    return {
+        'version': version, 'tag': f'v{version}', 'source': f'https://github.com/example-owner/{name}',
+        'commit': 'a' * 40, 'asset': asset,
+        'url': f'https://github.com/example-owner/{name}/releases/download/v{version}/{asset}',
+        'archive_sha256': hashlib.sha256(archive).hexdigest(), 'archive_size': len(archive),
+        'member': member, 'binary_sha256': hashlib.sha256(binary).hexdigest(), 'binary_size': len(binary),
+        'license': 'MIT', 'license_file': license_file,
+    }
+
+
+def make_root(base, *, oc_archive=None, eg_archive=None, written=None, lock_edit=None):
+    """A checkout-like root with a test lock whose digests match the fake archives.
+
+    Returns (root, archives). `written` overrides the bytes stored under archives/<asset>.
+    """
+    base = Path(base)
+    root = base / 'checkout'
+    archives = base / 'archives'
+    (root / 'licenses').mkdir(parents=True)
+    (root / 'licenses' / 'opencode.txt').write_text('MIT opencode\n', encoding='utf-8')
+    (root / 'licenses' / 'engram.txt').write_text('MIT engram\n', encoding='utf-8')
+    oc = oc_archive if oc_archive is not None else _tgz([('tools/extra', b'x'), ('opencode', OC_BIN)])
+    eg = eg_archive if eg_archive is not None else _tgz([('tools/extra', b'z'), ('engram', EG_BIN)])
+    lock = {'schema': 1, 'platform': 'linux-amd64', 'components': {
+        'opencode': _entry('opencode', '2.5.1', OC_ASSET, 'opencode', oc, OC_BIN, 'licenses/opencode.txt'),
+        'engram': _entry('engram', '3.7.2', EG_ASSET, 'engram', eg, EG_BIN, 'licenses/engram.txt'),
+    }}
+    if lock_edit is not None:
+        lock_edit(lock)
+    (root / 'runtime.lock.json').write_text(json.dumps(lock), encoding='utf-8')
+    archives.mkdir()
+    files = {OC_ASSET: oc, EG_ASSET: eg}
+    files.update(written or {})
+    for asset, data in files.items():
+        (archives / asset).write_bytes(data)
+    return root, archives
+
+
+def _lock(root):
+    return json.loads((root / 'runtime.lock.json').read_text(encoding='utf-8'))
+
+
+class LockValidationTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.base = Path(self._tmp.name)
+
+    def _refused(self, edit, pattern=None):
+        root, _ = make_root(tempfile.mkdtemp(dir=self.base), lock_edit=edit)
+        if pattern is None:
+            with self.assertRaises(mr.ManagedRuntimeError):
+                mr.load_lock(root)
+        else:
+            with self.assertRaisesRegex(mr.ManagedRuntimeError, pattern):
+                mr.load_lock(root)
+
+    def test_valid_lock_loads(self):
+        root, _ = make_root(self.base)
+        self.assertEqual(set(mr.load_lock(root)['components']), set(mr.COMPONENTS))
+
+    def test_real_repository_lock_is_valid(self):
+        self.assertEqual(mr.load_lock(ROOT)['components']['opencode']['version'], '2.5.1')
+
+    def test_refuses_wrong_schema_platform_and_component_set(self):
+        self._refused(lambda lock: lock.update(schema=2), 'schema')
+        self._refused(lambda lock: lock.update(platform='darwin-arm64'), 'schema')
+        self._refused(lambda lock: lock['components'].pop('engram'), 'exactly')
+        self._refused(lambda lock: lock['components'].update(extra={}), 'exactly')
+
+    def test_refuses_unexpected_or_missing_component_keys(self):
+        self._refused(lambda lock: lock['components']['engram'].update(extra='1'), 'exactly')
+        self._refused(lambda lock: lock['components']['engram'].pop('commit'), 'exactly')
+
+    def test_refuses_version_and_tag_mismatch(self):
+        self._refused(lambda lock: lock['components']['opencode'].update(tag='v2.5.2'), 'tag')
+        self._refused(lambda lock: lock['components']['opencode'].update(version='2.5'), 'X.Y.Z')
+
+    def test_refuses_malformed_digests_and_sizes(self):
+        self._refused(lambda lock: lock['components']['opencode'].update(archive_sha256='A' * 64), 'sha256')
+        self._refused(lambda lock: lock['components']['opencode'].update(binary_sha256='ab' * 31), 'sha256')
+        self._refused(lambda lock: lock['components']['opencode'].update(archive_size=0), 'positive')
+        self._refused(lambda lock: lock['components']['engram'].update(binary_size=True), 'positive')
+
+    def test_refuses_non_github_or_mismatched_urls(self):
+        self._refused(lambda lock: lock['components']['opencode'].update(
+            url='http://github.com/example-owner/opencode/releases/download/v2.5.1/' + OC_ASSET), 'url')
+        self._refused(lambda lock: lock['components']['opencode'].update(
+            url='https://example.invalid/releases/download/v2.5.1/' + OC_ASSET), 'url')
+        self._refused(lambda lock: lock['components']['opencode'].update(
+            url='https://github.com/example-owner/opencode/releases/download/v2.5.1/other.tar.gz'), 'url')
+
+    def test_refuses_unsafe_member_and_missing_license(self):
+        self._refused(lambda lock: lock['components']['opencode'].update(member='../opencode'), 'member')
+        self._refused(lambda lock: lock['components']['opencode'].update(member='bin/opencode'), 'member')
+        self._refused(lambda lock: lock['components']['opencode'].update(license_file='licenses/missing.txt'),
+                      'license_file')
+        self._refused(lambda lock: lock['components']['opencode'].update(license_file='../secret'), 'license_file')
+
+    def test_refuses_unreadable_lock(self):
+        root, _ = make_root(self.base)
+        (root / 'runtime.lock.json').write_text('{not json', encoding='utf-8')
+        with self.assertRaises(mr.ManagedRuntimeError):
+            mr.load_lock(root)
+
+
+class _Exec(Exception):
+    """Raised by the mocked os.execve so a successful exec ends main() instead of replacing the test process."""
+
+
+def _no_download(url, limit):
+    raise AssertionError(f'unexpected network access: {url}')
+
+
+class InstallTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.base = Path(self._tmp.name)
+
+    def test_installs_only_the_pinned_member_from_archives_dir(self):
+        root, archives = make_root(self.base)
+        self.assertEqual(mr.install(root, archives, download=_no_download), ['opencode', 'engram'])
+        for name, data in (('opencode', OC_BIN), ('engram', EG_BIN)):
+            path = mr.binary(name, root, verify=True)
+            self.assertEqual(path.read_bytes(), data)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o700)
+            self.assertEqual((path.parent / 'LICENSE').read_text(encoding='utf-8'),
+                             (root / 'licenses' / f'{name}.txt').read_text(encoding='utf-8'))
+        for package in (root / 'runtime').iterdir():
+            self.assertEqual(sorted(p.name for p in package.iterdir()), ['LICENSE', package.name.split('-')[0]])
+
+    def test_second_install_skips_verified_packages(self):
+        root, archives = make_root(self.base)
+        mr.install(root, archives, download=_no_download)
+        self.assertEqual(mr.install(root, archives, download=_no_download), [])
+
+    def test_components_subset_installs_only_requested(self):
+        root, archives = make_root(self.base)
+        self.assertEqual(mr.install(root, archives, components=('engram',), download=_no_download), ['engram'])
+        with self.assertRaises(mr.ManagedRuntimeError):
+            mr.binary('opencode', root)
+
+    def test_rejects_unknown_component_names(self):
+        root, archives = make_root(self.base)
+        with self.assertRaises(mr.ManagedRuntimeError):
+            mr.install(root, archives, components=('opencode', 'nope'), download=_no_download)
+        with self.assertRaises(mr.ManagedRuntimeError):
+            mr.install(root, archives, components='engram', download=_no_download)
+
+    def test_refuses_archive_with_wrong_sha256(self):
+        same_length_other = bytes(len(_tgz([('opencode', OC_BIN)])))
+        root, archives = make_root(self.base, written={OC_ASSET: same_length_other})
+        with self.assertRaisesRegex(mr.ManagedRuntimeError, 'SHA256'):
+            mr.install(root, archives, components=('opencode',), download=_no_download)
+        self.assertFalse((root / 'runtime').exists() and any((root / 'runtime').iterdir()))
+
+    def test_refuses_symlink_member(self):
+        bad = _tgz(links=[('opencode', '/etc/passwd')])
+        root, archives = make_root(self.base, oc_archive=bad)
+        with self.assertRaisesRegex(mr.ManagedRuntimeError, 'regular file'):
+            mr.install(root, archives, components=('opencode',), download=_no_download)
+
+    def test_refuses_duplicate_member(self):
+        dup = _tgz([('opencode', OC_BIN), ('opencode', OC_BIN)])
+        root, archives = make_root(self.base, oc_archive=dup)
+        with self.assertRaisesRegex(mr.ManagedRuntimeError, 'duplicate'):
+            mr.install(root, archives, components=('opencode',), download=_no_download)
+
+    def test_refuses_missing_member(self):
+        root, archives = make_root(self.base, oc_archive=_tgz([('other', OC_BIN)]))
+        with self.assertRaisesRegex(mr.ManagedRuntimeError, 'no member'):
+            mr.install(root, archives, components=('opencode',), download=_no_download)
+
+    def test_refuses_member_with_wrong_binary_digest(self):
+        root, archives = make_root(self.base, oc_archive=_tgz([('opencode', b'z' * len(OC_BIN))]))
+        # Archive digests are rebuilt by make_root from the archive bytes, so only the binary check can fail.
+        with self.assertRaisesRegex(mr.ManagedRuntimeError, 'SHA256'):
+            mr.install(root, archives, components=('opencode',), download=_no_download)
+
+    def test_without_archives_dir_downloads_the_pinned_url(self):
+        root, archives = make_root(self.base)
+        calls = []
+
+        def fake_download(url, limit):
+            calls.append((url, limit))
+            return (archives / OC_ASSET).read_bytes()
+
+        self.assertEqual(mr.install(root, None, components=('opencode',), download=fake_download), ['opencode'])
+        self.assertEqual(calls, [(_lock(root)['components']['opencode']['url'],
+                                  _lock(root)['components']['opencode']['archive_size'])])
+
+
+class BinaryVerificationTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.base = Path(self._tmp.name)
+        self.root, self.archives = make_root(self.base)
+        mr.install(self.root, self.archives, download=_no_download)
+        self.path = mr.binary('opencode', self.root)
+
+    def test_missing_package_is_refused(self):
+        self.path.unlink()
+        with self.assertRaisesRegex(mr.ManagedRuntimeError, 'not installed'):
+            mr.binary('opencode', self.root)
+
+    def test_symlinked_binary_is_refused(self):
+        real = self.path.with_name('real')
+        self.path.rename(real)
+        self.path.symlink_to(real)
+        with self.assertRaisesRegex(mr.ManagedRuntimeError, 'regular non-symlink'):
+            mr.binary('opencode', self.root)
+
+    def test_wrong_size_is_refused(self):
+        self.path.write_bytes(OC_BIN + b'!')
+        with self.assertRaisesRegex(mr.ManagedRuntimeError, 'size'):
+            mr.binary('opencode', self.root)
+
+    def test_not_executable_is_refused(self):
+        self.path.chmod(0o600)
+        with self.assertRaisesRegex(mr.ManagedRuntimeError, 'executable'):
+            mr.binary('opencode', self.root)
+
+    def test_same_size_different_content_fails_only_verify(self):
+        self.path.write_bytes(b'Q' * len(OC_BIN))
+        self.path.chmod(0o700)
+        self.assertEqual(mr.binary('opencode', self.root), self.path)
+        with self.assertRaisesRegex(mr.ManagedRuntimeError, 'SHA256'):
+            mr.binary('opencode', self.root, verify=True)
+
+
+class ManagedEnvTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.base = Path(self._tmp.name)
+        self.root, _ = make_root(self.base)
+        self.state = self.base / 'state'
+        patcher = mock.patch.dict(os.environ, {mr.ENV_STATE: str(self.state)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_isolates_home_xdg_and_opencode_config_and_records_originals(self):
+        base = {'PATH': '/usr/bin', 'HOME': '/home/example', 'XDG_DATA_HOME': '/home/example/.local/share',
+                'OPENCODE_CONFIG_DIR': '/home/example/.config/opencode', 'OPENCODE': '1',
+                'OPENCODE_SERVER_PASSWORD': 'stale', 'OPENCODE_PASSWORD': 'stale'}
+        env = mr.managed_env(base, self.root, write_tool_env=True)
+        self.assertEqual(env['HOME'], str(self.state / 'home'))
+        self.assertEqual(env['XDG_CONFIG_HOME'], str(self.state / 'home' / '.config'))
+        self.assertEqual(env['XDG_DATA_HOME'], str(self.state / 'data'))
+        self.assertEqual(env['XDG_STATE_HOME'], str(self.state / 'state'))
+        self.assertEqual(env['XDG_CACHE_HOME'], str(self.state / 'cache'))
+        self.assertEqual(env['OPENCODE_CONFIG_DIR'], str(self.state / 'config'))
+        tool_env = (self.state / 'tool-env').read_text(encoding='utf-8')
+        self.assertIn("AUTOCONTROLLER_TOOL_ORIG_HOME='/home/example'", tool_env)
+        self.assertIn("AUTOCONTROLLER_TOOL_ORIG_XDG_DATA_HOME='/home/example/.local/share'", tool_env)
+        self.assertIn('AUTOCONTROLLER_TOOL_UNSET_XDG_CONFIG_HOME=1', tool_env)
+        self.assertEqual([k for k in env if k.startswith('AUTOCONTROLLER_')], ['AUTOCONTROLLER_RUNTIME_STATE'])
+        self.assertNotIn('OPENCODE', env)
+        self.assertNotIn('OPENCODE_SERVER_PASSWORD', env)
+        self.assertNotIn('OPENCODE_PASSWORD', env)
+        self.assertEqual(env['PATH'], '/usr/bin')
+
+    def test_server_env_is_an_allow_list_without_provider_or_cloud_credentials(self):
+        base = {'PATH': '/usr/bin', 'HOME': '/home/example', 'LANG': 'C.UTF-8', 'LC_ALL': 'C.UTF-8',
+                'TZ': 'UTC', 'TERM': 'xterm', 'SSL_CERT_FILE': '/etc/ssl/cert.pem',
+                'HTTPS_PROXY': 'http://127.0.0.1:9',
+                'OPENAI_API_KEY': 'sk-poison-openai', 'ANTHROPIC_API_KEY': 'ant-poison',
+                'OPENROUTER_API_KEY': 'or-poison', 'GITHUB_TOKEN': 'gh-poison', 'GH_TOKEN': 'gh-poison2',
+                'AWS_SECRET_ACCESS_KEY': 'aws-poison', 'AZURE_CLIENT_SECRET': 'az-poison',
+                'GOOGLE_APPLICATION_CREDENTIALS': '/home/example/gcp.json', 'VERTEX_PROJECT': 'vx',
+                'SOME_SERVICE_TOKEN': 'tok-poison', 'MY_PASSWORD': 'pw-poison'}
+        env = mr.managed_env(base, self.root)
+        values = set(env.values())
+        for secret in ('sk-poison-openai', 'ant-poison', 'or-poison', 'gh-poison', 'gh-poison2', 'aws-poison',
+                       'az-poison', '/home/example/gcp.json', 'vx', 'tok-poison', 'pw-poison'):
+            self.assertNotIn(secret, values, f'{secret} must not reach the server environment')
+        for name in ('OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'GITHUB_TOKEN', 'GH_TOKEN', 'AWS_SECRET_ACCESS_KEY'):
+            self.assertNotIn(name, env)
+        self.assertEqual(env['PATH'], '/usr/bin')
+        self.assertEqual(env['LC_ALL'], 'C.UTF-8')
+        self.assertEqual(env['TZ'], 'UTC')
+        self.assertEqual(env['SSL_CERT_FILE'], '/etc/ssl/cert.pem')
+        self.assertEqual(env['HTTPS_PROXY'], 'http://127.0.0.1:9')
+
+    def test_credential_names_are_absent_from_server_env_and_tool_env(self):
+        base = {'PATH': '/usr/bin', 'HOME': '/home/example', 'SSH_AUTH_SOCK': '/run/ssh.sock',
+                'OPENAI_API_KEY': 'sk-cred-openai', 'ANTHROPIC_API_KEY': 'sk-cred-anthropic',
+                'GH_TOKEN': 'gh-cred', 'GITHUB_TOKEN': 'gh-cred2', 'GH_ENTERPRISE_TOKEN': 'gh-cred3',
+                'AWS_SECRET_ACCESS_KEY': 'aws-cred', 'MY_SERVICE_PASSWORD': 'pw-cred',
+                'VERTEX_PROJECT': 'vx-cred', 'GOOGLE_APPLICATION_CREDENTIALS': '/home/example/gcp.json'}
+        env = mr.managed_env(base, self.root, write_tool_env=True)
+        text = (self.state / 'tool-env').read_text(encoding='utf-8')
+        for name, value in base.items():
+            if not mr.is_credential_env(name):
+                continue
+            self.assertNotIn(name, env)
+            self.assertNotIn(value, env.values())
+            self.assertNotIn(name, text)
+            self.assertNotIn(value, text)
+
+    def test_non_credential_dropped_variables_are_restored_from_tool_env(self):
+        base = {'PATH': '/usr/bin', 'HOME': '/home/example', 'SSH_AUTH_SOCK': '/run/ssh.sock',
+                'GIT_SSH_COMMAND': 'ssh -v', 'MISE_DATA_DIR': '/home/example/.local/mise', 'EDITOR': "vi 'x'",
+                'XDG_RUNTIME_DIR': '/run/user/1000', 'DBUS_SESSION_BUS_ADDRESS': 'unix:path=/run/bus'}
+        env = mr.managed_env(base, self.root, write_tool_env=True)
+        for name in ('SSH_AUTH_SOCK', 'GIT_SSH_COMMAND', 'MISE_DATA_DIR', 'EDITOR', 'XDG_RUNTIME_DIR',
+                     'DBUS_SESSION_BUS_ADDRESS'):
+            self.assertNotIn(name, env)
+        text = (self.state / 'tool-env').read_text(encoding='utf-8')
+        self.assertIn("AUTOCONTROLLER_TOOL_ORIG_SSH_AUTH_SOCK='/run/ssh.sock'", text)
+        self.assertIn("AUTOCONTROLLER_TOOL_ORIG_GIT_SSH_COMMAND='ssh -v'", text)
+        self.assertIn("AUTOCONTROLLER_TOOL_ORIG_EDITOR='vi '\\''x'\\'''", text)
+        tool_env = self.state / 'tool-env'
+        self.assertEqual(tool_env.stat().st_mode & 0o777, 0o600)
+
+    def test_only_runtime_serve_writes_tool_env(self):
+        mr.managed_env({'PATH': '/usr/bin', 'SSH_AUTH_SOCK': '/run/ssh.sock'}, self.root)
+        self.assertFalse((self.state / 'tool-env').exists(), 'default managed_env must not write tool-env')
+
+    def test_skips_a_caller_value_with_a_newline_or_nul_and_still_starts(self):
+        env = mr.managed_env({'PATH': '/usr/bin', 'SSH_AUTH_SOCK': 'line1\nline2', 'EDITOR': 'vi\0x',
+                              'GIT_SSH_COMMAND': 'ssh -v'}, self.root, write_tool_env=True)
+        self.assertEqual(env['PATH'], '/usr/bin')
+        text = (self.state / 'tool-env').read_text(encoding='utf-8')
+        self.assertNotIn('SSH_AUTH_SOCK', text)
+        self.assertNotIn('EDITOR', text)
+        self.assertIn("AUTOCONTROLLER_TOOL_ORIG_GIT_SSH_COMMAND='ssh -v'", text)
+
+    def test_managed_env_always_sets_the_state_var_to_the_resolved_base(self):
+        env = mr.managed_env({'PATH': '/usr/bin'}, self.root)
+        self.assertEqual(env['AUTOCONTROLLER_RUNTIME_STATE'], str(self.state))
+        self.assertEqual(env['AUTOCONTROLLER_RUNTIME_STATE'], str(mr.state_dir(self.root)))
+
+    def test_bad_names_and_bash_functions_are_never_written_to_tool_env(self):
+        base = {'PATH': '/usr/bin', 'my-var': 'dash', 'x$(touch /tmp/pwned)': 'inject',
+                'BASH_FUNC_foo%%': '() { echo pwned; }', 'GOOD_NAME': 'kept', '1LEADING': 'digit'}
+        mr.managed_env(base, self.root, write_tool_env=True)
+        text = (self.state / 'tool-env').read_text(encoding='utf-8')
+        self.assertIn("AUTOCONTROLLER_TOOL_ORIG_GOOD_NAME='kept'", text)
+        for bad in ('my-var', 'x$(touch', 'BASH_FUNC_', '1LEADING'):
+            self.assertNotIn(bad, text)
+        for line in text.splitlines():
+            if line.startswith('AUTOCONTROLLER_TOOL_'):
+                self.assertRegex(line, r"^AUTOCONTROLLER_TOOL_(ORIG|UNSET)_[A-Za-z_][A-Za-z0-9_]*=")
+
+    def test_bash_readonly_caller_names_do_not_break_tool_commands(self):
+        # bash refuses to export these (`export SHELLOPTS=x` is "readonly variable"), so replaying them
+        # from tool-env under `set -e` would exit 1 for every tool command.
+        base = {'PATH': '/usr/bin', 'SSH_AUTH_SOCK': '/run/ssh.sock', 'SHELLOPTS': 'braceexpand:hashall',
+                'BASHOPTS': 'cmdhist', 'BASH_VERSINFO': 'x', 'EUID': '1000', 'PPID': '1', 'UID': '1000'}
+        env = mr.managed_env(base, self.root, write_tool_env=True)
+        result = subprocess.run([str(SHELL), '-c', 'env'], env=env, capture_output=True, text=True,
+                                timeout=30, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        seen = dict(line.split('=', 1) for line in result.stdout.splitlines() if '=' in line)
+        self.assertEqual(seen['SSH_AUTH_SOCK'], '/run/ssh.sock')
+        text = (self.state / 'tool-env').read_text(encoding='utf-8')
+        for name in ('SHELLOPTS', 'BASHOPTS', 'BASH_VERSINFO', 'EUID', 'PPID', 'UID'):
+            self.assertNotIn(f'AUTOCONTROLLER_TOOL_ORIG_{name}=', text)
+
+    def test_a_bash_function_export_does_not_stop_runtime_serve_from_starting(self):
+        env = mr.managed_env({'PATH': '/usr/bin', 'BASH_FUNC_ls%%': '() { echo x; }'}, self.root,
+                             write_tool_env=True)
+        self.assertEqual(env['PATH'], '/usr/bin')
+
+    def test_names_for_bash_sourcing_must_be_plain_identifiers(self):
+        self.assertIsNotNone(mr.TOOL_ENV_NAME_RE.fullmatch('SSH_AUTH_SOCK'))
+        for bad in ('my-var', 'x$(touch', 'a b', ''):
+            self.assertIsNone(mr.TOOL_ENV_NAME_RE.fullmatch(bad), bad)
+
+    def test_sets_the_fixed_isolation_flags_and_inline_config(self):
+        env = mr.managed_env({}, self.root)
+        self.assertEqual(env['OPENCODE_DISABLE_AUTOUPDATE'], '1')
+        self.assertEqual(env['OPENCODE_DISABLE_CLAUDE_CODE'], '1')
+        self.assertEqual(env['OPENCODE_DISABLE_MODELS_FETCH'], '1')
+        config = json.loads(env['OPENCODE_CONFIG_CONTENT'])
+        self.assertEqual(config, {'update': 'disable', 'share': 'disabled',
+                                  'shell': str(self.root / 'managed-runtime-shell')})
+
+    def test_creates_default_config_and_private_secret(self):
+        mr.managed_env({}, self.root)
+        config = self.state / 'config' / 'opencode.json'
+        self.assertEqual(json.loads(config.read_text(encoding='utf-8')), {'$schema': 'https://opencode.ai/config.json'})
+        self.assertEqual(config.stat().st_mode & 0o777, 0o600)
+        secret = self.state / 'secret'
+        self.assertEqual(secret.stat().st_mode & 0o777, 0o600)
+        self.assertGreaterEqual(len(secret.read_text(encoding='utf-8').strip()), 32)
+
+    def test_refuses_plugins_and_non_disabled_update_in_managed_config(self):
+        config = self.state / 'config'
+        config.mkdir(parents=True, mode=0o700)
+        for body in ('{"plugins": ["left-pad"]}', '{"plugin": ["x"]}', '{"update": "auto"}',
+                     '// note\n{"plugin": ["x"]}', '{"update": "disable", "plugins": ["x"]}'):
+            with self.subTest(body=body):
+                (config / 'opencode.json').write_text(body, encoding='utf-8')
+                with self.assertRaises(mr.ManagedRuntimeError):
+                    mr.managed_env({}, self.root)
+
+    def test_accepts_jsonc_comments_and_plugin_word_in_strings(self):
+        config = self.state / 'config'
+        config.mkdir(parents=True, mode=0o700)
+        (config / 'opencode.json').write_text(
+            '{\n  // operator note\n  "update": "disable", /* ok */\n  "instructions": ["plugin: not a key"]\n}\n',
+            encoding='utf-8')
+        mr.managed_env({}, self.root)
+
+    def test_secret_survives_repeated_state_setup(self):
+        first = mr.state_dir(self.root) / 'secret'
+        value = first.read_text(encoding='utf-8')
+        mr.state_dir(self.root)
+        self.assertEqual(first.read_text(encoding='utf-8'), value)
+
+    def test_state_dirs_are_private(self):
+        base = mr.state_dir(self.root)
+        for sub in ('home', 'config', 'data', 'state', 'cache'):
+            self.assertEqual((base / sub).stat().st_mode & 0o777, 0o700)
+
+
+class ClientInjectionTests(unittest.TestCase):
+    URL = 'http://127.0.0.1:41234'
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.base = Path(self._tmp.name)
+        self.root, self.archives = make_root(self.base)
+        mr.install(self.root, self.archives, download=_no_download)
+        self.state = self.base / 'state'
+        patcher = mock.patch.dict(os.environ, {mr.ENV_STATE: str(self.state)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.opencode = str(mr.binary('opencode', self.root))
+        mr.state_dir(self.root)
+
+    def _server(self, pid=None):
+        (self.state / 'server.json').write_text(json.dumps({
+            'url': self.URL, 'pid': os.getpid() if pid is None else pid, 'version': '2.5.1',
+            'binary_sha256': _lock(self.root)['components']['opencode']['binary_sha256']}), encoding='utf-8')
+
+    def _run(self, argv):
+        """Run main with execve mocked: (exit code, execve call) where a successful exec gives (None, call)."""
+        with mock.patch.object(mr.os, 'execve', side_effect=_Exec) as execve:
+            try:
+                return mr.main(argv, root=self.root), None
+            except _Exec:
+                return None, execve.call_args
+
+    def test_api_gets_explicit_server_url_and_password_never_spawns(self):
+        self._server()
+        code, call = self._run(['api', 'GET', '/api/info'])
+        self.assertIsNone(code)
+        argv, env = call.args[1], call.args[2]
+        self.assertEqual(argv, [self.opencode, '--server', self.URL, 'api', 'GET', '/api/info'])
+        self.assertEqual(env['OPENCODE_PASSWORD'], (self.state / 'secret').read_text(encoding='utf-8').strip())
+        self.assertNotIn('OPENCODE_SERVER_PASSWORD', env)
+        self.assertEqual(env['OPENCODE_CONFIG_DIR'], str(self.state / 'config'))
+
+    def test_run_uses_the_run_subcommand_with_server_after_it(self):
+        self._server()
+        _, call = self._run(['run', '--format', 'json', '--title', 'T', 'prompt'])
+        self.assertEqual(call.args[1], [self.opencode, 'run', '--server', self.URL,
+                                        '--format', 'json', '--title', 'T', 'prompt'])
+
+    def test_missing_server_record_exits_69_without_exec(self):
+        code, call = self._run(['api', 'GET', '/api/info'])
+        self.assertEqual(code, mr.EXIT_UNAVAILABLE)
+        self.assertIsNone(call)
+
+    def test_stale_server_record_exits_69_without_exec(self):
+        self._server(pid=2 ** 22 + 12345)
+        code, call = self._run(['run', 'prompt'])
+        self.assertEqual(code, mr.EXIT_UNAVAILABLE)
+        self.assertIsNone(call)
+
+    def test_refuses_operator_supplied_server_flag(self):
+        self._server()
+        with mock.patch.object(mr.os, 'execve') as execve:
+            code = mr.main(['api', '--server', 'http://127.0.0.1:1', 'GET', '/x'], root=self.root)
+        self.assertEqual(code, 1)
+        execve.assert_not_called()
+
+    def test_client_passthroughs_leave_tool_env_byte_identical(self):
+        self._server()
+        serve_env = mr.managed_env({'PATH': '/usr/bin', 'SSH_AUTH_SOCK': '/run/serve.sock'}, self.root,
+                                   write_tool_env=True)
+        before = (self.state / 'tool-env').read_bytes()
+        with mock.patch.dict(os.environ, {'SSH_AUTH_SOCK': '/run/client.sock', 'EDITOR': 'nano'}):
+            self._run(['api', 'GET', '/api/info'])
+            self._run(['run', 'prompt'])
+        self.assertEqual((self.state / 'tool-env').read_bytes(), before)
+        self.assertIn("AUTOCONTROLLER_TOOL_ORIG_SSH_AUTH_SOCK='/run/serve.sock'", before.decode('utf-8'))
+        self.assertIsNotNone(serve_env)
+
+    def test_standalone_run_needs_no_server_and_gets_no_server_flag(self):
+        code, call = self._run(['run', '--standalone', 'prompt'])
+        argv, env = call.args[1], call.args[2]
+        self.assertEqual(argv, [self.opencode, 'run', '--standalone', 'prompt'])
+        self.assertNotIn('OPENCODE_PASSWORD', env)
+        self.assertIsNone(code)
+
+    def test_standalone_run_sets_an_empty_state_var_so_tool_env_is_not_sourced(self):
+        _, call = self._run(['run', '--standalone', 'prompt'])
+        self.assertEqual(call.args[2]['AUTOCONTROLLER_RUNTIME_STATE'], '')
+        self.assertEqual(call.args[2]['HOME'], str(self.state / 'home'))
+
+    def test_client_run_keeps_the_resolved_state_var(self):
+        self._server()
+        _, call = self._run(['run', 'prompt'])
+        self.assertEqual(call.args[2]['AUTOCONTROLLER_RUNTIME_STATE'], str(self.state))
+
+    def test_other_commands_exec_with_managed_env_only(self):
+        _, call = self._run(['debug', 'paths'])
+        self.assertEqual(call.args[1], [self.opencode, 'debug', 'paths'])
+        self.assertEqual(call.args[2]['OPENCODE_DISABLE_AUTOUPDATE'], '1')
+
+    def _project(self, files):
+        """A git-like project in a temp dir with the given relative files; returns its path."""
+        project = self.base / 'project'
+        (project / '.git').mkdir(parents=True, exist_ok=True)
+        for rel, text in files.items():
+            path = project / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding='utf-8')
+        return project
+
+    def _run_in(self, cwd, argv):
+        """Run main with the process cwd set to cwd; the caller's cwd is restored even if cwd is later removed."""
+        previous = str(ROOT)
+        os.chdir(cwd)
+        try:
+            return self._run(argv)
+        finally:
+            os.chdir(previous)
+
+    def test_run_refuses_project_plugins_before_exec_for_each_shape(self):
+        self._server()
+        shapes = {
+            'opencode.json plugin': {'opencode.json': '{"plugin": ["poison-npm@1.0.0"]}'},
+            'opencode.jsonc plugins': {'opencode.jsonc': '// x\n{"plugins": ["p"]}'},
+            '.opencode/opencode.json plugin': {'.opencode/opencode.json': '{"plugin": ["p"]}'},
+            '.opencode/plugin file': {'.opencode/plugin/x.js': 'export default {}'},
+            '.opencode/plugins file': {'.opencode/plugins/y.js': 'export default {}'},
+        }
+        for label, files in shapes.items():
+            with self.subTest(shape=label):
+                project = self._project(files)
+                code, call = self._run_in(project, ['run', '--format', 'json', 'prompt'])
+                self.assertEqual(code, 1)
+                self.assertIsNone(call, 'no exec when project plugins would load')
+                shutil.rmtree(project)
+
+    def test_run_refuses_standalone_too(self):
+        project = self._project({'.opencode/plugin/x.js': 'export default {}'})
+        code, call = self._run_in(project, ['run', '--standalone', 'prompt'])
+        self.assertEqual(code, 1)
+        self.assertIsNone(call)
+
+    def test_run_refusal_checks_the_git_root_when_started_from_a_subdirectory(self):
+        self._server()
+        project = self._project({'.opencode/plugin/x.js': 'export default {}'})
+        sub = project / 'src'
+        sub.mkdir()
+        code, call = self._run_in(sub, ['run', 'prompt'])
+        self.assertEqual(code, 1)
+        self.assertIsNone(call)
+
+    def test_run_refuses_a_plugin_in_an_intermediate_directory_above_cwd(self):
+        self._server()
+        project = self._project({})
+        (project / '.opencode' / 'plugin').mkdir(parents=True)
+        (project / '.opencode' / 'plugin' / 'x.js').write_text('export default {}', encoding='utf-8')
+        sub = project / 'packages' / 'app'
+        sub.mkdir(parents=True)
+        code, call = self._run_in(sub, ['run', 'prompt'])
+        self.assertEqual(code, 1)
+        self.assertIsNone(call)
+
+    def test_run_refuses_an_outer_root_plugin_when_cwd_is_in_a_nested_repository(self):
+        self._server()
+        outer = self._project({'.opencode/plugin/x.js': 'export default {}'})
+        nested = outer / 'vendor' / 'inner'
+        (nested / '.git').mkdir(parents=True)
+        code, call = self._run_in(nested, ['run', 'prompt'])
+        self.assertEqual(code, 1)
+        self.assertIsNone(call)
+
+    def test_run_refuses_a_plugin_at_an_hg_root(self):
+        self._server()
+        project = self.base / 'hg-project'
+        (project / '.hg').mkdir(parents=True)
+        (project / '.opencode' / 'plugin').mkdir(parents=True)
+        (project / '.opencode' / 'plugin' / 'x.js').write_text('export default {}', encoding='utf-8')
+        code, call = self._run_in(project, ['run', 'prompt'])
+        self.assertEqual(code, 1)
+        self.assertIsNone(call)
+
+    def test_run_allows_projects_without_plugin_declarations(self):
+        self._server()
+        project = self._project({'AGENTS.md': 'rules\n', 'opencode.json': '{"instructions": ["AGENTS.md"]}'})
+        code, call = self._run_in(project, ['run', 'prompt'])
+        self.assertIsNone(code)
+        self.assertIsNotNone(call)
+
+    def test_refused_passthrough_commands_exit_2_without_exec(self):
+        self._server()
+        for head in ('serve', 'web', 'service', 'upgrade', 'uninstall'):
+            with self.subTest(command=head):
+                code, call = self._run([head])
+                self.assertEqual(code, 2)
+                self.assertIsNone(call)
+
+
+class ManagedShellTests(unittest.TestCase):
+    def test_restores_user_home_and_xdg_and_drops_managed_markers_and_passwords(self):
+        state = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, state, True)
+        (state / 'tool-env').write_text(
+            "AUTOCONTROLLER_TOOL_ORIG_HOME='/home/example'\n"
+            "AUTOCONTROLLER_TOOL_ORIG_XDG_DATA_HOME='/home/example/.local/share'\n"
+            "AUTOCONTROLLER_TOOL_UNSET_XDG_CONFIG_HOME=1\n", encoding='utf-8')
+        env = {
+            'PATH': os.environ.get('PATH', '/usr/bin:/bin'),
+            'AUTOCONTROLLER_RUNTIME_STATE': str(state),
+            'HOME': '/tmp/state/rt-home',
+            'XDG_CONFIG_HOME': '/tmp/state/rt-home/.config',
+            'XDG_DATA_HOME': '/tmp/state/data',
+            'OPENCODE_CONFIG_DIR': '/tmp/state/config',
+            'OPENCODE_CONFIG_CONTENT': '{}',
+            'OPENCODE_SERVER_PASSWORD': 'server-secret',
+            'OPENCODE_PASSWORD': 'client-secret',
+        }
+        result = subprocess.run([str(SHELL), '-c', 'env'], env=env, capture_output=True, text=True,
+                                timeout=30, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        seen = dict(line.split('=', 1) for line in result.stdout.splitlines() if '=' in line)
+        self.assertEqual(seen['HOME'], '/home/example')
+        self.assertEqual(seen['XDG_DATA_HOME'], '/home/example/.local/share')
+        self.assertNotIn('XDG_CONFIG_HOME', seen)
+        for name in ('OPENCODE_SERVER_PASSWORD', 'OPENCODE_PASSWORD', 'OPENCODE_CONFIG_DIR', 'OPENCODE_CONFIG_CONTENT'):
+            self.assertNotIn(name, seen)
+        self.assertFalse([k for k in seen if k.startswith('AUTOCONTROLLER_ORIG_') or
+                          k.startswith('AUTOCONTROLLER_UNSET_')])
+        self.assertNotIn('server-secret', result.stdout)
+        self.assertNotIn('client-secret', result.stdout)
+
+
+class ShellGuardTests(unittest.TestCase):
+    """managed-runtime-shell: restore rules and fail-closed guards, run as `bash managed-runtime-shell -c env`."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.base = Path(self._tmp.name)
+        self.state = self.base / 'state'
+        self.state.mkdir(mode=0o700)
+
+    def _tool_env(self, text):
+        path = self.state / 'tool-env'
+        path.write_text(text, encoding='utf-8')
+        path.chmod(0o600)
+        return path
+
+    def _shell(self, state=None, extra=None):
+        env = {'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'HOME': '/tmp/state/rt-home',
+               'XDG_CONFIG_HOME': '/tmp/state/rt-home/.config', 'XDG_DATA_HOME': '/tmp/state/data',
+               'OPENCODE_SERVER_PASSWORD': 'server-secret', 'OPENCODE_PASSWORD': 'client-secret'}
+        if state is not None:
+            env['AUTOCONTROLLER_RUNTIME_STATE'] = str(state)
+        env.update(extra or {})
+        return subprocess.run([str(SHELL), '-c', 'env'], env=env, capture_output=True, text=True,
+                              timeout=30, check=False)
+
+    @staticmethod
+    def _seen(result):
+        return dict(line.split('=', 1) for line in result.stdout.splitlines() if '=' in line)
+
+    def test_restores_a_non_credential_variable_and_home_and_xdg_from_tool_env(self):
+        self._tool_env("AUTOCONTROLLER_TOOL_ORIG_HOME='/home/example'\n"
+                       "AUTOCONTROLLER_TOOL_ORIG_XDG_DATA_HOME='/home/example/.local/share'\n"
+                       "AUTOCONTROLLER_TOOL_ORIG_SSH_AUTH_SOCK='/run/user/1000/ssh.sock'\n"
+                       "AUTOCONTROLLER_TOOL_UNSET_XDG_CONFIG_HOME=1\n")
+        result = self._shell(self.state)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        seen = self._seen(result)
+        self.assertEqual(seen['HOME'], '/home/example')
+        self.assertEqual(seen['XDG_DATA_HOME'], '/home/example/.local/share')
+        self.assertEqual(seen['SSH_AUTH_SOCK'], '/run/user/1000/ssh.sock')
+        self.assertNotIn('XDG_CONFIG_HOME', seen)
+
+    def test_a_credential_name_in_tool_env_is_not_exported(self):
+        self._tool_env("AUTOCONTROLLER_TOOL_ORIG_OPENAI_API_KEY='sk-must-not-restore'\n"
+                       "AUTOCONTROLLER_TOOL_ORIG_GH_TOKEN='gh-must-not-restore'\n"
+                       "AUTOCONTROLLER_TOOL_ORIG_SSH_AUTH_SOCK='/run/ssh.sock'\n")
+        result = self._shell(self.state)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        seen = self._seen(result)
+        self.assertNotIn('OPENAI_API_KEY', seen)
+        self.assertNotIn('GH_TOKEN', seen)
+        self.assertNotIn('sk-must-not-restore', result.stdout)
+        self.assertNotIn('gh-must-not-restore', result.stdout)
+        self.assertEqual(seen['SSH_AUTH_SOCK'], '/run/ssh.sock')
+
+    def test_a_symlinked_tool_env_exits_70_and_runs_no_command(self):
+        target = self.base / 'elsewhere'
+        target.write_text("AUTOCONTROLLER_TOOL_ORIG_HOME='/home/example'\n", encoding='utf-8')
+        os.symlink(target, self.state / 'tool-env')
+        result = self._shell(self.state)
+        self.assertEqual(result.returncode, 70, result.stdout)
+        self.assertIn('not a regular file', result.stderr)
+        self.assertNotIn('HOME=/home/example', result.stdout)
+
+    def test_a_dangling_symlinked_tool_env_also_exits_70(self):
+        os.symlink(self.base / 'missing', self.state / 'tool-env')
+        result = self._shell(self.state)
+        self.assertEqual(result.returncode, 70, result.stdout)
+
+    def test_a_symlinked_state_dir_resolving_to_a_real_state_dir_is_accepted(self):
+        real = self.base / 'real-state'
+        real.mkdir(mode=0o700)
+        (real / 'tool-env').write_text("AUTOCONTROLLER_TOOL_ORIG_HOME='/home/example'\n", encoding='utf-8')
+        link = self.base / 'linked-state'
+        os.symlink(real, link)
+        result = self._shell(link)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self._seen(result)['HOME'], '/home/example')
+
+    def test_a_relative_state_path_exits_70(self):
+        result = self._shell('relative/state')
+        self.assertEqual(result.returncode, 70, result.stdout)
+        self.assertIn('must be absolute', result.stderr)
+
+    def test_xdg_runtime_dir_is_restored_while_only_the_five_managed_xdg_names_are_excluded(self):
+        self._tool_env("AUTOCONTROLLER_TOOL_ORIG_XDG_RUNTIME_DIR='/run/user/1000'\n"
+                       "AUTOCONTROLLER_TOOL_ORIG_XDG_DATA_HOME='/home/example/.local/share'\n")
+        result = self._shell(self.state)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        seen = self._seen(result)
+        self.assertEqual(seen['XDG_RUNTIME_DIR'], '/run/user/1000')
+        self.assertEqual(seen['XDG_DATA_HOME'], '/home/example/.local/share')
+
+    def test_an_empty_state_var_skips_tool_env_entirely(self):
+        self._tool_env("AUTOCONTROLLER_TOOL_ORIG_SSH_AUTH_SOCK='/run/ssh.sock'\n")
+        result = self._shell('')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn('SSH_AUTH_SOCK', self._seen(result))
+        self.assertEqual(self._seen(result)['HOME'], '/tmp/state/rt-home')
+
+    def test_no_state_path_runs_without_tool_env_and_keeps_the_real_home(self):
+        result = self._shell(None)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self._seen(result)['HOME'], '/tmp/state/rt-home')
+
+    def test_operator_passwords_are_absent_from_the_tool_command(self):
+        self._tool_env("AUTOCONTROLLER_TOOL_ORIG_SSH_AUTH_SOCK='/run/ssh.sock'\n")
+        result = self._shell(self.state)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        seen = self._seen(result)
+        self.assertNotIn('OPENCODE_SERVER_PASSWORD', seen)
+        self.assertNotIn('OPENCODE_PASSWORD', seen)
+        self.assertNotIn('server-secret', result.stdout)
+        self.assertNotIn('client-secret', result.stdout)
+
+
+class UnitFileTests(unittest.TestCase):
+    def setUp(self):
+        self.text = (ROOT / 'autocontroller-runtime.service').read_text(encoding='utf-8')
+
+    def test_exec_start_runs_the_launcher_serve_command(self):
+        self.assertIn('ExecStart=%h/scripts/autocontroller/managed_runtime.py runtime serve\n', self.text)
+        self.assertIn('WorkingDirectory=%h/scripts/autocontroller\n', self.text)
+
+    def test_hardening_and_restart_policy(self):
+        for line in ('Type=simple', 'Restart=on-failure', 'RestartSec=10', 'TimeoutStopSec=30', 'KillMode=mixed',
+                     'UMask=0077', 'NoNewPrivileges=true', 'WantedBy=default.target'):
+            with self.subTest(line=line):
+                self.assertIn(f'\n{line}\n', self.text)
+
+    def test_does_not_depend_on_the_v2_service(self):
+        self.assertNotIn('opencode-v2', self.text)
+        self.assertNotIn('After=', self.text)
+        self.assertNotIn('Requires=', self.text)
+        self.assertNotIn('Wants=', self.text)
+
+
+if __name__ == '__main__':
+    unittest.main()

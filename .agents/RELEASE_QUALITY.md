@@ -69,11 +69,12 @@ This file is the release contract. The implemented flow is described in
     `debian:12`, `debian:13`, `ubuntu:24.04` and `ubuntu:26.04` containers, all
     digest-pinned. The four builds must be byte-identical.
   - `publish` rebuilds on the runner, must match the artifact digest, creates a
-    draft with the annotated-tag notes and both assets, checks each asset's
-    GitHub digest against the local SHA256 values and only then publishes by
-    release ID. It refuses to replace an existing published release. Once the tag
-    is pushed the workflow enforces technical checks only: an Issue opened or
-    admitted after the tag does not abort it.
+    draft with the annotated-tag notes and the source archive, `SHA256SUMS`
+    and the lock-pinned runtime archives, checks each asset's GitHub digest
+    against the local SHA256 values and only then publishes by release ID. It
+    refuses to replace an existing published release. Once the tag is pushed the
+    workflow enforces technical checks only: an Issue opened or admitted after
+    the tag does not abort it.
   - The publish logic lives in `release_artifacts.py publish`. The workflow calls
     it with `--notes-file` (from the tag message). A lightweight tag, or a message
     with no meaningful content, fails the publish job before any GitHub call:

@@ -43,10 +43,21 @@ fi
 python3 -c 'import sys; assert sys.version_info >= (3,11), "Python 3.11+ is required"'
 mkdir -p "$TARGET" "$TARGET/state" "$UNIT_DIR" "$HOME/.local/bin"
 chmod 700 "$TARGET" "$TARGET/state"
-for file in autonomy-controller.py opencode-project-safe.py opencode_probe.py ai_quota.py release_policy.py release_artifacts.py memory.py bootstrap_policy.py github_api.py onboarding.py lifecycle.py storage.py install.sh; do
+# Pinned OpenCode and Engram packages under $TARGET/runtime, installed BEFORE any program file is copied:
+# a failed download leaves the running install unchanged (the old program files and their packages stay).
+# Offline archives are used only when supplied explicitly or when every locked asset is present next to the
+# checkout; otherwise the pinned URLs are downloaded and verified against runtime.lock.json.
+if [[ -n "${AUTOCONTROLLER_RUNTIME_ARCHIVES:-}" ]]; then
+ python3 "$SOURCE/managed_runtime.py" runtime install --archives "$AUTOCONTROLLER_RUNTIME_ARCHIVES" --target "$TARGET"
+elif python3 -c 'import json,os,sys; lock=json.load(open(sys.argv[1], encoding="utf-8")); sys.exit(0 if all(os.path.isfile(os.path.join(sys.argv[2], c["asset"])) for c in lock["components"].values()) else 1)' "$SOURCE/runtime.lock.json" "$SOURCE/.."; then
+ python3 "$SOURCE/managed_runtime.py" runtime install --archives "$SOURCE/.." --target "$TARGET"
+else
+ python3 "$SOURCE/managed_runtime.py" runtime install --target "$TARGET"
+fi
+for file in autonomy-controller.py opencode-project-safe.py opencode_probe.py ai_quota.py release_policy.py release_artifacts.py memory.py bootstrap_policy.py github_api.py onboarding.py lifecycle.py storage.py install.sh managed_runtime.py managed-runtime-shell; do
  [[ "$SOURCE/$file" == "$TARGET/$file" ]] || install -m 700 "$SOURCE/$file" "$TARGET/$file"
 done
-for file in README.md config.example.json autocontroller.service; do
+for file in README.md config.example.json autocontroller.service autocontroller-runtime.service runtime.lock.json LICENSE THIRD_PARTY.md; do
  [[ "$SOURCE/$file" == "$TARGET/$file" ]] || install -m 600 "$SOURCE/$file" "$TARGET/$file"
 done
 # Release archives carry VERSION and MANIFEST.sha256; source checkouts do not. A source
@@ -58,7 +69,7 @@ for file in VERSION MANIFEST.sha256 PROGRAM.json; do
   rm -f "$TARGET/$file"
  fi
 done
-for dir in skills standards tests; do
+for dir in skills standards tests licenses; do
  mkdir -p "$TARGET/$dir"
  if [[ "$SOURCE" != "$TARGET" ]]; then cp -R "$SOURCE/$dir/." "$TARGET/$dir/"; fi
 done
@@ -68,6 +79,8 @@ else
  echo 'Existing controller configuration and state preserved.'
 fi
 ln -sfn "$TARGET/autocontroller.service" "$UNIT_DIR/autocontroller.service"
+# Linked only: production activation of the managed runtime is deferred to issue #118 (native agents).
+ln -sfn "$TARGET/autocontroller-runtime.service" "$UNIT_DIR/autocontroller-runtime.service"
 ln -sfn "$TARGET/onboarding.py" "$HOME/.local/bin/autocontroller"
 systemctl --user daemon-reload
 if [[ "$MODE" == --install-only ]]; then

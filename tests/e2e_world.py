@@ -81,11 +81,10 @@ def guard_external_access():
     """Hard stop for the two ways a test could reach a production service by accident.
 
     - AF_UNIX connect to any /run/user/ path (the production memory socket lives there).
-    - Engram download (memory.Runtime.download), which is a network fetch.
+    - Any network fetch (urllib.request.urlopen); memory.py has no network path at all.
     Both are patched for the whole test; the caller registers `stop` as a cleanup.
     """
     import socket as _socket
-    import memory as learning
     real_connect = _socket.socket.connect
 
     def guarded_connect(self, address):
@@ -93,11 +92,12 @@ def guard_external_access():
             raise _ForbiddenConnect(f'E2E: refused connect to production socket {address!r}')
         return real_connect(self, address)
 
-    def refused_download(*_args, **_kwargs):
-        raise _ForbiddenConnect('E2E: Engram download is never run in the offline suite')
+    def refused_urlopen(*_args, **_kwargs):
+        raise _ForbiddenConnect('E2E: no network fetch is ever run in the offline suite')
 
+    import urllib.request as _request
     patchers = [patch.object(_socket.socket, 'connect', new=guarded_connect),
-                patch.object(learning.Runtime, 'download', new=staticmethod(refused_download))]
+                patch.object(_request, 'urlopen', new=refused_urlopen)]
     for patcher in patchers:
         patcher.start()
 
@@ -387,10 +387,9 @@ class World:
     def restart_engram_via_startup(self):
         """Restart the stand-in through the REAL Runtime.startup() on the same data directory.
 
-        The first install leaves what stage() and a completed startup leave behind: the
-        active pointer and the checked-boot marker for this boot. startup() then takes its
-        normal path: validate the store, clear the failure marker, start Engram. The upgrade
-        lookup (Runtime.latest) is patched to raise, so no network can be reached.
+        The active generation is the stand-in itself. Its identity is pinned to the stand-in's
+        own version and SHA256, and the pinned bundle is reported unavailable, so startup()
+        takes the fail-soft path (staged pinned binary) without any bundle or network access.
         """
         import memory as learning
         self.stop_engram()
@@ -404,9 +403,10 @@ class World:
             if runtime.sock != sock_dir / 'engram.sock':  # never the production /run/user socket
                 raise AssertionError('Runtime resolved a non-isolated Engram socket path')
             folder = runtime.root / 'gen-0123456789abcdef'
+            standin_sha = learning.sha256_file(folder / 'engram')
             learning.atomic(runtime.active, {'generation': folder.name, 'version': 'v1.0.0'})
-            runtime.boot.write_text(Path('/proc/sys/kernel/random/boot_id').read_text().strip())
-            with patch.object(learning.Runtime, 'latest', side_effect=learning.MemoryError('offline: no network')):
+            with patch.object(learning, 'pinned_identity', return_value=('v1.0.0', standin_sha)), \
+                    patch.object(learning, 'pinned_binary', side_effect=learning.BundleUnavailable('offline: no bundle')):
                 runtime.startup()
         except BaseException:
             if runtime is not None:  # Runtime() itself may have raised before it existed

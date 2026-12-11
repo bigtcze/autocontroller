@@ -1,0 +1,825 @@
+#!/usr/bin/env python3
+"""Managed OpenCode/Engram runtime launcher (issue #117).
+
+Runs the pinned OpenCode and Engram packages from ``runtime/`` under the checkout or
+install root, isolated from personal OpenCode installs: a dedicated HOME/XDG tree under
+the runtime state directory, an inline config with no floating plugins and no auto-update,
+and a per-runtime server password. Stdlib only.
+
+Commands: ``runtime serve|install|fetch|verify|status`` (launcher-owned), ``api`` and
+``run`` (client passthrough to the running server), anything else exec's the pinned
+OpenCode binary with the managed environment.
+"""
+import argparse
+import base64
+import hashlib
+import json
+import os
+import re
+import secrets
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+LOCK_NAME = 'runtime.lock.json'
+COMPONENTS = ('opencode', 'engram')
+PLATFORM = 'linux-amd64'
+SCHEMA = 1
+HEX64 = re.compile(r'[0-9a-f]{64}')
+LOCK_KEYS = frozenset({'version', 'tag', 'source', 'commit', 'asset', 'url', 'archive_sha256', 'archive_size',
+                       'member', 'binary_sha256', 'binary_size', 'license', 'license_file'})
+DOWNLOAD_TIMEOUT = 300
+HTTP_TIMEOUT = 10
+SERVE_START_TIMEOUT = 60
+USER_AGENT = 'autocontroller-managed-runtime'
+MAX_MEMBER_BYTES = 1024 * 1024 * 1024
+ENV_STATE = 'AUTOCONTROLLER_RUNTIME_STATE'
+ENV_PORT = 'AUTOCONTROLLER_RUNTIME_PORT'
+SHELL_NAME = 'managed-runtime-shell'
+PASSTHROUGH_REFUSED = frozenset({'serve', 'web', 'service', 'upgrade', 'uninstall'})
+EXIT_UNAVAILABLE = 69
+# The first listening line printed by `opencode serve`; the URL is the loopback address it reports.
+LISTEN_RE = re.compile(r'server listening on (http://127\.0\.0\.1:\d+)')
+LOOPBACK_URL = re.compile(r'http://127\.0\.0\.1:\d+')
+# Environment names whose original values are kept so managed-runtime-shell can restore them for tools.
+RESTORED_ENV = ('HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME', 'XDG_CACHE_HOME')
+# The server environment is an allow-list: only these names reach the pinned OpenCode server.
+# Everything else is dropped, including provider, cloud and forge credentials. The caller's value of
+# every dropped name is written only to the private tool-env file (mode 0600, state dir), which
+# managed-runtime-shell sources so tool commands (git, gh, mise) keep their credentials; the server
+# process never receives those values.
+SERVER_ENV_ALLOW = frozenset({
+    # ENV_STATE (a path, not a credential) lets managed-runtime-shell find the private tool-env file.
+    'AUTOCONTROLLER_RUNTIME_STATE',
+    'PATH', 'LANG', 'TZ', 'TERM', 'USER', 'LOGNAME', 'SHELL', 'TMPDIR', 'TEMP', 'TMP',
+    'LD_LIBRARY_PATH', 'SSL_CERT_FILE', 'SSL_CERT_DIR', 'REQUESTS_CA_BUNDLE', 'CURL_CA_BUNDLE',
+    'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy',
+})
+SERVER_ENV_ALLOW_PREFIXES = ('LC_',)
+# Credential rule (one definition in this module, used for both the server env and tool-env): such values
+# are never written anywhere managed by this runtime. managed-runtime-shell repeats a defence-in-depth subset
+# of it. Tools rely on HOME-based logins (onboarding refuses GH_TOKEN).
+CREDENTIAL_ENV_RE = re.compile(r'(API_KEY|TOKEN|SECRET|PASSWORD|PASSWD|ACCESS_KEY|PRIVATE_KEY|CREDENTIAL)')
+CREDENTIAL_ENV_PREFIXES = ('AWS_', 'AZURE_', 'GOOGLE_APPLICATION_CREDENTIALS', 'ANTHROPIC_', 'OPENAI_',
+                           'OPENROUTER_', 'VERTEX')
+CREDENTIAL_ENV_EXACT = frozenset({'GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN'})
+
+
+def is_credential_env(name: str) -> bool:
+    return (name in CREDENTIAL_ENV_EXACT or name.startswith(CREDENTIAL_ENV_PREFIXES)
+            or CREDENTIAL_ENV_RE.search(name) is not None)
+
+
+class ManagedRuntimeError(Exception):
+    """Any refusal of the managed runtime: one clear line, nonzero exit from the CLI."""
+
+
+class _Unavailable(ManagedRuntimeError):
+    """No live managed server for a client command: exit 69, and the client is never spawned."""
+
+
+def _default_download(url: str, limit: int) -> bytes:
+    """Bounded HTTPS read of one release asset (archive_size + 1 bytes at most)."""
+    request = urllib.request.Request(url, headers={'User-Agent': USER_AGENT})
+    try:
+        with urllib.request.urlopen(request, timeout=DOWNLOAD_TIMEOUT) as response:
+            data = response.read(limit + 1)
+    except OSError as exc:
+        raise ManagedRuntimeError(f'download failed: {exc}') from exc
+    return data
+
+
+def _fail(message: str):
+    raise ManagedRuntimeError(message)
+
+
+def _safe_member(value, origin: str) -> str:
+    if not isinstance(value, str) or not value or value in ('.', '..') or '/' in value or '\\' in value:
+        _fail(f'{origin}: member must be one plain file name')
+    return value
+
+
+def _check_component(name: str, comp, root: Path | None) -> dict:
+    if not isinstance(comp, dict) or set(comp) != LOCK_KEYS:
+        _fail(f'{name}: lock entry must have exactly the documented keys')
+    origin = f'{name} lock entry'
+    version, tag = comp['version'], comp['tag']
+    if not isinstance(version, str) or not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', version):
+        _fail(f'{origin}: version must be X.Y.Z')
+    if tag != f'v{version}':
+        _fail(f'{origin}: tag must equal v{version}')
+    for key in ('archive_sha256', 'binary_sha256'):
+        if not isinstance(comp[key], str) or not HEX64.fullmatch(comp[key]):
+            _fail(f'{origin}: {key} must be 64 lowercase hex digits')
+    for key in ('archive_size', 'binary_size'):
+        size = comp[key]
+        if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
+            _fail(f'{origin}: {key} must be a positive integer')
+    asset = comp['asset']
+    if not isinstance(asset, str) or not asset or '/' in asset or asset in ('.', '..'):
+        _fail(f'{origin}: asset must be one plain file name')
+    url = comp['url']
+    if not isinstance(url, str) or not url.startswith('https://github.com/') or '/releases/download/' not in url \
+            or not url.endswith('/' + asset):
+        _fail(f'{origin}: url must be a github.com release-download URL ending in the asset name')
+    _safe_member(comp['member'], origin)
+    license_file = comp['license_file']
+    if not isinstance(license_file, str) or not license_file.startswith('licenses/') \
+            or '..' in license_file.split('/') or (root is not None and not (root / license_file).is_file()):
+        _fail(f'{origin}: license_file must be an existing file under licenses/')
+    return comp
+
+
+def validate_lock_doc(doc, root: Path | None = None) -> dict:
+    """Validate a parsed lock document; return its components. `root=None` skips the on-disk license check.
+
+    Used for the checkout's own lock (root given) and for the lock a verified release archive carries
+    (root None: the archive is the source, its licenses are not on disk).
+    """
+    if not isinstance(doc, dict) or set(doc) != {'schema', 'platform', 'components'}:
+        _fail(f'{LOCK_NAME} must have exactly schema, platform and components')
+    if doc['schema'] != SCHEMA or doc['platform'] != PLATFORM:
+        _fail(f'{LOCK_NAME} must be schema {SCHEMA} for {PLATFORM}')
+    components = doc['components']
+    if not isinstance(components, dict) or set(components) != set(COMPONENTS):
+        _fail(f'{LOCK_NAME} must list exactly {", ".join(COMPONENTS)}')
+    for name in COMPONENTS:
+        _check_component(name, components[name], root)
+    return components
+
+
+def load_lock(root: Path = ROOT) -> dict:
+    """Strictly validate runtime.lock.json (schema 1, linux-amd64, exactly the two pinned components)."""
+    path = Path(root) / LOCK_NAME
+    try:
+        doc = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ManagedRuntimeError(f'cannot read {LOCK_NAME}: {exc}') from exc
+    validate_lock_doc(doc, Path(root))
+    return doc
+
+
+def _component_lock(lock: dict | None, component: str, root: Path) -> dict:
+    if component not in COMPONENTS:
+        _fail(f'unknown component: {component}')
+    return (lock or load_lock(root))['components'][component]
+
+
+def package_dir(component: str, root: Path = ROOT, lock: dict | None = None) -> Path:
+    comp = _component_lock(lock, component, root)
+    return Path(root) / 'runtime' / f'{component}-{comp["version"]}-{comp["binary_sha256"][:12]}'
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, 'rb') as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _check_binary(component: str, comp: dict, path: Path, verify: bool) -> Path:
+    try:
+        info = os.lstat(path)
+    except OSError as exc:
+        raise ManagedRuntimeError(f'{component} is not installed: {path}') from exc
+    if not stat.S_ISREG(info.st_mode):
+        _fail(f'{component} binary is not a regular non-symlink file: {path}')
+    if info.st_size != comp['binary_size']:
+        _fail(f'{component} binary has the wrong size: {path}')
+    if not os.access(path, os.X_OK):
+        _fail(f'{component} binary is not executable: {path}')
+    if verify and _sha256_file(path) != comp['binary_sha256']:
+        _fail(f'{component} binary fails its pinned SHA256: {path}')
+    return path
+
+
+def binary(component: str, root: Path = ROOT, *, verify: bool = False) -> Path:
+    """The installed binary of a component; refuses anything but the exact pinned regular executable."""
+    root = Path(root)
+    comp = _component_lock(None, component, root)
+    return _check_binary(component, comp, package_dir(component, root, load_lock(root)) / component, verify)
+
+
+def _archive_bytes(comp: dict, archives: Path | None, download) -> bytes:
+    """The release archive bytes, checked against the pinned size and SHA256 before any parsing."""
+    limit = comp['archive_size']
+    if archives is not None:
+        path = Path(archives) / comp['asset']
+        try:
+            if path.is_symlink() or not path.is_file():
+                _fail(f'archive is not a regular file: {path}')
+            with open(path, 'rb') as handle:
+                data = handle.read(limit + 1)
+        except OSError as exc:
+            raise ManagedRuntimeError(f'cannot read archive {path}: {exc}') from exc
+    else:
+        data = download(comp['url'], limit)
+    if len(data) != limit or hashlib.sha256(data).hexdigest() != comp['archive_sha256']:
+        _fail(f'{comp["asset"]} does not match the pinned archive size and SHA256')
+    return data
+
+
+def _extract_member(data: bytes, comp: dict, dest: Path) -> None:
+    """Write only the regular file named `member` from the tar.gz; other members are ignored."""
+    import io
+    found = None
+    try:
+        with tarfile.open(fileobj=io.BytesIO(data), mode='r:gz') as tar:
+            for member in tar:
+                name = member.name[2:] if member.name.startswith('./') else member.name
+                if name != comp['member']:
+                    continue
+                if found is not None:
+                    _fail(f'duplicate archive member: {comp["member"]}')
+                if not member.isreg():
+                    _fail(f'archive member is not a regular file: {comp["member"]}')
+                if member.size != comp['binary_size'] or member.size > MAX_MEMBER_BYTES:
+                    _fail(f'archive member has the wrong size: {comp["member"]}')
+                found = member
+            if found is None:
+                _fail(f'archive has no member {comp["member"]}')
+            handle = tar.extractfile(found)
+            if handle is None:
+                _fail(f'unreadable archive member: {comp["member"]}')
+            with open(dest, 'wb') as out:
+                shutil.copyfileobj(handle, out, 1024 * 1024)
+    except (tarfile.TarError, EOFError) as exc:
+        raise ManagedRuntimeError(f'cannot read {comp["asset"]}: {exc}') from exc
+
+
+def _install_component(name: str, root: Path, lock: dict, archives, download, target: Path) -> bool:
+    """Install one pinned component under target/runtime; return False when an already-verified package is kept.
+
+    The lock and the license files come from root (the launcher's own tree); packages go under target.
+    """
+    comp = lock['components'][name]
+    try:
+        _check_binary(name, comp, package_dir(name, target, lock) / name, verify=True)
+        return False
+    except ManagedRuntimeError:
+        pass
+    runtime_dir = Path(target) / 'runtime'
+    # The archive is checked before anything is created under target.
+    data = _archive_bytes(comp, archives, download)
+    runtime_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix='.stage-', dir=runtime_dir))
+    try:
+        os.chmod(staging, 0o700)
+        _extract_member(data, comp, staging / name)
+        os.chmod(staging / name, 0o700)
+        if _sha256_file(staging / name) != comp['binary_sha256']:
+            _fail(f'{name} binary fails its pinned SHA256')
+        shutil.copyfile(Path(root) / comp['license_file'], staging / 'LICENSE')
+        final = package_dir(name, target, lock)
+        if final.is_dir() and not final.is_symlink():
+            shutil.rmtree(final)
+        elif final.is_symlink() or final.exists():
+            final.unlink()
+        os.rename(staging, final)
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+    return True
+
+
+def install(root: Path = ROOT, archives=None, *, components=COMPONENTS, download=_default_download,
+            target: Path | None = None) -> list[str]:
+    """Install the pinned packages under target/runtime (target defaults to root); returns the names installed now.
+
+    The lock and licenses are read from root, so a staged tree can install packages into the live install root
+    before it is swapped in. `archives` is a directory holding each lock asset by its file name; without it the
+    lock URLs are downloaded. Nothing outside target/runtime is written.
+    """
+    root = Path(root)
+    target = root if target is None else Path(target)
+    if isinstance(components, str) or not set(components) <= set(COMPONENTS):
+        _fail(f'components must be a subset of {", ".join(COMPONENTS)}')
+    lock = load_lock(root)
+    installed = []
+    runtime_dir = target / 'runtime'
+    created = not runtime_dir.exists()
+    try:
+        for name in COMPONENTS:
+            if name in components and _install_component(name, root, lock, archives, download, target):
+                installed.append(name)
+    except BaseException:
+        # A refused install leaves no trace: runtime/ goes only when this call created it, so a half-installed
+        # first component is removed with a refused second one.
+        if created:
+            shutil.rmtree(runtime_dir, ignore_errors=True)
+        raise
+    return installed
+
+
+def fetch(out_dir: Path, *, download=_default_download) -> list[Path]:
+    """Download each locked archive into out_dir under its asset name, verified before it is kept."""
+    root = ROOT
+    lock = load_lock(root)
+    out = Path(out_dir)
+    out.mkdir(mode=0o700, parents=True, exist_ok=True)
+    written = []
+    for name in COMPONENTS:
+        comp = lock['components'][name]
+        data = _archive_bytes(comp, None, download)
+        dest = out / comp['asset']
+        tmp = out / f'.{comp["asset"]}.tmp'
+        tmp.write_bytes(data)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, dest)
+        written.append(dest)
+    return written
+
+
+def state_dir(root: Path = ROOT) -> Path:
+    """Runtime state: AUTOCONTROLLER_RUNTIME_STATE (absolute) or root/state/runtime; 0700 dirs."""
+    override = os.environ.get(ENV_STATE)
+    if override is not None:
+        if not os.path.isabs(override):
+            _fail(f'{ENV_STATE} must be an absolute path')
+        base = Path(override)
+    else:
+        base = Path(root) / 'state' / 'runtime'
+    for sub in (base, base / 'home', base / 'config', base / 'data', base / 'state', base / 'cache'):
+        sub.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(sub, 0o700)
+    secret = base / 'secret'
+    if not secret.exists():
+        _write_private(secret, secrets.token_urlsafe(32) + '\n')
+    return base
+
+
+def _write_private(path: Path, text: str) -> None:
+    """Atomic 0600 write of a small text file (replaces any previous content)."""
+    tmp = path.with_name(f'.{path.name}.{os.getpid()}.tmp')
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+        handle.write(text)
+    os.replace(tmp, path)
+
+
+TOOL_ENV_FILE = 'tool-env'
+# The only names tool-env may carry: plain shell identifiers. Anything else is never sourced.
+TOOL_ENV_NAME_RE = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
+# bash read-only variables: `export NAME=...` fails under `set -e` in managed-runtime-shell, so every tool command
+# would exit 1. A caller with one of these in its environment must not break tools.
+BASH_READONLY_NAMES = frozenset({'BASHOPTS', 'BASH_VERSINFO', 'EUID', 'PPID', 'SHELLOPTS', 'UID'})
+
+
+def _shell_quote(value: str) -> str:
+    """Single-quote a value for bash (no newline or NUL allowed: such values cannot be restored safely)."""
+    if '\n' in value or '\0' in value:
+        _fail('a caller environment value with a newline or NUL cannot be restored for tool commands')
+    return "'" + value.replace("'", "'\\''") + "'"
+
+
+def _write_tool_env(base: Path, originals: dict, unset_names: list) -> None:
+    """Private restore data for tool commands, as bash assignments that managed-runtime-shell sources.
+
+    `AUTOCONTROLLER_TOOL_ORIG_<NAME>` holds each dropped caller value and `AUTOCONTROLLER_TOOL_UNSET_<NAME>`
+    marks names that were unset. The file is mode 0600 in the state dir and is read only by
+    managed-runtime-shell, which exports the restored values for tool commands and removes its own markers.
+    The server environment never carries these values.
+    """
+    lines = ['# written by managed_runtime.py; read by managed-runtime-shell only']
+    for name in sorted(originals):
+        value = originals[name]
+        # bash sources this file, so only plain names are written. A name such as `my-var` or
+        # `x$(cmd)` would break or execute code in every tool command. A bash function export
+        # (BASH_FUNC_*) and bash read-only names (BASH_READONLY_NAMES) are skipped, and so is any value with
+        # a newline or NUL: skipped, never fatal, so `runtime serve` does not refuse to start because of the
+        # caller's environment.
+        if not TOOL_ENV_NAME_RE.fullmatch(name) or name.startswith('BASH_FUNC_') or name in BASH_READONLY_NAMES:
+            continue
+        if '\n' in value or '\0' in value:
+            continue
+        lines.append(f'AUTOCONTROLLER_TOOL_ORIG_{name}={_shell_quote(value)}')
+    for name in sorted(unset_names):
+        if TOOL_ENV_NAME_RE.fullmatch(name):
+            lines.append(f'AUTOCONTROLLER_TOOL_UNSET_{name}=1')
+    _write_private(base / TOOL_ENV_FILE, '\n'.join(lines) + '\n')
+
+
+def _read_secret(base: Path) -> str:
+    path = base / 'secret'
+    if path.is_symlink() or not path.is_file():
+        _fail(f'runtime secret is missing or not a regular file: {path}')
+    value = path.read_text(encoding='utf-8').strip()
+    if not value:
+        _fail(f'runtime secret is empty: {path}')
+    return value
+
+
+def _strip_jsonc(text: str) -> str:
+    """Remove // and /* */ comments outside JSON strings (JSONC), keeping string contents intact."""
+    out = []
+    i, n = 0, len(text)
+    in_string = False
+    while i < n:
+        ch = text[i]
+        if in_string:
+            out.append(ch)
+            if ch == '\\' and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_string = False
+            i += 1
+        elif ch == '"':
+            in_string = True
+            out.append(ch)
+            i += 1
+        elif text.startswith('//', i):
+            end = text.find('\n', i)
+            i = n if end < 0 else end
+        elif text.startswith('/*', i):
+            end = text.find('*/', i + 2)
+            if end < 0:
+                _fail('unterminated comment in managed OpenCode config')
+            i = end + 2
+        else:
+            out.append(ch)
+            i += 1
+    return ''.join(out)
+
+
+def _check_config(config_dir: Path) -> None:
+    """Ensure config/opencode.json exists and refuse floating plugins or auto-update in the managed config."""
+    path = config_dir / 'opencode.json'
+    if not path.exists() and not path.is_symlink():
+        _write_private(path, '{"$schema": "https://opencode.ai/config.json"}\n')
+    for name in ('opencode.json', 'opencode.jsonc'):
+        candidate = config_dir / name
+        if not candidate.exists():
+            continue
+        if candidate.is_symlink() or not candidate.is_file():
+            _fail(f'managed config is not a regular file: {candidate}')
+        try:
+            text = candidate.read_text(encoding='utf-8')
+            doc = json.loads(_strip_jsonc(text))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ManagedRuntimeError(f'managed config cannot be read: {candidate}: {exc}') from exc
+        if not isinstance(doc, dict):
+            _fail(f'managed config must be a JSON object: {candidate}')
+        for key in ('plugins', 'plugin'):
+            if doc.get(key):
+                _fail(f'managed runtime refuses plugins ({key} in {candidate.name}): no floating npm plugins')
+        if 'update' in doc and doc['update'] != 'disable':
+            _fail(f'managed runtime requires update "disable" in {candidate.name}')
+
+
+def managed_env(base_env, root: Path = ROOT, *, write_tool_env: bool = False) -> dict:
+    """The environment for every managed OpenCode process: isolated HOME/XDG, inline pinned config.
+
+    The server environment is an allow-list (SERVER_ENV_ALLOW). Every other caller variable is dropped
+    from the server. Credentials (is_credential_env) are dropped from tool commands too and are never
+    written to disk. Other dropped variables (SSH_AUTH_SOCK, GIT_*, MISE_*, ...) are restored for tool
+    commands from tool-env, which only `runtime serve` writes (write_tool_env=True): a client passthrough
+    must not change the environment of tools the long-running server executes.
+    OPENCODE_* variables are dropped from both.
+    """
+    kept = {}
+    originals = {}
+    for k, v in base_env.items():
+        if k == 'OPENCODE' or k.startswith('OPENCODE_') or k.startswith(('AUTOCONTROLLER_ORIG_', 'AUTOCONTROLLER_UNSET_', 'AUTOCONTROLLER_TOOL_')):
+            continue
+        if k in SERVER_ENV_ALLOW or k.startswith(SERVER_ENV_ALLOW_PREFIXES):
+            kept[k] = v
+        elif not is_credential_env(k):
+            originals[k] = v
+    env = kept
+    base = state_dir(root)
+    if write_tool_env:
+        _write_tool_env(base, originals, [name for name in RESTORED_ENV if name not in base_env])
+    config_dir = base / 'config'
+    _check_config(config_dir)
+    env.update({
+        # Always set, so managed-runtime-shell finds tool-env on the default state path too.
+        ENV_STATE: str(base),
+        'HOME': str(base / 'home'),
+        'XDG_CONFIG_HOME': str(base / 'home' / '.config'),
+        'XDG_DATA_HOME': str(base / 'data'),
+        'XDG_STATE_HOME': str(base / 'state'),
+        'XDG_CACHE_HOME': str(base / 'cache'),
+        'OPENCODE_CONFIG_DIR': str(config_dir),
+        'OPENCODE_DISABLE_AUTOUPDATE': '1',
+        'OPENCODE_DISABLE_CLAUDE_CODE': '1',
+        # The pinned binary's embedded model catalog only: no floating models.dev metadata at runtime.
+        'OPENCODE_DISABLE_MODELS_FETCH': '1',
+        'OPENCODE_CONFIG_CONTENT': json.dumps({
+            'update': 'disable',
+            'share': 'disabled',
+            'shell': str(Path(root) / SHELL_NAME),
+        }, sort_keys=True),
+    })
+    return env
+
+
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _probe_version(url: str, password: str) -> str:
+    """GET /api/info with the managed basic-auth credentials; return the server's reported version."""
+    token = base64.b64encode(f'opencode:{password}'.encode('utf-8')).decode('ascii')
+    request = urllib.request.Request(url + '/api/info', headers={
+        'Authorization': f'Basic {token}', 'User-Agent': USER_AGENT})
+    with _OPENER.open(request, timeout=HTTP_TIMEOUT) as response:
+        doc = json.loads(response.read(65536).decode('utf-8'))
+    version = doc.get('version') if isinstance(doc, dict) else None
+    if not isinstance(version, str):
+        _fail('managed server /api/info reports no version')
+    return version
+
+
+def _port() -> str:
+    value = os.environ.get(ENV_PORT, '0')
+    if not value.isdigit() or int(value) > 65535:
+        _fail(f'{ENV_PORT} must be a TCP port number')
+    return value
+
+
+def _pump(stream, ready: threading.Event, holder: dict) -> None:
+    """Forward child output to our stdout and capture the listening URL once it is printed."""
+    for raw in iter(stream.readline, b''):
+        sys.stdout.buffer.write(raw)
+        sys.stdout.buffer.flush()
+        if 'url' not in holder:
+            match = LISTEN_RE.search(raw.decode('utf-8', errors='replace'))
+            if match:
+                holder['url'] = match.group(1)
+                ready.set()
+
+
+def _await_listening(child, ready: threading.Event, timeout: float) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if ready.wait(0.2):
+            return True
+        if child.poll() is not None:
+            return False
+    return False
+
+
+def _await_version(url: str, password: str, child, timeout: float) -> str:
+    deadline = time.monotonic() + timeout
+    last = 'no response'
+    while time.monotonic() < deadline:
+        try:
+            return _probe_version(url, password)
+        except (OSError, ValueError) as exc:
+            last = str(exc)
+        if child.poll() is not None:
+            break
+        time.sleep(0.2)
+    _fail(f'managed server did not answer /api/info: {last}')
+
+
+def _stop(child) -> None:
+    if child.poll() is None:
+        child.terminate()
+        try:
+            child.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait()
+
+
+def serve(root: Path = ROOT) -> int:
+    """Run the pinned OpenCode server on loopback with a per-runtime password until a signal stops it."""
+    root = Path(root)
+    lock = load_lock(root)
+    for name in COMPONENTS:
+        binary(name, root, verify=True)
+    base = state_dir(root)
+    password = _read_secret(base)
+    env = managed_env(os.environ, root, write_tool_env=True)
+    env['OPENCODE_SERVER_PASSWORD'] = password
+    server_file = base / 'server.json'
+    if server_file.is_symlink() or server_file.exists():
+        server_file.unlink()
+    opencode = str(binary('opencode', root))
+    state = {'requested': False, 'child': None, 'signum': signal.SIGTERM}
+
+    def forward(signum, _frame):
+        state['requested'] = True
+        state['signum'] = signum
+        child = state['child']
+        if child is not None and child.poll() is None:
+            child.send_signal(signum)
+
+    previous = {sig: signal.signal(sig, forward) for sig in (signal.SIGTERM, signal.SIGINT)}
+    child = None
+    try:
+        child = subprocess.Popen([opencode, 'serve', '--hostname', '127.0.0.1', '--port', _port()], env=env,
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        state['child'] = child
+        if state['requested']:
+            child.send_signal(signal.SIGTERM)
+        ready = threading.Event()
+        holder: dict = {}
+        reader = threading.Thread(target=_pump, args=(child.stdout, ready, holder), daemon=True)
+        reader.start()
+        if not _await_listening(child, ready, SERVE_START_TIMEOUT) and not state['requested']:
+            _fail('managed server did not report a listening URL')
+        if 'url' in holder and not state['requested']:
+            version = _await_version(holder['url'], password, child, SERVE_START_TIMEOUT)
+            if version != lock['components']['opencode']['version']:
+                _fail(f'managed server reports version {version}, lock pins '
+                      f'{lock["components"]["opencode"]["version"]}')
+            _write_private(server_file, json.dumps({
+                'url': holder['url'],
+                'pid': child.pid,
+                'version': version,
+                'binary_sha256': lock['components']['opencode']['binary_sha256'],
+            }, sort_keys=True) + '\n')
+        returncode = child.wait()
+        reader.join(timeout=5)
+    finally:
+        if child is not None:
+            _stop(child)
+        server_file.unlink(missing_ok=True)
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+    # A requested shutdown ends with the child killed by the forwarded signal (143/-15 for SIGTERM) or 0.
+    signum = state['signum']
+    if state['requested'] and returncode in (0, 128 + signum, -signum):
+        return 0
+    return returncode if returncode > 0 else 1
+
+
+def _server_record(base: Path) -> dict:
+    """The live managed server from server.json; anything stale or malformed fails closed (never spawns)."""
+    path = base / 'server.json'
+    if path.is_symlink() or not path.is_file():
+        raise _Unavailable('no managed server is running; start it with `managed_runtime.py runtime serve`')
+    try:
+        doc = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise _Unavailable(f'managed server record is unreadable: {exc}') from exc
+    if not isinstance(doc, dict) or not isinstance(doc.get('url'), str) or not LOOPBACK_URL.fullmatch(doc['url']) \
+            or isinstance(doc.get('pid'), bool) or not isinstance(doc.get('pid'), int):
+        raise _Unavailable('managed server record is malformed')
+    try:
+        os.kill(doc['pid'], 0)
+    except OSError as exc:
+        raise _Unavailable(f'managed server is not running (stale server.json, pid {doc["pid"]})') from exc
+    return doc
+
+
+def _client_argv(opencode: str, argv: list[str], url: str) -> list[str]:
+    """`api` and `run` are attached to the one managed server by an explicit --server URL (never auto-spawn)."""
+    if argv[0] == 'api':
+        return [opencode, '--server', url, *argv]
+    return [opencode, 'run', '--server', url, *argv[1:]]
+
+
+PROJECT_CONFIG_NAMES = ('opencode.json', 'opencode.jsonc', '.opencode/opencode.json', '.opencode/opencode.jsonc')
+PROJECT_PLUGIN_DIRS = ('.opencode/plugin', '.opencode/plugins')
+
+
+def _project_dirs(cwd: Path) -> list[Path]:
+    """Every directory from cwd up to the OUTERMOST ancestor holding `.git` or `.hg`, or up to / without one.
+
+    OpenCode picks the outermost repository root (findLast over the ancestors), so a nested repository
+    does not hide a plugin at the outer root, and a directory between cwd and the root is checked too (K3).
+    """
+    ancestors = [cwd, *cwd.parents]
+    markers = [i for i, d in enumerate(ancestors) if (d / '.git').exists() or (d / '.hg').exists()]
+    end = markers[-1] + 1 if markers else len(ancestors)
+    return ancestors[:end]
+
+
+def _project_plugin_refusals(cwd: Path) -> list[str]:
+    """Project-level OpenCode plugin sources on the path from cwd to the outermost repository root.
+
+    The managed config refuses plugins, but OpenCode still loads a project's own plugins for a `run`:
+    `opencode.json`/`.opencode/opencode.json(c)` with a `plugin`/`plugins` key, and any file under
+    `.opencode/plugin(s)`. This lists each one found; an unreadable project config counts as a refusal.
+    """
+    found = []
+    for base in _project_dirs(cwd):
+        for rel in PROJECT_CONFIG_NAMES:
+            path = base / rel
+            if not path.is_file() or path.is_symlink():
+                if path.is_symlink():
+                    found.append(f'{path} is a symlink')
+                continue
+            try:
+                doc = json.loads(_strip_jsonc(path.read_text(encoding='utf-8')))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                found.append(f'{path} cannot be read as project config')
+                continue
+            if not isinstance(doc, dict):
+                found.append(f'{path} is not a JSON object')
+                continue
+            for key in ('plugin', 'plugins'):
+                if doc.get(key):
+                    found.append(f'{path} declares {key}')
+        for rel in PROJECT_PLUGIN_DIRS:
+            plugin_dir = base / rel
+            if plugin_dir.is_dir() and not plugin_dir.is_symlink() and any(plugin_dir.rglob('*')):
+                found.append(f'{plugin_dir} contains files')
+            elif plugin_dir.is_symlink():
+                found.append(f'{plugin_dir} is a symlink')
+    return found
+
+
+def _refuse_project_plugins(cwd: Path) -> None:
+    refusals = _project_plugin_refusals(cwd)
+    if refusals:
+        raise ManagedRuntimeError(
+            'refusing to run: project OpenCode plugins would load into the managed server '
+            '(the managed config refuses plugins; the server honours project plugins, see docs/RUNTIME.md): '
+            + '; '.join(refusals))
+
+
+def _passthrough(argv: list[str], root: Path) -> int:
+    """Exec the pinned OpenCode binary; this returns only for refusals (exec never returns on success)."""
+    head = argv[0] if argv else ''
+    if head in PASSTHROUGH_REFUSED:
+        print(f'managed runtime: `{head}` is not available through the managed launcher', file=sys.stderr)
+        return 2
+    opencode = str(binary('opencode', root))
+    if head == 'run':
+        # Every `run` (managed server or --standalone) loads the project's own plugins: refuse before exec.
+        _refuse_project_plugins(Path.cwd())
+    # Client passthroughs never write tool-env (only `runtime serve` does). A --standalone run must not
+    # source a tool-env left by `serve`, so its state var is emptied: its tool commands keep the managed
+    # HOME/XDG and get no caller restore data at all (see docs/RUNTIME.md).
+    env = managed_env(os.environ, root)
+    if head == 'run' and '--standalone' in argv:
+        env[ENV_STATE] = ''
+    if head == 'api' or (head == 'run' and '--standalone' not in argv):
+        if any(arg == '--server' or arg.startswith('--server=') for arg in argv):
+            _fail('--server is set by the launcher for the managed server; do not pass it')
+        base = state_dir(root)
+        url = _server_record(base)['url']
+        env['OPENCODE_PASSWORD'] = _read_secret(base)
+        cmd = _client_argv(opencode, argv, url)
+    else:
+        # Everything else, including `run --standalone`, runs the pinned binary under the managed environment only.
+        cmd = [opencode, *argv]
+    os.execve(cmd[0], cmd, env)
+    return 1  # unreachable: os.execve replaces the process or raises
+
+
+def _runtime_cli(argv: list[str], root: Path) -> int:
+    parser = argparse.ArgumentParser(prog='managed_runtime.py runtime')
+    sub = parser.add_subparsers(dest='command', required=True)
+    sub.add_parser('serve')
+    sub.add_parser('verify')
+    sub.add_parser('status')
+    install_p = sub.add_parser('install')
+    install_p.add_argument('--archives', type=Path, default=None)
+    install_p.add_argument('--target', type=Path, default=None)
+    fetch_p = sub.add_parser('fetch')
+    fetch_p.add_argument('--out', type=Path, required=True)
+    args = parser.parse_args(argv)
+    if args.command == 'serve':
+        return serve(root)
+    if args.command == 'install':
+        names = install(root, args.archives, target=args.target)
+        print('installed: ' + (', '.join(names) if names else 'nothing (already verified)'))
+        return 0
+    if args.command == 'fetch':
+        for path in fetch(args.out):
+            print(path)
+        return 0
+    if args.command == 'verify':
+        load_lock(root)
+        for name in COMPONENTS:
+            binary(name, root, verify=True)
+        print('verified: ' + ', '.join(COMPONENTS))
+        return 0
+    doc = _server_record(state_dir(root))
+    lock = load_lock(root)
+    print(json.dumps({'server': doc, 'lock': {n: lock['components'][n]['version'] for n in COMPONENTS}},
+                     sort_keys=True))
+    return 0
+
+
+def main(argv: list[str] | None = None, *, root: Path = ROOT) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    try:
+        if argv[:1] == ['runtime']:
+            return _runtime_cli(argv[1:], root)
+        return _passthrough(argv, root)
+    except _Unavailable as exc:
+        print(f'managed runtime: {exc}', file=sys.stderr)
+        return EXIT_UNAVAILABLE
+    except ManagedRuntimeError as exc:
+        print(f'managed runtime: {exc}', file=sys.stderr)
+        return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())
