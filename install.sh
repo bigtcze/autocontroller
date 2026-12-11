@@ -43,6 +43,17 @@ fi
 python3 -c 'import sys; assert sys.version_info >= (3,11), "Python 3.11+ is required"'
 mkdir -p "$TARGET" "$TARGET/state" "$UNIT_DIR" "$HOME/.local/bin"
 chmod 700 "$TARGET" "$TARGET/state"
+# Pinned OpenCode and Engram packages under $TARGET/runtime, installed BEFORE any program file is copied:
+# a failed download leaves the running install unchanged (the old program files and their packages stay).
+# Offline archives are used only when supplied explicitly or when every locked asset is present next to the
+# checkout; otherwise the pinned URLs are downloaded and verified against runtime.lock.json.
+if [[ -n "${AUTOCONTROLLER_RUNTIME_ARCHIVES:-}" ]]; then
+ python3 "$SOURCE/managed_runtime.py" runtime install --archives "$AUTOCONTROLLER_RUNTIME_ARCHIVES" --target "$TARGET"
+elif python3 -c 'import json,os,sys; lock=json.load(open(sys.argv[1], encoding="utf-8")); sys.exit(0 if all(os.path.isfile(os.path.join(sys.argv[2], c["asset"])) for c in lock["components"].values()) else 1)' "$SOURCE/runtime.lock.json" "$SOURCE/.."; then
+ python3 "$SOURCE/managed_runtime.py" runtime install --archives "$SOURCE/.." --target "$TARGET"
+else
+ python3 "$SOURCE/managed_runtime.py" runtime install --target "$TARGET"
+fi
 for file in autonomy-controller.py opencode-project-safe.py opencode_probe.py ai_quota.py release_policy.py release_artifacts.py memory.py bootstrap_policy.py github_api.py onboarding.py lifecycle.py storage.py install.sh managed_runtime.py managed-runtime-shell; do
  [[ "$SOURCE/$file" == "$TARGET/$file" ]] || install -m 700 "$SOURCE/$file" "$TARGET/$file"
 done
@@ -66,16 +77,6 @@ if [[ ! -e "$TARGET/config.json" ]]; then
  install -m 600 "$SOURCE/config.example.json" "$TARGET/config.json"
 else
  echo 'Existing controller configuration and state preserved.'
-fi
-# Pinned OpenCode and Engram packages under $TARGET/runtime. Offline archives are used only when
-# supplied explicitly or when every locked asset is present next to the checkout; otherwise the
-# pinned URLs are downloaded and verified against runtime.lock.json.
-if [[ -n "${AUTOCONTROLLER_RUNTIME_ARCHIVES:-}" ]]; then
- python3 "$TARGET/managed_runtime.py" runtime install --archives "$AUTOCONTROLLER_RUNTIME_ARCHIVES"
-elif python3 -c 'import json,os,sys; lock=json.load(open(sys.argv[1], encoding="utf-8")); sys.exit(0 if all(os.path.isfile(os.path.join(sys.argv[2], c["asset"])) for c in lock["components"].values()) else 1)' "$SOURCE/runtime.lock.json" "$SOURCE/.."; then
- python3 "$TARGET/managed_runtime.py" runtime install --archives "$SOURCE/.."
-else
- python3 "$TARGET/managed_runtime.py" runtime install
 fi
 ln -sfn "$TARGET/autocontroller.service" "$UNIT_DIR/autocontroller.service"
 # Linked only: production activation of the managed runtime is deferred to issue #118 (native agents).

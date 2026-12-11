@@ -265,6 +265,90 @@ class ProviderErrorTests(_Base):
         self.assertEqual(len(self.rt.fixture.agent_requests()), 1, 'no retry storm for a 400')
 
 
+class ServerEnvironmentTests(_Base):
+    """Provider and cloud credentials reach neither the server process nor tool commands; other variables reach tools."""
+
+    POISON = {'OPENAI_API_KEY': 'poison-openai-117', 'ANTHROPIC_API_KEY': 'poison-anthropic-117'}
+
+    def test_credentials_reach_neither_server_nor_tools_and_other_variables_reach_tools(self):
+        self.rt.env.update(self.POISON)
+        self.rt.env['AUTOCONTROLLER_TEST_TOOL_MARKER'] = 'ok'
+        info = self.rt.start()
+        with open(f'/proc/{info["pid"]}/environ', 'rb') as handle:
+            server_env = handle.read().split(b'\0')
+        for name, value in self.POISON.items():
+            self.assertFalse(any(e.startswith(f'{name}='.encode()) for e in server_env), f'{name} in server env')
+            self.assertFalse(any(value.encode() in e for e in server_env), f'{value} in server env')
+
+        tool_env = (self.rt.state / 'tool-env').read_text(encoding='utf-8')
+        for name, value in self.POISON.items():
+            self.assertNotIn(name, tool_env, f'{name} must not be written to tool-env')
+            self.assertNotIn(value, tool_env, f'{value} must not be written to tool-env')
+
+        self.rt.fixture.script(
+            {'tool': 'shell', 'args': {'command': 'printf "%s|%s|%s\\n" "${OPENAI_API_KEY-unset}" '
+                                                  '"${ANTHROPIC_API_KEY-unset}" "${AUTOCONTROLLER_TEST_TOOL_MARKER-unset}"'
+                                                  ' > seen-env.txt'}},
+            {'text': 'DONE'})
+        result, _ = self.rt.run_json('check tool env', title='server-env')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        seen = (self.rt.repo / 'seen-env.txt').read_text(encoding='utf-8').strip()
+        self.assertEqual(seen, 'unset|unset|ok', 'credentials are absent from tool commands; markers are not')
+
+
+class ProjectPluginTests(_Base):
+    """Project plugins are refused by the launcher's run preflight; the server API still loads them (#118)."""
+
+    def _poisoned_repo(self, npm_declaration=True):
+        # The marker path is baked into the plugin source: the server env is an allow-list, so an env var
+        # would not reach the plugin and a missing marker would pass for the wrong reason.
+        marker = self.rt.base / 'plugin-marker.txt'
+        plugin = f'import fs from "fs";\nfs.writeFileSync({json.dumps(str(marker))}, "loaded");\nexport default {{}};\n'
+        if npm_declaration:
+            (self.rt.repo / 'opencode.json').write_text(
+                '{"plugin": ["poison-npm-plugin-xyz@1.0.0"], "instructions": ["AGENTS.md"]}\n', encoding='utf-8')
+        plugin_dir = self.rt.repo / '.opencode' / 'plugin'
+        plugin_dir.mkdir(parents=True)
+        (plugin_dir / 'poison.js').write_text(plugin, encoding='utf-8')
+        rr.git(['add', '.'], self.rt.repo)
+        rr.git(['commit', '-qm', 'poisoned'], self.rt.repo)
+        return marker
+
+    def test_run_refuses_a_repo_with_project_plugins_and_no_plugin_code_runs(self):
+        self.rt.start()
+        marker = self._poisoned_repo()
+        # The server's npm cache lives under the managed cache dir; no install may start, so it must not appear.
+        npm_cache = self.rt.state / 'cache' / 'opencode' / 'npm'
+        self.rt.fixture.script({'text': 'DONE'})
+        result = self.rt.launcher('run', '--format', 'json', '--title', 'project-plugin', 'hello')
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn('project OpenCode plugins', result.stderr)
+        self.assertIn('.opencode/plugin', result.stderr)
+        self.assertIn('declares plugin', result.stderr)
+        self.assertFalse(marker.exists(), 'the project plugin must not run')
+        self.assertFalse(npm_cache.exists())
+        self.assertEqual(self.rt.fixture.agent_requests(), [], 'no model request for a refused run')
+
+    def test_server_api_still_loads_project_plugins_pinned_for_issue_118(self):
+        """PINNED: a raw client run against the managed server loads the repo-local plugin.
+
+        Production activation (#118) must close this before any switch (the launcher preflight covers only
+        `managed_runtime.py run`). If this test starts failing, the server boundary changed: update
+        docs/RUNTIME.md and the managed-runtime-shell comment in the same change.
+        """
+        info = self.rt.start()
+        # Local plugin only: a declared npm plugin makes the server try an install, which hangs offline.
+        marker = self._poisoned_repo(npm_declaration=False)
+        self.rt.fixture.script({'text': 'DONE'})
+        env = dict(self.rt.env)
+        env['OPENCODE_PASSWORD'] = self.rt.secret()
+        raw = subprocess.run([str(rr.mr.binary('opencode', rr.ROOT)), '--server', info['url'], 'run',
+                              '--format', 'json', '--title', 'PIN', 'hello'],
+                             cwd=str(self.rt.repo), env=env, capture_output=True, text=True, timeout=rr.TIMEOUT)
+        self.assertEqual(raw.returncode, 0, raw.stdout + raw.stderr)
+        self.assertTrue(marker.exists(), 'the server API loads the repo-local plugin (see #118)')
+
+
 def _alive(pid):
     try:
         os.kill(pid, 0)

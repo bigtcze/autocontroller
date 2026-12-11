@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Controller-owned Engram backend and bounded, on-demand learning adapter.
 Engram is only ever the binary pinned in runtime.lock.json and verified by the
-runtime bundle (managed_runtime). No network access, no latest-release lookup,
+runtime bundle (managed_runtime). When the bundle is missing or corrupt, startup repair
+may download the locked Engram archive once (managed_runtime.install, bounded to
+300 s, SHA256 and size checked against the lock). There is no latest-release lookup,
 no independent upgrade job, no LLM calls and no global OpenCode configuration.
 """
 import argparse

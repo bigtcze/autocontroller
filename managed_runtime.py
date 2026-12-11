@@ -52,6 +52,30 @@ LISTEN_RE = re.compile(r'server listening on (http://127\.0\.0\.1:\d+)')
 LOOPBACK_URL = re.compile(r'http://127\.0\.0\.1:\d+')
 # Environment names whose original values are kept so managed-runtime-shell can restore them for tools.
 RESTORED_ENV = ('HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME', 'XDG_CACHE_HOME')
+# The server environment is an allow-list: only these names reach the pinned OpenCode server.
+# Everything else is dropped, including provider, cloud and forge credentials. The caller's value of
+# every dropped name is written only to the private tool-env file (mode 0600, state dir), which
+# managed-runtime-shell sources so tool commands (git, gh, mise) keep their credentials; the server
+# process never receives those values.
+SERVER_ENV_ALLOW = frozenset({
+    # ENV_STATE (a path, not a credential) lets managed-runtime-shell find the private tool-env file.
+    'AUTOCONTROLLER_RUNTIME_STATE',
+    'PATH', 'LANG', 'TZ', 'TERM', 'USER', 'LOGNAME', 'SHELL', 'TMPDIR', 'TEMP', 'TMP',
+    'LD_LIBRARY_PATH', 'SSL_CERT_FILE', 'SSL_CERT_DIR', 'REQUESTS_CA_BUNDLE', 'CURL_CA_BUNDLE',
+    'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy',
+})
+SERVER_ENV_ALLOW_PREFIXES = ('LC_',)
+# Credential rule (one definition, used for both the server env and tool-env): such values are never
+# written anywhere managed by this runtime. Tools rely on HOME-based logins (onboarding refuses GH_TOKEN).
+CREDENTIAL_ENV_RE = re.compile(r'(API_KEY|TOKEN|SECRET|PASSWORD|PASSWD|ACCESS_KEY|PRIVATE_KEY|CREDENTIAL)')
+CREDENTIAL_ENV_PREFIXES = ('AWS_', 'AZURE_', 'GOOGLE_APPLICATION_CREDENTIALS', 'ANTHROPIC_', 'OPENAI_',
+                           'OPENROUTER_', 'VERTEX')
+CREDENTIAL_ENV_EXACT = frozenset({'GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN'})
+
+
+def is_credential_env(name: str) -> bool:
+    return (name in CREDENTIAL_ENV_EXACT or name.startswith(CREDENTIAL_ENV_PREFIXES)
+            or CREDENTIAL_ENV_RE.search(name) is not None)
 
 
 class ManagedRuntimeError(Exception):
@@ -341,6 +365,32 @@ def _write_private(path: Path, text: str) -> None:
     os.replace(tmp, path)
 
 
+TOOL_ENV_FILE = 'tool-env'
+
+
+def _shell_quote(value: str) -> str:
+    """Single-quote a value for bash (no newline or NUL allowed: such values cannot be restored safely)."""
+    if '\n' in value or '\0' in value:
+        _fail('a caller environment value with a newline or NUL cannot be restored for tool commands')
+    return "'" + value.replace("'", "'\\''") + "'"
+
+
+def _write_tool_env(base: Path, originals: dict, unset_names: list) -> None:
+    """Private restore data for tool commands, as bash assignments that managed-runtime-shell sources.
+
+    `AUTOCONTROLLER_TOOL_ORIG_<NAME>` holds each dropped caller value and `AUTOCONTROLLER_TOOL_UNSET_<NAME>`
+    marks names that were unset. The file is mode 0600 in the state dir and is read only by
+    managed-runtime-shell, which exports the restored values for tool commands and removes its own markers.
+    The server environment never carries these values.
+    """
+    lines = ['# written by managed_runtime.py; read by managed-runtime-shell only']
+    for name in sorted(originals):
+        lines.append(f'AUTOCONTROLLER_TOOL_ORIG_{name}={_shell_quote(originals[name])}')
+    for name in sorted(unset_names):
+        lines.append(f'AUTOCONTROLLER_TOOL_UNSET_{name}=1')
+    _write_private(base / TOOL_ENV_FILE, '\n'.join(lines) + '\n')
+
+
 def _read_secret(base: Path) -> str:
     path = base / 'secret'
     if path.is_symlink() or not path.is_file():
@@ -410,21 +460,29 @@ def _check_config(config_dir: Path) -> None:
             _fail(f'managed runtime requires update "disable" in {candidate.name}')
 
 
-def managed_env(base_env, root: Path = ROOT) -> dict:
+def managed_env(base_env, root: Path = ROOT, *, write_tool_env: bool = False) -> dict:
     """The environment for every managed OpenCode process: isolated HOME/XDG, inline pinned config.
 
-    The original HOME/XDG values are kept as AUTOCONTROLLER_ORIG_<NAME> (or AUTOCONTROLLER_UNSET_<NAME>)
-    so managed-runtime-shell can restore them for tool commands. OPENCODE_* variables are dropped.
+    The server environment is an allow-list (SERVER_ENV_ALLOW). Every other caller variable is dropped
+    from the server. Credentials (is_credential_env) are dropped from tool commands too and are never
+    written to disk. Other dropped variables (SSH_AUTH_SOCK, GIT_*, MISE_*, ...) are restored for tool
+    commands from tool-env, which only `runtime serve` writes (write_tool_env=True): a client passthrough
+    must not change the environment of tools the long-running server executes.
+    OPENCODE_* variables are dropped from both.
     """
-    env = {k: v for k, v in base_env.items() if not (k == 'OPENCODE' or k.startswith('OPENCODE_'))}
-    for name in RESTORED_ENV:
-        env.pop(f'AUTOCONTROLLER_ORIG_{name}', None)
-        env.pop(f'AUTOCONTROLLER_UNSET_{name}', None)
-        if name in base_env:
-            env[f'AUTOCONTROLLER_ORIG_{name}'] = base_env[name]
-        else:
-            env[f'AUTOCONTROLLER_UNSET_{name}'] = '1'
+    kept = {}
+    originals = {}
+    for k, v in base_env.items():
+        if k == 'OPENCODE' or k.startswith('OPENCODE_') or k.startswith(('AUTOCONTROLLER_ORIG_', 'AUTOCONTROLLER_UNSET_', 'AUTOCONTROLLER_TOOL_')):
+            continue
+        if k in SERVER_ENV_ALLOW or k.startswith(SERVER_ENV_ALLOW_PREFIXES):
+            kept[k] = v
+        elif not is_credential_env(k):
+            originals[k] = v
+    env = kept
     base = state_dir(root)
+    if write_tool_env:
+        _write_tool_env(base, originals, [name for name in RESTORED_ENV if name not in base_env])
     config_dir = base / 'config'
     _check_config(config_dir)
     env.update({
@@ -524,7 +582,7 @@ def serve(root: Path = ROOT) -> int:
         binary(name, root, verify=True)
     base = state_dir(root)
     password = _read_secret(base)
-    env = managed_env(os.environ, root)
+    env = managed_env(os.environ, root, write_tool_env=True)
     env['OPENCODE_SERVER_PASSWORD'] = password
     server_file = base / 'server.json'
     if server_file.is_symlink() or server_file.exists():
@@ -605,6 +663,66 @@ def _client_argv(opencode: str, argv: list[str], url: str) -> list[str]:
     return [opencode, 'run', '--server', url, *argv[1:]]
 
 
+PROJECT_CONFIG_NAMES = ('opencode.json', 'opencode.jsonc', '.opencode/opencode.json', '.opencode/opencode.jsonc')
+PROJECT_PLUGIN_DIRS = ('.opencode/plugin', '.opencode/plugins')
+
+
+def _git_root(cwd: Path) -> Path | None:
+    """The nearest directory at or above cwd that contains `.git`, or None outside a repository."""
+    for candidate in (cwd, *cwd.parents):
+        if (candidate / '.git').exists():
+            return candidate
+    return None
+
+
+def _project_plugin_refusals(cwd: Path) -> list[str]:
+    """Project-level OpenCode plugin sources in cwd and its git root.
+
+    The managed config refuses plugins, but OpenCode still loads a project's own plugins for a `run`:
+    `opencode.json`/`.opencode/opencode.json(c)` with a `plugin`/`plugins` key, and any file under
+    `.opencode/plugin(s)`. This lists each one found; an unreadable project config counts as a refusal.
+    """
+    found = []
+    dirs = [cwd]
+    root = _git_root(cwd)
+    if root is not None and root != cwd:
+        dirs.append(root)
+    for base in dirs:
+        for rel in PROJECT_CONFIG_NAMES:
+            path = base / rel
+            if not path.is_file() or path.is_symlink():
+                if path.is_symlink():
+                    found.append(f'{path} is a symlink')
+                continue
+            try:
+                doc = json.loads(_strip_jsonc(path.read_text(encoding='utf-8')))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                found.append(f'{path} cannot be read as project config')
+                continue
+            if not isinstance(doc, dict):
+                found.append(f'{path} is not a JSON object')
+                continue
+            for key in ('plugin', 'plugins'):
+                if doc.get(key):
+                    found.append(f'{path} declares {key}')
+        for rel in PROJECT_PLUGIN_DIRS:
+            plugin_dir = base / rel
+            if plugin_dir.is_dir() and not plugin_dir.is_symlink() and any(plugin_dir.rglob('*')):
+                found.append(f'{plugin_dir} contains files')
+            elif plugin_dir.is_symlink():
+                found.append(f'{plugin_dir} is a symlink')
+    return found
+
+
+def _refuse_project_plugins(cwd: Path) -> None:
+    refusals = _project_plugin_refusals(cwd)
+    if refusals:
+        raise ManagedRuntimeError(
+            'refusing to run: project OpenCode plugins would load into the managed server '
+            '(the managed config refuses plugins; the server honours project plugins, see docs/RUNTIME.md): '
+            + '; '.join(refusals))
+
+
 def _passthrough(argv: list[str], root: Path) -> int:
     """Exec the pinned OpenCode binary; this returns only for refusals (exec never returns on success)."""
     head = argv[0] if argv else ''
@@ -612,6 +730,11 @@ def _passthrough(argv: list[str], root: Path) -> int:
         print(f'managed runtime: `{head}` is not available through the managed launcher', file=sys.stderr)
         return 2
     opencode = str(binary('opencode', root))
+    if head == 'run':
+        # Every `run` (managed server or --standalone) loads the project's own plugins: refuse before exec.
+        _refuse_project_plugins(Path.cwd())
+    # Client passthroughs never write tool-env (only `runtime serve` does). A --standalone run gets no
+    # tool-env either: its tool commands restore only the real HOME/XDG, not the other caller variables.
     env = managed_env(os.environ, root)
     if head == 'api' or (head == 'run' and '--standalone' not in argv):
         if any(arg == '--server' or arg.startswith('--server=') for arg in argv):
