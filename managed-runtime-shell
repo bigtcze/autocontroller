@@ -50,7 +50,10 @@ done
 while IFS= read -r var; do
   name="${var#AUTOCONTROLLER_TOOL_ORIG_}"
   # Credentials never come from tool-env (the launcher does not write them); refuse them here as well.
-  if [[ "$name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ && "$name" != HOME && "$name" != XDG_* ]] \
+  # HOME and the four XDG_* names above are restored by the first loop; every other name is restored here.
+  if [[ "$name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] \
+     && [[ "$name" != HOME && "$name" != XDG_CONFIG_HOME && "$name" != XDG_DATA_HOME \
+           && "$name" != XDG_STATE_HOME && "$name" != XDG_CACHE_HOME ]] \
      && ! [[ "$name" =~ (API_KEY|TOKEN|SECRET|PASSWORD|PASSWD|ACCESS_KEY|PRIVATE_KEY|CREDENTIAL) ]] \
      && ! [[ "$name" =~ ^(AWS_|AZURE_|ANTHROPIC_|OPENAI_|OPENROUTER_|VERTEX|GOOGLE_APPLICATION_CREDENTIALS) ]]; then
     export "$name=${!var}"

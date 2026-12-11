@@ -366,6 +366,8 @@ def _write_private(path: Path, text: str) -> None:
 
 
 TOOL_ENV_FILE = 'tool-env'
+# The only names tool-env may carry: plain shell identifiers. Anything else is never sourced.
+TOOL_ENV_NAME_RE = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
 
 
 def _shell_quote(value: str) -> str:
@@ -385,9 +387,19 @@ def _write_tool_env(base: Path, originals: dict, unset_names: list) -> None:
     """
     lines = ['# written by managed_runtime.py; read by managed-runtime-shell only']
     for name in sorted(originals):
-        lines.append(f'AUTOCONTROLLER_TOOL_ORIG_{name}={_shell_quote(originals[name])}')
+        value = originals[name]
+        # bash sources this file, so only plain names are written. A name such as `my-var` or
+        # `x$(cmd)` would break or execute code in every tool command. A bash function export
+        # (BASH_FUNC_*) is skipped, and so is any value with a newline or NUL: skipped, never fatal,
+        # so `runtime serve` does not refuse to start because of the caller's environment.
+        if not TOOL_ENV_NAME_RE.fullmatch(name) or name.startswith('BASH_FUNC_'):
+            continue
+        if '\n' in value or '\0' in value:
+            continue
+        lines.append(f'AUTOCONTROLLER_TOOL_ORIG_{name}={_shell_quote(value)}')
     for name in sorted(unset_names):
-        lines.append(f'AUTOCONTROLLER_TOOL_UNSET_{name}=1')
+        if TOOL_ENV_NAME_RE.fullmatch(name):
+            lines.append(f'AUTOCONTROLLER_TOOL_UNSET_{name}=1')
     _write_private(base / TOOL_ENV_FILE, '\n'.join(lines) + '\n')
 
 
@@ -486,6 +498,8 @@ def managed_env(base_env, root: Path = ROOT, *, write_tool_env: bool = False) ->
     config_dir = base / 'config'
     _check_config(config_dir)
     env.update({
+        # Always set, so managed-runtime-shell finds tool-env on the default state path too.
+        ENV_STATE: str(base),
         'HOME': str(base / 'home'),
         'XDG_CONFIG_HOME': str(base / 'home' / '.config'),
         'XDG_DATA_HOME': str(base / 'data'),
@@ -667,27 +681,27 @@ PROJECT_CONFIG_NAMES = ('opencode.json', 'opencode.jsonc', '.opencode/opencode.j
 PROJECT_PLUGIN_DIRS = ('.opencode/plugin', '.opencode/plugins')
 
 
-def _git_root(cwd: Path) -> Path | None:
-    """The nearest directory at or above cwd that contains `.git`, or None outside a repository."""
-    for candidate in (cwd, *cwd.parents):
-        if (candidate / '.git').exists():
-            return candidate
-    return None
+def _project_dirs(cwd: Path) -> list[Path]:
+    """Every directory from cwd up to the OUTERMOST ancestor holding `.git` or `.hg`, or up to / without one.
+
+    OpenCode picks the outermost repository root (findLast over the ancestors), so a nested repository
+    does not hide a plugin at the outer root, and a directory between cwd and the root is checked too (K3).
+    """
+    ancestors = [cwd, *cwd.parents]
+    markers = [i for i, d in enumerate(ancestors) if (d / '.git').exists() or (d / '.hg').exists()]
+    end = markers[-1] + 1 if markers else len(ancestors)
+    return ancestors[:end]
 
 
 def _project_plugin_refusals(cwd: Path) -> list[str]:
-    """Project-level OpenCode plugin sources in cwd and its git root.
+    """Project-level OpenCode plugin sources on the path from cwd to the outermost repository root.
 
     The managed config refuses plugins, but OpenCode still loads a project's own plugins for a `run`:
     `opencode.json`/`.opencode/opencode.json(c)` with a `plugin`/`plugins` key, and any file under
     `.opencode/plugin(s)`. This lists each one found; an unreadable project config counts as a refusal.
     """
     found = []
-    dirs = [cwd]
-    root = _git_root(cwd)
-    if root is not None and root != cwd:
-        dirs.append(root)
-    for base in dirs:
+    for base in _project_dirs(cwd):
         for rel in PROJECT_CONFIG_NAMES:
             path = base / rel
             if not path.is_file() or path.is_symlink():
@@ -733,9 +747,12 @@ def _passthrough(argv: list[str], root: Path) -> int:
     if head == 'run':
         # Every `run` (managed server or --standalone) loads the project's own plugins: refuse before exec.
         _refuse_project_plugins(Path.cwd())
-    # Client passthroughs never write tool-env (only `runtime serve` does). A --standalone run gets no
-    # tool-env either: its tool commands restore only the real HOME/XDG, not the other caller variables.
+    # Client passthroughs never write tool-env (only `runtime serve` does). A --standalone run must not
+    # source a tool-env left by `serve`, so its state var is emptied: its tool commands keep the managed
+    # HOME/XDG and get no caller restore data at all (see docs/RUNTIME.md).
     env = managed_env(os.environ, root)
+    if head == 'run' and '--standalone' in argv:
+        env[ENV_STATE] = ''
     if head == 'api' or (head == 'run' and '--standalone' not in argv):
         if any(arg == '--server' or arg.startswith('--server=') for arg in argv):
             _fail('--server is set by the launcher for the managed server; do not pass it')

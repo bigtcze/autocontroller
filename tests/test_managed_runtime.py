@@ -301,7 +301,7 @@ class ManagedEnvTests(unittest.TestCase):
         self.assertIn("AUTOCONTROLLER_TOOL_ORIG_HOME='/home/example'", tool_env)
         self.assertIn("AUTOCONTROLLER_TOOL_ORIG_XDG_DATA_HOME='/home/example/.local/share'", tool_env)
         self.assertIn('AUTOCONTROLLER_TOOL_UNSET_XDG_CONFIG_HOME=1', tool_env)
-        self.assertFalse([k for k in env if k.startswith('AUTOCONTROLLER_')])
+        self.assertEqual([k for k in env if k.startswith('AUTOCONTROLLER_')], ['AUTOCONTROLLER_RUNTIME_STATE'])
         self.assertNotIn('OPENCODE', env)
         self.assertNotIn('OPENCODE_SERVER_PASSWORD', env)
         self.assertNotIn('OPENCODE_PASSWORD', env)
@@ -364,9 +364,43 @@ class ManagedEnvTests(unittest.TestCase):
         mr.managed_env({'PATH': '/usr/bin', 'SSH_AUTH_SOCK': '/run/ssh.sock'}, self.root)
         self.assertFalse((self.state / 'tool-env').exists(), 'default managed_env must not write tool-env')
 
-    def test_refuses_a_caller_value_with_a_newline_instead_of_writing_it_unsafely(self):
-        with self.assertRaises(mr.ManagedRuntimeError):
-            mr.managed_env({'PATH': '/usr/bin', 'SSH_AUTH_SOCK': 'line1\nline2'}, self.root, write_tool_env=True)
+    def test_skips_a_caller_value_with_a_newline_or_nul_and_still_starts(self):
+        env = mr.managed_env({'PATH': '/usr/bin', 'SSH_AUTH_SOCK': 'line1\nline2', 'EDITOR': 'vi\0x',
+                              'GIT_SSH_COMMAND': 'ssh -v'}, self.root, write_tool_env=True)
+        self.assertEqual(env['PATH'], '/usr/bin')
+        text = (self.state / 'tool-env').read_text(encoding='utf-8')
+        self.assertNotIn('SSH_AUTH_SOCK', text)
+        self.assertNotIn('EDITOR', text)
+        self.assertIn("AUTOCONTROLLER_TOOL_ORIG_GIT_SSH_COMMAND='ssh -v'", text)
+
+    def test_managed_env_always_sets_the_state_var_to_the_resolved_base(self):
+        env = mr.managed_env({'PATH': '/usr/bin'}, self.root)
+        self.assertEqual(env['AUTOCONTROLLER_RUNTIME_STATE'], str(self.state))
+        self.assertEqual(env['AUTOCONTROLLER_RUNTIME_STATE'], str(mr.state_dir(self.root)))
+
+    def test_bad_names_and_bash_functions_are_never_written_to_tool_env(self):
+        base = {'PATH': '/usr/bin', 'my-var': 'dash', 'x$(touch /tmp/pwned)': 'inject',
+                'BASH_FUNC_foo%%': '() { echo pwned; }', 'GOOD_NAME': 'kept', '1LEADING': 'digit'}
+        mr.managed_env(base, self.root, write_tool_env=True)
+        text = (self.state / 'tool-env').read_text(encoding='utf-8')
+        self.assertIn("AUTOCONTROLLER_TOOL_ORIG_GOOD_NAME='kept'", text)
+        for bad in ('my-var', 'x$(touch', 'BASH_FUNC_', '1LEADING'):
+            self.assertNotIn(bad, text)
+        for line in text.splitlines():
+            if line.startswith('AUTOCONTROLLER_TOOL_'):
+                self.assertRegex(line, r"^AUTOCONTROLLER_TOOL_(ORIG|UNSET)_[A-Za-z_][A-Za-z0-9_]*=")
+
+    def test_a_bash_function_export_does_not_stop_runtime_serve_from_starting(self):
+        env = mr.managed_env({'PATH': '/usr/bin', 'BASH_FUNC_ls%%': '() { echo x; }'}, self.root,
+                             write_tool_env=True)
+        self.assertEqual(env['PATH'], '/usr/bin')
+
+    def test_names_for_bash_sourcing_must_be_plain_identifiers(self):
+        self.assertIsNotNone(mr.TOOL_ENV_NAME_RE.fullmatch('SSH_AUTH_SOCK'))
+        for bad in ('my-var', 'x$(touch', 'a b', ''):
+            self.assertIsNone(mr.TOOL_ENV_NAME_RE.fullmatch(bad), bad)
+
+
 
     def test_sets_the_fixed_isolation_flags_and_inline_config(self):
         env = mr.managed_env({}, self.root)
@@ -498,6 +532,16 @@ class ClientInjectionTests(unittest.TestCase):
         self.assertNotIn('OPENCODE_PASSWORD', env)
         self.assertIsNone(code)
 
+    def test_standalone_run_sets_an_empty_state_var_so_tool_env_is_not_sourced(self):
+        _, call = self._run(['run', '--standalone', 'prompt'])
+        self.assertEqual(call.args[2]['AUTOCONTROLLER_RUNTIME_STATE'], '')
+        self.assertEqual(call.args[2]['HOME'], str(self.state / 'home'))
+
+    def test_client_run_keeps_the_resolved_state_var(self):
+        self._server()
+        _, call = self._run(['run', 'prompt'])
+        self.assertEqual(call.args[2]['AUTOCONTROLLER_RUNTIME_STATE'], str(self.state))
+
     def test_other_commands_exec_with_managed_env_only(self):
         _, call = self._run(['debug', 'paths'])
         self.assertEqual(call.args[1], [self.opencode, 'debug', 'paths'])
@@ -551,6 +595,36 @@ class ClientInjectionTests(unittest.TestCase):
         sub = project / 'src'
         sub.mkdir()
         code, call = self._run_in(sub, ['run', 'prompt'])
+        self.assertEqual(code, 1)
+        self.assertIsNone(call)
+
+    def test_run_refuses_a_plugin_in_an_intermediate_directory_above_cwd(self):
+        self._server()
+        project = self._project({})
+        (project / '.opencode' / 'plugin').mkdir(parents=True)
+        (project / '.opencode' / 'plugin' / 'x.js').write_text('export default {}', encoding='utf-8')
+        sub = project / 'packages' / 'app'
+        sub.mkdir(parents=True)
+        code, call = self._run_in(sub, ['run', 'prompt'])
+        self.assertEqual(code, 1)
+        self.assertIsNone(call)
+
+    def test_run_refuses_an_outer_root_plugin_when_cwd_is_in_a_nested_repository(self):
+        self._server()
+        outer = self._project({'.opencode/plugin/x.js': 'export default {}'})
+        nested = outer / 'vendor' / 'inner'
+        (nested / '.git').mkdir(parents=True)
+        code, call = self._run_in(nested, ['run', 'prompt'])
+        self.assertEqual(code, 1)
+        self.assertIsNone(call)
+
+    def test_run_refuses_a_plugin_at_an_hg_root(self):
+        self._server()
+        project = self.base / 'hg-project'
+        (project / '.hg').mkdir(parents=True)
+        (project / '.opencode' / 'plugin').mkdir(parents=True)
+        (project / '.opencode' / 'plugin' / 'x.js').write_text('export default {}', encoding='utf-8')
+        code, call = self._run_in(project, ['run', 'prompt'])
         self.assertEqual(code, 1)
         self.assertIsNone(call)
 
@@ -688,6 +762,22 @@ class ShellGuardTests(unittest.TestCase):
         result = self._shell('relative/state')
         self.assertEqual(result.returncode, 70, result.stdout)
         self.assertIn('must be absolute', result.stderr)
+
+    def test_xdg_runtime_dir_is_restored_while_only_the_five_managed_xdg_names_are_excluded(self):
+        self._tool_env("AUTOCONTROLLER_TOOL_ORIG_XDG_RUNTIME_DIR='/run/user/1000'\n"
+                       "AUTOCONTROLLER_TOOL_ORIG_XDG_DATA_HOME='/home/example/.local/share'\n")
+        result = self._shell(self.state)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        seen = self._seen(result)
+        self.assertEqual(seen['XDG_RUNTIME_DIR'], '/run/user/1000')
+        self.assertEqual(seen['XDG_DATA_HOME'], '/home/example/.local/share')
+
+    def test_an_empty_state_var_skips_tool_env_entirely(self):
+        self._tool_env("AUTOCONTROLLER_TOOL_ORIG_SSH_AUTH_SOCK='/run/ssh.sock'\n")
+        result = self._shell('')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn('SSH_AUTH_SOCK', self._seen(result))
+        self.assertEqual(self._seen(result)['HOME'], '/tmp/state/rt-home')
 
     def test_no_state_path_runs_without_tool_env_and_keeps_the_real_home(self):
         result = self._shell(None)

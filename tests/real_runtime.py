@@ -85,22 +85,39 @@ def base_dir() -> Path:
 class RealRuntime:
     """One isolated run: temp repo, poisoned personal HOME, managed state, fixture and a live `runtime serve`."""
 
-    def __init__(self, test):
+    def __init__(self, test, *, default_state=False):
+        """default_state=True runs `runtime serve` from a temporary install root WITHOUT AUTOCONTROLLER_RUNTIME_STATE,
+        so the state lands at the default <root>/state/runtime. The install root holds symlinks to the
+        checkout's launcher, shell, lock and pinned packages; the checkout's own state dir is never used."""
         self.test = test
         self.base = base_dir()
         test.addCleanup(shutil.rmtree, self.base, True)
         self.repo = self.base / 'repo'
         self.home = self.base / 'personal-home'
-        self.state = self.base / 'state'
         self.env = offline_env(os.environ)
-        self.env['AUTOCONTROLLER_RUNTIME_STATE'] = str(self.state)
         self.env['HOME'] = str(self.home)
         self.env['XDG_CONFIG_HOME'] = str(self.home / '.config')
+        self.install_root = ROOT
+        if default_state:
+            self.install_root = self.base / 'install'
+            self.install_root.mkdir(mode=0o700)
+            # The launcher and shell are COPIED: managed_runtime resolves ROOT from its own real path, so a symlink
+            # would send the state dir back into the checkout. The lock and pinned packages are symlinked (read-only).
+            for name in ('managed_runtime.py', 'managed-runtime-shell'):
+                shutil.copy2(ROOT / name, self.install_root / name)
+            for name in ('runtime.lock.json', 'runtime', 'licenses'):
+                (self.install_root / name).symlink_to(ROOT / name)
+            self.state = self.install_root / 'state' / 'runtime'
+        else:
+            self.env['AUTOCONTROLLER_RUNTIME_STATE'] = str(self.base / 'state')
+            self.state = self.base / 'state'
+        self.launcher_path = self.install_root / 'managed_runtime.py'
         self._make_repo()
         self._poison_home()
         self.fixture = LLMFixture()
         self.fixture.__enter__()
         test.addCleanup(self.fixture.__exit__, None, None, None)
+        self.state.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.state.mkdir(mode=0o700)
         (self.state / 'config').mkdir(mode=0o700)
         (self.state / 'config' / 'opencode.json').write_text(
@@ -136,7 +153,8 @@ class RealRuntime:
     def start(self):
         # The launcher's output goes to a file, never an unread pipe: a full pipe would block the server.
         self.serve_log = open(self.base / 'serve.log', 'wb')
-        self.server = subprocess.Popen([sys.executable, str(LAUNCHER), 'runtime', 'serve'], cwd=str(ROOT),
+        self.server = subprocess.Popen([sys.executable, str(self.launcher_path), 'runtime', 'serve'],
+                                       cwd=str(self.install_root),
                                        env=self.env, stdin=subprocess.DEVNULL,
                                        stdout=self.serve_log, stderr=subprocess.STDOUT)
         self.test.addCleanup(self._assert_clean_stop)
@@ -180,7 +198,7 @@ class RealRuntime:
 
     def launcher(self, *args, cwd=None, timeout=TIMEOUT, extra_env=None):
         env = {**self.env, **(extra_env or {})}
-        return subprocess.run([sys.executable, str(LAUNCHER), *args], cwd=str(cwd or self.repo), env=env,
+        return subprocess.run([sys.executable, str(self.launcher_path), *args], cwd=str(cwd or self.repo), env=env,
                               capture_output=True, text=True, timeout=timeout)
 
     def run_json(self, prompt, *, title='e2e', session=None):

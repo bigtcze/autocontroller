@@ -296,6 +296,32 @@ class ServerEnvironmentTests(_Base):
         self.assertEqual(seen, 'unset|unset|ok', 'credentials are absent from tool commands; markers are not')
 
 
+class DefaultStateTests(unittest.TestCase):
+    """Serve WITHOUT AUTOCONTROLLER_RUNTIME_STATE in the caller env (default <root>/state/runtime) still
+    gives tool commands the caller's HOME and non-credential variables."""
+
+    def setUp(self):
+        rr.require_real_runtime(self)
+        self.rt = rr.RealRuntime(self, default_state=True)
+
+    def test_tool_command_sees_caller_home_and_a_non_credential_marker_on_the_default_state_path(self):
+        self.rt.env['SSH_AUTH_SOCK'] = '/run/k1/ssh-agent.sock'
+        self.rt.env['AUTOCONTROLLER_TEST_TOOL_MARKER'] = 'ok'
+        self.rt.env['OPENAI_API_KEY'] = 'poison-openai-k1'
+        self.rt.start()
+        self.assertNotIn('AUTOCONTROLLER_RUNTIME_STATE', self.rt.env)
+        self.assertTrue((self.rt.state / 'tool-env').is_file())
+        self.rt.fixture.script(
+            {'tool': 'shell', 'args': {'command': 'printf "%s|%s|%s|%s\\n" "$HOME" "${SSH_AUTH_SOCK-unset}" '
+                                                  '"${AUTOCONTROLLER_TEST_TOOL_MARKER-unset}" '
+                                                  '"${OPENAI_API_KEY-unset}" > seen-k1.txt'}},
+            {'text': 'DONE'})
+        result, _ = self.rt.run_json('check default state tool env', title='default-state')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        seen = (self.rt.repo / 'seen-k1.txt').read_text(encoding='utf-8').strip()
+        self.assertEqual(seen, f'{self.rt.home}|/run/k1/ssh-agent.sock|ok|unset')
+
+
 class ProjectPluginTests(_Base):
     """Project plugins are refused by the launcher's run preflight; the server API still loads them (#118)."""
 
