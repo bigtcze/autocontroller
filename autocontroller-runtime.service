@@ -1,0 +1,18 @@
+[Unit]
+Description=AutoController managed OpenCode and Engram runtime
+
+[Service]
+Type=simple
+ExecStart=%h/scripts/autocontroller/managed_runtime.py runtime serve
+WorkingDirectory=%h/scripts/autocontroller
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=30
+KillMode=mixed
+UMask=0077
+NoNewPrivileges=true
+Environment=PYTHONUNBUFFERED=1
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+
+[Install]
+WantedBy=default.target

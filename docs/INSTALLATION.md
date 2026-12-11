@@ -17,7 +17,7 @@ This page covers installing AutoController on a dedicated Linux host and complet
 - **A repository you control** whose default branch can enforce the `required` status check. Repositories that cannot use branch protection or rulesets cannot be onboarded until their plan allows requiring the check. Some private repositories on plans without these features are in this position.
 - **Network access** to GitHub.
 
-The controller does not install, modify or upgrade OpenCode or Oh My OpenCode Slim.
+The controller does not modify or upgrade your OpenCode or Oh My OpenCode Slim installation. It installs its own pinned OpenCode package for the managed runtime, isolated from yours; agent sessions do not use it yet (see [RUNTIME.md](RUNTIME.md)).
 
 ## Install from a published release (recommended)
 
@@ -59,7 +59,7 @@ What `install.sh` does:
 - installs the program files to `~/scripts/autocontroller`, links the user unit into `~/.config/systemd/user`, and links the CLI at `~/.local/bin/autocontroller`;
 - starts guided onboarding.
 
-Engram installs on the first service start. Its stable release is checked again at each boot.
+The installer also installs the pinned OpenCode and Engram runtime packages under `~/scripts/autocontroller/runtime/`, checksum-verified against `runtime.lock.json`. It links `autocontroller-runtime.service` but does not enable or start it. Engram is staged from that package on the first service start. See [RUNTIME.md](RUNTIME.md).
 
 ## Onboarding
 
@@ -115,5 +115,6 @@ Run `autocontroller add`, or `autocontroller add URL`, from a normal terminal. E
 - Program files: `~/scripts/autocontroller`.
 - Runtime data (`config.json`, `state/`, logs): inside the installed directory. These are private and must never be committed to the source repository.
 - Managed checkouts: `~/repositories`.
-- Unit link: `~/.config/systemd/user/autocontroller.service`.
+- Pinned runtime packages: `~/scripts/autocontroller/runtime/`; managed runtime state: `~/scripts/autocontroller/state/runtime/` (see [RUNTIME.md](RUNTIME.md)).
+- Unit links: `~/.config/systemd/user/autocontroller.service` and `autocontroller-runtime.service` (linked, not enabled).
 - CLI link: `~/.local/bin/autocontroller`. If `~/.local/bin` is not on your interactive `PATH`, use the full path.

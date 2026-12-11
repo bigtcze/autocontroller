@@ -34,8 +34,22 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## External dependencies (not vendored)
+## Bundled runtime (release assets, not in the repository)
 
-Engram, OpenCode, OMO Slim, GitHub CLI and mise are installed separately and
-are governed by their own licenses. No third-party binaries are included in
-this repository.
+Each release pins and attaches unmodified upstream binaries, recorded with
+their versions, sources, commits and checksums in `runtime.lock.json`. The
+license texts are in `licenses/`, and each installed package carries its
+`LICENSE`:
+
+- OpenCode 2.5.1 (https://github.com/anomalyco/opencode, tag `v2.5.1`):
+  MIT License, Copyright (c) 2025 opencode. See `licenses/opencode.txt`.
+- Engram 3.7.2 (https://github.com/Gentleman-Programming/engram, tag
+  `v3.7.2`): MIT License, Copyright (c) 2026 Alan Buscaglia. See
+  `licenses/engram.txt`.
+
+No third-party binaries are committed to this repository.
+
+## External dependencies (not bundled)
+
+Oh My OpenCode Slim, an operator's own OpenCode installation, GitHub CLI and
+mise are installed separately and are governed by their own licenses.

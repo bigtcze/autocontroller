@@ -185,6 +185,12 @@ jobs:
             echo "Rebuilt archive $actual differs from artifacts $EXPECTED_SHA256" >&2
             exit 1
           fi
+      - name: Fetch pinned runtime archives named by the verified lock
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          python3 release_artifacts.py fetch-runtime --dist "$RUNNER_TEMP/publish" --tag "$TAG"
       - name: Create verified draft, then publish by release ID
         env:
           GH_TOKEN: ${{ github.token }}

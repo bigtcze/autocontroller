@@ -25,11 +25,15 @@ import controller_db as cdb  # noqa: E402
 from controller_db import seed_budget, seed_quota  # noqa: E402
 
 
-def write_manifest(target: Path):
-    """Whole-tree manifest, as a release archive ships: every installed file, including program directories."""
+def write_manifest(target: Path, skip=()):
+    """Whole-tree manifest, as a release archive ships: every installed file, including program directories.
+
+    Names in `skip` are left out (a test that removed a file from the tree and wants the manifest to match).
+    """
     names = sorted(ra.EXECUTABLE_PROGRAM_FILES + ra.DATA_PROGRAM_FILES)
     for name in ra.DATA_PROGRAM_DIRS:
         names += sorted(p.relative_to(target).as_posix() for p in (target / name).rglob('*') if p.is_file())
+    names = [n for n in names if n not in skip]
     lines = [f'{hashlib.sha256((target / name).read_bytes()).hexdigest()}  {name}' for name in sorted(set(names))]
     (target / 'MANIFEST.sha256').write_text('\n'.join(lines) + '\n')
 
@@ -130,6 +134,25 @@ class IntegrityTest(unittest.TestCase):
         failures, _ = self.diagnose()
         self.assertTrue(any('unit link is dangling' in f for f in failures), failures)
 
+    def test_dangling_owned_runtime_unit_link_is_a_failure(self):
+        (self.target / lc.RUNTIME_UNIT).write_text('[Unit]\n')
+        (self.unit_dir / lc.RUNTIME_UNIT).symlink_to(self.target / lc.RUNTIME_UNIT)
+        (self.target / lc.RUNTIME_UNIT).unlink()
+        failures, _ = self.diagnose()
+        self.assertTrue(any('runtime unit link is dangling' in f for f in failures), failures)
+
+    def test_runtime_unit_link_is_not_expected_when_the_release_has_no_runtime_unit(self):
+        # An older tree ships no autocontroller-runtime.service: no runtime link is expected, so none is reported.
+        (self.target / lc.RUNTIME_UNIT).unlink()
+        write_manifest(self.target, skip={lc.RUNTIME_UNIT})
+        _, warnings = self.diagnose()
+        self.assertFalse(any('runtime unit link' in w for w in warnings), warnings)
+
+    def test_missing_runtime_unit_link_is_a_warning_when_the_release_ships_it(self):
+        (self.target / lc.RUNTIME_UNIT).write_text('[Unit]\n')
+        _, warnings = self.diagnose()
+        self.assertTrue(any('runtime unit link is missing' in w for w in warnings), warnings)
+
     def test_link_pointing_elsewhere_is_only_a_warning(self):
         other = self.links / 'elsewhere.py'
         other.write_text('x')
@@ -221,7 +244,7 @@ class RealArchiveInstallTest(unittest.TestCase):
         # Every file the repository ships, including ones the install never copies (docs, vmtest).
         repo_files = {'README.md': 'readme\n', 'config.example.json': '{"projects": []}\n',
                       'autocontroller.service': '[Unit]\n', 'install.sh': '#!/usr/bin/env bash\n'}
-        for name in ra.EXECUTABLE_PROGRAM_FILES:
+        for name in ra.EXECUTABLE_PROGRAM_FILES + ra.DATA_PROGRAM_FILES:
             repo_files.setdefault(name, f'# {name}\n')
         # N6: a release must declare its program lists as literals; build reads them from this file.
         repo_files['release_artifacts.py'] = (ROOT / 'release_artifacts.py').read_text(encoding='utf-8')

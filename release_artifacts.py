@@ -29,9 +29,11 @@ import release_policy as releases
 # Source of truth for install.sh. tests/test_release_artifacts.py checks install.sh against these lists.
 EXECUTABLE_PROGRAM_FILES = ('autonomy-controller.py', 'opencode-project-safe.py', 'opencode_probe.py', 'ai_quota.py',
                             'release_policy.py', 'release_artifacts.py', 'memory.py', 'bootstrap_policy.py',
-                            'github_api.py', 'onboarding.py', 'lifecycle.py', 'storage.py', 'install.sh')
-DATA_PROGRAM_FILES = ('README.md', 'config.example.json', 'autocontroller.service')
-DATA_PROGRAM_DIRS = ('skills', 'standards', 'tests')
+                            'github_api.py', 'onboarding.py', 'lifecycle.py', 'storage.py', 'install.sh',
+                            'managed_runtime.py', 'managed-runtime-shell')
+DATA_PROGRAM_FILES = ('README.md', 'config.example.json', 'autocontroller.service', 'autocontroller-runtime.service',
+                      'runtime.lock.json', 'LICENSE', 'THIRD_PARTY.md')
+DATA_PROGRAM_DIRS = ('skills', 'standards', 'tests', 'licenses')
 GENERATED_FILES = ('VERSION', 'MANIFEST.sha256', 'PROGRAM.json')
 PROGRAM_LISTS = ('EXECUTABLE_PROGRAM_FILES', 'DATA_PROGRAM_FILES', 'DATA_PROGRAM_DIRS')
 PROGRAM_KINDS = {'EXECUTABLE_PROGRAM_FILES': 'executable', 'DATA_PROGRAM_FILES': 'data',
@@ -365,6 +367,77 @@ def verify_manifest(files: dict[str, bytes]):
             raise ArtifactError(f'MANIFEST.sha256 mismatch for {name}')
 
 
+def _lock_from_archive(dist: Path, tag: str) -> dict:
+    """runtime.lock.json as carried by the verified archive (never the running checkout's copy)."""
+    files = verify(dist, tag)
+    if 'runtime.lock.json' not in files:
+        raise ArtifactError('archive has no runtime.lock.json')
+    try:
+        doc = json.loads(files['runtime.lock.json'].decode('utf-8'))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ArtifactError(f'runtime.lock.json is not valid JSON: {exc}') from exc
+    if not isinstance(doc, dict) or not isinstance(doc.get('components'), dict):
+        raise ArtifactError('runtime.lock.json has no components')
+    return doc
+
+
+def _runtime_entries(dist: Path, tag: str) -> list[dict]:
+    """Lock-pinned runtime archives from the verified release archive, with whether each file in dist matches.
+
+    `ok` is True only for a regular file whose size and SHA256 equal the lock pin. Lazy import: this module
+    must keep working without managed_runtime (v1-style imports).
+    """
+    import managed_runtime as mr
+    dist = Path(dist)
+    try:
+        components = mr.validate_lock_doc(_lock_from_archive(dist, tag))
+    except mr.ManagedRuntimeError as exc:
+        raise ArtifactError(str(exc)) from exc
+    entries = []
+    for name in mr.COMPONENTS:
+        comp = components[name]
+        path = dist / comp['asset']
+        ok = False
+        if path.is_file() and not path.is_symlink():
+            data = path.read_bytes()
+            ok = len(data) == comp['archive_size'] and hashlib.sha256(data).hexdigest() == comp['archive_sha256']
+        entries.append({'asset': comp['asset'], 'url': comp['url'], 'archive_sha256': comp['archive_sha256'],
+                        'archive_size': comp['archive_size'], 'ok': ok})
+    return entries
+
+
+def runtime_assets(dist: str | Path, tag: str) -> list[dict]:
+    """The runtime archives publish uploads: each must already be in dist and match its lock pin, else refused."""
+    entries = _runtime_entries(Path(dist), tag)
+    for entry in entries:
+        if not entry['ok']:
+            raise ArtifactError(f'runtime archive {entry["asset"]} is missing or does not match runtime.lock.json')
+    return entries
+
+
+def fetch_runtime(dist: str | Path, tag: str, *, download=None) -> list[str]:
+    """Download each missing or mismatched runtime archive the verified lock pins into dist; SHA256 checked.
+
+    Matching files already in dist are kept. Returns the asset names written.
+    """
+    import managed_runtime as mr
+    dist = Path(dist)
+    fetched = []
+    for entry in _runtime_entries(dist, tag):
+        if entry['ok']:
+            continue
+        data = (download or mr._default_download)(entry['url'], entry['archive_size'])
+        if len(data) != entry['archive_size'] or hashlib.sha256(data).hexdigest() != entry['archive_sha256']:
+            raise ArtifactError(f'downloaded {entry["asset"]} does not match runtime.lock.json')
+        target = dist / entry['asset']
+        if target.is_symlink():
+            target.unlink()
+        target.write_bytes(data)
+        os.chmod(target, 0o644)
+        fetched.append(entry['asset'])
+    return fetched
+
+
 def safe_extract(archive: str | Path, dest: str | Path) -> list[str]:
     """Extract the validated members (prefix stripped) into a new or empty dest. Returns written paths."""
     match = re.fullmatch(r'autocontroller-(v\d+\.\d+\.\d+)\.tar\.gz', Path(archive).name)
@@ -480,12 +553,12 @@ def _created_drafts(repo: str, tag: str) -> list[dict]:
 
 
 def _verify_draft(repo: str, release_id: int, expected: dict[str, str]):
-    """Exactly the two expected assets, each with a GitHub digest equal to the local SHA256."""
+    """Exactly the expected assets, each with a GitHub digest equal to the local SHA256."""
     detail = _gh_json('api', f'repos/{repo}/releases/{release_id}')
     assets = detail.get('assets') if isinstance(detail, dict) else None
     if not isinstance(assets, list) or len(assets) != len(expected) or \
             sorted(str(a.get('name')) for a in assets if isinstance(a, dict)) != sorted(expected):
-        raise ArtifactError(f'draft {release_id} must have exactly the two release assets')
+        raise ArtifactError(f'draft {release_id} must have exactly the release assets: {", ".join(sorted(expected))}')
     for asset in assets:
         name = asset.get('name')
         digest = asset.get('digest')
@@ -522,13 +595,18 @@ def publish(repo: str, tag: str, dist_dir: str | Path, *, notes_file: str) -> st
             expected[name] = hashlib.sha256((dist / name).read_bytes()).hexdigest()
         except OSError as exc:
             raise ArtifactError(f'cannot read {name}: {exc}') from exc
+    # The runtime archives the verified release archive's own lock names. Each must be present in dist and
+    # match its lock digest before any GitHub call: a missing or wrong archive never reaches the draft.
+    for asset in runtime_assets(dist, tag):
+        expected[asset['asset']] = asset['archive_sha256']
     listing = _gh_pages(f'repos/{repo}/releases?per_page=100')
     if _tagged(listing, tag, draft=False):
         raise ArtifactError(f'a published release for {tag} already exists; refusing to replace it')
     for row in _tagged(listing, tag, draft=True):
         _discard_draft(repo, _release_id(row))
+    upload = [str(dist / name) for name in sorted(expected)]
     _gh('release', 'create', tag, '--repo', repo, '--verify-tag', '--draft', '--notes-file', str(notes_file),
-        str(dist / archive), str(dist / 'SHA256SUMS'))
+        *upload)
     drafts = _created_drafts(repo, tag)
     if len(drafts) != 1:
         for row in drafts:
@@ -556,7 +634,7 @@ def publish(repo: str, tag: str, dist_dir: str | Path, *, notes_file: str) -> st
             raise ArtifactError(f'{exc}; also could not delete draft {rid}: {cleanup}; '
                                 f'delete it manually with `gh api -X DELETE repos/{repo}/releases/{rid}`') from exc
         raise
-    return f'published {tag} as release {rid} after verifying both assets'
+    return f'published {tag} as release {rid} after verifying {len(expected)} assets'
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -576,6 +654,9 @@ def main(argv: list[str] | None = None) -> int:
     q.add_argument('--tag', required=True)
     q.add_argument('--sha', required=True)
     q.add_argument('--checkout', default='.')
+    f = sub.add_parser('fetch-runtime')
+    f.add_argument('--dist', required=True)
+    f.add_argument('--tag', required=True)
     p = sub.add_parser('publish')
     p.add_argument('--repo', required=True)
     p.add_argument('--tag', required=True)
@@ -593,6 +674,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == 'verify':
             verify(args.dist, args.tag, args.commit)
             print(f'verified {ARCHIVE_NAME.format(tag=args.tag)}')
+            return 0
+        if args.command == 'fetch-runtime':
+            for name in fetch_runtime(args.dist, args.tag):
+                print(f'fetched {name}')
             return 0
         errors = qualify(args.repo, args.tag, args.sha, Path(args.checkout))
         for error in errors:

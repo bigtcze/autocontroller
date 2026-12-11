@@ -23,7 +23,7 @@ A failed activation while the service is running is fatal: the controller exits 
 `autocontroller update` installs the latest stable release from `update_repository` (see [CONFIGURATION.md](CONFIGURATION.md)), or the release given by `--tag vX.Y.Z`.
 
 1. **Confirm.** It asks for confirmation unless `--yes` is given.
-2. **Verify before stopping anything.** It downloads the archive and `SHA256SUMS`. It checks each against the digest GitHub reports for the asset, and checks the archive's `MANIFEST.sha256`.
+2. **Verify before stopping anything.** It downloads the archive and `SHA256SUMS`. It checks each against the digest GitHub reports for the asset, and checks the archive's `MANIFEST.sha256`. It then fetches the pinned runtime archives named by the new release's `runtime.lock.json`, checks them and installs them under `runtime/` (see [RUNTIME.md](RUNTIME.md)). A failure here stops the update with nothing changed.
 3. **Refuse downgrades.** An older release is refused.
 4. **Drain workers.** It asks the workers to park at a safe point. The drain timeout is 3600 seconds by default (`--drain-timeout`). If they do not park in time, the service is left running and nothing is replaced.
 5. **Stop and swap.** It stops the service and swaps in the new program files. The config, `state/` and checkouts are not touched.

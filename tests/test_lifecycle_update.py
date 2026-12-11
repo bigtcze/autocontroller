@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 import lifecycle as lc  # noqa: E402
 import release_artifacts as ra  # noqa: E402
+import release_fixture as rf  # noqa: E402
 
 REPO = 'example-owner/autocontroller'
 GIT_ENV = {'GIT_AUTHOR_NAME': 't', 'GIT_AUTHOR_EMAIL': 't@example.invalid',
@@ -136,16 +137,29 @@ class FakeService:
         return True
 
 
+def no_network_download(url, limit):
+    """The default pinned-URL download for every offline test: any call is a bug in the test, so it fails loudly."""
+    raise AssertionError(f'network download attempted in an offline test: {url}')
+
+
 class FakeGitHub:
-    def __init__(self, repo_dir: Path, dist: Path):
+    def __init__(self, repo_dir: Path, dist: Path, archives_by_sha: dict | None = None):
         self.repo_dir = repo_dir
         self.dist = dist
         self.releases: dict[str, dict] = {}
         self.tags: dict[str, str] = {}
         self.calls: list[tuple] = []
         self.tamper: str | None = None
+        # sha256 of a fake runtime archive -> its bytes: the World's fakes, from which a commit's lock is served.
+        self.archives_by_sha: dict[str, bytes] = {} if archives_by_sha is None else archives_by_sha
 
-    def publish(self, tag: str, commit: str, *, draft=False, prerelease=False):
+    def publish(self, tag: str, commit: str, *, draft=False, prerelease=False, runtime: dict | None = None):
+        """Publish a release. `runtime` maps each pinned runtime asset name to its bytes (uploaded as assets).
+
+        By default the runtime archives registered for this commit by World._commit are uploaded.
+        """
+        if runtime is None:
+            runtime = self._runtime_for(commit)
         out = self.dist / tag
         out.mkdir(parents=True, exist_ok=True)
         ra.build(self.repo_dir, tag, commit, out)
@@ -153,9 +167,33 @@ class FakeGitHub:
         for name in (ra.ARCHIVE_NAME.format(tag=tag), 'SHA256SUMS'):
             digest = hashlib.sha256((out / name).read_bytes()).hexdigest()
             assets.append({'name': name, 'digest': f'sha256:{digest}'})
+        for name, data in (runtime or {}).items():
+            (out / name).write_bytes(data)
+            assets.append({'name': name, 'digest': f'sha256:{hashlib.sha256(data).hexdigest()}'})
         self.releases[tag] = {'tag_name': tag, 'draft': draft, 'prerelease': prerelease,
                               'published_at': None if draft else '2026-01-01T00:00:00Z', 'assets': assets}
         self.tags[tag] = commit
+
+    def _runtime_for(self, commit: str) -> dict:
+        """The runtime assets a release of `commit` carries, derived from the commit's own tree.
+
+        A commit whose tree has no runtime.lock.json (a v1-style release) publishes none. A commit that has one
+        publishes the fake archives its lock pins; a lock whose archives the World never built is a fixture error.
+        """
+        try:
+            lock_text = subprocess.run(['git', 'show', f'{commit}:runtime.lock.json'], cwd=str(self.repo_dir),
+                                       env=GIT_ENV, capture_output=True, text=True, check=True,
+                                       timeout=120).stdout
+        except subprocess.CalledProcessError:
+            return {}
+        lock = json.loads(lock_text)
+        assets = {}
+        for comp in lock['components'].values():
+            data = self.archives_by_sha.get(comp['archive_sha256'])
+            if data is None:
+                raise AssertionError(f'fixture error: no fake archive matches the lock of {commit}')
+            assets[comp['asset']] = data
+        return assets
 
     def release(self, repo, tag=None):
         self.calls.append(('release', tag))
@@ -175,6 +213,10 @@ class FakeGitHub:
         if self.tamper == name:
             data += b'x'
         (dest / name).write_bytes(data)
+
+    def drop_asset(self, tag: str, name: str):
+        """Remove one asset from the published release (a runtime archive the release does not carry)."""
+        self.releases[tag]['assets'] = [a for a in self.releases[tag]['assets'] if a['name'] != name]
 
     def tag_target(self, repo, tag):
         self.calls.append(('tag_target', tag))
@@ -197,9 +239,10 @@ class World:
         self.on_sleep = None  # optional test hook, called on every virtual sleep
         git(self.src_repo, 'init', '-q', '-b', 'main')
         self.commits = {}
+        self.archives_by_sha: dict[str, bytes] = {}  # every fake runtime archive this World built, by SHA256
         for tag, text in (('v1.0.0', 'one'), ('v1.1.0', 'two')):
             self.commits[tag] = self._commit(text)
-        self.gh = FakeGitHub(self.src_repo, self.dist)
+        self.gh = FakeGitHub(self.src_repo, self.dist, self.archives_by_sha)
         for tag, commit in self.commits.items():
             self.gh.publish(tag, commit)
         self.install_version('v1.0.0', self.commits['v1.0.0'])
@@ -207,14 +250,26 @@ class World:
     def cleanup(self):
         self._tmp.cleanup()
 
-    def _commit(self, text: str, *, storage_text: str | None = None, drop_storage: bool = False) -> str:
-        """Commit the program set. storage_text replaces storage.py; drop_storage removes it (a JSON-only tree)."""
+    def _commit(self, text: str, *, storage_text: str | None = None, drop_storage: bool = False,
+                runtime_lock: dict | None = None, v1_runtime: bool = False) -> str:
+        """Commit the program set. storage_text replaces storage.py; drop_storage removes it (a JSON-only tree).
+
+        By default a release ships a runtime lock of fake archives (runtime_packages(text)). Every archive the World
+        builds is registered by SHA256 so FakeGitHub can serve the lock of any commit. runtime_lock, when given,
+        is committed instead; its archives must be registered by the test. v1_runtime=True models a release from before
+        the runtime lock: its committed program list has no runtime.lock.json, so its PROGRAM.json does not declare one.
+        """
         for name in ra.EXECUTABLE_PROGRAM_FILES:
             if name == 'release_artifacts.py':
                 # A release must declare real lists, so the staged set can be read and validated.
                 text = (ROOT / 'release_artifacts.py').read_text(encoding='utf-8')
                 if drop_storage:  # a JSON-only release does not declare storage.py in its own program list
                     text = text.replace("'lifecycle.py', 'storage.py', 'install.sh'", "'lifecycle.py', 'install.sh'")
+                if v1_runtime:  # the pre-lock program list: its PROGRAM.json declares no runtime.lock.json
+                    before_lock = text
+                    text = text.replace("'runtime.lock.json', 'LICENSE'", "'LICENSE'")
+                    if text == before_lock:
+                        raise AssertionError('v1_runtime did not find runtime.lock.json in the committed lists')
                 (self.src_repo / name).write_text(text)
                 continue
             if name == 'storage.py' and drop_storage:
@@ -226,13 +281,36 @@ class World:
             body = 'SCHEMA_READ_WRITE = (1,)\n' if name == 'storage.py' else ''
             (self.src_repo / name).write_text(f'# {name} {text}\n{body}')
         for name in ra.DATA_PROGRAM_FILES:
+            if name == 'runtime.lock.json':
+                continue  # a lock is JSON and only present when runtime_lock is given (below)
             (self.src_repo / name).write_text(f'{name} {text}\n')
         for name in ra.DATA_PROGRAM_DIRS:
             (self.src_repo / name).mkdir(exist_ok=True)
             (self.src_repo / name / 'marker.txt').write_text(f'{name} {text}\n')
+        # Git keeps files from earlier commits, so every release removes or writes its own lock explicitly.
+        archives = None
+        if v1_runtime:
+            (self.src_repo / 'runtime.lock.json').unlink(missing_ok=True)
+        else:
+            if runtime_lock is None:
+                archives, runtime_lock = rf.runtime_packages(text)
+            # A release that ships managed runtime packages: its own lock, the launcher that installs them, licenses.
+            (self.src_repo / 'runtime.lock.json').write_text(json.dumps(runtime_lock, sort_keys=True) + '\n')
+            (self.src_repo / 'managed_runtime.py').write_text((ROOT / 'managed_runtime.py').read_text(encoding='utf-8'))
+            (self.src_repo / 'licenses').mkdir(exist_ok=True)
+            for name in ('opencode', 'engram'):
+                (self.src_repo / 'licenses' / f'{name}.txt').write_text(f'MIT {name}\n')
         git(self.src_repo, 'add', '-A')
         git(self.src_repo, 'commit', '-q', '-m', text)
+        if archives is not None:
+            for data in archives.values():
+                self.archives_by_sha[hashlib.sha256(data).hexdigest()] = data
         return git(self.src_repo, 'rev-parse', 'HEAD')
+
+    def register_runtime(self, archives: dict[str, bytes]):
+        """Make a test-built lock's archives available to FakeGitHub (for a commit passed a custom runtime_lock)."""
+        for data in archives.values():
+            self.archives_by_sha[hashlib.sha256(data).hexdigest()] = data
 
     def install_version(self, tag: str, commit: str):
         """Install a REAL release archive, as install.sh does: build, verify, extract, then install the set.
@@ -247,7 +325,9 @@ class World:
         seed = self.install / '.seed'
         shutil.rmtree(seed, ignore_errors=True)
         ra.safe_extract(dist / ra.ARCHIVE_NAME.format(tag=tag), seed)
-        lc.install_program_files(seed, self.install)
+        # A release without a runtime lock is a v1-style tree: its own program set has no runtime.lock.json.
+        absent = () if (seed / 'runtime.lock.json').exists() else ('runtime.lock.json',)
+        lc.install_program_files(seed, self.install, absent=absent)
         shutil.rmtree(seed)
         (self.install / 'config.json').write_text('{"projects": []}\n')
 
@@ -270,13 +350,17 @@ class World:
     def update_kw(self, **extra):
         base = {'gh': self.gh, 'environ': {}, 'yes': True, 'ask': lambda prompt: 'y',
                 'drain_timeout': 60, 'health_seconds': 2, 'check': lambda: True,
-                'sleep': self.answering_sleep, 'clock': self.clock}
+                'sleep': self.answering_sleep, 'clock': self.clock,
+                # Fail closed: an offline test never reaches the pinned URL. Fallback tests pass their own stub.
+                'runtime_download': no_network_download}
         base.update(extra)
         return base
 
     def rollback_kw(self, **extra):
+        # rollback() installs no runtime packages, so it takes neither the gh client nor the download stub.
         base = self.update_kw(**extra)
         base.pop('gh')
+        base.pop('runtime_download')
         return base
 
 

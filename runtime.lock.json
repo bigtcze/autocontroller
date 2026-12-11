@@ -1,0 +1,36 @@
+{
+  "schema": 1,
+  "platform": "linux-amd64",
+  "components": {
+    "opencode": {
+      "version": "2.5.1",
+      "tag": "v2.5.1",
+      "source": "https://github.com/anomalyco/opencode",
+      "commit": "d98c6c183c72d0f9aa66108721b2a27c04936df2",
+      "asset": "opencode-linux-x64.tar.gz",
+      "url": "https://github.com/anomalyco/opencode/releases/download/v2.5.1/opencode-linux-x64.tar.gz",
+      "archive_sha256": "44fb9fb3de611c98ea42a1f5b5fc016952044f69afafd392b86f867b64291def",
+      "archive_size": 134247627,
+      "member": "opencode",
+      "binary_sha256": "68a16c6e3c1ee6d1872bfdc8d5f42aeedfed863cfff3fc4a69e895678d9e025b",
+      "binary_size": 274344112,
+      "license": "MIT",
+      "license_file": "licenses/opencode.txt"
+    },
+    "engram": {
+      "version": "3.7.2",
+      "tag": "v3.7.2",
+      "source": "https://github.com/Gentleman-Programming/engram",
+      "commit": "c6ba9e3c0e98ffa0d5591481d8670a575e7b70b0",
+      "asset": "engram_3.7.2_linux_amd64.tar.gz",
+      "url": "https://github.com/Gentleman-Programming/engram/releases/download/v3.7.2/engram_3.7.2_linux_amd64.tar.gz",
+      "archive_sha256": "8db9d5db1c1574b8b830aac4ffbe86c024014aed6b9a3f0406ac3361a152cdf0",
+      "archive_size": 8365851,
+      "member": "engram",
+      "binary_sha256": "6b0142921ff3496e32561835c7645acbf61e8e49467976469f0b5b1153935a0c",
+      "binary_size": 22569122,
+      "license": "MIT",
+      "license_file": "licenses/engram.txt"
+    }
+  }
+}

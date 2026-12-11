@@ -12,8 +12,13 @@
 # Those are release-gated through the VM lifecycle workflow evidence (a successful
 # run of the VM lifecycle workflow on the exact candidate: push to main, schedule or
 # dispatch; see .agents/RELEASE_QUALITY.md).
-# Live GitHub and OpenCode behaviour is not verified and is not a release gate
-# (see docs/VALIDATION.md).
+# Real OpenCode runtime coverage: the exact pinned OpenCode and Engram packages (runtime.lock.json) are
+# fetched from their release URLs, SHA256-verified and installed before the suite runs. The hosted runner
+# does this before `mise run ci`; with `full: true` each distro container does it as the unprivileged user.
+# tests/test_real_runtime_e2e.py drives the real OpenCode through the managed launcher against a local
+# fixture: only the model is simulated. It fails when the packages are missing.
+# Live GitHub behaviour, live provider traffic and real OpenCode/OMO sessions are not verified and are not
+# a release gate (see docs/VALIDATION.md).
 name: regression
 on:
   workflow_call:
@@ -76,6 +81,16 @@ jobs:
         run: |
           python3 --version
           cat /etc/os-release
+      - name: Fetch, install and verify the pinned OpenCode runtime as unprivileged user (release qualification)
+        if: inputs.full
+        run: |
+          runuser -u tester -- bash -c '
+            set -euo pipefail
+            cd /src
+            python3 managed_runtime.py runtime fetch --out /tmp/runtime-archives
+            python3 managed_runtime.py runtime install --archives /tmp/runtime-archives
+            python3 managed_runtime.py runtime verify
+          '
       - name: Full offline regression suite as unprivileged user (release qualification)
         if: inputs.full
         run: runuser -u tester -- bash /src/scripts/offline-tests.sh
@@ -94,5 +109,10 @@ jobs:
       - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5
         with:
           install: true
+      - name: Fetch, install and verify the pinned OpenCode runtime
+        run: |
+          python3 managed_runtime.py runtime fetch --out "$RUNNER_TEMP/runtime-archives"
+          python3 managed_runtime.py runtime install --archives "$RUNNER_TEMP/runtime-archives"
+          python3 managed_runtime.py runtime verify
       - name: mise run ci
         run: mise run ci

@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Controller-owned Engram backend and bounded, on-demand learning adapter.
-No LLM calls, no global OpenCode configuration and no independent backup job.
+Engram is only ever the binary pinned in runtime.lock.json and verified by the
+runtime bundle (managed_runtime). No network access, no latest-release lookup,
+no independent upgrade job, no LLM calls and no global OpenCode configuration.
 """
 import argparse
 import fcntl
@@ -9,7 +11,6 @@ import http.client
 import json
 import logging
 import os
-import platform
 import re
 import secrets
 import shutil
@@ -19,11 +20,9 @@ import stat
 import storage
 import subprocess
 import sys
-import tarfile
 import tempfile
 import time
 import urllib.parse
-import urllib.request
 from pathlib import Path
 
 LOG = logging.getLogger('autocontroller.memory')
@@ -31,9 +30,32 @@ ROOT = Path(__file__).resolve().parent
 SHARED = 'autocontroller-shared'
 PROBE = 'autocontroller-health'
 TYPE = 'discovery'
-API = 'https://api.github.com/repos/Gentleman-Programming/engram/releases/latest'
 
 class MemoryError(RuntimeError): pass
+
+def sha256_file(path):
+    digest=hashlib.sha256()
+    with open(path,'rb') as f:
+        for chunk in iter(lambda: f.read(1<<20), b''): digest.update(chunk)
+    return digest.hexdigest()
+
+def binary_matches(folder,sha):
+    try: return sha256_file(folder/'engram')==sha
+    except OSError: return False
+
+def version_key(tag):
+    if not isinstance(tag,str) or not re.fullmatch(r'v\d+\.\d+\.\d+',tag): raise MemoryError(f'Invalid Engram version: {tag!r}')
+    return tuple(map(int,tag[1:].split('.')))
+
+def pinned_identity():
+    """(tag, binary_sha256) of the Engram pinned in runtime.lock.json. A local lock read; never a network lookup."""
+    import managed_runtime
+    try: engram=managed_runtime.load_lock(ROOT)['components']['engram']
+    except (managed_runtime.ManagedRuntimeError,OSError,ValueError,KeyError,TypeError) as exc: raise MemoryError(f'Pinned Engram lock unreadable: {exc}') from exc
+    tag=engram.get('tag'); sha=str(engram.get('binary_sha256','')).lower()
+    version_key(tag)
+    if not re.fullmatch(r'[a-f0-9]{64}',sha): raise MemoryError('Pinned Engram lock has no valid binary_sha256')
+    return tag,sha
 
 def atomic(path, obj):
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -126,6 +148,24 @@ def validate_socket_directory(path):
             raise MemoryError(f'Engram socket directory must be owned by the service user and mode 0700: {directory}')
 
 
+class BundleUnavailable(MemoryError): pass
+
+def pinned_binary():
+    """Path of the pinned Engram binary in the runtime bundle, SHA256-verified.
+
+    A bundle that is missing or corrupt is repaired exactly once by installing the pinned
+    component (URL and SHA256 come from runtime.lock.json; no floating lookup). Any remaining
+    failure raises BundleUnavailable so the caller can decide (fail closed or keep a matching generation).
+    """
+    import managed_runtime
+    try: return Path(managed_runtime.binary('engram',ROOT,verify=True))
+    except managed_runtime.ManagedRuntimeError as exc: first=exc
+    LOG.info('Pinned Engram bundle missing or corrupt; installing the pinned component once: %s',first)
+    try: managed_runtime.install(root=ROOT,components=('engram',))
+    except Exception as exc: raise BundleUnavailable(f'Pinned Engram bundle install failed: {exc}') from exc
+    try: return Path(managed_runtime.binary('engram',ROOT,verify=True))
+    except managed_runtime.ManagedRuntimeError as exc: raise BundleUnavailable(f'Pinned Engram bundle unavailable after install: {exc}') from exc
+
 class Runtime:
     def __init__(self,state):
         self.root=Path(state)/'memory'; self.root.mkdir(mode=0o700,parents=True,exist_ok=True)
@@ -166,38 +206,19 @@ class Runtime:
         folder=self.root/name
         if not (folder/'engram').is_file() or not (folder/'data/engram.db').is_file() or (folder/'data/engram.db').stat().st_size==0: raise MemoryError('Missing active Engram binary or database; refusing empty replacement')
         return folder
-    @staticmethod
-    def download(url, maximum):
-        req=urllib.request.Request(url,headers={'User-Agent':'AutoController-Engram','Accept':'application/vnd.github+json' if url==API else 'application/octet-stream'})
-        with urllib.request.urlopen(req,timeout=15) as r:
-            data=r.read(maximum+1)
-        if len(data)>maximum: raise MemoryError('Engram download too large')
-        return data
-    def latest(self):
-        data=json.loads(self.download(API,2_000_000)); tag=data['tag_name']
-        if data.get('draft') or data.get('prerelease') or not re.fullmatch(r'v\d+\.\d+\.\d+',tag): raise MemoryError('Not a stable Engram core release')
-        arch={'x86_64':'amd64','aarch64':'arm64'}.get(platform.machine())
-        if not arch: raise MemoryError('Unsupported Engram architecture')
-        name=f'engram_{tag[1:]}_linux_{arch}.tar.gz'
-        assets={a['name']:a['browser_download_url'] for a in data['assets']}
-        def url(n):
-            u=assets[n]; expected=f'https://github.com/Gentleman-Programming/engram/releases/download/{tag}/{n}'
-            if u!=expected: raise MemoryError('Unexpected release asset URL')
-            return u
-        return tag,url(name),url('checksums.txt'),name
-    def stage(self, old, release):
-        tag,url,checks,name=release
+    def stage(self, old, source):
+        """Build a new generation from the pinned, verified bundle binary and migrate the data.
+
+        `source` is the verified bundle binary (pinned_binary()). It is copied, its SHA256 is
+        verified again after the copy, and a functional probe must report the pinned version
+        before the atomic pointer commit.
+        """
+        tag,sha=pinned_identity()
         folder=self.root/('gen-'+secrets.token_hex(8)); folder.mkdir(mode=0o700)
         try:
-            expected=[line.split()[0] for line in self.download(checks,1_000_000).decode().splitlines() if len(line.split())==2 and line.split()[1].lstrip('*')==name]
-            data=self.download(url,150_000_000)
-            if len(expected)!=1 or hashlib.sha256(data).hexdigest()!=expected[0].lower(): raise MemoryError('Engram checksum mismatch')
-            import io
-            with tarfile.open(fileobj=io.BytesIO(data),mode='r:gz') as tar:
-                candidates=[m for m in tar.getmembers() if m.isfile() and Path(m.name).name=='engram']
-                if len(candidates)!=1 or candidates[0].size>150_000_000: raise MemoryError('Invalid Engram archive')
-                with tar.extractfile(candidates[0]) as src, (folder/'engram').open('wb') as dst: shutil.copyfileobj(src,dst)
+            shutil.copyfile(source,folder/'engram')
             (folder/'engram').chmod(0o700)
+            if sha256_file(folder/'engram')!=sha: raise MemoryError('Engram copy does not match the pinned binary SHA256')
             # Staged migration, not a retained backup: previous generation is
             # untouched until the candidate passes. All writers are stopped.
             if old: shutil.copytree(old/'data',folder/'data')
@@ -214,7 +235,7 @@ class Runtime:
             if not self.active.exists() or read(self.active).get('generation')!=folder.name: shutil.rmtree(folder,ignore_errors=True)
             raise
     def startup(self):
-        old=self.current(); boot=Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+        old=self.current()
         # Refuse a surviving orphan before reading/copying its store.
         if self.sock.exists():
             with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as test:
@@ -229,15 +250,37 @@ class Runtime:
                     if conn.execute('PRAGMA quick_check').fetchall()!=[('ok',)]: raise MemoryError('Engram database integrity check failed')
                 finally: conn.close()
             except sqlite3.Error as exc: raise MemoryError('Engram database cannot be checked') from exc
-        checked=self.boot.exists() and self.boot.read_text()==boot
-        if not checked or old is None:
+        # Legacy per-boot network-check marker: retired. Removed so it can never be read as proof.
+        self.boot.unlink(missing_ok=True)
+        tag,sha=pinned_identity()
+        active=read(self.active)['version'] if old is not None else None
+        # Never point an older runtime at newer data: refuse before any bundle access.
+        if old is not None and version_key(active)>version_key(tag):
+            raise MemoryError(f'active Engram data is newer than the pinned runtime ({active} > {tag}); refusing to run an older Engram against newer data')
+        try: source,bundle_error=pinned_binary(),None
+        except BundleUnavailable as exc: source,bundle_error=None,exc
+        if old is None:
+            # First install: no previous generation to fall back to, so failure is fatal.
+            try:
+                if source is None: raise bundle_error
+                old=self.stage(None,source)
+                LOG.info('Engram installed from the pinned bundle, version=%s',tag)
+            except Exception as exc:
+                LOG.error('Engram installation failed: %s',exc)
+                self.count({'upgrade_failure_total':1})
+                raise MemoryError('No usable Engram installation') from exc
+            self.count({'upgrade_success_total':1})  # same counter as before: the first install was counted as an upgrade
+        elif version_key(active)<version_key(tag):
+            # Without the pinned bundle no upgrade is possible, and an older generation is not the pinned runtime.
+            if source is None:
+                LOG.error('Engram upgrade blocked, pinned bundle unavailable: %s',bundle_error)
+                self.count({'upgrade_failure_total':1})
+                raise MemoryError(f'Pinned Engram bundle unavailable; cannot upgrade {active} to {tag}: {bundle_error}') from bundle_error
             upgraded=False
             try:
-                release=self.latest()
-                if not old or tuple(map(int,release[0][1:].split('.')))>tuple(map(int,read(self.active)['version'][1:].split('.'))):
-                    old=self.stage(old,release)
-                    upgraded=True
-                    LOG.info('Engram installed/upgraded to %s',release[0])
+                old=self.stage(old,source)
+                upgraded=True
+                LOG.info('Engram upgraded to %s',tag)
             except Exception as exc:
                 LOG.error('Engram upgrade failed; previous generation required: %s',exc)
                 self.count({'upgrade_failure_total':1})
@@ -245,7 +288,20 @@ class Runtime:
                 if old is None: raise MemoryError('No usable Engram installation') from exc
             # Outside the try: a counter problem is never reported as an upgrade failure.
             if upgraded: self.count({'upgrade_success_total':1})
-            self.boot.write_text(boot)
+        elif binary_matches(old,sha):
+            # Exact pinned version and binary already staged: fail-soft if the bundle is unavailable.
+            if source is None:
+                LOG.warning('Pinned Engram bundle unavailable; starting the staged pinned binary: %s',bundle_error)
+                self.count({'upgrade_failure_total':1})
+        else:
+            # Tampered or foreign binary under the pinned version: never run it. Restage or fail closed.
+            LOG.error('Active Engram binary does not match the pinned SHA256; restaging from the pinned bundle')
+            try:
+                if source is None: raise bundle_error
+                old=self.stage(old,source)
+            except Exception as exc:
+                self.count({'upgrade_failure_total':1})
+                raise MemoryError(f'Active Engram binary does not match the pinned SHA256 and cannot be restaged: {exc}') from exc
         if self.proc is None: self.start_process(old)
         # Clean abandoned staging directories only after active store validated.
         for p in self.root.glob('gen-*'):

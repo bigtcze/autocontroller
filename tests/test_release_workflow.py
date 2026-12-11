@@ -93,6 +93,13 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertIn('release_artifacts.py build', scripts)
         self.assertIn('[[ "$actual" != "$EXPECTED_SHA256" ]]', scripts)
 
+    def test_publish_fetches_the_pinned_runtime_archives_before_the_draft(self):
+        scripts = '\n'.join(run_bodies(job_block(self.text, 'publish')))
+        self.assertIn('release_artifacts.py fetch-runtime --dist "$RUNNER_TEMP/publish" --tag "$TAG"', scripts)
+        self.assertLess(scripts.index('release_artifacts.py build'), scripts.index('fetch-runtime'))
+        self.assertLess(scripts.index('fetch-runtime'), scripts.index('release_artifacts.py publish'))
+        self.assertNotIn('continue-on-error', job_block(self.text, 'publish'))
+
     def test_publish_job_scopes_are_exactly_contents_write(self):
         # Publish reads no Issues: the Kanban checks happen before the tag, so the job needs contents: write only.
         block = job_block(self.text, 'publish')

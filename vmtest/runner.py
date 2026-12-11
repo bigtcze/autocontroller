@@ -21,7 +21,7 @@ INTEGRATION = {
         'GitHub CLI from the vendor APT repository (cli.github.com)',
         'mise from its vendor APT repository (mise.jdx.dev) enabled via extrepo',
         'systemd user manager with lingering, logout and reboot',
-        'Engram release binary downloaded from GitHub by memory.py (checksum verified)',
+        'Engram from the pinned runtime bundle (runtime.lock.json, SHA256 verified; installed by managed_runtime)',
     ],
     'stand_in': [
         'OpenCode V2 API: deterministic fake, no model calls',

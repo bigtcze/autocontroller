@@ -17,6 +17,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import release_artifacts as ra  # noqa: E402
+import release_fixture  # noqa: E402
 
 REPO = 'example-owner/autocontroller'
 TAG = 'v1.2.3'
@@ -78,7 +79,11 @@ elif argv[:1] == ['release'] and argv[1:2] == ['create']:
         fail('create without --draft', 1)
     rid = state['next_id']; state['next_id'] += 1
     assets = []
-    for path in argv[-2:]:
+    # Every path after the flags is an uploaded asset (the archive, SHA256SUMS and the runtime archives).
+    # --notes-file's value is a path too, so it is skipped.
+    notes_at = argv.index('--notes-file') + 1 if '--notes-file' in argv else None
+    paths = [a for i, a in enumerate(argv) if a.startswith('/') and i != notes_at]
+    for path in paths:
         name = os.path.basename(path)
         digest = state['digests'].get(name)
         assets.append({'name': name, 'digest': digest})
@@ -136,16 +141,16 @@ class PublishFixture(unittest.TestCase):
         self.log = base / 'gh.log'
         self.state_path = base / 'state.json'
         self.dist = base / 'dist'
-        self.dist.mkdir()
-        self.archive_bytes = b'archive bytes'
-        self.sums_bytes = None
-        (self.dist / ARCHIVE).write_bytes(self.archive_bytes)
-        self.sums_bytes = f'{hashlib.sha256(self.archive_bytes).hexdigest()}  {ARCHIVE}\n'.encode()
-        (self.dist / 'SHA256SUMS').write_bytes(self.sums_bytes)
+        runtime = release_fixture.write_release(self.dist, TAG)
+        self.sums_bytes = (self.dist / 'SHA256SUMS').read_bytes()
         self.digests = {
-            ARCHIVE: 'sha256:' + hashlib.sha256(self.archive_bytes).hexdigest(),
+            ARCHIVE: 'sha256:' + hashlib.sha256((self.dist / ARCHIVE).read_bytes()).hexdigest(),
             'SHA256SUMS': 'sha256:' + hashlib.sha256(self.sums_bytes).hexdigest(),
         }
+        for name, data in runtime.items():
+            asset = release_fixture.LOCK_ASSETS[name][0]
+            self.digests[asset] = 'sha256:' + hashlib.sha256(data).hexdigest()
+        self.assets = sorted(self.digests)
         self.notes = base / 'notes.md'
         self.notes.write_text('notes\n', encoding='utf-8')
         self.state = {'releases': [], 'next_id': 100,
@@ -214,13 +219,15 @@ class PublishHappyPathTests(PublishFixture):
                 self.assertIn('releases/100', ' '.join(a))
                 self.assertNotIn('edit', a)
 
-    def test_draft_is_created_with_both_assets_and_notes(self):
+    def test_draft_is_created_with_the_archive_sums_and_pinned_runtime_archives(self):
         self.publish_cli()
         create = next(a for a in self.calls() if a[:2] == ['release', 'create'])
         self.assertIn('--notes-file', create)
         self.assertIn('--verify-tag', create)
         self.assertNotIn('--prerelease', create)
-        self.assertEqual(create[-2:], [str(self.dist / ARCHIVE), str(self.dist / 'SHA256SUMS')])
+        self.assertEqual(create[-len(self.assets):], [str(self.dist / name) for name in self.assets])
+        self.assertEqual(set(self.assets), {ARCHIVE, 'SHA256SUMS', *(release_fixture.LOCK_ASSETS[n][0]
+                                                                     for n in release_fixture.LOCK_ASSETS)})
 
     def test_stale_draft_for_the_tag_is_deleted_before_create(self):
         self.state['releases'].append({'id': 7, 'tag_name': TAG, 'draft': True, 'assets': []})
@@ -243,6 +250,19 @@ class PublishRefusalTests(PublishFixture):
         self.assertIn('already exists', proc.stderr)
         self.assertFalse(any(a[:2] == ['release', 'create'] for a in self.calls()))
         self.assertFalse(any('PATCH' in a or 'DELETE' in a for a in self.calls()))
+
+    def test_missing_runtime_archive_is_refused_before_any_github_call(self):
+        (self.dist / release_fixture.LOCK_ASSETS['opencode'][0]).unlink()
+        proc = self.publish_cli()
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn('opencode', proc.stderr)
+        self.assertEqual(self.calls(), [], 'no gh call may happen before the runtime archives check out')
+
+    def test_mismatched_runtime_archive_is_refused_before_any_github_call(self):
+        (self.dist / release_fixture.LOCK_ASSETS['engram'][0]).write_bytes(b'not the pinned bytes')
+        proc = self.publish_cli()
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual(self.calls(), [], 'no gh call may happen before the runtime archives check out')
 
     def test_digest_mismatch_deletes_the_draft_and_never_publishes(self):
         self.state['digests'][ARCHIVE] = 'sha256:' + '0' * 64
@@ -267,7 +287,7 @@ class PublishRefusalTests(PublishFixture):
         self.save()
         proc = self.publish_cli()
         self.assertNotEqual(proc.returncode, 0)
-        self.assertIn('exactly the two release assets', proc.stderr)
+        self.assertIn('must have exactly the release assets', proc.stderr)
         self.assertFalse(any('PATCH' in a for a in self.calls()))
         self.assertEqual(self.load()['releases'], [])
 

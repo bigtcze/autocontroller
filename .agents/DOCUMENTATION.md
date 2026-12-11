@@ -8,7 +8,8 @@
 - `docs/`: detailed public documentation. Each subject has one authoritative
   page: `INSTALLATION.md`, `USAGE.md`, `CONFIGURATION.md` (owns the config
   reference), `ARCHITECTURE.md` (components, operating model, enforced versus
-  prompt-directed behaviour, review protocol), `MEMORY.md`, `SECURITY.md`,
+  prompt-directed behaviour, review protocol), `MEMORY.md`, `RUNTIME.md`
+  (pinned OpenCode/Engram runtime and its version update procedure), `SECURITY.md`,
   `OPERATIONS.md`, `TROUBLESHOOTING.md`, `DEVELOPMENT.md`, and `VALIDATION.md`
   (release-readiness evidence and limitations). `E2E_TESTING.md`,
   `ONBOARDING_TESTING.md` and `VM_TESTING.md` are linked,

@@ -60,7 +60,13 @@ Git config, removes GitHub/provider tokens, and puts failing shims for `gh`,
   to get green CI; explain material coverage changes in the PR and run the
   existing required checks.
 - Deterministic, isolated fixtures; no network, paid services, real GitHub,
-  OpenCode, providers, production credentials or the installed controller.
+  providers, production credentials or the installed controller. The one
+  real-runtime exception (issue #117): `tests/test_real_runtime_e2e.py` runs
+  the exact pinned, unmodified OpenCode from `runtime.lock.json` through
+  `managed_runtime.py`, offline, against a local deterministic model fixture,
+  in temporary repositories and HOME. It never uses a personal OpenCode
+  install, external AI, API keys or quota. CI fetches and verifies the pinned
+  packages before the suite, and the suite fails when they are missing.
 - Behavior changes, bug fixes and security fixes need offline regression
   evidence that fails without the change; reuse or extend existing tests where
   they suffice. Include negative cases where relevant (impersonation, forks,
@@ -78,7 +84,7 @@ Git config, removes GitHub/provider tokens, and puts failing shims for `gh`,
 - Installer and systemd lifecycle on fresh VMs, reboot survival, lingering.
 - Live GitHub: device authorization, Project provisioning, branch protection,
   merge methods, real CI interaction, Renovate App behaviour.
-- Live OpenCode/OMO sessions, provider quotas and real Engram releases. This includes the real server's active-session semantics, real subagent timing, real interrupt delivery and the real `/proc` cmdline of a launched guard: only the fake's poll-driven model is tested.
+- Live OpenCode/OMO sessions with real models and provider quotas. The pinned OpenCode server itself (sessions, tools, events, interrupts, typed provider errors) is covered offline by `tests/test_real_runtime_e2e.py` (see `docs/RUNTIME.md`); OMO or native agents on it, real subagent timing, the wrapper's `--interrupt-owned` path against it and the real `/proc` cmdline of a launched guard are not.
 - Live agent follow-up admission (orchestrator `item-add` / `item-edit` / verification of Issues it creates): only the work-prompt contract and a simulated admission in the E2E double are tested.
 - Release workflow publication: has run on GitHub (first with v1.0.0, see `docs/VALIDATION.md`); changes to the publish path are simulated offline until a release runs them.
 - Managed `update` and `rollback` between two real published releases: not yet exercised; otherwise simulated (fake GitHub API and `gh`, local archives).

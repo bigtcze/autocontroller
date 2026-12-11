@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Shell for OpenCode tool commands run by the managed runtime. Restores the user's real HOME and
+# XDG_* (so git, gh and mise behave as usual) and removes the managed markers and both OpenCode
+# passwords, so a tool command never sees the server secret. Invoked by OpenCode as `<shell> -c <cmd>`.
+set -euo pipefail
+
+for name in HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME; do
+  orig="AUTOCONTROLLER_ORIG_$name"
+  unset_marker="AUTOCONTROLLER_UNSET_$name"
+  if [[ -n "${!orig+x}" ]]; then
+    export "$name=${!orig}"
+  elif [[ -n "${!unset_marker:-}" ]]; then
+    unset "$name"
+  fi
+done
+
+while IFS= read -r var; do
+  unset "$var"
+done < <(compgen -e | grep -E '^AUTOCONTROLLER_(ORIG|UNSET)_' || true)
+unset OPENCODE_CONFIG_DIR OPENCODE_CONFIG_CONTENT OPENCODE_SERVER_PASSWORD OPENCODE_PASSWORD
+
+exec /bin/bash "$@"

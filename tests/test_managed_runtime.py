@@ -1,0 +1,491 @@
+"""Offline tests for managed_runtime: lock validation, install from archives, verification, isolation,
+client injection, the managed shell wrapper and the user unit.
+
+Temporary roots and tiny fake tar.gz archives only: no network, no real OpenCode or Engram binaries.
+"""
+import hashlib
+import io
+import json
+import os
+import subprocess
+import tarfile
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import managed_runtime as mr
+
+ROOT = Path(__file__).resolve().parents[1]
+SHELL = ROOT / 'managed-runtime-shell'
+OC_ASSET = 'opencode-linux-x64.tar.gz'
+EG_ASSET = 'engram_3.7.2_linux_amd64.tar.gz'
+OC_BIN = b'#!/bin/sh\necho fake-opencode\n' + b'x' * 64
+EG_BIN = b'#!/bin/sh\necho fake-engram\n' + b'y' * 64
+
+
+def _tgz(files=(), links=()):
+    """A tar.gz with regular files (name, bytes) and symlinks (name, target)."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode='w:gz') as tar:
+        for name, data in files:
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            info.mode = 0o755
+            tar.addfile(info, io.BytesIO(data))
+        for name, target in links:
+            info = tarfile.TarInfo(name)
+            info.type = tarfile.SYMTYPE
+            info.linkname = target
+            tar.addfile(info)
+    return buf.getvalue()
+
+
+def _entry(name, version, asset, member, archive, binary, license_file):
+    return {
+        'version': version, 'tag': f'v{version}', 'source': f'https://github.com/example-owner/{name}',
+        'commit': 'a' * 40, 'asset': asset,
+        'url': f'https://github.com/example-owner/{name}/releases/download/v{version}/{asset}',
+        'archive_sha256': hashlib.sha256(archive).hexdigest(), 'archive_size': len(archive),
+        'member': member, 'binary_sha256': hashlib.sha256(binary).hexdigest(), 'binary_size': len(binary),
+        'license': 'MIT', 'license_file': license_file,
+    }
+
+
+def make_root(base, *, oc_archive=None, eg_archive=None, written=None, lock_edit=None):
+    """A checkout-like root with a test lock whose digests match the fake archives.
+
+    Returns (root, archives). `written` overrides the bytes stored under archives/<asset>.
+    """
+    base = Path(base)
+    root = base / 'checkout'
+    archives = base / 'archives'
+    (root / 'licenses').mkdir(parents=True)
+    (root / 'licenses' / 'opencode.txt').write_text('MIT opencode\n', encoding='utf-8')
+    (root / 'licenses' / 'engram.txt').write_text('MIT engram\n', encoding='utf-8')
+    oc = oc_archive if oc_archive is not None else _tgz([('tools/extra', b'x'), ('opencode', OC_BIN)])
+    eg = eg_archive if eg_archive is not None else _tgz([('tools/extra', b'z'), ('engram', EG_BIN)])
+    lock = {'schema': 1, 'platform': 'linux-amd64', 'components': {
+        'opencode': _entry('opencode', '2.5.1', OC_ASSET, 'opencode', oc, OC_BIN, 'licenses/opencode.txt'),
+        'engram': _entry('engram', '3.7.2', EG_ASSET, 'engram', eg, EG_BIN, 'licenses/engram.txt'),
+    }}
+    if lock_edit is not None:
+        lock_edit(lock)
+    (root / 'runtime.lock.json').write_text(json.dumps(lock), encoding='utf-8')
+    archives.mkdir()
+    files = {OC_ASSET: oc, EG_ASSET: eg}
+    files.update(written or {})
+    for asset, data in files.items():
+        (archives / asset).write_bytes(data)
+    return root, archives
+
+
+def _lock(root):
+    return json.loads((root / 'runtime.lock.json').read_text(encoding='utf-8'))
+
+
+class LockValidationTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.base = Path(self._tmp.name)
+
+    def _refused(self, edit, pattern=None):
+        root, _ = make_root(tempfile.mkdtemp(dir=self.base), lock_edit=edit)
+        if pattern is None:
+            with self.assertRaises(mr.ManagedRuntimeError):
+                mr.load_lock(root)
+        else:
+            with self.assertRaisesRegex(mr.ManagedRuntimeError, pattern):
+                mr.load_lock(root)
+
+    def test_valid_lock_loads(self):
+        root, _ = make_root(self.base)
+        self.assertEqual(set(mr.load_lock(root)['components']), set(mr.COMPONENTS))
+
+    def test_real_repository_lock_is_valid(self):
+        self.assertEqual(mr.load_lock(ROOT)['components']['opencode']['version'], '2.5.1')
+
+    def test_refuses_wrong_schema_platform_and_component_set(self):
+        self._refused(lambda lock: lock.update(schema=2), 'schema')
+        self._refused(lambda lock: lock.update(platform='darwin-arm64'), 'schema')
+        self._refused(lambda lock: lock['components'].pop('engram'), 'exactly')
+        self._refused(lambda lock: lock['components'].update(extra={}), 'exactly')
+
+    def test_refuses_unexpected_or_missing_component_keys(self):
+        self._refused(lambda lock: lock['components']['engram'].update(extra='1'), 'exactly')
+        self._refused(lambda lock: lock['components']['engram'].pop('commit'), 'exactly')
+
+    def test_refuses_version_and_tag_mismatch(self):
+        self._refused(lambda lock: lock['components']['opencode'].update(tag='v2.5.2'), 'tag')
+        self._refused(lambda lock: lock['components']['opencode'].update(version='2.5'), 'X.Y.Z')
+
+    def test_refuses_malformed_digests_and_sizes(self):
+        self._refused(lambda lock: lock['components']['opencode'].update(archive_sha256='A' * 64), 'sha256')
+        self._refused(lambda lock: lock['components']['opencode'].update(binary_sha256='ab' * 31), 'sha256')
+        self._refused(lambda lock: lock['components']['opencode'].update(archive_size=0), 'positive')
+        self._refused(lambda lock: lock['components']['engram'].update(binary_size=True), 'positive')
+
+    def test_refuses_non_github_or_mismatched_urls(self):
+        self._refused(lambda lock: lock['components']['opencode'].update(
+            url='http://github.com/example-owner/opencode/releases/download/v2.5.1/' + OC_ASSET), 'url')
+        self._refused(lambda lock: lock['components']['opencode'].update(
+            url='https://example.invalid/releases/download/v2.5.1/' + OC_ASSET), 'url')
+        self._refused(lambda lock: lock['components']['opencode'].update(
+            url='https://github.com/example-owner/opencode/releases/download/v2.5.1/other.tar.gz'), 'url')
+
+    def test_refuses_unsafe_member_and_missing_license(self):
+        self._refused(lambda lock: lock['components']['opencode'].update(member='../opencode'), 'member')
+        self._refused(lambda lock: lock['components']['opencode'].update(member='bin/opencode'), 'member')
+        self._refused(lambda lock: lock['components']['opencode'].update(license_file='licenses/missing.txt'),
+                      'license_file')
+        self._refused(lambda lock: lock['components']['opencode'].update(license_file='../secret'), 'license_file')
+
+    def test_refuses_unreadable_lock(self):
+        root, _ = make_root(self.base)
+        (root / 'runtime.lock.json').write_text('{not json', encoding='utf-8')
+        with self.assertRaises(mr.ManagedRuntimeError):
+            mr.load_lock(root)
+
+
+class _Exec(Exception):
+    """Raised by the mocked os.execve so a successful exec ends main() instead of replacing the test process."""
+
+
+def _no_download(url, limit):
+    raise AssertionError(f'unexpected network access: {url}')
+
+
+class InstallTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.base = Path(self._tmp.name)
+
+    def test_installs_only_the_pinned_member_from_archives_dir(self):
+        root, archives = make_root(self.base)
+        self.assertEqual(mr.install(root, archives, download=_no_download), ['opencode', 'engram'])
+        for name, data in (('opencode', OC_BIN), ('engram', EG_BIN)):
+            path = mr.binary(name, root, verify=True)
+            self.assertEqual(path.read_bytes(), data)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o700)
+            self.assertEqual((path.parent / 'LICENSE').read_text(encoding='utf-8'),
+                             (root / 'licenses' / f'{name}.txt').read_text(encoding='utf-8'))
+        for package in (root / 'runtime').iterdir():
+            self.assertEqual(sorted(p.name for p in package.iterdir()), ['LICENSE', package.name.split('-')[0]])
+
+    def test_second_install_skips_verified_packages(self):
+        root, archives = make_root(self.base)
+        mr.install(root, archives, download=_no_download)
+        self.assertEqual(mr.install(root, archives, download=_no_download), [])
+
+    def test_components_subset_installs_only_requested(self):
+        root, archives = make_root(self.base)
+        self.assertEqual(mr.install(root, archives, components=('engram',), download=_no_download), ['engram'])
+        with self.assertRaises(mr.ManagedRuntimeError):
+            mr.binary('opencode', root)
+
+    def test_rejects_unknown_component_names(self):
+        root, archives = make_root(self.base)
+        with self.assertRaises(mr.ManagedRuntimeError):
+            mr.install(root, archives, components=('opencode', 'nope'), download=_no_download)
+        with self.assertRaises(mr.ManagedRuntimeError):
+            mr.install(root, archives, components='engram', download=_no_download)
+
+    def test_refuses_archive_with_wrong_sha256(self):
+        same_length_other = bytes(len(_tgz([('opencode', OC_BIN)])))
+        root, archives = make_root(self.base, written={OC_ASSET: same_length_other})
+        with self.assertRaisesRegex(mr.ManagedRuntimeError, 'SHA256'):
+            mr.install(root, archives, components=('opencode',), download=_no_download)
+        self.assertFalse((root / 'runtime').exists() and any((root / 'runtime').iterdir()))
+
+    def test_refuses_symlink_member(self):
+        bad = _tgz(links=[('opencode', '/etc/passwd')])
+        root, archives = make_root(self.base, oc_archive=bad)
+        with self.assertRaisesRegex(mr.ManagedRuntimeError, 'regular file'):
+            mr.install(root, archives, components=('opencode',), download=_no_download)
+
+    def test_refuses_duplicate_member(self):
+        dup = _tgz([('opencode', OC_BIN), ('opencode', OC_BIN)])
+        root, archives = make_root(self.base, oc_archive=dup)
+        with self.assertRaisesRegex(mr.ManagedRuntimeError, 'duplicate'):
+            mr.install(root, archives, components=('opencode',), download=_no_download)
+
+    def test_refuses_missing_member(self):
+        root, archives = make_root(self.base, oc_archive=_tgz([('other', OC_BIN)]))
+        with self.assertRaisesRegex(mr.ManagedRuntimeError, 'no member'):
+            mr.install(root, archives, components=('opencode',), download=_no_download)
+
+    def test_refuses_member_with_wrong_binary_digest(self):
+        root, archives = make_root(self.base, oc_archive=_tgz([('opencode', b'z' * len(OC_BIN))]))
+        # Archive digests are rebuilt by make_root from the archive bytes, so only the binary check can fail.
+        with self.assertRaisesRegex(mr.ManagedRuntimeError, 'SHA256'):
+            mr.install(root, archives, components=('opencode',), download=_no_download)
+
+    def test_without_archives_dir_downloads_the_pinned_url(self):
+        root, archives = make_root(self.base)
+        calls = []
+
+        def fake_download(url, limit):
+            calls.append((url, limit))
+            return (archives / OC_ASSET).read_bytes()
+
+        self.assertEqual(mr.install(root, None, components=('opencode',), download=fake_download), ['opencode'])
+        self.assertEqual(calls, [(_lock(root)['components']['opencode']['url'],
+                                  _lock(root)['components']['opencode']['archive_size'])])
+
+
+class BinaryVerificationTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.base = Path(self._tmp.name)
+        self.root, self.archives = make_root(self.base)
+        mr.install(self.root, self.archives, download=_no_download)
+        self.path = mr.binary('opencode', self.root)
+
+    def test_missing_package_is_refused(self):
+        self.path.unlink()
+        with self.assertRaisesRegex(mr.ManagedRuntimeError, 'not installed'):
+            mr.binary('opencode', self.root)
+
+    def test_symlinked_binary_is_refused(self):
+        real = self.path.with_name('real')
+        self.path.rename(real)
+        self.path.symlink_to(real)
+        with self.assertRaisesRegex(mr.ManagedRuntimeError, 'regular non-symlink'):
+            mr.binary('opencode', self.root)
+
+    def test_wrong_size_is_refused(self):
+        self.path.write_bytes(OC_BIN + b'!')
+        with self.assertRaisesRegex(mr.ManagedRuntimeError, 'size'):
+            mr.binary('opencode', self.root)
+
+    def test_not_executable_is_refused(self):
+        self.path.chmod(0o600)
+        with self.assertRaisesRegex(mr.ManagedRuntimeError, 'executable'):
+            mr.binary('opencode', self.root)
+
+    def test_same_size_different_content_fails_only_verify(self):
+        self.path.write_bytes(b'Q' * len(OC_BIN))
+        self.path.chmod(0o700)
+        self.assertEqual(mr.binary('opencode', self.root), self.path)
+        with self.assertRaisesRegex(mr.ManagedRuntimeError, 'SHA256'):
+            mr.binary('opencode', self.root, verify=True)
+
+
+class ManagedEnvTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.base = Path(self._tmp.name)
+        self.root, _ = make_root(self.base)
+        self.state = self.base / 'state'
+        patcher = mock.patch.dict(os.environ, {mr.ENV_STATE: str(self.state)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_isolates_home_xdg_and_opencode_config_and_records_originals(self):
+        base = {'PATH': '/usr/bin', 'HOME': '/home/example', 'XDG_DATA_HOME': '/home/example/.local/share',
+                'OPENCODE_CONFIG_DIR': '/home/example/.config/opencode', 'OPENCODE': '1',
+                'OPENCODE_SERVER_PASSWORD': 'stale', 'OPENCODE_PASSWORD': 'stale'}
+        env = mr.managed_env(base, self.root)
+        self.assertEqual(env['HOME'], str(self.state / 'home'))
+        self.assertEqual(env['XDG_CONFIG_HOME'], str(self.state / 'home' / '.config'))
+        self.assertEqual(env['XDG_DATA_HOME'], str(self.state / 'data'))
+        self.assertEqual(env['XDG_STATE_HOME'], str(self.state / 'state'))
+        self.assertEqual(env['XDG_CACHE_HOME'], str(self.state / 'cache'))
+        self.assertEqual(env['OPENCODE_CONFIG_DIR'], str(self.state / 'config'))
+        self.assertEqual(env['AUTOCONTROLLER_ORIG_HOME'], '/home/example')
+        self.assertEqual(env['AUTOCONTROLLER_ORIG_XDG_DATA_HOME'], '/home/example/.local/share')
+        self.assertEqual(env['AUTOCONTROLLER_UNSET_XDG_CONFIG_HOME'], '1')
+        self.assertNotIn('OPENCODE', env)
+        self.assertNotIn('OPENCODE_SERVER_PASSWORD', env)
+        self.assertNotIn('OPENCODE_PASSWORD', env)
+        self.assertEqual(env['PATH'], '/usr/bin')
+
+    def test_sets_the_fixed_isolation_flags_and_inline_config(self):
+        env = mr.managed_env({}, self.root)
+        self.assertEqual(env['OPENCODE_DISABLE_AUTOUPDATE'], '1')
+        self.assertEqual(env['OPENCODE_DISABLE_CLAUDE_CODE'], '1')
+        self.assertEqual(env['OPENCODE_DISABLE_MODELS_FETCH'], '1')
+        config = json.loads(env['OPENCODE_CONFIG_CONTENT'])
+        self.assertEqual(config, {'update': 'disable', 'share': 'disabled',
+                                  'shell': str(self.root / 'managed-runtime-shell')})
+
+    def test_creates_default_config_and_private_secret(self):
+        mr.managed_env({}, self.root)
+        config = self.state / 'config' / 'opencode.json'
+        self.assertEqual(json.loads(config.read_text(encoding='utf-8')), {'$schema': 'https://opencode.ai/config.json'})
+        self.assertEqual(config.stat().st_mode & 0o777, 0o600)
+        secret = self.state / 'secret'
+        self.assertEqual(secret.stat().st_mode & 0o777, 0o600)
+        self.assertGreaterEqual(len(secret.read_text(encoding='utf-8').strip()), 32)
+
+    def test_refuses_plugins_and_non_disabled_update_in_managed_config(self):
+        config = self.state / 'config'
+        config.mkdir(parents=True, mode=0o700)
+        for body in ('{"plugins": ["left-pad"]}', '{"plugin": ["x"]}', '{"update": "auto"}',
+                     '// note\n{"plugin": ["x"]}', '{"update": "disable", "plugins": ["x"]}'):
+            with self.subTest(body=body):
+                (config / 'opencode.json').write_text(body, encoding='utf-8')
+                with self.assertRaises(mr.ManagedRuntimeError):
+                    mr.managed_env({}, self.root)
+
+    def test_accepts_jsonc_comments_and_plugin_word_in_strings(self):
+        config = self.state / 'config'
+        config.mkdir(parents=True, mode=0o700)
+        (config / 'opencode.json').write_text(
+            '{\n  // operator note\n  "update": "disable", /* ok */\n  "instructions": ["plugin: not a key"]\n}\n',
+            encoding='utf-8')
+        mr.managed_env({}, self.root)
+
+    def test_secret_survives_repeated_state_setup(self):
+        first = mr.state_dir(self.root) / 'secret'
+        value = first.read_text(encoding='utf-8')
+        mr.state_dir(self.root)
+        self.assertEqual(first.read_text(encoding='utf-8'), value)
+
+    def test_state_dirs_are_private(self):
+        base = mr.state_dir(self.root)
+        for sub in ('home', 'config', 'data', 'state', 'cache'):
+            self.assertEqual((base / sub).stat().st_mode & 0o777, 0o700)
+
+
+class ClientInjectionTests(unittest.TestCase):
+    URL = 'http://127.0.0.1:41234'
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.base = Path(self._tmp.name)
+        self.root, self.archives = make_root(self.base)
+        mr.install(self.root, self.archives, download=_no_download)
+        self.state = self.base / 'state'
+        patcher = mock.patch.dict(os.environ, {mr.ENV_STATE: str(self.state)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.opencode = str(mr.binary('opencode', self.root))
+        mr.state_dir(self.root)
+
+    def _server(self, pid=None):
+        (self.state / 'server.json').write_text(json.dumps({
+            'url': self.URL, 'pid': os.getpid() if pid is None else pid, 'version': '2.5.1',
+            'binary_sha256': _lock(self.root)['components']['opencode']['binary_sha256']}), encoding='utf-8')
+
+    def _run(self, argv):
+        """Run main with execve mocked: (exit code, execve call) where a successful exec gives (None, call)."""
+        with mock.patch.object(mr.os, 'execve', side_effect=_Exec) as execve:
+            try:
+                return mr.main(argv, root=self.root), None
+            except _Exec:
+                return None, execve.call_args
+
+    def test_api_gets_explicit_server_url_and_password_never_spawns(self):
+        self._server()
+        code, call = self._run(['api', 'GET', '/api/info'])
+        self.assertIsNone(code)
+        argv, env = call.args[1], call.args[2]
+        self.assertEqual(argv, [self.opencode, '--server', self.URL, 'api', 'GET', '/api/info'])
+        self.assertEqual(env['OPENCODE_PASSWORD'], (self.state / 'secret').read_text(encoding='utf-8').strip())
+        self.assertNotIn('OPENCODE_SERVER_PASSWORD', env)
+        self.assertEqual(env['OPENCODE_CONFIG_DIR'], str(self.state / 'config'))
+
+    def test_run_uses_the_run_subcommand_with_server_after_it(self):
+        self._server()
+        _, call = self._run(['run', '--format', 'json', '--title', 'T', 'prompt'])
+        self.assertEqual(call.args[1], [self.opencode, 'run', '--server', self.URL,
+                                        '--format', 'json', '--title', 'T', 'prompt'])
+
+    def test_missing_server_record_exits_69_without_exec(self):
+        code, call = self._run(['api', 'GET', '/api/info'])
+        self.assertEqual(code, mr.EXIT_UNAVAILABLE)
+        self.assertIsNone(call)
+
+    def test_stale_server_record_exits_69_without_exec(self):
+        self._server(pid=2 ** 22 + 12345)
+        code, call = self._run(['run', 'prompt'])
+        self.assertEqual(code, mr.EXIT_UNAVAILABLE)
+        self.assertIsNone(call)
+
+    def test_refuses_operator_supplied_server_flag(self):
+        self._server()
+        with mock.patch.object(mr.os, 'execve') as execve:
+            code = mr.main(['api', '--server', 'http://127.0.0.1:1', 'GET', '/x'], root=self.root)
+        self.assertEqual(code, 1)
+        execve.assert_not_called()
+
+    def test_standalone_run_needs_no_server_and_gets_no_server_flag(self):
+        code, call = self._run(['run', '--standalone', 'prompt'])
+        argv, env = call.args[1], call.args[2]
+        self.assertEqual(argv, [self.opencode, 'run', '--standalone', 'prompt'])
+        self.assertNotIn('OPENCODE_PASSWORD', env)
+        self.assertIsNone(code)
+
+    def test_other_commands_exec_with_managed_env_only(self):
+        _, call = self._run(['debug', 'paths'])
+        self.assertEqual(call.args[1], [self.opencode, 'debug', 'paths'])
+        self.assertEqual(call.args[2]['OPENCODE_DISABLE_AUTOUPDATE'], '1')
+
+    def test_refused_passthrough_commands_exit_2_without_exec(self):
+        self._server()
+        for head in ('serve', 'web', 'service', 'upgrade', 'uninstall'):
+            with self.subTest(command=head):
+                code, call = self._run([head])
+                self.assertEqual(code, 2)
+                self.assertIsNone(call)
+
+
+class ManagedShellTests(unittest.TestCase):
+    def test_restores_user_home_and_xdg_and_drops_managed_markers_and_passwords(self):
+        env = {
+            'PATH': os.environ.get('PATH', '/usr/bin:/bin'),
+            'HOME': '/tmp/state/rt-home',
+            'XDG_CONFIG_HOME': '/tmp/state/rt-home/.config',
+            'XDG_DATA_HOME': '/tmp/state/data',
+            'AUTOCONTROLLER_ORIG_HOME': '/home/example',
+            'AUTOCONTROLLER_ORIG_XDG_DATA_HOME': '/home/example/.local/share',
+            'AUTOCONTROLLER_UNSET_XDG_CONFIG_HOME': '1',
+            'OPENCODE_CONFIG_DIR': '/tmp/state/config',
+            'OPENCODE_CONFIG_CONTENT': '{}',
+            'OPENCODE_SERVER_PASSWORD': 'server-secret',
+            'OPENCODE_PASSWORD': 'client-secret',
+        }
+        result = subprocess.run([str(SHELL), '-c', 'env'], env=env, capture_output=True, text=True,
+                                timeout=30, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        seen = dict(line.split('=', 1) for line in result.stdout.splitlines() if '=' in line)
+        self.assertEqual(seen['HOME'], '/home/example')
+        self.assertEqual(seen['XDG_DATA_HOME'], '/home/example/.local/share')
+        self.assertNotIn('XDG_CONFIG_HOME', seen)
+        for name in ('OPENCODE_SERVER_PASSWORD', 'OPENCODE_PASSWORD', 'OPENCODE_CONFIG_DIR', 'OPENCODE_CONFIG_CONTENT'):
+            self.assertNotIn(name, seen)
+        self.assertFalse([k for k in seen if k.startswith('AUTOCONTROLLER_ORIG_') or
+                          k.startswith('AUTOCONTROLLER_UNSET_')])
+        self.assertNotIn('server-secret', result.stdout)
+        self.assertNotIn('client-secret', result.stdout)
+
+
+class UnitFileTests(unittest.TestCase):
+    def setUp(self):
+        self.text = (ROOT / 'autocontroller-runtime.service').read_text(encoding='utf-8')
+
+    def test_exec_start_runs_the_launcher_serve_command(self):
+        self.assertIn('ExecStart=%h/scripts/autocontroller/managed_runtime.py runtime serve\n', self.text)
+        self.assertIn('WorkingDirectory=%h/scripts/autocontroller\n', self.text)
+
+    def test_hardening_and_restart_policy(self):
+        for line in ('Type=simple', 'Restart=on-failure', 'RestartSec=10', 'TimeoutStopSec=30', 'KillMode=mixed',
+                     'UMask=0077', 'NoNewPrivileges=true', 'WantedBy=default.target'):
+            with self.subTest(line=line):
+                self.assertIn(f'\n{line}\n', self.text)
+
+    def test_does_not_depend_on_the_v2_service(self):
+        self.assertNotIn('opencode-v2', self.text)
+        self.assertNotIn('After=', self.text)
+        self.assertNotIn('Requires=', self.text)
+        self.assertNotIn('Wants=', self.text)
+
+
+if __name__ == '__main__':
+    unittest.main()

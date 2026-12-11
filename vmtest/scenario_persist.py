@@ -14,8 +14,6 @@ STATE = f'{INSTALL}/state'
 MEMORY = f'{STATE}/memory'
 GH_LOG = f'{GUEST_HOME}/.local/state/vmtest/gh-calls.log'
 OC_LOG = f'{GUEST_HOME}/.local/state/vmtest/opencode-calls.log'
-BLACKHOLE_BEGIN = '# vmtest-begin'
-BLACKHOLE_END = '# vmtest-end'
 
 
 def _read_boot_id(ctx) -> str:
@@ -61,18 +59,6 @@ def _gh_svc_count(ctx) -> int:
     return int(out.strip() or 0)
 
 
-def _hosts_blackhole(ctx, hosts: list[str]) -> None:
-    lines = ''.join(f'0.0.0.0 {h}\n' for h in hosts)
-    script = (f'set -e; sed -i "/{BLACKHOLE_BEGIN}/,/{BLACKHOLE_END}/d" /etc/hosts; '
-              f'printf "{BLACKHOLE_BEGIN}\\n{lines}{BLACKHOLE_END}\\n" >> /etc/hosts')
-    require(root_run(ctx, ['sh', '-c', script], timeout=30).returncode == 0, 'cannot blackhole hosts')
-
-
-def _hosts_restore(ctx) -> None:
-    script = f'set -e; sed -i "/{BLACKHOLE_BEGIN}/,/{BLACKHOLE_END}/d" /etc/hosts'
-    root_run(ctx, ['sh', '-c', script], timeout=30)
-
-
 def step_stand_in_project(ctx) -> str:
     """Local bare origin + checkout under ~/repositories, a config entry like onboarding writes,
     and the fake gh installed only now (after the real gh package exists)."""
@@ -104,17 +90,50 @@ def step_stand_in_project(ctx) -> str:
     return 'stand-in project, fake gh and config.json (no bootstrap_issue) installed'
 
 
+ENGRAM_BUNDLE = f'{INSTALL}/runtime'
+ENGRAM_BUNDLE_ASIDE = f'{INSTALL}/runtime.vmtest-aside'
+
+
+def _bundle_block(ctx) -> None:
+    """Make the pinned Engram bundle unusable: runtime/ becomes a plain file, so binary() refuses it
+    and the one-time repair (managed_runtime install) fails before any download. The real package is
+    kept aside and restored by _bundle_restore."""
+    root_run(ctx, ['sh', '-c', f'set -e; rm -rf {ENGRAM_BUNDLE_ASIDE}; mv {ENGRAM_BUNDLE} {ENGRAM_BUNDLE_ASIDE}; '
+                               f'printf x > {ENGRAM_BUNDLE}'], timeout=60)
+
+
+def _bundle_restore(ctx) -> None:
+    root_run(ctx, ['sh', '-c', f'set -e; rm -f {ENGRAM_BUNDLE}; mv {ENGRAM_BUNDLE_ASIDE} {ENGRAM_BUNDLE}'], timeout=60)
+
+
 def step_engram_first_install_failure(ctx) -> str:
-    """Repeated-install path with an existing config, while api.github.com is unreachable:
-    the service must fail closed (no usable Engram), not run without memory."""
-    _hosts_blackhole(ctx, ['api.github.com'])
+    """No usable pinned Engram and no generation, after a normal repeated install.
+
+    install.sh runs to completion first (existing-config path, unit links, runtime install with the
+    pinned download the guest's user-mode network allows). Then the service is stopped, the pinned
+    bundle is made unusable (runtime/ becomes a plain file, so binary() and the repair fail without
+    any network use), and active.json is removed. Starting the service must fail closed: exit 70,
+    failure marker present, no controller-origin gh call. Bundle and pointer are restored afterwards
+    and the service recovers.
+    """
+    active_path = f'{MEMORY}/active.json'
+    proc = ctx.ssh.run('tester', ['sh', '-c', f'cd {REPO_SRC} && bash install.sh </dev/null'],
+                       timeout=900, check=False)
+    save(ctx, 'install-repeat-no-engram.stdout.txt', proc.stdout.decode('utf-8', 'replace'))
+    save(ctx, 'install-repeat-no-engram.stderr.txt', proc.stderr.decode('utf-8', 'replace'))
+    require(proc.returncode == 0, f'repeated install exited {proc.returncode}, expected 0')
+    require(b'Existing configuration found' in proc.stdout, 'repeated install did not take the existing-config path')
+    # install.sh ends with `enable --now`, which starts the controller. Stop it, then take the
+    # gh-call baseline, so only calls made inside the injected window are counted.
+    ctx.ssh.run('tester', ['systemctl', '--user', 'stop', SERVICE], timeout=180, check=False)
+    _wait_for(lambda: _service_show(ctx, 'ActiveState') == 'inactive', 200, 'service inactive before injection')
+    svc_before = _gh_svc_count(ctx)
+    _bundle_block(ctx)
+    root_run(ctx, ['sh', '-c', f'set -e; cp {active_path} {ENGRAM_BUNDLE_ASIDE}.active.json; rm -f {active_path}'],
+             timeout=60)
     try:
-        svc_before = _gh_svc_count(ctx)
-        proc = ctx.ssh.run('tester', ['sh', '-c', f'cd {REPO_SRC} && bash install.sh </dev/null'],
-                           timeout=600, check=False)
-        save(ctx, 'install-repeat-blackholed.stdout.txt', proc.stdout.decode('utf-8', 'replace'))
-        save(ctx, 'install-repeat-blackholed.stderr.txt', proc.stderr.decode('utf-8', 'replace'))
-        require(b'Existing configuration found' in proc.stdout, 'repeated install did not take the existing-config path')
+        ctx.ssh.run('tester', ['systemctl', '--user', 'reset-failed', SERVICE], timeout=60, check=False)
+        ctx.ssh.run('tester', ['systemctl', '--user', 'start', SERVICE], timeout=120, check=False)
         # memory.startup() raises with no usable Engram; main() returns 70.
         deadline = time.monotonic() + 120
         status = ''
@@ -128,7 +147,7 @@ def step_engram_first_install_failure(ctx) -> str:
         require(active != 'active', 'service active without usable Engram')
         # autonomy-controller.main() catches the startup() exception and touches
         # state/memory/failure (memory.py Runtime.failed), then exits 70.
-        require(_marker_exists(ctx), 'failure marker missing during blackhole window')
+        require(_marker_exists(ctx), 'failure marker missing during the missing-runtime window')
         health = ctx.ssh.run('tester', ['sh', '-c', f'{GUEST_HOME}/.local/bin/autocontroller memory'],
                              timeout=120, check=False)
         require(health.returncode != 0, 'memory health reports usable while Engram is unavailable')
@@ -140,11 +159,12 @@ def step_engram_first_install_failure(ctx) -> str:
         ctx.data['failed_first_install_state'] = active
         ctx.data['marker_seen_in_blackhole'] = True
     finally:
-        _hosts_restore(ctx)
+        _bundle_restore(ctx)
+        root_run(ctx, ['sh', '-c', f'set -e; mv {ENGRAM_BUNDLE_ASIDE}.active.json {active_path}'], timeout=60)
     ctx.ssh.run('tester', ['systemctl', '--user', 'reset-failed', SERVICE], timeout=60, check=False)
     ctx.ssh.run('tester', ['systemctl', '--user', 'restart', SERVICE], timeout=120, check=False)
-    return (f'service fail-closed while blackholed (state={ctx.data["failed_first_install_state"]}); '
-            'failure marker present during blackhole')
+    return (f'service fail-closed without the pinned Engram bundle (state={ctx.data["failed_first_install_state"]}); '
+            'failure marker present in that window; bundle and pointer restored')
 
 
 def step_engram_marker_cleared(ctx) -> str:
@@ -241,6 +261,4 @@ def step_reboot_persistence(ctx) -> str:
         time.sleep(15)
     tester_logins = tester_login_sessions(ctx)
     require(not tester_logins, f'tester login session present at reboot check: {tester_logins}')
-    checked = sudo_out(ctx, ['cat', f'{MEMORY}/checked-boot'], timeout=30).strip()
-    require(checked == new_boot, f'checked-boot {checked} != new boot {new_boot}')
-    return 'boot_id changed; service active via lingering with no tester login; checked-boot matches'
+    return 'boot_id changed; service active via lingering with no tester login'
