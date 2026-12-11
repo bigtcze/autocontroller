@@ -14,6 +14,10 @@
 | `lifecycle.py` | Installed-controller lifecycle: agent guard, locks, drain handshake, verified update and rollback, remove, uninstall, status, doctor and memory inspect helpers |
 | `bootstrap_policy.py` | Golden Standard prompt and exact-commit contract verification |
 | `memory.py` | Engram runtime manager and agent-facing learning adapter |
+| `managed_runtime.py` | Pinned OpenCode/Engram packages from `runtime.lock.json`: fetch, install, verify, isolated `serve`, and the client passthrough (`api`, `run`) |
+| `managed-runtime-shell` | Shell for OpenCode tool commands run by the managed runtime; restores the caller's non-credential environment from `tool-env` |
+| `autocontroller-runtime.service` | systemd user unit for the managed OpenCode server (linked by `install.sh`, not enabled or started) |
+| `runtime.lock.json` | Single source of truth for the pinned OpenCode and Engram versions, asset URLs, SHA256 and sizes |
 | `standards/`, `skills/` | Packaged trusted prompts/contracts |
 | `tests/` | Offline unittest suite with simulated GitHub/OpenCode/Engram |
 
@@ -62,6 +66,16 @@ instance.
   claims.
 - **Memory adapter**: logical scoping per repository, token-bound grant; not an
   OS security boundary.
+- **Managed runtime** (not yet used for agent sessions, #118): `runtime serve`
+  starts the pinned OpenCode server on loopback with a per-runtime password and
+  an allow-listed environment, under the controller user. Named credentials
+  (by the name rule) reach neither the server nor tool commands, but a secret
+  with no credential-like name can reach `tool-env`. The secret file and
+  `tool-env` are readable by the same uid, so the boundary is the uid, not the
+  shell. Details and the open plugin gap are in `docs/RUNTIME.md` ("Trust
+  boundary").
+  Data flow: `runtime.lock.json` → `runtime fetch`/`install` (SHA256 and size
+  checked) → `<install>/runtime/` → `runtime serve` → `state/runtime/`.
 - **CI**: `required.yml` runs untrusted PR code only under `pull_request` with
   read-only `contents` permission and no secrets.
 

@@ -65,8 +65,9 @@ SERVER_ENV_ALLOW = frozenset({
     'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy',
 })
 SERVER_ENV_ALLOW_PREFIXES = ('LC_',)
-# Credential rule (one definition, used for both the server env and tool-env): such values are never
-# written anywhere managed by this runtime. Tools rely on HOME-based logins (onboarding refuses GH_TOKEN).
+# Credential rule (one definition in this module, used for both the server env and tool-env): such values
+# are never written anywhere managed by this runtime. managed-runtime-shell repeats a defence-in-depth subset
+# of it. Tools rely on HOME-based logins (onboarding refuses GH_TOKEN).
 CREDENTIAL_ENV_RE = re.compile(r'(API_KEY|TOKEN|SECRET|PASSWORD|PASSWD|ACCESS_KEY|PRIVATE_KEY|CREDENTIAL)')
 CREDENTIAL_ENV_PREFIXES = ('AWS_', 'AZURE_', 'GOOGLE_APPLICATION_CREDENTIALS', 'ANTHROPIC_', 'OPENAI_',
                            'OPENROUTER_', 'VERTEX')

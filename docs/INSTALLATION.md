@@ -21,7 +21,7 @@ The controller does not modify or upgrade your OpenCode or Oh My OpenCode Slim i
 
 ## Install from a published release (recommended)
 
-Stable releases are published on the [Releases page](https://github.com/bigtcze/autocontroller/releases/latest). Each one has `autocontroller-<tag>.tar.gz` and `SHA256SUMS`. These commands always fetch the latest stable release and need `curl` beforehand:
+Stable releases are published on the [Releases page](https://github.com/bigtcze/autocontroller/releases/latest). Each one has `autocontroller-<tag>.tar.gz`, `SHA256SUMS`, and the pinned OpenCode and Engram runtime archives named in `runtime.lock.json`. `SHA256SUMS` lists only the source archive. These commands always fetch the latest stable release and need `curl` beforehand:
 
 ```sh
 base=https://github.com/bigtcze/autocontroller/releases/latest/download

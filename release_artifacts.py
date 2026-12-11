@@ -572,7 +572,8 @@ def publish(repo: str, tag: str, dist_dir: str | Path, *, notes_file: str) -> st
     """Create a draft by release ID, verify it, then publish it by ID.
 
     Order: refuse an existing published release; delete stale drafts for the tag; create the
-    draft with both assets; verify exactly two assets and their digests; un-draft. Release
+    draft with the source archive, SHA256SUMS and the lock-pinned runtime
+    archives; verify exactly those assets and their digests; un-draft. Release
     eligibility is decided before the workflow runs (Project membership and open work in the
     controller, technical checks in `qualify`), so publish makes no Issues call. A failure after the
     draft exists deletes that draft only while it is still a draft; a release that is already public

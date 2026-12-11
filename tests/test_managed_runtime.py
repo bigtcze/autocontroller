@@ -415,8 +415,6 @@ class ManagedEnvTests(unittest.TestCase):
         for bad in ('my-var', 'x$(touch', 'a b', ''):
             self.assertIsNone(mr.TOOL_ENV_NAME_RE.fullmatch(bad), bad)
 
-
-
     def test_sets_the_fixed_isolation_flags_and_inline_config(self):
         env = mr.managed_env({}, self.root)
         self.assertEqual(env['OPENCODE_DISABLE_AUTOUPDATE'], '1')
