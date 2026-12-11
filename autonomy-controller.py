@@ -1808,7 +1808,7 @@ class ProjectWorker:
             command([sys.executable,self.wrapper,"--release-settled"],cwd=self.directory,env=self.env(),timeout=120)
         except ControllerError as exc:
             tail = "reconciling in the same root session" if reconciling else "backing off before the next attempt"
-            self.notice("settled-release",f"settled cycle release refused; {tail}: {str(exc)[:200]}")
+            self.notice("settled-release",f"settled cycle release refused; {tail}: {str(exc)[:1600]}")
             return False
         if self.global_cfg.get("_memory_runtime") is not None:
             self.clear_memory_grant()
@@ -4350,9 +4350,13 @@ class ProjectWorker:
                 self.retry(key,"Issue closed without linked PR evidence",min_seconds=900,finish_outcome=finish)
                 return
             resuming_agent = checkpoint.get("agent_completed_phase") == "code"
+            if resuming_agent and observed and observed["state"] in {"stopped", "unstarted"}:
+                clear_agent_completion(checkpoint)
+                self.save_checkpoint(checkpoint)
+                resuming_agent = False
             if resuming_agent:
-                # The completed agent pass is durable: resume from its stored state, never run the agent again.
-                tail=""
+                # Recover the accepted CI assessment verdict from the same settled root.
+                tail=observed.get("text", "") if observed and observed["state"]=="settled" else ""
             else:
                 tail=self.observed_answer(observed,lambda _text: self.code_evidence_complete(kind,number,pr))
                 if tail is None and self.stopped_root_complete(observed,kind,number,pr):
@@ -4412,9 +4416,7 @@ class ProjectWorker:
                         self.save_checkpoint(checkpoint)
                     return
                 if not self.release_settled():
-                    clear_agent_completion(checkpoint)
-                    self.save_checkpoint(checkpoint)
-                    return
+                    return  # retry the deterministic release, not the completed agent pass
             if not pr or pr.get("state") != "open":
                 clear_agent_completion(checkpoint)
                 checkpoint.pop("ci_assessing",None)
@@ -4653,6 +4655,10 @@ class ProjectWorker:
             # Re-run coding agent for root-cause repair. Never treat the
             # original failed-main merge as done. Track the repair PR explicitly.
             resuming_agent = checkpoint.get("agent_completed_phase") == "repair"
+            if resuming_agent and observed and observed["state"] in {"stopped", "unstarted"}:
+                clear_agent_completion(checkpoint)
+                self.save_checkpoint(checkpoint)
+                resuming_agent = False
             repair_candidate=None
             if resuming_agent:
                 # The completed repair pass is durable: resume from its stored state, never run the agent again.
@@ -4696,9 +4702,7 @@ class ProjectWorker:
                     return
                 # Release before the CI checkpoint is saved (crash window), as in the code phase.
                 if not self.release_settled():
-                    clear_agent_completion(checkpoint)
-                    self.save_checkpoint(checkpoint)
-                    return
+                    return  # retry the deterministic release, not the completed agent pass
             if not repair_candidate:
                 clear_agent_completion(checkpoint)
                 # The repair checkpoint and its main-is-red obligation are kept for the next run.

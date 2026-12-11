@@ -105,6 +105,47 @@ class StructuredQuotaEvidenceTests(unittest.TestCase):
             spec.loader.exec_module(mod)
         return mod
 
+
+    def test_empty_durable_history_uses_session_evidence(self):
+        from unittest.mock import patch
+        mod = self.load_wrapper()
+        sync = [{"type": "log.synced", "aggregateID": "ses_root", "seq": 0}]
+        cases = [
+            ({"outcome": "succeeded", "time": {"busy": 10, "idle": 20}}, [], "stopped"),
+            ({"outcome": "failed", "time": {"busy": 10, "idle": 20}}, [], "stopped"),
+            ({"outcome": "interrupted", "time": {"busy": 10, "idle": 20}}, [], "stopped"),
+            ({"time": {"created": 10}}, [], "unstarted"),
+            ({"time": {"created": 10}}, [{"type": "user"}], "unresolved"),
+            ({"outcome": "succeeded", "time": {"busy": 30, "idle": 20}}, [], "unresolved"),
+        ]
+        for session, messages, expected in cases:
+            with (self.subTest(session=session, messages=messages),
+                  patch.object(mod, "_session_log", return_value=sync),
+                  patch.object(mod, "opencode_api", return_value={"data": messages})):
+                self.assertEqual(mod._native_execution_state("ses_root", session)[0], expected)
+
+    def test_settled_root_without_durable_events_can_release(self):
+        from unittest.mock import patch
+        mod = self.load_wrapper()
+        session = {"id": "ses_root", "title": "test root", "location": {"directory": str(self.repo)},
+                   "outcome": "succeeded", "time": {"busy": 10, "idle": 20}}
+        page = {"data": [{"id": "msg_final", "type": "assistant", "finish": "stop",
+                          "time": {"completed": 19}, "content": [{"type": "text", "text": "done"}]}]}
+        sync = [{"type": "log.synced", "aggregateID": "ses_root", "seq": 0}]
+        cdb.seed_marker(self.state, "test", {"status": "settled", "title": session["title"],
+                       "session_id": "ses_root", "settled_message": "msg_final"})
+        with (patch.dict(os.environ, {"AUTONOMY_QUOTA_STATE": str(self.state / storage.DB_NAME)}),
+              patch.object(mod, "verify_v2_service"),
+              patch.object(mod, "get_session", return_value=session),
+              patch.object(mod, "active_sessions", return_value=[]),
+              patch.object(mod, "_paged_sessions", return_value=[]),
+              patch.object(mod, "_session_log", return_value=sync),
+              patch.object(mod, "opencode_api", side_effect=lambda method, path, **kw:
+                           {"data": []} if "job?" in path or path.endswith("/inbox") else page)):
+            self.assertEqual(mod.observe_pending()["state"], "settled")
+            self.assertEqual(mod.release_settled(), 0)
+        self.assertIsNone(cdb.read_marker(self.state, "test"))
+
     def test_current_structured_quota_failure_returns_identity(self):
         from unittest.mock import patch
         mod=self.load_wrapper()
