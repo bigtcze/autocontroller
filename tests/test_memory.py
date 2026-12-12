@@ -201,6 +201,21 @@ class SocketDirectoryTests(unittest.TestCase):
             with self.assertRaisesRegex(m.MemoryError,'Unsafe Engram socket directory'):
                 m.validate_socket_directory(link/'engram.sock')
 
+class RecordingStop:
+    """Stop event for recovery waits: records each requested delay and returns at once (no real sleep)."""
+    def __init__(self): self.delays=[]
+    def is_set(self): return False
+    def wait(self, timeout=None): self.delays.append(timeout); return False
+
+class GatedStop(RecordingStop):
+    """Holds the recovery wait until the test releases it, so another caller can be observed waiting."""
+    def __init__(self): super().__init__(); self.entered=threading.Event(); self.released=threading.Event()
+    def wait(self, timeout=None):
+        self.delays.append(timeout); self.entered.set(); self.released.wait(5); return False
+
+def running_process(alive=True):
+    return Mock(**{'poll.return_value': None if alive else 1})
+
 class RuntimeTests(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
@@ -268,6 +283,65 @@ class RuntimeTests(unittest.TestCase):
         self.r.proc=Mock();self.r.proc.poll.return_value=None; self.r.failed.touch()
         with self.assertRaises(m.MemoryError):self.r.check()
         self.r.proc=None
+    def test_transient_failure_is_verified_by_safe_probe_without_restart(self):
+        stop=RecordingStop()
+        with patch.object(self.r,'proc',running_process()),patch.object(self.r.api,'health',side_effect=m.MemoryError('Engram GET /health unavailable (TimeoutError: timed out)')),patch.object(self.r.api,'probe',return_value={'status':'ok'}) as probe,patch.object(self.r,'start_process') as start:
+            self.assertTrue(self.r.verify(stop))
+        self.assertEqual(stop.delays,[5]);probe.assert_called_once_with();start.assert_not_called()
+    def test_persistent_failure_uses_three_attempts_then_fails_closed_and_sticks(self):
+        attempts=[]
+        class TimedOut:
+            def __init__(self,*_a,**_k): pass
+            def request(self,method,path,*_a,**_k): attempts.append(path); raise TimeoutError('timed out')
+            def close(self): pass
+        stop=RecordingStop()
+        with patch.object(self.r,'proc',running_process()),patch.object(m,'UnixHTTP',TimedOut),self.assertLogs('autocontroller.memory',level='WARNING') as logs:
+            with self.assertRaisesRegex(m.MemoryError,'not verified: TimeoutError: timed out'):self.r.verify(stop)
+            self.assertEqual(len(attempts),3);self.assertEqual(stop.delays,[5,5])
+            self.assertTrue(self.r.failed.exists());self.assertIn('TimeoutError: timed out',' '.join(logs.output))
+            # The exhausted budget is sticky: another gate caller fails at once and gets no second budget.
+            with self.assertRaises(m.MemoryError):self.r.verify(stop)
+        self.assertEqual(len(attempts),3);self.assertEqual(stop.delays,[5,5])
+    def test_unavailable_message_names_exception_type_without_request_data(self):
+        class Reset:
+            def __init__(self,*_a,**_k): pass
+            def request(self,*_a,**_k): raise ConnectionResetError('reset\nby peer')
+            def close(self): pass
+        with patch.object(m,'UnixHTTP',Reset):
+            with self.assertRaises(m.MemoryError) as caught:self.r.api.request('POST','/observations',{'content':'secret-body'},q='secret-query')
+        self.assertEqual(str(caught.exception),'Engram POST /observations unavailable (ConnectionResetError: reset by peer)')
+    def test_adapter_signalled_failure_is_verified_then_marker_cleared(self):
+        self.r.failed.touch();stop=RecordingStop()
+        with patch.object(self.r,'proc',running_process()),patch.object(self.r.api,'probe',return_value={}) as probe:
+            self.assertTrue(self.r.verify(stop))
+        probe.assert_called_once_with();self.assertEqual(stop.delays,[5]);self.assertFalse(self.r.failed.exists())
+    def test_dead_process_fails_at_once_without_waiting(self):
+        stop=RecordingStop()
+        with patch.object(self.r,'proc',running_process(alive=False)),patch.object(self.r.api,'probe') as probe:
+            with self.assertRaises(m.MemoryError):self.r.verify(stop)
+        probe.assert_not_called();self.assertEqual(stop.delays,[])
+    def test_stop_during_recovery_abandons_without_recording_failure(self):
+        class StopDuringWait(RecordingStop):
+            def wait(self,timeout=None): self.delays.append(timeout); return True
+        stop=StopDuringWait()
+        with patch.object(self.r,'proc',running_process()),patch.object(self.r.api,'health',side_effect=m.MemoryError('Engram unhealthy')),patch.object(self.r.api,'probe') as probe:
+            self.assertFalse(self.r.verify(stop))
+        probe.assert_not_called();self.assertEqual(stop.delays,[5]);self.assertFalse(self.r.failed.exists())
+    def test_admission_waits_while_another_verification_runs_then_proceeds(self):
+        gated=GatedStop();results={}
+        def gate(name,stop):
+            results[name]=self.r.verify(stop)
+        with patch.object(self.r,'proc',running_process()),patch.object(self.r.api,'health',side_effect=[m.MemoryError('Engram GET /health unavailable (TimeoutError: timed out)'),{'status':'ok'}]) as health,patch.object(self.r.api,'probe',return_value={}):
+            first=threading.Thread(target=gate,args=('first',gated));first.start()
+            self.assertTrue(gated.entered.wait(5),'the first verification never reached its recovery wait')
+            second=threading.Thread(target=gate,args=('second',RecordingStop()));second.start()
+            second.join(0.2)
+            self.assertTrue(second.is_alive(),'a second admission must wait while a verification is in progress')
+            self.assertEqual(health.call_count,1)
+            gated.released.set()
+            first.join(5);second.join(5)
+        self.assertFalse(first.is_alive() or second.is_alive())
+        self.assertEqual(results,{'first':True,'second':True});self.assertEqual(health.call_count,2)
     def test_corrupt_db_no_reinitialization(self):
         old=self.old(version='v3.7.2');(old/'data/engram.db').write_bytes(b'corrupted')
         with patch.object(self.r,'stage') as stage,patch.object(self.r,'start_process') as start:
@@ -355,7 +429,7 @@ class ControllerIntegrationTests(unittest.TestCase):
     def test_memory_gate_failure_and_no_iteration(self):
         spec=importlib.util.spec_from_file_location('memory_controller',str(Path(__file__).resolve().parents[1]/'autonomy-controller.py')); mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(mod)
         with tempfile.TemporaryDirectory() as tmp:
-            runtime=Mock();runtime.check.side_effect=m.MemoryError('offline');runtime.failed=Path(tmp)/'failure'
+            runtime=Mock();runtime.verify.side_effect=m.MemoryError('offline');runtime.failed=Path(tmp)/'failure'
             w=mod.ProjectWorker({'name':'alpha','repo':'own/alpha','directory':tmp,'project_owner':'own','project_number':1},{'state_dir':tmp,'wrapper':'/bin/true','opencode':'/bin/true','_memory_runtime':runtime},threading.Event(),threading.Lock())
             with patch.object(w,'ensure_unsafe_group_gone') as guard:
                 with self.assertRaises(m.MemoryError):w.one_iteration()

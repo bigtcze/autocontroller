@@ -95,6 +95,8 @@ State is in `state/controller.db`. The controller never rebuilds it from JSON on
 ## Memory is blocked
 
 - The controller stops memory-dependent work when Engram is unhealthy. `autocontroller memory` runs the health check.
+- A transient failure gets a bounded verification before the controller gives up: three availability checks in total, 5 s apart, with a 10 s request timeout. New work is paused while it runs and running tasks continue. When a check succeeds, the failure marker is cleared and no restart is needed.
+- If all three checks fail, the controller stops and exits as `MEMORY/CONTROLLER BLOCKED`, with checkpoints preserved. The log names the exception type and a sanitized cause (for example `TimeoutError: timed out`). Fix the Engram cause, then restart the controller (the unit's `Restart=on-failure` also applies). Do not delete the store.
 - `autocontroller status` shows a memory-failure marker when one is set.
 - If Engram reports that an existing process still owns the store, stop that process before a restart. Do not delete the store to get past the error.
 - The updater's staged copy is not a backup. See [MEMORY.md](MEMORY.md).

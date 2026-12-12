@@ -1558,7 +1558,9 @@ class ProjectWorker:
             raise ControllerError("Controller stopping; no new work")
         runtime=self.global_cfg.get("_memory_runtime")
         if runtime is not None:
-            try: runtime.check()
+            try:
+                # Waits out bounded recovery (issue #134); admission is paused while it runs.
+                if not runtime.verify(self.stop): raise ControllerError("Controller stopping; no new work")
             except learning.MemoryError:
                 runtime.failed.touch()
                 raise
@@ -5358,7 +5360,7 @@ def main():
             # workers and admits nothing, so an empty set is truthfully parked; a live request implies the lock is held.
             sync_drain_ready(state_dir,running)
             full=time.monotonic()>=next_memory_check
-            runtime.check(full=full)
+            if not runtime.verify(stop,full=full): break  # stop during bounded recovery; exhaustion raises below
             if stop.is_set(): break
             if full: next_memory_check=time.monotonic()+30
             # A candidate has no quota coordinator and runs no quota tick until activation.

@@ -23,6 +23,7 @@ import storage
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.parse
 from pathlib import Path
@@ -32,8 +33,18 @@ ROOT = Path(__file__).resolve().parent
 SHARED = 'autocontroller-shared'
 PROBE = 'autocontroller-health'
 TYPE = 'discovery'
+REQUEST_TIMEOUT_SECONDS = 10
+# A transient failure gets RECOVERY_ATTEMPTS availability checks in total (the failed check is the first),
+# RECOVERY_DELAY_SECONDS apart, before the controller fails closed (issue #134).
+RECOVERY_ATTEMPTS = 3
+RECOVERY_DELAY_SECONDS = 5
 
 class MemoryError(RuntimeError): pass
+
+def describe(exc):
+    """Exception type and a sanitized, bounded message for logs. Never a request body or query string."""
+    text=re.sub(r'[\x00-\x1f\x7f]+',' ',str(exc)).strip()[:200]
+    return f'{type(exc).__name__}: {text}' if text else type(exc).__name__
 
 def sha256_file(path):
     digest=hashlib.sha256()
@@ -76,7 +87,7 @@ def scope(repo):
 
 class UnixHTTP(http.client.HTTPConnection):
     def __init__(self, path):
-        super().__init__('localhost',timeout=5); self.path=str(path)
+        super().__init__('localhost',timeout=REQUEST_TIMEOUT_SECONDS); self.path=str(path)
     def connect(self):
         self.sock=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
         self.sock.settimeout(self.timeout); self.sock.connect(self.path)
@@ -94,7 +105,7 @@ class Backend:
                 raise MemoryError(f'Engram {method} {path}: HTTP {resp.status}')
             return json.loads(raw)
         except (OSError, ValueError, http.client.HTTPException) as exc:
-            raise MemoryError(f'Engram {method} {path} unavailable') from exc
+            raise MemoryError(f'Engram {method} {path} unavailable ({describe(exc)})') from exc
         finally: conn.close()
     def health(self):
         result=self.request('GET','/health')
@@ -173,6 +184,7 @@ class Runtime:
         self.root=Path(state)/'memory'; self.root.mkdir(mode=0o700,parents=True,exist_ok=True)
         self.sock=socket_path(); self.api=Backend(self.sock); self.proc=None
         self.active=self.root/'active.json'; self.boot=self.root/'checked-boot'; self.failed=self.root/'failure'
+        self.lock=threading.Lock(); self.exhausted=False
     def start_process(self, folder):
         if self.proc is not None: raise MemoryError('Engram already started')
         validate_socket_directory(self.sock)
@@ -237,6 +249,7 @@ class Runtime:
             if not self.active.exists() or read(self.active).get('generation')!=folder.name: shutil.rmtree(folder,ignore_errors=True)
             raise
     def startup(self):
+        self.exhausted=False  # a fresh start gets a fresh recovery budget
         old=self.current()
         # Refuse a surviving orphan before reading/copying its store.
         if self.sock.exists():
@@ -324,9 +337,44 @@ class Runtime:
             except (ValueError,OSError,KeyError): pass
         tmp.write_text(f'# TYPE autocontroller_memory_healthy gauge\nautocontroller_memory_healthy {int(healthy)}\n# TYPE autocontroller_memory_version_info gauge\nautocontroller_memory_version_info{{version="{version}"}} 1\n')
         os.replace(tmp,path)
+    def running(self):
+        return self.proc is not None and self.proc.poll() is None
     def check(self, full=False):
-        if self.proc is None or self.proc.poll() is not None or self.failed.exists(): raise MemoryError('Engram failed or adapter recorded backend failure')
+        if not self.running() or self.failed.exists(): raise MemoryError('Engram failed or adapter recorded backend failure')
         return self.api.probe() if full else self.api.health()
+    def verify(self, stop, full=False):
+        """Admission gate for every availability check (issue #134).
+
+        Returns True when Engram is verified, and False when `stop` ends a recovery wait (not recorded as a
+        failure). Raises MemoryError when the process is gone at the first check, or when recovery is exhausted.
+        A transient communication failure or an adapter-signalled `failure` marker gets RECOVERY_ATTEMPTS checks
+        in total. Each retry is the safe probe (initialize=False), so no learning write is replayed. The lock
+        makes every other caller wait while one verification runs, so no new work is admitted. Running OpenCode
+        processes are not touched: nothing here stops them.
+        """
+        with self.lock:
+            if self.exhausted: raise MemoryError('Engram availability not verified: recovery already exhausted')
+            if stop.is_set(): return False
+            try:
+                self.check(full=full); return True
+            except MemoryError as exc: cause=exc
+            if not self.running(): raise cause  # the process is gone: not a transient communication failure
+            LOG.warning('Engram check failed (attempt 1/%d); new work paused until availability is verified: %s',RECOVERY_ATTEMPTS,describe(cause.__cause__ or cause))
+            for attempt in range(2,RECOVERY_ATTEMPTS+1):
+                if stop.wait(RECOVERY_DELAY_SECONDS): return False
+                if not self.running(): cause=MemoryError('Engram process exited'); break
+                try: self.api.probe()
+                except MemoryError as exc:
+                    cause=exc
+                    LOG.warning('Engram check failed (attempt %d/%d): %s',attempt,RECOVERY_ATTEMPTS,describe(exc.__cause__ or exc))
+                    continue
+                self.failed.unlink(missing_ok=True)
+                LOG.info('Engram availability verified (attempt %d/%d); new work resumes',attempt,RECOVERY_ATTEMPTS)
+                return True
+            self.exhausted=True
+            self.failed.touch()
+            LOG.error('Engram availability not verified; checkpoints are preserved and the controller fails closed: %s',describe(cause.__cause__ or cause))
+            raise MemoryError(f'Engram availability not verified: {describe(cause.__cause__ or cause)}') from cause
 
 MIGRATION_PENDING='state migration in progress'
 

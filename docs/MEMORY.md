@@ -52,6 +52,10 @@ Evidence is provided by the agent. Deterministic policy checks structure, limits
 ## Failure and recovery
 
 - If memory fails, the controller marks it and stops work that depends on it. A memory failure marker shows in `autocontroller status`.
+- Every availability check (the periodic health and functional probes, and the gate before new work) goes through one bounded verification. Engram requests time out after 10 s.
+- A transient communication failure, or a failure signalled by the learning adapter (`state/memory/failure`), gets three availability checks in total, 5 s apart. Each retry is the safe probe (`Backend.probe()` with `initialize=False`). No learning write is replayed. A dead Engram process fails at once.
+- While verification runs, admission of new work is paused. Already-running OpenCode sessions are not interrupted. When a check succeeds, the controller clears `state/memory/failure` and continues without restarting the controller or Engram.
+- If all three checks fail, the controller records the failure marker and fails closed through the existing shutdown (`MEMORY/CONTROLLER BLOCKED`, exit 70). It logs the exception type and a sanitized cause, with no request bodies or query strings. The unit's `Restart=on-failure` applies as before.
 - Recovery preserves checkpoints. It does not discard in-flight work.
 - Memory is never deleted by `autocontroller remove`. See [OPERATIONS.md](OPERATIONS.md).
 
