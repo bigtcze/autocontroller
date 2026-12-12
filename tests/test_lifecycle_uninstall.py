@@ -36,8 +36,16 @@ class UninstallBase(unittest.TestCase):
         lc.service_active = self.service.is_active
         lc.unit_state = self.service.unit_state  # N1: no fixture may reach the real systemctl show
         lc.stop_service = self.service.stop
-        lc.systemctl = lambda *verb, timeout=120: (self.calls.append(('systemctl',) + verb) or 0)
+        lc.systemctl = self.fake_systemctl
         lc._daemon_reload = lambda: self.calls.append(('daemon-reload',))
+        self.exit_codes: dict[str, int] = {}  # unit -> exit code of systemctl for that unit (default 0)
+        self.runtime_link_present_at_stop: bool | None = None
+
+    def fake_systemctl(self, *verb, timeout=120, unit=lc.UNIT):
+        if unit == lc.RUNTIME_UNIT:
+            self.runtime_link_present_at_stop = (self.unit_dir / lc.RUNTIME_UNIT).is_symlink()
+        self.calls.append(('systemctl', unit) + verb)
+        return self.exit_codes.get(unit, 0)
 
     def uninstall(self, *, environ=None, ask=lambda prompt: 'y', **kw):
         prompts: list[str] = []
@@ -112,7 +120,7 @@ class UninstallEffectsTest(UninstallBase):
 
     def test_service_stopped_and_disabled_then_daemon_reloaded(self):
         self.uninstall(yes=True)
-        self.assertEqual(self.calls, [('systemctl', 'disable'), ('daemon-reload',)])
+        self.assertEqual(self.calls, [('systemctl', lc.UNIT, 'disable'), ('daemon-reload',)])
 
     def test_inactive_service_is_still_stopped_before_files_are_removed(self):
         # S4: stop is always issued, so a unit that reads inactive (e.g. mid-start) is still stopped.
@@ -132,7 +140,7 @@ class UninstallEffectsTest(UninstallBase):
         self.assertEqual(self.calls, [])
 
     def test_failed_disable_leaves_program_files_in_place(self):
-        lc.systemctl = lambda *verb, timeout=120: (self.calls.append(verb) or 1)
+        self.exit_codes[lc.UNIT] = 1
         with self.assertRaisesRegex(lc.LifecycleError, 'disable failed'):
             self.uninstall(yes=True)
         self.assertTrue((self.world.install / 'autonomy-controller.py').exists())
@@ -157,11 +165,23 @@ class OwnedLinkTest(UninstallBase):
         self.assertTrue(cli.is_symlink())
         self.assertEqual(Path(cli.readlink()), elsewhere)
 
-    def test_runtime_unit_link_into_install_root_is_removed(self):
+    def test_runtime_unit_link_into_install_root_is_stopped_then_removed(self):
         runtime_unit = self.unit_dir / lc.RUNTIME_UNIT
         runtime_unit.symlink_to(self.world.install / lc.RUNTIME_UNIT)
         self.uninstall(yes=True)
+        self.assertIn(('systemctl', lc.RUNTIME_UNIT, 'disable', '--now'), self.calls)
+        self.assertTrue(self.runtime_link_present_at_stop, 'the runtime service is stopped before its link goes')
         self.assertFalse(runtime_unit.is_symlink())
+
+    def test_failed_runtime_stop_leaves_program_files_and_runtime_link_in_place(self):
+        runtime_unit = self.unit_dir / lc.RUNTIME_UNIT
+        runtime_unit.symlink_to(self.world.install / lc.RUNTIME_UNIT)
+        self.exit_codes[lc.RUNTIME_UNIT] = 1
+        with self.assertRaisesRegex(lc.LifecycleError, 'runtime service failed; program files left in place'):
+            self.uninstall(yes=True)
+        self.assertTrue(runtime_unit.is_symlink())
+        self.assertTrue((self.world.install / 'autonomy-controller.py').exists())
+        self.assertNotIn(('daemon-reload',), self.calls)
 
     def test_runtime_unit_link_pointing_elsewhere_is_left_alone(self):
         elsewhere = Path(self.bin_dir.parent) / 'other.service'

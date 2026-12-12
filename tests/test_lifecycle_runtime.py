@@ -200,6 +200,32 @@ class RollbackKeepsPackagesTest(RuntimeBase):
         self.assertTrue(any(n.startswith('opencode-2.5.1-') for n in self.package_names()))
 
 
+class PackageGarbageCollectionTest(RuntimeBase):
+    def test_successful_update_removes_stale_packages_and_keeps_active_and_rollback(self):
+        self.update()  # v1.1.0 packages: they become the rollback packages once v1.2.0 commits
+        kept = self.package_names()
+        stale = self.world.install / 'runtime' / 'opencode-0.0.1-000000000000'
+        stale.mkdir()
+        (self.world.install / 'runtime' / '.stage-leftover').mkdir()
+        archives, lock = rf.runtime_packages('three')
+        assets = {rf.LOCK_ASSETS[n][0]: data for n, data in archives.items()}
+        self.world.gh.publish('v1.2.0', self.world._commit('three', runtime_lock=lock), runtime=assets)
+        self.update()
+        names = self.package_names()
+        self.assertFalse(stale.exists(), 'a stale opencode package directory is removed')
+        self.assertIn('.stage-leftover', names, 'anything else under runtime/ is left alone')
+        self.assertTrue(set(kept) <= set(names))
+        self.assertTrue(lc._package_names(lock) <= set(names))
+
+    def test_unreadable_rollback_lock_removes_nothing(self):
+        self.update()
+        stale = self.world.install / 'runtime' / 'opencode-0.0.1-000000000000'
+        stale.mkdir()
+        (self.world.install / 'rollback' / 'previous' / 'runtime.lock.json').write_text('{not json')
+        lc.prune_runtime_packages(self.world.install)
+        self.assertTrue(stale.is_dir(), 'no package is removed while the rollback lock cannot be read')
+
+
 class RuntimePinValidationTest(unittest.TestCase):
     def test_pins_refuse_a_lock_without_components(self):
         with self.assertRaisesRegex(lc.LifecycleError, 'has no components'):

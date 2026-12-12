@@ -593,6 +593,18 @@ def _stop(child) -> None:
             child.wait()
 
 
+def _start_ticks(pid: int) -> int | None:
+    """Field 22 (starttime) of /proc/<pid>/stat: identifies one process incarnation, unlike a reusable PID.
+
+    Fields are counted from after the LAST ')' because comm (field 2) may contain spaces or parentheses.
+    """
+    try:
+        stat_text = Path(f'/proc/{pid}/stat').read_text(encoding='utf-8', errors='replace')
+        return int(stat_text[stat_text.rindex(')') + 2:].split()[19])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
 def serve(root: Path = ROOT) -> int:
     """Run the pinned OpenCode server on loopback with a per-runtime password until a signal stops it."""
     root = Path(root)
@@ -635,9 +647,13 @@ def serve(root: Path = ROOT) -> int:
             if version != lock['components']['opencode']['version']:
                 _fail(f'managed server reports version {version}, lock pins '
                       f'{lock["components"]["opencode"]["version"]}')
+            started = _start_ticks(child.pid)
+            if started is None:
+                _fail(f'cannot read the start time of managed server pid {child.pid}')
             _write_private(server_file, json.dumps({
                 'url': holder['url'],
                 'pid': child.pid,
+                'started': started,
                 'version': version,
                 'binary_sha256': lock['components']['opencode']['binary_sha256'],
             }, sort_keys=True) + '\n')
@@ -666,12 +682,11 @@ def _server_record(base: Path) -> dict:
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise _Unavailable(f'managed server record is unreadable: {exc}') from exc
     if not isinstance(doc, dict) or not isinstance(doc.get('url'), str) or not LOOPBACK_URL.fullmatch(doc['url']) \
-            or isinstance(doc.get('pid'), bool) or not isinstance(doc.get('pid'), int):
+            or isinstance(doc.get('pid'), bool) or not isinstance(doc.get('pid'), int) \
+            or isinstance(doc.get('started'), bool) or not isinstance(doc.get('started'), int):
         raise _Unavailable('managed server record is malformed')
-    try:
-        os.kill(doc['pid'], 0)
-    except OSError as exc:
-        raise _Unavailable(f'managed server is not running (stale server.json, pid {doc["pid"]})') from exc
+    if _start_ticks(doc['pid']) != doc['started']:
+        raise _Unavailable(f'managed server is not running (stale server.json, pid {doc["pid"]})')
     return doc
 
 
