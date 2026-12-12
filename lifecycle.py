@@ -1836,6 +1836,220 @@ def status_lines(target: Path, *, active: bool | None) -> list[str]:
     return lines
 
 
+# ---- per-project diagnostics (read-only; issue #135 slice 1) ------------------------------
+# One dict per project: the shape the V2 management API will expose; the CLI only renders it.
+# Never creates, migrates or writes controller.db, never calls GitHub, AI or OpenCode, never signals a process.
+DIAGNOSTICS_SCHEMA = 1
+GUARD_PROCESS_MARK = b'opencode-project-safe'
+BOOT_ID_FILE = Path('/proc/sys/kernel/random/boot_id')
+GUARD_ASSESSMENT = {
+    'live': 'guard process is running: wrapper activity observed (OpenCode sessions not queried)',
+    'not running': 'unresolved execution: pending marker only; not proof of live OpenCode execution, may be stale',
+    'unknown': 'unknown: guard process liveness could not be read',
+}
+
+
+def resolve_project(target: Path, value) -> dict:
+    """The configured entry named by project NAME or by its repository (OWNER/REPO or GitHub URL). Unknown refuses."""
+    doc = _read_json(target / 'config.json')
+    if not isinstance(doc, dict) or not isinstance(doc.get('projects'), list):
+        raise LifecycleError('config.json is unreadable; no project can be resolved')
+    text = str(value).strip()
+    try:
+        repo = canonical_repo(text).lower()
+    except LifecycleError:
+        repo = None
+    found = [p for p in doc['projects'] if isinstance(p, dict) and (
+        p.get('name') == text or (repo is not None and str(p.get('repo', '')).lower() == repo))]
+    if len(found) != 1:
+        raise LifecycleError(f'{text} is not a configured project; use its name or OWNER/REPO')
+    if not isinstance(found[0].get('name'), str) or not PROJECT_NAME.fullmatch(found[0]['name']):
+        raise LifecycleError('configured project name is unsafe')
+    return found[0]
+
+
+def _age(stamp, now: float) -> dict:
+    """{at, age_seconds} for an epoch stamp that has passed; both None when absent or non-positive."""
+    if not isinstance(stamp, (int, float)) or isinstance(stamp, bool) or stamp <= 0:
+        return {'at': None, 'age_seconds': None}
+    return {'at': _iso_utc(float(stamp)), 'age_seconds': max(0, int(now - float(stamp)))}
+
+
+def _pending_wait(stamp, now: float, **fields):
+    """{until, remaining_seconds, ...} while the epoch ``stamp`` lies in the future; None otherwise."""
+    try:
+        until = float(stamp)
+    except (TypeError, ValueError):
+        return None
+    if until <= now:
+        return None
+    return {'until': _iso_utc(until), 'remaining_seconds': int(until - now), **fields}
+
+
+def _guard_liveness(marker: dict) -> str:
+    """Read-only mirror of the wrapper's previous_guard_alive: 'live', 'not running' or 'unknown'.
+
+    Same checks in the same order: pid, then boot_id, then the guard's own command line in /proc. Never signals.
+    """
+    pid = marker.get('pid')
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return 'unknown'
+    marker_boot = marker.get('boot_id')
+    try:
+        this_boot = BOOT_ID_FILE.read_text(encoding='utf-8').strip()
+    except OSError:
+        this_boot = None
+    if marker_boot and this_boot is None:
+        return 'unknown'  # the boot cannot be compared, so the pid may belong to an earlier boot
+    if marker_boot and marker_boot != this_boot:
+        return 'not running'  # a guard from an earlier boot is not running now
+    try:
+        cmdline = Path(f'/proc/{pid}/cmdline').read_bytes()
+    except FileNotFoundError:
+        return 'not running'
+    except OSError:
+        return 'unknown'
+    return 'live' if GUARD_PROCESS_MARK in cmdline.replace(b'\0', b' ') else 'not running'
+
+
+def _next_step(problems: list[str], task, retry_wait, backoff_wait, quota_blocked: bool, recovery) -> str:
+    """One deterministic action line, from the first matching condition."""
+    if problems:
+        return NEXT_STEP_BY_PROBLEM.get(problems[0], 'see problems above')
+    if retry_wait:
+        return f'no action: task retry waits until {retry_wait["until"]}'
+    if backoff_wait:
+        return f'no action: worker backs off until {backoff_wait["until"]}'
+    if quota_blocked and task and task.get('phase') in RECOVERY_STATUS_PHASES:
+        return 'no action: waiting for the shared AI quota'
+    if recovery:
+        return 'no action: a recovery record exists; the controller resumes it on its next pass'
+    if task is None:
+        return 'no action: no unfinished task; the controller selects work on its next pass'
+    return 'no action: the controller reconciles the unfinished task on its next pass'
+
+
+NEXT_STEP_BY_PROBLEM = {
+    'controller.db unreadable': 'run autocontroller doctor; the controller remains the authority for state',
+    'project disabled with unfinished work': 're-enable it in config.json or remove it with autocontroller remove',
+    'pending marker without a live guard process': 'no live guard; the controller reconciles the marker on its next pass, do not release it by hand',
+    'pending marker: guard liveness unknown': 'check /proc for the guard pid before acting',
+    'unsafe process group recorded': 'the controller clears it once the group is gone; no new task starts until then',
+    'memory interrupt pending': 'the controller applies the memory interrupt on its next pass',
+    'live drain request': 'wait for the update or rollback to finish; the drain is withdrawn afterwards',
+}
+
+
+def _unavailable(base: dict, problem: str) -> dict:
+    """Fill the full diagnostics shape when controller.db is missing or unreadable: every key present, evidence unknown.
+
+    ``problem`` is 'not activated yet' (no problem: nothing is activated) or 'unreadable' (a doctor problem).
+    """
+    unknown = f'unknown (controller.db {problem})'
+    absent = problem == 'not activated yet'
+    base.update(
+        state='unknown', controller_db=problem, problems=[] if absent else ['controller.db unreadable'],
+        task=None, execution={'pending': None, 'reason': unknown},
+        waiting={'task_retry': None, 'worker_backoff': None, 'shared_ai_quota_blocked': None, 'reason': unknown},
+        unsafe_process_group=None, memory_interrupt_pending=None,
+        progress={'task_started': _age(None, 0), 'marker_last_resume': _age(None, 0),
+                  'marker_checkpointed': _age(None, 0), 'marker_settled': _age(None, 0),
+                  'newest_notice': None, 'reason': unknown},
+        recovery=None,
+    )
+    base['next_step'] = ('no controller.db yet; start autocontroller once to activate it' if absent
+                         else NEXT_STEP_BY_PROBLEM['controller.db unreadable'])
+    return base
+
+
+def project_diagnostics(target: Path, project: str, now: float | None = None) -> dict:
+    """Read-only structured diagnostics for one configured project. Raises LifecycleError for an unknown project.
+
+    Sources: config.json (enabled flag), controller.db through one read-only Store (task, execution, retries,
+    backoff, recovery, notices, runtime, quota). OpenCode sessions are never queried; a guard process is only
+    checked through /proc. Unreadable evidence is reported as None or 'unknown', never inferred.
+    """
+    now = time.time() if now is None else now
+    entry = resolve_project(target, project)
+    name = entry['name']
+    disabled = not entry.get('enabled', True)
+    drain_requested = (target / 'state' / DRAIN_REQUEST).exists()
+    drain_live = drain_requested and _lifecycle_lock_held(target / LIFECYCLE_LOCK)
+    base = {'schema': DIAGNOSTICS_SCHEMA, 'project': {'name': name, 'repo': entry.get('repo'), 'enabled': not disabled},
+            'opencode': 'not queried by diagnostics', 'generated_at': _iso_utc(now),
+            'drain': {'requested': drain_requested, 'live': drain_live, 'scope': 'install-wide'}}
+    store, problem = _open_status_store(target / 'state' / storage.DB_NAME)
+    if store is None:
+        return _unavailable(base, problem)
+    try:
+        views = _project_views(store, name)
+        quota_blocked = _quota_blocked(store)
+        runtime = store.load_runtime(name)
+        backoff = store.load_backoff(name)
+        notices = store.load_notices(name)
+    except (storage.StorageError, sqlite3.Error, ValueError, TypeError, KeyError):
+        return _unavailable(base, 'unreadable')
+    finally:
+        store.close()
+    checkpoint = views['checkpoint'] or None
+    task = None if checkpoint is None else {k: checkpoint.get(k) for k in ('kind', 'number', 'url', 'phase', 'pr_number')}
+    key = f"{checkpoint.get('kind')}:{checkpoint.get('number')}" if checkpoint else 'selection:0'
+    retry = views['retries'].get(key)
+    retry_wait = None if retry is None else _pending_wait(retry.get('until'), now, key=key,
+                                                          failures=retry.get('failures'),
+                                                          reason=str(retry.get('reason') or '')[:STATUS_REASON_LIMIT])
+    backoff_wait = _pending_wait(backoff.get('until'), now, failures=backoff.get('failures'),
+                                 reason=str(backoff.get('reason') or '')[:STATUS_REASON_LIMIT])
+    marker = views['marker']
+    execution = {'pending': False}
+    if marker is not None:
+        guard = _guard_liveness(marker)
+        execution = {'pending': True, 'status': marker.get('status'), 'title': marker.get('title'),
+                     'session_id': marker.get('session_id'), 'resume_attempts': marker.get('resume_attempts'),
+                     'started': _age(marker.get('started'), now), 'last_resume': _age(marker.get('last_resume'), now),
+                     'guard': guard, 'assessment': GUARD_ASSESSMENT[guard]}
+    recovery = views['recovery']
+    progress = {'task_started': _age(checkpoint.get('started'), now) if checkpoint else _age(None, now),
+                'marker_last_resume': _age(marker.get('last_resume') if marker else None, now),
+                'marker_checkpointed': _age(marker.get('checkpointed_at') if marker else None, now),
+                'marker_settled': _age(marker.get('settled_at') if marker else None, now),
+                'newest_notice': None}
+    if notices:
+        newest = max(notices.values(), key=lambda n: float(n.get('at') or 0))
+        progress['newest_notice'] = {'message': str(newest.get('message', ''))[:STATUS_REASON_LIMIT],
+                                     **_age(newest.get('at'), now)}
+    problems = []
+    if disabled and (task is not None or marker is not None):
+        problems.append('project disabled with unfinished work')
+    if marker is not None and execution['guard'] == 'not running':
+        problems.append('pending marker without a live guard process')
+    if marker is not None and execution['guard'] == 'unknown':
+        problems.append('pending marker: guard liveness unknown')
+    if runtime.get('unsafe_pgid'):
+        problems.append('unsafe process group recorded')
+    if runtime.get('memory_interrupt_pending'):
+        problems.append('memory interrupt pending')
+    if drain_live:
+        problems.append('live drain request')
+    base.update({
+        'state': project_state(views, disabled=disabled, quota_blocked=quota_blocked, now=now),
+        'controller_db': 'readable', 'task': task,
+        'execution': execution,
+        'waiting': {'task_retry': retry_wait, 'worker_backoff': backoff_wait,
+                    'shared_ai_quota_blocked': bool(quota_blocked and task and task.get('phase') in RECOVERY_STATUS_PHASES)},
+        'unsafe_process_group': ({'pgid': runtime.get('unsafe_pgid'), 'boot_id': runtime.get('unsafe_boot_id')}
+                                 if runtime.get('unsafe_pgid') else None),
+        'memory_interrupt_pending': bool(runtime.get('memory_interrupt_pending')),
+        'progress': progress,
+        'recovery': None if recovery is None else {'count': recovery.get('count'),
+                                                    'fresh_root_due': recovery.get('fresh_root_due'),
+                                                    'phase': recovery.get('phase'), 'task': recovery.get('task')},
+        'problems': problems,
+    })
+    base['next_step'] = _next_step(problems, task, retry_wait, backoff_wait, quota_blocked, recovery)
+    return base
+
+
 # ---- remove one project -------------------------------------------------------------------
 # Removes one entry from config.json. Memory, GitHub state and the checkout are kept unless
 # --delete-local-data, which deletes only a clean, fully pushed managed clone directly under
