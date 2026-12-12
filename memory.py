@@ -23,6 +23,7 @@ import storage
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.parse
 from pathlib import Path
@@ -32,8 +33,44 @@ ROOT = Path(__file__).resolve().parent
 SHARED = 'autocontroller-shared'
 PROBE = 'autocontroller-health'
 TYPE = 'discovery'
+REQUEST_TIMEOUT_SECONDS = 10
+# A transient failure gets RECOVERY_ATTEMPTS availability checks in total (the failed check is the first),
+# RECOVERY_DELAY_SECONDS apart, before the controller fails closed (issue #134).
+RECOVERY_ATTEMPTS = 3
+RECOVERY_DELAY_SECONDS = 5
 
 class MemoryError(RuntimeError): pass
+
+class Unavailable(MemoryError):
+    """A transient communication failure: no answer, a reset or timeout, or a 5xx HTTP status.
+
+    Only this class gets bounded recovery. A 4xx answer is the server refusing the request (an ownership or isolation
+    conflict, a bad request, not found), and ownership, integrity, protocol and health failures stay plain MemoryError.
+    """
+
+# Failure marker content for a communication failure. Any other failure writes an empty marker (fail closed).
+TRANSIENT='transient'
+
+def describe(exc):
+    """Exception type and a sanitized, bounded message for logs. Never a request body or query string."""
+    text=re.sub(r'[\x00-\x1f\x7f]+',' ',str(exc)).strip()[:200]
+    return f'{type(exc).__name__}: {text}' if text else type(exc).__name__
+
+def record_failure(path, transient=False):
+    """Write the backend failure marker. Only a communication failure is tagged TRANSIENT, and only when no marker exists.
+
+    Any other failure truncates the marker to empty, so an earlier tag can never mask a later integrity failure.
+    `touch()` must not be used: it keeps an existing tag.
+    """
+    if not transient:
+        Path(path).write_text(''); return
+    # Create the tagged marker atomically: a reader never sees an empty marker that is about to become "transient".
+    fd,tmp=tempfile.mkstemp(dir=Path(path).parent,prefix='.failure-')
+    try:
+        with os.fdopen(fd,'w') as f: f.write(TRANSIENT)
+        try: os.link(tmp,path)  # fails if a marker already exists: the existing marker is kept
+        except FileExistsError: pass
+    finally: os.unlink(tmp)
 
 def sha256_file(path):
     digest=hashlib.sha256()
@@ -76,7 +113,7 @@ def scope(repo):
 
 class UnixHTTP(http.client.HTTPConnection):
     def __init__(self, path):
-        super().__init__('localhost',timeout=5); self.path=str(path)
+        super().__init__('localhost',timeout=REQUEST_TIMEOUT_SECONDS); self.path=str(path)
     def connect(self):
         self.sock=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
         self.sock.settimeout(self.timeout); self.sock.connect(self.path)
@@ -86,15 +123,24 @@ class Backend:
     def request(self, method, path, body=None, **query):
         conn=UnixHTTP(self.sock)
         try:
-            conn.request(method,path+('?' + urllib.parse.urlencode(query) if query else ''),
-                         body=json.dumps(body) if body is not None else None,
-                         headers={'Content-Type':'application/json'})
-            resp=conn.getresponse(); raw=resp.read(2_000_001)
-            if resp.status not in (200,201) or len(raw)>2_000_000:
+            try:
+                conn.request(method,path+('?' + urllib.parse.urlencode(query) if query else ''),
+                             body=json.dumps(body) if body is not None else None,
+                             headers={'Content-Type':'application/json'})
+                resp=conn.getresponse(); raw=resp.read(2_000_001)
+            except (ValueError, http.client.InvalidURL) as exc:  # local request construction: a bug or bad input, never a transient outage
+                raise MemoryError(f'Engram {method} {path}: invalid request ({describe(exc)})') from exc
+            except (OSError, http.client.HTTPException) as exc:
+                raise Unavailable(f'Engram {method} {path} unavailable ({describe(exc)})') from exc
+            if resp.status not in (200,201):
+                # Only 5xx is an outage. A 4xx is a deliberate refusal of this request: never transient.
+                if 500<=resp.status<=599: raise Unavailable(f'Engram {method} {path} unavailable (HTTP {resp.status})')
                 raise MemoryError(f'Engram {method} {path}: HTTP {resp.status}')
-            return json.loads(raw)
-        except (OSError, ValueError, http.client.HTTPException) as exc:
-            raise MemoryError(f'Engram {method} {path} unavailable') from exc
+            # An oversized or unparseable success body is a protocol/integrity problem, not an outage: the server
+            # answered, so retrying cannot prove the write did not apply. It fails closed at once.
+            if len(raw)>2_000_000: raise MemoryError(f'Engram {method} {path}: response too large')
+            try: return json.loads(raw)
+            except ValueError as exc: raise MemoryError(f'Engram {method} {path}: invalid JSON response ({describe(exc)})') from exc
         finally: conn.close()
     def health(self):
         result=self.request('GET','/health')
@@ -173,6 +219,7 @@ class Runtime:
         self.root=Path(state)/'memory'; self.root.mkdir(mode=0o700,parents=True,exist_ok=True)
         self.sock=socket_path(); self.api=Backend(self.sock); self.proc=None
         self.active=self.root/'active.json'; self.boot=self.root/'checked-boot'; self.failed=self.root/'failure'
+        self.lock=threading.Lock(); self.exhausted=False
     def start_process(self, folder):
         if self.proc is not None: raise MemoryError('Engram already started')
         validate_socket_directory(self.sock)
@@ -237,6 +284,7 @@ class Runtime:
             if not self.active.exists() or read(self.active).get('generation')!=folder.name: shutil.rmtree(folder,ignore_errors=True)
             raise
     def startup(self):
+        self.exhausted=False  # a fresh start gets a fresh recovery budget
         old=self.current()
         # Refuse a surviving orphan before reading/copying its store.
         if self.sock.exists():
@@ -324,9 +372,71 @@ class Runtime:
             except (ValueError,OSError,KeyError): pass
         tmp.write_text(f'# TYPE autocontroller_memory_healthy gauge\nautocontroller_memory_healthy {int(healthy)}\n# TYPE autocontroller_memory_version_info gauge\nautocontroller_memory_version_info{{version="{version}"}} 1\n')
         os.replace(tmp,path)
+    def running(self):
+        return self.proc is not None and self.proc.poll() is None
     def check(self, full=False):
-        if self.proc is None or self.proc.poll() is not None or self.failed.exists(): raise MemoryError('Engram failed or adapter recorded backend failure')
+        if not self.running(): raise MemoryError('Engram process is not running')
+        try: tag=self.failed.read_text()
+        except FileNotFoundError: tag=None
+        except OSError as exc: raise MemoryError(f'Engram failure marker unreadable ({describe(exc)})') from exc  # fail closed, typed
+        if tag is not None:
+            # Only a communication failure recorded by the adapter is transient; any other marker is an integrity failure.
+            if tag==TRANSIENT: raise Unavailable('adapter recorded a transient Engram communication failure')
+            raise MemoryError('adapter or controller recorded a non-transient Engram failure')
         return self.api.probe() if full else self.api.health()
+    def verify(self, stop, full=False):
+        """Admission gate for every availability check (issue #134).
+
+        Returns True when Engram is verified, and False when `stop` ends a recovery wait (not recorded as a
+        failure). Raises MemoryError when the failure is not transient (process gone, integrity, protocol, unhealthy
+        or an untagged marker), with no wait and no probe. Only a transient communication failure (Unavailable, or
+        a marker tagged TRANSIENT) gets RECOVERY_ATTEMPTS checks in total, RECOVERY_DELAY_SECONDS apart. Each retry
+        is the safe probe (initialize=False), so no learning write is replayed. A non-transient retry result fails
+        closed at once. The lock makes every other caller wait while one verification runs, so no new work is
+        admitted. Running OpenCode processes are not touched: nothing here stops them.
+        """
+        with self.lock:
+            if self.exhausted: raise MemoryError('Engram availability not verified: recovery already exhausted')
+            if stop.is_set(): return False
+            try:
+                self.check(full=full); return True
+            except MemoryError as exc: cause=exc
+            if not isinstance(cause,Unavailable) or not self.running(): raise cause
+            LOG.warning('Engram check failed (attempt 1/%d); new work paused until availability is verified: %s',RECOVERY_ATTEMPTS,describe(cause.__cause__ or cause))
+            for attempt in range(2,RECOVERY_ATTEMPTS+1):
+                if stop.wait(RECOVERY_DELAY_SECONDS): return False
+                if not self.running(): cause=MemoryError('Engram process exited'); break
+                try: self.api.probe()
+                except Unavailable as exc:
+                    cause=exc
+                    LOG.warning('Engram check failed (attempt %d/%d): %s',attempt,RECOVERY_ATTEMPTS,describe(exc.__cause__ or exc))
+                    continue
+                except MemoryError as exc:
+                    cause=exc; LOG.error('Engram answered with a non-transient failure (attempt %d/%d); not retried: %s',attempt,RECOVERY_ATTEMPTS,describe(exc))
+                    break
+                if self.clear_transient_marker():
+                    LOG.info('Engram availability verified (attempt %d/%d); new work resumes',attempt,RECOVERY_ATTEMPTS)
+                    return True
+                # The adapter wrote an integrity (untagged) marker during this recovery: never clear it.
+                self.exhausted=True
+                LOG.error('Engram availability verified, but the adapter recorded a non-transient failure; the controller fails closed: %s',describe(cause))
+                raise MemoryError('Engram adapter recorded a non-transient failure during recovery')
+            self.exhausted=True
+            record_failure(self.failed)  # untagged: a later check in this process or the adapter must not recover it
+            LOG.error('Engram availability not verified; checkpoints are preserved and the controller fails closed: %s',describe(cause.__cause__ or cause))
+            raise MemoryError(f'Engram availability not verified: {describe(cause.__cause__ or cause)}') from cause
+    def clear_transient_marker(self):
+        """Remove the failure marker only if it is missing or tagged TRANSIENT. True when it is clear.
+
+        Holds the adapter's flock (memory.cli holds it across its whole operation), so an adapter write cannot land
+        between this read and the unlink.
+        """
+        with (self.root/'adapter.lock').open('a') as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX)
+            try: tag=self.failed.read_text()
+            except FileNotFoundError: return True
+            if tag!=TRANSIENT: return False
+            self.failed.unlink(missing_ok=True); return True
 
 MIGRATION_PENDING='state migration in progress'
 
@@ -472,8 +582,8 @@ def cli():
                 arg=json.loads(raw)
                 if not isinstance(arg,dict): raise ValueError('JSON object required')
             try: result=operation(b,g,a.action,arg)
-            except MemoryError:
-                root.joinpath('failure').touch(); raise
+            except MemoryError as exc:
+                record_failure(root/'failure',transient=isinstance(exc,Unavailable)); raise
             # Persist only while the same grant is still current: a grant cleared by the controller meanwhile stays cleared.
             with store.write() as tx:
                 current=store.load_memory_grant(name)

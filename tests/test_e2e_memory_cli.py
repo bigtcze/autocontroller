@@ -125,6 +125,7 @@ class MemoryCliFailureTests(MemoryCliBase):
         self.assertEqual(proc.returncode, 1, (proc.stdout, proc.stderr))
         self.assertEqual(proc.stdout, '')
         self.assertTrue(runtime.failed.exists(), 'a backend MemoryError creates <state>/memory/failure')
+        self.assertEqual(runtime.failed.read_text(), 'transient', 'a dead socket is a communication failure: tagged for bounded recovery')
 
 
 class EngramBackendIdentityTests(E2EBase):

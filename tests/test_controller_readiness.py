@@ -262,6 +262,10 @@ class MainReadinessTest(unittest.TestCase):
             if len(MainReadinessTest.Harness.observed) >= MainReadinessTest.Harness.checks_before_stop:
                 MainReadinessTest.Harness.stop_event.set()
 
+        def verify(self, stop, full=False):
+            self.check(full=full)  # the main loop's availability gate; this fake Engram is always available
+            return True
+
         def close(self):
             pass
 

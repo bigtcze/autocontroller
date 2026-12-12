@@ -1558,9 +1558,11 @@ class ProjectWorker:
             raise ControllerError("Controller stopping; no new work")
         runtime=self.global_cfg.get("_memory_runtime")
         if runtime is not None:
-            try: runtime.check()
+            try:
+                # Waits out bounded recovery (issue #134); admission is paused while it runs.
+                if not runtime.verify(self.stop): raise ControllerError("Controller stopping; no new work")
             except learning.MemoryError:
-                runtime.failed.touch()
+                learning.record_failure(runtime.failed)  # untagged: an integrity or exhausted failure is never transient
                 raise
 
     def run_wrapper(self,prompt:str,kind:str,number:int,phase:str="code",timeout_seconds:int|None=None)->tuple[int,str]:
@@ -5358,7 +5360,7 @@ def main():
             # workers and admits nothing, so an empty set is truthfully parked; a live request implies the lock is held.
             sync_drain_ready(state_dir,running)
             full=time.monotonic()>=next_memory_check
-            runtime.check(full=full)
+            if not runtime.verify(stop,full=full): break  # stop during bounded recovery; exhaustion raises below
             if stop.is_set(): break
             if full: next_memory_check=time.monotonic()+30
             # A candidate has no quota coordinator and runs no quota tick until activation.
@@ -5378,7 +5380,7 @@ def main():
                 raise ControllerError("A worker exited unexpectedly")
     except Exception as exc:
         failed=True
-        runtime.failed.touch()
+        learning.record_failure(runtime.failed)  # untagged: the shutdown path is fail-closed
         LOG.critical("MEMORY/CONTROLLER BLOCKED; stopping all development, preserving checkpoints: %s",exc)
     finally:
         # Invalidate readiness first: a shutting-down or failed controller must never look ready.
