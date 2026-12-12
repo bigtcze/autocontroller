@@ -285,7 +285,7 @@ class RuntimeTests(unittest.TestCase):
         self.r.proc=None
     def test_transient_failure_is_verified_by_safe_probe_without_restart(self):
         stop=RecordingStop()
-        with patch.object(self.r,'proc',running_process()),patch.object(self.r.api,'health',side_effect=m.MemoryError('Engram GET /health unavailable (TimeoutError: timed out)')),patch.object(self.r.api,'probe',return_value={'status':'ok'}) as probe,patch.object(self.r,'start_process') as start:
+        with patch.object(self.r,'proc',running_process()),patch.object(self.r.api,'health',side_effect=m.Unavailable('Engram GET /health unavailable (TimeoutError: timed out)')),patch.object(self.r.api,'probe',return_value={'status':'ok'}) as probe,patch.object(self.r,'start_process') as start:
             self.assertTrue(self.r.verify(stop))
         self.assertEqual(stop.delays,[5]);probe.assert_called_once_with();start.assert_not_called()
     def test_persistent_failure_uses_three_attempts_then_fails_closed_and_sticks(self):
@@ -298,23 +298,57 @@ class RuntimeTests(unittest.TestCase):
         with patch.object(self.r,'proc',running_process()),patch.object(m,'UnixHTTP',TimedOut),self.assertLogs('autocontroller.memory',level='WARNING') as logs:
             with self.assertRaisesRegex(m.MemoryError,'not verified: TimeoutError: timed out'):self.r.verify(stop)
             self.assertEqual(len(attempts),3);self.assertEqual(stop.delays,[5,5])
-            self.assertTrue(self.r.failed.exists());self.assertIn('TimeoutError: timed out',' '.join(logs.output))
+            self.assertEqual(self.r.failed.read_text(),'','exhaustion records an untagged marker')
+            self.assertIn('TimeoutError: timed out',' '.join(logs.output))
             # The exhausted budget is sticky: another gate caller fails at once and gets no second budget.
             with self.assertRaises(m.MemoryError):self.r.verify(stop)
         self.assertEqual(len(attempts),3);self.assertEqual(stop.delays,[5,5])
-    def test_unavailable_message_names_exception_type_without_request_data(self):
-        class Reset:
-            def __init__(self,*_a,**_k): pass
-            def request(self,*_a,**_k): raise ConnectionResetError('reset\nby peer')
+    def test_communication_failure_message_names_exception_type_without_request_data(self):
+        """Socket resets/timeouts and 5xx statuses are Unavailable (transient); a 4xx refusal and a JSON body fault are not."""
+        class Refusing:
+            def __init__(self,exc): self.exc=exc
+            def __call__(self,*_a,**_k): return self
+            def request(self,*_a,**_k): raise self.exc
             def close(self): pass
-        with patch.object(m,'UnixHTTP',Reset):
-            with self.assertRaises(m.MemoryError) as caught:self.r.api.request('POST','/observations',{'content':'secret-body'},q='secret-query')
+        with patch.object(m,'UnixHTTP',Refusing(ConnectionResetError('reset\nby peer'))):
+            with self.assertRaises(m.Unavailable) as caught:self.r.api.request('POST','/observations',{'content':'secret-body'},q='secret-query')
         self.assertEqual(str(caught.exception),'Engram POST /observations unavailable (ConnectionResetError: reset by peer)')
-    def test_adapter_signalled_failure_is_verified_then_marker_cleared(self):
-        self.r.failed.touch();stop=RecordingStop()
-        with patch.object(self.r,'proc',running_process()),patch.object(self.r.api,'probe',return_value={}) as probe:
+        class Status:
+            def __init__(self,status): self.status=status
+            def __call__(self,*_a,**_k): return self
+            def request(self,*_a,**_k): pass
+            def getresponse(self): return Mock(status=self.status,read=lambda _n:b'{}')
+            def close(self): pass
+        with patch.object(m,'UnixHTTP',Status(503)):
+            with self.assertRaisesRegex(m.Unavailable,'HTTP 503'):self.r.api.request('GET','/health')
+        with patch.object(m,'UnixHTTP',Status(409)):  # a deliberate refusal (ownership/isolation conflict): never transient
+            with self.assertRaises(m.MemoryError) as refused:self.r.api.request('POST','/sessions',{'id':'x'})
+        self.assertNotIsInstance(refused.exception,m.Unavailable)
+        self.assertEqual(str(refused.exception),'Engram POST /sessions: HTTP 409')
+    def test_adapter_transient_marker_is_verified_then_cleared(self):
+        self.r.failed.write_text(m.TRANSIENT);stop=RecordingStop()
+        with patch.object(self.r,'proc',running_process()),patch.object(self.r.api,'probe',return_value={}) as probe,self.assertLogs('autocontroller.memory',level='WARNING') as logs:
             self.assertTrue(self.r.verify(stop))
         probe.assert_called_once_with();self.assertEqual(stop.delays,[5]);self.assertFalse(self.r.failed.exists())
+        self.assertIn('adapter recorded a transient Engram communication failure',' '.join(logs.output))
+    def test_untagged_marker_is_never_recovered(self):
+        """An integrity/ownership marker (empty or from main()/exhaustion) fails at once: no wait, no probe, marker kept."""
+        self.r.failed.write_text('');stop=RecordingStop()
+        with patch.object(self.r,'proc',running_process()),patch.object(self.r.api,'probe') as probe,patch.object(self.r.api,'health') as health:
+            with self.assertRaises(m.MemoryError):self.r.verify(stop)
+        probe.assert_not_called();health.assert_not_called();self.assertEqual(stop.delays,[]);self.assertTrue(self.r.failed.exists())
+    def test_integrity_error_on_first_check_or_retry_is_not_retried(self):
+        """A plain MemoryError (scope/identity/ack/probe mismatch) is not transient: the first check fails at once; on a retry it ends recovery."""
+        stop=RecordingStop()
+        with patch.object(self.r,'proc',running_process()),patch.object(self.r.api,'health',side_effect=m.MemoryError('Engram returned an unexpected observation scope')),patch.object(self.r.api,'probe') as probe:
+            with self.assertRaisesRegex(m.MemoryError,'unexpected observation scope'):self.r.verify(stop)
+        probe.assert_not_called();self.assertEqual(stop.delays,[])
+        # A transient tag on disk must not mask the integrity failure that a retry then reports: the marker is truncated.
+        self.r.failed.write_text(m.TRANSIENT)
+        with patch.object(self.r,'proc',running_process()),patch.object(self.r.api,'probe',side_effect=m.MemoryError('Engram write/search probe failed')) as probe:
+            with self.assertRaises(m.MemoryError):self.r.verify(RecordingStop())
+        self.assertEqual(probe.call_count,1,'a non-transient retry result is not retried')
+        self.assertEqual(self.r.failed.read_text(),'','the integrity failure overwrites the transient tag with an untagged marker')
     def test_dead_process_fails_at_once_without_waiting(self):
         stop=RecordingStop()
         with patch.object(self.r,'proc',running_process(alive=False)),patch.object(self.r.api,'probe') as probe:
@@ -324,20 +358,24 @@ class RuntimeTests(unittest.TestCase):
         class StopDuringWait(RecordingStop):
             def wait(self,timeout=None): self.delays.append(timeout); return True
         stop=StopDuringWait()
-        with patch.object(self.r,'proc',running_process()),patch.object(self.r.api,'health',side_effect=m.MemoryError('Engram unhealthy')),patch.object(self.r.api,'probe') as probe:
+        with patch.object(self.r,'proc',running_process()),patch.object(self.r.api,'health',side_effect=m.Unavailable('Engram unhealthy')),patch.object(self.r.api,'probe') as probe:
             self.assertFalse(self.r.verify(stop))
         probe.assert_not_called();self.assertEqual(stop.delays,[5]);self.assertFalse(self.r.failed.exists())
     def test_admission_waits_while_another_verification_runs_then_proceeds(self):
         gated=GatedStop();results={}
-        def gate(name,stop):
+        second_started=threading.Event()
+        def gate(name,stop,started=None):
+            if started is not None: started.set()
             results[name]=self.r.verify(stop)
-        with patch.object(self.r,'proc',running_process()),patch.object(self.r.api,'health',side_effect=[m.MemoryError('Engram GET /health unavailable (TimeoutError: timed out)'),{'status':'ok'}]) as health,patch.object(self.r.api,'probe',return_value={}):
+        with patch.object(self.r,'proc',running_process()),patch.object(self.r.api,'health',side_effect=[m.Unavailable('Engram GET /health unavailable (TimeoutError: timed out)'),{'status':'ok'}]) as health,patch.object(self.r.api,'probe',return_value={}):
             first=threading.Thread(target=gate,args=('first',gated));first.start()
             self.assertTrue(gated.entered.wait(5),'the first verification never reached its recovery wait')
-            second=threading.Thread(target=gate,args=('second',RecordingStop()));second.start()
-            second.join(0.2)
-            self.assertTrue(second.is_alive(),'a second admission must wait while a verification is in progress')
+            second=threading.Thread(target=gate,args=('second',RecordingStop(),second_started));second.start()
+            self.assertTrue(second_started.wait(5))
+            # The second caller may be parked on the lock or not yet there; either way it cannot pass the gate
+            # while the first verification holds it: no second check runs and no result is recorded.
             self.assertEqual(health.call_count,1)
+            self.assertNotIn('second',results,'a second admission must wait while a verification is in progress')
             gated.released.set()
             first.join(5);second.join(5)
         self.assertFalse(first.is_alive() or second.is_alive())
@@ -465,6 +503,18 @@ class CliGuardInProcessTests(unittest.TestCase):
         with patch.object(sys,'argv',['memory.py','--grant',str(self.grant),'--token',token,'search','working directory']),\
              patch.object(sys,'stdin',io.StringIO('')),contextlib.redirect_stdout(io.StringIO()):
             m.cli()
+    def test_marker_tag_follows_the_failure_class(self):
+        marker=self.root/'failure'
+        with patch.object(m,'operation',side_effect=m.Unavailable('Engram POST /observations unavailable (TimeoutError: timed out)')):
+            with self.assertRaises(m.Unavailable):self.run_cli()
+        self.assertEqual(marker.read_text(),m.TRANSIENT,'a communication failure is tagged transient')
+        marker.unlink()
+        with patch.object(m,'operation',side_effect=m.MemoryError('Engram returned an unexpected observation scope')):
+            with self.assertRaises(m.MemoryError):self.run_cli()
+        self.assertEqual(marker.read_text(),'','an integrity failure writes an untagged marker: fail closed')
+        # A marker already present refuses before any Engram call, so no later failure can rewrite or untag it.
+        with patch.object(m,'operation') as op,self.assertRaisesRegex(m.MemoryError,'Memory blocked'):self.run_cli()
+        op.assert_not_called()
     def test_grant_rotated_during_the_engram_call_is_not_overwritten(self):
         fresh={**self.row,'token':'tok-new','used':0}
         def rotate(backend,g,action,arg):

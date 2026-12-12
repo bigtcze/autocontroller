@@ -1562,7 +1562,7 @@ class ProjectWorker:
                 # Waits out bounded recovery (issue #134); admission is paused while it runs.
                 if not runtime.verify(self.stop): raise ControllerError("Controller stopping; no new work")
             except learning.MemoryError:
-                runtime.failed.touch()
+                learning.record_failure(runtime.failed)  # untagged: an integrity or exhausted failure is never transient
                 raise
 
     def run_wrapper(self,prompt:str,kind:str,number:int,phase:str="code",timeout_seconds:int|None=None)->tuple[int,str]:
@@ -5380,7 +5380,7 @@ def main():
                 raise ControllerError("A worker exited unexpectedly")
     except Exception as exc:
         failed=True
-        runtime.failed.touch()
+        learning.record_failure(runtime.failed)  # untagged: the shutdown path is fail-closed
         LOG.critical("MEMORY/CONTROLLER BLOCKED; stopping all development, preserving checkpoints: %s",exc)
     finally:
         # Invalidate readiness first: a shutting-down or failed controller must never look ready.
