@@ -14,10 +14,13 @@ import threading
 import time
 import unittest
 import urllib.request
+from unittest import mock
 
 import real_runtime as rr
 from llm_fixture import QUOTA_BODY
 import ai_quota
+import controller_db as cdb
+import e2e_github
 
 LOCK = rr.mr.load_lock(rr.ROOT)
 OPENCODE_VERSION = LOCK['components']['opencode']['version']
@@ -402,8 +405,7 @@ class InterruptOwnedTests(_Base):
         self.rt.start()
         _seed_owned_task(self.rt)
         self.rt.fixture.script({'hold': True, 'text': 'working'})
-        env = {**self.rt.env, 'AUTONOMY_PROJECT_ROOT': str(self.rt.repo), 'AUTONOMY_PROJECT_NAME': 'alpha',
-               'AUTONOMY_OPENCODE': str(rr.LAUNCHER), 'AUTONOMY_CONTROLLER_DB': str(self.rt.base / 'controller.db')}
+        env = self.rt.wrapper_env()
         proc = subprocess.Popen([sys.executable, str(rr.WRAPPER), 'run', '--auto', '--title', 'I', 'long task'],
                                 cwd=str(self.rt.repo), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 text=True)
@@ -420,9 +422,52 @@ class InterruptOwnedTests(_Base):
                 proc.communicate()
             self.rt.fixture.release()
         self.assertNotEqual(proc.returncode, 0, 'the interrupted guarded run did not succeed')
+        marker = cdb.read_marker(self.rt.base, 'alpha')
+        self.assertIsNotNone(marker, 'the interrupted cycle keeps its pending marker for recovery')
+        root = next(s for s in _data(self.rt, '/api/session') if s['title'].startswith('I [guard:'))
+        self.assertEqual(marker['session_id'], root['id'], 'the marker names the interrupted guarded root')
 
 
 class ResumeTests(_Base):
+    def test_interrupted_guarded_run_recovers_in_the_same_session_after_a_runtime_restart(self):
+        self.rt.set_roles({'orchestrator': ('fixture/fixture-alt', 'high')})
+        self.rt.start()
+        _seed_owned_task(self.rt)
+        self.rt.fixture.script({'hold': True, 'text': 'working'})
+        proc = subprocess.Popen([sys.executable, str(rr.WRAPPER), 'run', '--auto', '--title', 'R', 'long task'],
+                                cwd=str(self.rt.repo), env=self.rt.wrapper_env(), stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True)
+        try:
+            self.assertTrue(self.rt.fixture.held.wait(rr.TIMEOUT), 'fixture holds the guarded agent response')
+            sid = next(iter(_data(self.rt, '/api/session/active')))
+            interrupt = self.rt.api('POST', f'/api/session/{sid}/interrupt')
+            self.assertEqual(interrupt.returncode, 0, interrupt.stderr)
+            proc.communicate(timeout=rr.TIMEOUT)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate()
+            self.rt.fixture.release()
+        self.assertNotEqual(proc.returncode, 0, 'the interrupted guarded run did not succeed')
+        self.assertIsNotNone(cdb.read_marker(self.rt.base, 'alpha'), 'the interrupted cycle keeps its marker')
+
+        self.rt.stop()
+        self.rt.start()
+        self.rt.fixture.script({'text': 'RECOVERED {NONCE}'})
+        rerun = self.rt.wrapper(title='R', prompt='long task')
+        self.assertEqual(rerun.returncode, 0, rerun.stdout + rerun.stderr)
+
+        roots = [s for s in _data(self.rt, '/api/session') if s['title'].startswith('R [guard:')]
+        self.assertEqual([s['id'] for s in roots], [sid], 'recovery continues the same root: no second guarded root')
+        self.assertEqual(roots[0]['outcome'], 'succeeded')
+        self.assertEqual(len(self.rt.fixture.agent_requests()), 2, 'the interrupted turn plus exactly one recovery turn')
+        recovery = self.rt.fixture.agent_requests('Resume and reconcile the interrupted')
+        self.assertEqual(len(recovery), 1, 'the recovery prompt reached the model once')
+        messages = json.dumps(self.rt.api_json('GET', f'/api/session/{sid}/message'))
+        self.assertIn('Resume and reconcile the interrupted', messages, 'the recovery turn ran in the same session')
+        self.assertIsNone(cdb.read_marker(self.rt.base, 'alpha'), 'the recovered cycle releases its marker')
+        self.rt.assert_fixture_paths_only(self)
+
     def test_d_second_run_resumes_the_same_session(self):
         self.rt.start()
         self.rt.fixture.script({'text': 'FIRST-REPLY'}, {'text': 'SECOND-REPLY'})
@@ -559,6 +604,52 @@ class ProviderErrorTests(_Base):
         errors = [e for e in events if e.get('type') == 'error']
         self.assertEqual(errors[-1]['error']['type'], 'provider.invalid-request')
         self.assertEqual(len(self.rt.fixture.agent_requests()), 1, 'no retry storm for a 400')
+
+
+class QuotaGateTests(_Base):
+    """Issue #118 AC2: a guarded run whose model answers 429 leaves structured quota evidence. The wrapper reports it
+    (`--observe-pending`), the controller records it in the shared quota gate, and the gate refuses the next paid turn."""
+
+    def test_guarded_429_is_recorded_by_the_controller_and_refuses_the_next_paid_turn(self):
+        self.rt.start()
+        _seed_owned_task(self.rt)
+        self.rt.fixture.script({'error': 429, 'body': QUOTA_BODY})
+        first = self.rt.wrapper(title='Q', prompt='quota prompt')
+        self.assertEqual(first.returncode, 78, first.stdout + first.stderr)
+        self.assertEqual(len(self.rt.fixture.agent_requests()), 1, 'the quota failure is not retried')
+        root = next(s for s in _data(self.rt, '/api/session') if s['title'].startswith('Q [guard:'))
+        marker = cdb.read_marker(self.rt.base, 'alpha')
+        self.assertEqual(marker['session_id'], root['id'], 'the quota-failed root keeps its pending marker')
+
+        # The wrapper's record: the owned root's structured quota failure, read from the native session.
+        observed = subprocess.run([sys.executable, str(rr.WRAPPER), '--observe-pending'], cwd=str(self.rt.repo),
+                                  env=self.rt.wrapper_env(), capture_output=True, text=True, timeout=rr.TIMEOUT)
+        self.assertEqual(observed.returncode, 0, observed.stderr)
+        evidence = json.loads(observed.stdout)['evidence']
+        self.assertEqual(len(evidence), 1, evidence)
+        self.assertIn(evidence[0]['error_type'], ai_quota.QUOTA_ERROR_TYPES)
+        self.assertEqual(evidence[0]['session_id'], root['id'])
+
+        # The controller's production recording of that observation closes the shared gate.
+        worker = e2e_github.ctl.ProjectWorker(
+            {'name': 'alpha', 'repo': 'example-owner/alpha', 'directory': str(self.rt.repo),
+             'project_owner': 'example-owner', 'project_number': 1},
+            {'state_dir': str(self.rt.base), 'wrapper': str(rr.WRAPPER), 'opencode': str(rr.LAUNCHER),
+             'poll_seconds': 300}, threading.Event(), threading.Lock())
+        self.addCleanup(worker.close)
+        with mock.patch.dict(os.environ, self.rt.wrapper_env()):
+            worker.observe_pending()
+        self.assertTrue(worker.quota_blocked(), 'the recorded quota failure blocks paid work')
+        self.assertIn('project:alpha', cdb.read_quota(self.rt.base / 'controller.db')['sources'])
+
+        # The next paid turn is the same-root recovery: the gate refuses it before any model request is sent.
+        self.rt.fixture.script({'text': 'RECOVERED {NONCE}'})
+        rerun = self.rt.wrapper(title='Q', prompt='quota prompt')
+        self.assertEqual(rerun.returncode, 78, rerun.stdout + rerun.stderr)
+        self.assertIn('blocks paid recovery admission', rerun.stdout + rerun.stderr)
+        self.assertEqual(len(self.rt.fixture.agent_requests()), 1, 'no paid turn while the quota gate is closed')
+        self.assertIsNotNone(cdb.read_marker(self.rt.base, 'alpha'), 'the blocked cycle keeps its marker')
+        self.rt.assert_fixture_paths_only(self)
 
 
 class ServerEnvironmentTests(_Base):

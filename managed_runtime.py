@@ -574,9 +574,6 @@ def _role_models(base_env, root: Path) -> dict:
     return storage.read_role_models(db)
 
 
-
-
-
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 

@@ -10,15 +10,18 @@ Step forms (JSON-compatible dicts):
   {'error': 429, 'body': {...}}                     HTTP error with a JSON body (provider failure/quota)
   {'hold': True, 'text': '...'}                     stream a first chunk, then hold the response open
                                                     until release() or the client disconnects (interrupt)
+  {'text': 'RECOVERED {NONCE}'}                     `{NONCE}` becomes the wrapper's recovery nonce from the request
 Every received request is recorded (method, path, parsed body) for assertions. Bound to 127.0.0.1 only.
 """
 from __future__ import annotations
 
 import http.server
 import json
+import re
 import threading
 
 TITLE = 'Fixture title'
+NONCE = re.compile(r'PROJECT_RECOVERY_COMPLETE_[0-9a-f]{24}')
 QUOTA_BODY = {'error': {'message': 'You exceeded your current quota.', 'type': 'insufficient_quota',
                         'code': 'insufficient_quota'}}
 
@@ -49,7 +52,10 @@ class LLMFixture:
                     body = json.loads(self.rfile.read(length) or b'{}')
                 except ValueError:
                     body = {}
-                step = fixture._next(body)
+                step = dict(fixture._next(body))
+                nonce = NONCE.search(json.dumps(body))
+                if nonce and 'text' in step:
+                    step['text'] = step['text'].replace('{NONCE}', nonce.group(0))
                 fixture._record('POST', self.path, body, step)
                 if 'error' in step:
                     self._json(int(step['error']), step.get('body') or {'error': {'message': 'fixture failure'}})

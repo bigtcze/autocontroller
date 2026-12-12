@@ -4952,7 +4952,7 @@ def validate_config(config:dict):
     # Legacy key: release_decision_agent is ignored. The decision call always runs the controller-owned,
     # tool-less agent, so an old config that still sets it loads without effect.
     model=config.get("release_decision_model")
-    if model is not None and not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+",str(model)):
+    if model is not None and not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.:-]+",str(model)):
         raise ControllerError("release_decision_model must be provider/model without a variant")
     timeout=int(config.get("release_decision_timeout_seconds",300))
     if timeout<30 or timeout>3600:
@@ -5089,8 +5089,10 @@ def omo_role_models(path: Path) -> dict:
     presets = doc.get("presets") if isinstance(doc.get("presets"), dict) else {}
     preset_name = os.environ.get(OMO_PRESET_ENV, "").strip() or doc.get("preset")
     preset = presets.get(preset_name) if isinstance(preset_name, str) else None
-    if preset_name and not isinstance(preset, dict):
-        LOG.warning("OMO Slim preset %r not found in %s; only top-level agents are imported", preset_name, path)
+    if not isinstance(preset, dict):
+        # No preset resolves (none named, or the named one is missing): only top-level agents apply.
+        if preset_name:
+            LOG.warning("OMO Slim preset %r not found in %s; only top-level agents are imported", preset_name, path)
         preset = {}
     if preset.get("extends") is not None:
         LOG.warning("OMO Slim preset %r extends another preset; only its own roles are imported", preset_name)
@@ -5120,8 +5122,18 @@ def omo_role_models(path: Path) -> dict:
 
 
 def import_omo_roles(tx) -> int:
-    """Write the imported OMO roles into the caller's transaction. Returns how many roles were imported."""
-    rows = omo_role_models(omo_config_path())
+    """Write the imported OMO roles into the caller's transaction. Returns how many roles were imported.
+
+    An unreadable or unexpected OMO config is logged with its file and imports nothing, so activation
+    continues (the schema upgrade is already committed). Write errors are not OMO defects and propagate,
+    so the caller's transaction rolls back and no partial import is kept.
+    """
+    path = omo_config_path()
+    try:
+        rows = omo_role_models(path)
+    except Exception as exc:
+        LOG.warning("OMO Slim config %s not imported: %s", path, exc)
+        return 0
     for role, row in rows.items():
         tx.set_role_model(role, row["model"], row["variant"])
     if rows:

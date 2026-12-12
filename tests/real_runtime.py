@@ -239,15 +239,21 @@ class RealRuntime:
         assert result.returncode == 0, result.stderr
         return json.loads(result.stdout)
 
+    def wrapper_env(self):
+        """The environment of a guarded run: this run's project, controller DB and quota state."""
+        return {**self.env,
+                'AUTONOMY_PROJECT_ROOT': str(self.repo), 'AUTONOMY_PROJECT_NAME': 'alpha',
+                'AUTONOMY_OPENCODE': str(LAUNCHER),
+                'AUTONOMY_CONTROLLER_DB': str(self.base / 'controller.db'),
+                'AUTONOMY_QUOTA_STATE': str(self.base / 'controller.db'),
+                # The product drain deadline: the real runtime's drain is not sized for the fake's 2 s.
+                'AUTONOMY_E2E_PRODUCT_DRAIN': '1'}
+
     def wrapper(self, title='e2e', prompt='do it', timeout=TIMEOUT * 2):
         """The REAL safe wrapper through the launcher-shaped entry point (tests/e2e_real_wrapper.py)."""
-        env = {**self.env,
-               'AUTONOMY_PROJECT_ROOT': str(self.repo), 'AUTONOMY_PROJECT_NAME': 'alpha',
-               'AUTONOMY_OPENCODE': str(LAUNCHER),
-               'AUTONOMY_CONTROLLER_DB': str(self.base / 'controller.db'),
-               'AUTONOMY_QUOTA_STATE': str(self.base / 'controller.db')}
         argv = [sys.executable, str(WRAPPER), 'run', '--auto', '--title', title, prompt]
-        return subprocess.run(argv, cwd=str(self.repo), env=env, capture_output=True, text=True, timeout=timeout)
+        return subprocess.run(argv, cwd=str(self.repo), env=self.wrapper_env(), capture_output=True, text=True,
+                              timeout=timeout)
 
     def assert_fixture_paths_only(self, test):
         paths = {r['path'] for r in self.fixture.requests}

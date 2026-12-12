@@ -187,9 +187,16 @@ class ReleaseDecisionModelRegex(unittest.TestCase):
             mod.validate_config(self.config('example-provider/model-1'))
         self.assertNotIn('release_decision_model', str(caught.exception))
 
-    def test_colon_variant_form_is_refused(self):
+    def test_colon_is_part_of_a_real_model_id_and_is_accepted(self):
+        # OpenCode model IDs may contain ':' (Bedrock `...-v1:0`, Ollama `llama3:8b`); upgraded configs must load.
+        for model in ('example-provider/anthropic.claude-v1:0', 'example-provider/llama3:8b'):
+            with self.subTest(model=model), self.assertRaises(mod.ControllerError) as caught:
+                mod.validate_config(self.config(model))
+            self.assertNotIn('release_decision_model', str(caught.exception))
+
+    def test_hash_variant_form_is_refused(self):
         with self.assertRaisesRegex(mod.ControllerError, 'without a variant'):
-            mod.validate_config(self.config('example-provider/model:fast'))
+            mod.validate_config(self.config('example-provider/model#fast'))
 
 
 if __name__=='__main__':unittest.main()

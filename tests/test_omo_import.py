@@ -145,6 +145,48 @@ class OmoImportTests(unittest.TestCase):
         store.close()
         self.assertEqual(storage.read_role_models(db), {})
 
+    def test_top_level_agents_import_when_no_preset_resolves(self):
+        # A normal OMO setup with no `preset` key (and no env var): the crash path before #118's fix.
+        self.write_omo({"agents": {"fixer": {"model": "example-provider/top", "variant": "low"}}})
+        self.assertEqual(self.activate_upgrade(), {"fixer": {"model": "example-provider/top", "variant": "low"}})
+
+    def test_config_without_presets_or_top_level_agents_imports_nothing(self):
+        self.write_omo({"disabled_mcps": []})
+        self.assertEqual(self.activate_upgrade(), {})
+
+    def test_empty_config_imports_nothing_and_does_not_fail_activation(self):
+        self.write_omo({})
+        self.assertEqual(self.activate_upgrade(), {})
+
+    def test_unexpected_import_failure_is_logged_and_does_not_fail_activation(self):
+        self.write_omo(preset_doc("main", {"fixer": {"model": "example-provider/fix"}}))
+        with mock.patch.object(ctl, "omo_role_models", side_effect=RuntimeError("boom")):
+            with self.assertLogs("autonomous-dev", level=logging.WARNING) as logs:
+                self.assertEqual(self.activate_upgrade(), {})
+        self.assertIn(str(self.omo), "\n".join(logs.output))
+        self.assertIn("boom", "\n".join(logs.output))
+
+    def test_a_storage_write_failure_is_fatal_and_keeps_no_partial_import(self):
+        # A DB error while writing is not an OMO defect: it propagates and the whole import rolls back,
+        # so the first role written before the failure is not kept.
+        self.write_omo(preset_doc("main", {"fixer": {"model": "example-provider/fix"},
+                                           "oracle": {"model": "example-provider/oracle"}}))
+        real = storage.Tx.set_role_model
+        calls = []
+
+        def fail_second(tx, role, model, variant=None):
+            calls.append(role)
+            if len(calls) == 2:
+                raise sqlite3.OperationalError("disk I/O error")
+            return real(tx, role, model, variant)
+
+        with mock.patch.object(storage.Tx, "set_role_model", fail_second):
+            with self.assertRaises(sqlite3.OperationalError):
+                self.activate_upgrade()
+        self.assertEqual(len(calls), 2, "the second write was reached")
+        self.assertEqual(storage.read_role_models(self.state / storage.DB_NAME), {},
+                         "the first row written before the failure was rolled back")
+
     def test_the_environment_preset_overrides_the_file_preset(self):
         doc = {"preset": "main", "presets": {"main": {"fixer": {"model": "example-provider/main"}},
                                              "alt": {"fixer": {"model": "example-provider/alt"}}}}
