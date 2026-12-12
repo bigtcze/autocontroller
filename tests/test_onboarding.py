@@ -13,11 +13,36 @@ import controller_db as cdb
 VIEWER={'login':'example-owner','type':'User','id':1001}
 
 class OnboardingTests(unittest.TestCase):
-    def test_preflight_checks_omo_roles_without_model_request(self):
+    def test_preflight_verifies_the_pinned_runtime_and_five_native_roles_without_model_request(self):
         import json
-        with patch.object(o.c,'command',side_effect=[json.dumps({'data':{'version':'2.0.0'}})]+[json.dumps({'data':{'id':role}}) for role in ('orchestrator','fixer','oracle')]) as cmd:
-            o.runtime_preflight('/bin/opencode')
-            self.assertEqual([x.args[0][-1] for x in cmd.call_args_list],['/api/info','/api/agent/orchestrator','/api/agent/fixer','/api/agent/oracle'])
+        import native_agents
+        expected = native_agents.derived_agents({})
+        def payload(role):
+            want = expected[role]
+            return {'mode': want['mode'], 'model': {}, 'system': want['prompt']}
+        def fake_command(argv, **_):
+            path = argv[-1]
+            if path == '/api/info':
+                return json.dumps({'data': {'version': o.PINNED_OPENCODE_VERSION}})
+            if path.startswith('/api/agent?'):
+                return json.dumps({'data': []})  # the verifier's warm-up list read
+            role = path.split('/api/agent/')[1].split('?')[0]
+            return json.dumps({'data': payload(role)})
+        with patch.object(o.c,'command',side_effect=fake_command) as cmd, patch.object(o.native_agents.time,'sleep'):
+            o.runtime_preflight(o.ROOT/'managed_runtime.py', Path('/tmp/project'))
+        paths = [x.args[0][-1] for x in cmd.call_args_list]
+        self.assertEqual(paths[0], '/api/info')
+        self.assertTrue(all(str(argv.args[0][1]).endswith('managed_runtime.py') for argv in cmd.call_args_list))
+        self.assertEqual({p.split('/api/agent/')[1].split('?')[0] for p in paths if '/api/agent/' in p},
+                         {'orchestrator','fixer','oracle','designer','explorer'})
+        agent_paths = [p for p in paths if p.startswith('/api/agent')]
+        self.assertTrue(agent_paths and all('location[directory]=%2Ftmp%2Fproject' in p for p in agent_paths))
+
+    def test_preflight_refuses_a_different_runtime_version(self):
+        import json
+        with patch.object(o.c,'command',return_value=json.dumps({'data':{'version':'2.0.0'}})):
+            with self.assertRaisesRegex(ValueError,'pinned version'):
+                o.runtime_preflight(o.ROOT/'managed_runtime.py', Path('/tmp/project'))
     def test_missing_bootstrap_checks_do_not_stall_forever(self):
         from subprocess import CompletedProcess
         p=CompletedProcess([],0,stdout='[]',stderr='')

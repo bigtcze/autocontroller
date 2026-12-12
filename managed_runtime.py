@@ -518,6 +518,8 @@ def managed_env(base_env, root: Path = ROOT, *, write_tool_env: bool = False) ->
         'share': 'disabled',
         'shell': str(Path(root) / SHELL_NAME),
         'agent': _native_agents().derived_agents(_role_models(base_env, root)),
+        # Controller-owned hidden agents (release decision, quota probe), each single-sourced in its module.
+        'agents': _controller_agents(),
         # Read-only status and interrupt-only cancel for the orchestrator's own child sessions (task_tools.py).
         'mcp': {'task': {'type': 'local', 'command': [sys.executable, str(Path(root) / TASK_TOOLS_NAME)],
                          'codemode': False}},
@@ -547,6 +549,16 @@ def _native_agents():
     """native_agents and storage are imported lazily: `runtime install` runs from older trees that lack them."""
     import native_agents
     return native_agents
+
+
+def _controller_agents() -> dict:
+    """The decision agent and the quota-probe agent, merged under the one `agents` key the server reads.
+
+    Both come from their modules' constants; the two blocks never overwrite each other (checked on the pinned binary).
+    """
+    import opencode_probe
+    import release_policy
+    return {**release_policy.DECISION_AGENT_CONFIG['agents'], **opencode_probe.PROBE_AGENT_CONFIG}
 
 
 def _role_models(base_env, root: Path) -> dict:

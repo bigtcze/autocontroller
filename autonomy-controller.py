@@ -186,7 +186,7 @@ def quota_gate(state_home: Path, config: dict, workers: list, lock: threading.Lo
     # enabled has no root, so the probe refuses to clear it until that project is enabled again.
     project_sources={f"project:{p['name']}":Path(p["directory"]).expanduser()
                      for p in workers if p.get("directory") and p.get("name")}
-    probe_adapter=ProbeAdapter(config["opencode"],state_home,[Path(p["directory"]).expanduser()
+    probe_adapter=ProbeAdapter(resolve_opencode(config),state_home,[Path(p["directory"]).expanduser()
                                 for p in workers if p.get("directory")],
                                project_sources=project_sources)
     paid_agent=config.get("agent","orchestrator")
@@ -289,7 +289,7 @@ def is_renovate(pr: dict, repo: str) -> bool:
 
 
 # Only objective project membership and terminal state are scheduler concerns.
-# Backlog priority, ticket dependencies and work order belong to OMO.
+# Backlog priority, ticket dependencies and work order belong to the orchestrator agent.
 TERMINAL_PROJECT_STATUSES = {"done", "completed", "closed", "cancelled", "canceled", "archived"}
 # Done-like Project statuses, in the order ProjectBoard.set_status("Done") prefers them.
 DONE_PROJECT_STATUSES = ("done", "completed", "closed")
@@ -332,15 +332,15 @@ def selection_verdict(output: str) -> int | None:
         return None
     if len(numbers) == 1 and not no_action:
         return numbers.pop()
-    raise ControllerError("OMO selector did not return one unambiguous decision")
+    raise ControllerError("orchestrator selector did not return one unambiguous decision")
 
 
 def selection_prompt(repo: str, board: list[dict]) -> str:
-    """Let OMO choose the *work*, not just implement a Python-picked Issue."""
+    """Let the orchestrator choose the *work*, not just implement a Python-picked Issue."""
     summary = [{"number":i["number"], "title":i.get("title", ""),
                 "status":i.get("status", ""), "priority":i.get("priority", ""),
                 "url":i["url"]} for i in board]
-    return f"""You are Mr. Orchestrator, the OMO Slim `orchestrator`, triaging {repo}: select the next engineering Issue. You own triage, not the Python scheduler.
+    return f"""You are the native `orchestrator` agent, triaging {repo}: select the next engineering Issue. You own triage, not the Python scheduler.
 
 Project board candidates (the only Issues you may select):
 {json.dumps(summary, ensure_ascii=False, indent=2)}
@@ -388,7 +388,7 @@ def issue_content_digest(issue: dict) -> str:
 
 
 def selector_wake(stored, current) -> tuple[bool, Any]:
-    """Pure decision: should a new OMO selection run, and which snapshot to keep?
+    """Pure decision: should a new orchestrator selection run, and which snapshot to keep?
 
     A change to the Project board or to a comment-independent fact of an Issue
     already known wakes triage. An Issue that merely newly entered the recent
@@ -1057,7 +1057,7 @@ def work_prompt(repo: str, kind: str, number: int, url: str, feedback: str = "",
         "Prior CI/review findings for this task: resolve all legitimate blocking findings via `fixer`, check the corrections with a fresh verifier, then a NEW `oracle` review of the new tree with the prior review reference and correction diff. Reuse valid evidence; never ignore findings or claim checks that did not run. Findings:\n"
         + feedback[:6000]
     ) if feedback else ""
-    return f"""You are Mr. Orchestrator, the OMO Slim `orchestrator` for one assigned task in {repo}.
+    return f"""You are the native `orchestrator` agent for one assigned task in {repo}.
 
 Task:
 - Type: {mode}
@@ -1066,9 +1066,12 @@ Task:
 
 Roles:
 - You: analysis, plan, coordination, acceptance. Do not do routine implementation yourself.
-- Native OMO Slim `fixer` subagent: Delegate implementation, verification, tests and fixes. No concurrent writers.
+- Delegate with the `subagent` tool to native roles only. Each delegation returns `<background-result>` when the child finishes; continue an earlier child by its sessionID rather than starting a duplicate. Check or cancel delegated work with `task_status` and `task_cancel`.
+- Native `fixer` subagent: Delegate implementation, verification, tests and fixes. No concurrent writers.
 - Fixer brief: the smallest maintainable solution that fully satisfies the authorized requirements; reuse existing code, interfaces and standard tools. No speculative abstractions, unnecessary infrastructure or duplication; follow the testing rule below.
-- Native OMO Slim `oracle` (OMO-configured; never select a model): INDEPENDENT code review of the real PR diff before you return. Assess acceptance criteria, applicable AGENTS.md/.agents contracts, security, CI claims, unnecessary complexity, duplication, and the sufficiency and relevance of test coverage (not new-test count). Concrete avoidable overengineering (production or test code: unnecessary test abstractions/fixtures, duplicated or low-value tests) introduced by the PR is a blocking finding even if tests and CI pass. Preserve meaningful behavioral/security coverage; distinguish inherited debt from new defects; do not demand unrelated refactoring.
+- Native `designer` subagent: UI/UX work only (layout, styling, interaction). Do not use it for other tasks.
+- Native `explorer` subagent: codebase and documentation search and fact-finding. Use it for search, not for edits.
+- Native `oracle` subagent (its model is configured by the controller; never select a model): INDEPENDENT code review of the real PR diff before you return. Assess acceptance criteria, applicable AGENTS.md/.agents contracts, security, CI claims, unnecessary complexity, duplication, and the sufficiency and relevance of test coverage (not new-test count). Concrete avoidable overengineering (production or test code: unnecessary test abstractions/fixtures, duplicated or low-value tests) introduced by the PR is a blocking finding even if tests and CI pass. Preserve meaningful behavioral/security coverage; distinguish inherited debt from new defects; do not demand unrelated refactoring.
 - Blocking findings: fixer fixes, oracle re-reviews, in this same workflow.
 {renovate_guidance}
 Rules:
@@ -1228,7 +1231,7 @@ class ProjectWorker:
         self._db_lock=threading.Lock()  # the lazy open is shared by the worker thread and any caller
         self.project=GitHubProject(self.repo,str(cfg["project_owner"]),int(cfg["project_number"]))
         self.wrapper=str(Path(global_cfg["wrapper"]).expanduser())
-        self.openc=str(Path(global_cfg["opencode"]).expanduser())
+        self.openc=resolve_opencode(global_cfg)
         self.interval=int(global_cfg.get("poll_seconds",300))
         self.current=None
         self.base_branch=str(cfg.get("base_branch","main"))
@@ -1512,7 +1515,7 @@ class ProjectWorker:
         self.notice("unsafe-cleared","previous unsafe process group is gone; resuming",warning=False)
 
     def load_selector_idle(self) -> dict:
-        """The OMO no-action idle state ``{signature, review_after}``, or {} when none."""
+        """The orchestrator no-action idle state ``{signature, review_after}``, or {} when none."""
         runtime = self.db.load_runtime(self.name)
         if not runtime.get("selector_signature") and not runtime.get("selector_review_after"):
             return {}
@@ -1675,7 +1678,7 @@ class ProjectWorker:
 
     def select_next_issue(self, board: list[dict], *, checkpoint: dict | None = None,
                           observed: dict | None = None):
-        """One OMO triage session, with durable recovery before any model call.
+        """One orchestrator triage session, with durable recovery before any model call.
 
         A selected Issue is validated against the LIVE Project and Issue state;
         Python never chooses between two eligible Issues.
@@ -1711,7 +1714,7 @@ class ProjectWorker:
                                          timeout_seconds=int(self.global_cfg.get("selection_timeout_seconds",900)))
                 if rc:
                     if not self.stop.is_set() and not self.wrapper_failed():
-                        self.retry(key,f"OMO selection exited {rc}",min_seconds=900)
+                        self.retry(key,f"orchestrator selection exited {rc}",min_seconds=900)
                     return
             if self.has_marker() and (not self.settled_pending() or not self.selection_evidence_complete(
                     tail,checkpoint.get("selection_head"))):
@@ -1734,7 +1737,7 @@ class ProjectWorker:
                 if self.load_checkpoint():
                     tx.clear_recovery(self.name)
                     tx.finish_task(self.name,"selection-no-action")
-            self.notice("triage-no-action","OMO reviewed backlog: no actionable Issue; monitoring GitHub changes",warning=False)
+            self.notice("triage-no-action","orchestrator reviewed backlog: no actionable Issue; monitoring GitHub changes",warning=False)
             return
         if checkpoint["decision"]!="issue" or not isinstance(checkpoint.get("chosen_issue"),int):
             raise ControllerError("Invalid persisted agent selection decision")
@@ -1747,7 +1750,7 @@ class ProjectWorker:
             checkpoint.pop("chosen_issue",None)
             checkpoint.pop("decision",None)
             self.save_checkpoint(checkpoint)
-            self.retry(key,f"OMO selected unavailable/out-of-scope Issue #{chosen}",min_seconds=900)
+            self.retry(key,f"orchestrator selected unavailable/out-of-scope Issue #{chosen}",min_seconds=900)
             return
         self.set_selector_idle(None,None)
         self.clear_retry(key)
@@ -1759,7 +1762,7 @@ class ProjectWorker:
         if selected["status"].lower() not in ("in progress","review"):
             self.project.set_status(selected,"In Progress")
         self.save_checkpoint(issue_checkpoint)
-        self.notice("triage-selected",f"OMO selected Issue #{chosen}: {selected.get('title','')[:110]}",warning=False)
+        self.notice("triage-selected",f"orchestrator selected Issue #{chosen}: {selected.get('title','')[:110]}",warning=False)
 
     def save_selection_decision(self, checkpoint: dict, tail: str):
         chosen=selection_verdict(tail)
@@ -2079,7 +2082,7 @@ class ProjectWorker:
         return None
 
     def migrate_legacy_review(self, checkpoint: dict | None) -> dict | None:
-        """Resume pre-upgrade review checkpoints with agent-led OMO review.
+        """Resume pre-upgrade review checkpoints with agent-led review.
 
         Never trust a former standalone review as equivalent to the new
         orchestrator's internal review. A pending wrapper session may still be
@@ -2096,7 +2099,7 @@ class ProjectWorker:
         old_feedback=str(cp.get("review_feedback") or "").strip()
         note=("Migrated from the former standalone review stage. Reconcile the "
               "current PR and any previous reviewer findings in its history/"
-              "session logs. Complete required local verification, then perform a fresh independent OMO `oracle` review "
+              "session logs. Complete required local verification, then perform a fresh independent `oracle` review "
               "inside the main orchestrator workflow, resolving real blockers "
               "through `fixer` before returning.")
         cp["review_feedback"]=(old_feedback+"\n"+note).strip()[-6000:]
@@ -3844,7 +3847,7 @@ class ProjectWorker:
         note = self.prior_review_note(checkpoint)
         checkpoint.update(phase="code",review_feedback=(
             "PR head changed after the last agent-led review and CI. "
-            f"{note} Reconcile the new diff, obtain a NEW independent OMO `oracle` "
+            f"{note} Reconcile the new diff, obtain a NEW independent `oracle` "
             "review of the new tree and return only after fixing blockers."))
         checkpoint.pop("ready_sha",None)
         checkpoint.pop("review_evidence",None)
@@ -3874,7 +3877,7 @@ class ProjectWorker:
             f"origin/{base} into the PR branch (or `gh pr update-branch` when it is only "
             "behind and clean), resolve conflicts preserving legitimate work, run the tests "
             "and push normally. Never force-push, admin-merge, disable protection or create a "
-            f"duplicate PR. {note} The new head needs a NEW independent OMO `oracle` review. If a "
+            f"duplicate PR. {note} The new head needs a NEW independent `oracle` review. If a "
             "conflict cannot be resolved safely, keep or mark the PR draft and report the "
             "conflicting files as an explicit blocker."))
         checkpoint.pop("ready_sha",None)
@@ -4029,7 +4032,7 @@ class ProjectWorker:
         """
         repeated = bool(head) and checkpoint.get("review_missing_head") == head
         feedback = (
-            f"A completed native OMO `oracle` review of this exact tree is required before merge. Independent "
+            f"A completed native `oracle` review of this exact tree is required before merge. Independent "
             f"review evidence is missing for PR head {head[:12]} ({reason}). The controller accepts only a completed `oracle` "
             "subagent session whose OpenCode snapshot equals the git tree of the exact final PR head (extra files ignored by the committed .gitignore files do not count as a difference). "
             "The final review must be a NEW `oracle` session started after the last commit; a continued or "
@@ -4398,7 +4401,7 @@ class ProjectWorker:
                 # on that old session's output.
                 self.save_checkpoint(checkpoint)
                 self.notice("legacy-review-drained:"+key,
-                            "previous reviewer session reconciled; starting fresh OMO task",
+                            "previous reviewer session reconciled; starting fresh orchestrator task",
                             warning=False)
                 return
             if not resuming_agent:
@@ -4433,7 +4436,7 @@ class ProjectWorker:
                 checkpoint.pop("ci_assessing",None)
                 checkpoint["review_feedback"]=(
                     "The PR remains draft: continue the same task. Finish implementation and complete required local "
-                    "verification, then independent OMO `oracle` review before marking it ready for merge. If an approach failed or an "
+                    "verification, then independent `oracle` review before marking it ready for merge. If an approach failed or an "
                     "obstacle was reported, investigate an alternative authorized approach.")
                 self.save_checkpoint(checkpoint)
                 self.retry(key,"PR is draft / review not complete",min_seconds=600)
@@ -4471,7 +4474,7 @@ class ProjectWorker:
         if phase == "ci":
             if pr.get("draft"):
                 checkpoint.update(phase="code",review_feedback=(
-                    "PR is draft. Finish blockers, complete required local verification and then the native OMO `oracle` "
+                    "PR is draft. Finish blockers, complete required local verification and then the native `oracle` "
                     "review before marking it ready for merge."))
                 self.save_checkpoint(checkpoint)
                 self.retry(key,"PR is draft / review not complete",min_seconds=600)
@@ -4530,7 +4533,7 @@ class ProjectWorker:
 
         if phase == "merge":
             if pr.get("draft"):
-                checkpoint.update(phase="code",review_feedback="PR was set to draft; resolve blockers with OMO and review again.")
+                checkpoint.update(phase="code",review_feedback="PR was set to draft; resolve blockers with the orchestrator and review again.")
                 checkpoint.pop("ready_sha",None)
                 self.save_checkpoint(checkpoint)
                 return
@@ -4843,7 +4846,7 @@ class ProjectWorker:
                 return self.next_cycle_delay()
         # Require a complete board for backlog selection and release, not to reconcile an existing task or PR.
         project_items=self.project.active_items()
-        # OMO owns backlog ordering and dependency reasoning. Python only
+        # The orchestrator agent owns backlog ordering and dependency reasoning. Python only
         # screens out objective terminal, coordinator and retrying items.
         eligible=[i for i in project_items if i["status"].lower() not in TERMINAL_PROJECT_STATUSES
                   and i["number"]!=self.coordinator_number()
@@ -4863,7 +4866,7 @@ class ProjectWorker:
                 if not changed:
                     if merged != idle.get("signature"):
                         self.set_selector_idle(merged,float(idle["review_after"]))
-                    self.notice("triage-idle","backlog unchanged after OMO no-action decision; polling GitHub only",warning=False)
+                    self.notice("triage-idle","backlog unchanged after orchestrator no-action decision; polling GitHub only",warning=False)
                     return self.idle_poll_seconds()
             self.select_next_issue(eligible)
             return self.next_cycle_delay()
@@ -4949,7 +4952,7 @@ def validate_config(config:dict):
     # Legacy key: release_decision_agent is ignored. The decision call always runs the controller-owned,
     # tool-less agent, so an old config that still sets it loads without effect.
     model=config.get("release_decision_model")
-    if model is not None and not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.:-]+",str(model)):
+    if model is not None and not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+",str(model)):
         raise ControllerError("release_decision_model must be provider/model without a variant")
     timeout=int(config.get("release_decision_timeout_seconds",300))
     if timeout<30 or timeout>3600:
@@ -5029,23 +5032,125 @@ def lifecycle_lock_exclusive(lock_path: Path):
             fcntl.flock(handle, fcntl.LOCK_UN)
 
 
+LEGACY_OPENCODE = DEFAULT_HOME / ".opencode" / "bin" / "opencode"
+OPENCODE_LAUNCHER = "managed_runtime.py"
+
+
+def resolve_opencode(config: dict) -> str:
+    """The OpenCode executable every controller path runs: the managed launcher beside this file (#118).
+
+    Production uses the launcher. A configured `opencode` is honored only as an explicit test/dev override,
+    and never when it is the legacy personal default (`~/.opencode/bin/opencode`, the operator's own OpenCode,
+    which the managed runtime must not run): that value is ignored and logged, so an upgraded install switches
+    to the launcher without editing config.json.
+    """
+    launcher = str(Path(__file__).resolve().parent / OPENCODE_LAUNCHER)
+    configured = config.get("opencode")
+    if configured is None:
+        return launcher
+    if not isinstance(configured, str) or not configured.strip():
+        raise ControllerError("opencode must be a non-empty path when set")
+    resolved = Path(configured).expanduser()
+    if resolved == LEGACY_OPENCODE:
+        LOG.warning("ignoring legacy opencode=%s; using the managed runtime launcher %s", configured, launcher)
+        return launcher
+    return str(resolved)
+
+
+OMO_CONFIG_NAME = "oh-my-opencode-slim.json"
+OMO_PRESET_ENV = "OH_MY_OPENCODE_SLIM_PRESET"
+
+
+def omo_config_path() -> Path:
+    """The operator's Oh My OpenCode Slim config: read-only input for the one-time native role import (#118)."""
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    base = Path(xdg).expanduser() if xdg else DEFAULT_HOME / ".config"
+    return base / "opencode" / OMO_CONFIG_NAME
+
+
+def omo_role_models(path: Path) -> dict:
+    """{role: {"model", "variant"}} for the five native roles, from the active OMO Slim preset.
+
+    Follows OMO's resolution: the preset named by OH_MY_OPENCODE_SLIM_PRESET or `preset` supplies each role's
+    fields, and top-level `agents.<role>` fields override them one by one. Only a string `model` in
+    provider/model form is imported; an array or invalid model, or an invalid variant, skips that role with a
+    log line. A missing file imports nothing. Never writes the file.
+    """
+    if not path.is_file():
+        return {}
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        LOG.warning("OMO Slim config not imported: %s is unreadable (%s)", path, exc)
+        return {}
+    if not isinstance(doc, dict):
+        LOG.warning("OMO Slim config not imported: %s is not a JSON object", path)
+        return {}
+    presets = doc.get("presets") if isinstance(doc.get("presets"), dict) else {}
+    preset_name = os.environ.get(OMO_PRESET_ENV, "").strip() or doc.get("preset")
+    preset = presets.get(preset_name) if isinstance(preset_name, str) else None
+    if preset_name and not isinstance(preset, dict):
+        LOG.warning("OMO Slim preset %r not found in %s; only top-level agents are imported", preset_name, path)
+        preset = {}
+    if preset.get("extends") is not None:
+        LOG.warning("OMO Slim preset %r extends another preset; only its own roles are imported", preset_name)
+    if isinstance(preset.get("agents"), dict):
+        preset = preset["agents"]
+    top = doc.get("agents") if isinstance(doc.get("agents"), dict) else {}
+    rows = {}
+    for role in storage.ROLES:
+        sources = [source[role] for source in (preset, top) if role in source]
+        if not sources:
+            continue
+        if not all(isinstance(source, dict) for source in sources):
+            LOG.warning("OMO Slim role %s not imported: its entry is not an object", role)
+            continue
+        fields = {}
+        for source in sources:
+            fields.update(source)
+        model, variant = fields.get("model"), fields.get("variant")
+        if not isinstance(model, str) or not storage.ROLE_MODEL_RE.fullmatch(model):
+            LOG.warning("OMO Slim role %s not imported: model must be a provider/model string", role)
+            continue
+        if variant is not None and (not isinstance(variant, str) or not storage.ROLE_VARIANT_RE.fullmatch(variant)):
+            LOG.warning("OMO Slim role %s not imported: invalid variant", role)
+            continue
+        rows[role] = {"model": model, "variant": variant}
+    return rows
+
+
+def import_omo_roles(tx) -> int:
+    """Write the imported OMO roles into the caller's transaction. Returns how many roles were imported."""
+    rows = omo_role_models(omo_config_path())
+    for role, row in rows.items():
+        tx.set_role_model(role, row["model"], row["variant"])
+    if rows:
+        LOG.info("imported %d native role model(s) from Oh My OpenCode Slim: %s", len(rows), ", ".join(sorted(rows)))
+    return len(rows)
+
+
 def activate_in_process(state_dir: Path, config: dict, lock_path: Path | None = None) -> storage.Store:
     """Active path shared by startup and the main loop: build controller.db once, open it writable, retire legacy.
 
     Holds lifecycle.lock for the whole activation (raises ActivationBusy instead of racing a transition).
     Raises StorageError or ImportRefused; the caller treats that as the fatal path (readiness withdrawn, exit 70).
+    The OMO role import runs once, in the transaction that first gives this database its schema 2 role rows:
+    the schema 1 -> 2 upgrade, or the build of controller.db from legacy JSON or a fresh install.
     """
     with lifecycle_lock_exclusive(lock_path or INSTALL_ROOT_LOCK):
         built = storage.activate(state_dir, config, install_root=INSTALL_ROOT, lock_held_by_caller=True)
+        upgraded = False
         if built is not None:
             LOG.info("controller.db built from legacy state: %s project(s) imported", built.get("projects", 0))
         else:
             # An existing database from an earlier release: upgrade its schema in place, under the same lock.
-            storage.migrate_existing(state_dir / storage.DB_NAME)
+            upgraded = storage.migrate_existing(state_dir / storage.DB_NAME)
         store = storage.Store(state_dir / storage.DB_NAME)
         try:
             with store.write() as tx:
                 storage.sync_projects(tx, config)
+                if upgraded or built is not None:
+                    import_omo_roles(tx)
             retired = storage.retire_legacy(state_dir)
             LOG.info("retired %d legacy state file(s)", len(retired))
         except BaseException:
@@ -5101,7 +5206,7 @@ def main():
     state_dir.mkdir(mode=0o700,parents=True,exist_ok=True)
     config["state_dir"]=str(state_dir)
     config.setdefault("wrapper",str(INSTALL_ROOT/"opencode-project-safe.py"))
-    config.setdefault("opencode",str(DEFAULT_HOME/".opencode/bin/opencode"))
+    config["opencode"]=resolve_opencode(config)
     workers=[p for p in config["projects"] if p.get("enabled",True)]
     if args.check:
         for p in workers:

@@ -78,5 +78,5 @@ Onboarding writes `release` with `enabled`, `workflow`, `strategy`, `maintenance
 The installer or the controller writes these. Do not set them by hand.
 
 - `state_dir` and `wrapper` are fixed to the install root. The controller refuses any other value.
-- `opencode` is written by onboarding from the detected OpenCode binary. It defaults to `~/.opencode/bin/opencode`.
+- Onboarding does not write `opencode`. The controller always runs the managed launcher beside it. An `opencode` key is honored only as a test or development override; a legacy `~/.opencode/bin/opencode` value is ignored and logged. Providers and models are not set here (see [RUNTIME.md](RUNTIME.md)).
 - Keys starting with `_` (for example `_memory_runtime`) exist only in memory while the controller runs. They are never stored.

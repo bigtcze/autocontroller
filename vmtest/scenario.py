@@ -1,5 +1,5 @@
-"""Scenario steps a–f: preconditions, installer negatives, clean install, stand-in
-project, Engram first-install failure, logout and reboot persistence.
+"""Scenario steps a–c: preconditions, installer negatives, clean install (managed runtime and
+controller units). Steps d–f live in scenario_persist.py; g–j in scenario_engram.py.
 
 Guest commands run through vmtest.ssh.GuestSsh as `tester` (controller user) or
 `vmadmin` (harness control). Assertions raise AssertionError-like ScenarioAbort.
@@ -19,6 +19,7 @@ PROJECT_DIR = f'{GUEST_HOME}/repositories/example-repo'
 BOOT_ID = '/proc/sys/kernel/random/boot_id'
 BOOT_ID_CMD = ['cat', BOOT_ID]
 SERVICE = 'autocontroller.service'
+RUNTIME_SERVICE = 'autocontroller-runtime.service'  # managed OpenCode and Engram runtime (managed_runtime.py serve)
 SUPPORTED_OS = {'debian-12': ('debian', '12'), 'debian-13': ('debian', '13'),
                 'ubuntu-24.04': ('ubuntu', '24.04'), 'ubuntu-26.04': ('ubuntu', '26.04')}
 
@@ -101,12 +102,10 @@ def step_preconditions(ctx) -> str:
             f'os-release {fields.get("ID")} {fields.get("VERSION_ID")} != {expect}')
     require(ssh_out(ctx, 'vmadmin', ['ps', '-p', '1', '-o', 'comm=']).strip() == 'systemd', 'PID 1 is not systemd')
     for tool in ('git', 'gh', 'mise', 'engram', 'opencode'):
+        # OpenCode is absent from PATH too: the managed runtime ships its own pinned copy under the install.
         rc = ctx.ssh.run('vmadmin', ['sh', '-c', f'command -v {tool} >/dev/null 2>&1'],
                          timeout=30, check=False).returncode
-        if tool == 'opencode':
-            require(rc != 0, 'opencode must be absent before the stand-in is installed')
-        else:
-            require(rc != 0, f'{tool} must be absent before install')
+        require(rc != 0, f'{tool} must be absent before install')
     for pkg in ('git', 'gh', 'mise'):
         rc = ctx.ssh.run('vmadmin', ['dpkg', '-s', pkg], timeout=30, check=False).returncode
         require(rc != 0, f'package {pkg} must not be installed before install')
@@ -122,19 +121,19 @@ def step_installer_negatives(ctx) -> str:
     require(rc == 2, f'install.sh as root exited {rc}, expected 2')
     rc = ctx.ssh.run('tester', ['bash', f'{REPO_SRC}/install.sh', '--bogus'], timeout=60, check=False).returncode
     require(rc == 2, f'bad argument exited {rc}, expected 2')
-    out = ctx.ssh.run('tester', ['env', '-i', f'HOME={GUEST_HOME}', 'PATH=/usr/bin:/bin',
-                                 'bash', f'{REPO_SRC}/install.sh'], timeout=60, check=False)
-    require(out.returncode == 2, f'install without opencode exited {out.returncode}, expected 2')
-    require(b'Install/configure OpenCode V2' in out.stderr, 'missing OpenCode refusal message')
-    return 'root, bad-argument and missing-opencode refusals exit 2'
+    # Missing OpenCode no longer refuses: install.sh installs the pinned runtime itself. The OpenCode
+    # refusal this step used to expect is gone, so there is no negative for it any more.
+    return 'root and bad-argument refusals exit 2; no OpenCode-on-PATH refusal (runtime is managed)'
 
 
-def step_install_fake_opencode(ctx) -> str:
-    ctx.ssh.run('tester', ['mkdir', '-p', f'{GUEST_HOME}/.opencode/bin'], timeout=30)
-    script = (ctx.repo_root / 'vmtest' / 'guest' / 'opencode').read_bytes()
-    ctx.ssh.run('tester', ['sh', '-c', f'cat > {GUEST_HOME}/.opencode/bin/opencode && chmod 755 {GUEST_HOME}/.opencode/bin/opencode'],
-                timeout=60, stdin=script)
-    return 'fake opencode installed to ~/.opencode/bin/opencode'
+def step_no_opencode_stand_in(ctx) -> str:
+    """No OpenCode stand-in is installed. The managed runtime's OpenCode is the pinned package from
+    runtime.lock.json, not a stand-in. The personal-location path must stay absent so the run cannot
+    pass by accident, and the controller does not read it."""
+    rc = ctx.ssh.run('tester', ['test', '-e', f'{GUEST_HOME}/.opencode/bin/opencode'],
+                     timeout=30, check=False).returncode
+    require(rc != 0, 'a personal-location OpenCode exists in the guest; the VM must not depend on it')
+    return 'no OpenCode stand-in installed; controller uses the managed runtime only'
 
 
 def step_clean_install(ctx) -> str:
@@ -150,8 +149,9 @@ def step_clean_install(ctx) -> str:
                 f'{pkg} not installed from packages')
     linger = ssh_out(ctx, 'vmadmin', ['loginctl', 'show-user', 'tester', '-p', 'Linger']).strip()
     require(linger == 'Linger=yes', f'lingering not enabled: {linger}')
-    require(ctx.ssh.run('tester', ['test', '-L', f'{GUEST_HOME}/.config/systemd/user/{SERVICE}'],
-                        timeout=30, check=False).returncode == 0, 'unit symlink missing')
+    for unit in (SERVICE, RUNTIME_SERVICE):
+        require(ctx.ssh.run('tester', ['test', '-L', f'{GUEST_HOME}/.config/systemd/user/{unit}'],
+                            timeout=30, check=False).returncode == 0, f'unit symlink missing: {unit}')
     cfg_mode = sudo_out(ctx, ['stat', '-c', '%a', f'{INSTALL}/config.json']).strip()
     require(cfg_mode == '600', f'config.json mode {cfg_mode}, expected 600')
     dir_modes = sudo_out(ctx, ['stat', '-c', '%a', f'{INSTALL}', f'{INSTALL}/state']).split()

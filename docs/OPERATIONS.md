@@ -4,6 +4,10 @@ This page covers the managed lifecycle of an installed controller: updating, rol
 
 Run every command on this page from a normal terminal, not from inside an OpenCode session.
 
+## Managed runtime service
+
+`autocontroller-runtime.service` runs the pinned OpenCode server that every agent session uses. `install.sh` and `autocontroller add` enable and start it before the controller. `autocontroller.service` requires it, so a runtime stop also stops the controller. `autocontroller start` starts the runtime first; `autocontroller stop` stops the controller first. Updates and rollbacks stop and start both units. Role changes (`autocontroller roles set|clear`) take effect after `systemctl --user restart autocontroller-runtime.service`.
+
 ## Cutover from v1.0.0 JSON state
 
 Releases after v1.0.0 keep state in `state/controller.db`. The first upgrade from v1.0.0 imports the JSON state once.
@@ -16,7 +20,7 @@ A failed activation while the service is running is fatal: the controller exits 
 
 **Rollback boundary.** A rollback to a JSON-only release is allowed only while `state/controller.db` does not exist. Once it exists, `update` and `rollback` refuse to a JSON-only target before anything is stopped. They also refuse a target whose `SCHEMA_READ_WRITE` does not include the database's `user_version`. Rollback never restores a historical database or JSON.
 
-**Schema 2 boundary (issue #118).** Schema 2 adds the `role_models` table used by the native agents. The controller upgrades an existing schema-1 database in place when it activates under the lifecycle lock, and the upgrade is not reversed. Once a database is at schema 2, `update` and `rollback` refuse any target whose `SCHEMA_READ_WRITE` does not include 2, which includes every schema-1 release. Rolling back past that point requires restoring the database from a backup taken before the upgrade. Rolling back to a release that reads schema 2 is allowed.
+**Schema 2 boundary (issue #118).** Schema 2 adds the `role_models` table used by the native agents. The controller upgrades an existing schema-1 database in place when it activates under the lifecycle lock, and the upgrade is not reversed. Once a database is at schema 2, `update` and `rollback` refuse any target whose `SCHEMA_READ_WRITE` does not include 2, which includes every schema-1 release. Rolling back past that point requires restoring the database from a backup taken before the upgrade. Rolling back to a release that reads schema 2 is allowed. The OMO role import runs in the same transaction as that upgrade (or as the build of a new `controller.db`), so a crash between the schema change and that transaction skips the import; set the native role models again with `autocontroller roles set ROLE MODEL`.
 
 **Before you copy `state/`.** Stop the service first, then copy. No backup job or `.backup` command is installed or documented, so a copy taken while the service runs may not be consistent.
 

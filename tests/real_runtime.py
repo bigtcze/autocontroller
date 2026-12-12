@@ -105,9 +105,10 @@ class RealRuntime:
             # would send the state dir back into the checkout. The lock and pinned packages are symlinked (read-only).
             for name in ('managed_runtime.py', 'managed-runtime-shell'):
                 shutil.copy2(ROOT / name, self.install_root / name)
-            # native_agents and storage are imported lazily by managed_runtime (for `runtime install` compatibility),
-            # so a serve from the temp install root needs them too; they are copied, like the launcher.
-            for name in ('native_agents.py', 'storage.py', 'task_tools.py'):
+            # managed_env imports these lazily (native_agents, storage for the roles; opencode_probe and release_policy
+            # for the controller agents, and their imports); a serve from the temp install root needs the closure, copied.
+            for name in ('native_agents.py', 'storage.py', 'task_tools.py', 'opencode_probe.py', 'release_policy.py',
+                         'ai_quota.py', 'github_api.py'):
                 shutil.copy2(ROOT / name, self.install_root / name)
             for name in ('runtime.lock.json', 'runtime', 'licenses'):
                 (self.install_root / name).symlink_to(ROOT / name)
@@ -243,8 +244,8 @@ class RealRuntime:
         env = {**self.env,
                'AUTONOMY_PROJECT_ROOT': str(self.repo), 'AUTONOMY_PROJECT_NAME': 'alpha',
                'AUTONOMY_OPENCODE': str(LAUNCHER),
-               'AUTONOMY_CONTROLLER_DB': str(self.state / 'controller.db'),
-               'AUTONOMY_QUOTA_STATE': str(self.state / 'controller.db')}
+               'AUTONOMY_CONTROLLER_DB': str(self.base / 'controller.db'),
+               'AUTONOMY_QUOTA_STATE': str(self.base / 'controller.db')}
         argv = [sys.executable, str(WRAPPER), 'run', '--auto', '--title', title, prompt]
         return subprocess.run(argv, cwd=str(self.repo), env=env, capture_output=True, text=True, timeout=timeout)
 

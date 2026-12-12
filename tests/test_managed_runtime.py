@@ -423,8 +423,14 @@ class ManagedEnvTests(unittest.TestCase):
         self.assertEqual(env['OPENCODE_DISABLE_MODELS_FETCH'], '1')
         self.assertEqual(env['OPENCODE_DISABLE_PROJECT_CONFIG'], '1')
         config = json.loads(env['OPENCODE_CONFIG_CONTENT'])
-        self.assertEqual({k: v for k, v in config.items() if k not in ('agent', 'mcp')},
+        self.assertEqual({k: v for k, v in config.items() if k not in ('agent', 'agents', 'mcp')},
                          {'update': 'disable', 'share': 'disabled', 'shell': str(self.root / 'managed-runtime-shell')})
+        # The decision and probe agents are both in the one merged `agents` block, each from its single source.
+        import opencode_probe
+        import release_policy
+        self.assertEqual(config['agents'], {**release_policy.DECISION_AGENT_CONFIG['agents'],
+                                            **opencode_probe.PROBE_AGENT_CONFIG})
+        self.assertEqual(set(config['agents']), {release_policy.DECISION_AGENT, opencode_probe.PROBE_AGENT})
         self.assertEqual(config['mcp'], {'task': {'type': 'local', 'codemode': False,
                                                   'command': [mr.sys.executable, str(self.root / 'task_tools.py')]}})
         self.assertEqual(set(config['agent']), {'orchestrator', 'fixer', 'oracle', 'designer', 'explorer',

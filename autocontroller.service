@@ -1,7 +1,8 @@
 [Unit]
 Description=Autonomous multi-project OpenCode controller
-After=network-online.target opencode-v2.service
+After=network-online.target autocontroller-runtime.service
 Wants=network-online.target
+Requires=autocontroller-runtime.service
 
 [Service]
 Type=simple
@@ -15,7 +16,7 @@ RuntimeDirectory=autocontroller-memory
 RuntimeDirectoryMode=0700
 UMask=0077
 Environment=PYTHONUNBUFFERED=1
-Environment=PATH=%h/.local/bin:%h/.opencode/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 NoNewPrivileges=true
 
 [Install]

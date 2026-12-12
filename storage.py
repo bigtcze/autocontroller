@@ -2222,14 +2222,17 @@ def _import_marker(project: str, pdir: Path, checkpoint: dict | None, tx: "Tx", 
     summary["markers"] = summary.get("markers", 0) + 1
 
 
-def migrate_existing(path) -> None:
+def migrate_existing(path) -> bool:
     """Apply pending migrations to an existing writable database (the controller's activation path only).
 
+    Returns True when this call upgraded the schema, False when it was already current.
     Refuses a missing file, a newer schema, or one this release cannot read. Other data is left untouched.
     """
     conn = connect(path)  # version gate first: an unreadable or newer database is refused, never modified
     try:
+        before = user_version(conn)
         migrate(conn)
+        return user_version(conn) != before
     finally:
         conn.close()
 

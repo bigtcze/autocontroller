@@ -158,6 +158,27 @@ class NativeAgentTests(_Base):
         self.rt.start()
         self.assertEqual(verify_roles(self.rt), [], 'the verifier reports no mismatch for the five roles')
 
+    def test_a2_decision_agent_lists_passes_preflight_and_runs_tool_less_standalone(self):
+        """The release decision agent (release_policy, deny-all) is in the managed config: it lists, passes its
+        preflight, and a standalone run offers the model no tools."""
+        import release_policy as rp
+        self.rt.set_roles({'orchestrator': ('fixture/fixture-alt', 'high')})
+        env = rp.decision_environment(dict(self.rt.env), str(self.rt.base / 'gh'))
+        self.rt.env.update({k: v for k, v in env.items() if k.startswith(('OPENCODE', 'GH_'))})
+        listing = self.rt.launcher('debug', 'agents', '--standalone')
+        self.assertEqual(listing.returncode, 0, listing.stderr)
+        self.assertIsNone(rp.decision_agent_preflight(listing.stdout))
+        self.rt.fixture.script({'text': 'DECISION-OK'})
+        run = self.rt.launcher('run', '--standalone', '--format', 'json', '--agent', rp.DECISION_AGENT, 'decide')
+        self.assertEqual(run.returncode, 0, run.stderr)
+        with self.rt.fixture.lock:
+            requests = [r for r in self.rt.fixture.requests if r['method'] == 'POST']
+        # The decision call carries the prompt, not the title generator's: it must reach the model with no tools.
+        decision = [r for r in requests if 'decide' in json.dumps(r['body'].get('messages') or [])]
+        self.assertTrue(decision, 'the decision agent reached the model')
+        self.assertTrue(all(not r['body'].get('tools') for r in decision), 'a deny-all decision agent offers no tools')
+        self.rt.assert_fixture_paths_only(self)
+
     def test_b_orchestrator_request_carries_its_model_and_reasoning_effort(self):
         self.rt.set_roles(self.ROLE_ROWS)
         self.rt.start()
@@ -289,8 +310,9 @@ def _seed_owned_task(rt):
     """The controller creates the owned task before a guarded cycle; the wrapper's marker needs it."""
     import controller_db as cdb
     import storage
-    cdb.register_project(rt.state, 'alpha', 'example-owner/alpha', rt.repo)
-    store = storage.Store(rt.state / storage.DB_NAME)
+    # The same controller DB the wrapper and the native-agent gate read (set_roles creates it under rt.base).
+    cdb.register_project(rt.base, 'alpha', 'example-owner/alpha', rt.repo)
+    store = storage.Store(rt.base / storage.DB_NAME)
     try:
         with store.write() as tx:
             tx.save_checkpoint('alpha', {'kind': 'issue', 'number': 1, 'url': '', 'phase': 'code'})
@@ -319,13 +341,85 @@ class GuardedCycleTests(_Base):
         self.assertEqual(mine[0]['outcome'], 'succeeded')
 
         import controller_db as cdb
-        marker = cdb.read_marker(self.rt.state, 'alpha')
+        marker = cdb.read_marker(self.rt.base, 'alpha')
         self.assertIsNotNone(marker, 'the wrapper leaves the settled marker for the controller to release')
         self.assertEqual(marker['status'], 'settled')
         self.assertEqual(marker['session_id'], mine[0]['id'])
         self.assertTrue(str(marker['settled_message']).startswith('msg_'))
         self.assertIsNotNone(marker.get('settled_at'))
         self.rt.assert_fixture_paths_only(self)
+
+
+class OracleReviewTests(_Base):
+    """Issue #118 B1: the oracle verdict is read from the native `oracle` child only; a fixer emitting the same line
+    does not count. Evidence comes from the real wrapper's `--oracle-reviews`, through the managed launcher."""
+
+    LINE = 'ORACLE_REVIEW_OUTCOME: approve tree={tree}'
+
+    def _head_tree(self):
+        return rr.git(['rev-parse', 'HEAD^{tree}'], self.rt.repo).stdout.strip()
+
+    def _oracle_reviews(self, kind, number, tree):
+        env = {**self.rt.env, 'AUTONOMY_PROJECT_ROOT': str(self.rt.repo), 'AUTONOMY_PROJECT_NAME': 'alpha',
+               'AUTONOMY_OPENCODE': str(rr.LAUNCHER), 'AUTONOMY_CONTROLLER_DB': str(self.rt.base / 'controller.db')}
+        return subprocess.run([sys.executable, str(rr.ROOT / 'opencode-project-safe.py'), '--oracle-reviews',
+                               kind, str(number), tree], cwd=str(self.rt.repo), env=env, capture_output=True,
+                              text=True, timeout=rr.TIMEOUT)
+
+    def test_oracle_child_verdict_counts_and_a_fixer_with_the_same_line_does_not_count(self):
+        self.rt.set_roles({'orchestrator': ('fixture/fixture-alt', 'high')})
+        self.rt.start()
+        tree = self._head_tree()
+        line = self.LINE.format(tree=tree)
+        self.rt.fixture.script(
+            {'tool': 'subagent', 'args': {'agent': 'oracle', 'description': 'review', 'prompt': 'ORACLE-REVIEW-117'}},
+            {'tool': 'subagent', 'args': {'agent': 'fixer', 'description': 'impostor', 'prompt': 'FIXER-IMPOSTOR-117'}},
+            {'text': 'ORCH-DONE'})
+        self.rt.fixture.script_lane('You are Oracle', {'text': line})
+        self.rt.fixture.script_lane('You are Fixer', {'text': line})
+        result = self.rt.launcher('run', '--format', 'json', '--agent', 'orchestrator', '--title', 'alpha issue #1 '
+                                  '[guard:1-1]', 'review the change')
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+        evidence = self._oracle_reviews('issue', 1, tree)
+        self.assertEqual(evidence.returncode, 0, evidence.stderr)
+        doc = json.loads(evidence.stdout)
+        oracle = [c for c in doc['candidates'] if c['outcome_lines']]
+        self.assertEqual(len(oracle), 1, f'only the oracle child carries the verdict: {doc}')
+        self.assertEqual(oracle[0]['outcome_lines'], [line])
+        self.assertIn(tree, oracle[0]['trees'] + [tree])
+        fixer_sessions = [s['id'] for s in _data(self.rt, '/api/session') if s.get('agent') == 'fixer']
+        self.assertTrue(fixer_sessions, 'the fixer child ran')
+        self.assertNotIn(fixer_sessions[0], [c['session'] for c in oracle], 'the fixer is not an oracle candidate')
+        self.rt.assert_fixture_paths_only(self)
+
+
+class InterruptOwnedTests(_Base):
+    """Issue #118 B1: `--interrupt-owned` drains the held session of this guard's root on the real server."""
+
+    def test_interrupt_owned_drains_the_held_guarded_root_and_preserves_the_pending_cycle(self):
+        self.rt.set_roles({'orchestrator': ('fixture/fixture-alt', 'high')})
+        self.rt.start()
+        _seed_owned_task(self.rt)
+        self.rt.fixture.script({'hold': True, 'text': 'working'})
+        env = {**self.rt.env, 'AUTONOMY_PROJECT_ROOT': str(self.rt.repo), 'AUTONOMY_PROJECT_NAME': 'alpha',
+               'AUTONOMY_OPENCODE': str(rr.LAUNCHER), 'AUTONOMY_CONTROLLER_DB': str(self.rt.base / 'controller.db')}
+        proc = subprocess.Popen([sys.executable, str(rr.WRAPPER), 'run', '--auto', '--title', 'I', 'long task'],
+                                cwd=str(self.rt.repo), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True)
+        try:
+            self.assertTrue(self.rt.fixture.held.wait(rr.TIMEOUT), 'fixture holds the guarded agent response')
+            interrupted = subprocess.run([sys.executable, str(rr.WRAPPER), '--interrupt-owned'], cwd=str(self.rt.repo),
+                                         env=env, capture_output=True, text=True, timeout=rr.TIMEOUT)
+            self.assertEqual(interrupted.returncode, 0, interrupted.stdout + interrupted.stderr)
+            self.assertEqual(_data(self.rt, '/api/session/active'), {}, 'the owned session drained')
+            proc.communicate(timeout=rr.TIMEOUT)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate()
+            self.rt.fixture.release()
+        self.assertNotEqual(proc.returncode, 0, 'the interrupted guarded run did not succeed')
 
 
 class ResumeTests(_Base):

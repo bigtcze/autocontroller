@@ -17,7 +17,8 @@ from ai_quota import QUOTA_ERROR_TYPES, paid_admission, project_attribution, ref
 
 ROOT = Path(os.environ["AUTONOMY_PROJECT_ROOT"]).expanduser().resolve()
 PROJECT_NAME = os.environ["AUTONOMY_PROJECT_NAME"]
-REAL = os.environ.get("AUTONOMY_OPENCODE", str(Path.home() / ".opencode/bin/opencode"))
+# The managed launcher, which runs the pinned OpenCode from runtime.lock.json, never a personal binary.
+REAL = os.environ.get("AUTONOMY_OPENCODE", str(Path(__file__).resolve().parent / "managed_runtime.py"))
 # controller.db for the pending marker (the project's unreleased execution row). Opened per operation, never cached.
 # Separate from AUTONOMY_QUOTA_STATE, which only opts into quota-managed mode.
 DB_PATH = os.environ.get("AUTONOMY_CONTROLLER_DB")
@@ -105,6 +106,15 @@ def verify_v2_service():
         raise RuntimeError(
             f"Expected OpenCode V2 service, got version {version!r}"
         )
+    pinned = _pinned_opencode_version()
+    if version != pinned:
+        raise RuntimeError(f"Expected the pinned OpenCode {pinned!r}, got {version!r}")
+
+
+def _pinned_opencode_version():
+    """The OpenCode version in runtime.lock.json next to this wrapper (the managed runtime's pin)."""
+    lock = json.loads((Path(__file__).resolve().parent / "runtime.lock.json").read_text(encoding="utf-8"))
+    return lock["components"]["opencode"]["version"]
 
 
 def project_paths():
@@ -622,7 +632,7 @@ def _capture_process(process):
 
 
 def recovery_prompt(nonce):
-    return f"""You are Mr. Orchestrator. Resume and reconcile the interrupted autonomous task IN THIS EXISTING SESSION.
+    return f"""You are Orchestrator, the native `orchestrator` agent. Resume and reconcile the interrupted autonomous task IN THIS EXISTING SESSION.
 
 Repository: {ROOT} (existing checkout only; no clone or git worktree).
 Controller phase: {os.environ.get("AUTONOMY_PHASE", "code")}.
@@ -630,7 +640,7 @@ Controller phase: {os.environ.get("AUTONOMY_PHASE", "code")}.
 - Before changing anything, inspect git status, branch, local changes, this session's GitHub Issue/PR and CI. Preserve uncommitted changes. Resume the SAME task; never choose new work or adopt unrelated Issues.
 - Recover only the interrupted phase:
   - For phase 'code' or 'repair': finish and push the PR through the existing fixer/independent oracle workflow; DO NOT merge. The controller verifies CI and merges. Determine what remains from the real session, PR/checkout, test and review evidence before repeating anything. Preserve valid evidence for its actual scope; reject stale or unknown evidence and never reconstruct it as success. Do not redo verified completed slices, tests or reviews without a material reason. If a completed oracle approve exists for the exact current pushed tree and nothing invalidated it, do not start another oracle review merely because the session restarted; a changed tree needs the normal review flow (fresh oracle session, NEW review, correction diff). If this session was a PROLONGED CI WAIT ASSESSMENT, finish it and end with its AUTOCONTROLLER_CI_WAIT verdict line before the nonce.
-  - For phase 'selection': this was READ-ONLY OMO backlog triage, NOT an assigned coding Issue. Never modify code, git state, Issues, Project fields or PRs. Never start coding during selection. If AUTOCONTROLLER_SELECT_ISSUE or AUTOCONTROLLER_NO_ACTION was already emitted in this session, keep that decision unchanged; otherwise finish triage from the existing Project candidates and emit exactly one such marker before the recovery completion nonce.
+  - For phase 'selection': this was READ-ONLY backlog triage, NOT an assigned coding Issue. Never modify code, git state, Issues, Project fields or PRs. Never start coding during selection. If AUTOCONTROLLER_SELECT_ISSUE or AUTOCONTROLLER_NO_ACTION was already emitted in this session, keep that decision unchanged; otherwise finish triage from the existing Project candidates and emit exactly one such marker before the recovery completion nonce.
 - Never claim merge/completion without checking live GitHub state. If an approach failed, investigate an alternative authorized approach; if an external dependency is unavailable, push all work, keep the PR draft and record evidence on the PR or Issue. Never stop or abandon the task and never request human approval; no blind retries, no branch-protection bypass, no controller changes.
 
 {os.environ.get("AUTOCONTROLLER_LEARNING_INSTRUCTIONS", "")}
@@ -665,6 +675,35 @@ def _quota_evidence_unchanged(observed, current_rows):
     return True
 
 
+def verify_native_agents():
+    """Fail closed before any guarded `run`: the live native agents at this project must match the database rows.
+
+    One verifier pass (native_agents.verify_agents, which already polls cold answers within its own deadline);
+    there is no second retry layer here. A mismatch stops the run before any model call.
+    """
+    import native_agents
+    if not DB_PATH:
+        raise RuntimeError("AUTONOMY_CONTROLLER_DB is not set; native agents cannot be verified")
+    expected = native_agents.derived_agents(storage.read_role_models(DB_PATH))
+    query = "?" + urllib.parse.urlencode({"location[directory]": str(ROOT)})
+
+    def read(path):
+        # A cold location answers HTTP 404 (AgentNotFoundError on stdout, `HTTP 404 Not Found` on stderr, which
+        # opencode_api carries). That is a None answer for the verifier to poll within its deadline; any other failure raises.
+        try:
+            response = opencode_api("GET", path, envelope=True)
+        except RuntimeError as exc:
+            if "HTTP 404" in str(exc):
+                return None
+            raise
+        return response.get("data") if isinstance(response, dict) else None
+
+    problems = native_agents.verify_agents(read, query, expected)
+    if problems:
+        log("NATIVE AGENTS NOT VERIFIED; guarded run refused: " + "; ".join(problems))
+        raise RuntimeError("Native agents do not match the controller database")
+
+
 def resume_turn(session_id, marker, quota_context=None):
     if get_session_optional(
         session_id
@@ -673,6 +712,7 @@ def resume_turn(session_id, marker, quota_context=None):
             "Recorded pending session no longer exists: "
             + session_id
         )
+    verify_native_agents()
 
     nonce = (
         "PROJECT_RECOVERY_COMPLETE_"
@@ -2024,6 +2064,7 @@ def main():
             raise RuntimeError(
                 "Repository is not ready"
             )
+        verify_native_agents()
 
         existing = active_sessions()
 

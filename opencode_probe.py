@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from ai_quota import DEFAULT_VARIANT, QUOTA_ERROR_TYPES, UNKNOWN_PENDING_SOURCE, ref_identity
+from native_agents import READY_DEADLINE_SECONDS, READY_POLL_SECONDS
 
 PROBE_AGENT = "autocontroller-probe"
 PROBE_TITLE = "AutoController availability probe"
@@ -24,6 +25,27 @@ PROBE_SYSTEM = "You are an isolated availability probe. Follow only the user's e
 PROBE_TEXT = "Reply OK."
 PROBE_METADATA_KEY = "autocontroller_probe"
 DENY_ALL = [{"action": "*", "resource": "*", "effect": "deny"}]
+# Single source for the probe agent. It is delivered by the managed inline config (managed_runtime.managed_env):
+# OpenCode 2.5.1 does not load a location opencode.json while project config is disabled.
+PROBE_AGENT_CONFIG = {PROBE_AGENT: {"mode": "primary", "hidden": True,
+                                    "description": "Isolated quota availability probe", "system": PROBE_SYSTEM,
+                                    "steps": 1, "permissions": DENY_ALL}}
+# Built-in plugins that must be active for the probe; provider plugins are added per model.
+REQUIRED_PLUGINS = frozenset({"opencode.config.agent", "opencode.models.dev", "opencode.config.provider",
+                              "opencode.provider.dynamic", "opencode.config.compaction", "opencode.config.policy"})
+
+
+class _ColdRead(RuntimeError):
+    """A native NotFound answer: the location has not loaded this entry yet (retried by ProbeAdapter._ready)."""
+
+
+def _native_not_found(stdout: str) -> bool:
+    """True only for OpenCode's own AgentNotFound envelope (the cold-load answer observed on the pinned binary)."""
+    try:
+        doc = json.loads(stdout)
+    except ValueError:
+        return False
+    return isinstance(doc, dict) and doc.get("_tag") == "AgentNotFoundError"
 
 
 def _recorded(method):
@@ -75,6 +97,8 @@ class ProbeAdapter:
     def _api(self, method: str, path: str, body: dict[str, Any] | None = None,
              *, empty: bool = False) -> Any:
         result = self._request(method, path, body)
+        if result.returncode and method == "GET" and _native_not_found(result.stdout):
+            raise _ColdRead("OpenCode probe entry not loaded yet")
         if result.returncode:
             # Native API output can contain private config or credentials.
             raise RuntimeError("OpenCode probe API request failed")
@@ -84,6 +108,26 @@ class ProbeAdapter:
             return json.loads(result.stdout)
         except ValueError as exc:
             raise RuntimeError("Malformed OpenCode probe API response") from exc
+
+    def _ready(self, read, cold=lambda value: value is None):
+        """Run ``read()`` until its answer is not cold, within READY_DEADLINE_SECONDS (native_agents.poll_ready rules).
+
+        Cold means a native NotFound (``_ColdRead``) or an answer ``cold`` accepts (None, or an empty or
+        still-incomplete list). A present answer is returned at once, so a wrong value fails in the caller.
+        The probe's request budget is extended to cover the wait.
+        """
+        deadline = time.monotonic() + READY_DEADLINE_SECONDS
+        self._deadline = max(getattr(self, "_deadline", 0.0), deadline)
+        while True:
+            try:
+                value = read()
+            except _ColdRead:
+                value = None
+            if not cold(value):
+                return value
+            if time.monotonic() >= deadline:
+                raise RuntimeError("OpenCode probe location did not load")
+            time.sleep(READY_POLL_SECONDS)
 
     def _location(self) -> Path:
         # State storage must already exist and must be private; never repair or
@@ -131,29 +175,14 @@ class ProbeAdapter:
 
     def _config_preflight(self, model: tuple[str, str, str]) -> None:
         target = self._location()
-        local_info = {
-            "agents": {PROBE_AGENT: {"mode": "primary", "hidden": True,
-                       "description": "Isolated quota availability probe", "system": PROBE_SYSTEM,
-                       "steps": 1, "permissions": DENY_ALL}},
-            "plugins": ["-*", "opencode.config.agent", "opencode.models.dev",
-                        "opencode.config.provider", "opencode.provider.dynamic",
-                        "opencode.config.compaction", "opencode.config.policy"],
-            "compaction": {"auto": False, "background": False},
-            "instructions": [], "references": {}, "mcp": {}, "skills": [], "commands": {},
-            "permissions": DENY_ALL,
-        }
-        local_info["plugins"].extend(sorted(self._provider_plugins(model)))
-        config_path = target / "opencode.json"
-        if config_path.is_symlink():
-            raise RuntimeError("Probe configuration must not be a symlink")
-        content = json.dumps(local_info, separators=(",", ":")) + "\n"
-        if not config_path.exists() or config_path.read_text(encoding="utf-8") != content:
-            config_path.write_text(content, encoding="utf-8")
-        os.chmod(config_path, 0o600)
-        entries = self._api("GET", f"/api/config?{self._location_query()}")
+        # The probe agent and its plugin allowlist come from the managed inline config (managed_runtime.managed_env);
+        # a location opencode.json does not load on the pinned binary, so none is written here.
+        if (target / "opencode.json").exists() or (target / "opencode.json").is_symlink():
+            raise RuntimeError("Unexpected configuration file inside probe location")
+        entries = self._ready(lambda: self._api("GET", f"/api/config?{self._location_query()}"),
+                              cold=lambda value: not isinstance(value, list) or not value)
         if not isinstance(entries, list):
             raise RuntimeError("Cannot verify probe configuration")
-        found_config = False
         for entry in entries:
             if not isinstance(entry, dict) or entry.get("type") not in {"document", "directory"}:
                 raise RuntimeError("Cannot verify probe configuration source")
@@ -172,11 +201,8 @@ class ProbeAdapter:
             if located:
                 resolved = Path(path).resolve()
                 if resolved == target or target in resolved.parents:
-                    if entry.get("type") == "document":
-                        if resolved != config_path or entry.get("info") != local_info:
-                            raise RuntimeError("Unexpected configuration inside probe location")
-                        found_config = True
-                    continue
+                    # Nothing is loaded from inside the probe location: the managed inline config is the only source.
+                    raise RuntimeError("Unexpected configuration inside probe location")
                 # A source beneath a checkout can affect this session only if its
                 # location is discovered; reject any checkout source rather than
                 # infer how OpenCode discovers or merges it.
@@ -197,9 +223,6 @@ class ProbeAdapter:
                 plugins = info.get("plugins")
                 if plugins is not None and not isinstance(plugins, list):
                     raise RuntimeError("Cannot verify OpenCode plugins")
-        if not found_config:
-            raise RuntimeError("OpenCode did not load the probe configuration")
-
     @staticmethod
     def _provider_plugins(model: tuple[str, str, str]) -> set[str]:
         if model[0] == "openai":
@@ -239,8 +262,9 @@ class ProbeAdapter:
                 target = str(Path(directory).expanduser().resolve())
                 self._deadline = time.monotonic() + 10
                 query = urllib.parse.urlencode({"location[directory]": target})
-                agent_data = self._location_read(
-                    f"/api/agent/{urllib.parse.quote(agent, safe='')}", query, target)
+                # A cold location answers NotFound for a while: poll it (see _ready); a present wrong answer stays final.
+                agent_data = self._ready(functools.partial(
+                    self._location_read, f"/api/agent/{urllib.parse.quote(agent, safe='')}", query, target))
                 if not isinstance(agent_data, dict):
                     return None
                 # An agent's explicit model wins; OpenCode's default model applies only
@@ -418,28 +442,41 @@ class ProbeAdapter:
                 raise RuntimeError("Provider route differs from a project location")
 
     def _verify_runtime_isolation(self, model: tuple[str, str, str]) -> None:
-        plugins = self._rows(self._location_data("/api/plugin"))
-        required = {"opencode.config.agent", "opencode.models.dev", "opencode.config.provider",
-                    "opencode.provider.dynamic", "opencode.config.compaction", "opencode.config.policy"}
-        required.update(self._provider_plugins(model))
-        # OpenCode's built-in Console integration cannot be disabled by per-location directives.
-        allowed = required | {"opencode.provider.opencode"}
+        # Plugins, MCP and agents load lazily per location: an empty answer is cold and is polled (see _ready).
+        plugins = self._rows(self._ready(lambda: self._location_data("/api/plugin"), cold=lambda v: not v))
+        required = set(REQUIRED_PLUGINS) | self._provider_plugins(model)
+        # The pinned server lists ~110 built-in `opencode.*` plugins and no external one (project config is
+        # disabled), so the per-location list cannot be narrowed to the probe's own providers without changing every
+        # managed role. The enforced allowlist is: builtin and active only, the required set present, and only
+        # built-in `opencode.` ids. Any external or differently sourced plugin still refuses the probe.
         if any(plugin.get("source") != {"type": "builtin"} or plugin.get("state") != {"status": "active"}
                or not isinstance(plugin.get("id"), str) for plugin in plugins):
             raise RuntimeError("Unexpected or non-active probe plugin")
-        if not required <= {plugin["id"] for plugin in plugins} <= allowed:
+        ids = {plugin["id"] for plugin in plugins}
+        if not required <= ids or any(not name.startswith("opencode.") for name in ids):
             raise RuntimeError("Probe plugin inventory does not match the allowlist")
-        if self._location_data("/api/mcp") != []:
-            raise RuntimeError("Probe MCP inventory is not empty")
-        agents = self._rows(self._location_data("/api/agent"))
+        # The managed task server is the only MCP server allowed; anything else (or a missing task server) refuses.
+        mcp = self._rows(self._ready(lambda: self._location_data("/api/mcp"), cold=lambda v: not v))
+        if [row.get("name") for row in mcp] != ["task"]:
+            raise RuntimeError("Probe MCP inventory is not exactly the managed task server")
+        agents = self._rows(self._ready(
+            lambda: self._location_data("/api/agent"),
+            cold=lambda v: not isinstance(v, list) or not any(
+                isinstance(row, dict) and row.get("id") == PROBE_AGENT for row in v)))
         matching = [agent for agent in agents if agent.get("id") == PROBE_AGENT]
         if len(matching) != 1:
             raise RuntimeError("Probe agent identity cannot be verified")
         agent = matching[0]
         permissions = agent.get("permissions")
+        # OpenCode appends built-in rules after the configured ones, and the last matching rule wins: the last
+        # `*`/`*` rule must be a deny, and every rule after it must be a deny too (as release_policy does).
+        stars = [i for i, r in enumerate(permissions or []) if isinstance(r, dict)
+                 and r.get("action") == "*" and r.get("resource") == "*"]
+        deny_last = bool(stars) and all(isinstance(r, dict) and r.get("effect") == "deny"
+                                        for r in permissions[stars[-1]:])
         if (agent.get("mode") != "primary" or agent.get("system") != PROBE_SYSTEM
                 or agent.get("instructions") or agent.get("steps") != 1
-                or not isinstance(permissions, list) or permissions[-1:] != DENY_ALL):
+                or not isinstance(permissions, list) or not deny_last):
             raise RuntimeError("Probe agent configuration does not match expected system and permissions")
         if not any(self._entry_matches(row, model) for row in self._rows(self._location_data("/api/model"))):
             raise RuntimeError("Selected probe model is unavailable")

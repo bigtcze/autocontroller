@@ -780,12 +780,13 @@ class RoleModelTests(unittest.TestCase):
         conn.execute("UPDATE meta SET origin = 'fresh' WHERE id = 1")
         conn.commit()
         conn.close()
-        storage.migrate_existing(path)
+        self.assertTrue(storage.migrate_existing(path), "the upgrade reports that it ran")
         conn = sqlite3.connect(path)
         self.addCleanup(conn.close)
         self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 2)
         self.assertEqual(conn.execute("SELECT origin FROM meta").fetchone()[0], "fresh")
         self.assertEqual(storage.read_role_models(path), {})
+        self.assertFalse(storage.migrate_existing(path), "a current database is not upgraded again")
 
     def test_migrate_existing_refuses_a_newer_schema_without_modifying_it(self):
         path = new_db(self)

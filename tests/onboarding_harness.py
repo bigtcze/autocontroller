@@ -97,6 +97,13 @@ class World:
             shim = self.bin / name
             shim.write_text(f'#!/bin/sh\nexec {python} {shlex.quote(str(TESTS / target))} "$@"\n')
             shim.chmod(0o755)
+        # onboarding runs the managed launcher beside its controller (#118); this stand-in forwards the
+        # read-only `api` calls to the fake OpenCode so no real runtime or server is started.
+        launcher = self.install / 'managed_runtime.py'
+        launcher.write_text('#!/usr/bin/env python3\nimport subprocess, sys\n'
+                            f'sys.exit(subprocess.run([{sys.executable!r}, {str(TESTS / "fake_opencode.py")!r}, '
+                            '*sys.argv[1:]]).returncode)\n')
+        launcher.chmod(0o755)
 
     def _write_gitconfig(self):
         self.gitconfig.write_text(

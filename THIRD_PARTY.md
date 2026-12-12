@@ -59,5 +59,5 @@ No third-party binaries are committed to this repository.
 
 ## External dependencies (not bundled)
 
-Oh My OpenCode Slim, an operator's own OpenCode installation, GitHub CLI and
+GitHub CLI and
 mise are installed separately and are governed by their own licenses.

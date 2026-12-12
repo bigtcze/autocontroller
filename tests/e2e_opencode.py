@@ -5,7 +5,9 @@
 sys.executable. The real `opencode-project-safe.py` (started via tests/e2e_real_wrapper.py) then
 talks to it exactly as it would talk to OpenCode V2:
 
-- `api GET /api/info` -> {"data": {"version": "2.0.0"}}
+- `api GET /api/info` -> {"data": {"version": <pinned lock version>}}
+- `api GET /api/agent[/<role>]?location...` -> the five native roles as `native_agents.derived_agents({})`
+  defines them (the wrapper verifies them before every guarded run)
 - `api GET /api/session/active` -> {"data": {<id>: {...}}}: the sessions whose active lifetime is
   not over. Each call reports the current set and then advances every lifetime by one poll under
   the same lock (`active_polls`: N > 0 = active for N more polls, -1 = active until interrupted,
@@ -58,6 +60,10 @@ from urllib.parse import unquote
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import e2e_agent as agent  # noqa: E402  (shared step engine and invocation log)
+sys.path.insert(0, str(HERE.parent))
+import native_agents  # noqa: E402  (the role definitions the real wrapper verifies)
+
+VERSION = json.loads((HERE.parent / 'runtime.lock.json').read_text(encoding='utf-8'))['components']['opencode']['version']
 
 STORE = 'opencode.json'
 LOCK = 'opencode.lock'
@@ -157,7 +163,13 @@ def api(root: Path, args: list[str]) -> int:
         print(f'fake OpenCode V2: API unavailable: {method} {path}', file=sys.stderr)
         return 1
     if (method, path) == ('GET', '/api/info'):
-        return emit({'version': '2.0.0'})
+        return emit({'version': VERSION})
+    if method == 'GET' and path.split('?', 1)[0] == '/api/agent':
+        return emit([])
+    match = re.fullmatch(r'/api/agent/([a-z]+)(?:\?\S*)?', path)
+    if method == 'GET' and match and match.group(1) in native_agents.ROLES:
+        want = native_agents.derived_agents({})[match.group(1)]
+        return emit({'id': match.group(1), 'mode': want['mode'], 'system': want['prompt'], 'model': {}})
     if (method, path) == ('GET', '/api/session/active'):
         return emit(_active_poll(root))
     if (method, path) == ('GET', '/api/session'):

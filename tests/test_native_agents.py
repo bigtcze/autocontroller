@@ -75,7 +75,14 @@ class VerifierTests(unittest.TestCase):
         self.sleeps = []
 
     def verify(self, read):
-        return na.verify_agents(read, LOCATION, self.expected, sleep=self.sleeps.append)
+        """Injected clock: each sleep advances it, so the deadline is exact and no test waits for real time."""
+        now = [0.0]
+
+        def sleep(seconds):
+            self.sleeps.append(seconds)
+            now[0] += seconds
+
+        return na.verify_agents(read, LOCATION, self.expected, sleep=sleep, clock=lambda: now[0])
 
     def reader(self, live, calls=None):
         def read(path):
@@ -87,38 +94,46 @@ class VerifierTests(unittest.TestCase):
             return live.get(role)
         return read
 
-    def test_matching_server_reports_no_mismatches_after_one_warm_up_read(self):
+    def test_matching_server_is_read_once_per_role_with_no_polling(self):
         calls = []
         self.assertEqual(self.verify(self.reader(self.live, calls)), [])
-        self.assertEqual(calls[0], f'/api/agent{LOCATION}', 'the location is warmed first')
-        self.assertEqual(self.sleeps, [], 'no re-read for a matching server')
+        self.assertEqual(self.sleeps, [], 'a matching server is never polled')
+        self.assertEqual(len(calls), len(na.ROLES))
         self.assertTrue(all(LOCATION in c for c in calls), 'every read targets the explicit location')
 
-    def test_a_cold_404_gets_exactly_one_bounded_reread_and_then_passes(self):
+    def test_a_cold_404_is_polled_every_half_second_until_it_matches(self):
         calls = []
-        first = {'fixer': None}
+        cold = {'fixer': 3}  # three cold answers, then the role loads
 
         def read(path):
             calls.append(path)
-            if path == f'/api/agent{LOCATION}':
-                return []
             role = path.split('/')[3].split('?')[0]
-            if role == 'fixer' and first.get('done') is None:
-                first['done'] = True
+            if role == 'fixer' and cold['fixer'] > 0:
+                cold['fixer'] -= 1
                 return None
             return self.live.get(role)
 
         self.assertEqual(self.verify(read), [])
-        self.assertEqual(self.sleeps, [na.REREAD_DELAY_SECONDS])
-        self.assertEqual(sum(1 for c in calls if c.startswith('/api/agent/fixer')), 2)
+        self.assertEqual(self.sleeps, [na.READY_POLL_SECONDS] * 3)
+        self.assertEqual(sum(1 for c in calls if c.startswith('/api/agent/fixer')), 4)
 
-    def test_a_404_that_persists_is_a_mismatch_after_one_reread(self):
+    def test_a_cold_404_that_never_loads_fails_closed_at_the_ten_second_deadline(self):
         live = dict(self.live)
         del live['explorer']
         calls = []
         problems = self.verify(self.reader(live, calls))
         self.assertEqual(problems, ['explorer: not resolved on the server'])
-        self.assertEqual(sum(1 for c in calls if c.startswith('/api/agent/explorer')), 2, 'exactly one re-read')
+        self.assertEqual(na.READY_DEADLINE_SECONDS, 10.0)
+        self.assertLessEqual(sum(self.sleeps), na.READY_DEADLINE_SECONDS, 'never sleeps past the shared deadline')
+        self.assertGreater(sum(1 for c in calls if c.startswith('/api/agent/explorer')), 2, 'polled, not single-read')
+
+    def test_a_present_wrong_value_is_reported_at_once_and_never_polled(self):
+        live = copy.deepcopy(self.live)
+        live['oracle']['model']['variant'] = 'low'
+        calls = []
+        problems = self.verify(self.reader(live, calls))
+        self.assertEqual(problems, ["oracle: variant 'low' != 'high'"])
+        self.assertEqual(sum(1 for c in calls if c.startswith('/api/agent/oracle')), 1, 'a wrong value is not retried')
 
     def test_a_wrong_model_or_variant_is_reported(self):
         live = copy.deepcopy(self.live)

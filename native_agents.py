@@ -233,27 +233,40 @@ def role_mismatches(role: str, got, want: dict) -> list[str]:
     return problems
 
 
-# OpenCode 2.5.1 loads a named agent lazily per location: the first `GET /api/agent/<id>` for a location can
-# return AgentNotFound and a later read of the same id succeeds (observed while writing issue #118). The
-# verifier therefore warms the location with one list read and gives each mismatching role exactly ONE
-# re-read after a short delay. A role that still mismatches is reported (fail closed). No other retries.
-REREAD_DELAY_SECONDS = 1.0
+# OpenCode 2.5.1 loads a location's agents lazily: a read can return AgentNotFound (404, `read` gives None)
+# or an empty list until the location is ready. Such a cold answer is retried every READY_POLL_SECONDS until
+# READY_DEADLINE_SECONDS after the verifier starts, then reported as a mismatch (fail closed). A present but
+# wrong value is NOT cold and fails at once. Measured on the pinned binary: see docs/RUNTIME.md.
+READY_POLL_SECONDS = 0.5
+READY_DEADLINE_SECONDS = 10.0
 
 
-def verify_agents(read, location_query: str, expected: dict, *, sleep=time.sleep) -> list[str]:
+def poll_ready(read, path: str, check, *, sleep=time.sleep, clock=time.monotonic, deadline=None) -> list[str]:
+    """`check(got)` mismatches for one `read(path)`, polling only while the answer is cold (None, i.e. 404/empty).
+
+    `check` is called on every present answer, so a wrong value returns its mismatches immediately.
+    `deadline` is an absolute `clock()` value; once it passes, the last cold answer's mismatches are returned.
+    """
+    while True:
+        got = read(path)
+        found = check(got)
+        if got is not None or not found or deadline is None or clock() >= deadline:
+            return found
+        sleep(READY_POLL_SECONDS)
+
+
+def verify_agents(read, location_query: str, expected: dict, *, sleep=time.sleep, clock=time.monotonic) -> list[str]:
     """Mismatches between the live server's five roles at one location and `expected` (from derived_agents).
 
-    `read(path)` returns the parsed `data` of an OpenCode API GET, or None when the server answers 404.
+    `read(path)` returns the parsed `data` of an OpenCode API GET, or None when the server answers 404 or empty.
     `location_query` is `?location[directory]=<url-encoded project dir>`, so every read targets the location
-    the wrapper's sessions use. Returns [] when every role matches.
+    the wrapper's sessions use. Each role is polled until it matches or the shared deadline passes (see above).
+    Returns [] when every role matches.
     """
-    read(f'/api/agent{location_query}')  # warm-up: the location's registry loads on this first read
+    deadline = clock() + READY_DEADLINE_SECONDS
     problems = []
     for role in ROLES:
         path = f'/api/agent/{role}{location_query}'
-        found = role_mismatches(role, read(path), expected[role])
-        if found:
-            sleep(REREAD_DELAY_SECONDS)
-            found = role_mismatches(role, read(path), expected[role])
-        problems.extend(found)
+        problems.extend(poll_ready(read, path, lambda got, role=role: role_mismatches(role, got, expected[role]),
+                                   sleep=sleep, clock=clock, deadline=deadline))
     return problems
