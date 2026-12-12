@@ -541,22 +541,72 @@ class Gates(unittest.TestCase):
         self.assertEqual(len(self.merge_calls),1)
 
     def test_merge_race_without_divergence_keeps_ordinary_backoff(self):
-        for state in (None,'unknown','blocked'):
-            with self.subTest(state=state):
+        # Genuine operational states keep the backoff. A PR that is `blocked` by protection and still open waits
+        # instead (see test_merge_blocked_by_protection_waits_then_merges_when_github_permits).
+        for state,pr_state in ((None,'open'),('unknown','open'),('blocked','closed')):
+            with self.subTest(state=state,pr_state=pr_state):
                 self.merge_calls.clear()
                 self.stage('merge',ready_sha=SHA);self.pr['mergeable_state']='clean'
-                def reject(pr,state=state):
+                def reject(pr,state=state,pr_state=pr_state):
                     pr['mergeable_state']=state
+                    pr['state']=pr_state
                     raise m.ControllerError('transient GitHub API failure')
                 self.merge_rejects=reject;self.patches()
-                with self.assertRaises(m.ControllerError) as ctx:
+                with self.assertRaises(m.ControllerError):
                     self.w._cycle('issue',11,URL,None)
-                if state=='blocked':
-                    self.assertIn('not branch divergence',str(ctx.exception))
                 cp=cdb.read_checkpoint(self.w)
                 self.assertEqual((cp['phase'],cp['ready_sha']),('merge',SHA))
                 self.assertNotIn('diverged_head',cp)
                 self.assertEqual(self.agent_calls,[])
+
+    def test_merge_blocked_by_protection_waits_then_merges_when_github_permits(self):
+        self.stage('merge',ready_sha=SHA);self.pr['mergeable_state']='clean'
+        def reject(pr):
+            pr['mergeable_state']='blocked'
+            raise m.ControllerError('Pull request is not mergeable: protected branch rules not satisfied')
+        self.merge_rejects=reject;self.patches()
+        before=cdb.read_checkpoint(self.w)
+        with self.assertLogs('autonomous-dev',level='INFO') as logs:
+            self.w._cycle('issue',11,URL,None)  # no raise: wait at the merge-phase cadence
+        self.assertEqual(cdb.read_checkpoint(self.w),before)  # phase, ready_sha and review evidence kept
+        self.assertEqual(self.agent_calls,[])
+        self.assertNotIn('issue:11',self.w.retry_map())
+        self.assertEqual(self.w.db.load_backoff(self.w.name)['failures'],0)
+        self.assertEqual([r.levelname for r in logs.records],['INFO'])
+        self.assertIn('blocked by repository protection',logs.records[0].getMessage())
+        self.assertEqual(self.w.next_cycle_delay(),max(30,int(self.w.global_cfg.get('ci_poll_seconds',90))))
+        with self.assertNoLogs('autonomous-dev',level='INFO'):
+            self.w._cycle('issue',11,URL,None)  # repeated poll while still blocked: deduplicated, still no raise
+        self.assertEqual(len(self.merge_calls),2)
+        self.assertEqual(self.w.db.load_backoff(self.w.name)['failures'],0)
+        # GitHub now permits the merge: the next cycle merges the same head through the normal flow.
+        self.merge_rejects=None;self.pr['mergeable_state']='clean'
+        self.w._cycle('issue',11,URL,None)
+        self.assertEqual(len(self.merge_calls),3)
+        self.assertEqual(self.merge_calls[-1][-1],SHA)
+        self.assertIn('--match-head-commit',self.merge_calls[-1])
+        cp=cdb.read_checkpoint(self.w)
+        self.assertEqual((cp['phase'],cp['merge_commit']),('postmerge',MERGE))
+        self.assertEqual(self.agent_calls,[])
+
+    def test_merge_blocked_then_candidate_change_routes_to_code_without_merging_old_head(self):
+        new='c'*40
+        self.stage('merge',ready_sha=SHA);self.pr['mergeable_state']='clean'
+        def reject(pr):
+            pr['mergeable_state']='blocked'
+            raise m.ControllerError('Pull request is not mergeable: protected branch rules not satisfied')
+        self.merge_rejects=reject;self.patches()
+        self.w._cycle('issue',11,URL,None)  # blocked: waits
+        self.assertEqual(cdb.read_checkpoint(self.w)['phase'],'merge')
+        self.pr.update(head={'sha':new,'repo':{'full_name':'org/demo'}},mergeable_state='clean')
+        self.w._cycle('issue',11,URL,None)  # the candidate moved while waiting: fresh review and CI, no merge
+        cp=cdb.read_checkpoint(self.w)
+        self.assertEqual(cp['phase'],'code')
+        self.assertNotIn('ready_sha',cp)
+        self.assertNotIn('review_evidence',cp)
+        self.assertIn('PR head changed',cp['review_feedback'])
+        self.assertEqual([call[-1] for call in self.merge_calls],[SHA])
+        self.assertEqual(self.agent_calls,[])
 
     def test_recovered_new_head_requires_fresh_agent_review_and_ci(self):
         new='c'*40
