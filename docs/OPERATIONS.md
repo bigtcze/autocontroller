@@ -8,6 +8,8 @@ Run every command on this page from a normal terminal, not from inside an OpenCo
 
 `autocontroller-runtime.service` runs the pinned OpenCode server that every agent session uses. `install.sh` and `autocontroller add` enable and start it before the controller. `autocontroller.service` requires it, so a runtime stop also stops the controller. `autocontroller start` starts the runtime first; `autocontroller stop` stops the controller first. Updates and rollbacks stop and start both units. Role changes (`autocontroller roles set|clear`) take effect after `systemctl --user restart autocontroller-runtime.service`.
 
+**Upgrading from a release that used your own OpenCode (issue #118).** After the update, agent sessions run only on the managed runtime, which does not read your personal OpenCode configuration, credentials or Oh My OpenCode Slim plugin. Before you update, or before you start the service again, configure the managed runtime. Put providers and the default model in `~/scripts/autocontroller/state/runtime/config/opencode.json`. Log in to providers with the launcher, for example `~/scripts/autocontroller/managed_runtime.py auth login`. Provider keys in environment variables are not passed to the managed runtime. The role models are imported once from your active Oh My OpenCode Slim preset; check them with `autocontroller roles`. A project whose repository contains OpenCode plugin files is refused (see [TROUBLESHOOTING.md](TROUBLESHOOTING.md)).
+
 ## Cutover from v1.0.0 JSON state
 
 Releases after v1.0.0 keep state in `state/controller.db`. The first upgrade from v1.0.0 imports the JSON state once.
