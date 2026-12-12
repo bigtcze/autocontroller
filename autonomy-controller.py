@@ -4619,10 +4619,13 @@ class ProjectWorker:
                         return
                     if self.route_divergence(checkpoint,live,key):
                         return
-                    if mergeable_state(live)=="blocked":
-                        raise ControllerError(
-                            f"PR #{pr['number']} merge blocked by review or branch protection, not branch divergence"
-                        ) from exc
+                    if live.get("state")=="open" and mergeable_state(live)=="blocked":
+                        # GitHub, not the controller, decides when protection (reviews or rules) is satisfied.
+                        # Keep the checkpoint and poll at the merge-phase cadence; no backoff, no AI call.
+                        self.notice(f"merge-blocked:{key}",(
+                            f"GitHub reports PR #{pr['number']} blocked by repository protection "
+                            "(required review or rules); waiting for GitHub to permit the merge"),warning=False)
+                        return
                 raise
             merged=pr_data(self.repo,pr["number"])
             if not merged.get("merged_at") or not merged.get("merge_commit_sha"):
