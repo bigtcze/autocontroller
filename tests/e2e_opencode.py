@@ -19,7 +19,12 @@ talks to it exactly as it would talk to OpenCode V2:
 - `api GET /api/experimental/job?sessionID=<id>&descendants=true` -> the store's `jobs[<id>]` list (one entry per job,
   each with its `sessionID`, as OpenCode serves it).
 - `api POST /api/experimental/job/<id>/cancel` -> empty body, exit 0 (OpenCode's 204). The job is removed from the
-  store and a `job_cancel` row is logged; a job flagged `ignore_cancel` stays listed. Unknown id -> no-op.
+  store, a cancellation notice (`background-result`, state `cancelled`) is queued in the owner's inbox, the owner is
+  woken (active until interrupted) and a `job_cancel` row is logged. A job flagged `ignore_cancel` stays listed.
+  Unknown id -> no-op.
+- `api GET /api/session/<id>/inbox` -> the store's `inbox[<id>]` items (the queued notices).
+- `api DELETE /api/session/<id>/inbox/<itemID>` -> empty body, exit 0 (OpenCode's 204). Removes the item and logs an
+  `inbox_cancel` row; unknown or already-removed items are a no-op. Unknown session -> exit 1 with "404".
 - any `api` call may fail (exit 1, stderr "API unavailable") while the store's `faults.api` says so:
   `{'path': P or null, 'path_contains': S, 'skip': K, 'fail': N}` (N = -1: until cleared); `path_contains`
   matches every path containing S (used for the message pages of any session).
@@ -210,8 +215,9 @@ def api(root: Path, args: list[str]) -> int:
         return emit(_locked(root).get('jobs', {}).get(sid, []))
     match = re.fullmatch(r'/api/experimental/job/([^/]+)/cancel', path)
     if method == 'POST' and match:
-        # 204 No Content (empty body). Cancelling an unknown or already-removed job is a no-op.
-        # A job flagged `ignore_cancel` stays listed, as a job that survives cancellation would.
+        # 204 No Content (empty body). As in OpenCode's shell notifier, cancelling a running job queues a
+        # cancellation notice in its owner's inbox and wakes the owner (modelled as active until interrupted).
+        # Cancelling an unknown or already-removed job is a no-op. A job flagged `ignore_cancel` stays listed.
         job_id = unquote(match.group(1))
 
         def cancel(doc):
@@ -219,11 +225,33 @@ def api(root: Path, args: list[str]) -> int:
                 for job in jobs:
                     if job.get('id') == job_id and not job.get('ignore_cancel'):
                         jobs.remove(job)
+                        doc.setdefault('inbox', {}).setdefault(session_id, []).append(
+                            {'id': 'notice_' + job_id, 'type': 'synthetic', 'kind': 'background-result',
+                             'state': 'cancelled', 'jobID': job_id})
+                        doc['sessions'][session_id]['active_polls'] = -1
                         return session_id
             return None
         session_id = _locked(root, cancel)
         if session_id is not None:
             agent.log_invocation(root, {'kind': 'job_cancel', 'job_id': job_id, 'session_id': session_id,
+                                        'at': time.time()})
+        return 0
+    match = re.fullmatch(r'/api/session/([^/]+)/inbox/([^/]+)', path)
+    if method == 'DELETE' and match:
+        # 204 No Content. Unknown or already-delivered items are a no-op, as in OpenCode.
+        sid, item_id = unquote(match.group(1)), unquote(match.group(2))
+
+        def remove(doc):
+            items = doc.get('inbox', {}).get(sid, [])
+            found = [item for item in items if item.get('id') == item_id]
+            for item in found:
+                items.remove(item)
+            return bool(found)
+        if sid not in _locked(root)['sessions']:
+            print(f'session {sid} not found: 404', file=sys.stderr)
+            return 1
+        if _locked(root, remove):
+            agent.log_invocation(root, {'kind': 'inbox_cancel', 'session_id': sid, 'item_id': item_id,
                                         'at': time.time()})
         return 0
     match = re.fullmatch(r'/api/session/([^/]+)/inbox', path)

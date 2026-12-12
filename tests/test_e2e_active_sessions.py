@@ -553,7 +553,12 @@ class InterruptOwnedTests(ActiveSessionBase):
     def cancelled_jobs(self) -> list[str]:
         return [r['job_id'] for r in self.log_rows() if r.get('kind') == 'job_cancel']
 
+    def cancelled_inbox_items(self) -> list[str]:
+        return [r['item_id'] for r in self.log_rows() if r.get('kind') == 'inbox_cancel']
+
     def test_orphaned_job_on_a_stopped_owned_tree_is_cancelled_and_unblocks_observation(self):
+        # A stopped root whose background job is still listed. Cancelling it queues a cancellation notice in the
+        # child's inbox and wakes the child; the drain must cancel the notice and leave the child inactive.
         self.seed_stopped_tree('ses_orphan_root', 'ses_orphan_child')
         self.seed_job('job_orphan', 'ses_orphan_child')
         rc, out = self.direct('--observe-pending', quota=True)
@@ -561,6 +566,11 @@ class InterruptOwnedTests(ActiveSessionBase):
         rc, out = self.direct('--interrupt-owned')
         self.assertEqual(rc, 0, out)
         self.assertEqual(self.cancelled_jobs(), ['job_orphan'])
+        self.assertEqual(self.cancelled_inbox_items(), ['notice_job_orphan'], 'the cancellation notice is cancelled')
+        self.assertEqual(self.world.opencode_sessions()['ses_orphan_child']['active_polls'], 0,
+                         'the woken owner is interrupted, not left active')
+        self.assertFalse(self.world.opencode_store(lambda doc: doc.get('inbox', {}).get('ses_orphan_child')),
+                         'no notice is left in the owned inbox')
         rc, out = self.direct('--observe-pending', quota=True)
         self.assertEqual(rc, 0, out)
         self.assertEqual(json.loads(out)['state'], 'stopped', 'the drained tree is observed as stopped')
@@ -594,12 +604,17 @@ class InterruptOwnedTests(ActiveSessionBase):
         self.world.seed_opencode_session('ses_foreign', title='someone else', directory=self.checkout,
                                          active_polls=-1)
         self.seed_job('job_foreign', 'ses_foreign')
+        self.world.opencode_store(lambda doc: doc.setdefault('inbox', {}).setdefault('ses_foreign', []).append(
+            {'id': 'foreign_notice', 'type': 'synthetic'}))
         rc, out = self.direct('--interrupt-owned')
         self.assertEqual(rc, 0, out)
         self.assertEqual(self.cancelled_jobs(), ['job_owned'], 'only the owned job is cancelled')
+        self.assertEqual(self.cancelled_inbox_items(), ['notice_job_owned'], 'only the owned notice is cancelled')
         self.assertFalse([r for r in self.log_rows() if r.get('kind') == 'interrupt' and r['session_id'] == 'ses_foreign'])
         foreign_jobs = self.world.opencode_store(lambda doc: doc['jobs']['ses_foreign'])
         self.assertEqual([j['id'] for j in foreign_jobs], ['job_foreign'], 'the foreign job is still listed')
+        foreign_inbox = self.world.opencode_store(lambda doc: doc['inbox']['ses_foreign'])
+        self.assertEqual([i['id'] for i in foreign_inbox], ['foreign_notice'], 'the foreign inbox item is untouched')
         self.assertEqual(self.world.opencode_sessions()['ses_foreign']['active_polls'], -1, 'the foreign session is still active')
 
     def test_job_listed_under_the_owned_tree_with_a_foreign_owner_fails_closed(self):

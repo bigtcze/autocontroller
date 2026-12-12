@@ -405,9 +405,12 @@ class InterruptOwnedTests(_Base):
         self.rt.set_roles({'orchestrator': ('fixture/fixture-alt', 'high')})
         self.rt.start()
         _seed_owned_task(self.rt)
-        # A background shell job (kind shell, owned by the root) that outlives the held turn.
+        # Request 1 starts a background shell job owned by the root. Request 2, the reply after the job starts, is
+        # held. Cancelling the job queues a cancellation notice that would wake the root into request 3; the
+        # interrupt must leave no such turn, so request 3 is scripted as the reply that must never be requested.
         self.rt.fixture.script({'tool': 'shell', 'args': {'command': 'sleep 90', 'background': True}},
-                               {'hold': True, 'text': 'working'})
+                               {'hold': True, 'text': 'working'},
+                               {'text': 'DONE after the cancellation notice'})
         env = self.rt.wrapper_env()
         proc = subprocess.Popen([sys.executable, str(rr.WRAPPER), 'run', '--auto', '--title', 'I', 'long task'],
                                 cwd=str(self.rt.repo), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -417,11 +420,21 @@ class InterruptOwnedTests(_Base):
             root_id = next(s['id'] for s in _data(self.rt, '/api/session') if s['title'].startswith('I [guard:'))
             jobs_path = f'/api/experimental/job?sessionID={root_id}&descendants=true'
             self.assertTrue(_data(self.rt, jobs_path), 'the background job is listed before the interrupt')
+            requests_before = len(self.rt.fixture.agent_requests())
             interrupted = subprocess.run([sys.executable, str(rr.WRAPPER), '--interrupt-owned'], cwd=str(self.rt.repo),
                                          env=env, capture_output=True, text=True, timeout=rr.TIMEOUT)
             self.assertEqual(interrupted.returncode, 0, interrupted.stdout + interrupted.stderr)
             self.assertEqual(_data(self.rt, '/api/session/active'), {}, 'the owned session drained')
             self.assertEqual(_data(self.rt, jobs_path), [], 'the owned background job was cancelled and drained')
+            self.assertEqual(_data(self.rt, f'/api/session/{root_id}/inbox'), [],
+                             'the cancellation notice was cancelled, not left in the root inbox')
+            self.assertEqual(len(self.rt.fixture.agent_requests()), requests_before,
+                             'the cancellation notice woke no extra model turn')
+            observed = subprocess.run([sys.executable, str(rr.WRAPPER), '--observe-pending'], cwd=str(self.rt.repo),
+                                      env=env, capture_output=True, text=True, timeout=rr.TIMEOUT)
+            self.assertEqual(observed.returncode, 0, observed.stderr)
+            self.assertEqual(json.loads(observed.stdout)['state'], 'stopped',
+                             'the interrupted root is observed as stopped, not settled or unresolved')
             proc.communicate(timeout=rr.TIMEOUT)
         finally:
             if proc.poll() is None:
