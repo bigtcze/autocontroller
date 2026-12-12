@@ -311,7 +311,7 @@ class RuntimeTests(unittest.TestCase):
             with self.assertRaises(m.MemoryError):self.r.verify(stop)
         self.assertEqual(len(attempts),3);self.assertEqual(stop.delays,[5,5])
     def test_communication_failure_message_names_exception_type_without_request_data(self):
-        """Socket resets/timeouts and 5xx statuses are Unavailable (transient); a 4xx refusal and a JSON body fault are not."""
+        """Socket resets/timeouts and 5xx statuses are Unavailable (transient); a 4xx refusal, an invalid JSON 200 body and an oversized 200 body are plain MemoryError (integrity, fail closed)."""
         class Refusing:
             def __init__(self,exc): self.exc=exc
             def __call__(self,*_a,**_k): return self
@@ -321,10 +321,10 @@ class RuntimeTests(unittest.TestCase):
             with self.assertRaises(m.Unavailable) as caught:self.r.api.request('POST','/observations',{'content':'secret-body'},q='secret-query')
         self.assertEqual(str(caught.exception),'Engram POST /observations unavailable (ConnectionResetError: reset by peer)')
         class Status:
-            def __init__(self,status): self.status=status
+            def __init__(self,status,body=b'{}'): self.status,self.body=status,body
             def __call__(self,*_a,**_k): return self
             def request(self,*_a,**_k): pass
-            def getresponse(self): return Mock(status=self.status,read=lambda _n:b'{}')
+            def getresponse(self): return Mock(status=self.status,read=lambda _n:self.body)
             def close(self): pass
         with patch.object(m,'UnixHTTP',Status(503)):
             with self.assertRaisesRegex(m.Unavailable,'HTTP 503'):self.r.api.request('GET','/health')
@@ -332,6 +332,13 @@ class RuntimeTests(unittest.TestCase):
             with self.assertRaises(m.MemoryError) as refused:self.r.api.request('POST','/sessions',{'id':'x'})
         self.assertNotIsInstance(refused.exception,m.Unavailable)
         self.assertEqual(str(refused.exception),'Engram POST /sessions: HTTP 409')
+        with patch.object(m,'UnixHTTP',Status(200,b'not json')):  # a 200 with an unparseable body: the server answered
+            with self.assertRaises(m.MemoryError) as bad_json:self.r.api.request('GET','/health')
+        self.assertNotIsInstance(bad_json.exception,m.Unavailable)
+        with patch.object(m,'UnixHTTP',Status(200,b'0'*2_000_001)):  # a 200 over the 2_000_000-byte limit (read caps at 2_000_001)
+            with self.assertRaises(m.MemoryError) as too_big:self.r.api.request('GET','/health')
+        self.assertNotIsInstance(too_big.exception,m.Unavailable)
+        self.assertEqual(str(too_big.exception),'Engram GET /health: response too large')
     def test_adapter_transient_marker_is_verified_then_cleared(self):
         self.r.failed.write_text(m.TRANSIENT);stop=RecordingStop()
         with patch.object(self.r,'proc',running_process()),patch.object(self.r.api,'probe',return_value={}) as probe,self.assertLogs('autocontroller.memory',level='WARNING') as logs:

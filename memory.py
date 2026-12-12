@@ -64,9 +64,13 @@ def record_failure(path, transient=False):
     """
     if not transient:
         Path(path).write_text(''); return
+    # Create the tagged marker atomically: a reader never sees an empty marker that is about to become "transient".
+    fd,tmp=tempfile.mkstemp(dir=Path(path).parent,prefix='.failure-')
     try:
-        with open(path,'x') as f: f.write(TRANSIENT)
-    except FileExistsError: pass
+        with os.fdopen(fd,'w') as f: f.write(TRANSIENT)
+        try: os.link(tmp,path)  # fails if a marker already exists: the existing marker is kept
+        except FileExistsError: pass
+    finally: os.unlink(tmp)
 
 def sha256_file(path):
     digest=hashlib.sha256()
