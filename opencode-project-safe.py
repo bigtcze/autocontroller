@@ -627,6 +627,9 @@ def recovery_prompt(nonce):
 Repository: {ROOT} (existing checkout only; no clone or git worktree).
 Controller phase: {os.environ.get("AUTONOMY_PHASE", "code")}.
 - Read AGENTS.md and relevant .agents contracts; ignore legacy autonomous orchestration policies.
+- Do not deliberately saturate shared host CPU, memory or disk I/O for diagnostics or tests. Normal builds and tests are unaffected; simulate faults and delays deterministically instead of creating artificial resource pressure.
+- Create ad-hoc temporary files, directories and scripts with `mktemp`; never reuse globally named temporary helpers across projects.
+- These two shared-host rules apply to all roles; include them explicitly in every subagent assignment, including retries and reviews.
 - Before changing anything, inspect git status, branch, local changes, this session's GitHub Issue/PR and CI. Preserve uncommitted changes. Resume the SAME task; never choose new work or adopt unrelated Issues.
 - Recover only the interrupted phase:
   - For phase 'code' or 'repair': finish and push the PR through the existing fixer/independent oracle workflow; DO NOT merge. The controller verifies CI and merges. Determine what remains from the real session, PR/checkout, test and review evidence before repeating anything. Preserve valid evidence for its actual scope; reject stale or unknown evidence and never reconstruct it as success. Do not redo verified completed slices, tests or reviews without a material reason. If a completed oracle approve exists for the exact current pushed tree and nothing invalidated it, do not start another oracle review merely because the session restarted; a changed tree needs the normal review flow (fresh oracle session, NEW review, correction diff). If this session was a PROLONGED CI WAIT ASSESSMENT, finish it and end with its AUTOCONTROLLER_CI_WAIT verdict line before the nonce.
