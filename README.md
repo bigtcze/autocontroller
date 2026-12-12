@@ -63,7 +63,7 @@ Product scope, security boundaries and release policies remain under the control
 
 ## How it works
 
-AutoController uses OpenCode and Oh My OpenCode Slim to coordinate three specialized agent roles:
+AutoController uses its managed OpenCode runtime to coordinate its native agent roles:
 
 | Agent | Responsibility |
 | --- | --- |
@@ -123,7 +123,7 @@ Releases are published through native GitHub Actions workflows. Feature release 
 
 - Debian 12 or 13, or Ubuntu 24.04 or 26.04 LTS.
 - amd64 Linux host with systemd.
-- OpenCode V2 with Oh My OpenCode Slim and configured AI providers.
+- No separate OpenCode installation: the installer provides the pinned OpenCode and Engram runtime. Configure AI providers in the managed runtime (see `docs/RUNTIME.md`).
 - A GitHub account and repository with support for required branch checks.
 
 AutoController runs natively on Linux. No Docker or external database server is required.

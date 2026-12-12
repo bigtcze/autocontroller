@@ -7,6 +7,7 @@ from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 from ai_quota import UNKNOWN_PENDING_SOURCE
+import opencode_probe as op
 from opencode_probe import DENY_ALL, PROBE_AGENT, PROBE_METADATA_KEY, PROBE_SYSTEM, PROBE_TEXT, PROBE_TITLE, ProbeAdapter
 
 
@@ -81,22 +82,33 @@ class ProbeAdapterTests(unittest.TestCase):
             return subprocess.CompletedProcess(argv, 0, json.dumps(response), '')
         if path in {'/api/config', '/api/plugin', '/api/mcp', '/api/agent', '/api/model', '/api/provider/openai'}:
             self.assertEqual(parse_qs(urlsplit(url).query), {'location[directory]': [self.location['directory']]})
-            config_path = self.adapter.location / 'opencode.json'
-            conf = json.loads(config_path.read_text())
+            # Real binary (pinned 2.5.1): the probe location has no opencode.json; the probe agent comes from the
+            # managed inline config, and the built-in plugins and the managed task MCP are listed.
+            # The real server lists every built-in plugin (about 110). The probe needs its required set and the model's
+            # provider plugins present, and only `opencode.` builtin ids; the fake lists exactly those.
+            names = set(op.REQUIRED_PLUGINS) | ProbeAdapter._provider_plugins(MODEL)
             plugins = [{'id': name, 'source': {'type': 'builtin'}, 'state': {'status': 'active'}, 'features': {}}
-                       for name in conf['plugins'] if name != '-*']
+                       for name in sorted(names)]
             if self.plugin_override is not None:
                 plugins.append(self.plugin_override)
             result = {
-                '/api/config': [*self.config_overlays, {'type': 'document', 'path': str(config_path), 'info': conf}],
+                # The real location lists only the managed state config document (outside the location and checkouts).
+                '/api/config': [*self.config_overlays,
+                                {'type': 'document', 'path': str(self.adapter.state_home / 'config' / 'opencode.json'),
+                                 'info': {'$schema': 'https://opencode.ai/config.json'}}],
                 '/api/plugin': plugins,
-                '/api/mcp': self.mcp,
+                '/api/mcp': self.mcp if self.mcp else [{'name': 'task', 'status': {'status': 'connected'}}],
                 '/api/agent': [{'id': PROBE_AGENT, 'name': PROBE_AGENT, 'system': PROBE_SYSTEM, 'mode': 'primary',
-                                'steps': 1, 'permissions': [{'action': '*', 'resource': '*', 'effect': 'allow'}, *DENY_ALL]}],
+                                'steps': 1, 'permissions': [{'action': '*', 'resource': '*', 'effect': 'allow'},
+                                                            {'action': 'read', 'resource': '*.env', 'effect': 'ask'},
+                                                            {'action': '*', 'resource': '*', 'effect': 'allow'},
+                                                            *DENY_ALL]}],
                 '/api/model': self.probe_models if self.probe_models is not None else [self.model],
                 '/api/provider/openai': self.probe_provider,
             }[path]
             response = result if path == '/api/config' else {'location': self.location, 'data': result}
+            if path == '/api/config':
+                response = result
         elif path == '/api/session/active':
             response = {'data': self.active}
         elif path == '/api/session' and method == 'POST':
@@ -242,11 +254,11 @@ class ProbeAdapterTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.reconcile()
 
-    def test_config_preflight_writes_private_neutral_config_and_rejects_checkout_sources(self):
+    def test_config_preflight_writes_no_location_file_and_rejects_checkout_sources(self):
+        # The pinned binary does not load a location opencode.json; the probe agent is in the managed inline config.
         self.ensure()
-        path = self.adapter.location / 'opencode.json'
-        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
-        self.assertEqual(json.loads(path.read_text())['agents'][PROBE_AGENT]['permissions'], DENY_ALL)
+        self.assertFalse((self.adapter.location / 'opencode.json').exists())
+        self.assertEqual(op.PROBE_AGENT_CONFIG[PROBE_AGENT]['permissions'], DENY_ALL)
         self.config_overlays = [{'type': 'document', 'path': str(self.root / 'opencode.json'), 'info': {}}]
         with self.assertRaises(RuntimeError):
             self.ensure()

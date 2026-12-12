@@ -719,5 +719,87 @@ class PruneTests(unittest.TestCase):
         self.assertEqual(rows, [(8, 1)])
 
 
+class RoleModelTests(unittest.TestCase):
+    def _schema_one_db(self) -> Path:
+        path = new_db(self)
+        conn = sqlite3.connect(path)
+        conn.execute("DROP TABLE role_models")
+        conn.execute("PRAGMA user_version = 1")
+        conn.commit()
+        conn.close()
+        return path
+
+    def test_fresh_database_has_the_role_table_and_reads_empty(self):
+        path = new_db(self)
+        self.assertEqual(storage.user_version(storage.connect(path, readonly=True)), 2)
+        self.assertEqual(storage.read_role_models(path), {})
+
+    def test_schema_one_database_reads_empty_and_is_not_modified_by_a_read(self):
+        path = self._schema_one_db()
+        self.assertEqual(storage.read_role_models(path), {})
+        conn = sqlite3.connect(path)
+        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 1)
+        conn.close()
+
+    def test_missing_database_reads_empty_and_is_not_created(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / storage.DB_NAME
+            self.assertEqual(storage.read_role_models(path), {})
+            self.assertFalse(path.exists())
+
+    def test_set_and_clear_round_trip_through_a_transaction(self):
+        path = new_db(self)
+        store = storage.Store(path)
+        self.addCleanup(store.close)
+        with store.write() as tx:
+            tx.set_role_model("oracle", "openai/gpt-5", "high")
+            tx.set_role_model("fixer", "openai/gpt-5-mini")
+        self.assertEqual(storage.read_role_models(path), {
+            "oracle": {"model": "openai/gpt-5", "variant": "high"},
+            "fixer": {"model": "openai/gpt-5-mini", "variant": None},
+        })
+        with store.write() as tx:
+            tx.set_role_model("oracle", None)
+        self.assertNotIn("oracle", storage.read_role_models(path))
+
+    def test_invalid_role_model_and_variant_are_refused(self):
+        path = new_db(self)
+        store = storage.Store(path)
+        self.addCleanup(store.close)
+        for role, model, variant in (("general", "openai/gpt-5", None), ("fixer", "gpt-5", None),
+                                     ("fixer", "a/b", "x" * 33), ("fixer", "a/b", "bad variant")):
+            with self.subTest(role=role, model=model, variant=variant):
+                with self.assertRaises(ValueError):
+                    with store.write() as tx:
+                        tx.set_role_model(role, model, variant)
+        self.assertEqual(storage.read_role_models(path), {})
+
+    def test_activation_path_upgrades_schema_one_in_place_and_keeps_data(self):
+        path = self._schema_one_db()
+        conn = sqlite3.connect(path)
+        conn.execute("UPDATE meta SET origin = 'fresh' WHERE id = 1")
+        conn.commit()
+        conn.close()
+        self.assertTrue(storage.migrate_existing(path), "the upgrade reports that it ran")
+        conn = sqlite3.connect(path)
+        self.addCleanup(conn.close)
+        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 2)
+        self.assertEqual(conn.execute("SELECT origin FROM meta").fetchone()[0], "fresh")
+        self.assertEqual(storage.read_role_models(path), {})
+        self.assertFalse(storage.migrate_existing(path), "a current database is not upgraded again")
+
+    def test_migrate_existing_refuses_a_newer_schema_without_modifying_it(self):
+        path = new_db(self)
+        conn = sqlite3.connect(path)
+        conn.execute("PRAGMA user_version = 99")
+        conn.commit()
+        conn.close()
+        with self.assertRaises(storage.StorageError):
+            storage.migrate_existing(path)
+        conn = sqlite3.connect(path)
+        self.addCleanup(conn.close)
+        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 99)
+
+
 if __name__ == "__main__":
     unittest.main()

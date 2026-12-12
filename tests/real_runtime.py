@@ -105,6 +105,11 @@ class RealRuntime:
             # would send the state dir back into the checkout. The lock and pinned packages are symlinked (read-only).
             for name in ('managed_runtime.py', 'managed-runtime-shell'):
                 shutil.copy2(ROOT / name, self.install_root / name)
+            # managed_env imports these lazily (native_agents, storage for the roles; opencode_probe and release_policy
+            # for the controller agents, and their imports); a serve from the temp install root needs the closure, copied.
+            for name in ('native_agents.py', 'storage.py', 'task_tools.py', 'opencode_probe.py', 'release_policy.py',
+                         'ai_quota.py', 'github_api.py'):
+                shutil.copy2(ROOT / name, self.install_root / name)
             for name in ('runtime.lock.json', 'runtime', 'licenses'):
                 (self.install_root / name).symlink_to(ROOT / name)
             self.state = self.install_root / 'state' / 'runtime'
@@ -149,6 +154,23 @@ class RealRuntime:
         """Relative path -> bytes for every file in the personal HOME (detects any write into it)."""
         return {str(p.relative_to(self.home)): p.read_bytes()
                 for p in sorted(self.home.rglob('*')) if p.is_file()}
+
+    def set_roles(self, rows):
+        """Create the controller DB (temp, under this run's base) with role rows {role: (model, variant)}.
+
+        AUTOCONTROLLER_DB points the managed runtime at it; `runtime serve` reads it once at start.
+        """
+        import storage
+        db = self.base / 'controller.db'
+        storage.create_database(db, origin='fresh')
+        store = storage.Store(db)
+        try:
+            with store.write() as tx:
+                for role, (model, variant) in rows.items():
+                    tx.set_role_model(role, model, variant)
+        finally:
+            store.close()
+        self.env['AUTOCONTROLLER_DB'] = str(db)
 
     def start(self):
         # The launcher's output goes to a file, never an unread pipe: a full pipe would block the server.
@@ -217,15 +239,21 @@ class RealRuntime:
         assert result.returncode == 0, result.stderr
         return json.loads(result.stdout)
 
+    def wrapper_env(self):
+        """The environment of a guarded run: this run's project, controller DB and quota state."""
+        return {**self.env,
+                'AUTONOMY_PROJECT_ROOT': str(self.repo), 'AUTONOMY_PROJECT_NAME': 'alpha',
+                'AUTONOMY_OPENCODE': str(LAUNCHER),
+                'AUTONOMY_CONTROLLER_DB': str(self.base / 'controller.db'),
+                'AUTONOMY_QUOTA_STATE': str(self.base / 'controller.db'),
+                # The product drain deadline: the real runtime's drain is not sized for the fake's 2 s.
+                'AUTONOMY_E2E_PRODUCT_DRAIN': '1'}
+
     def wrapper(self, title='e2e', prompt='do it', timeout=TIMEOUT * 2):
         """The REAL safe wrapper through the launcher-shaped entry point (tests/e2e_real_wrapper.py)."""
-        env = {**self.env,
-               'AUTONOMY_PROJECT_ROOT': str(self.repo), 'AUTONOMY_PROJECT_NAME': 'alpha',
-               'AUTONOMY_OPENCODE': str(LAUNCHER),
-               'AUTONOMY_CONTROLLER_DB': str(self.state / 'controller.db'),
-               'AUTONOMY_QUOTA_STATE': str(self.state / 'controller.db')}
         argv = [sys.executable, str(WRAPPER), 'run', '--auto', '--title', title, prompt]
-        return subprocess.run(argv, cwd=str(self.repo), env=env, capture_output=True, text=True, timeout=timeout)
+        return subprocess.run(argv, cwd=str(self.repo), env=self.wrapper_env(), capture_output=True, text=True,
+                              timeout=timeout)
 
     def assert_fixture_paths_only(self, test):
         paths = {r['path'] for r in self.fixture.requests}

@@ -8,7 +8,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import sys
 import fcntl
@@ -17,6 +16,8 @@ from urllib.parse import quote
 from bootstrap_policy import VERSION
 import release_policy as releases
 import lifecycle
+import native_agents
+import storage
 
 ROOT = Path(__file__).resolve().parent
 CONFIG = ROOT/'config.json'
@@ -48,27 +49,96 @@ def repo_key(repo):
 
 
 def opencode_binary():
-    binary = shutil.which('opencode') or str(Path.home()/'.opencode/bin/opencode')
-    if not Path(binary).is_file() or not os.access(binary,os.X_OK):
-        raise ValueError('Install and configure OpenCode V2 and OMO Slim before onboarding.')
-    return str(Path(binary).absolute())
+    """The managed runtime launcher beside this checkout's controller (never the system or personal OpenCode)."""
+    launcher = ROOT/'managed_runtime.py'
+    if not launcher.is_file() or not os.access(launcher, os.X_OK):
+        raise ValueError(f'Managed runtime launcher is missing or not executable: {launcher}')
+    return str(launcher)
 
 
-def runtime_preflight(binary):
-    # No model request: use the same API contract as the existing safe wrapper.
-    raw=c.command([binary,'api','GET','/api/info'],timeout=30)
-    info=json.loads(raw); info=info.get('data',info)
-    if not str(info.get('version','')).startswith('2.'):
-        raise ValueError('A running OpenCode V2 service is required by the current safe wrapper.')
-    # The V2 agent.get endpoint resolves the actual registered agent. Do not
-    # start a paid probe or silently fall back to a built-in agent.
-    for role in ('orchestrator','fixer','oracle'):
+RUNTIME_HINT = ('Start the managed runtime with `systemctl --user start autocontroller-runtime.service` '
+                'and configure providers in state/runtime/config/opencode.json; set native role models '
+                'with `autocontroller roles set ROLE MODEL`.')
+
+
+PINNED_OPENCODE_VERSION = json.loads((ROOT/'runtime.lock.json').read_text(encoding='utf-8'))['components']['opencode']['version']
+
+
+LAUNCHER_NO_SERVER_RC = 69  # managed_runtime.EXIT_UNAVAILABLE: no live managed server yet
+RUNTIME_READY_SECONDS = 30.0
+RUNTIME_READY_INTERVAL = 1.0
+
+
+def _api_get(binary, path):
+    """One read-only `api GET` through the managed launcher; the parsed `data`, or None on a 404."""
+    try:
+        doc=json.loads(c.command([sys.executable,binary,'api','GET',path],timeout=30))
+    except c.ControllerError as exc:
+        if '404' in str(exc): return None
+        if f'rc={LAUNCHER_NO_SERVER_RC}:' in str(exc): raise RuntimeNotReady(f'The managed OpenCode runtime is not running. {RUNTIME_HINT}') from exc
+        raise ValueError(f'The managed OpenCode runtime is not running or not reachable. {RUNTIME_HINT}') from exc
+    except ValueError as exc:
+        raise ValueError(f'The managed OpenCode runtime returned an invalid response for {path}. {RUNTIME_HINT}') from exc
+    return doc.get('data',doc) if isinstance(doc,dict) else None
+
+
+class RuntimeNotReady(ValueError):
+    """The launcher reported no live managed server (exit 69). The only retryable preflight failure."""
+
+
+def wait_for_runtime(binary, *, seconds=RUNTIME_READY_SECONDS, interval=RUNTIME_READY_INTERVAL,
+                     sleep=None, clock=None):
+    """Poll `api GET /api/info` until the managed server answers, for at most `seconds`.
+
+    Only RuntimeNotReady (launcher exit 69) retries. Any other failure is raised at once. Returns the
+    parsed /api/info data. Raises ValueError with the hint when the bound passes.
+    """
+    import time
+    sleep=sleep or time.sleep; clock=clock or time.monotonic
+    deadline=clock()+seconds
+    while True:
         try:
-            agent=json.loads(c.command([binary,'api','GET',f'/api/agent/{role}'],timeout=30))
-            if not isinstance(agent.get('data',agent),dict): raise ValueError('invalid agent response')
-        except (ValueError,c.ControllerError) as exc:
-            raise ValueError(f'OMO Slim role {role} is unavailable in the OpenCode V2 service.') from exc
-    print('OpenCode V2 API and the three required OMO roles are reachable.')
+            return _api_get(binary,'/api/info')
+        except RuntimeNotReady as exc:
+            if clock()>=deadline:
+                raise ValueError(f'The managed OpenCode runtime did not answer within {seconds:g}s. {RUNTIME_HINT}') from exc
+        sleep(interval)
+
+
+def ensure_runtime(binary):
+    """Probe `/api/info` once. Start autocontroller-runtime.service and wait only when no server answers (exit 69).
+
+    Returns the parsed /api/info data. A server that is already running is never restarted or re-enabled.
+    """
+    try:
+        return _api_get(binary,'/api/info')
+    except RuntimeNotReady:
+        run('systemctl','--user','enable','--now','autocontroller-runtime.service')
+        return wait_for_runtime(binary)
+
+
+def runtime_preflight(binary, directory=None, *, info=None):
+    """Read-only check of the running managed OpenCode: pinned version and the five native roles. No model request.
+
+    The version check needs no directory, so onboarding runs it before any checkout exists; `info` is the
+    /api/info data from ensure_runtime (probed here when omitted). The per-location role check needs
+    `directory` and runs only when one is given.
+    """
+    import urllib.parse
+    if info is None: info=_api_get(binary,'/api/info')
+    if not isinstance(info,dict) or info.get('version')!=PINNED_OPENCODE_VERSION:
+        raise ValueError(f'The managed OpenCode runtime must report the pinned version {PINNED_OPENCODE_VERSION}. {RUNTIME_HINT}')
+    if directory is None:
+        print('Managed OpenCode runtime is reachable and reports the pinned version.')
+        return
+    # The five live definitions at the project location must match the database-derived ones. Any mismatch,
+    # missing role or unreachable server fails closed; nothing is started and no model is called.
+    query='?location[directory]='+urllib.parse.quote(str(directory),safe='')
+    expected=native_agents.derived_agents(storage.read_role_models(ROOT/'state'/storage.DB_NAME))
+    problems=native_agents.verify_agents(lambda path: _api_get(binary,path), query, expected)
+    if problems:
+        raise ValueError('Native OpenCode agents do not match the controller roles: '+'; '.join(problems[:5])+'. '+RUNTIME_HINT)
+    print('Managed OpenCode runtime is reachable; the five native roles match the controller roles.')
 
 
 def authorize():
@@ -384,7 +454,7 @@ def import_issues(project):
 
 
 def onboard(url=None):
-    binary=opencode_binary(); runtime_preflight(binary)
+    binary=opencode_binary()
     user=authorize()
     requested=repo_url(url or input('GitHub repository URL: '))
     config=c.json_read(CONFIG,c.json_read(ROOT/'config.example.json'))
@@ -392,14 +462,21 @@ def onboard(url=None):
     if existing:
         if not existing.get('enabled',True): raise ValueError('Repository already configured but disabled; refusing to change its state.')
         warn_if_not_enforced(existing)
-        print('Repository already configured. Resuming service.'); run('systemctl','--user','enable','--now','autocontroller.service'); return
+        print('Repository already configured. Resuming service.')
+        run('systemctl','--user','enable','--now','autocontroller-runtime.service')
+        run('systemctl','--user','enable','--now','autocontroller.service'); return
     # Show the material authorization once, before any remote mutation.
     print(f'AutoController will clone {requested}, create a dedicated GitHub Project, import open issues authored by the owner, members or collaborators, create a bootstrap issue, and autonomously run AI coding sessions and merge reviewed green PRs. Onboarding verifies that the default branch requires the \'required\' status check and adds a ruleset only with separate consent. Onboarding also creates the `release-blocker` label if it is absent. Existing branch protection is never weakened. An empty repository will receive a minimal first commit. AI and CI can incur costs.')
     if input('Enable autonomous development? [y/N] ').strip().lower() not in ('y','yes'): raise ValueError('Setup cancelled; no repository mutation performed.')
+    # Start the managed runtime only if no server answers (a local user unit, no GitHub mutation), then check
+    # its pinned version before repo_details, which may PATCH has_issues, and before any checkout.
+    runtime_preflight(binary,info=ensure_runtime(binary))
     info,repo,branch,method=repo_details(requested)
     if any(x['repo'].lower()==repo.lower() for x in config['projects']): raise ValueError('Repository already configured under canonical identity')
     name=repo_key(repo); directory=Path.home()/'repositories'/name
     create_checkout(repo,branch,directory,user)
+    # The five native roles must match at this checkout's location before anything is enabled.
+    runtime_preflight(binary,directory)
     # Controller-owned gate: work is unblocked only once the default branch requires the check.
     ensure_required_check(repo,branch,REQUIRED_CHECK,info.get('permissions') or {})
     owner=info['owner']['login']
@@ -417,12 +494,15 @@ def onboard(url=None):
          'project_owner':owner,'project_number':project.number,'required_check':REQUIRED_CHECK,
          'required_workflow':'required.yml','merge_method':method,'bootstrap_issue':bootstrap,'standard_version':VERSION,
          'release':{'enabled':True,'workflow':'release.yml','strategy':'tag_workflow','maintenance_days':14,'maintenance_min_renovate_prs':3,'required_assets':[],'blocker_label':'release-blocker'}}
-    config.setdefault('state_dir',str(ROOT/'state'));config.setdefault('wrapper',str(ROOT/'opencode-project-safe.py'));config.setdefault('opencode',binary)
+    config.setdefault('state_dir',str(ROOT/'state'));config.setdefault('wrapper',str(ROOT/'opencode-project-safe.py'))
     config['projects'].append(cfg)
     c.validate_config(config)
     # Adding a repository restarts the service via its graceful checkpoint logic.
     # Existing production configuration is never overwritten by install.sh.
     c.json_atomic(CONFIG,config)
+    # The runtime starts first so the controller's native roles and quota probes find a live server.
+    run('systemctl','--user','enable','autocontroller-runtime.service')
+    run('systemctl','--user','restart','autocontroller-runtime.service')
     run('systemctl','--user','enable','autocontroller.service')
     run('systemctl','--user','restart','autocontroller.service')
     print(f'\nOnboarded {repo}. Bootstrap issue: https://github.com/{repo}/issues/{bootstrap}\nBacklog: {project_url}\nEnable Renovate for this repository: https://github.com/apps/renovate\nUse autocontroller status and autocontroller logs to monitor startup. Add future real GitHub Issues to this Project; no manual Ready state is needed.')
@@ -489,6 +569,42 @@ def memory_inspect_action(args):
     print('\n'.join(lines))
 
 
+def roles_action(argv):
+    """Per-role model and reasoning variant in controller.db. Writes need a normal terminal (refuse_agent)."""
+    import storage
+    import native_agents
+    parser=argparse.ArgumentParser(prog='autocontroller roles')
+    sub=parser.add_subparsers(dest='verb')
+    sub.add_parser('list')
+    setter=sub.add_parser('set')
+    setter.add_argument('role',choices=native_agents.ROLES)
+    setter.add_argument('model')
+    setter.add_argument('--variant')
+    clearer=sub.add_parser('clear')
+    clearer.add_argument('role',choices=native_agents.ROLES)
+    args=parser.parse_args(argv)
+    db=ROOT/'state'/storage.DB_NAME
+    if args.verb in (None,'list'):
+        rows=storage.read_role_models(db)
+        for role in native_agents.ROLES:
+            row=rows.get(role)
+            if row is None: print(f'{role}: (runtime default)')
+            else: print(f"{role}: {row['model']}" + (f" variant={row['variant']}" if row['variant'] else ''))
+        print('Changes take effect after: systemctl --user restart autocontroller-runtime.service')
+        return
+    lifecycle.refuse_agent(os.environ,'roles '+args.verb)
+    if not db.exists(): raise lifecycle.LifecycleError('no controller.db yet; run autocontroller once to activate it')
+    storage.migrate_existing(db)
+    store=storage.Store(db)
+    try:
+        with store.write() as tx:
+            tx.set_role_model(args.role, args.model if args.verb=='set' else None, getattr(args,'variant',None))
+    finally:
+        store.close()
+    print(f'{args.role}: ' + (f'{args.model}' + (f' variant={args.variant}' if args.variant else '') if args.verb=='set' else '(runtime default)'))
+    print('Changes take effect after: systemctl --user restart autocontroller-runtime.service')
+
+
 def status_action():
     """Read-only summary, then the existing systemctl status output.
 
@@ -510,7 +626,11 @@ def doctor_action():
     for line in warnings: print(f'warning: {line}')
     for line in failures: print(f'FAILED: {line}')
     run(sys.executable,str(ROOT/'managed_runtime.py'),'runtime','verify')
-    runtime_preflight(opencode_binary()); run(sys.executable,str(ROOT/'autonomy-controller.py'),'--check')
+    binary=opencode_binary()
+    for project in ((c.json_read(CONFIG) or {}).get('projects') or []):
+        if project.get('enabled',True) and project.get('directory'):
+            runtime_preflight(binary,Path(project['directory']).expanduser())
+    run(sys.executable,str(ROOT/'autonomy-controller.py'),'--check')
     if failures: raise lifecycle.LifecycleError(f'doctor found {len(failures)} failure(s)')
 
 
@@ -526,6 +646,8 @@ def _positive_seconds(text: str) -> float:
 
 
 def main():
+    if len(sys.argv)>1 and sys.argv[1]=='roles':
+        os.umask(0o077); roles_action(sys.argv[2:]); return
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action',nargs='?',default='add',choices=['add','status','logs','doctor','memory','start','stop','update','rollback','uninstall','remove'])
     parser.add_argument('url',nargs='?')
@@ -561,7 +683,12 @@ def main():
         raise ValueError('memory subcommand must be "inspect"')
     if args.action=='status': status_action();return
     if args.action=='logs': run('journalctl','--user','-u','autocontroller.service','-n','50','-f');return
-    if args.action in ('start','stop'): run('systemctl','--user',args.action,'autocontroller.service');return
+    if args.action=='start':
+        run('systemctl','--user','start','autocontroller-runtime.service')
+        run('systemctl','--user','start','autocontroller.service'); return
+    if args.action=='stop':
+        run('systemctl','--user','stop','autocontroller.service')
+        run('systemctl','--user','stop','autocontroller-runtime.service'); return
     if args.action=='memory': run(sys.executable,str(ROOT/'memory.py'),'--health');return
     if args.action=='doctor': doctor_action();return
     with (ROOT/'onboarding.lock').open('a') as lock:

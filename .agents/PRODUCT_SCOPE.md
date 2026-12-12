@@ -14,7 +14,7 @@ Status: stable releases are published on GitHub (see the Releases page). Develop
   `status`, `logs`, `doctor`, `memory`, `start`, `stop`, `add`.
 - **Controller** (`autonomy-controller.py`): one worker per repository, one
   active task per repository; checkpoint recovery; mandatory bootstrap gate;
-  verified Renovate PRs first; OMO-driven backlog selection from Project
+  verified Renovate PRs first; orchestrator-driven backlog selection from Project
   members only; persistent retry/quota backoff; agent obstacles retried as ordinary recovery (never terminal); exact-SHA PR and merged-commit
   CI verification; repair PRs; Project status sync.
 - **Safe wrapper** (`opencode-project-safe.py`): runs one OpenCode session per
@@ -28,11 +28,10 @@ Status: stable releases are published on GitHub (see the Releases page). Develop
   repaired once from the pinned package with SHA256 checked; scoped, bounded
   learning adapter for agents.
 - **Managed runtime** (`managed_runtime.py`, `managed-runtime-shell`,
-  `autocontroller-runtime.service` (linked, not enabled), `runtime.lock.json`,
+  `autocontroller-runtime.service` (enabled and started by install and add), `runtime.lock.json`,
   real OpenCode E2E suite in `tests/test_real_runtime_e2e.py`): ships a pinned,
   unmodified OpenCode and Engram in the release, isolated from the operator's
-  OpenCode. Status: not used for agent sessions until #118; agent sessions still
-  use the operator's OpenCode V2 + OMO Slim service. See `docs/RUNTIME.md`.
+  OpenCode. All agent sessions use it (#118). See `docs/RUNTIME.md`.
 - **Bootstrap policy** (`bootstrap_policy.py`, `standards/GOLDEN_STANDARD.md`):
   versioned repository contract verified at the exact merged commit.
 - **Release artifacts** (`release_artifacts.py`, `.github/workflows/release.yml`;

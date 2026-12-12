@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 umask 077
-# Run as the same ordinary user who owns the configured OpenCode/OMO runtime.
+# Run as the ordinary user who owns the AutoController install and its managed OpenCode/Engram runtime.
 # --install-only updates program files without changing projects or starting work.
 if [[ $EUID == 0 ]]; then echo 'Run as your normal OpenCode user, not root.' >&2; exit 2; fi
 if [[ $# -gt 1 || ( $# == 1 && $1 != --install-only ) ]]; then echo 'Usage: bash install.sh [--install-only]' >&2; exit 2; fi
@@ -12,8 +12,7 @@ case "${ID:-}:${VERSION_ID:-}" in
  *) echo "Unsupported OS: ${ID:-unknown} ${VERSION_ID:-unknown}. Use Debian 12/13 or Ubuntu 24.04/26.04." >&2; exit 2;;
 esac
 [[ $(ps -p 1 -o comm=) == systemd ]] || { echo 'A systemd VM is required.' >&2; exit 2; }
-export PATH="$HOME/.local/bin:$HOME/.opencode/bin:$PATH"
-command -v opencode >/dev/null || { echo 'Install/configure OpenCode V2 and OMO Slim first.' >&2; exit 2; }
+export PATH="$HOME/.local/bin:$PATH"
 TARGET="$HOME/scripts/autocontroller"
 SOURCE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 UNIT_DIR="$HOME/.config/systemd/user"
@@ -54,7 +53,7 @@ elif python3 -c 'import json,os,sys; lock=json.load(open(sys.argv[1], encoding="
 else
  python3 "$SOURCE/managed_runtime.py" runtime install --target "$TARGET"
 fi
-for file in autonomy-controller.py opencode-project-safe.py opencode_probe.py ai_quota.py release_policy.py release_artifacts.py memory.py bootstrap_policy.py github_api.py onboarding.py lifecycle.py storage.py install.sh managed_runtime.py managed-runtime-shell; do
+for file in autonomy-controller.py opencode-project-safe.py opencode_probe.py ai_quota.py release_policy.py release_artifacts.py memory.py bootstrap_policy.py github_api.py onboarding.py lifecycle.py storage.py install.sh managed_runtime.py managed-runtime-shell native_agents.py task_tools.py; do
  [[ "$SOURCE/$file" == "$TARGET/$file" ]] || install -m 700 "$SOURCE/$file" "$TARGET/$file"
 done
 for file in README.md config.example.json autocontroller.service autocontroller-runtime.service runtime.lock.json LICENSE THIRD_PARTY.md; do
@@ -79,7 +78,6 @@ else
  echo 'Existing controller configuration and state preserved.'
 fi
 ln -sfn "$TARGET/autocontroller.service" "$UNIT_DIR/autocontroller.service"
-# Linked only: production activation of the managed runtime is deferred to issue #118 (native agents).
 ln -sfn "$TARGET/autocontroller-runtime.service" "$UNIT_DIR/autocontroller-runtime.service"
 ln -sfn "$TARGET/onboarding.py" "$HOME/.local/bin/autocontroller"
 systemctl --user daemon-reload
@@ -91,6 +89,7 @@ fi
 # not automatically re-onboarded; choose add explicitly to enroll another repo.
 if python3 -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1]))["projects"] else 1)' "$TARGET/config.json"; then
  echo 'Existing configuration found; use autocontroller add to enroll another repo.'
+ systemctl --user enable --now autocontroller-runtime.service
  systemctl --user enable --now autocontroller.service
 else
  exec python3 "$TARGET/onboarding.py" add

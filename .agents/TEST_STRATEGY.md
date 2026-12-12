@@ -84,7 +84,7 @@ Git config, removes GitHub/provider tokens, and puts failing shims for `gh`,
 - Installer and systemd lifecycle on fresh VMs, reboot survival, lingering.
 - Live GitHub: device authorization, Project provisioning, branch protection,
   merge methods, real CI interaction, Renovate App behaviour.
-- Live OpenCode/OMO sessions with real models and provider quotas. The pinned OpenCode server itself (sessions, tools, events, interrupts, typed provider errors) is covered offline by `tests/test_real_runtime_e2e.py` (see `docs/RUNTIME.md`); OMO or native agents on it, real subagent timing, the wrapper's `--interrupt-owned` path against it and the real `/proc` cmdline of a launched guard are not.
+- Live OpenCode sessions with real models and provider quotas. The pinned OpenCode server itself (sessions, tools, events, interrupts, typed provider errors) is covered offline by `tests/test_real_runtime_e2e.py` (see `docs/RUNTIME.md`); real provider behaviour, real subagent timing under load and the real `/proc` cmdline of a launched guard are not.
 - Live agent follow-up admission (orchestrator `item-add` / `item-edit` / verification of Issues it creates): only the work-prompt contract and a simulated admission in the E2E double are tested.
 - Release workflow publication: has run on GitHub (first with v1.0.0, see `docs/VALIDATION.md`); changes to the publish path are simulated offline until a release runs them.
 - Managed `update` and `rollback` between two real published releases: not yet exercised; otherwise simulated (fake GitHub API and `gh`, local archives).

@@ -463,13 +463,20 @@ def service_active() -> bool:
 
 
 def stop_service():
-    """Idempotent: `systemctl stop` on an inactive unit succeeds, so it is always run before a swap."""
+    """Idempotent: `systemctl stop` on an inactive unit succeeds, so it is always run before a swap.
+
+    The controller stops first, then the managed runtime it depends on (issue #118). Both are stopped on every
+    transition, because the program files they run are swapped together.
+    """
     if systemctl('stop') != 0:
         raise LifecycleError('systemctl stop failed; the service state is unknown, nothing replaced')
+    if systemctl('stop', unit=RUNTIME_UNIT) != 0:
+        raise LifecycleError('systemctl stop of the runtime service failed; the service state is unknown, nothing replaced')
 
 
 def start_service() -> bool:
-    return systemctl('start') == 0
+    """Start the managed runtime first, then the controller. False when either start fails."""
+    return systemctl('start', unit=RUNTIME_UNIT) == 0 and systemctl('start') == 0
 
 
 # ---- release download, verification and staging ---------------------------------

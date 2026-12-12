@@ -22,9 +22,9 @@ INTEGRATION = {
         'mise from its vendor APT repository (mise.jdx.dev) enabled via extrepo',
         'systemd user manager with lingering, logout and reboot',
         'Engram from the pinned runtime bundle (runtime.lock.json, SHA256 verified; installed by managed_runtime)',
+        'OpenCode from the pinned runtime bundle, run by autocontroller-runtime.service; no provider, no model session',
     ],
     'stand_in': [
-        'OpenCode V2 API: deterministic fake, no model calls',
         'GitHub CLI for controller runtime: deterministic fake, no GitHub API calls',
         'GitHub authentication and onboarding against live GitHub: not exercised',
     ],

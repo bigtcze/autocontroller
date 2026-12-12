@@ -7,9 +7,15 @@ appended to $FAKE_OPENCODE_LOG so tests can prove no AI session was started.
 """
 import json
 import os
+from pathlib import Path
 import sys
 
-ROLES = ('orchestrator', 'fixer', 'oracle')
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # the checkout's native_agents definitions
+import native_agents  # noqa: E402
+
+ROLES = native_agents.ROLES
+# The pinned runtime version (runtime.lock.json), so the read-only preflight accepts this stand-in.
+VERSION = '2.5.1'
 
 
 def main(argv):
@@ -18,12 +24,20 @@ def main(argv):
         with open(log, 'a', encoding='utf-8') as stream:
             stream.write(json.dumps(argv) + '\n')
     if argv[:3] == ['api', 'GET', '/api/info']:
-        print(json.dumps({'data': {'version': '2.1.0'}}))
+        print(json.dumps({'data': {'version': VERSION}}))
         return 0
-    if len(argv) == 3 and argv[:2] == ['api', 'GET'] and argv[2].startswith('/api/agent/') \
-            and argv[2].rsplit('/', 1)[1] in ROLES:
-        print(json.dumps({'data': {'id': argv[2].rsplit('/', 1)[1]}}))
-        return 0
+    if len(argv) == 3 and argv[:2] == ['api', 'GET']:
+        # The location query (`?location[directory]=...`) selects the project; the stand-in serves the same
+        # role for every location: the verifier's warm-up list read, then one definition per native role.
+        path = argv[2].split('?', 1)[0]
+        if path == '/api/agent':
+            print(json.dumps({'data': []}))
+            return 0
+        if path.startswith('/api/agent/') and path.rsplit('/', 1)[1] in ROLES:
+            role = path.rsplit('/', 1)[1]
+            want = native_agents.derived_agents({})[role]  # the same definitions the controller verifies against
+            print(json.dumps({'data': {'mode': want['mode'], 'system': want['prompt'], 'model': {}}}))
+            return 0
     if argv[:1] == ['run']:
         sys.stderr.write('fake opencode: model sessions are refused in onboarding tests\n')
         return 3

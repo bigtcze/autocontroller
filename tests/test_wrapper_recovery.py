@@ -26,9 +26,15 @@ import json,sys
 args=sys.argv[1:]
 if args[:1]==['api']:
     path=args[2]
-    data={'/api/info':{'version':'2.0.0'},'/api/session/active':{},'/api/session':[]}.get(path)
+    data={'/api/info':{'version':'2.5.1'},'/api/session/active':{},'/api/session':[]}.get(path)
     if path.startswith('/api/session?'):
         data=[]
+    # The native-agent gate reads the five roles before any guarded run: answer the derived definitions.
+    role=path.split('?')[0].rsplit('/',1)[-1]
+    if path.startswith('/api/agent/') and role in ('orchestrator','fixer','oracle','designer','explorer'):
+        import native_agents
+        want=native_agents.derived_agents({})[role]
+        data={'mode':want['mode'],'system':want['prompt'],'model':{}}
     if data is None:
         print('not found',file=sys.stderr);sys.exit(1)
     print(json.dumps({'data':data}));sys.exit(0)
@@ -37,7 +43,7 @@ if args[:1]==['run']:
 print('unknown',file=sys.stderr);sys.exit(1)
 ''')
         self.fake.chmod(0o700)
-        self.env={**os.environ,'AUTONOMY_PROJECT_ROOT':str(self.repo),'AUTONOMY_PROJECT_NAME':'test','AUTONOMY_CONTROLLER_DB':str(self.state/storage.DB_NAME),'AUTONOMY_OPENCODE':str(self.fake)}
+        self.env={**os.environ,'AUTONOMY_PROJECT_ROOT':str(self.repo),'AUTONOMY_PROJECT_NAME':'test','AUTONOMY_CONTROLLER_DB':str(self.state/storage.DB_NAME),'AUTONOMY_OPENCODE':str(self.fake),'PYTHONPATH':str(WRAPPER.parent)}
 
     def cli(self,*args):
         return subprocess.run([sys.executable,str(WRAPPER),*args],env=self.env,cwd=self.repo,text=True,capture_output=True,timeout=30)
@@ -58,7 +64,7 @@ import json,sys
 args=sys.argv[1:]
 if args[:1]==['api']:
     path=args[2]
-    if path=='/api/info': data={'version':'2.4.4'}
+    if path=='/api/info': data={'version':'2.5.1'}
     elif path=='/api/session': data=[{'id':'ses_root','title':sys.argv[-1] if False else 'quota test [guard:1-1]'}]
     elif path=='/api/session/active': data={}
     elif path.startswith('/api/session/ses_root/message?'): data={'data':[{'id':'msg_idle','type':'idle','outcome':'failed','time':{'created':20000},'error':{'type':'provider.rate-limit','message':'limited'}},{'id':'msg_assistant','type':'assistant','model':{'providerID':'acme','id':'model-x'},'error':{'type':'provider.rate-limit','message':'limited'}},{'id':'msg_user','type':'user'}]}
@@ -256,6 +262,6 @@ class SelectionPhaseRecoveryPromptTests(unittest.TestCase):
             spec.loader.exec_module(mod)
             text=mod.recovery_prompt('PROJECT_RECOVERY_COMPLETE_TEST')
         self.assertIn("For phase 'selection'",text)
-        self.assertIn('READ-ONLY OMO backlog triage',text)
+        self.assertIn('READ-ONLY backlog triage',text)
         self.assertIn('Never start coding during selection',text)
         self.assertIn('PROJECT_RECOVERY_COMPLETE_TEST',text)

@@ -20,7 +20,7 @@ The CLI link is `~/.local/bin/autocontroller`. If `~/.local/bin` is not on your 
 
 - **`Run as your normal OpenCode user, not root.`**: run `install.sh` as your normal, sudo-capable user.
 - **`Stop the existing AutoController before upgrading`**: the service is active. Stop it with `autocontroller stop`, then run `bash install.sh --install-only` (source installs) or the installer again.
-- **`Install/configure OpenCode V2 and OMO Slim first.`**: install OpenCode V2 and make sure its `opencode` binary is on `PATH`. See [INSTALLATION.md](INSTALLATION.md).
+- **`Managed OpenCode launcher is missing or not executable`**: the install is incomplete. Rerun `bash install.sh` from the release or source package. See [INSTALLATION.md](INSTALLATION.md).
 
 ## Onboarding stops
 
@@ -28,9 +28,9 @@ These messages come from onboarding. Each one fails closed, so fix the cause and
 
 | Message (abridged) | Cause and fix |
 | --- | --- |
-| `A running OpenCode V2 service is required by the current safe wrapper.` | `opencode api GET /api/info` answered with a version that is not 2.x. Start or upgrade OpenCode V2, then rerun onboarding. See [INSTALLATION.md](INSTALLATION.md#onboarding). |
-| `Command rc=…: opencode api GET /api/info` | The OpenCode CLI call itself failed. Check that OpenCode V2 is running and reachable, then rerun onboarding. The exact CLI behaviour is not verified here. |
-| `OMO Slim role <role> is unavailable in the OpenCode V2 service.` | The `orchestrator`, `fixer` or `oracle` agent is not registered in OpenCode V2. Install or fix Oh My OpenCode Slim, then rerun onboarding. Onboarding makes no model request, so a successful check does not prove the provider works. |
+| `The managed OpenCode runtime is not running or not reachable.` | The `autocontroller-runtime.service` unit is not running. Start it with `systemctl --user start autocontroller-runtime.service`, then rerun onboarding. The message names the same unit and the runtime config path, `state/runtime/config/opencode.json`. |
+| `The managed OpenCode runtime must report the pinned version …` | The running server is not the pinned OpenCode from `runtime.lock.json`. Restart the runtime unit; if it persists, rerun `install.sh`. |
+| `Native OpenCode agents do not match the controller roles: …` | The live native agents differ from the controller's role settings. Check `autocontroller roles list`, then restart `autocontroller-runtime.service`. Onboarding makes no model request, so a passing check does not prove the provider works. |
 | `Unset temporary GH_TOKEN/GITHUB_TOKEN` | Unset `GH_TOKEN` and `GITHUB_TOKEN`. The background service needs the persistent `gh` login. |
 | `Checkout origin does not match repository` | The existing checkout's `origin` is a different repository. Use the right URL or fix the checkout. |
 | `Existing checkout has local work; refusing to overwrite it` | Commit, stash or clean up local changes in the checkout. Onboarding does not discard work. |
@@ -143,6 +143,10 @@ Accepted limitation: when the OpenCode Console integration is connected, its wor
 ## Installed on an unsupported system
 
 The installer checks the OS and systemd, but not the CPU architecture. AutoController is supported only on amd64 with Debian 12 or 13, or Ubuntu 24.04 or 26.04, and systemd. Other systems, including arm64, are unsupported and may not work.
+
+## Run refused: project OpenCode plugins
+
+The managed launcher refuses `run` when a directory from the working directory up to the outermost repository root has an OpenCode plugin: a `.opencode/plugin` or `plugins` entry, or a `plugin`/`plugins` key in `opencode.json(c)` or `.opencode/opencode.json(c)`. The message names each file. Remove those plugin files from the project; the managed config does not load plugins. See [RUNTIME.md](RUNTIME.md).
 
 ## Where to get more detail
 

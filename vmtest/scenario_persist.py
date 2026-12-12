@@ -1,5 +1,6 @@
 """Scenario steps d–f: stand-in project, first-Engram-install failure, logout and
-reboot persistence. Companion of vmtest/scenario.py (a–c).
+reboot persistence, with the managed runtime unit and a no-model-session check.
+Companion of vmtest/scenario.py (a–c).
 """
 from __future__ import annotations
 
@@ -7,13 +8,12 @@ import json
 import time
 
 from . import vm
-from .scenario import (BOOT_ID_CMD, GUEST_HOME, INSTALL, PROJECT_DIR, REPO_SRC, SERVICE,
+from .scenario import (BOOT_ID_CMD, GUEST_HOME, INSTALL, PROJECT_DIR, REPO_SRC, RUNTIME_SERVICE, SERVICE,
                        require, root_run, save, ssh_out, sudo_out)
 
 STATE = f'{INSTALL}/state'
 MEMORY = f'{STATE}/memory'
 GH_LOG = f'{GUEST_HOME}/.local/state/vmtest/gh-calls.log'
-OC_LOG = f'{GUEST_HOME}/.local/state/vmtest/opencode-calls.log'
 
 
 def _read_boot_id(ctx) -> str:
@@ -203,12 +203,41 @@ def step_engram_recovered_and_healthy(ctx) -> str:
     require(_gh_svc_count(ctx) > 0, 'no svc gh calls after recovery; attribution or worker validation failed')
     require('project view' in svc_lines, 'controller did not validate the project (no svc project view)')
     gh_log = sudo_out(ctx, ['sh', '-c', f'cat {GH_LOG} 2>/dev/null || true'])
-    oc_log = sudo_out(ctx, ['sh', '-c', f'cat {OC_LOG} 2>/dev/null || true'])
-    # The stand-in refuses `run`; any run request is recorded as a REFUSED line.
-    require(' run' not in oc_log, 'fake opencode was asked to run')
     save(ctx, 'gh-calls.log', gh_log)
-    save(ctx, 'opencode-calls.log', oc_log)
-    return f'Engram healthy; controller MainPID {pid} runs as tester; NoNewPrivileges=yes'
+    require(_user_active(ctx, RUNTIME_SERVICE), f'{RUNTIME_SERVICE} not active while the controller runs')
+    _no_model_session(ctx)
+    return f'Engram healthy; controller MainPID {pid} runs as tester; NoNewPrivileges=yes; {RUNTIME_SERVICE} active'
+
+
+def _no_model_session(ctx) -> None:
+    """No OpenCode model session may exist in the managed runtime, and no paid run may be logged.
+
+    Two independent checks, both fail-closed:
+    - the controller journal has no 'starting ... #' line (a paid run is logged at that point,
+      autonomy-controller.py `ProjectWorker.run_wrapper`);
+    - the managed runtime's session list (GET /api/session through the pinned launcher, the same read-only
+      call the wrapper uses) is empty. An unreadable or malformed answer counts as a failure.
+    """
+    # No `|| true`: an unreadable journal must fail the step, not look like "no paid run".
+    journal = sudo_out(ctx, ['journalctl', f'_SYSTEMD_USER_UNIT={SERVICE}', '--no-pager', '-n', '2000'])
+    require(journal.strip(), 'controller journal empty or unreadable; cannot prove no paid run')
+    require(' starting ' not in journal, 'controller started a paid run in the VM (model session path reached)')
+    raw = ssh_out(ctx, 'tester', ['sh', '-c',
+                                  f'{INSTALL}/managed_runtime.py api GET /api/session'], timeout=120)
+    try:
+        sessions = json.loads(raw)
+    except ValueError as exc:
+        raise AssertionError(f'runtime session list is not JSON: {exc}') from exc
+    data = sessions.get('data', sessions) if isinstance(sessions, dict) else sessions
+    require(isinstance(data, list), 'runtime session list has an unexpected shape')
+    require(not data, f'runtime has {len(data)} session(s); no model session may run in the VM')
+
+
+def _user_active(ctx, unit: str) -> bool:
+    """ActiveState of a user unit read as tester via systemctl --user (no login session needed)."""
+    out = ctx.ssh.run('tester', ['systemctl', '--user', 'show', unit, '-p', 'ActiveState', '--value'],
+                      timeout=60, check=False).stdout.decode().strip()
+    return out == 'active'
 
 
 def step_logout_persistence(ctx) -> str:
@@ -234,7 +263,8 @@ def step_logout_persistence(ctx) -> str:
             'linger lost after logout')
     require(_service_show(ctx, 'MainPID') == ctx.data['main_pid'], 'controller PID changed across logout')
     require(_service_show(ctx, 'ActiveState') == 'active', 'service not active after logout')
-    return f'{len(tester_sessions)} tester session(s) terminated; linger yes; same MainPID active'
+    require(_user_active(ctx, RUNTIME_SERVICE), f'{RUNTIME_SERVICE} not active after logout')
+    return f'{len(tester_sessions)} tester session(s) terminated; linger yes; same MainPID active; runtime active'
 
 
 def step_reboot_persistence(ctx) -> str:
@@ -249,16 +279,18 @@ def step_reboot_persistence(ctx) -> str:
     # Checked via vmadmin only, so no tester SSH session is opened before the proof.
     deadline = time.monotonic() + 600 * scale
     uid = ctx.data['tester_uid']
-    while True:
-        # Root has no user bus; run systemctl --user as tester with its runtime dir, via sudo.
-        # This opens no login session (sudo -u does not create a logind session).
-        state = sudo_out(ctx, ['runuser', '-u', 'tester', '--', 'env', f'XDG_RUNTIME_DIR=/run/user/{uid}',
-                               'systemctl', '--user', 'show', SERVICE,
-                               '-p', 'ActiveState', '--value']).strip()
-        if state == 'active':
-            break
-        require(time.monotonic() < deadline, f'service not active after reboot (state={state})')
-        time.sleep(15)
+    # The runtime unit is a Requires= of the controller and must be active too (both via lingering).
+    for unit in (RUNTIME_SERVICE, SERVICE):
+        while True:
+            # Root has no user bus; run systemctl --user as tester with its runtime dir, via sudo.
+            # This opens no login session (sudo -u does not create a logind session).
+            state = sudo_out(ctx, ['runuser', '-u', 'tester', '--', 'env', f'XDG_RUNTIME_DIR=/run/user/{uid}',
+                                   'systemctl', '--user', 'show', unit,
+                                   '-p', 'ActiveState', '--value']).strip()
+            if state == 'active':
+                break
+            require(time.monotonic() < deadline, f'{unit} not active after reboot (state={state})')
+            time.sleep(15)
     tester_logins = tester_login_sessions(ctx)
     require(not tester_logins, f'tester login session present at reboot check: {tester_logins}')
-    return 'boot_id changed; service active via lingering with no tester login'
+    return 'boot_id changed; runtime and controller active via lingering with no tester login'

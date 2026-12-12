@@ -11,13 +11,13 @@ This page covers installing AutoController on a dedicated Linux host and complet
 ## Prerequisites
 
 - **A dedicated account or VM.** Use a normal, non-root, sudo-capable user. The installer refuses to run as root. `install.sh` uses temporary sudo for package installation and user lingering. Onboarding does not. The controller itself does not need passwordless sudo. See [SECURITY.md](SECURITY.md).
-- **A running OpenCode V2 service, with OpenCode on `PATH`.** The installer requires an `opencode` binary. Onboarding calls `opencode api GET /api/info` and needs a 2.x version, then `/api/agent/{orchestrator,fixer,oracle}`. It makes no model request. Oh My OpenCode Slim must provide those three agents. The binary location recorded in config defaults to `~/.opencode/bin/opencode`. The systemd unit starts after `opencode-v2.service`, which only orders startup and does not make the controller start or require it.
-- **A persistent provider configuration** for OpenCode. The controller does not configure providers.
+- **No OpenCode installation of your own is needed.** AutoController installs its pinned OpenCode and Engram runtime under its install directory and runs them isolated from any personal OpenCode, so `install.sh` does not look for `opencode` on `PATH`.
+- **Provider configuration for the managed runtime.** Providers and the default model go in `~/scripts/autocontroller/state/runtime/config/opencode.json`. The controller does not configure providers. Set each native role's model with `autocontroller roles set`, then restart `autocontroller-runtime.service`. See [RUNTIME.md](RUNTIME.md).
 - **A GitHub account** that can authorize GitHub CLI, create a GitHub Project, and push to and merge in the target repository. Onboarding assumes repository-owner Project creation rights.
 - **A repository you control** whose default branch can enforce the `required` status check. Repositories that cannot use branch protection or rulesets cannot be onboarded until their plan allows requiring the check. Some private repositories on plans without these features are in this position.
 - **Network access** to GitHub.
 
-The controller does not modify or upgrade your OpenCode or Oh My OpenCode Slim installation. It installs its own pinned OpenCode package for the managed runtime, isolated from yours; agent sessions do not use it yet (see [RUNTIME.md](RUNTIME.md)).
+The controller does not modify or upgrade any OpenCode installation of your own. It installs its own pinned OpenCode package for the managed runtime, isolated from yours, and all agent sessions use it (see [RUNTIME.md](RUNTIME.md)).
 
 ## Install from a published release (recommended)
 
@@ -54,18 +54,17 @@ What `install.sh` does:
 - refuses to run while `autocontroller.service` is active, and tells you to stop it first;
 - checks the OS and systemd;
 - installs missing system packages (`ca-certificates curl git python3 tar gzip extrepo`), GitHub CLI from its official repository, and mise through `extrepo`;
-- requires `opencode` on `PATH`;
 - runs `loginctl enable-linger` for your user;
 - installs the program files to `~/scripts/autocontroller`, links the user unit into `~/.config/systemd/user`, and links the CLI at `~/.local/bin/autocontroller`;
 - starts guided onboarding.
 
-The installer also installs the pinned OpenCode and Engram runtime packages under `~/scripts/autocontroller/runtime/`, checksum-verified against `runtime.lock.json`. It links `autocontroller-runtime.service` but does not enable or start it. Engram is staged from that package on the first service start. See [RUNTIME.md](RUNTIME.md).
+The installer also installs the pinned OpenCode and Engram runtime packages under `~/scripts/autocontroller/runtime/`, checksum-verified against `runtime.lock.json`. It enables and starts `autocontroller-runtime.service`, then enables `autocontroller.service`, which requires the runtime unit. Engram is staged from that package on the first service start. See [RUNTIME.md](RUNTIME.md).
 
 ## Onboarding
 
 Onboarding is interactive. It proceeds in these steps:
 
-0. **OpenCode runtime check.** Before anything else, it confirms the OpenCode V2 service and the three OMO Slim roles (see Prerequisites). If `opencode api GET /api/info` answers with a version that does not start with `2.`, onboarding stops with `A running OpenCode V2 service is required by the current safe wrapper.` If that command itself fails, onboarding stops with the command's error (`Command rc=…`). If a role's `/api/agent/<role>` lookup fails, it stops with `OMO Slim role <role> is unavailable in the OpenCode V2 service.` Fix the OpenCode V2 service or the OMO Slim role, then rerun onboarding.
+0. **Managed runtime check.** Before the project is enabled, it reads the managed runtime through the launcher: the pinned OpenCode version must be running, and the five native roles must match the controller's role settings at the new repository's checkout. It makes no model request. If no runtime answers, onboarding starts `autocontroller-runtime.service` and waits up to 30 s; if it still does not answer, it stops and names that unit, so check it and rerun onboarding. If the version or a role does not match, it stops with the mismatch. Fix the cause (see [TROUBLESHOOTING.md](TROUBLESHOOTING.md)), then rerun onboarding.
 1. **GitHub authorization.** It uses the official GitHub CLI device flow. Follow the browser instruction it prints. It requests the `project` and `workflow` scopes at login, and adds `repo` if the account lacks it. A temporary `GH_TOKEN` or `GITHUB_TOKEN` is refused, because the background service needs the persistent `gh` login.
 2. **Repository URL.** Enter the URL of a repository you control. An existing checkout must have the same `origin`, and must have no local changes.
 3. **Confirmation.** Confirm that autonomous changes are allowed. You authorize the controller to create and merge reviewed pull requests under your account's permissions, including for existing open Issues. It cannot bypass required checks or rules using administrative merge flags. Existing branch protection is not removed. An empty repository gets a minimal initial commit to establish a base branch.
@@ -73,7 +72,7 @@ Onboarding is interactive. It proceeds in these steps:
 5. **Consent path, if needed.** If neither enforces the check, onboarding stops unless a repository admin is at the terminal. The admin can then consent, separately from the first confirmation, to adding one new repository ruleset named `AutoController required check`. The ruleset requires the `required` check from GitHub Actions on the default branch and has no bypass actors. Existing protection and rulesets are never edited or removed. After the add, onboarding re-reads GitHub and proceeds only if the branch now enforces the check.
 6. **Project and bootstrap.** Onboarding provisions a dedicated GitHub Project and imports existing open Issues authored by the repository owner, members or collaborators. It excludes pull requests and Renovate issues. It then creates the mandatory repository bootstrap Issue.
 7. **Release blocker label.** Onboarding creates the `release-blocker` label if it is absent. An existing label is never changed. A differently cased label stops onboarding until it is renamed.
-8. **Config and service.** Onboarding writes the local config and enables the background service. The bootstrap agent adapts the versioned [Golden Standard](../standards/GOLDEN_STANDARD.md) to the repository's actual requirements.
+8. **Config and service.** Onboarding writes the local config, enables and starts the managed runtime unit, then enables the controller service. The bootstrap agent adapts the versioned [Golden Standard](../standards/GOLDEN_STANDARD.md) to the repository's actual requirements.
 
 The installer does not run a paid smoke prompt. Model, provider and real delegation are verified by the first actual work.
 
@@ -116,5 +115,5 @@ Run `autocontroller add`, or `autocontroller add URL`, from a normal terminal. E
 - Runtime data (`config.json`, `state/`, logs): inside the installed directory. These are private and must never be committed to the source repository.
 - Managed checkouts: `~/repositories`.
 - Pinned runtime packages: `~/scripts/autocontroller/runtime/`; managed runtime state: `~/scripts/autocontroller/state/runtime/` (see [RUNTIME.md](RUNTIME.md)).
-- Unit links: `~/.config/systemd/user/autocontroller.service` and `autocontroller-runtime.service` (linked, not enabled).
+- Unit links: `~/.config/systemd/user/autocontroller.service` and `autocontroller-runtime.service`. Both are enabled by the installer; the controller unit requires the runtime unit.
 - CLI link: `~/.local/bin/autocontroller`. If `~/.local/bin` is not on your interactive `PATH`, use the full path.

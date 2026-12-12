@@ -7,7 +7,7 @@ import json
 import time
 
 from .runner import ScenarioAbort
-from .scenario import (GUEST_HOME, INSTALL, REPO_SRC, SERVICE, require, save, ssh_out,
+from .scenario import (GUEST_HOME, INSTALL, REPO_SRC, RUNTIME_SERVICE, SERVICE, require, save, ssh_out,
                        sudo_out)
 from .scenario_persist import (MEMORY, _bundle_block, _bundle_restore, _service_show)
 
@@ -195,7 +195,8 @@ def step_collect_logs(ctx) -> str:
                                           f'do echo "== $f"; if [ -e {MEMORY}/$f ]; then cat {MEMORY}/$f; '
                                           f'else echo "(absent)"; fi; done; true'], True),
         ('gh-calls.log', ['cat', f'{GUEST_HOME}/.local/state/vmtest/gh-calls.log'], False),
-        ('opencode-calls.log', ['cat', f'{GUEST_HOME}/.local/state/vmtest/opencode-calls.log'], False),
+        ('journal-runtime-unit.txt', ['journalctl', f'_SYSTEMD_USER_UNIT={RUNTIME_SERVICE}', '--no-pager', '-n', '2000'], True),
+        ('systemctl-runtime-status.txt', _user_bus(ctx, 'status', RUNTIME_SERVICE, '--no-pager'), False),
         ('cloud-init.log', ['sh', '-c', 'cat /var/log/cloud-init.log /var/log/cloud-init-output.log'], True),
         ('boot.txt', ['sh', '-c', 'cat /proc/sys/kernel/random/boot_id; uptime; systemctl --failed --no-pager'], False),
     ]
