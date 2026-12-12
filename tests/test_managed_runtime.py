@@ -479,10 +479,13 @@ class ClientInjectionTests(unittest.TestCase):
         self.opencode = str(mr.binary('opencode', self.root))
         mr.state_dir(self.root)
 
-    def _server(self, pid=None):
-        (self.state / 'server.json').write_text(json.dumps({
-            'url': self.URL, 'pid': os.getpid() if pid is None else pid, 'version': '2.5.1',
-            'binary_sha256': _lock(self.root)['components']['opencode']['binary_sha256']}), encoding='utf-8')
+    def _server(self, pid=None, started=None, omit_started=False):
+        pid = os.getpid() if pid is None else pid
+        doc = {'url': self.URL, 'pid': pid, 'version': '2.5.1',
+               'binary_sha256': _lock(self.root)['components']['opencode']['binary_sha256']}
+        if not omit_started:
+            doc['started'] = mr._start_ticks(pid) if started is None else started
+        (self.state / 'server.json').write_text(json.dumps(doc), encoding='utf-8')
 
     def _run(self, argv):
         """Run main with execve mocked: (exit code, execve call) where a successful exec gives (None, call)."""
@@ -514,7 +517,19 @@ class ClientInjectionTests(unittest.TestCase):
         self.assertIsNone(call)
 
     def test_stale_server_record_exits_69_without_exec(self):
-        self._server(pid=2 ** 22 + 12345)
+        self._server(pid=2 ** 22 + 12345, started=1)
+        code, call = self._run(['run', 'prompt'])
+        self.assertEqual(code, mr.EXIT_UNAVAILABLE)
+        self.assertIsNone(call)
+
+    def test_reused_pid_with_another_start_time_exits_69_without_exec(self):
+        self._server(started=mr._start_ticks(os.getpid()) + 1)
+        code, call = self._run(['run', 'prompt'])
+        self.assertEqual(code, mr.EXIT_UNAVAILABLE)
+        self.assertIsNone(call)
+
+    def test_server_record_without_start_time_exits_69_without_exec(self):
+        self._server(omit_started=True)
         code, call = self._run(['run', 'prompt'])
         self.assertEqual(code, mr.EXIT_UNAVAILABLE)
         self.assertIsNone(call)

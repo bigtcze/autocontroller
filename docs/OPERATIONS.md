@@ -101,6 +101,7 @@ The same checks run again after the service drains. A cycle or unpushed commit t
 
 - stops the service (after draining);
 - disables the unit;
+- stops and disables the managed runtime service (`autocontroller-runtime.service`), when its link points into the install;
 - removes the unit and CLI links and the program files.
 
 It keeps `config.json`, `state/` and the checkouts under `~/repositories`.

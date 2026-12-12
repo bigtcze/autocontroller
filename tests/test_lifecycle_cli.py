@@ -21,6 +21,7 @@ ROOT = TESTS.parent
 sys.path.insert(0, str(TESTS))
 sys.path.insert(0, str(ROOT))
 import lifecycle as lc  # noqa: E402
+import managed_runtime  # noqa: E402
 import release_artifacts as ra  # noqa: E402
 import release_fixture as rf  # noqa: E402
 from onboarding_harness import World  # noqa: E402
@@ -253,6 +254,16 @@ class LifecycleCliTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 1)
         self.assertIn('FAILED: modified or missing: README.md', proc.stdout)
         self.assertEqual(self.world.gh_calls(), [])
+
+    def test_doctor_verifies_the_managed_runtime_packages(self):
+        # Doctor's own checks fail in this world (no enabled project), so only the runtime verify evidence is asserted.
+        proc = self.run_cli('doctor')
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn('managed runtime:', proc.stderr)
+        self.assertIn('is not installed', proc.stderr)
+        managed_runtime.install(self.world.install, self.world.asset_dir / 'v1.0.0')
+        proc = self.run_cli('doctor')
+        self.assertIn('verified: opencode, engram', proc.stdout)
 
 
 if __name__ == '__main__':

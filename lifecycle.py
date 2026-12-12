@@ -400,10 +400,10 @@ def drain(state_dir: Path, *, timeout: float = DEFAULT_DRAIN_TIMEOUT, **kwargs):
         (state_dir / DRAIN_READY).unlink(missing_ok=True)
 
 
-def systemctl(*verb: str, timeout: int = 120) -> int:
-    """Run `systemctl --user <verb> autocontroller.service`; returns the exit code."""
+def systemctl(*verb: str, timeout: int = 120, unit: str = UNIT) -> int:
+    """Run `systemctl --user <verb> <unit>` (the controller unit by default); returns the exit code."""
     try:
-        return subprocess.run(['systemctl', '--user', *verb, UNIT], capture_output=True,
+        return subprocess.run(['systemctl', '--user', *verb, unit], capture_output=True,
                               timeout=timeout, check=False).returncode
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise LifecycleError(f'systemctl {" ".join(verb)} failed: {exc}') from exc
@@ -641,7 +641,7 @@ def install_runtime_packages(target: Path, stage: dict, repo: str, gh, download=
 
     The staged tree's managed_runtime.py does the installing: its lock and licenses come from the staged tree and its
     packages go under target. Every archive is fetched and checked first. Any failure raises here, before any stop or
-    program swap. Older package directories are kept, so a rollback still has its own (garbage collection: follow-up).
+    program swap. Older package directories stay until prune_runtime_packages runs after a committed transition.
     """
     src, dist = stage['src'], stage['dist']
     if not _present(src / RUNTIME_LOCK):
@@ -660,6 +660,44 @@ def install_runtime_packages(target: Path, stage: dict, repo: str, gh, download=
         lines = (proc.stderr or proc.stdout).strip().splitlines()
         reason = lines[-1] if lines else f'exit {proc.returncode}'
         raise LifecycleError(f'runtime install failed: {reason}; nothing changed')
+
+
+def _package_names(lock) -> set[str]:
+    """The runtime/ directory names a lock's components resolve to (managed_runtime.package_dir's naming)."""
+    components = lock.get('components') if isinstance(lock, dict) else None
+    if not isinstance(components, dict) or not components:
+        raise ValueError(f'{RUNTIME_LOCK} has no components')
+    names = set()
+    for name, comp in components.items():
+        version, digest = (comp.get('version'), comp.get('binary_sha256')) if isinstance(comp, dict) else (None, None)
+        if not (isinstance(version, str) and version and isinstance(digest, str) and SHA256_HEX.fullmatch(digest)):
+            raise ValueError(f'{RUNTIME_LOCK} has an invalid {name} entry')
+        names.add(f'{name}-{version}-{digest[:12]}')
+    return names
+
+
+def prune_runtime_packages(target: Path):
+    """Remove runtime/ package directories that neither the active nor the rollback snapshot still uses.
+
+    Keeps what the install's runtime.lock.json names and, when the rollback snapshot carries a lock, what that names
+    (a snapshot without one needs no packages). Fails closed: a missing, unreadable or invalid lock where one is
+    required removes nothing. Only real directories named opencode-* or engram-* are candidates; anything else under
+    runtime/ is left alone. Called after a committed transition, so any failure here is skipped, never raised.
+    """
+    try:
+        keep = _package_names(_read_json(target / RUNTIME_LOCK))
+        previous = target / 'rollback' / 'previous' / RUNTIME_LOCK
+        if _present(previous):
+            keep |= _package_names(_read_json(previous))
+        runtime = target / 'runtime'
+        if not runtime.is_dir() or runtime.is_symlink():
+            return
+        for entry in runtime.iterdir():
+            if entry.name.startswith(('opencode-', 'engram-')) and entry.name not in keep \
+                    and entry.is_dir() and not entry.is_symlink():
+                shutil.rmtree(entry)
+    except (OSError, ValueError):
+        return
 
 
 def fresh_staging(target: Path) -> Path:
@@ -1121,6 +1159,7 @@ def _transition(target: Path, action: str, source_tree: Path, source_program: di
         commit_swap(target)
         append_history(target, {'action': action, 'from': from_tag, 'to': to_tag, 'result': 'ok'})
         _remove(record)
+        prune_runtime_packages(target)
         return
     reason = '; '.join(reasons) or 'health check failed'
     _stop_unhealthy(target)
@@ -1370,6 +1409,8 @@ def uninstall(target: Path, *, unit_dir: Path, bin_dir: Path, environ, yes: bool
         _stop_after_drain(target, drain_timeout, sleep, clock)
         if systemctl('disable') != 0:
             raise LifecycleError('systemctl disable failed; program files left in place')
+        if _owned_link(unit_dir / RUNTIME_UNIT, target) and systemctl('disable', '--now', unit=RUNTIME_UNIT) != 0:
+            raise LifecycleError('systemctl disable --now of the runtime service failed; program files left in place')
         for link in (unit_dir / UNIT, unit_dir / RUNTIME_UNIT, bin_dir / 'autocontroller'):
             if _owned_link(link, target):
                 link.unlink()

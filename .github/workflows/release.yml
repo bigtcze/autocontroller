@@ -209,6 +209,6 @@ jobs:
             git for-each-ref "refs/tags/$TAG" --format='%(contents)' > "$RUNNER_TEMP/notes.md"
           fi
           # release_artifacts.py publish refuses placeholder or empty notes before any GitHub call, refuses an
-          # existing published release, deletes stale drafts, creates the draft and verifies its two asset digests.
+          # existing published release, deletes stale drafts, creates the draft and verifies every asset digest.
           python3 release_artifacts.py publish --repo "$GH_REPO" --tag "$TAG" --dist "$dist" \
             --notes-file "$RUNNER_TEMP/notes.md"

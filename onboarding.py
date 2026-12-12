@@ -509,6 +509,7 @@ def doctor_action():
     failures,warnings=lifecycle.diagnose(ROOT,unit_dir=unit_dir,bin_dir=bin_dir)
     for line in warnings: print(f'warning: {line}')
     for line in failures: print(f'FAILED: {line}')
+    run(sys.executable,str(ROOT/'managed_runtime.py'),'runtime','verify')
     runtime_preflight(opencode_binary()); run(sys.executable,str(ROOT/'autonomy-controller.py'),'--check')
     if failures: raise lifecycle.LifecycleError(f'doctor found {len(failures)} failure(s)')
 
