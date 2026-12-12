@@ -1526,7 +1526,7 @@ class Tx:
 # --- v1.0.0 / main JSON import (issue #95). Authoritative files refuse; cache files drop with a note. ---
 REVIEW_MIGRATION_NOTE = ("Migrated from the former standalone review stage. Reconcile the "
                          "current PR and any previous reviewer findings in its history/"
-                         "session logs. Perform a fresh independent OMO `oracle` review "
+                         "session logs. Perform a fresh independent `oracle` review "
                          "inside the main orchestrator workflow, resolving real blockers "
                          "through `fixer` before returning.")
 LEGACY_CHECKPOINT_DROP = ("settled_blocker", "agent_blocked_reason", "reviewed_sha", "reviewed_at")
@@ -2262,6 +2262,23 @@ def create_database(path, *, origin: str, now: float | None = None) -> None:
         except BaseException:
             conn.execute("ROLLBACK")
             raise
+    finally:
+        conn.close()
+
+
+def read_schema_version(path) -> int:
+    """The database's user_version from a read-only open; 0 when it is missing or unreadable."""
+    path = Path(path)
+    if not path.is_file():
+        return 0
+    try:
+        conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=BUSY_TIMEOUT_MS / 1000)
+    except sqlite3.Error:
+        return 0
+    try:
+        return user_version(conn)
+    except sqlite3.Error:
+        return 0
     finally:
         conn.close()
 

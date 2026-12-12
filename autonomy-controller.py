@@ -5146,13 +5146,39 @@ def import_omo_roles(tx) -> int:
     return len(rows)
 
 
+RUNTIME_UNIT = "autocontroller-runtime.service"
+
+
+def restart_managed_runtime() -> None:
+    """Ask systemd to restart the managed runtime once, without waiting (issue #118, B1).
+
+    The runtime derives its inline agent config from controller.db when it starts, and every start path starts it
+    before the controller. Restarting it after a role import makes the server serve the imported models. Because the
+    controller `Requires=` the runtime, systemd restarts the controller too; that new process finds the roles already
+    imported and does not restart the runtime again. A failure is logged: the verifier then refuses guarded runs
+    until the runtime is restarted by hand (fail closed).
+    """
+    try:
+        proc = subprocess.run(["systemctl", "--user", "restart", "--no-block", RUNTIME_UNIT],
+                              capture_output=True, timeout=60, check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        proc = None
+        LOG.error("could not restart %s after the role import (%s); restart it by hand", RUNTIME_UNIT, exc)
+    if proc is not None and proc.returncode != 0:
+        LOG.error("could not restart %s after the role import; restart it by hand", RUNTIME_UNIT)
+    elif proc is not None:
+        LOG.info("restarted %s so it serves the imported native role models", RUNTIME_UNIT)
+
+
 def activate_in_process(state_dir: Path, config: dict, lock_path: Path | None = None) -> storage.Store:
     """Active path shared by startup and the main loop: build controller.db once, open it writable, retire legacy.
 
     Holds lifecycle.lock for the whole activation (raises ActivationBusy instead of racing a transition).
     Raises StorageError or ImportRefused; the caller treats that as the fatal path (readiness withdrawn, exit 70).
-    The OMO role import runs once, in the transaction that first gives this database its schema 2 role rows:
-    the schema 1 -> 2 upgrade, or the build of controller.db from legacy JSON or a fresh install.
+    The OMO role import runs once, in its own write transaction after the schema is current: the schema 1 -> 2
+    upgrade (``migrate_existing`` commits by itself), or the build of controller.db from legacy JSON or a fresh install.
+    When that import writes at least one role, the managed runtime is asked to restart once, under the same lock,
+    because it derives its agents from the database only when it starts.
     """
     with lifecycle_lock_exclusive(lock_path or INSTALL_ROOT_LOCK):
         built = storage.activate(state_dir, config, install_root=INSTALL_ROOT, lock_held_by_caller=True)
@@ -5164,16 +5190,21 @@ def activate_in_process(state_dir: Path, config: dict, lock_path: Path | None = 
             upgraded = storage.migrate_existing(state_dir / storage.DB_NAME)
         store = storage.Store(state_dir / storage.DB_NAME)
         try:
+            imported = 0
             with store.write() as tx:
                 storage.sync_projects(tx, config)
                 if upgraded or built is not None:
-                    import_omo_roles(tx)
+                    imported = import_omo_roles(tx)
+            # The import is committed. Queue the restart before anything else that can fail (retire_legacy), so a later
+            # failure cannot leave the runtime serving without the roles while the next start skips the import.
+            if imported:
+                restart_managed_runtime()
             retired = storage.retire_legacy(state_dir)
             LOG.info("retired %d legacy state file(s)", len(retired))
         except BaseException:
             store.close()
             raise
-        return store
+    return store
 
 
 def become_active(state_dir: Path, config: dict, stop, quota_lock, workers: list, admission):

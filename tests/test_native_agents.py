@@ -135,12 +135,10 @@ class VerifierTests(unittest.TestCase):
         self.assertEqual(problems, ["oracle: variant 'low' != 'high'"])
         self.assertEqual(sum(1 for c in calls if c.startswith('/api/agent/oracle')), 1, 'a wrong value is not retried')
 
-    def test_a_wrong_model_or_variant_is_reported(self):
+    def test_a_wrong_model_is_reported(self):
         live = copy.deepcopy(self.live)
-        live['oracle']['model']['variant'] = 'low'
         live['oracle']['model']['id'] = 'other'
         problems = self.verify(self.reader(live))
-        self.assertIn('oracle: variant \'low\' != \'high\'', problems)
         self.assertIn('oracle: model fixture/other != fixture/fixture-alt', problems)
 
     def test_a_wrong_mode_or_prompt_is_reported(self):

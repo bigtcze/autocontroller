@@ -199,4 +199,32 @@ class ReleaseDecisionModelRegex(unittest.TestCase):
             mod.validate_config(self.config('example-provider/model#fast'))
 
 
+class RolesSetRefusesSchemaOne(unittest.TestCase):
+    """`autocontroller roles set` must not upgrade a schema-1 database: only the locked activation imports the OMO roles (B1)."""
+
+    def test_schema_one_database_is_refused_and_left_unchanged(self):
+        import sqlite3
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+        import onboarding
+        import storage
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'state').mkdir()
+            db = root / 'state' / storage.DB_NAME
+            storage.create_database(db, origin='v1-json', now=1.0)
+            conn = sqlite3.connect(db)
+            conn.execute('DROP TABLE role_models')
+            conn.execute('PRAGMA user_version = 1')
+            conn.commit()
+            conn.close()
+            before = db.read_bytes()
+            with mock.patch.object(onboarding, 'ROOT', root), mock.patch.object(onboarding.lifecycle, 'agent_markers', return_value=[]):
+                with self.assertRaisesRegex(onboarding.lifecycle.LifecycleError, r'not at schema 2 \(found 1\)'):
+                    onboarding.roles_action(['set', 'oracle', 'example-provider/big'])
+            self.assertEqual(storage.read_schema_version(db), 1, 'the schema is not upgraded by roles set')
+            self.assertEqual(db.read_bytes(), before, 'the schema-1 database is not modified')
+
+
 if __name__=='__main__':unittest.main()

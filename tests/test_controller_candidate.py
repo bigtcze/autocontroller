@@ -60,6 +60,10 @@ class ActivationLockTest(unittest.TestCase):
         self.state = self.root / "state"
         self.state.mkdir(mode=0o700)
         self.lock = self.root / storage.LIFECYCLE_LOCK_NAME
+        # Activation may queue a runtime restart after a role import (issue #118, B1). Never let it reach systemctl.
+        restart = mock.patch.object(self.ctl, "restart_managed_runtime")
+        restart.start()
+        self.addCleanup(restart.stop)
 
     def hold(self):
         import fcntl

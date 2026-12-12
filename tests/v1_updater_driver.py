@@ -150,6 +150,8 @@ def activate_main(release: Path, install: Path) -> dict:
     ctl.INSTALL_ROOT = install
     config = json.loads((install / 'config.json').read_text())
     state = install / 'state'
+    # This driver is a subprocess with no runtime to restart; it never imports OMO roles, so the restart is mocked away.
+    ctl.restart_managed_runtime = lambda: None
     store = ctl.activate_in_process(state, config)
     store.close()
     conn = storage.connect(state / storage.DB_NAME, readonly=True)

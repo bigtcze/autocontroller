@@ -59,6 +59,15 @@ class OmoImportTests(unittest.TestCase):
             self.addCleanup(patch.stop)
         os.environ.pop(ctl.OMO_PRESET_ENV, None)
         os.environ.pop("XDG_CONFIG_HOME", None)
+        # Every activation here may queue a runtime restart (issue #118, B1). Never let it reach systemctl: the restart
+        # is mocked class-wide, and the tests that assert the restart patch subprocess.run themselves.
+        self.restart_mock = mock.patch.object(ctl, "restart_managed_runtime")
+        self.restart_mock.start()
+        self.addCleanup(self.restart_mock.stop)
+
+    def real_restart(self):
+        """Use the production restart (and its subprocess call) instead of the class-wide mock, for the restart tests."""
+        self.restart_mock.stop()
 
     def write_omo(self, doc) -> bytes:
         text = json.dumps(doc) if not isinstance(doc, bytes) else doc
@@ -182,6 +191,58 @@ class OmoImportTests(unittest.TestCase):
         self.assertEqual(len(calls), 2, "the second write was reached")
         self.assertEqual(storage.read_role_models(self.state / storage.DB_NAME), {},
                          "the first row written before the failure was rolled back")
+
+    def test_an_import_queues_one_runtime_restart_and_the_db_then_derives_the_imported_agent(self):
+        self.real_restart()
+        # Issue #118, B1, offline: the restart request is made on the production path, and the managed runtime's
+        # config derivation from the database matches the imported role afterwards. No live server is started.
+        import managed_runtime as mr
+        import native_agents
+        self.write_omo(preset_doc("main", {"oracle": {"model": "example-provider/big", "variant": "high"}}))
+        db = self.state / storage.DB_NAME
+        schema_one_database(db)
+        self.assertEqual(mr._role_models({"AUTOCONTROLLER_DB": str(db)}, self.root), {})
+        calls = []
+
+        def record(argv, **_kwargs):
+            calls.append(list(argv))
+            return mock.Mock(returncode=0)
+
+        with mock.patch.object(ctl.subprocess, "run", side_effect=record):
+            store = ctl.activate_in_process(self.state, {"projects": []}, self.lock)
+        store.close()
+        self.assertEqual(calls, [["systemctl", "--user", "restart", "--no-block", "autocontroller-runtime.service"]])
+        served = mr._role_models({"AUTOCONTROLLER_DB": str(db)}, self.root)
+        self.assertEqual(native_agents.derived_agents(served)["oracle"]["model"], "example-provider/big")
+        self.assertEqual(native_agents.derived_agents(served)["oracle"]["variant"], "high")
+
+    def test_a_retire_failure_after_the_committed_import_still_queues_the_restart(self):
+        self.real_restart()
+        # The import commits before retire_legacy; a later failure must not skip the restart (the next start skips the import).
+        self.write_omo(preset_doc("main", {"oracle": {"model": "example-provider/big"}}))
+        calls = []
+        with mock.patch.object(ctl.subprocess, "run", side_effect=lambda argv, **_k: calls.append(list(argv))
+                               or mock.Mock(returncode=0)):
+            with mock.patch.object(storage, "retire_legacy", side_effect=OSError("disk gone")):
+                with self.assertRaises(OSError):
+                    self.activate_upgrade()
+        self.assertEqual(storage.read_role_models(self.state / storage.DB_NAME)["oracle"]["model"], "example-provider/big")
+        self.assertEqual(calls, [["systemctl", "--user", "restart", "--no-block", "autocontroller-runtime.service"]])
+
+    def test_a_failed_restart_request_is_logged_and_does_not_fail_activation(self):
+        self.real_restart()
+        self.write_omo(preset_doc("main", {"oracle": {"model": "example-provider/big"}}))
+        with mock.patch.object(ctl.subprocess, "run", return_value=mock.Mock(returncode=1)):
+            with self.assertLogs("autonomous-dev", level=logging.ERROR) as logs:
+                self.assertEqual(self.activate_upgrade()["oracle"]["model"], "example-provider/big")
+        self.assertIn("restart it by hand", "\n".join(logs.output))
+
+    def test_no_import_means_no_runtime_restart(self):
+        self.real_restart()
+        self.write_omo(preset_doc("main", {}))
+        with mock.patch.object(ctl.subprocess, "run", side_effect=AssertionError("no restart")):
+            store = ctl.activate_in_process(self.state, {"projects": []}, self.lock)
+        store.close()
 
     def test_the_environment_preset_overrides_the_file_preset(self):
         doc = {"preset": "main", "presets": {"main": {"fixer": {"model": "example-provider/main"}},
