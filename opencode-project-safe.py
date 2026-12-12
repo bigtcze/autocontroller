@@ -32,11 +32,12 @@ def log(message):
     print("[autonomy-guard]", message, flush=True)
 
 
-def opencode_api(method, path, *, envelope=False, payload=None):
+def opencode_api(method, path, *, envelope=False, payload=None, no_content=False):
     """
     Use OpenCode V2's own CLI for service discovery/authentication.
     Returns the unwrapped `data` payload when present, or the whole
     envelope (needed for `cursor` pagination) when envelope=True.
+    no_content=True is for `204 No Content` responses: success is a zero exit with an empty body.
     """
     command = [REAL, "api", method, path]
     if payload is not None:
@@ -54,6 +55,11 @@ def opencode_api(method, path, *, envelope=False, payload=None):
         raise RuntimeError(
             f"OpenCode API failed: {method} {path}: {detail}"
         )
+
+    if no_content:
+        if result.stdout.strip():
+            raise RuntimeError(f"Unexpected body from OpenCode API: {method} {path}")
+        return None
 
     if method == "GET" and path.startswith("/api/experimental/session/") and path.endswith("/log?follow=false"):
         return _parse_sse(result.stdout)
@@ -1268,7 +1274,12 @@ def clear_unstarted():
 
 
 def interrupt_owned():
-    """Interrupt only the root and descendants proven by this guard's marker."""
+    """Interrupt and cancel only the root, descendants and their background jobs proven by this guard's marker.
+
+    Returns 0 only when no owned session is active and no owned background job is listed. Owned
+    jobs that are still listed after the interrupt are cancelled, so a stale job cannot block
+    observation forever. Foreign sessions and jobs are never interrupted or cancelled.
+    """
     verify_v2_service()
     if not marker_exists(): return 0
     marker=load_marker()
@@ -1278,21 +1289,26 @@ def interrupt_owned():
         return 0
     deadline=time.monotonic()+INTERRUPT_DRAIN_SECONDS
     while True:
-        active=active_sessions()
-        owned=[sid for sid in active if root_session_id(sid)==root]
-        if not owned: return 0
-        for sid in sorted(owned,key=lambda sid:sid!=root):
+        tree=_owned_tree(root)
+        owned_ids={sid for sid,_ in tree}
+        active=[sid for sid in active_sessions() if sid in owned_ids]
+        jobs=_owned_jobs(tree)
+        if not active and not jobs: return 0
+        for sid in sorted(active,key=lambda sid:sid!=root):
             opencode_api("POST", f"/api/session/{urllib.parse.quote(sid,safe='')}/interrupt")
-        if time.monotonic()>=deadline: raise RuntimeError("Owned OpenCode sessions did not drain after interrupt")
+        for job in jobs:
+            opencode_api("POST", f"/api/experimental/job/{urllib.parse.quote(job['id'],safe='')}/cancel", no_content=True)
+        if time.monotonic()>=deadline: raise RuntimeError("Owned OpenCode sessions or background jobs did not drain after interrupt")
         time.sleep(1)
 
 
 def retire_timed_out_root():
     """Retire a timed-out recovery root so the controller may start a fresh root for the same task.
 
-    The old root session is interrupted and must be proven inactive; it is never deleted and
-    the checkout is never touched. The pending marker is removed only after the drain is verified
-    and the checkout is in a safe state. Any ambiguity preserves the marker and fails closed.
+    The old root session is interrupted and its background jobs are cancelled; both must be proven
+    drained. The root session is never deleted and the checkout is never touched. The pending marker
+    is removed only after the drain is verified and the checkout is in a safe state. Any ambiguity
+    preserves the marker and fails closed.
     """
     verify_v2_service()
     if not marker_exists(): return 0
@@ -1602,6 +1618,23 @@ def _owned_tree(root_id):
     return result
 
 
+def _owned_jobs(tree):
+    """Background jobs listed for the owned tree, deduplicated by ID; any job outside the tree fails closed."""
+    owned_ids = {session_id for session_id, _ in tree}
+    jobs = {}
+    for session_id, _ in tree:
+        result = opencode_api("GET", f"/api/experimental/job?sessionID={urllib.parse.quote(session_id, safe='')}&descendants=true", envelope=True)
+        if not isinstance(result, dict) or not isinstance(result.get("data"), list):
+            raise RuntimeError("Invalid OpenCode background job response")
+        for job in result["data"]:
+            if not isinstance(job, dict) or not isinstance(job.get("id"), str) or not job["id"]:
+                raise RuntimeError("Invalid OpenCode background job")
+            if job.get("sessionID") not in owned_ids:
+                raise RuntimeError("OpenCode background job is outside the owned tree")
+            jobs.setdefault(job["id"], job)
+    return list(jobs.values())
+
+
 def _session_log(session_id):
     return opencode_api("GET", f"/api/experimental/session/{urllib.parse.quote(session_id, safe='')}/log?follow=false")
 
@@ -1713,13 +1746,8 @@ def observe_pending():
         raise RuntimeError("Pending root title does not match marker")
     tree = _owned_tree(root_id)
     # Required observation order: jobs, inboxes, then active snapshot.
-    jobs = []
+    jobs = _owned_jobs(tree)
     inboxes = []
-    for session_id, _ in tree:
-        result = opencode_api("GET", f"/api/experimental/job?sessionID={urllib.parse.quote(session_id, safe='')}&descendants=true", envelope=True)
-        if not isinstance(result, dict) or not isinstance(result.get("data"), list):
-            raise RuntimeError("Invalid OpenCode background job response")
-        jobs.extend(result["data"])
     for session_id, _ in tree:
         result = opencode_api("GET", f"/api/session/{urllib.parse.quote(session_id, safe='')}/inbox", envelope=True)
         if not isinstance(result, dict) or not isinstance(result.get("data"), list):

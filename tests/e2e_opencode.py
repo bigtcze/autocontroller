@@ -16,6 +16,10 @@ talks to it exactly as it would talk to OpenCode V2:
 - `api GET /api/session/<id>` -> session, or exit 1 with "404" on stderr when unknown
 - `api POST /api/session/<id>/interrupt` -> {"data": {"ok": true}} and logs an `interrupt` row; the
   session becomes inactive unless flagged `ignore_interrupts`. Unknown id -> exit 1 with "404".
+- `api GET /api/experimental/job?sessionID=<id>&descendants=true` -> the store's `jobs[<id>]` list (one entry per job,
+  each with its `sessionID`, as OpenCode serves it).
+- `api POST /api/experimental/job/<id>/cancel` -> empty body, exit 0 (OpenCode's 204). The job is removed from the
+  store and a `job_cancel` row is logged; a job flagged `ignore_cancel` stays listed. Unknown id -> no-op.
 - any `api` call may fail (exit 1, stderr "API unavailable") while the store's `faults.api` says so:
   `{'path': P or null, 'path_contains': S, 'skip': K, 'fail': N}` (N = -1: until cleared); `path_contains`
   matches every path containing S (used for the message pages of any session).
@@ -204,6 +208,24 @@ def api(root: Path, args: list[str]) -> int:
             print(f'session {sid} not found: 404', file=sys.stderr)
             return 1
         return emit(_locked(root).get('jobs', {}).get(sid, []))
+    match = re.fullmatch(r'/api/experimental/job/([^/]+)/cancel', path)
+    if method == 'POST' and match:
+        # 204 No Content (empty body). Cancelling an unknown or already-removed job is a no-op.
+        # A job flagged `ignore_cancel` stays listed, as a job that survives cancellation would.
+        job_id = unquote(match.group(1))
+
+        def cancel(doc):
+            for session_id, jobs in doc.get('jobs', {}).items():
+                for job in jobs:
+                    if job.get('id') == job_id and not job.get('ignore_cancel'):
+                        jobs.remove(job)
+                        return session_id
+            return None
+        session_id = _locked(root, cancel)
+        if session_id is not None:
+            agent.log_invocation(root, {'kind': 'job_cancel', 'job_id': job_id, 'session_id': session_id,
+                                        'at': time.time()})
+        return 0
     match = re.fullmatch(r'/api/session/([^/]+)/inbox', path)
     if method == 'GET' and match:
         sid = unquote(match.group(1))

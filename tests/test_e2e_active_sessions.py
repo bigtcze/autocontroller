@@ -366,7 +366,7 @@ class ApiOutageTests(ActiveSessionBase):
                         doc['sessions'][child]['metadata'] = {'codemodeAgent': {
                             'childID': 'ses_someone_else', 'structured': False, 'closed': True}}
                     if case == 'inbox': doc.setdefault('inbox', {})[child] = [{'id': 'pending'}]
-                    if case == 'job': doc.setdefault('jobs', {})[child] = [{'id': 'unfinished'}]
+                    if case == 'job': doc.setdefault('jobs', {})[child] = [{'id': 'unfinished', 'sessionID': child}]
                 self.world.opencode_store(evidence)
                 if case == 'foreign':
                     self.world.seed_opencode_session('ses_foreign', title='foreign', directory=self.checkout,
@@ -529,6 +529,87 @@ class InterruptOwnedTests(ActiveSessionBase):
         rc, out = self.direct('--interrupt-owned', timeout=60)
         self.assertEqual(rc, 2, out)
         self.assertIn('did not drain', out)
+
+    # Issue #133: background jobs of the owned tree are cancelled, and an owned tree that stopped with a job left
+    # behind is not proven drained until that job is gone.
+    def seed_stopped_tree(self, root: str, child: str) -> None:
+        """A root and child that both ran and were interrupted by the user: stopped, with no active lifetime."""
+        import e2e_opencode as op
+        self.seed_marker(root)
+        self.seed_root(root)
+        self.seed_child(child, root)
+        op._execution(self.world.e2e, root, 'started')
+        op._execution(self.world.e2e, root, 'interrupted', reason='user')
+        op._execution(self.world.e2e, child, 'started')
+        op._execution(self.world.e2e, child, 'interrupted', reason='user')
+
+    def seed_job(self, job_id: str, session_id: str, *, owner: str | None = None, ignore_cancel: bool = False) -> None:
+        """A listed background job; `owner` is its `sessionID` (default: the session that lists it)."""
+        job = {'id': job_id, 'sessionID': owner or session_id, 'kind': 'shell', 'status': 'running'}
+        if ignore_cancel:
+            job['ignore_cancel'] = True
+        self.world.opencode_store(lambda doc: doc.setdefault('jobs', {}).setdefault(session_id, []).append(job))
+
+    def cancelled_jobs(self) -> list[str]:
+        return [r['job_id'] for r in self.log_rows() if r.get('kind') == 'job_cancel']
+
+    def test_orphaned_job_on_a_stopped_owned_tree_is_cancelled_and_unblocks_observation(self):
+        self.seed_stopped_tree('ses_orphan_root', 'ses_orphan_child')
+        self.seed_job('job_orphan', 'ses_orphan_child')
+        rc, out = self.direct('--observe-pending', quota=True)
+        self.assertEqual((rc, json.loads(out)['state']), (0, 'unresolved'), 'the stale job blocks observation')
+        rc, out = self.direct('--interrupt-owned')
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.cancelled_jobs(), ['job_orphan'])
+        rc, out = self.direct('--observe-pending', quota=True)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(json.loads(out)['state'], 'stopped', 'the drained tree is observed as stopped')
+        self.assertTrue(self.pending_marker().exists(), 'the marker is kept for recovery')
+
+    def test_job_that_survives_cancel_fails_closed_and_keeps_the_marker(self):
+        self.seed_stopped_tree('ses_stuck_root', 'ses_stuck_child')
+        self.seed_job('job_stuck', 'ses_stuck_child', ignore_cancel=True)
+        rc, out = self.direct('--interrupt-owned')
+        self.assertEqual(rc, 2, out)
+        self.assertIn('INTERRUPT NOT VERIFIED', out)
+        self.assertIn('did not drain', out)
+        self.assertTrue(self.pending_marker().exists(), 'the marker is kept for a later retry')
+
+    def test_failed_job_cancel_fails_closed_and_keeps_the_marker(self):
+        self.seed_stopped_tree('ses_cancel_fail_root', 'ses_cancel_fail_child')
+        self.seed_job('job_cancel_fail', 'ses_cancel_fail_child')
+        self.world.set_fault(path_contains='/cancel', fail=-1)
+        try:
+            rc, out = self.direct('--interrupt-owned')
+        finally:
+            self.world.set_fault()
+        self.assertEqual(rc, 2, out)
+        self.assertIn('INTERRUPT NOT VERIFIED', out)
+        self.assertEqual(self.cancelled_jobs(), [], 'no cancellation was recorded')
+        self.assertTrue(self.pending_marker().exists(), 'the marker is kept for a later retry')
+
+    def test_foreign_session_and_its_jobs_are_never_interrupted_or_cancelled(self):
+        self.seed_stopped_tree('ses_iso_root', 'ses_iso_child')
+        self.seed_job('job_owned', 'ses_iso_child')
+        self.world.seed_opencode_session('ses_foreign', title='someone else', directory=self.checkout,
+                                         active_polls=-1)
+        self.seed_job('job_foreign', 'ses_foreign')
+        rc, out = self.direct('--interrupt-owned')
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.cancelled_jobs(), ['job_owned'], 'only the owned job is cancelled')
+        self.assertFalse([r for r in self.log_rows() if r.get('kind') == 'interrupt' and r['session_id'] == 'ses_foreign'])
+        foreign_jobs = self.world.opencode_store(lambda doc: doc['jobs']['ses_foreign'])
+        self.assertEqual([j['id'] for j in foreign_jobs], ['job_foreign'], 'the foreign job is still listed')
+        self.assertEqual(self.world.opencode_sessions()['ses_foreign']['active_polls'], -1, 'the foreign session is still active')
+
+    def test_job_listed_under_the_owned_tree_with_a_foreign_owner_fails_closed(self):
+        self.seed_stopped_tree('ses_misfiled_root', 'ses_misfiled_child')
+        self.seed_job('job_misfiled', 'ses_misfiled_child', owner='ses_someone_else')
+        rc, out = self.direct('--interrupt-owned')
+        self.assertEqual(rc, 2, out)
+        self.assertIn('outside the owned tree', out)
+        self.assertEqual(self.cancelled_jobs(), [], 'a job whose owner is not in the owned tree is never cancelled')
+        self.assertTrue(self.pending_marker().exists())
 
 
 class FreshRootAfterRecoveryTimeoutTests(ActiveSessionBase):

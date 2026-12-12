@@ -398,23 +398,30 @@ class OracleReviewTests(_Base):
 
 
 class InterruptOwnedTests(_Base):
-    """Issue #118 B1: `--interrupt-owned` drains the held session of this guard's root on the real server."""
+    """Issue #118 B1 and #133: `--interrupt-owned` drains the held session of this guard's root, and cancels its
+    background job, on the real server."""
 
     def test_interrupt_owned_drains_the_held_guarded_root_and_preserves_the_pending_cycle(self):
         self.rt.set_roles({'orchestrator': ('fixture/fixture-alt', 'high')})
         self.rt.start()
         _seed_owned_task(self.rt)
-        self.rt.fixture.script({'hold': True, 'text': 'working'})
+        # A background shell job (kind shell, owned by the root) that outlives the held turn.
+        self.rt.fixture.script({'tool': 'shell', 'args': {'command': 'sleep 90', 'background': True}},
+                               {'hold': True, 'text': 'working'})
         env = self.rt.wrapper_env()
         proc = subprocess.Popen([sys.executable, str(rr.WRAPPER), 'run', '--auto', '--title', 'I', 'long task'],
                                 cwd=str(self.rt.repo), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 text=True)
         try:
             self.assertTrue(self.rt.fixture.held.wait(rr.TIMEOUT), 'fixture holds the guarded agent response')
+            root_id = next(s['id'] for s in _data(self.rt, '/api/session') if s['title'].startswith('I [guard:'))
+            jobs_path = f'/api/experimental/job?sessionID={root_id}&descendants=true'
+            self.assertTrue(_data(self.rt, jobs_path), 'the background job is listed before the interrupt')
             interrupted = subprocess.run([sys.executable, str(rr.WRAPPER), '--interrupt-owned'], cwd=str(self.rt.repo),
                                          env=env, capture_output=True, text=True, timeout=rr.TIMEOUT)
             self.assertEqual(interrupted.returncode, 0, interrupted.stdout + interrupted.stderr)
             self.assertEqual(_data(self.rt, '/api/session/active'), {}, 'the owned session drained')
+            self.assertEqual(_data(self.rt, jobs_path), [], 'the owned background job was cancelled and drained')
             proc.communicate(timeout=rr.TIMEOUT)
         finally:
             if proc.poll() is None:

@@ -503,18 +503,6 @@ class ControllerIntegrationTests(unittest.TestCase):
                 with self.assertRaises(m.MemoryError):w.one_iteration()
                 guard.assert_not_called()
             self.assertTrue(runtime.failed.exists())
-    def test_interrupt_uses_only_owned_sessions_and_preserves_marker(self):
-        spec=importlib.util.spec_from_file_location('memory_guard',str(Path(__file__).resolve().parents[1]/'opencode-project-safe.py'));mod=importlib.util.module_from_spec(spec)
-        with tempfile.TemporaryDirectory() as tmp,patch.dict(os.environ,{'AUTONOMY_PROJECT_ROOT':tmp,'AUTONOMY_PROJECT_NAME':'repo','AUTONOMY_CONTROLLER_DB':tmp+'/controller.db','AUTONOMY_OPENCODE':'/bin/true'}):
-            cdb.register_project(Path(tmp),'repo','own/repo',Path(tmp))
-            cdb.ensure_owned_task(Path(tmp),'repo')
-            cdb.seed_marker(Path(tmp),'repo',{'status':'running','session_id':'ses_root','title':'repo [guard:1-1]'})
-            spec.loader.exec_module(mod)
-            with patch.object(mod,'verify_v2_service'),patch.object(mod,'load_marker',return_value={}),patch.object(mod,'resolve_pending_root',return_value='root'),patch.object(mod,'active_sessions',side_effect=[['root','child','foreign'],['foreign']]),patch.object(mod,'root_session_id',side_effect=lambda sid:'root' if sid in ('root','child') else 'foreign'),patch.object(mod,'opencode_api') as api,patch.object(mod.time,'sleep'):
-                self.assertEqual(mod.interrupt_owned(),0)
-                self.assertEqual([x.args[1] for x in api.call_args_list],['/api/session/root/interrupt','/api/session/child/interrupt']);self.assertIsNotNone(cdb.read_marker(Path(tmp),'repo'))
-
-
 class CliGuardInProcessTests(unittest.TestCase):
     """memory.cli() in-process: the token guard is checked around the Engram call, with operation() replaced."""
     def setUp(self):
