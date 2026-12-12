@@ -8,6 +8,9 @@ Command reference for the `autocontroller` CLI. Run these from a normal terminal
 | --- | --- |
 | `autocontroller add [URL]` | Enrolls another repository (the URL is optional; without it you are prompted). Restarts the service gracefully to load configuration. |
 | `autocontroller status` | Shows the installed version, service state, the kept previous release, each project's cycle phase, drain and memory-failure markers, and the last update result. Read-only. |
+| `autocontroller status <project>` | Read-only diagnostics for one configured project (by name or `OWNER/REPO`): its state, owned task, pending execution marker and guard liveness, waits, and any recovery request and its latest outcome. OpenCode sessions are not queried. |
+| `autocontroller doctor <project>` | The same project report, listing each problem and exiting nonzero when there is any. |
+| `autocontroller recover <project>` | Asks the running controller to stop the project's owned OpenCode execution and resume the same task with a fresh root. Asks for confirmation (`--yes` skips it). Refused for disabled projects and projects without unfinished work. See [OPERATIONS.md](OPERATIONS.md#recovering-a-project-with-recover). |
 | `autocontroller doctor` | Verifies the installed program files against `MANIFEST.sha256` (release installs), the unit and CLI links, and leftover interrupted operations. It also runs the OpenCode runtime check and the controller's `--check`. It reports problems and exits nonzero. It does not repair anything. |
 | `autocontroller logs` | Follows the service journal (`journalctl --user -u autocontroller.service -n 50 -f`). |
 | `autocontroller memory` | Runs the Engram health check (`memory.py --health`). |

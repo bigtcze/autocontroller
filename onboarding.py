@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 import fcntl
 from urllib.parse import quote
 
@@ -664,8 +665,40 @@ def project_lines(d):
     lines.append('newest notice: none' if notice is None else f"newest notice: {notice['message']} ({age(notice)})")
     rec=d['recovery']
     lines.append('recovery: none' if rec is None else f"recovery: count={rec['count']} fresh_root_due={rec['fresh_root_due']} phase={rec['phase']}")
+    req=d['recovery_request']
+    if req['pending']:
+        r=req['request']
+        lines.append('recovery request: pending' + ('' if r['valid'] else ' (malformed; the controller rejects it)')
+                     + f" requested {age(r)}")
+    result=req['latest_result']
+    if result: lines.append(f"recovery result: {result.get('status')} at {result.get('at')}: {result.get('message')}")
     lines.append(f"next step: {d['next_step']}")
     return lines
+
+
+def recover_action(project, *, yes=False, environ=None, ask=input, clock=time.monotonic, sleep=time.sleep):
+    """`recover <project>`: submit one operator request, then wait a bounded time for the running controller's outcome.
+
+    The request is only written (lifecycle.submit_project_recovery); the controller alone stops the owned execution.
+    Shared gates (quota, drain, GitHub cooldowns, CI and review evidence) are never bypassed.
+    """
+    lifecycle.refuse_agent(os.environ if environ is None else environ,'recover')
+    entry=lifecycle.resolve_project(ROOT,project)
+    name=entry['name']
+    lifecycle.confirm(f'recover {name}: stop its owned OpenCode execution and resume the same task',yes=yes,ask=ask)
+    submitted=lifecycle.submit_project_recovery(ROOT,project)
+    state_dir=ROOT/'state'
+    deadline=clock()+lifecycle.RECOVERY_WAIT_SECONDS
+    while True:
+        result=lifecycle._read_recovery_result(state_dir,name)
+        if result and result.get('nonce')==submitted['nonce'] and result.get('status') in ('completed','failed','rejected'):
+            return f"recovery {result['status']}: {result.get('message','')}"
+        if clock()>=deadline: break
+        sleep(lifecycle.RECOVERY_POLL_SECONDS)
+    if not lifecycle.controller_running(ROOT):
+        return ('recovery request is pending, but the controller does not appear to be running; it is processed when the '
+                f'controller starts. Check: autocontroller status {name}')
+    return f'recovery request pending; check: autocontroller status {name}'
 
 
 def project_status_action(project, *, doctor=False):
@@ -712,7 +745,7 @@ def main():
     if len(sys.argv)>1 and sys.argv[1]=='roles':
         os.umask(0o077); roles_action(sys.argv[2:]); return
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action',nargs='?',default='add',choices=['add','status','logs','doctor','memory','start','stop','update','rollback','uninstall','remove'])
+    parser.add_argument('action',nargs='?',default='add',choices=['add','status','logs','doctor','recover','memory','start','stop','update','rollback','uninstall','remove'])
     parser.add_argument('url',nargs='?')
     parser.add_argument('subject',nargs='?',help='memory: "inspect" (read-only)')
     parser.add_argument('--query',help='memory inspect: one read-only search of the project memory')
@@ -754,6 +787,9 @@ def main():
         run('systemctl','--user','stop','autocontroller-runtime.service'); return
     if args.action=='memory': run(sys.executable,str(ROOT/'memory.py'),'--health');return
     if args.action=='doctor': doctor_action(args.url);return
+    if args.action=='recover':
+        if args.url is None: raise lifecycle.LifecycleError('recover needs a project: autocontroller recover <project>')
+        print(recover_action(args.url,yes=args.yes)); return
     with (ROOT/'onboarding.lock').open('a') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         onboard(args.url)

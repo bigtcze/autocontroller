@@ -134,7 +134,27 @@ For `--install-only` from a source checkout, see [INSTALLATION.md](INSTALLATION.
 
 ## Checking state
 
-Use `autocontroller status` and `autocontroller doctor` as described in [USAGE.md](USAGE.md#commands).
+Use `autocontroller status` and `autocontroller doctor` as described in [USAGE.md](USAGE.md#commands). For one project, run `autocontroller status <project>` or `autocontroller doctor <project>`; these are read-only and do not query OpenCode.
+
+## Recovering a project with `recover`
+
+`autocontroller recover <project>` submits one request for the project's unfinished work. It does not change sessions or the database itself. The running controller alone acts on it, on the project's worker, before any new work starts there. The command waits up to 60 seconds for the outcome and otherwise tells you to check `autocontroller status <project>`.
+
+On a verified run the controller:
+
+1. Stops the project's guard process group if it is still alive (SIGTERM, then SIGKILL).
+2. Runs the wrapper's `--interrupt-owned` and requires success, then retires the old root with `--retire-timed-out-root`.
+3. Keeps the checkpoint, checkout, PR and review and CI evidence, and resumes the same task with a fresh root. It clears only that task's retry entry and the local worker backoff.
+
+Limits:
+
+- It fails closed. If the stop, the interrupt or the retirement cannot be verified, it records `failed`, keeps the checkpoint and marker, and leaves backoff untouched.
+- It is refused for disabled projects and for projects with no unfinished work. A request bound to a task that has since changed is rejected with no action.
+- It covers every owned task kind: `selection` (a stuck selection run), `issue`, `renovate` and `maintenance`. An execution with no owned task, such as release coordination, is not covered: `recover` refuses it, and it is not stopped by this command.
+- If the work already settled (the wrapper reports the execution complete), nothing is interrupted or retired. The local task retry and worker backoff are cleared so reconciliation runs without waiting for them; the checkpoint and marker are left to reconciliation.
+- It is processed only by a running controller and not during a drain. A request made during a drain waits until the drain ends.
+- It does not bypass the shared AI quota, GitHub cooldowns, a live drain, an unsafe process group, a pending memory interrupt, CI or review evidence, or the release gates. The outcome message says when one of these still blocks development.
+- Only one request can be pending per project. The mailbox is `state/projects/<name>/recovery.request` (written by `recover`, consumed by the controller) and `state/projects/<name>/recovery.result` (written by the controller with the nonce, status `in-progress`, `completed`, `failed` or `rejected`, a message and a time). Both are private (0600) files; a symlink is refused.
 
 ## Memory and the daily startup
 

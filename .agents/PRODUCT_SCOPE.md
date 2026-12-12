@@ -42,8 +42,11 @@ Status: stable releases are published on GitHub (see the Releases page). Develop
 - **Lifecycle CLI** (`lifecycle.py`; offline-tested; `update`/`rollback` between
   published releases not yet exercised, see below): `update` and `rollback`
   (verified release, drain, one kept previous release, health check, automatic
-  rollback), `remove`, `uninstall`, `status`, `doctor`, `memory inspect`, and the
-  refusal inside agent sessions.
+  rollback), `remove`, `uninstall`, `status`, `doctor` (both also per project:
+  `status <project>`, `doctor <project>`), `recover <project>` (submits one
+  request; the running controller alone executes it, see
+  [OPERATIONS.md](../docs/OPERATIONS.md#recovering-a-project-with-recover)),
+  `memory inspect`, and the refusal inside agent sessions.
 
 ## Non-goals
 
@@ -72,6 +75,10 @@ is explicit; see `.agents/SECURITY.md`), bypassing protections.
   `Autocontroller-Repair-For:` only), selector result lines and the aggregate check
   name `required` are interfaces of running installations; change them only
   with migration and an authorized Issue.
+- Recovery mailbox: `state/projects/<name>/recovery.request` (written by `recover`,
+  consumed by the controller) and `state/projects/<name>/recovery.result` (written
+  by the controller). Both are private, bounded JSON files; they are not a state store
+  and `controller.db` has no schema change for them.
 - Lifecycle and release interfaces: the startup readiness marker `state/ready.json`
   (bound to the controller pid and start ticks; required by update/rollback health checks),
   and the drain state files `state/drain.request`
