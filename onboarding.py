@@ -64,24 +64,73 @@ RUNTIME_HINT = ('Start the managed runtime with `systemctl --user start autocont
 PINNED_OPENCODE_VERSION = json.loads((ROOT/'runtime.lock.json').read_text(encoding='utf-8'))['components']['opencode']['version']
 
 
+LAUNCHER_NO_SERVER_RC = 69  # managed_runtime.EXIT_UNAVAILABLE: no live managed server yet
+RUNTIME_READY_SECONDS = 30.0
+RUNTIME_READY_INTERVAL = 1.0
+
+
 def _api_get(binary, path):
     """One read-only `api GET` through the managed launcher; the parsed `data`, or None on a 404."""
     try:
         doc=json.loads(c.command([sys.executable,binary,'api','GET',path],timeout=30))
     except c.ControllerError as exc:
         if '404' in str(exc): return None
+        if f'rc={LAUNCHER_NO_SERVER_RC}:' in str(exc): raise RuntimeNotReady(f'The managed OpenCode runtime is not running. {RUNTIME_HINT}') from exc
         raise ValueError(f'The managed OpenCode runtime is not running or not reachable. {RUNTIME_HINT}') from exc
     except ValueError as exc:
         raise ValueError(f'The managed OpenCode runtime returned an invalid response for {path}. {RUNTIME_HINT}') from exc
     return doc.get('data',doc) if isinstance(doc,dict) else None
 
 
-def runtime_preflight(binary, directory):
-    """Read-only check of the running managed OpenCode: pinned version and the five native roles. No model request."""
+class RuntimeNotReady(ValueError):
+    """The launcher reported no live managed server (exit 69). The only retryable preflight failure."""
+
+
+def wait_for_runtime(binary, *, seconds=RUNTIME_READY_SECONDS, interval=RUNTIME_READY_INTERVAL,
+                     sleep=None, clock=None):
+    """Poll `api GET /api/info` until the managed server answers, for at most `seconds`.
+
+    Only RuntimeNotReady (launcher exit 69) retries. Any other failure is raised at once. Returns the
+    parsed /api/info data. Raises ValueError with the hint when the bound passes.
+    """
+    import time
+    sleep=sleep or time.sleep; clock=clock or time.monotonic
+    deadline=clock()+seconds
+    while True:
+        try:
+            return _api_get(binary,'/api/info')
+        except RuntimeNotReady as exc:
+            if clock()>=deadline:
+                raise ValueError(f'The managed OpenCode runtime did not answer within {seconds:g}s. {RUNTIME_HINT}') from exc
+        sleep(interval)
+
+
+def ensure_runtime(binary):
+    """Probe `/api/info` once. Start autocontroller-runtime.service and wait only when no server answers (exit 69).
+
+    Returns the parsed /api/info data. A server that is already running is never restarted or re-enabled.
+    """
+    try:
+        return _api_get(binary,'/api/info')
+    except RuntimeNotReady:
+        run('systemctl','--user','enable','--now','autocontroller-runtime.service')
+        return wait_for_runtime(binary)
+
+
+def runtime_preflight(binary, directory=None, *, info=None):
+    """Read-only check of the running managed OpenCode: pinned version and the five native roles. No model request.
+
+    The version check needs no directory, so onboarding runs it before any checkout exists; `info` is the
+    /api/info data from ensure_runtime (probed here when omitted). The per-location role check needs
+    `directory` and runs only when one is given.
+    """
     import urllib.parse
-    info=_api_get(binary,'/api/info')
+    if info is None: info=_api_get(binary,'/api/info')
     if not isinstance(info,dict) or info.get('version')!=PINNED_OPENCODE_VERSION:
         raise ValueError(f'The managed OpenCode runtime must report the pinned version {PINNED_OPENCODE_VERSION}. {RUNTIME_HINT}')
+    if directory is None:
+        print('Managed OpenCode runtime is reachable and reports the pinned version.')
+        return
     # The five live definitions at the project location must match the database-derived ones. Any mismatch,
     # missing role or unreachable server fails closed; nothing is started and no model is called.
     query='?location[directory]='+urllib.parse.quote(str(directory),safe='')
@@ -419,11 +468,14 @@ def onboard(url=None):
     # Show the material authorization once, before any remote mutation.
     print(f'AutoController will clone {requested}, create a dedicated GitHub Project, import open issues authored by the owner, members or collaborators, create a bootstrap issue, and autonomously run AI coding sessions and merge reviewed green PRs. Onboarding verifies that the default branch requires the \'required\' status check and adds a ruleset only with separate consent. Onboarding also creates the `release-blocker` label if it is absent. Existing branch protection is never weakened. An empty repository will receive a minimal first commit. AI and CI can incur costs.')
     if input('Enable autonomous development? [y/N] ').strip().lower() not in ('y','yes'): raise ValueError('Setup cancelled; no repository mutation performed.')
+    # Start the managed runtime only if no server answers (a local user unit, no GitHub mutation), then check
+    # its pinned version before repo_details, which may PATCH has_issues, and before any checkout.
+    runtime_preflight(binary,info=ensure_runtime(binary))
     info,repo,branch,method=repo_details(requested)
     if any(x['repo'].lower()==repo.lower() for x in config['projects']): raise ValueError('Repository already configured under canonical identity')
     name=repo_key(repo); directory=Path.home()/'repositories'/name
     create_checkout(repo,branch,directory,user)
-    # The managed runtime must serve the five native roles for this checkout before anything is enabled.
+    # The five native roles must match at this checkout's location before anything is enabled.
     runtime_preflight(binary,directory)
     # Controller-owned gate: work is unblocked only once the default branch requires the check.
     ensure_required_check(repo,branch,REQUIRED_CHECK,info.get('permissions') or {})

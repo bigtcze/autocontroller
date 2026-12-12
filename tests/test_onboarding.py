@@ -38,6 +38,61 @@ class OnboardingTests(unittest.TestCase):
         agent_paths = [p for p in paths if p.startswith('/api/agent')]
         self.assertTrue(agent_paths and all('location[directory]=%2Ftmp%2Fproject' in p for p in agent_paths))
 
+    def test_wait_for_runtime_retries_only_the_no_server_exit_within_the_bound(self):
+        import json
+        answers=[o.c.ControllerError('Command rc=69: x: managed runtime: no managed server is running'),
+                 o.c.ControllerError('Command rc=69: x: managed runtime: no managed server is running'),
+                 json.dumps({'data':{'version':o.PINNED_OPENCODE_VERSION}})]
+        calls=[]; sleeps=[]; now=[0.0]
+        def fake(argv,**_):
+            calls.append(argv[-1]); a=answers.pop(0)
+            if isinstance(a,Exception): raise a
+            return a
+        def sleep(s): sleeps.append(s); now[0]+=s
+        with patch.object(o.c,'command',side_effect=fake):
+            info=o.wait_for_runtime(o.ROOT/'managed_runtime.py',seconds=30,interval=1.0,sleep=sleep,clock=lambda: now[0])
+        self.assertEqual(info,{'version':o.PINNED_OPENCODE_VERSION})
+        self.assertEqual(calls,['/api/info']*3)
+        self.assertEqual(sleeps,[1.0,1.0])
+
+    def test_wait_for_runtime_gives_up_at_the_bound_and_names_the_unit(self):
+        now=[0.0]
+        def sleep(s): now[0]+=s
+        with patch.object(o.c,'command',side_effect=o.c.ControllerError('Command rc=69: x: no managed server')):
+            with self.assertRaisesRegex(ValueError,'did not answer within 30s.*autocontroller-runtime.service'):
+                o.wait_for_runtime(o.ROOT/'managed_runtime.py',seconds=30,interval=1.0,sleep=sleep,clock=lambda: now[0])
+        self.assertLessEqual(now[0],31.0)
+
+    def test_wait_for_runtime_fails_at_once_on_any_other_error(self):
+        sleeps=[]
+        with patch.object(o.c,'command',side_effect=o.c.ControllerError('Command rc=1: x: boom')):
+            with self.assertRaisesRegex(ValueError,'not running or not reachable'):
+                o.wait_for_runtime(o.ROOT/'managed_runtime.py',sleep=sleeps.append,clock=lambda: 0.0)
+        self.assertEqual(sleeps,[])
+
+    def test_version_only_preflight_needs_no_directory(self):
+        import json
+        with patch.object(o.c,'command',return_value=json.dumps({'data':{'version':o.PINNED_OPENCODE_VERSION}})) as cmd:
+            o.runtime_preflight(o.ROOT/'managed_runtime.py')
+        self.assertEqual([x.args[0][-1] for x in cmd.call_args_list],['/api/info'])
+
+    def test_ensure_runtime_starts_the_unit_only_when_the_first_probe_finds_no_server(self):
+        import contextlib
+        import io
+        binary=o.ROOT/'managed_runtime.py'
+        live=json.dumps({'data':{'version':o.PINNED_OPENCODE_VERSION}})
+        no_server=o.c.ControllerError('Command rc=69: x: managed runtime: no managed server is running')
+        with patch.object(o.c,'command',return_value=live) as cmd, patch.object(o,'run') as run, \
+                contextlib.redirect_stdout(io.StringIO()):
+            o.runtime_preflight(binary,info=o.ensure_runtime(binary))
+        run.assert_not_called()
+        self.assertEqual([x.args[0][-1] for x in cmd.call_args_list],['/api/info'])
+        with patch.object(o.c,'command',side_effect=[no_server,live]) as cmd, patch.object(o,'run') as run, \
+                contextlib.redirect_stdout(io.StringIO()):
+            o.runtime_preflight(binary,info=o.ensure_runtime(binary))
+        run.assert_called_once_with('systemctl','--user','enable','--now','autocontroller-runtime.service')
+        self.assertEqual([x.args[0][-1] for x in cmd.call_args_list],['/api/info','/api/info'])
+
     def test_preflight_refuses_a_different_runtime_version(self):
         import json
         with patch.object(o.c,'command',return_value=json.dumps({'data':{'version':'2.0.0'}})):
