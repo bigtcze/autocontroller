@@ -1,9 +1,9 @@
-"""OMO Slim owns model routing and independent review; controller owns GitHub gates."""
+"""Native roles own model routing and independent review (#118); the controller owns GitHub gates."""
 import importlib.util
 from pathlib import Path
 import unittest
 
-spec=importlib.util.spec_from_file_location('omo_controller',str(Path(__file__).resolve().parents[1]/'autonomy-controller.py'))
+spec=importlib.util.spec_from_file_location('native_controller',str(Path(__file__).resolve().parents[1]/'autonomy-controller.py'))
 mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(mod)
 
 PROJECT = {'project_owner': 'org', 'project_number': 7}
@@ -109,7 +109,24 @@ class ReviewWorkflowContract(unittest.TestCase):
         self.assertNotIn('focused review of the delta', self.prompt(kind='issue'))
 
 
-class OmoRoleRouting(unittest.TestCase):
+class NativeRolePrompts(unittest.TestCase):
+    """Prompts describe the native roles and the subagent protocol, with no OMO or 'Mr. Orchestrator' wording (#118)."""
+
+    def test_work_prompt_names_native_roles_and_the_subagent_protocol(self):
+        p=mod.work_prompt('org/project','issue',42,ISSUE_URL,**PROJECT)
+        self.assertNotRegex(p,r'OMO|Mr\. Orchestrator|Oh My')
+        for needle in ('`subagent`','`<background-result>`','sessionID','`task_status`','`task_cancel`',
+                       '`designer`','`explorer`','`fixer`','`oracle`'):
+            self.assertIn(needle,p)
+        self.assertRegex(p,r'designer`[^\n]*UI/UX')
+        self.assertRegex(p,r'explorer`[^\n]*search')
+
+    def test_selection_prompt_keeps_the_output_contract_and_drops_omo_wording(self):
+        p=mod.selection_prompt('org/project',[{'number':7,'url':'https://github.com/org/project/issues/7'}])
+        self.assertNotRegex(p,r'OMO|Mr\. Orchestrator|Oh My')
+        self.assertIn('AUTOCONTROLLER_SELECT_ISSUE #123',p)
+        self.assertIn('AUTOCONTROLLER_NO_ACTION',p)
+
     def test_orchestrator_delegates_implementation_to_fixer(self):
         p=mod.work_prompt('org/project','issue',42,ISSUE_URL,**PROJECT)
         self.assertIn('`fixer`',p)
@@ -130,5 +147,99 @@ class OmoRoleRouting(unittest.TestCase):
         self.assertIn('`oracle`',p)
         self.assertIn('Docker claim false',p)
         self.assertIn('PR #77',p)
+
+class OpencodeExecutableRule(unittest.TestCase):
+    """Production runs the managed launcher. The legacy personal default is ignored with a log line (#118)."""
+
+    LAUNCHER = str(Path(mod.__file__).resolve().parent / 'managed_runtime.py')
+
+    def test_missing_key_resolves_to_the_managed_launcher(self):
+        self.assertEqual(mod.resolve_opencode({}), self.LAUNCHER)
+
+    def test_legacy_personal_default_is_ignored_and_logged(self):
+        legacy = str(mod.LEGACY_OPENCODE)
+        with self.assertLogs('autonomous-dev', level='WARNING') as logs:
+            self.assertEqual(mod.resolve_opencode({'opencode': legacy}), self.LAUNCHER)
+        self.assertIn('ignoring legacy opencode', logs.output[0])
+
+    def test_legacy_default_spelled_with_tilde_is_also_ignored(self):
+        with self.assertLogs('autonomous-dev', level='WARNING'):
+            self.assertEqual(mod.resolve_opencode({'opencode': '~/.opencode/bin/opencode'}), self.LAUNCHER)
+
+    def test_explicit_test_override_is_honored(self):
+        self.assertEqual(mod.resolve_opencode({'opencode': '/tmp/fake-opencode'}), '/tmp/fake-opencode')
+
+    def test_empty_or_non_string_value_fails_closed(self):
+        for bad in ('', '   ', 7):
+            with self.subTest(value=bad), self.assertRaises(mod.ControllerError):
+                mod.resolve_opencode({'opencode': bad})
+
+
+class ReleaseDecisionModelRegex(unittest.TestCase):
+    """The configured model is provider/model; a variant is never part of it (validate_config and the message agree)."""
+
+    def config(self, model):
+        return {'projects': [], 'release_decision_model': model}
+
+    def test_provider_model_is_accepted(self):
+        # The fixture has no enabled project, so validation stops later; the model check must not be the cause.
+        with self.assertRaises(mod.ControllerError) as caught:
+            mod.validate_config(self.config('example-provider/model-1'))
+        self.assertNotIn('release_decision_model', str(caught.exception))
+
+    def test_colon_is_part_of_a_real_model_id_and_is_accepted(self):
+        # OpenCode model IDs may contain ':' (Bedrock `...-v1:0`, Ollama `llama3:8b`); upgraded configs must load.
+        for model in ('example-provider/anthropic.claude-v1:0', 'example-provider/llama3:8b'):
+            with self.subTest(model=model), self.assertRaises(mod.ControllerError) as caught:
+                mod.validate_config(self.config(model))
+            self.assertNotIn('release_decision_model', str(caught.exception))
+
+    def test_hash_variant_form_is_refused(self):
+        with self.assertRaisesRegex(mod.ControllerError, 'without a variant'):
+            mod.validate_config(self.config('example-provider/model#fast'))
+
+
+class RolesSetRefusesSchemaOne(unittest.TestCase):
+    """`autocontroller roles set` must not upgrade a schema-1 database: only the locked activation imports the OMO roles (B1)."""
+
+    def _roles_set_on(self, schema_version: int):
+        """Run `roles set` against a fresh database forced to ``schema_version``; return (error, db bytes before)."""
+        import sqlite3
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+        import onboarding
+        import storage
+        from test_omo_import import schema_one_database
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'state').mkdir()
+            db = root / 'state' / storage.DB_NAME
+            if schema_version == 1:
+                schema_one_database(db)
+            else:
+                storage.create_database(db, origin='fresh', now=1.0)
+                conn = sqlite3.connect(db)
+                conn.execute(f'PRAGMA user_version = {schema_version}')
+                conn.commit()
+                conn.close()
+            before = db.read_bytes()
+            with mock.patch.object(onboarding, 'ROOT', root), \
+                 mock.patch.object(onboarding.lifecycle, 'agent_markers', return_value=[]):
+                with self.assertRaises(onboarding.lifecycle.LifecycleError) as caught:
+                    onboarding.roles_action(['set', 'oracle', 'example-provider/big'])
+            self.assertEqual(db.read_bytes(), before, 'roles set never modifies the database it refuses')
+            return str(caught.exception)
+
+    def test_schema_one_database_is_refused_and_left_unchanged(self):
+        message = self._roles_set_on(1)
+        self.assertIn('controller.db is at schema 1, not 2', message)
+        self.assertIn('start autocontroller once to upgrade', message)
+
+    def test_a_newer_schema_is_named_with_the_supported_range_not_an_upgrade_hint(self):
+        message = self._roles_set_on(3)
+        self.assertIn('controller.db is at schema 3; this release supports 2', message)
+        self.assertNotIn('upgrade', message)
+
 
 if __name__=='__main__':unittest.main()

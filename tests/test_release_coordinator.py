@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import signal
 import subprocess
 import tempfile
 import threading
@@ -37,6 +38,8 @@ def _close_worker(worker) -> None:
     must close it here, or the connection outlives the test (ResourceWarning under -W error).
     """
     worker.close()
+
+
 OWNER = 'example-owner'
 PROJECT = f'{OWNER}/7'
 OLD = 'b' * 40          # the released baseline commit
@@ -703,7 +706,7 @@ sys.stdout.write(json.dumps({"type":"text", "sessionID":"ses_1",
         with self.assertRaises(ctl.ControllerError):
             self._run(mode='sleep', timeout=1)
         child = int((self.record.parent / 'record.json.child').read_text(encoding='utf-8'))
-        self.assertFalse(self._alive(child), 'the child of the decision call is killed with its process group')
+        self.assertTrue(self._await_dead(child), 'the child of the decision call is killed with its process group')
 
     @staticmethod
     def _alive(pid: int) -> bool:
@@ -712,6 +715,21 @@ sys.stdout.write(json.dumps({"type":"text", "sessionID":"ses_1",
                 return fh.read().split(')')[-1].split()[0] != 'Z'
         except OSError:
             return False
+
+    @classmethod
+    def _await_dead(cls, pid: int, timeout: float = 5.0) -> bool:
+        """Poll until pid is gone or a zombie, up to `timeout` s (signal delivery is asynchronous under load).
+
+        Returns False if the process is still alive at the deadline (after killing it, so no sleeper is left
+        behind), so a missing group kill still fails.
+        """
+        deadline = time.monotonic() + timeout
+        while cls._alive(pid):
+            if time.monotonic() >= deadline:
+                os.kill(pid, signal.SIGKILL)
+                return False
+            time.sleep(0.05)
+        return True
 
     # --- preflight (M1): debug agents --standalone must show the deny-all agent --------------------------
 
@@ -746,7 +764,7 @@ sys.stdout.write(json.dumps({"type":"text", "sessionID":"ses_1",
                 self._run()
         self.assertFalse(self.record.exists(), 'the decision call is not made when the preflight times out')
         child = int(Path(str(self.agents_record) + '.child').read_text(encoding='utf-8'))
-        self.assertFalse(self._alive(child), 'the preflight child is killed with its process group')
+        self.assertTrue(self._await_dead(child), 'the preflight child is killed with its process group')
 
     def test_preflight_subagent_mode_refuses_the_decision(self):
         # The call runs the agent with `--agent`, so a listing that calls it a subagent is refused.

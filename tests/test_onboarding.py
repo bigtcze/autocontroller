@@ -13,11 +13,91 @@ import controller_db as cdb
 VIEWER={'login':'example-owner','type':'User','id':1001}
 
 class OnboardingTests(unittest.TestCase):
-    def test_preflight_checks_omo_roles_without_model_request(self):
+    def test_preflight_verifies_the_pinned_runtime_and_five_native_roles_without_model_request(self):
         import json
-        with patch.object(o.c,'command',side_effect=[json.dumps({'data':{'version':'2.0.0'}})]+[json.dumps({'data':{'id':role}}) for role in ('orchestrator','fixer','oracle')]) as cmd:
-            o.runtime_preflight('/bin/opencode')
-            self.assertEqual([x.args[0][-1] for x in cmd.call_args_list],['/api/info','/api/agent/orchestrator','/api/agent/fixer','/api/agent/oracle'])
+        import native_agents
+        expected = native_agents.derived_agents({})
+        def payload(role):
+            want = expected[role]
+            return {'mode': want['mode'], 'model': {}, 'system': want['prompt']}
+        def fake_command(argv, **_):
+            path = argv[-1]
+            if path == '/api/info':
+                return json.dumps({'data': {'version': o.PINNED_OPENCODE_VERSION}})
+            if path.startswith('/api/agent?'):
+                return json.dumps({'data': []})  # the verifier's warm-up list read
+            role = path.split('/api/agent/')[1].split('?')[0]
+            return json.dumps({'data': payload(role)})
+        with patch.object(o.c,'command',side_effect=fake_command) as cmd, patch.object(o.native_agents.time,'sleep'):
+            o.runtime_preflight(o.ROOT/'managed_runtime.py', Path('/tmp/project'))
+        paths = [x.args[0][-1] for x in cmd.call_args_list]
+        self.assertEqual(paths[0], '/api/info')
+        self.assertTrue(all(str(argv.args[0][1]).endswith('managed_runtime.py') for argv in cmd.call_args_list))
+        self.assertEqual({p.split('/api/agent/')[1].split('?')[0] for p in paths if '/api/agent/' in p},
+                         {'orchestrator','fixer','oracle','designer','explorer'})
+        agent_paths = [p for p in paths if p.startswith('/api/agent')]
+        self.assertTrue(agent_paths and all('location[directory]=%2Ftmp%2Fproject' in p for p in agent_paths))
+
+    def test_wait_for_runtime_retries_only_the_no_server_exit_within_the_bound(self):
+        import json
+        answers=[o.c.ControllerError('Command rc=69: x: managed runtime: no managed server is running'),
+                 o.c.ControllerError('Command rc=69: x: managed runtime: no managed server is running'),
+                 json.dumps({'data':{'version':o.PINNED_OPENCODE_VERSION}})]
+        calls=[]; sleeps=[]; now=[0.0]
+        def fake(argv,**_):
+            calls.append(argv[-1]); a=answers.pop(0)
+            if isinstance(a,Exception): raise a
+            return a
+        def sleep(s): sleeps.append(s); now[0]+=s
+        with patch.object(o.c,'command',side_effect=fake):
+            info=o.wait_for_runtime(o.ROOT/'managed_runtime.py',seconds=30,interval=1.0,sleep=sleep,clock=lambda: now[0])
+        self.assertEqual(info,{'version':o.PINNED_OPENCODE_VERSION})
+        self.assertEqual(calls,['/api/info']*3)
+        self.assertEqual(sleeps,[1.0,1.0])
+
+    def test_wait_for_runtime_gives_up_at_the_bound_and_names_the_unit(self):
+        now=[0.0]
+        def sleep(s): now[0]+=s
+        with patch.object(o.c,'command',side_effect=o.c.ControllerError('Command rc=69: x: no managed server')):
+            with self.assertRaisesRegex(ValueError,'did not answer within 30s.*autocontroller-runtime.service'):
+                o.wait_for_runtime(o.ROOT/'managed_runtime.py',seconds=30,interval=1.0,sleep=sleep,clock=lambda: now[0])
+        self.assertLessEqual(now[0],31.0)
+
+    def test_wait_for_runtime_fails_at_once_on_any_other_error(self):
+        sleeps=[]
+        with patch.object(o.c,'command',side_effect=o.c.ControllerError('Command rc=1: x: boom')):
+            with self.assertRaisesRegex(ValueError,'not running or not reachable'):
+                o.wait_for_runtime(o.ROOT/'managed_runtime.py',sleep=sleeps.append,clock=lambda: 0.0)
+        self.assertEqual(sleeps,[])
+
+    def test_version_only_preflight_needs_no_directory(self):
+        import json
+        with patch.object(o.c,'command',return_value=json.dumps({'data':{'version':o.PINNED_OPENCODE_VERSION}})) as cmd:
+            o.runtime_preflight(o.ROOT/'managed_runtime.py')
+        self.assertEqual([x.args[0][-1] for x in cmd.call_args_list],['/api/info'])
+
+    def test_ensure_runtime_starts_the_unit_only_when_the_first_probe_finds_no_server(self):
+        import contextlib
+        import io
+        binary=o.ROOT/'managed_runtime.py'
+        live=json.dumps({'data':{'version':o.PINNED_OPENCODE_VERSION}})
+        no_server=o.c.ControllerError('Command rc=69: x: managed runtime: no managed server is running')
+        with patch.object(o.c,'command',return_value=live) as cmd, patch.object(o,'run') as run, \
+                contextlib.redirect_stdout(io.StringIO()):
+            o.runtime_preflight(binary,info=o.ensure_runtime(binary))
+        run.assert_not_called()
+        self.assertEqual([x.args[0][-1] for x in cmd.call_args_list],['/api/info'])
+        with patch.object(o.c,'command',side_effect=[no_server,live]) as cmd, patch.object(o,'run') as run, \
+                contextlib.redirect_stdout(io.StringIO()):
+            o.runtime_preflight(binary,info=o.ensure_runtime(binary))
+        run.assert_called_once_with('systemctl','--user','enable','--now','autocontroller-runtime.service')
+        self.assertEqual([x.args[0][-1] for x in cmd.call_args_list],['/api/info','/api/info'])
+
+    def test_preflight_refuses_a_different_runtime_version(self):
+        import json
+        with patch.object(o.c,'command',return_value=json.dumps({'data':{'version':'2.0.0'}})):
+            with self.assertRaisesRegex(ValueError,'pinned version'):
+                o.runtime_preflight(o.ROOT/'managed_runtime.py', Path('/tmp/project'))
     def test_missing_bootstrap_checks_do_not_stall_forever(self):
         from subprocess import CompletedProcess
         p=CompletedProcess([],0,stdout='[]',stderr='')

@@ -278,7 +278,7 @@ class World:
             if name == 'storage.py' and storage_text is not None:
                 (self.src_repo / name).write_text(storage_text, encoding='utf-8')
                 continue
-            body = 'SCHEMA_READ_WRITE = (1,)\n' if name == 'storage.py' else ''
+            body = 'SCHEMA_READ_WRITE = (1, 2)\n' if name == 'storage.py' else ''
             (self.src_repo / name).write_text(f'# {name} {text}\n{body}')
         for name in ra.DATA_PROGRAM_FILES:
             if name == 'runtime.lock.json':

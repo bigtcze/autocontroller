@@ -65,14 +65,42 @@ class AlwaysStopTest(unittest.TestCase):
 
     def test_stop_service_always_issues_systemctl_stop(self):
         calls = []
-        with mock.patch.object(lc, 'systemctl', side_effect=lambda *v, **k: calls.append(v) or 0):
+        with mock.patch.object(lc, 'systemctl', side_effect=lambda *v, **k: calls.append((v, k.get('unit'))) or 0):
             lc.stop_service()
-        self.assertEqual(calls, [('stop',)])
+        self.assertEqual(calls, [(('stop',), None), (('stop',), lc.RUNTIME_UNIT)])
 
     def test_stop_failure_refuses(self):
         with mock.patch.object(lc, 'systemctl', return_value=1):
             with self.assertRaisesRegex(lc.LifecycleError, 'systemctl stop failed'):
                 lc.stop_service()
+
+    def test_controller_stops_before_the_runtime_and_a_runtime_failure_refuses(self):
+        calls = []
+        def fake(*verb, unit=lc.UNIT, **_):
+            calls.append(unit)
+            return 1 if unit == lc.RUNTIME_UNIT else 0
+        with mock.patch.object(lc, 'systemctl', side_effect=fake):
+            with self.assertRaisesRegex(lc.LifecycleError, 'runtime service failed'):
+                lc.stop_service()
+        self.assertEqual(calls, [lc.UNIT, lc.RUNTIME_UNIT])
+
+    def test_start_brings_the_runtime_up_before_the_controller(self):
+        calls = []
+        def fake(*verb, unit=lc.UNIT, **_):
+            calls.append((verb, unit))
+            return 0
+        with mock.patch.object(lc, 'systemctl', side_effect=fake):
+            self.assertTrue(lc.start_service())
+        self.assertEqual(calls, [(('start',), lc.RUNTIME_UNIT), (('start',), lc.UNIT)])
+
+    def test_controller_is_not_started_when_the_runtime_start_fails(self):
+        calls = []
+        def fake(*verb, unit=lc.UNIT, **_):
+            calls.append(unit)
+            return 1
+        with mock.patch.object(lc, 'systemctl', side_effect=fake):
+            self.assertFalse(lc.start_service())
+        self.assertEqual(calls, [lc.RUNTIME_UNIT])
 
 
 if __name__ == '__main__':

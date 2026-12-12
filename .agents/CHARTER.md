@@ -3,7 +3,7 @@
 ## Purpose
 
 AutoController turns one GitHub repository URL into an evergreen, autonomous
-development workflow: it schedules existing OpenCode V2 + OMO Slim agents
+development workflow: it schedules the native agents of its managed OpenCode runtime
 (`orchestrator`, `fixer`, `oracle`) against real GitHub Issues in a dedicated
 GitHub Project, enforces required CI on the exact PR head and merged commit,
 and coordinates gated releases.
@@ -35,8 +35,8 @@ and coordinates gated releases.
 
 AutoController is not an AI provider, agent framework, sandbox, issue tracker,
 CI system or deployment tool. It does not install or configure the operator's
-OpenCode/OMO or providers. It ships its own pinned, unmodified OpenCode and
-Engram runtime (`runtime.lock.json`); agent sessions do not use it until #118.
+OpenCode or providers. It ships its own pinned, unmodified OpenCode and
+Engram runtime (`runtime.lock.json`); all agent sessions use it (#118).
 
 ## Ownership of decisions
 

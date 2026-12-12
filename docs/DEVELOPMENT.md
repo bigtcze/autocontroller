@@ -39,8 +39,8 @@ The tests use a simulated GitHub and Engram backend, and mostly a simulated Open
 | --- | --- | --- |
 | Regression (`tests/`) | Every PR and `main` push, via `mise run ci` | Controller, lifecycle, release policy, onboarding and repository contracts, against simulated services |
 | Real OpenCode E2E (`tests/test_real_runtime_e2e.py`) | Inside the regression suite; CI installs the exact pinned packages first | The real pinned OpenCode through the managed launcher and the real safe wrapper, against a local model fixture. See [RUNTIME.md](RUNTIME.md#test-coverage) |
-| End-to-end (`tests/test_e2e_*.py`) | Inside the regression suite | The real controller against stateful GitHub and OMO agent doubles, through the real safe wrapper and `memory.cli()`. See [E2E_TESTING.md](E2E_TESTING.md) |
-| Onboarding simulation | Inside the regression suite | The real `onboarding.py` against fake `gh`, `opencode` and `systemctl`, including fault injection. See [ONBOARDING_TESTING.md](ONBOARDING_TESTING.md) |
+| End-to-end (`tests/test_e2e_*.py`) | Inside the regression suite | The real controller against stateful GitHub and agent doubles, through the real safe wrapper and `memory.cli()`. See [E2E_TESTING.md](E2E_TESTING.md) |
+| Onboarding simulation | Inside the regression suite | The real `onboarding.py` against fake `gh`, the stand-in managed launcher and `systemctl`, including fault injection. See [ONBOARDING_TESTING.md](ONBOARDING_TESTING.md) |
 | Compatibility smoke (`scripts/compat-smoke.sh`) | Clean Debian 12/13 and Ubuntu 24.04/26.04 containers, on every PR | Python version, module imports, `--help` entry points and the example config. It is not a systemd test |
 | Full suite in containers | Release qualification only (`release.yml` with `full: true`) | The full offline suite in all four containers |
 | VM lifecycle (`vmtest/`) | Push to main, scheduled and manual, disposable VMs only | Install, systemd, lingering, Engram failure and recovery, reboot and Engram rollback. See [VM_TESTING.md](VM_TESTING.md) |

@@ -84,15 +84,15 @@ Steps run in order. The first failure skips later steps. `j` always runs.
 | boot | SSH as `vmadmin` answers using the pinned host key injected through NoCloud |
 | transfer | The source tree (git-tracked and untracked files minus state, config and secrets) reaches `tester` |
 | a preconditions | Bounded wait (scaled under TCG) until cloud-init's runcmd marker exists, both dpkg locks are free (probed with POSIX `fcntl.lockf`), and `apt-daily`, `apt-daily-upgrade` and `unattended-upgrades` are not active. Then: expected OS release, PID 1 is systemd, git/gh/mise/Engram/OpenCode absent before install |
-| b installer negatives | `install.sh` refuses root, bad arguments and a missing OpenCode with exit 2 |
-| b fake opencode | The deterministic OpenCode stand-in is installed on PATH |
+| b installer negatives | `install.sh` refuses root and bad arguments with exit 2. The former "OpenCode missing on `PATH`" refusal no longer exists: the installer provisions the pinned OpenCode itself, so that negative was dropped, not replaced |
+| b no opencode stand-in | No stand-in is installed at `~/.opencode/bin/opencode` (the personal-OpenCode location, which the controller never reads). The step asserts that path is absent |
 | c clean install | Full APT install of git/gh/mise, linger enabled, unit linked, `GH_TOKEN` refused with exit 1 before any GitHub contact |
 | d stand-in project | Harness-written `config.json` (no `bootstrap_issue`) and stand-in project, gh installed |
 | d first-install failure | After a normal repeated install, the pinned Engram bundle is made unusable (`runtime/` replaced by a plain file) and `active.json` is removed; the service exits 70 and fails closed, the failure marker exists, and no controller-origin gh calls happen during the window |
-| d recovery | After the bundle and `active.json` are restored, Engram is healthy, the controller runs as `tester` with `NoNewPrivileges`, and controller-origin gh calls (including `project view`) appear |
+| d recovery | After the bundle and `active.json` are restored, Engram is healthy, the controller runs as `tester` with `NoNewPrivileges`, and controller-origin gh calls (including `project view`) appear. `autocontroller-runtime.service` is active. No model session ran: the controller journal has no `starting … #` line (a paid run logs one) and the managed runtime's `GET /api/session` list is empty |
 | d marker cleared | `startup()` removes the failure marker after successful startup |
-| e logout | Terminates every `Class=user` login session of `tester` (a harness-held login is used); linger is kept, the controller PID is unchanged |
-| f reboot | After a real reboot the boot ID changed, no tester login session is open, and the service is active through lingering |
+| e logout | Terminates every `Class=user` login session of `tester` (a harness-held login is used); linger is kept, the controller PID is unchanged, and `autocontroller-runtime.service` is still active |
+| f reboot | After a real reboot the boot ID changed, no tester login session is open, and both `autocontroller-runtime.service` and `autocontroller.service` are active through lingering |
 | g upgrade rollback | With the pinned bundle unusable and an older active version forced (`v0.0.1`), the upgrade is refused fail-closed: the controller exits 70, the active generation and its data stay unchanged, no candidate is committed, and the upgrade-failure metric and journal record it. The bundle and the original pin are restored, and the service returns on the pinned runtime |
 | h crash recovery | Killing the Engram process makes the controller exit; systemd restarts it, the startup finishes, and `memory --health` is healthy again |
 | i repeated install | `install.sh` while active is refused; `--install-only` leaves `config.json` and `active.json` byte-identical |
@@ -107,7 +107,7 @@ Steps run in order. The first failure skips later steps. `j` always runs.
 | mise | Real, from the vendor APT repository (`mise.jdx.dev`) enabled via extrepo |
 | systemd user manager, lingering, logout, reboot | Real |
 | Engram release binary | Real, the pinned `engram` v3.7.2 from `runtime.lock.json`, installed by `install.sh` through `managed_runtime.py runtime install` (pinned download, SHA256 verified). `memory.py` only runs the verified bundle copy and never downloads Engram itself |
-| OpenCode V2 API | **Stand-in**: answers `/api/info` and three agent endpoints, refuses `run` with exit 3, no model calls |
+| OpenCode | **Real, pinned** OpenCode 2.5.1 from `runtime.lock.json`, run by `autocontroller-runtime.service` (`managed_runtime.py runtime serve`). The suite configures no provider and starts no model session: the managed config holds no provider, provider credentials are dropped from the environment, and the controller's idle cycle on an empty board makes no call (see below). No stand-in is installed |
 | GitHub API used by the controller | **Stand-in** `gh`: answers the Project and pull-request reads it uses, refuses everything else with exit 4 |
 | GitHub authentication, onboarding against live GitHub | **Not exercised** |
 
@@ -142,8 +142,8 @@ controller activity.
 - `serial.log`: guest serial console (one `Linux version` line per boot).
 - `qemu-stderr.log`: qemu's stderr, copied on exit.
 - `failures/NN-<step>.txt`: exception and traceback for each failed step.
-- `guest/`: collected guest state (journals, unit status, memory state, stand-in
-  logs, install output, cloud-init log, `boot.txt`).
+- `guest/`: collected guest state (journals for the controller and runtime units, unit status,
+  memory state, gh stand-in log, install output, cloud-init log, `boot.txt`).
 
 The harness does not scan artifacts automatically. Before sharing them, check them for
 keys and tokens yourself (the recorded local runs were scanned by hand for common key and
@@ -185,7 +185,7 @@ The cache is keyed by digest, so a changed pin never reuses an old file.
 - amd64 only. arm64 is not covered.
 - Live GitHub authentication, Project provisioning, branch protection, real CI, and
   the Renovate App are not covered.
-- Live OpenCode and OMO sessions, provider quotas and model behaviour are not covered.
+- Live OpenCode sessions, provider quotas and model behaviour are not covered.
 - Onboarding against live GitHub is not covered. The harness writes `config.json`
   directly instead of running onboarding.
 - The stand-ins are deterministic and only answer the calls the scenario needs.

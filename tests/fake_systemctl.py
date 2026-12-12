@@ -20,6 +20,9 @@ VERBS = {'enable', 'disable', 'restart', 'start', 'stop', 'is-active', 'status',
 SHOW_PROPERTIES = ('ActiveState', 'SubState', 'MainPID', 'NRestarts')
 DEFAULT_UNIT = {'ActiveState': 'inactive', 'SubState': 'dead', 'MainPID': 0, 'NRestarts': 0}
 UNIT = 'autocontroller.service'
+# The managed runtime unit (issue #118). Its verbs succeed or fail like any unit, but the modelled controller state
+# (state['unit'], state['active']) describes only UNIT, so runtime verbs never change what the controller reads.
+RUNTIME_UNIT = 'autocontroller-runtime.service'
 # Stateful unit: start/restart make it active, stop/disable --now make it inactive.
 # is-active --quiet exits 0 only while active, 3 otherwise (systemd's convention).
 ACTIVATES = {'start', 'restart'}
@@ -45,7 +48,7 @@ def main(argv):
         rc = 0
         verb = argv[1] if len(argv) >= 2 else ''
         # `show` takes the unit and then -p properties, so the unit is not always last.
-        valid = verb in VERBS and (verb == 'daemon-reload' and len(argv) == 2 or UNIT in argv[2:])
+        valid = verb in VERBS and (verb == 'daemon-reload' and len(argv) == 2 or UNIT in argv[2:] or RUNTIME_UNIT in argv[2:])
         if len(argv) < 2 or argv[0] != '--user' or not valid:
             rc, message = 4, f'fake systemctl: unsupported invocation: {" ".join(argv)}'
             sys.stderr.write(message + '\n')
@@ -62,7 +65,9 @@ def main(argv):
                 rc = int(fault['rc'])
                 sys.stderr.write(f'fake systemctl: injected failure for {" ".join(argv)}\n')
                 break
-            if rc == 0:
+            if rc == 0 and RUNTIME_UNIT in argv[2:]:
+                pass  # runtime verbs succeed without changing the modelled controller unit
+            elif rc == 0:
                 unit = {**DEFAULT_UNIT, **state.get('unit', {})}
                 if verb in ACTIVATES or verb == 'enable' and '--now' in argv:
                     state['active'] = True

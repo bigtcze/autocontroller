@@ -1,7 +1,7 @@
 # AutoController — agent entry point
 
 AutoController is a standalone, stdlib-only Python 3.11+ controller that drives
-OpenCode V2 / OMO Slim agents against native GitHub Issues, Projects and pull
+managed OpenCode runtime agents against native GitHub Issues, Projects and pull
 requests. This file is the reading map; the contracts in `.agents/` are
 authoritative.
 

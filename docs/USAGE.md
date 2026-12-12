@@ -12,7 +12,8 @@ Command reference for the `autocontroller` CLI. Run these from a normal terminal
 | `autocontroller logs` | Follows the service journal (`journalctl --user -u autocontroller.service -n 50 -f`). |
 | `autocontroller memory` | Runs the Engram health check (`memory.py --health`). |
 | `autocontroller memory inspect OWNER/REPO [--query TEXT] [--shared]` | Read-only inspection of one repository's memory, optionally filtered by query, or of the shared scope. |
-| `autocontroller start` / `stop` | Starts or stops the service. |
+| `autocontroller start` / `stop` | Starts the managed runtime, then the controller. `stop` stops the controller, then the runtime. |
+| `autocontroller roles list`, `roles set ROLE MODEL [--variant V]`, `roles clear ROLE` | Shows or changes a native role's model and variant (`orchestrator`, `fixer`, `oracle`, `designer`, `explorer`). Then restart `autocontroller-runtime.service`. |
 | `autocontroller update [--tag vX.Y.Z] [--yes] [--health-seconds N] [--drain-timeout S]` | Updates to the latest stable release, or to `--tag`. See [OPERATIONS.md](OPERATIONS.md). |
 | `autocontroller rollback [--yes] [--health-seconds N] [--drain-timeout S] [--recover]` | Restores the previous release kept by the last successful update. `--recover` resolves an interrupted rollback. |
 | `autocontroller remove <repo> [--force] [--delete-local-data] [--drain-timeout S]` | Removes one repository from the configuration. |

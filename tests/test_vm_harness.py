@@ -425,7 +425,8 @@ class FakeOpencodeTests(StandInTestBase):
         self.assertEqual(self._call('opencode', 'run', 'do something').returncode, 3)
 
     def test_every_invocation_is_logged_including_refusals_and_no_stand_in_reaches_the_network(self):
-        # scenario_persist.py reads this log to prove no session was started: a refused run must still appear.
+        # The suite no longer installs this stand-in (the controller uses the managed runtime). The file is kept
+        # as an offline fixture: a refused run must still be logged, and it must never reach the network.
         self.assertEqual(self._call('opencode', 'run', 'x').returncode, 3)
         calls = (self.log_dir / 'opencode-calls.log').read_text(encoding='utf-8')
         self.assertIn('run x', calls)

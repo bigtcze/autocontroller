@@ -53,7 +53,7 @@ def steps() -> list[runner.Step]:
         S('transfer source tree to tester', transfer),
         S('a preconditions', scenario.step_preconditions),
         S('b installer negative injections', scenario.step_installer_negatives),
-        S('b install fake opencode', scenario.step_install_fake_opencode),
+        S('b no opencode stand-in', scenario.step_no_opencode_stand_in),
         S('c clean full install', scenario.step_clean_install),
         S('d stand-in project and fake gh', scenario_persist.step_stand_in_project),
         S('d Engram first-install failure injection', scenario_persist.step_engram_first_install_failure),

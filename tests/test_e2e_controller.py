@@ -328,7 +328,7 @@ class FollowUpAdmissionTests(E2EBase):
     SIMULATED: the scripted agent double never runs `gh project item-add`. Here the test
     itself performs the admission the work prompt asks the orchestrator to make. The live
     agent's behaviour is NOT proven by these tests; prompt-contract coverage lives in
-    tests/test_omo_roles.py.
+    tests/test_native_roles.py.
     """
 
     def test_each_project_coding_prompt_names_only_its_own_project(self):
@@ -359,7 +359,7 @@ class FollowUpAdmissionTests(E2EBase):
         orchestrator's `item-add`. A same-account Issue without Project membership and an
         outsider Issue (association NONE) are also on the world. One selection must offer only
         the admitted follow-up. The live agent's behaviour is NOT proven here; prompt-contract
-        coverage lives in tests/test_omo_roles.py.
+        coverage lives in tests/test_native_roles.py.
         """
         self.world.add_project('alpha', R, 1)
         follow_up = self.gh.add_issue(R, title='Follow-up: cleanup', body='Found while fixing A.',

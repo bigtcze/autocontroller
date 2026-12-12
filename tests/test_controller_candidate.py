@@ -60,6 +60,12 @@ class ActivationLockTest(unittest.TestCase):
         self.state = self.root / "state"
         self.state.mkdir(mode=0o700)
         self.lock = self.root / storage.LIFECYCLE_LOCK_NAME
+        # Activation may import OMO roles and queue a runtime restart (issue #118, B1). Isolate both: never read the
+        # developer's OMO config and never reach systemctl.
+        for patch in (mock.patch.object(self.ctl, "restart_managed_runtime", lambda: None),
+                      mock.patch.object(self.ctl, "omo_config_path", lambda: self.root / "no-omo.json")):
+            patch.start()
+            self.addCleanup(patch.stop)
 
     def hold(self):
         import fcntl
@@ -157,6 +163,9 @@ class CandidateTest(unittest.TestCase):
                    mock.patch.object(ctl.learning, "Runtime", H.FakeRuntime),
                    mock.patch.object(ctl, "ProjectWorker", counting),
                    mock.patch.object(ctl.threading, "Event", readiness.NoWaitEvent),
+                   # A fresh controller.db would import the developer's OMO roles and restart the runtime unit (B1).
+                   mock.patch.object(ctl, "omo_config_path", lambda: install / "no-omo" / "oh-my-opencode-slim.json"),
+                   mock.patch.object(ctl, "restart_managed_runtime", lambda: None),
                    mock.patch.object(sys, "argv", ["autonomy-controller.py", "--config", str(self.config_path)])]
         for p in patches:
             p.start()

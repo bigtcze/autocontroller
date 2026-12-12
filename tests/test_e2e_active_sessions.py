@@ -570,6 +570,11 @@ class FreshRootAfterRecoveryTimeoutTests(ActiveSessionBase):
         self.world.set_active_polls(self.world_child_id('explore'), 0)
         self.finish_explore_execution()
         self.world.script_resume('alpha', 'code', [{'root_active_polls': -1}])
+        # The recovery turn starts only after the wrapper's pre-resume work (~1.1 s unloaded: verify_v2_service,
+        # recovery, verify_native_agents). The 4 s budget above kills the initial run; this drive must reach the
+        # resume and then hit its deadline, so it gets a budget with margin. The deadline is still real: the
+        # recovery root stays active, so the wrapper is killed at 10 s.
+        self.world.cycle_timeout_seconds = 10
         self.drive('alpha', 1)
         self.assertTrue(self.fresh_flag().exists(), 'an admitted recovery timeout requests a fresh root')
         self.assertEqual(self.marker_doc()['session_id'], root)
