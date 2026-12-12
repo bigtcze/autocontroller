@@ -284,10 +284,17 @@ class RuntimeTests(unittest.TestCase):
         with self.assertRaises(m.MemoryError):self.r.check()
         self.r.proc=None
     def test_transient_failure_is_verified_by_safe_probe_without_restart(self):
-        stop=RecordingStop()
-        with patch.object(self.r,'proc',running_process()),patch.object(self.r.api,'health',side_effect=m.Unavailable('Engram GET /health unavailable (TimeoutError: timed out)')),patch.object(self.r.api,'probe',return_value={'status':'ok'}) as probe,patch.object(self.r,'start_process') as start:
-            self.assertTrue(self.r.verify(stop))
-        self.assertEqual(stop.delays,[5]);probe.assert_called_once_with();start.assert_not_called()
+        """Both the health path (full=False) and the functional-probe path (full=True) recover, with no restart."""
+        for full,failing in ((False,'health'),(True,'probe')):
+            with self.subTest(full=full):
+                stop=RecordingStop()
+                unavailable=m.Unavailable('Engram GET /%s unavailable (TimeoutError: timed out)'%failing)
+                # The first check fails once with Unavailable; the retry (the safe probe) succeeds.
+                with patch.object(self.r,'proc',running_process()),patch.object(self.r.api,'health',side_effect=unavailable if not full else None) as health,patch.object(self.r.api,'probe',side_effect=[unavailable,{'status':'ok'}] if full else None,return_value={'status':'ok'}) as probe,patch.object(self.r,'start_process') as start:
+                    self.assertTrue(self.r.verify(stop,full=full))
+                self.assertEqual(stop.delays,[5]);start.assert_not_called()
+                if full: self.assertEqual(probe.call_count,2,'the functional probe fails once, then the retry probe succeeds')
+                else: self.assertEqual((health.call_count,probe.call_count),(1,1),'health fails, then the retry is the safe probe')
     def test_persistent_failure_uses_three_attempts_then_fails_closed_and_sticks(self):
         attempts=[]
         class TimedOut:
@@ -331,6 +338,17 @@ class RuntimeTests(unittest.TestCase):
             self.assertTrue(self.r.verify(stop))
         probe.assert_called_once_with();self.assertEqual(stop.delays,[5]);self.assertFalse(self.r.failed.exists())
         self.assertIn('adapter recorded a transient Engram communication failure',' '.join(logs.output))
+    def test_untagged_marker_written_during_recovery_survives_a_successful_probe(self):
+        """The adapter races the controller's recovery: its integrity marker lands during the successful retry. It must survive."""
+        stop=RecordingStop()
+        def probe_then_adapter_writes(*_a,**_k):
+            self.r.failed.write_text('')  # memory.cli records an integrity failure while the controller recovers
+            return {'status':'ok'}
+        with patch.object(self.r,'proc',running_process()),patch.object(self.r.api,'health',side_effect=m.Unavailable('Engram GET /health unavailable (TimeoutError: timed out)')),patch.object(self.r.api,'probe',side_effect=probe_then_adapter_writes):
+            with self.assertRaises(m.MemoryError):self.r.verify(stop)
+        self.assertTrue(self.r.failed.exists(),'an untagged integrity marker is never removed by recovery')
+        self.assertEqual(self.r.failed.read_text(),'')
+        self.assertTrue(self.r.exhausted,'the controller fails closed for this process')
     def test_untagged_marker_is_never_recovered(self):
         """An integrity/ownership marker (empty or from main()/exhaustion) fails at once: no wait, no probe, marker kept."""
         self.r.failed.write_text('');stop=RecordingStop()
@@ -363,18 +381,23 @@ class RuntimeTests(unittest.TestCase):
         probe.assert_not_called();self.assertEqual(stop.delays,[5]);self.assertFalse(self.r.failed.exists())
     def test_admission_waits_while_another_verification_runs_then_proceeds(self):
         gated=GatedStop();results={}
-        second_started=threading.Event()
-        def gate(name,stop,started=None):
-            if started is not None: started.set()
+        class LockSignal:
+            """Wraps the real lock; signals just before acquiring, so the test knows the caller has reached the gate."""
+            def __init__(self,lock): self.lock=lock; self.at_gate=threading.Event()
+            def __enter__(self): self.at_gate.set(); self.lock.acquire(); return self
+            def __exit__(self,*exc): self.lock.release()
+        signal=LockSignal(self.r.lock)
+        def gate(name,stop):
             results[name]=self.r.verify(stop)
         with patch.object(self.r,'proc',running_process()),patch.object(self.r.api,'health',side_effect=[m.Unavailable('Engram GET /health unavailable (TimeoutError: timed out)'),{'status':'ok'}]) as health,patch.object(self.r.api,'probe',return_value={}):
             first=threading.Thread(target=gate,args=('first',gated));first.start()
             self.assertTrue(gated.entered.wait(5),'the first verification never reached its recovery wait')
-            second=threading.Thread(target=gate,args=('second',RecordingStop(),second_started));second.start()
-            self.assertTrue(second_started.wait(5))
-            # The second caller may be parked on the lock or not yet there; either way it cannot pass the gate
-            # while the first verification holds it: no second check runs and no result is recorded.
-            self.assertEqual(health.call_count,1)
+            # `first` already holds the real lock. Only the second caller goes through the signalling wrapper, which
+            # acquires the same real lock, so it signals before it can pass the gate.
+            self.r.lock=signal
+            second=threading.Thread(target=gate,args=('second',RecordingStop()));second.start()
+            self.assertTrue(signal.at_gate.wait(5),'the second caller never reached the admission gate')
+            self.assertEqual(health.call_count,1,'no second check runs while the first verification holds the lock')
             self.assertNotIn('second',results,'a second admission must wait while a verification is in progress')
             gated.released.set()
             first.join(5);second.join(5)

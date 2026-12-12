@@ -124,10 +124,10 @@ class Backend:
                              body=json.dumps(body) if body is not None else None,
                              headers={'Content-Type':'application/json'})
                 resp=conn.getresponse(); raw=resp.read(2_000_001)
+            except (ValueError, http.client.InvalidURL) as exc:  # local request construction: a bug or bad input, never a transient outage
+                raise MemoryError(f'Engram {method} {path}: invalid request ({describe(exc)})') from exc
             except (OSError, http.client.HTTPException) as exc:
                 raise Unavailable(f'Engram {method} {path} unavailable ({describe(exc)})') from exc
-            except ValueError as exc:  # local request construction: a bug or bad input, never a transient outage
-                raise MemoryError(f'Engram {method} {path}: invalid request ({describe(exc)})') from exc
             if resp.status not in (200,201):
                 # Only 5xx is an outage. A 4xx is a deliberate refusal of this request: never transient.
                 if 500<=resp.status<=599: raise Unavailable(f'Engram {method} {path} unavailable (HTTP {resp.status})')
@@ -410,13 +410,29 @@ class Runtime:
                 except MemoryError as exc:
                     cause=exc; LOG.error('Engram answered with a non-transient failure (attempt %d/%d); not retried: %s',attempt,RECOVERY_ATTEMPTS,describe(exc))
                     break
-                self.failed.unlink(missing_ok=True)
-                LOG.info('Engram availability verified (attempt %d/%d); new work resumes',attempt,RECOVERY_ATTEMPTS)
-                return True
+                if self.clear_transient_marker():
+                    LOG.info('Engram availability verified (attempt %d/%d); new work resumes',attempt,RECOVERY_ATTEMPTS)
+                    return True
+                # The adapter wrote an integrity (untagged) marker during this recovery: never clear it.
+                self.exhausted=True
+                LOG.error('Engram availability verified, but the adapter recorded a non-transient failure; the controller fails closed: %s',describe(cause))
+                raise MemoryError('Engram adapter recorded a non-transient failure during recovery')
             self.exhausted=True
             record_failure(self.failed)  # untagged: a later check in this process or the adapter must not recover it
             LOG.error('Engram availability not verified; checkpoints are preserved and the controller fails closed: %s',describe(cause.__cause__ or cause))
             raise MemoryError(f'Engram availability not verified: {describe(cause.__cause__ or cause)}') from cause
+    def clear_transient_marker(self):
+        """Remove the failure marker only if it is missing or tagged TRANSIENT. True when it is clear.
+
+        Holds the adapter's flock (memory.cli holds it across its whole operation), so an adapter write cannot land
+        between this read and the unlink.
+        """
+        with (self.root/'adapter.lock').open('a') as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX)
+            try: tag=self.failed.read_text()
+            except FileNotFoundError: return True
+            if tag!=TRANSIENT: return False
+            self.failed.unlink(missing_ok=True); return True
 
 MIGRATION_PENDING='state migration in progress'
 
