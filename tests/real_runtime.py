@@ -105,6 +105,10 @@ class RealRuntime:
             # would send the state dir back into the checkout. The lock and pinned packages are symlinked (read-only).
             for name in ('managed_runtime.py', 'managed-runtime-shell'):
                 shutil.copy2(ROOT / name, self.install_root / name)
+            # native_agents and storage are imported lazily by managed_runtime (for `runtime install` compatibility),
+            # so a serve from the temp install root needs them too; they are copied, like the launcher.
+            for name in ('native_agents.py', 'storage.py', 'task_tools.py'):
+                shutil.copy2(ROOT / name, self.install_root / name)
             for name in ('runtime.lock.json', 'runtime', 'licenses'):
                 (self.install_root / name).symlink_to(ROOT / name)
             self.state = self.install_root / 'state' / 'runtime'
@@ -149,6 +153,23 @@ class RealRuntime:
         """Relative path -> bytes for every file in the personal HOME (detects any write into it)."""
         return {str(p.relative_to(self.home)): p.read_bytes()
                 for p in sorted(self.home.rglob('*')) if p.is_file()}
+
+    def set_roles(self, rows):
+        """Create the controller DB (temp, under this run's base) with role rows {role: (model, variant)}.
+
+        AUTOCONTROLLER_DB points the managed runtime at it; `runtime serve` reads it once at start.
+        """
+        import storage
+        db = self.base / 'controller.db'
+        storage.create_database(db, origin='fresh')
+        store = storage.Store(db)
+        try:
+            with store.write() as tx:
+                for role, (model, variant) in rows.items():
+                    tx.set_role_model(role, model, variant)
+        finally:
+            store.close()
+        self.env['AUTOCONTROLLER_DB'] = str(db)
 
     def start(self):
         # The launcher's output goes to a file, never an unread pipe: a full pipe would block the server.

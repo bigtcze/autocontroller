@@ -54,7 +54,7 @@ elif python3 -c 'import json,os,sys; lock=json.load(open(sys.argv[1], encoding="
 else
  python3 "$SOURCE/managed_runtime.py" runtime install --target "$TARGET"
 fi
-for file in autonomy-controller.py opencode-project-safe.py opencode_probe.py ai_quota.py release_policy.py release_artifacts.py memory.py bootstrap_policy.py github_api.py onboarding.py lifecycle.py storage.py install.sh managed_runtime.py managed-runtime-shell; do
+for file in autonomy-controller.py opencode-project-safe.py opencode_probe.py ai_quota.py release_policy.py release_artifacts.py memory.py bootstrap_policy.py github_api.py onboarding.py lifecycle.py storage.py install.sh managed_runtime.py managed-runtime-shell native_agents.py task_tools.py; do
  [[ "$SOURCE/$file" == "$TARGET/$file" ]] || install -m 700 "$SOURCE/$file" "$TARGET/$file"
 done
 for file in README.md config.example.json autocontroller.service autocontroller-runtime.service runtime.lock.json LICENSE THIRD_PARTY.md; do

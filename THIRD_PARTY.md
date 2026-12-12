@@ -34,6 +34,14 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+### `native_agents.py` role prompts
+
+The role prompts of the native `orchestrator`, `fixer`, `oracle`, `designer` and `explorer` agents are adapted
+from the agent prompts of Oh My OpenCode Slim 3.0.5
+([alvinunreal/oh-my-opencode-slim](https://github.com/alvinunreal/oh-my-opencode-slim)), licensed under the MIT
+License. The license text is in `licenses/oh-my-opencode-slim.txt`. Only the prompt wording was adapted; OMO-only
+tools and delegation syntax were removed.
+
 ## Bundled runtime (release assets, not in the repository)
 
 Each release pins and attaches unmodified upstream binaries, recorded with

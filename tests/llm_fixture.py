@@ -26,6 +26,7 @@ QUOTA_BODY = {'error': {'message': 'You exceeded your current quota.', 'type': '
 class LLMFixture:
     def __init__(self, steps=()):
         self.steps = list(steps)
+        self.lanes: dict[str, list] = {}
         self.requests: list[dict] = []
         self.lock = threading.Lock()
         self.held = threading.Event()
@@ -110,7 +111,13 @@ class LLMFixture:
     def _next(self, body) -> dict:
         if not body.get('tools'):
             return {'text': TITLE, 'title': True}
+        messages = json.dumps(body.get('messages') or [])
         with self.lock:
+            # Lanes are keyed by a marker from the agent's own system prompt, so parallel child sessions
+            # consume their own steps in a fixed order instead of racing one shared queue.
+            for marker, queue in self.lanes.items():
+                if marker in messages and queue:
+                    return queue.pop(0)
             return self.steps.pop(0) if self.steps else {'text': 'DONE'}
 
     def _record(self, method, path, body, step=None):
@@ -123,13 +130,21 @@ class LLMFixture:
             self.held.clear()
             self._release.clear()
 
+    def script_lane(self, marker, *steps):
+        """Steps for the agent requests whose messages contain `marker` (e.g. 'You are Fixer')."""
+        with self.lock:
+            self.lanes[marker] = list(steps)
+
     def release(self):
         self._release.set()
 
-    def agent_requests(self) -> list[dict]:
-        """Tool-capable (agent) chat requests, excluding title generation."""
+    def agent_requests(self, marker=None) -> list[dict]:
+        """Tool-capable (agent) chat requests, excluding title generation; optionally only those containing marker."""
         with self.lock:
-            return [r for r in self.requests if r['method'] == 'POST' and (r['body'] or {}).get('tools')]
+            found = [r for r in self.requests if r['method'] == 'POST' and (r['body'] or {}).get('tools')]
+        if marker is None:
+            return found
+        return [r for r in found if marker in json.dumps(r['body'].get('messages') or [])]
 
     def __enter__(self):
         self.thread.start()
@@ -143,15 +158,23 @@ class LLMFixture:
 
 
 def provider_config(base_url: str) -> dict:
-    """The managed-runtime opencode.json provider block that points the real runtime at the fixture."""
+    """The managed-runtime opencode.json provider block that points the real runtime at the fixture.
+
+    Two models: `fixture` (the managed default) and `fixture-alt`, which role rows select in the real-runtime
+    E2E. Both declare reasoning variants, so an agent `variant` reaches the request as reasoning_effort.
+    """
+    def model(model_id):
+        return {'modelID': model_id, 'name': model_id,
+                'capabilities': {'tools': True, 'input': ['text'], 'output': ['text']},
+                'limit': {'context': 100000, 'output': 1000},
+                'variants': [{'id': 'high', 'settings': {'reasoningEffort': 'high'}},
+                             {'id': 'low', 'settings': {'reasoningEffort': 'low'}}]}
     return {
         '$schema': 'https://opencode.ai/config.json',
         'model': 'fixture/fixture',
         'providers': {'fixture': {
             'name': 'Fixture', 'package': 'aisdk:@ai-sdk/openai-compatible',
             'settings': {'baseURL': base_url, 'apiKey': 'fixture-not-a-secret'},
-            'models': {'fixture': {'modelID': 'fixture', 'name': 'Fixture',
-                                   'capabilities': {'tools': True, 'input': ['text'], 'output': ['text']},
-                                   'limit': {'context': 100000, 'output': 1000}}}}},
+            'models': {'fixture': model('fixture'), 'fixture-alt': model('fixture-alt')}}},
         'permissions': [{'action': '*', 'resource': '*', 'effect': 'allow'}],
     }

@@ -44,6 +44,8 @@ USER_AGENT = 'autocontroller-managed-runtime'
 MAX_MEMBER_BYTES = 1024 * 1024 * 1024
 ENV_STATE = 'AUTOCONTROLLER_RUNTIME_STATE'
 ENV_PORT = 'AUTOCONTROLLER_RUNTIME_PORT'
+ENV_DB = 'AUTOCONTROLLER_DB'
+TASK_TOOLS_NAME = 'task_tools.py'
 SHELL_NAME = 'managed-runtime-shell'
 PASSTHROUGH_REFUSED = frozenset({'serve', 'web', 'service', 'upgrade', 'uninstall'})
 EXIT_UNAVAILABLE = 69
@@ -473,6 +475,15 @@ def _check_config(config_dir: Path) -> None:
         for key in ('plugins', 'plugin'):
             if doc.get(key):
                 _fail(f'managed runtime refuses plugins ({key} in {candidate.name}): no floating npm plugins')
+        for key in ('agent', 'agents'):
+            table = doc.get(key)
+            clash = sorted(set(table) & set(_native_agents().ROLES)) if isinstance(table, dict) else []
+            if clash:
+                _fail(f'managed runtime refuses {key} entries for native roles in {candidate.name}: '
+                      f'{", ".join(clash)} (the managed definitions are authoritative)')
+        if 'mcp' in doc and isinstance(doc['mcp'], dict) and 'task' in doc['mcp']:
+            _fail(f'managed runtime refuses an mcp "task" entry in {candidate.name}: '
+                  'the managed task server is authoritative')
         if 'update' in doc and doc['update'] != 'disable':
             _fail(f'managed runtime requires update "disable" in {candidate.name}')
 
@@ -502,6 +513,15 @@ def managed_env(base_env, root: Path = ROOT, *, write_tool_env: bool = False) ->
         _write_tool_env(base, originals, [name for name in RESTORED_ENV if name not in base_env])
     config_dir = base / 'config'
     _check_config(config_dir)
+    inline = {
+        'update': 'disable',
+        'share': 'disabled',
+        'shell': str(Path(root) / SHELL_NAME),
+        'agent': _native_agents().derived_agents(_role_models(base_env, root)),
+        # Read-only status and interrupt-only cancel for the orchestrator's own child sessions (task_tools.py).
+        'mcp': {'task': {'type': 'local', 'command': [sys.executable, str(Path(root) / TASK_TOOLS_NAME)],
+                         'codemode': False}},
+    }
     env.update({
         # Always set, so managed-runtime-shell finds tool-env on the default state path too.
         ENV_STATE: str(base),
@@ -515,13 +535,34 @@ def managed_env(base_env, root: Path = ROOT, *, write_tool_env: bool = False) ->
         'OPENCODE_DISABLE_CLAUDE_CODE': '1',
         # The pinned binary's embedded model catalog only: no floating models.dev metadata at runtime.
         'OPENCODE_DISABLE_MODELS_FETCH': '1',
-        'OPENCODE_CONFIG_CONTENT': json.dumps({
-            'update': 'disable',
-            'share': 'disabled',
-            'shell': str(Path(root) / SHELL_NAME),
-        }, sort_keys=True),
+        # Project config (opencode.json, .opencode/agent, project plugins) must not override the native roles
+        # or load repository code into the server. The role prompts tell agents to read AGENTS.md themselves.
+        'OPENCODE_DISABLE_PROJECT_CONFIG': '1',
+        'OPENCODE_CONFIG_CONTENT': json.dumps(inline, sort_keys=True),
     })
     return env
+
+
+def _native_agents():
+    """native_agents and storage are imported lazily: `runtime install` runs from older trees that lack them."""
+    import native_agents
+    return native_agents
+
+
+def _role_models(base_env, root: Path) -> dict:
+    """Role rows from the controller database (read-only, never created). AUTOCONTROLLER_DB must be absolute."""
+    import storage
+    override = base_env.get(ENV_DB)
+    if override is not None:
+        if not os.path.isabs(override):
+            _fail(f'{ENV_DB} must be an absolute path')
+        db = Path(override)
+    else:
+        db = Path(root) / 'state' / 'controller.db'
+    return storage.read_role_models(db)
+
+
+
 
 
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))

@@ -16,6 +16,8 @@ A failed activation while the service is running is fatal: the controller exits 
 
 **Rollback boundary.** A rollback to a JSON-only release is allowed only while `state/controller.db` does not exist. Once it exists, `update` and `rollback` refuse to a JSON-only target before anything is stopped. They also refuse a target whose `SCHEMA_READ_WRITE` does not include the database's `user_version`. Rollback never restores a historical database or JSON.
 
+**Schema 2 boundary (issue #118).** Schema 2 adds the `role_models` table used by the native agents. The controller upgrades an existing schema-1 database in place when it activates under the lifecycle lock, and the upgrade is not reversed. Once a database is at schema 2, `update` and `rollback` refuse any target whose `SCHEMA_READ_WRITE` does not include 2, which includes every schema-1 release. Rolling back past that point requires restoring the database from a backup taken before the upgrade. Rolling back to a release that reads schema 2 is allowed.
+
 **Before you copy `state/`.** Stop the service first, then copy. No backup job or `.backup` command is installed or documented, so a copy taken while the service runs may not be consistent.
 
 ## Release updates with `update`

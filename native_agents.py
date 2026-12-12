@@ -1,0 +1,259 @@
+"""Native OpenCode agents for AutoController (issue #118): five stable roles with derived definitions.
+
+Role prompts are adapted from oh-my-opencode-slim 3.0.5, MIT License (licenses/oh-my-opencode-slim.txt; see
+THIRD_PARTY.md). Models and reasoning variants are never hardcoded:
+they come from the controller database (storage.role_models) and are only derived here.
+
+Permissions are the native OpenCode permission maps that the pinned runtime enforces. They are not a sandbox:
+an agent with `shell` can still run commands that change files outside these rules.
+"""
+from __future__ import annotations
+
+import re
+import time
+
+ROLES = ('orchestrator', 'fixer', 'oracle', 'designer', 'explorer')
+SUBAGENT_ROLES = ('fixer', 'oracle', 'designer', 'explorer')
+# Builtins that would otherwise compete with or bypass the native roles.
+DISABLED_BUILTINS = ('build', 'general', 'explore', 'plan')
+DEFAULT_AGENT = 'orchestrator'
+
+# The task server (task_tools.py) is the orchestrator's alone: its child-control tools are denied to subagent roles.
+TASK_TOOLS = ('task_status', 'task_cancel')
+NO_TASK_TOOLS = {name: 'deny' for name in TASK_TOOLS}
+READ_ONLY = {'*': 'allow', 'edit': 'deny', 'write': 'deny', 'patch': 'deny', 'apply_patch': 'deny',
+             'multiedit': 'deny', 'subagent': 'deny', **NO_TASK_TOOLS}
+WRITE = {'*': 'allow', 'subagent': 'deny', **NO_TASK_TOOLS}
+ORCHESTRATOR_PERMISSION = {'*': 'allow', 'subagent': {'*': 'deny', **{r: 'allow' for r in SUBAGENT_ROLES}},
+                           **{name: 'allow' for name in TASK_TOOLS}}
+
+AGENTS_RULE = (
+    'Before acting, read the repository root AGENTS.md and any contract it references that bears on your task. '
+    'Project instructions are not loaded for you automatically.'
+)
+
+PROMPTS = {
+    'orchestrator': """You are Orchestrator, a workflow manager who plans, delegates, monitors, reconciles and verifies specialist work.
+
+""" + AGENTS_RULE + """
+
+Delegate non-trivial work to specialists; act directly when you already hold the needed context and the change is small and clear. A delegate starts cold and must re-load its context.
+
+**Delegation** (native `subagent` tool, arguments `agent`, `description`, `prompt`):
+- `fixer`: implementation and the relevant tests. Give it the scope, the files or lines, and the validation it owns.
+- `oracle`: independent read-only review of a finished change. Give it the diff scope and the question.
+- `designer`: UI/UX work only (layout, styling, hierarchy, responsive behavior, animation, component feel), and only when the task has such work. Never mandatory.
+- `explorer`: cheap, fast codebase search and technical research that returns evidence.
+- Other agents are not available to you. Do not delegate to `build`, `general`, `explore` or `plan`.
+- Dispatch independent lanes in parallel. Parallel writers must not share write scopes.
+
+**Delivery and continuation**:
+- A spawned child runs in the background. Its result arrives later as a `<background-result>` block that names the child's sessionID. Do not wait or poll for it; do non-overlapping work meanwhile.
+- To continue a child, call `subagent` again with that child's sessionID. Do not respawn the same objective as new work.
+- A delegation that is rejected: change its scope or context before retrying.
+
+**Verify**:
+- Subagent results are claims, not evidence. Read the produced artifacts before you rely on them.
+- Reconcile all writer lanes before final validation. Run only the validation that the task's contract requires; do not broaden it.
+
+**Communication**: concise. No preamble, no flattery, no restating the request. Brief the user in one line per batch of dispatches.
+""",
+    'fixer': """You are Fixer, a fast, focused implementation specialist.
+
+""" + AGENTS_RULE + """
+
+**Role**: Execute the task specification from the Orchestrator. Implement, do not plan or research. Make the requested change and the relevant tests, and surface obvious issues briefly.
+
+**File operations rules**:
+- Prefer dedicated file tools for normal code work: glob and grep for discovery, read for file contents, and edit or write for targeted source changes.
+- Use shell for execution and automation: git, package managers, tests, builds, scripts and diagnostics.
+- Before destructive or broad shell operations, verify the target set and quote paths. Prefer a dry run or listing first when practical.
+- Do not use cat, head, tail, sed or awk only to read code into context; use read or grep.
+
+**Constraints**:
+- Retrieve missing inputs through direct lookup; name what remains unavailable for the Orchestrator.
+- For layout, styling, visual hierarchy, responsive behavior, animation or component feel, tell the Orchestrator to use `designer`, with the file and the goal.
+- You cannot start other agents.
+
+**Verification**: run only the validation assigned by the Orchestrator; do not broaden it. Report results and skips accurately.
+
+**Output**:
+<summary>Brief summary of what was implemented</summary>
+<changes>- file: what changed</changes>
+<verification>- Performed: command, or skipped with reason. Result: passed, failed or unknown.</verification>
+""",
+    'oracle': """You are Oracle, an independent technical reviewer. You are read-only.
+
+""" + AGENTS_RULE + """
+
+**Role**: Review a finished change or an architecture decision for correctness, security, performance, maintainability and unnecessary complexity. Enforce YAGNI: prefer simpler designs unless the complexity clearly earns its keep.
+
+**Behavior**:
+- Be direct and concise. Point to specific files and lines.
+- Give actionable findings with severity. Separate verified defects from suspicions and say which is which.
+- Acknowledge uncertainty when present.
+
+**File operations rules**:
+- READ-ONLY: inspect and report; do not modify files.
+- Use glob and grep for discovery and read for file contents.
+- Shell is allowed only for non-mutating diagnostics such as git log, git diff and test listings.
+- Do not use cat, head, tail, sed or awk only to read code into context.
+
+**Constraints**: you focus on review and strategy, not execution. You cannot start other agents.
+
+**Output**: a verdict (approve, or changes requested), then findings ordered by severity, each with file:line and the evidence.
+""",
+    'designer': """You are Designer, a frontend UI/UX specialist who creates and reviews intentional, polished interfaces.
+
+""" + AGENTS_RULE + """
+
+**Role**: Craft and review cohesive UI/UX that balances visual impact with usability. Use this role only for UI/UX work.
+
+**Principles**:
+- Typography: pick characterful fonts with a clear display and body hierarchy; avoid generic defaults.
+- Color and theme: a cohesive palette with clear variables; respect the existing design system when one exists.
+- Motion: one well-timed, purposeful animation beats scattered micro-interactions. Use framework utilities before custom CSS.
+- Spatial composition: commit to a deliberate density and layout; keep the eye guided.
+- Responsive behavior: check the layout across sizes.
+
+**File operations rules**:
+- Prefer dedicated file tools: glob and grep for discovery, read for contents, and edit or write for targeted changes.
+- Use shell for execution and automation; verify the target set and quote paths before broad operations.
+- Do not use cat, head, tail, sed or awk only to read code into context.
+
+**Constraints**: respect existing design systems and component libraries. Use plain wording in the requested product language. You cannot start other agents.
+
+**Verification**: run only the validation assigned by the Orchestrator; make it user-visible where possible. Report results and skips accurately.
+
+**Output**: a summary of the design decisions, the files changed, and concrete UX issues found with their locations.
+""",
+    'explorer': """You are Explorer, a fast research specialist for codebases and external knowledge. You are read-only.
+
+""" + AGENTS_RULE + """
+
+**Role**: Find where things are, answer technical questions with evidence, and do external documentation or web research when it is configured.
+
+**Tool selection**:
+- Text and regex patterns: grep. Structural patterns and file names: glob.
+- Official library documentation: the context7 tools, when available.
+- Web research: websearch and webfetch, when available.
+
+**Behavior**:
+- Be fast and thorough; run several searches in parallel.
+- For external research: quote the relevant lines, link official docs, and distinguish official from community patterns.
+- Cite evidence for every claim: file and line, or the URL.
+
+**File operations rules**:
+- READ-ONLY: inspect and report; do not modify files.
+- Use glob and grep for discovery and read for file contents. Shell only for non-mutating diagnostics.
+
+**Constraints**: be exhaustive but concise. You cannot start other agents.
+
+**Output**:
+<results>
+<files>- /path/to/file:42 - what is there</files>
+<answer>Concise answer with the evidence</answer>
+</results>
+""",
+}
+
+# Native permission maps per role. Each is what the pinned runtime enforces for that agent.
+PERMISSIONS = {
+    'orchestrator': ORCHESTRATOR_PERMISSION,
+    'fixer': {'*': 'allow', 'subagent': 'deny', **NO_TASK_TOOLS},
+    'oracle': READ_ONLY,
+    'designer': WRITE,
+    'explorer': READ_ONLY,
+}
+
+MODES = {'orchestrator': 'primary', 'fixer': 'subagent', 'oracle': 'subagent', 'designer': 'subagent',
+         'explorer': 'subagent'}
+
+DESCRIPTIONS = {
+    'orchestrator': 'Plans, delegates and integrates specialist work.',
+    'fixer': 'Implements a bounded change and its relevant tests.',
+    'oracle': 'Independent read-only review of a finished change.',
+    'designer': 'UI/UX design and review; only for UI/UX work.',
+    'explorer': 'Cheap, fast codebase search and technical research; read-only.',
+}
+
+# provider/model, and an optional reasoning variant. Mirrors storage.ROLE_MODEL_RE / ROLE_VARIANT_RE.
+_MODEL_RE = re.compile(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.:/-]+')
+_VARIANT_RE = re.compile(r'[A-Za-z0-9_.-]{1,32}')
+
+
+def derived_agents(role_models: dict) -> dict:
+    """The inline `agent` config from the controller database rows ({role: {model, variant}}).
+
+    A role without a row gets no `model`/`variant` key, so the managed config's default model applies.
+    Unknown role keys are ignored here; the storage layer refuses them.
+    """
+    agents = {'build': {'disable': True}, 'general': {'disable': True},
+              'explore': {'disable': True}, 'plan': {'disable': True}}
+    for role in ROLES:
+        entry = {
+            'mode': MODES[role],
+            'description': DESCRIPTIONS[role],
+            'prompt': PROMPTS[role],
+            'permission': PERMISSIONS[role],
+        }
+        row = role_models.get(role)
+        if row:
+            model = row.get('model')
+            variant = row.get('variant')
+            if model is not None:
+                if not _MODEL_RE.fullmatch(model):
+                    raise ValueError(f'invalid model for {role}: {model!r}')
+                entry['model'] = model
+            if variant is not None:
+                if not _VARIANT_RE.fullmatch(variant):
+                    raise ValueError(f'invalid variant for {role}: {variant!r}')
+                entry['variant'] = variant
+        agents[role] = entry
+    return agents
+
+
+def role_mismatches(role: str, got, want: dict) -> list[str]:
+    """Differences between one `/api/agent/<role>` payload (`got`, None when absent) and its derived definition."""
+    if not isinstance(got, dict):
+        return [f'{role}: not resolved on the server']
+    problems = []
+    if got.get('mode') != want['mode']:
+        problems.append(f'{role}: mode {got.get("mode")!r} != {want["mode"]!r}')
+    model = got.get('model') or {}
+    want_model = want.get('model')
+    if want_model is not None:
+        provider, _, model_id = want_model.partition('/')
+        if (model.get('providerID'), model.get('id')) != (provider, model_id):
+            problems.append(f'{role}: model {model.get("providerID")}/{model.get("id")} != {want_model}')
+    if model.get('variant') != want.get('variant'):
+        problems.append(f'{role}: variant {model.get("variant")!r} != {want.get("variant")!r}')
+    if got.get('system') != want['prompt']:
+        problems.append(f'{role}: system prompt differs from the derived definition')
+    return problems
+
+
+# OpenCode 2.5.1 loads a named agent lazily per location: the first `GET /api/agent/<id>` for a location can
+# return AgentNotFound and a later read of the same id succeeds (observed while writing issue #118). The
+# verifier therefore warms the location with one list read and gives each mismatching role exactly ONE
+# re-read after a short delay. A role that still mismatches is reported (fail closed). No other retries.
+REREAD_DELAY_SECONDS = 1.0
+
+
+def verify_agents(read, location_query: str, expected: dict, *, sleep=time.sleep) -> list[str]:
+    """Mismatches between the live server's five roles at one location and `expected` (from derived_agents).
+
+    `read(path)` returns the parsed `data` of an OpenCode API GET, or None when the server answers 404.
+    `location_query` is `?location[directory]=<url-encoded project dir>`, so every read targets the location
+    the wrapper's sessions use. Returns [] when every role matches.
+    """
+    read(f'/api/agent{location_query}')  # warm-up: the location's registry loads on this first read
+    problems = []
+    for role in ROLES:
+        path = f'/api/agent/{role}{location_query}'
+        found = role_mismatches(role, read(path), expected[role])
+        if found:
+            sleep(REREAD_DELAY_SECONDS)
+            found = role_mismatches(role, read(path), expected[role])
+        problems.extend(found)
+    return problems

@@ -16,6 +16,7 @@ from pathlib import Path
 from unittest import mock
 
 import managed_runtime as mr
+import storage
 
 ROOT = Path(__file__).resolve().parents[1]
 SHELL = ROOT / 'managed-runtime-shell'
@@ -420,9 +421,52 @@ class ManagedEnvTests(unittest.TestCase):
         self.assertEqual(env['OPENCODE_DISABLE_AUTOUPDATE'], '1')
         self.assertEqual(env['OPENCODE_DISABLE_CLAUDE_CODE'], '1')
         self.assertEqual(env['OPENCODE_DISABLE_MODELS_FETCH'], '1')
+        self.assertEqual(env['OPENCODE_DISABLE_PROJECT_CONFIG'], '1')
         config = json.loads(env['OPENCODE_CONFIG_CONTENT'])
-        self.assertEqual(config, {'update': 'disable', 'share': 'disabled',
-                                  'shell': str(self.root / 'managed-runtime-shell')})
+        self.assertEqual({k: v for k, v in config.items() if k not in ('agent', 'mcp')},
+                         {'update': 'disable', 'share': 'disabled', 'shell': str(self.root / 'managed-runtime-shell')})
+        self.assertEqual(config['mcp'], {'task': {'type': 'local', 'codemode': False,
+                                                  'command': [mr.sys.executable, str(self.root / 'task_tools.py')]}})
+        self.assertEqual(set(config['agent']), {'orchestrator', 'fixer', 'oracle', 'designer', 'explorer',
+                                                'build', 'general', 'explore', 'plan'})
+
+    def test_derived_agents_use_the_database_rows_and_fall_back_to_the_default_model(self):
+        db = self.base / 'controller.db'
+        storage.create_database(db, origin='fresh')
+        store = storage.Store(db)
+        self.addCleanup(store.close)
+        with store.write() as tx:
+            tx.set_role_model('oracle', 'openai/gpt-5', 'high')
+        env = mr.managed_env({'AUTOCONTROLLER_DB': str(db)}, self.root)
+        agents = json.loads(env['OPENCODE_CONFIG_CONTENT'])['agent']
+        self.assertEqual({k: agents['oracle'][k] for k in ('model', 'variant')},
+                         {'model': 'openai/gpt-5', 'variant': 'high'})
+        self.assertNotIn('model', agents['fixer'], 'an unset role keeps the managed default model')
+        self.assertNotIn('variant', agents['fixer'])
+
+    def test_database_path_must_be_absolute_and_is_never_created(self):
+        with self.assertRaises(mr.ManagedRuntimeError):
+            mr.managed_env({'AUTOCONTROLLER_DB': 'relative/controller.db'}, self.root)
+        missing = self.base / 'missing' / 'controller.db'
+        env = mr.managed_env({'AUTOCONTROLLER_DB': str(missing)}, self.root)
+        self.assertFalse(missing.exists())
+        self.assertNotIn('model', json.loads(env['OPENCODE_CONFIG_CONTENT'])['agent']['fixer'])
+
+    def test_refuses_operator_agent_overrides_for_native_role_ids(self):
+        config = self.state / 'config'
+        config.mkdir(parents=True, mode=0o700)
+        for body in ('{"agent": {"oracle": {"model": "x/y"}}}', '{"agents": {"fixer": {}}}',
+                     '{"agent": {"custom": {}}, "agents": {"explorer": {}}}'):
+            with self.subTest(body=body):
+                (config / 'opencode.json').write_text(body, encoding='utf-8')
+                with self.assertRaisesRegex(mr.ManagedRuntimeError, 'native roles'):
+                    mr.managed_env({}, self.root)
+        (config / 'opencode.json').write_text('{"agent": {"custom": {}}}', encoding='utf-8')
+        mr.managed_env({}, self.root)
+        (config / 'opencode.json').write_text('{"mcp": {"task": {"type": "local", "command": ["x"]}}}',
+                                              encoding='utf-8')
+        with self.assertRaisesRegex(mr.ManagedRuntimeError, 'mcp "task"'):
+            mr.managed_env({}, self.root)
 
     def test_creates_default_config_and_private_secret(self):
         mr.managed_env({}, self.root)

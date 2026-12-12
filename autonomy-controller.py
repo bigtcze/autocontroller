@@ -5039,6 +5039,9 @@ def activate_in_process(state_dir: Path, config: dict, lock_path: Path | None = 
         built = storage.activate(state_dir, config, install_root=INSTALL_ROOT, lock_held_by_caller=True)
         if built is not None:
             LOG.info("controller.db built from legacy state: %s project(s) imported", built.get("projects", 0))
+        else:
+            # An existing database from an earlier release: upgrade its schema in place, under the same lock.
+            storage.migrate_existing(state_dir / storage.DB_NAME)
         store = storage.Store(state_dir / storage.DB_NAME)
         try:
             with store.write() as tx:

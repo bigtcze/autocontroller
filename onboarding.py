@@ -489,6 +489,42 @@ def memory_inspect_action(args):
     print('\n'.join(lines))
 
 
+def roles_action(argv):
+    """Per-role model and reasoning variant in controller.db. Writes need a normal terminal (refuse_agent)."""
+    import storage
+    import native_agents
+    parser=argparse.ArgumentParser(prog='autocontroller roles')
+    sub=parser.add_subparsers(dest='verb')
+    sub.add_parser('list')
+    setter=sub.add_parser('set')
+    setter.add_argument('role',choices=native_agents.ROLES)
+    setter.add_argument('model')
+    setter.add_argument('--variant')
+    clearer=sub.add_parser('clear')
+    clearer.add_argument('role',choices=native_agents.ROLES)
+    args=parser.parse_args(argv)
+    db=ROOT/'state'/storage.DB_NAME
+    if args.verb in (None,'list'):
+        rows=storage.read_role_models(db)
+        for role in native_agents.ROLES:
+            row=rows.get(role)
+            if row is None: print(f'{role}: (runtime default)')
+            else: print(f"{role}: {row['model']}" + (f" variant={row['variant']}" if row['variant'] else ''))
+        print('Changes take effect after: systemctl --user restart autocontroller-runtime.service')
+        return
+    lifecycle.refuse_agent(os.environ,'roles '+args.verb)
+    if not db.exists(): raise lifecycle.LifecycleError('no controller.db yet; run autocontroller once to activate it')
+    storage.migrate_existing(db)
+    store=storage.Store(db)
+    try:
+        with store.write() as tx:
+            tx.set_role_model(args.role, args.model if args.verb=='set' else None, getattr(args,'variant',None))
+    finally:
+        store.close()
+    print(f'{args.role}: ' + (f'{args.model}' + (f' variant={args.variant}' if args.variant else '') if args.verb=='set' else '(runtime default)'))
+    print('Changes take effect after: systemctl --user restart autocontroller-runtime.service')
+
+
 def status_action():
     """Read-only summary, then the existing systemctl status output.
 
@@ -526,6 +562,8 @@ def _positive_seconds(text: str) -> float:
 
 
 def main():
+    if len(sys.argv)>1 and sys.argv[1]=='roles':
+        os.umask(0o077); roles_action(sys.argv[2:]); return
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action',nargs='?',default='add',choices=['add','status','logs','doctor','memory','start','stop','update','rollback','uninstall','remove'])
     parser.add_argument('url',nargs='?')

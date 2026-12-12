@@ -33,15 +33,18 @@ from pathlib import Path
 LOG = logging.getLogger("autocontroller.storage")
 
 DB_NAME = "controller.db"
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 # Read by lifecycle with ``ast`` from a target tree (never imported): keep a plain literal tuple.
-SCHEMA_READ_WRITE = (1,)
+SCHEMA_READ_WRITE = (1, 2)
 BUSY_TIMEOUT_MS = 5000
 
 PHASES_TASK = ("selection", "code", "repair", "ci", "merge", "postmerge")
 PHASES_RELEASE = ("create", "prepare", "qualify", "approval", "publish", "verify")
 EXECUTION_STATUS = ("starting", "running", "resuming", "adopted-active", "settled", "stopped", "unstarted")
 QUOTA_PROBE_PHASES = ("observe", "pending-submit", "retry-wait", "technical-wait", "idle")
+ROLES = ("orchestrator", "fixer", "oracle", "designer", "explorer")
+ROLE_MODEL_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.:/-]+")
+ROLE_VARIANT_RE = re.compile(r"[A-Za-z0-9_.-]{1,32}")
 
 
 class StorageError(RuntimeError):
@@ -436,8 +439,18 @@ CREATE TABLE memory_counters (
 );
 """
 
+# Schema 2 (issue #118): the per-role OpenCode model and reasoning variant. Absent row = runtime default.
+_SCHEMA_V2 = """
+CREATE TABLE role_models (
+  role TEXT PRIMARY KEY CHECK (role IN ('orchestrator', 'fixer', 'oracle', 'designer', 'explorer')),
+  model TEXT NOT NULL,
+  variant TEXT,
+  updated_at REAL NOT NULL
+);
+"""
+
 # Ordered migrations. Each entry runs in one transaction with its user_version bump.
-MIGRATIONS = [(1, _SCHEMA_V1)]
+MIGRATIONS = [(1, _SCHEMA_V1), (2, _SCHEMA_V2)]
 
 
 def _statements(sql: str):
@@ -1356,6 +1369,21 @@ class Tx:
              int(grant.get("records", 0)), int(grant.get("feedback", 0))))
 
     # --- quota (ai_quota._validate_state shape, replace-all in this transaction) ----------------------
+    def set_role_model(self, role: str, model: str | None, variant: str | None = None) -> None:
+        """Set (or, with ``model`` None, clear) the model and reasoning variant of one native agent role."""
+        if role not in ROLES:
+            raise ValueError(f"unknown role {role!r}")
+        if model is None:
+            self.conn.execute("DELETE FROM role_models WHERE role = ?", (role,))
+            return
+        if not ROLE_MODEL_RE.fullmatch(model):
+            raise ValueError(f"model must be provider/model: {model!r}")
+        if variant is not None and not ROLE_VARIANT_RE.fullmatch(variant):
+            raise ValueError(f"invalid variant {variant!r}")
+        self.conn.execute("INSERT INTO role_models(role, model, variant, updated_at) VALUES (?, ?, ?, ?) "
+                          "ON CONFLICT(role) DO UPDATE SET model = excluded.model, variant = excluded.variant, "
+                          "updated_at = excluded.updated_at", (role, model, variant, time.time()))
+
     def save_quota(self, state: dict) -> None:
         """Replace the quota state. Refuses shapes the typed tables cannot hold exactly (ValueError)."""
         if not isinstance(state, dict) or state.get("schema") != 1:
@@ -2194,6 +2222,18 @@ def _import_marker(project: str, pdir: Path, checkpoint: dict | None, tx: "Tx", 
     summary["markers"] = summary.get("markers", 0) + 1
 
 
+def migrate_existing(path) -> None:
+    """Apply pending migrations to an existing writable database (the controller's activation path only).
+
+    Refuses a missing file, a newer schema, or one this release cannot read. Other data is left untouched.
+    """
+    conn = connect(path)  # version gate first: an unreadable or newer database is refused, never modified
+    try:
+        migrate(conn)
+    finally:
+        conn.close()
+
+
 def create_database(path, *, origin: str, now: float | None = None) -> None:
     """Create a brand-new database with the full migration chain and its meta row.
 
@@ -2221,6 +2261,28 @@ def create_database(path, *, origin: str, now: float | None = None) -> None:
             raise
     finally:
         conn.close()
+
+
+def read_role_models(path) -> dict:
+    """{role: {"model": ..., "variant": ... or None}} from a read-only open. {} when the database is missing,
+    still schema 1 (no table) or unreadable: the runtime works before the controller has ever activated it."""
+    path = Path(path)
+    if not path.is_file():
+        return {}
+    try:
+        conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=BUSY_TIMEOUT_MS / 1000)
+    except sqlite3.Error:
+        return {}
+    try:
+        present = conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'role_models'").fetchone()
+        if present is None:
+            return {}
+        rows = conn.execute("SELECT role, model, variant FROM role_models").fetchall()
+    except sqlite3.Error:
+        return {}
+    finally:
+        conn.close()
+    return {role: {"model": model, "variant": variant} for role, model, variant in rows}
 
 
 # --- transition gate (D6 items 1, 9) -----------------------------------------------------------------
