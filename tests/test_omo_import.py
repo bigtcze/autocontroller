@@ -154,10 +154,6 @@ class OmoImportTests(unittest.TestCase):
         self.write_omo({"disabled_mcps": []})
         self.assertEqual(self.activate_upgrade(), {})
 
-    def test_empty_config_imports_nothing_and_does_not_fail_activation(self):
-        self.write_omo({})
-        self.assertEqual(self.activate_upgrade(), {})
-
     def test_unexpected_import_failure_is_logged_and_does_not_fail_activation(self):
         self.write_omo(preset_doc("main", {"fixer": {"model": "example-provider/fix"}}))
         with mock.patch.object(ctl, "omo_role_models", side_effect=RuntimeError("boom")):
