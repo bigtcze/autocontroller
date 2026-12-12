@@ -38,9 +38,13 @@ def git(cwd, *args) -> str:
                           check=True, timeout=120).stdout.strip()
 
 
-def driver(*argv: str) -> subprocess.CompletedProcess:
+def driver(*argv: str, home: Path | None = None) -> subprocess.CompletedProcess:
     env = {k: v for k, v in os.environ.items() if not k.startswith(('AUTOCONTROLLER_', 'AUTONOMY_', 'OPENCODE'))}
     env['PYTHONDONTWRITEBYTECODE'] = '1'
+    if home is not None:
+        # The activate step reads the OMO config under HOME (issue #118): never the developer's real file.
+        env['HOME'] = str(home)
+        env['XDG_CONFIG_HOME'] = str(home / '.config')
     return subprocess.run([sys.executable, str(DRIVER), *argv], capture_output=True, text=True,
                           timeout=600, env=env)
 
@@ -69,6 +73,8 @@ class V1UpdaterTest(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory(prefix='v1-updater-')
         self.addCleanup(self._tmp.cleanup)
         base = Path(self._tmp.name)
+        self.home = base / 'home'
+        self.home.mkdir(mode=0o700)
         self.install = base / 'install'
         self.probes = base / 'probes'
         self.probes.mkdir(mode=0o700)
@@ -92,7 +98,8 @@ class V1UpdaterTest(unittest.TestCase):
 
     def _install_v1(self, base: Path):
         proc = driver('install', json.dumps({'fixture': str(FIXTURE), 'repo': str(ROOT), 'commit': self.v1_commit,
-                                             'work': str(base / 'v1-work'), 'install': str(self.install)}))
+                                             'work': str(base / 'v1-work'), 'install': str(self.install)}),
+                      home=self.home)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         shutil.copy2(LEGACY / 'config.json', self.install / 'config.json')
         shutil.copytree(LEGACY, self.install / 'state', dirs_exist_ok=True,
@@ -104,7 +111,7 @@ class V1UpdaterTest(unittest.TestCase):
             'fixture': str(FIXTURE), 'install': str(self.install), 'dist': str(self.dist),
             'release': str(self.release), 'probes': str(self.probes), 'tag': RELEASE_TAG,
             'commit': self.release_commit, 'archive': ra.ARCHIVE_NAME.format(tag=RELEASE_TAG),
-            'active': active, 'health': health}))
+            'active': active, 'health': health}), home=self.home)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         return json.loads(proc.stdout.strip().splitlines()[-1])
 
@@ -130,7 +137,7 @@ class V1UpdaterTest(unittest.TestCase):
         """After the v1.0.0 updater returned and its lock is released: this release activates from the legacy state."""
         import storage
         self.assertIsNone(storage.transition_pending(self.install))  # the lock is released, nothing is pending
-        proc = driver('activate', str(self.release), str(self.install))
+        proc = driver('activate', str(self.release), str(self.install), home=self.home)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         view = json.loads(proc.stdout.strip().splitlines()[-1])
         self.assertTrue((self.install / 'state' / storage.DB_NAME).exists())
@@ -186,12 +193,12 @@ class V1UpdaterTest(unittest.TestCase):
             'fixture': str(FIXTURE), 'install': str(self.install), 'dist': str(self.dist),
             'release': str(self.release), 'probes': str(self.probes), 'tag': RELEASE_TAG,
             'commit': self.release_commit, 'archive': ra.ARCHIVE_NAME.format(tag=RELEASE_TAG),
-            'active': True, 'health': 'pass', 'kill': kill}))
+            'active': True, 'health': 'pass', 'kill': kill}), home=self.home)
         self.assertEqual(proc.returncode, 7, proc.stderr)  # the hard exit the driver takes at the kill point
 
     def recover_through_cli(self, *, expect_error: str | None = None) -> dict:
         """`update --recover --install-root <install>` through onboarding.main, with the service and check stubbed."""
-        proc = driver('recover', str(self.install), json.dumps({'expect_error': expect_error}))
+        proc = driver('recover', str(self.install), json.dumps({'expect_error': expect_error}), home=self.home)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         return json.loads(proc.stdout.strip().splitlines()[-1])
 

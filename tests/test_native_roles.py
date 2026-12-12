@@ -202,29 +202,44 @@ class ReleaseDecisionModelRegex(unittest.TestCase):
 class RolesSetRefusesSchemaOne(unittest.TestCase):
     """`autocontroller roles set` must not upgrade a schema-1 database: only the locked activation imports the OMO roles (B1)."""
 
-    def test_schema_one_database_is_refused_and_left_unchanged(self):
+    def _roles_set_on(self, schema_version: int):
+        """Run `roles set` against a fresh database forced to ``schema_version``; return (error, db bytes before)."""
         import sqlite3
         import tempfile
         from pathlib import Path
         from unittest import mock
         import onboarding
         import storage
+        from test_omo_import import schema_one_database
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / 'state').mkdir()
             db = root / 'state' / storage.DB_NAME
-            storage.create_database(db, origin='v1-json', now=1.0)
-            conn = sqlite3.connect(db)
-            conn.execute('DROP TABLE role_models')
-            conn.execute('PRAGMA user_version = 1')
-            conn.commit()
-            conn.close()
+            if schema_version == 1:
+                schema_one_database(db)
+            else:
+                storage.create_database(db, origin='fresh', now=1.0)
+                conn = sqlite3.connect(db)
+                conn.execute(f'PRAGMA user_version = {schema_version}')
+                conn.commit()
+                conn.close()
             before = db.read_bytes()
-            with mock.patch.object(onboarding, 'ROOT', root), mock.patch.object(onboarding.lifecycle, 'agent_markers', return_value=[]):
-                with self.assertRaisesRegex(onboarding.lifecycle.LifecycleError, r'not at schema 2 \(found 1\)'):
+            with mock.patch.object(onboarding, 'ROOT', root), \
+                 mock.patch.object(onboarding.lifecycle, 'agent_markers', return_value=[]):
+                with self.assertRaises(onboarding.lifecycle.LifecycleError) as caught:
                     onboarding.roles_action(['set', 'oracle', 'example-provider/big'])
-            self.assertEqual(storage.read_schema_version(db), 1, 'the schema is not upgraded by roles set')
-            self.assertEqual(db.read_bytes(), before, 'the schema-1 database is not modified')
+            self.assertEqual(db.read_bytes(), before, 'roles set never modifies the database it refuses')
+            return str(caught.exception)
+
+    def test_schema_one_database_is_refused_and_left_unchanged(self):
+        message = self._roles_set_on(1)
+        self.assertIn('controller.db is at schema 1, not 2', message)
+        self.assertIn('start autocontroller once to upgrade', message)
+
+    def test_a_newer_schema_is_named_with_the_supported_range_not_an_upgrade_hint(self):
+        message = self._roles_set_on(3)
+        self.assertIn('controller.db is at schema 3; this release supports 2', message)
+        self.assertNotIn('upgrade', message)
 
 
 if __name__=='__main__':unittest.main()

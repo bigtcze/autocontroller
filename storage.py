@@ -2266,23 +2266,6 @@ def create_database(path, *, origin: str, now: float | None = None) -> None:
         conn.close()
 
 
-def read_schema_version(path) -> int:
-    """The database's user_version from a read-only open; 0 when it is missing or unreadable."""
-    path = Path(path)
-    if not path.is_file():
-        return 0
-    try:
-        conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=BUSY_TIMEOUT_MS / 1000)
-    except sqlite3.Error:
-        return 0
-    try:
-        return user_version(conn)
-    except sqlite3.Error:
-        return 0
-    finally:
-        conn.close()
-
-
 def read_role_models(path) -> dict:
     """{role: {"model": ..., "variant": ... or None}} from a read-only open. {} when the database is missing,
     still schema 1 (no table) or unreadable: the runtime works before the controller has ever activated it."""

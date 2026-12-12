@@ -308,6 +308,9 @@ class MainReadinessTest(unittest.TestCase):
                    mock.patch.object(ctl.learning, 'Runtime', MainReadinessTest.FakeRuntime),
                    mock.patch.object(ctl, 'ProjectWorker', MainReadinessTest.FakeWorker),
                    mock.patch.object(ctl.threading, 'Event', NoWaitEvent),
+                   # A fresh controller.db here would import the developer's OMO roles and restart the runtime unit (B1).
+                   mock.patch.object(ctl, 'omo_config_path', lambda: base / 'no-omo' / 'oh-my-opencode-slim.json'),
+                   mock.patch.object(ctl, 'restart_managed_runtime', lambda: None),
                    mock.patch.object(sys, 'argv', ['autonomy-controller.py', '--config', str(config)])]
         for p in patches:
             p.start()

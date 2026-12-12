@@ -596,9 +596,13 @@ def roles_action(argv):
     if not db.exists(): raise lifecycle.LifecycleError('no controller.db yet; run autocontroller once to activate it')
     # Never upgrade the schema here: only the controller's locked activation upgrades it and then imports the OMO roles
     # (issue #118). A database below the current schema would otherwise be upgraded without that import.
-    found = storage.read_schema_version(db)
-    if found != storage.SCHEMA_VERSION:
-        raise lifecycle.LifecycleError(f'controller.db is not at schema {storage.SCHEMA_VERSION} (found {found}); '
+    found = lifecycle.current_schema_version(ROOT)
+    if found is None:
+        raise lifecycle.LifecycleError('no controller.db yet; run autocontroller once to activate it')
+    if found > storage.SCHEMA_VERSION:
+        raise lifecycle.LifecycleError(f'controller.db is at schema {found}; this release supports {storage.SCHEMA_VERSION}')
+    if found < storage.SCHEMA_VERSION:
+        raise lifecycle.LifecycleError(f'controller.db is at schema {found}, not {storage.SCHEMA_VERSION}; '
                                        'start autocontroller once to upgrade it before changing roles')
     store=storage.Store(db)
     try:
