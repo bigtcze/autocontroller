@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -18,6 +19,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'tests'))
 import lifecycle as lc  # noqa: E402
+import onboarding  # noqa: E402
 import release_artifacts as ra  # noqa: E402
 from test_lifecycle_update import World  # noqa: E402
 import storage  # noqa: E402
@@ -473,6 +475,118 @@ class StatusTest(unittest.TestCase):
         self.assertIn('previous kept for rollback: v0.9.0', lines)
         self.assertIn('rollback/incoming: present (an earlier transition did not finish; '
                       'run `autocontroller update --recover`)', lines)
+
+
+class ProjectDiagnosticsTest(unittest.TestCase):
+    """project_diagnostics: known/unresolved/unknown guard evidence, unavailable state, waits, and read-only access."""
+    NOW = 1_000_000.0
+    NAME = 'demo-1234'
+
+    def setUp(self):
+        self.world = World()
+        self.addCleanup(self.world.cleanup)
+        self.target = self.world.install
+        self.state = self.target / 'state'
+        (self.target / 'config.json').write_text(json.dumps({'projects': [
+            {'name': self.NAME, 'repo': 'example-owner/demo', 'enabled': True}]}))
+
+    def register(self):
+        db = cdb.register_project(self.state, self.NAME, 'example-owner/demo', self.target / self.NAME)
+        return db
+
+    def diagnostics(self):
+        return lc.project_diagnostics(self.target, self.NAME, now=self.NOW)
+
+    def boot_id(self):
+        return Path(lc.BOOT_ID_FILE).read_text(encoding='utf-8').strip()
+
+    def dead_pid(self):
+        child = subprocess.Popen([sys.executable, '-c', 'pass'])
+        child.wait()
+        return child.pid
+
+    def test_live_guard_process_is_known_activity_and_opencode_is_not_queried(self):
+        self.register()
+        child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)', 'opencode-project-safe'])
+        self.addCleanup(lambda: (child.kill(), child.wait()))
+        cdb.seed_marker(self.state, self.NAME, {'title': 'demo task', 'status': 'running', 'pid': child.pid,
+                                                'boot_id': self.boot_id(), 'started': self.NOW - 100,
+                                                'last_resume': self.NOW - 50, 'resume_attempts': 2})
+        d = self.diagnostics()
+        self.assertEqual(d['execution']['guard'], 'live')
+        self.assertEqual(d['execution']['resume_attempts'], 2)
+        self.assertEqual(d['execution']['last_resume']['age_seconds'], 50)
+        self.assertNotIn('pending marker without a live guard process', d['problems'])
+        self.assertEqual(d['opencode'], 'not queried by diagnostics')
+
+    def test_marker_whose_guard_is_not_running_is_an_unresolved_execution_problem(self):
+        self.register()
+        cdb.seed_marker(self.state, self.NAME, {'title': 'demo task', 'status': 'running', 'pid': self.dead_pid(),
+                                                'boot_id': self.boot_id(), 'started': self.NOW - 100})
+        d = self.diagnostics()
+        self.assertEqual(d['execution']['guard'], 'not running')
+        self.assertIn('not proof of live OpenCode execution', d['execution']['assessment'])
+        self.assertIn('pending marker without a live guard process', d['problems'])
+
+    def test_marker_without_a_pid_is_unknown_evidence_not_a_live_or_dead_guess(self):
+        self.register()
+        cdb.seed_marker(self.state, self.NAME, {'title': 'demo task', 'status': 'running', 'started': self.NOW - 100})
+        d = self.diagnostics()
+        self.assertEqual(d['execution']['guard'], 'unknown')
+        self.assertIn('pending marker: guard liveness unknown', d['problems'])
+
+    def test_missing_controller_db_is_unknown_and_is_not_created(self):
+        d = self.diagnostics()
+        self.assertEqual((d['state'], d['controller_db'], d['problems']), ('unknown', 'not activated yet', []))
+        self.assertFalse((self.state / storage.DB_NAME).exists())
+        # The stable shape keeps every evidence key, and the CLI renders them as unknown instead of raising KeyError.
+        self.assertIsNone(d['task'])
+        self.assertIsNone(d['recovery'])
+        self.assertIsNone(d['unsafe_process_group'])
+        self.assertIsNone(d['memory_interrupt_pending'])
+        text = '\n'.join(onboarding.project_lines(d))
+        self.assertIn('execution: unknown (controller.db not activated yet)', text)
+        self.assertIn('waiting: unknown (controller.db not activated yet)', text)
+
+    def test_unreadable_controller_db_is_reported_as_a_problem(self):
+        self.state.mkdir(parents=True, exist_ok=True)
+        (self.state / storage.DB_NAME).write_bytes(b'this is not a sqlite database' * 200)
+        d = self.diagnostics()
+        self.assertEqual(d['controller_db'], 'unreadable')
+        self.assertEqual(d['problems'], ['controller.db unreadable'])
+        self.assertIsNone(d['task'])
+        self.assertIsNone(d['memory_interrupt_pending'])
+        text = '\n'.join(onboarding.project_lines(d))
+        self.assertIn('last progress: unknown (controller.db unreadable)', text)
+        self.assertIn('recovery: unknown (controller.db unreadable)', text)
+
+    def test_unknown_project_raises_lifecycle_error(self):
+        with self.assertRaises(lc.LifecycleError):
+            lc.project_diagnostics(self.target, 'no-such-project', now=self.NOW)
+
+    def test_task_retry_and_worker_backoff_report_remaining_duration(self):
+        db = self.register()
+        worker = SimpleNamespace(name=self.NAME, db=storage.Store(db))
+        self.addCleanup(worker.db.close)
+        cdb.seed_checkpoint(worker, {'kind': 'issue', 'number': 9, 'url': '', 'phase': 'code'})
+        cdb.seed_retry(worker, 'issue:9', {'failures': 1, 'until': self.NOW + 600, 'reason': 'rate limited'})
+        with worker.db.write() as tx:
+            tx.set_backoff(self.NAME, failures=2, until=self.NOW + 120, reason='infra down')
+        d = self.diagnostics()
+        self.assertEqual(d['waiting']['task_retry']['remaining_seconds'], 600)
+        self.assertEqual(d['waiting']['worker_backoff']['remaining_seconds'], 120)
+        self.assertEqual(d['waiting']['task_retry']['reason'], 'rate limited')
+        self.assertTrue(d['state'].startswith('WAITING until '), d['state'])
+        self.assertTrue(d['next_step'].startswith('no action: task retry waits until'), d['next_step'])
+
+    def test_diagnostics_never_modify_controller_db(self):
+        self.register()
+        cdb.seed_marker(self.state, self.NAME, {'title': 'demo task', 'status': 'running', 'pid': self.dead_pid(),
+                                                'boot_id': self.boot_id(), 'started': self.NOW - 100})
+        db = self.state / storage.DB_NAME
+        before = hashlib.sha256(db.read_bytes()).hexdigest()
+        self.diagnostics()
+        self.assertEqual(hashlib.sha256(db.read_bytes()).hexdigest(), before)
 
 
 if __name__ == '__main__':

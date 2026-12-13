@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 import fcntl
 from urllib.parse import quote
 
@@ -614,12 +615,14 @@ def roles_action(argv):
     print('Changes take effect after: systemctl --user restart autocontroller-runtime.service')
 
 
-def status_action():
+def status_action(project=None):
     """Read-only summary, then the existing systemctl status output.
 
+    With a project name or repository, prints only that project's read-only diagnostics.
     An unreadable unit state prints `service: unknown` and does not raise: status is a report, and the
     systemctl status output below still shows what the unit is doing. Only the summary line changes.
     """
+    if project is not None: return project_status_action(project)
     try:
         active=lifecycle.service_active()
     except lifecycle.LifecycleError:
@@ -628,8 +631,92 @@ def status_action():
     run('systemctl','--user','status','autocontroller.service','--no-pager')
 
 
-def doctor_action():
-    """Existing preflight and controller check, plus install integrity. Exits nonzero on any failure."""
+def project_lines(d):
+    """Human-readable lines for one project_diagnostics dict (the CLI renders; lifecycle decides)."""
+    proj=d['project']; task=d['task']; ex=d['execution']; wait=d['waiting']; prog=d['progress']
+    def age(a): return 'unknown' if a['at'] is None else f"{a['at']} ({a['age_seconds']}s ago)"
+    lines=[f"project {proj['name']} ({proj['repo']}): {'enabled' if proj['enabled'] else 'disabled'}",
+           f"state: {d['state']}"]
+    if d['controller_db']!='readable':
+        # Evidence is unavailable: the unknown reason replaces every section that needs controller.db.
+        unknown=f"unknown (controller.db {d['controller_db']})"
+        lines+=[f"task: {unknown}", f"execution: {unknown}", f"waiting: {unknown}",
+                f"last progress: {unknown}", f"recovery: {unknown}"]
+        lines.append(f"next step: {d['next_step']}")
+        return lines
+    lines.append(f"task: {'none' if task is None else ' '.join(f'{k}={task[k]}' for k in ('kind','number','phase','pr_number') if task.get(k) is not None)}"
+                 + ('' if task is None or not task.get('url') else f" url={task['url']}"))
+    if ex['pending']:
+        lines.append(f"execution: pending wrapper marker status={ex['status']} title={ex['title']} session_id={ex['session_id']} "
+                     f"started={age(ex['started'])} last_resume={age(ex['last_resume'])} resume_attempts={ex['resume_attempts']}")
+        lines.append(f"guard process: {ex['guard']} ({ex['assessment']})")
+    else:
+        lines.append('execution: no pending wrapper marker')
+    lines.append('opencode: not queried by diagnostics (no session activity is claimed)')
+    if wait['task_retry']: lines.append(f"waiting: task retry until {wait['task_retry']['until']} ({wait['task_retry']['remaining_seconds']}s left): {wait['task_retry']['reason']}")
+    if wait['worker_backoff']: lines.append(f"waiting: worker backoff until {wait['worker_backoff']['until']} ({wait['worker_backoff']['remaining_seconds']}s left): {wait['worker_backoff']['reason']}")
+    if wait['shared_ai_quota_blocked']: lines.append('waiting: shared AI quota is blocked')
+    if d['drain']['requested']: lines.append(f"drain: requested (live={d['drain']['live']}, install-wide)")
+    if d['unsafe_process_group']: lines.append(f"unsafe process group: {d['unsafe_process_group']['pgid']}")
+    if d['memory_interrupt_pending']: lines.append('memory interrupt: pending')
+    lines.append(f"last progress: task started {age(prog['task_started'])}; marker last resume {age(prog['marker_last_resume'])}; "
+                 f"checkpointed {age(prog['marker_checkpointed'])}; settled {age(prog['marker_settled'])}")
+    notice=prog['newest_notice']
+    lines.append('newest notice: none' if notice is None else f"newest notice: {notice['message']} ({age(notice)})")
+    rec=d['recovery']
+    lines.append('recovery: none' if rec is None else f"recovery: count={rec['count']} fresh_root_due={rec['fresh_root_due']} phase={rec['phase']}")
+    req=d['recovery_request']
+    if req['pending']:
+        r=req['request']
+        lines.append('recovery request: pending' + ('' if r['valid'] else ' (malformed; the controller rejects it)')
+                     + f" requested {age(r)}")
+    result=req['latest_result']
+    if result: lines.append(f"recovery result: {result.get('status')} at {result.get('at')}: {result.get('message')}")
+    lines.append(f"next step: {d['next_step']}")
+    return lines
+
+
+def recover_action(project, *, yes=False, environ=None, ask=input, clock=time.monotonic, sleep=time.sleep):
+    """`recover <project>`: submit one operator request, then wait a bounded time for the running controller's outcome.
+
+    The request is only written (lifecycle.submit_project_recovery); the controller alone stops the owned execution.
+    Shared gates (quota, drain, GitHub cooldowns, CI and review evidence) are never bypassed.
+    """
+    lifecycle.refuse_agent(os.environ if environ is None else environ,'recover')
+    entry=lifecycle.resolve_project(ROOT,project)
+    name=entry['name']
+    lifecycle.confirm(f'recover {name}: stop its owned OpenCode execution and resume the same task',yes=yes,ask=ask)
+    submitted=lifecycle.submit_project_recovery(ROOT,project)
+    state_dir=ROOT/'state'
+    deadline=clock()+lifecycle.RECOVERY_WAIT_SECONDS
+    while True:
+        result=lifecycle.read_recovery_result(state_dir,name)
+        if result and result.get('nonce')==submitted['nonce'] and result.get('status') in ('completed','failed','rejected'):
+            return f"recovery {result['status']}: {result.get('message','')}"
+        if clock()>=deadline: break
+        sleep(lifecycle.RECOVERY_POLL_SECONDS)
+    if not lifecycle.controller_running(ROOT):
+        return ('recovery request is pending, but the controller does not appear to be running; it is processed when the '
+                f'controller starts. Check: autocontroller status {name}')
+    return f'recovery request pending; check: autocontroller status {name}'
+
+
+def project_status_action(project, *, doctor=False):
+    """`status <project>` (read-only report) and `doctor <project>` (same report plus problems; nonzero when any)."""
+    d=lifecycle.project_diagnostics(ROOT,project)
+    for line in project_lines(d): print(line)
+    if doctor:
+        for problem in d['problems']: print(f'FAILED: {problem}')
+        if d['problems']: raise lifecycle.LifecycleError(f"doctor found {len(d['problems'])} problem(s) for {d['project']['name']}")
+        print(f"doctor: no problems for {d['project']['name']}")
+
+
+def doctor_action(project=None):
+    """Existing preflight and controller check, plus install integrity. Exits nonzero on any failure.
+
+    With a project name or repository, only that project's read-only diagnostics run (no global checks).
+    """
+    if project is not None: return project_status_action(project,doctor=True)
     unit_dir,bin_dir=unit_and_bin_dirs()
     failures,warnings=lifecycle.diagnose(ROOT,unit_dir=unit_dir,bin_dir=bin_dir)
     for line in warnings: print(f'warning: {line}')
@@ -658,7 +745,7 @@ def main():
     if len(sys.argv)>1 and sys.argv[1]=='roles':
         os.umask(0o077); roles_action(sys.argv[2:]); return
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action',nargs='?',default='add',choices=['add','status','logs','doctor','memory','start','stop','update','rollback','uninstall','remove'])
+    parser.add_argument('action',nargs='?',default='add',choices=['add','status','logs','doctor','recover','memory','start','stop','update','rollback','uninstall','remove'])
     parser.add_argument('url',nargs='?')
     parser.add_argument('subject',nargs='?',help='memory: "inspect" (read-only)')
     parser.add_argument('--query',help='memory inspect: one read-only search of the project memory')
@@ -690,7 +777,7 @@ def main():
         memory_inspect_action(args); return
     if args.action=='memory' and args.url is not None:
         raise ValueError('memory subcommand must be "inspect"')
-    if args.action=='status': status_action();return
+    if args.action=='status': status_action(args.url);return
     if args.action=='logs': run('journalctl','--user','-u','autocontroller.service','-n','50','-f');return
     if args.action=='start':
         run('systemctl','--user','start','autocontroller-runtime.service')
@@ -699,7 +786,10 @@ def main():
         run('systemctl','--user','stop','autocontroller.service')
         run('systemctl','--user','stop','autocontroller-runtime.service'); return
     if args.action=='memory': run(sys.executable,str(ROOT/'memory.py'),'--health');return
-    if args.action=='doctor': doctor_action();return
+    if args.action=='doctor': doctor_action(args.url);return
+    if args.action=='recover':
+        if args.url is None: raise lifecycle.LifecycleError('recover needs a project: autocontroller recover <project>')
+        print(recover_action(args.url,yes=args.yes)); return
     with (ROOT/'onboarding.lock').open('a') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         onboard(args.url)

@@ -19,6 +19,7 @@ import os
 import re
 import secrets
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -1834,6 +1835,481 @@ def status_lines(target: Path, *, active: bool | None) -> list[str]:
     else:
         lines.append('last update: none recorded')
     return lines
+
+
+# ---- per-project diagnostics (read-only; issue #135 slice 1) ------------------------------
+# One dict per project: the shape the V2 management API will expose; the CLI only renders it.
+# Never creates, migrates or writes controller.db, never calls GitHub, AI or OpenCode, never signals a process.
+DIAGNOSTICS_SCHEMA = 1
+GUARD_PROCESS_MARK = b'opencode-project-safe'
+BOOT_ID_FILE = Path('/proc/sys/kernel/random/boot_id')
+GUARD_ASSESSMENT = {
+    'live': 'guard process is running: wrapper activity observed (OpenCode sessions not queried)',
+    'not running': 'unresolved execution: pending marker only; not proof of live OpenCode execution, may be stale',
+    'unknown': 'unknown: guard process liveness could not be read',
+}
+
+
+def resolve_project(target: Path, value) -> dict:
+    """The configured entry named by project NAME or by its repository (OWNER/REPO or GitHub URL). Unknown refuses."""
+    doc = _read_json(target / 'config.json')
+    if not isinstance(doc, dict) or not isinstance(doc.get('projects'), list):
+        raise LifecycleError('config.json is unreadable; no project can be resolved')
+    text = str(value).strip()
+    try:
+        repo = canonical_repo(text).lower()
+    except LifecycleError:
+        repo = None
+    found = [p for p in doc['projects'] if isinstance(p, dict) and (
+        p.get('name') == text or (repo is not None and str(p.get('repo', '')).lower() == repo))]
+    if len(found) != 1:
+        raise LifecycleError(f'{text} is not a configured project; use its name or OWNER/REPO')
+    if not isinstance(found[0].get('name'), str) or not PROJECT_NAME.fullmatch(found[0]['name']):
+        raise LifecycleError('configured project name is unsafe')
+    return found[0]
+
+
+def _age(stamp, now: float) -> dict:
+    """{at, age_seconds} for an epoch stamp that has passed; both None when absent or non-positive."""
+    if not isinstance(stamp, (int, float)) or isinstance(stamp, bool) or stamp <= 0:
+        return {'at': None, 'age_seconds': None}
+    return {'at': _iso_utc(float(stamp)), 'age_seconds': max(0, int(now - float(stamp)))}
+
+
+def _pending_wait(stamp, now: float, **fields):
+    """{until, remaining_seconds, ...} while the epoch ``stamp`` lies in the future; None otherwise."""
+    try:
+        until = float(stamp)
+    except (TypeError, ValueError):
+        return None
+    if until <= now:
+        return None
+    return {'until': _iso_utc(until), 'remaining_seconds': int(until - now), **fields}
+
+
+def guard_liveness(marker: dict) -> str:
+    """Read-only mirror of the wrapper's previous_guard_alive: 'live', 'not running' or 'unknown'.
+
+    Same checks in the same order: pid, then boot_id, then the guard's own command line in /proc. Never signals.
+    """
+    pid = marker.get('pid')
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return 'unknown'
+    marker_boot = marker.get('boot_id')
+    try:
+        this_boot = BOOT_ID_FILE.read_text(encoding='utf-8').strip()
+    except OSError:
+        this_boot = None
+    if marker_boot and this_boot is None:
+        return 'unknown'  # the boot cannot be compared, so the pid may belong to an earlier boot
+    if marker_boot and marker_boot != this_boot:
+        return 'not running'  # a guard from an earlier boot is not running now
+    try:
+        cmdline = Path(f'/proc/{pid}/cmdline').read_bytes()
+    except FileNotFoundError:
+        return 'not running'
+    except OSError:
+        return 'unknown'
+    return 'live' if GUARD_PROCESS_MARK in cmdline.replace(b'\0', b' ') else 'not running'
+
+
+def _next_step(problems: list[str], task, retry_wait, backoff_wait, quota_blocked: bool, recovery,
+               pending_request: bool = False) -> str:
+    """One deterministic action line, from the first matching condition."""
+    if problems:
+        return NEXT_STEP_BY_PROBLEM.get(problems[0], 'see problems above')
+    if pending_request:
+        return 'no action: a recovery request is pending; the running controller processes it on its next pass'
+    if retry_wait:
+        return f'no action: task retry waits until {retry_wait["until"]}'
+    if backoff_wait:
+        return f'no action: worker backs off until {backoff_wait["until"]}'
+    if quota_blocked and task and task.get('phase') in RECOVERY_STATUS_PHASES:
+        return 'no action: waiting for the shared AI quota'
+    if recovery:
+        return 'no action: a recovery record exists; the controller resumes it on its next pass'
+    if task is None:
+        return 'no action: no unfinished task; the controller selects work on its next pass'
+    return 'no action: the controller reconciles the unfinished task on its next pass'
+
+
+NEXT_STEP_BY_PROBLEM = {
+    'controller.db unreadable': 'run autocontroller doctor; the controller remains the authority for state',
+    'project disabled with unfinished work': 're-enable it in config.json or remove it with autocontroller remove',
+    'pending marker without a live guard process': 'no live guard; the controller reconciles the marker on its next pass, do not release it by hand',
+    'pending marker: guard liveness unknown': 'check /proc for the guard pid before acting',
+    'unsafe process group recorded': 'the controller clears it once the group is gone; no new task starts until then',
+    'memory interrupt pending': 'the controller applies the memory interrupt on its next pass',
+    'live drain request': 'wait for the update or rollback to finish; the drain is withdrawn afterwards',
+    'malformed recovery request': 'the controller rejects and removes it on its next pass; resubmit with autocontroller recover',
+}
+
+
+def _unavailable(base: dict, problem: str) -> dict:
+    """Fill the full diagnostics shape when controller.db is missing or unreadable: every key present, evidence unknown.
+
+    ``problem`` is 'not activated yet' (no problem: nothing is activated) or 'unreadable' (a doctor problem).
+    """
+    unknown = f'unknown (controller.db {problem})'
+    absent = problem == 'not activated yet'
+    base.update(
+        state='unknown', controller_db=problem, problems=[] if absent else ['controller.db unreadable'],
+        task=None, execution={'pending': None, 'reason': unknown},
+        waiting={'task_retry': None, 'worker_backoff': None, 'shared_ai_quota_blocked': None, 'reason': unknown},
+        unsafe_process_group=None, memory_interrupt_pending=None,
+        recovery_request={'pending': None, 'request': None, 'latest_result': None},
+        progress={'task_started': _age(None, 0), 'marker_last_resume': _age(None, 0),
+                  'marker_checkpointed': _age(None, 0), 'marker_settled': _age(None, 0),
+                  'newest_notice': None, 'reason': unknown},
+        recovery=None,
+    )
+    base['next_step'] = ('no controller.db yet; start autocontroller once to activate it' if absent
+                         else NEXT_STEP_BY_PROBLEM['controller.db unreadable'])
+    return base
+
+
+def project_diagnostics(target: Path, project: str, now: float | None = None) -> dict:
+    """Read-only structured diagnostics for one configured project. Raises LifecycleError for an unknown project.
+
+    Sources: config.json (enabled flag), controller.db through one read-only Store (task, execution, retries,
+    backoff, recovery, notices, runtime, quota). OpenCode sessions are never queried; a guard process is only
+    checked through /proc. Unreadable evidence is reported as None or 'unknown', never inferred.
+    """
+    now = time.time() if now is None else now
+    entry = resolve_project(target, project)
+    name = entry['name']
+    disabled = not entry.get('enabled', True)
+    drain_requested = (target / 'state' / DRAIN_REQUEST).exists()
+    drain_live = drain_requested and _lifecycle_lock_held(target / LIFECYCLE_LOCK)
+    base = {'schema': DIAGNOSTICS_SCHEMA, 'project': {'name': name, 'repo': entry.get('repo'), 'enabled': not disabled},
+            'opencode': 'not queried by diagnostics', 'generated_at': _iso_utc(now),
+            'drain': {'requested': drain_requested, 'live': drain_live, 'scope': 'install-wide'}}
+    store, problem = _open_status_store(target / 'state' / storage.DB_NAME)
+    if store is None:
+        return _unavailable(base, problem)
+    try:
+        views = _project_views(store, name)
+        quota_blocked = _quota_blocked(store)
+        runtime = store.load_runtime(name)
+        backoff = store.load_backoff(name)
+        notices = store.load_notices(name)
+    except (storage.StorageError, sqlite3.Error, ValueError, TypeError, KeyError):
+        return _unavailable(base, 'unreadable')
+    finally:
+        store.close()
+    checkpoint = views['checkpoint'] or None
+    task = None if checkpoint is None else {k: checkpoint.get(k) for k in ('kind', 'number', 'url', 'phase', 'pr_number')}
+    key = f"{checkpoint.get('kind')}:{checkpoint.get('number')}" if checkpoint else 'selection:0'
+    retry = views['retries'].get(key)
+    retry_wait = None if retry is None else _pending_wait(retry.get('until'), now, key=key,
+                                                          failures=retry.get('failures'),
+                                                          reason=str(retry.get('reason') or '')[:STATUS_REASON_LIMIT])
+    backoff_wait = _pending_wait(backoff.get('until'), now, failures=backoff.get('failures'),
+                                 reason=str(backoff.get('reason') or '')[:STATUS_REASON_LIMIT])
+    marker = views['marker']
+    execution = {'pending': False}
+    if marker is not None:
+        guard = guard_liveness(marker)
+        execution = {'pending': True, 'status': marker.get('status'), 'title': marker.get('title'),
+                     'session_id': marker.get('session_id'), 'resume_attempts': marker.get('resume_attempts'),
+                     'started': _age(marker.get('started'), now), 'last_resume': _age(marker.get('last_resume'), now),
+                     'guard': guard, 'assessment': GUARD_ASSESSMENT[guard]}
+    recovery = views['recovery']
+    progress = {'task_started': _age(checkpoint.get('started'), now) if checkpoint else _age(None, now),
+                'marker_last_resume': _age(marker.get('last_resume') if marker else None, now),
+                'marker_checkpointed': _age(marker.get('checkpointed_at') if marker else None, now),
+                'marker_settled': _age(marker.get('settled_at') if marker else None, now),
+                'newest_notice': None}
+    if notices:
+        newest = max(notices.values(), key=lambda n: float(n.get('at') or 0))
+        progress['newest_notice'] = {'message': str(newest.get('message', ''))[:STATUS_REASON_LIMIT],
+                                     **_age(newest.get('at'), now)}
+    problems = []
+    if disabled and (task is not None or marker is not None):
+        problems.append('project disabled with unfinished work')
+    if marker is not None and execution['guard'] == 'not running':
+        problems.append('pending marker without a live guard process')
+    if marker is not None and execution['guard'] == 'unknown':
+        problems.append('pending marker: guard liveness unknown')
+    if runtime.get('unsafe_pgid'):
+        problems.append('unsafe process group recorded')
+    if runtime.get('memory_interrupt_pending'):
+        problems.append('memory interrupt pending')
+    if drain_live:
+        problems.append('live drain request')
+
+    state_dir = target / 'state'
+    request_path, _ = recovery_paths(state_dir, name)
+    pending_request = None  # None: no pending request file
+    if _no_symlink_file(request_path) and request_path.exists():
+        pending_request = {'pending': True, 'requested': _recovery_request_summary(state_dir, name, now)}
+    recovery_request = {'pending': pending_request is not None,
+                        'request': pending_request['requested'] if pending_request else None,
+                        'latest_result': read_recovery_result(state_dir, name)}
+    if pending_request is not None and not pending_request['requested']['valid']:
+        problems.append('malformed recovery request')
+    base.update({
+        'state': project_state(views, disabled=disabled, quota_blocked=quota_blocked, now=now),
+        'recovery_request': recovery_request,
+        'controller_db': 'readable', 'task': task,
+        'execution': execution,
+        'waiting': {'task_retry': retry_wait, 'worker_backoff': backoff_wait,
+                    'shared_ai_quota_blocked': bool(quota_blocked and task and task.get('phase') in RECOVERY_STATUS_PHASES)},
+        'unsafe_process_group': ({'pgid': runtime.get('unsafe_pgid'), 'boot_id': runtime.get('unsafe_boot_id')}
+                                 if runtime.get('unsafe_pgid') else None),
+        'memory_interrupt_pending': bool(runtime.get('memory_interrupt_pending')),
+        'progress': progress,
+        'recovery': None if recovery is None else {'count': recovery.get('count'),
+                                                    'fresh_root_due': recovery.get('fresh_root_due'),
+                                                    'phase': recovery.get('phase'), 'task': recovery.get('task')},
+        'problems': problems,
+    })
+    base['next_step'] = _next_step(problems, task, retry_wait, backoff_wait, quota_blocked, recovery,
+                                   pending_request=pending_request is not None)
+    return base
+
+
+# ---- project recovery mailbox (issue #135 slice 2) ----------------------------------------
+# state/projects/<name>/recovery.request is written by the submitter (exclusive create, 0600) and consumed by the
+# project's worker. recovery.result is written atomically by the worker. No controller.db schema change.
+# Clients never signal processes or mutate sessions or the database: only the running controller acts on a request.
+RECOVERY_REQUEST = 'recovery.request'
+RECOVERY_RESULT = 'recovery.result'
+RECOVERY_MAX_BYTES = 4096
+RECOVERY_RESULT_MAX_BYTES = 4096
+RECOVERY_STATUSES = ('in-progress', 'completed', 'failed', 'rejected')
+# Every task kind the controller owns. `selection` uses number 0; it is still unfinished work and recoverable.
+RECOVERY_TASK_KINDS = ('selection', 'issue', 'renovate', 'maintenance')
+RECOVERY_WAIT_SECONDS = 60.0
+RECOVERY_POLL_SECONDS = 1.0
+RECOVERY_REQUEST_KEYS = ('schema', 'nonce', 'requested_at', 'task', 'execution')
+RECOVERY_TASK_KEYS = ('kind', 'number', 'started')
+RECOVERY_EXECUTION_KEYS = ('session_id', 'title', 'started')
+RECOVERY_REASON_LIMIT = 300
+NONCE = re.compile(r'[0-9a-f]{32}')
+
+
+def recovery_paths(state_dir: Path, name: str) -> tuple[Path, Path]:
+    """(request, result) paths of one project under the controller's state directory. The name is validated first."""
+    if not PROJECT_NAME.fullmatch(name):
+        raise LifecycleError('configured project name is unsafe')
+    folder = state_dir / 'projects' / name
+    return folder / RECOVERY_REQUEST, folder / RECOVERY_RESULT
+
+
+def _no_symlink_file(path: Path) -> bool:
+    """True when path is a regular, non-symlink file (or absent). Anything else refuses the mailbox."""
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return stat.S_ISREG(mode)
+
+
+def validate_recovery_request(raw: bytes) -> dict:
+    """Strict shape check of a request file. Raises LifecycleError with a bounded, secret-free reason.
+
+    Only the keys the worker binds to are accepted; anything else is malformed. The task identity is the
+    checkpoint's kind, number and started value, so a re-created task with the same number never matches.
+    """
+    if len(raw) > RECOVERY_MAX_BYTES or not raw:
+        raise LifecycleError('recovery request has an invalid size')
+    try:
+        doc = json.loads(raw.decode('utf-8'))
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+        raise LifecycleError('recovery request is not valid JSON') from exc
+    if not isinstance(doc, dict) or set(doc) != set(RECOVERY_REQUEST_KEYS) or doc.get('schema') != 1:
+        raise LifecycleError('recovery request has an unexpected shape')
+    if not isinstance(doc['nonce'], str) or not NONCE.fullmatch(doc['nonce']):
+        raise LifecycleError('recovery request nonce is malformed')
+    stamp = doc['requested_at']
+    if not isinstance(stamp, (int, float)) or isinstance(stamp, bool) or stamp <= 0:
+        raise LifecycleError('recovery request time is malformed')
+    task = doc['task']
+    if not isinstance(task, dict) or set(task) != set(RECOVERY_TASK_KEYS):
+        raise LifecycleError('recovery request task binding is malformed')
+    if task['kind'] not in RECOVERY_TASK_KINDS:
+        raise LifecycleError('recovery request task kind is not recoverable')
+    if not isinstance(task['number'], int) or isinstance(task['number'], bool) or task['number'] < 0 \
+            or not isinstance(task['started'], (int, float)) or isinstance(task['started'], bool):
+        raise LifecycleError('recovery request task binding is malformed')
+    execution = doc['execution']
+    if execution is not None and (not isinstance(execution, dict) or set(execution) != set(RECOVERY_EXECUTION_KEYS)):
+        raise LifecycleError('recovery request execution binding is malformed')
+    if execution is not None:
+        if not isinstance(execution['session_id'], (str, type(None))) or not isinstance(execution['title'], (str, type(None))) \
+                or not isinstance(execution['started'], (int, float, type(None))) or isinstance(execution['started'], bool):
+            raise LifecycleError('recovery request execution binding is malformed')
+    return doc
+
+
+def read_recovery_request(state_dir: Path, name: str) -> tuple[dict | None, str | None]:
+    """(request, None) for a strictly valid request file; (None, reason) otherwise. Shared by submit, diagnostics and
+    the controller. Never follows a symlink, never reads more than RECOVERY_MAX_BYTES, never raises."""
+    request_path, _ = recovery_paths(state_dir, name)
+    try:
+        st = os.lstat(request_path)
+    except FileNotFoundError:
+        return None, 'request vanished'
+    except OSError:
+        return None, 'request unreadable'
+    if not stat.S_ISREG(st.st_mode):
+        return None, 'request is not a regular file'
+    if st.st_size <= 0 or st.st_size > RECOVERY_MAX_BYTES:
+        return None, 'recovery request has an invalid size'
+    try:
+        fd = os.open(request_path, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd, 'rb') as handle:
+            raw = handle.read(RECOVERY_MAX_BYTES + 1)
+    except OSError:
+        return None, 'request unreadable'
+    try:
+        return validate_recovery_request(raw), None
+    except LifecycleError as exc:
+        return None, str(exc)
+
+
+def _write_exclusive(path: Path, value: dict):
+    """Create path atomically-exclusively with mode 0600; refuses an existing file or a symlink (O_NOFOLLOW)."""
+    data = (json.dumps(value, sort_keys=True) + '\n').encode('utf-8')
+    # FileExistsError propagates untouched: the file belongs to someone else and must not be removed here.
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, 'wb') as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+    except BaseException:
+        # Only a file this call created (the descriptor was open) is removed after a failed write.
+        path.unlink(missing_ok=True)
+        raise
+
+
+def write_recovery_result(state_dir: Path, name: str, nonce: str | None, status: str, message: str, *,
+                          now: float | None = None):
+    """Atomically replace recovery.result (tmp + rename, 0600). Status and message are validated and bounded.
+
+    Only the running controller calls this for an outcome; it is shared so both sides agree on the file format.
+    """
+    if status not in RECOVERY_STATUSES:
+        raise LifecycleError('unknown recovery status')
+    _, result = recovery_paths(state_dir, name)
+    result.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    doc = {'schema': 1, 'nonce': nonce, 'status': status, 'message': str(message)[:RECOVERY_REASON_LIMIT],
+           'at': time.time() if now is None else float(now)}
+    tmp = result.with_name(f'.{result.name}.tmp')
+    tmp.unlink(missing_ok=True)
+    _write_exclusive(tmp, doc)
+    os.replace(tmp, result)
+
+
+def read_recovery_result(state_dir: Path, name: str) -> dict | None:
+    """The latest recovery outcome, or None. Never follows a symlink; reads at most RECOVERY_RESULT_MAX_BYTES + 1 and
+    treats an oversize file as absent."""
+    _, result = recovery_paths(state_dir, name)
+    if not _no_symlink_file(result):
+        return None
+    try:
+        fd = os.open(result, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd, 'rb') as handle:
+            raw = handle.read(RECOVERY_RESULT_MAX_BYTES + 1)
+    except OSError:
+        return None
+    if len(raw) > RECOVERY_RESULT_MAX_BYTES:
+        return None
+    doc = _read_json_bytes(raw)
+    if not isinstance(doc, dict):
+        return None
+    stamp = doc.get('at')
+    # Message and status are shown as stored (bounded when written); the time is rendered like the other stamps.
+    return {**doc, 'at': _iso_utc(float(stamp)) if isinstance(stamp, (int, float)) and not isinstance(stamp, bool) else None}
+
+
+def _recovery_request_summary(state_dir: Path, name: str, now: float) -> dict:
+    """Bounded, secret-free view of a pending request; a malformed file is reported as such, never executed."""
+    doc, _ = read_recovery_request(state_dir, name)
+    if doc is None:
+        return {'nonce': None, 'valid': False, **_age(None, now)}
+    return {'nonce': doc['nonce'], 'valid': True, 'task': doc['task'], 'execution': doc['execution'],
+            **_age(doc['requested_at'], now)}
+
+
+def _read_json_bytes(raw: bytes):
+    try:
+        return json.loads(raw.decode('utf-8'))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return None
+
+
+def controller_running(target: Path) -> bool:
+    """True only when ready.json names a live controller process (the existing pid + start-ticks rule). Never raises."""
+    doc = _read_json(target / 'state' / CONTROLLER_READY)
+    if not isinstance(doc, dict):
+        return False
+    pid = doc.get('pid')
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    return controller_ready(target / 'state', pid)
+
+
+def submit_project_recovery(target: Path, project: str, *, now: float | None = None) -> dict:
+    """Submit one project-scoped recovery request. The running controller alone executes it.
+
+    Refuses a disabled project, a project without unfinished work (no owned checkpoint and no pending marker),
+    an unsafe or symlinked mailbox, and a second request while one is pending (exclusive create). The binding
+    (task kind/number/started and, when a marker exists, its session_id/title/started) is read here and re-checked
+    by the controller before any action.
+    """
+    entry = resolve_project(target, project)
+    name = entry['name']
+    if not entry.get('enabled', True):
+        raise LifecycleError(f'{name} is disabled; enable it before requesting recovery')
+    store, problem = _open_status_store(target / 'state' / storage.DB_NAME)
+    if store is None:
+        raise LifecycleError(f'controller.db is {problem}; no recovery can be bound to a task')
+    try:
+        checkpoint = store.load_checkpoint(name)
+        marker = store.load_marker(name)
+    except (storage.StorageError, sqlite3.Error, ValueError, TypeError, KeyError) as exc:
+        raise LifecycleError('controller.db is unreadable; no recovery can be bound to a task') from exc
+    finally:
+        store.close()
+    if not checkpoint:
+        raise LifecycleError(f'{name} has no unfinished work to recover (no owned task)')
+    if not isinstance(checkpoint.get('started'), (int, float)) or isinstance(checkpoint.get('started'), bool):
+        raise LifecycleError(f'{name} task has no start time; its binding cannot be verified')
+    execution = None
+    if marker is not None:
+        execution = {'session_id': marker.get('session_id'), 'title': marker.get('title'),
+                     'started': marker.get('started')}
+    request = {'schema': 1, 'nonce': secrets.token_hex(16), 'requested_at': time.time() if now is None else float(now),
+               'task': {'kind': checkpoint.get('kind'), 'number': checkpoint.get('number'),
+                        'started': checkpoint.get('started')},
+               'execution': execution}
+    try:
+        validate_recovery_request((json.dumps(request, sort_keys=True) + '\n').encode('utf-8'))
+    except LifecycleError as exc:
+        raise LifecycleError(f'{name} task binding cannot be submitted: {exc}') from exc
+    state_dir = target / 'state'
+    request_path, _ = recovery_paths(state_dir, name)
+    folder = request_path.parent
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if not _no_symlink_file(request_path) or not _no_symlink_file(folder / RECOVERY_RESULT):
+        raise LifecycleError('recovery mailbox is not a regular file; refusing to use it')
+    # Publish atomically: a private temp file in the same folder, then os.link (fails if the request exists). The
+    # controller never sees a partial request.
+    tmp = folder / f'.{RECOVERY_REQUEST}.{request["nonce"]}.tmp'
+    _write_exclusive(tmp, request)
+    try:
+        os.link(tmp, request_path)
+    except FileExistsError as exc:
+        raise LifecycleError(f'{name} already has a pending recovery request; wait for its outcome') from exc
+    finally:
+        tmp.unlink(missing_ok=True)
+    return {'project': name, 'nonce': request['nonce'], 'requested_at': request['requested_at'],
+            'task': request['task'], 'execution': execution}
 
 
 # ---- remove one project -------------------------------------------------------------------

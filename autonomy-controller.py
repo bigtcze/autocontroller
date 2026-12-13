@@ -32,6 +32,7 @@ from typing import Any
 
 # Lives alongside the controller, never inside a repository checkout.
 import ai_quota
+import lifecycle
 import release_policy as releases
 import memory as learning
 import bootstrap_policy as bootstrap
@@ -78,6 +79,18 @@ class FatalWorkerError(ControllerError):
 
 class GitHubRateLimited(github_api.RateLimited, ControllerError):
     """GitHub throttled a call. Not an AI, task or checkpoint failure: the worker waits until `until`."""
+
+
+class RecoveryInterrupted(Exception):
+    """Unwinds run_wrapper after an operator recovery request terminated the wrapper group.
+
+    Not a task, AI or checkpoint failure: the caller processes the request and never applies retry, handoff or
+    fresh-root handling to it.
+    """
+
+
+class RecoveryStateUpdateFailed(ControllerError):
+    """The old execution was verifiably stopped, but recording the same-task resume failed. The outcome must say so."""
 
 
 class _FilterRejected(Exception):
@@ -1239,6 +1252,7 @@ class ProjectWorker:
         self.openc=resolve_opencode(global_cfg)
         self.interval=int(global_cfg.get("poll_seconds",300))
         self.current=None
+        self.stuck_recovery_identity=None  # mailbox entry we could not remove: ignored until its identity changes
         self.base_branch=str(cfg.get("base_branch","main"))
         self.release_cfg=cfg.get("release",{}) or {}
         # Qualification default applies only to the controller's own repository (see validate_config).
@@ -1565,10 +1579,245 @@ class ProjectWorker:
                 learning.record_failure(runtime.failed)  # untagged: an integrity or exhausted failure is never transient
                 raise
 
+    @property
+    def recovery_request_path(self) -> Path:
+        return lifecycle.recovery_paths(self.state_home,self.name)[0]
+
+    def recovery_entry_identity(self):
+        """(st_ino, st_mtime_ns, st_size) of the mailbox entry, or None when absent or unreadable."""
+        try:
+            st=os.lstat(self.recovery_request_path)
+        except OSError:
+            return None
+        return (st.st_ino,st.st_mtime_ns,st.st_size)
+
+    def recovery_request_pending(self) -> bool:
+        """True when a request entry (of any validity) exists and is not one this worker already failed to remove.
+
+        An entry that could not be removed is remembered by identity (inode, mtime, size). It stays non-pending until
+        its identity changes, so run() and _idle_wait never spin on it.
+        """
+        try:
+            if not os.path.lexists(self.recovery_request_path):
+                return False
+        except OSError:
+            return False
+        identity=self.recovery_entry_identity()
+        return identity is None or identity!=self.stuck_recovery_identity
+
+    def write_recovery_result(self, nonce: str|None, status: str, message: str):
+        """Shared result writer (lifecycle.write_recovery_result). A write failure is logged and never raised."""
+        try:
+            lifecycle.write_recovery_result(self.state_home,self.name,nonce,status,message)
+        except (OSError,lifecycle.LifecycleError) as exc:
+            LOG.warning("%s: recovery result not written: %s",self.name,exc)
+
+    def read_recovery_request(self) -> tuple[dict|None,str|None]:
+        """Shared strict reader (lifecycle.read_recovery_request): (request, None) or (None, bounded reason)."""
+        return lifecycle.read_recovery_request(self.state_home,self.name)
+
+    def request_stops_wrapper(self) -> bool|None:
+        """True only for a strictly valid request whose binding matches the live task now. Never raises.
+
+        A malformed, stale or mismatched request never stops a running execution: it is rejected later, with
+        nothing interrupted. None means the check itself failed (e.g. a busy database); the caller retries it.
+        """
+        try:
+            request,_=self.read_recovery_request()
+            return request is not None and self.recovery_binding_matches(request) is None
+        except (ControllerError,storage.StorageError,sqlite3.Error,OSError,ValueError,TypeError,KeyError):
+            return None
+
+    def recovery_binding_matches(self, request: dict) -> str|None:
+        """None when the request still binds to the live task (and marker); otherwise a bounded rejection reason."""
+        checkpoint=self.load_checkpoint()
+        if not checkpoint:
+            return "no unfinished task"
+        task=request["task"]
+        if (checkpoint.get("kind"),checkpoint.get("number"))!=(task["kind"],task["number"]):
+            return "task changed"
+        if float(checkpoint.get("started") or 0)!=float(task["started"]):
+            return "task was re-created"
+        marker=self.marker()
+        bound=request.get("execution")
+        if bound is None:
+            # Bound to "no execution": any marker now is a new run that started after the request.
+            if marker is not None:
+                return "execution changed (a new run started after the request)"
+            return None
+        if marker is None:
+            return "execution finished"
+        # Stable fields only: started is required; the guard fills in session_id/title after the marker exists, so
+        # those are compared only when the request recorded a non-null value.
+        if float(marker.get("started") or 0)!=float(bound["started"] or 0):
+            return "execution changed"
+        for field in ("session_id","title"):
+            if bound.get(field) is not None and marker.get(field)!=bound[field]:
+                return "execution changed"
+        return None
+
+    def guard_owned(self, pid: int) -> bool:
+        """True only when pid leads its own group and belongs to this project (environ name and cwd). Never raises."""
+        try:
+            if os.getpgid(pid)!=pid:
+                return False
+            environ=Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+            if f"AUTONOMY_PROJECT_NAME={self.name}".encode() not in environ:
+                return False
+            return Path(f"/proc/{pid}/cwd").resolve()==self.directory.resolve()
+        except OSError:
+            return False
+
+    def terminate_guard_group(self, marker: dict) -> str|None:
+        """Stop a live guard process group (pgid == pid) without the drain wait. None when gone; a reason when not verified.
+
+        Liveness is lifecycle.guard_liveness (the shared rule: pid, boot_id, then the guard's cmdline). 'unknown' fails
+        closed; only a 'live' verdict is signalled. Never signals our own running wrapper (self.current).
+        """
+        pid=marker.get("pid")
+        if not isinstance(pid,int) or isinstance(pid,bool) or pid<=0:
+            return "guard pid unknown; execution not verified" if marker.get("status")!="settled" else None
+        if self.current is not None and self.current.pid==pid:
+            return "guard is the current wrapper process"
+        verdict=lifecycle.guard_liveness(marker)
+        if verdict=="unknown":
+            return "guard liveness not verified"
+        if verdict!="live":
+            return None
+        # Pid reuse must not reach another project's guard: the group leader, the project name in its environment, and
+        # its working directory must all match before any signal. An unreadable value fails closed, never as "gone".
+        if not self.guard_owned(pid):
+            return "guard ownership not verified"
+        for sig,wait in ((signal.SIGTERM,10),(signal.SIGKILL,5)):
+            try: os.killpg(pid,sig)
+            except ProcessLookupError: pass
+            except PermissionError: return "guard group not signalable; not verified stopped"
+            deadline=time.monotonic()+wait
+            while self.group_alive(pid) and time.monotonic()<deadline:
+                time.sleep(0.5)
+            if not self.group_alive(pid):
+                return None
+        return "guard process group survived SIGKILL; not verified stopped"
+
+    def process_recovery_request(self):
+        """Process one pending operator request. Never raises: every outcome is recorded in recovery.result.
+
+        Called only from run(), inside its try block after the one-time startup validate (directly, or on the pass after
+        RecoveryInterrupted makes the loop continue). A request is never processed while the controller is stopping.
+
+        Order: stop a live guard group (fail closed), --interrupt-owned (rc 0 required), then retire_root(). Any failure
+        keeps the checkpoint and marker and leaves retry/backoff untouched. Shared quota, drain, GitHub cooldowns and
+        review/CI evidence are never touched here.
+        """
+        if self.stop.is_set():
+            return  # shutdown: leave the request pending for the next controller start
+        request,reason=self.read_recovery_request()
+        if request is None:
+            self.write_recovery_result(None,"rejected",f"request rejected: {reason}")
+            self.consume_recovery_request(None)
+            return
+        nonce=request["nonce"]
+        self.write_recovery_result(nonce,"in-progress","recovery accepted; verifying the bound task")
+        try:
+            self._process_bound_request(request)
+        except RecoveryStateUpdateFailed as exc:
+            LOG.critical("%s: recovery stopped the old execution but the checkpoint update failed: %s",self.name,exc)
+            self.write_recovery_result(nonce,"failed",f"recovery failed: {str(exc)[:240]}")
+        except (ControllerError,storage.StorageError,sqlite3.Error,OSError,ValueError,TypeError,KeyError) as exc:
+            LOG.warning("%s: recovery failed, checkpoint and marker retained: %s",self.name,exc)
+            self.write_recovery_result(nonce,"failed",f"recovery failed; checkpoint and marker kept: {str(exc)[:200]}")
+        finally:
+            self.consume_recovery_request(nonce)
+
+    def _process_bound_request(self, request: dict):
+        nonce=request["nonce"]
+        rejection=self.recovery_binding_matches(request)
+        if rejection:
+            self.write_recovery_result(nonce,"rejected",f"request rejected: {rejection}; nothing was interrupted or changed")
+            return
+        marker=self.marker()
+        if marker is not None:
+            observed=self.observe_pending()
+            if observed["state"]=="settled":
+                # Nothing is interrupted or retired. Only the local retry and backoff are cleared, so reconciliation
+                # is not delayed by them; the checkpoint, marker and recovery record are left to reconciliation.
+                checkpoint=self.load_checkpoint()
+                if checkpoint:
+                    self.clear_retry(f"{checkpoint['kind']}:{checkpoint['number']}")
+                self.worker_success()
+                self.write_recovery_result(nonce,"completed",self.honest_outcome_message(
+                    "work already completed; reconciliation takes over, nothing interrupted"))
+                return
+            guard_problem=self.terminate_guard_group(marker)
+            if guard_problem:
+                raise ControllerError(guard_problem)
+            if observed["state"]=="unstarted":
+                # No turn was admitted (the session id may be preallocated). The wrapper's --clear-unstarted re-verifies
+                # that nothing ran and only then removes the marker; a stopped guard may already have removed it.
+                if self.has_marker():
+                    self.clear_unstarted_marker()
+                self._resume_same_task(nonce,"no OpenCode turn had started; marker cleared and the same task resumes")
+                return
+            # command() raises ControllerError on any nonzero rc or timeout: an unverified interrupt never reaches retire.
+            command([sys.executable,self.wrapper,"--interrupt-owned"],cwd=self.directory,env=self.env(),timeout=90)
+            self.retire_root()
+            self._resume_same_task(nonce,"owned execution stopped and retired; same task resumes with a fresh root")
+            return
+        self._resume_same_task(nonce,"no execution was running; same task resumes")
+
+    def _resume_same_task(self, nonce: str, detail: str):
+        """Only after a verified stop: keep the checkpoint, resume the same task, clear local retry/backoff only."""
+        try:
+            checkpoint=self.load_checkpoint()
+            checkpoint["retry_same_task"]=True
+            # One transaction: the same-task resume, the cleared recovery record and the local retry/backoff agree.
+            with self.db.write() as tx:
+                tx.save_checkpoint(self.name,{k: v for k, v in checkpoint.items() if k != "revision"})
+                tx.set_recovery(self.name,None)
+                tx.clear_retry(self.name,checkpoint["kind"],int(checkpoint["number"]))
+                tx.set_backoff(self.name,failures=0,until=0.0,reason="")
+        except (storage.StorageError,sqlite3.Error,OSError,ValueError,TypeError,KeyError) as exc:
+            # The old execution is already stopped (and its root retired when one existed): never claim it was kept.
+            raise RecoveryStateUpdateFailed(f"recovery step done (any old root is already retired); checkpoint update failed: {str(exc)[:160]}") from exc
+        message=self.honest_outcome_message(detail)
+        self.write_recovery_result(nonce,"completed",message)
+
+    def honest_outcome_message(self, detail: str) -> str:
+        """Say what is still blocked. Recovery never claims development resumed while a shared gate holds."""
+        blockers=[]
+        try:
+            if self.quota_blocked(): blockers.append("the shared AI quota is blocked")
+            if drain_requested(self.state_home,self.lock_path): blockers.append("a live drain is requested")
+            runtime=self.db.load_runtime(self.name)
+            if runtime.get("unsafe_pgid"): blockers.append("an unsafe process group is pending")
+            if runtime.get("memory_interrupt_pending"): blockers.append("a memory interrupt is pending")
+        except (ControllerError,storage.StorageError,sqlite3.Error,OSError,ValueError,TypeError,KeyError):
+            # Best effort only: the recovery already happened, so this read never turns the outcome into a failure.
+            return f"{detail}; shared gates could not be read, so development may still be blocked"
+        if blockers:
+            return f"{detail}; development is still blocked: {', '.join(blockers)}"
+        return f"{detail}; the task resumes on the next pass"
+
+    def consume_recovery_request(self, nonce: str|None):
+        """Remove the request file after its outcome is recorded. Only the file with this nonce is removed."""
+        identity=self.recovery_entry_identity()
+        try:
+            current,_=self.read_recovery_request()
+            # Remove a malformed file, or the valid file with this nonce. A newer valid request stays for its own pass.
+            if current is None or nonce is None or current.get("nonce")==nonce:
+                self.recovery_request_path.unlink(missing_ok=True)
+        except OSError as exc:
+            # The entry stays: remember its identity so passes and waits do not spin on it. A changed entry is pending.
+            self.stuck_recovery_identity=identity
+            LOG.warning("%s: recovery request not removed (ignored until it changes): %s",self.name,exc)
+
     def run_wrapper(self,prompt:str,kind:str,number:int,phase:str="code",timeout_seconds:int|None=None)->tuple[int,str]:
         """One process group per cycle. Preserve wrapper checkpoint on termination."""
         if self.quota_blocked() or self.stop.is_set() or drain_requested(self.state_home,self.lock_path):
             return 75,"paid project dispatch deferred"
+        if self.recovery_request_pending():
+            # No new run while an operator request waits: nothing was started, so no retry or handoff applies.
+            raise RecoveryInterrupted("operator recovery request pending; no new run started")
         logdir=self.pdir/"logs"
         logdir.mkdir(parents=True,exist_ok=True,mode=0o700)
         name=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")+f"-{kind}-{number}-{time.time_ns()}.log"
@@ -1620,9 +1869,28 @@ class ProjectWorker:
             self.current=process
             deadline=time.monotonic()+int(timeout_seconds or self.global_cfg.get("cycle_timeout_seconds",14400))
             stopped=False
+            # The cause is decided once, when the loop stops the group, and branched on afterwards. Re-reading the clock
+            # after the kill wait could misread an operator request as a timeout (or the reverse).
+            stop_cause=None
             try:
+                request_seen=None  # identity of the last request entry evaluated; re-evaluated only when it changes
+                operator_verdict=False
                 while process.poll() is None:
-                    if self.stop.is_set() or time.monotonic()>deadline:
+                    if stop_cause is None:
+                        if self.stop.is_set():
+                            stop_cause="stop"
+                        else:
+                            identity=self.recovery_entry_identity() if self.recovery_request_pending() else None
+                            if identity is not None and identity!=request_seen:
+                                verdict=self.request_stops_wrapper()
+                                if verdict is not None:  # a failed check is retried on the next tick, not cached
+                                    request_seen=identity
+                                    operator_verdict=verdict
+                            if operator_verdict:
+                                stop_cause="operator"
+                        if stop_cause is None and time.monotonic()>deadline:
+                            stop_cause="deadline"
+                    if stop_cause is not None:
                         stopped=True
                         try: os.killpg(process.pid,signal.SIGTERM)
                         except ProcessLookupError: pass
@@ -1637,6 +1905,11 @@ class ProjectWorker:
                 self.drain_group(process.pid)
             finally:
                 self.current=None
+            if stop_cause=="operator":
+                # Operator interruption: the group is stopped, and no failure, retry, handoff or fresh-root path runs.
+                # The request itself is processed by run() (see RecoveryInterrupted).
+                self.prune_logs()
+                raise RecoveryInterrupted("operator recovery request")
             if self.global_cfg.get("_memory_runtime") is not None and not self.has_marker():
                 self.clear_memory_grant()
             # Only a turn the wrapper admitted is an attempt: it increments resume_attempts on the marker. A refusal
@@ -4889,11 +5162,14 @@ class ProjectWorker:
         return self.interval+idle_poll_offset(self.name,self.interval)
 
     def _idle_wait(self, seconds: float):
-        """Sleep up to `seconds`, waking every 5s so a drain request is noticed promptly."""
+        """Sleep up to `seconds`, waking every 5s so a drain request is noticed promptly.
+
+        A pending recovery request also wakes the wait (one stat per tick), so an unresolved poll cannot delay it.
+        """
         deadline=time.monotonic()+max(1,seconds)
         while not self.stop.is_set():
             left=deadline-time.monotonic()
-            if left<=0 or drain_requested(self.state_home, self.lock_path): return
+            if left<=0 or drain_requested(self.state_home, self.lock_path) or self.recovery_request_pending(): return
             self.stop.wait(min(5,left))
 
     def run(self):
@@ -4921,6 +5197,11 @@ class ProjectWorker:
                     self._validated=True
                     self.initialized.set()
                     self.notice("validated","GitHub Project and checkout validated",warning=False)
+                # Operator recovery: after the one-time startup validate (so startup readiness is not held by it),
+                # before the persisted backoff and the one_iteration gates.
+                if self.recovery_request_pending():
+                    self.process_recovery_request()
+                    continue
                 remaining=self.worker_ready()
                 if remaining>0:
                     self._idle_wait(min(remaining,self.interval))
@@ -4934,6 +5215,10 @@ class ProjectWorker:
                     self.notice("validated","GitHub Project and checkout validated",warning=False)
                 seconds=self.one_iteration()
                 self.worker_success()
+            except RecoveryInterrupted:
+                # The wrapper group was stopped for an operator request. No backoff, retry or handoff. The next pass
+                # processes the request at the top of the loop, inside this try block.
+                continue
             except GitHubRateLimited as exc:
                 # Not a task, AI or checkpoint failure: no backoff file, retry entry or quota change. Wait for the
                 # shared GitHub cooldown (or one interval, whichever is sooner) and resume automatically.
