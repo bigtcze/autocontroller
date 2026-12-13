@@ -58,10 +58,10 @@ The controller writes a sanitized record to `state/memory/health.json` (atomic, 
 
 - `healthy`: the controller runs, Engram is running, its socket and HTTP health answer, and the last functional probe passed.
 - `starting`, `retrying`: startup or bounded transient recovery is in progress.
-- `stopped`: intentional stop. The controller exited cleanly and Engram is controller-managed; this is not a failure.
+- `stopped`: intentional stop. The controller exited cleanly and Engram is controller-managed; this is not a failure. It counts only while the controller unit is `inactive` (or the recording controller is still shutting down).
 - `failed`: the controller or Engram failed (startup, exhausted recovery or another controller failure; see the cause), and the controller is not running. This is a failure, not an intentional stop.
 - `unhealthy`: the controller runs, but the Engram process, socket, HTTP health or probe is bad, or the probe is stale.
-- `unknown`: no or unreadable record. Evidence from a stopped or failed controller is reported as historical.
+- `unknown`: no or unreadable record. Evidence from a stopped or failed controller is reported as historical. A clean-stop record from an earlier run while the unit is not `inactive` also reads as `unknown` (or as `failed` when the unit is `failed`).
 
 The diagnostics dict is the reusable contract that a future management view can consume. It is not an existing API.
 

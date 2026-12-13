@@ -1924,9 +1924,9 @@ def _stamp(value) -> float | None:
     return float(value)
 
 
-def _sanitized_record(record) -> dict | None:
+def _sanitized_record(record, schema: int) -> dict | None:
     """The health record with every field the reader uses validated. A corrupt field reads as unknown, never a crash."""
-    if not isinstance(record, dict) or record.get('schema') != _health_schema():
+    if not isinstance(record, dict) or record.get('schema') != schema:
         return None
     out = dict(record)
     for key in ('controller', 'engram', 'retry', 'probe', 'last_failure'):
@@ -1944,11 +1944,6 @@ def _sanitized_record(record) -> dict | None:
     return out
 
 
-def _health_schema() -> int:
-    import memory as learning  # lazy: see engram_diagnostics
-    return learning.HEALTH_SCHEMA
-
-
 def engram_diagnostics(target: Path, *, unit: dict | None = None, now: float | None = None) -> dict:
     """Engram backend diagnostics. `unit` is lifecycle.unit_state() or None when it could not be read (unknown).
 
@@ -1958,7 +1953,7 @@ def engram_diagnostics(target: Path, *, unit: dict | None = None, now: float | N
     import memory as learning  # lazy: diagnostics must not load Engram code it never runs
     now = time.time() if now is None else now
     root = target / 'state' / 'memory'
-    record = _sanitized_record(_read_json(root / learning.HEALTH_FILE))
+    record = _sanitized_record(_read_json(root / learning.HEALTH_FILE), learning.HEALTH_SCHEMA)
     unit_state_name = unit.get('ActiveState') if isinstance(unit, dict) else None
     active = _read_json(root / 'active.json')
     active = active if isinstance(active, dict) else {}
@@ -2002,6 +1997,7 @@ def engram_diagnostics(target: Path, *, unit: dict | None = None, now: float | N
     historical = last if current is None else None
     problems: list[str] = []
     notes: list[str] = []
+    stale_stop = False  # a clean record from an earlier run while the unit is not inactive (see the stopped branch)
     if record is None:
         state = 'unknown'
         problems.append('no readable Engram health record (state/memory/health.json)')
@@ -2014,6 +2010,7 @@ def engram_diagnostics(target: Path, *, unit: dict | None = None, now: float | N
     elif phase == 'stopped' and marker in ('absent', 'transient'):
         # A clean record from an earlier run while the unit is not inactive (or not known): the controller may be
         # failing or starting before it records Engram. Never reported as an intentional stop.
+        stale_stop = True
         if unit_state_name == 'failed':
             state = 'failed'
             problems.append('last Engram record is a clean stop from an earlier run, but the controller unit is failed')
@@ -2076,7 +2073,7 @@ def engram_diagnostics(target: Path, *, unit: dict | None = None, now: float | N
         next_step = 'run autocontroller logs for the cause, fix it, then autocontroller start; never delete state/memory'
     elif state == 'unhealthy':
         next_step = 'run autocontroller logs; if Engram stays unhealthy: autocontroller stop, then autocontroller start; never delete state/memory'
-    elif problems and problems[0].startswith('last Engram record is a clean stop'):
+    elif stale_stop:
         next_step = 'run autocontroller logs to see whether the controller is failing or starting'
     else:
         next_step = 'run autocontroller doctor and autocontroller logs; the controller has not recorded Engram health yet'

@@ -150,6 +150,7 @@ class CandidateTest(unittest.TestCase):
         H.Harness.startup_error = None
         H.Harness.worker_initialized = True
         H.Harness.stop_event = None
+        H.Harness.recorded = []  # the runtime phase records of this test only; no leak between tests
         real_worker = H.FakeWorker
 
         def counting(cfg, global_cfg, stop, quota_lock):
@@ -377,6 +378,13 @@ class CandidateTest(unittest.TestCase):
             self.assertEqual(self.run_main(), 2)
         self.assertEqual(self.workers_built, [])
         self.assertFalse(self.marker.exists(), "no readiness published when the storage gate fails")
+        # The in-try `return 2` (after ActivationBusy) is a failed exit: the last record is failed with the cause,
+        # and a clean stop is never recorded for it.
+        recorded = readiness.MainReadinessTest.Harness.recorded
+        self.assertTrue(recorded, "the failed exit must record the runtime phase")
+        self.assertEqual(recorded[-1][0], "failed")
+        self.assertIsInstance(recorded[-1][1], storage.StorageError)
+        self.assertNotIn("stopped", [phase for phase, _ in recorded], "no clean stop is recorded for a failed exit")
 
     def test_candidate_with_live_drain_request_publishes_drain_ready(self):
         self.hold_lifecycle_lock()

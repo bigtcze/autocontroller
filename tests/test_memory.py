@@ -286,6 +286,11 @@ class RuntimeTests(unittest.TestCase):
         self.r.proc=None
     def test_transient_failure_is_verified_by_safe_probe_without_restart(self):
         """Both the health path (full=False) and the functional-probe path (full=True) recover, with no restart."""
+        # A first-try functional probe that succeeds records running with ok (no recovery involved).
+        with patch.object(self.r,'proc',running_process()),patch.object(self.r.api,'probe',return_value={'status':'ok'}):
+            self.assertTrue(self.r.verify(RecordingStop(),full=True))
+        doc=m.read_health(self.r.health)
+        self.assertEqual((doc['phase'],doc['probe']['result']),('running','ok'))
         for full,failing in ((False,'health'),(True,'probe')):
             with self.subTest(full=full):
                 stop=RecordingStop()
@@ -303,9 +308,17 @@ class RuntimeTests(unittest.TestCase):
             def __init__(self,*_a,**_k): pass
             def request(self,method,path,*_a,**_k): attempts.append(path); raise TimeoutError('timed out')
             def close(self): pass
-        stop=RecordingStop()
+        snapshots=[]
+        class SnapshotOnWait(RecordingStop):
+            # Captures the record during each retry wait: the phase written before attempt N is the retrying state.
+            def wait(self,timeout=None):
+                snapshots.append(m.read_health(self.snap_path)); return super().wait(timeout)
+        stop=SnapshotOnWait(); stop.snap_path=self.r.health
         with patch.object(self.r,'proc',running_process()),patch.object(m,'UnixHTTP',TimedOut),self.assertLogs('autocontroller.memory',level='WARNING') as logs:
             with self.assertRaisesRegex(m.MemoryError,'not verified: TimeoutError: timed out'):self.r.verify(stop)
+            self.assertEqual([s['retry'] for s in snapshots],[{'attempt':1,'attempts':3},{'attempt':2,'attempts':3}],
+                             'each retry wait follows a retrying record for its attempt')
+            self.assertEqual(snapshots[-1]['probe']['result'],'failed','the failed retry probe is recorded')
             self.assertEqual(len(attempts),3);self.assertEqual(stop.delays,[5,5])
             self.assertEqual(self.r.failed.read_text(),'','exhaustion records an untagged marker')
             self.assertIn('TimeoutError: timed out',' '.join(logs.output))
@@ -399,7 +412,8 @@ class RuntimeTests(unittest.TestCase):
         with patch.object(self.r,'proc',running_process()),patch.object(self.r.api,'health',side_effect=m.Unavailable('Engram unhealthy')),patch.object(self.r.api,'probe') as probe:
             self.assertFalse(self.r.verify(stop))
         probe.assert_not_called();self.assertEqual(stop.delays,[5]);self.assertFalse(self.r.failed.exists())
-        self.assertNotEqual(m.read_health(self.r.health).get('phase'),'failed','a stop is never recorded as a failure')
+        doc=m.read_health(self.r.health)
+        self.assertEqual((doc['phase'],doc['retry']),('retrying',{'attempt':1,'attempts':3}),'the stop leaves the attempt-1 retry state, never failed')
     def test_admission_waits_while_another_verification_runs_then_proceeds(self):
         gated=GatedStop();results={}
         class LockSignal:
@@ -430,13 +444,20 @@ class RuntimeTests(unittest.TestCase):
             with self.assertRaises(m.MemoryError):self.r.startup()
             stage.assert_not_called();start.assert_not_called()
     def test_first_install_from_pinned_bundle(self):
-        with patch.object(self.r,'start_process',side_effect=lambda folder:self.create_db_on_start(folder)),patch.object(self.r.api,'health',return_value={'version':'3.7.2'}):
+        seen_at_start=[]
+        def start_and_snapshot(folder):
+            seen_at_start.append(m.read_health(self.r.health).get('phase'))  # the record while Engram is starting
+            return self.create_db_on_start(folder)
+        with patch.object(self.r,'start_process',side_effect=start_and_snapshot),patch.object(self.r.api,'health',return_value={'version':'3.7.2'}):
             self.r.startup()
+        self.assertTrue(seen_at_start and set(seen_at_start)=={'starting'},'every Engram start follows a starting record: %r'%seen_at_start)
         self.assertEqual(self.r.current().name[:4],'gen-')
         self.assertEqual((self.r.current()/'engram').read_bytes(),PINNED_BYTES)
         self.assertEqual(json.loads(self.r.active.read_text()),{'generation':self.r.current().name,'version':'v3.7.2'})
         self.assertEqual(cdb.read_memory_counters(self.tmp.name,{}).get('upgrade_success_total'),1)
         self.bundle.install.assert_not_called()
+        doc=m.read_health(self.r.health)
+        self.assertEqual((doc['phase'],doc['probe']['result']),('running','ok'),'a successful startup records running with ok')
     def test_same_version_with_matching_binary_does_not_restage(self):
         old=self.old(version='v3.7.2',binary=PINNED_BYTES)
         with patch.object(self.r,'stage') as stage,patch.object(self.r,'start_process',return_value={'version':'3.7.2'}) as start,patch.object(self.r.api,'health',return_value={'version':'3.7.2'}):

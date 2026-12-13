@@ -100,10 +100,10 @@ State is in `state/controller.db`. The controller never rebuilds it from JSON on
 | --- | --- | --- |
 | `healthy` | The controller runs Engram; its process, socket and HTTP health answer and the last functional probe passed. | None. |
 | `starting`, `retrying` | Startup, or a bounded transient recovery, is in progress. | None. If `retrying` does not clear, run `autocontroller logs`. |
-| `stopped` | The controller stopped cleanly. Engram is controller-managed and is not expected to run on its own. `doctor` does not fail for this. | `autocontroller start` when you want memory back. |
+| `stopped` | The controller stopped cleanly. This counts only while the controller unit is `inactive` (or the recording controller is still shutting down). Engram is controller-managed and is not expected to run on its own. `doctor` does not fail for this. | `autocontroller start` when you want memory back. |
 | `failed` | Startup or recovery failed, and the controller is not running. `doctor` fails. The `last failure` line shows when and why. | Read `autocontroller logs`, fix the named cause, then `autocontroller start`. Do not delete `state/memory`. |
 | `unhealthy` | The controller runs, but the Engram process, socket, HTTP health or functional probe is bad, or the probe is stale. `doctor` fails. | Read `autocontroller logs`. If it stays unhealthy, `autocontroller stop` then `autocontroller start`. A foreign process that owns the socket must be stopped by its owner. Do not delete the store. |
-| `unknown` | No readable health record, or the unit state could not be read. `doctor` fails closed when the controller is expected to run. | Run `autocontroller doctor` and `autocontroller logs`. |
+| `unknown` | No readable health record, or the unit state could not be read. A clean-stop record from an earlier run while the unit is not `inactive` also reads as `unknown` (or as `failed` when the unit is `failed`). `doctor` fails closed when the controller is expected to run. | Run `autocontroller doctor` and `autocontroller logs`. |
 
 - `evidence: historical` means the controller is not running, so the probe and failure lines describe an earlier run.
 - `last failure` shows the current failure while the controller is `failed` or `retrying`. Otherwise it is shown as `historical`, and it does not make the current state a failure.

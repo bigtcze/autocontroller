@@ -369,7 +369,6 @@ class MainReadinessTest(unittest.TestCase):
         self.assertFalse(MainReadinessTest.Harness.marker_at_startup, 'stale marker removed before Engram startup')
         self.assertFalse(self.marker.exists())
         self.assertEqual(MainReadinessTest.Harness.observed, [], 'the worker loop must not start')
-        self.assertNotEqual(MainReadinessTest.Harness.recorded[-1][0], 'stopped', 'a failed exit is never a clean stop')
         # The controller's failure path records the failed phase with the startup cause, even before controller.db activation.
         self.assertEqual(MainReadinessTest.Harness.recorded[-1][0], 'failed')
         self.assertIsInstance(MainReadinessTest.Harness.recorded[-1][1], RuntimeError)
