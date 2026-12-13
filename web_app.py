@@ -1,0 +1,262 @@
+#!/usr/bin/env python3
+"""FastAPI adapter for the web service (issue #119). Imported only by the private venv python.
+
+Thin over management.py: routes, pydantic models and middleware only. Business rules stay in management.py.
+Started by `python3 management.py serve`, which execs this file with the venv interpreter.
+"""
+import argparse
+import hmac
+import ipaddress
+import sys
+from pathlib import Path
+from typing import Annotated
+
+from fastapi import Depends, FastAPI, Request
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from pydantic import BaseModel, Field
+
+import management as mgmt
+
+SAFE_METHODS = frozenset({'GET', 'HEAD', 'OPTIONS'})
+API_PREFIX = '/api/v1'
+GUI_NOT_INSTALLED = (
+    '<!doctype html><meta charset="utf-8"><title>AutoController</title>'
+    '<p>The AutoController web GUI is not installed. The API is available under /api/v1.</p>'
+)
+
+
+class SetupIn(BaseModel):
+    token: str = Field(max_length=256)
+    password: str = Field(max_length=mgmt.PASSWORD_MAX + 1)
+
+
+class LoginIn(BaseModel):
+    password: str = Field(max_length=mgmt.PASSWORD_MAX + 1)
+
+
+class PasswordIn(BaseModel):
+    current_password: str = Field(max_length=mgmt.PASSWORD_MAX + 1)
+    new_password: str = Field(max_length=mgmt.PASSWORD_MAX + 1)
+
+
+def _error(status: int, code: str, detail: str = '', headers: dict | None = None) -> JSONResponse:
+    return JSONResponse({'error': code, 'detail': detail}, status_code=status, headers=headers)
+
+
+def _secure(request: Request) -> bool:
+    return request.state.scheme == 'https'
+
+
+def _throttle_check(request: Request):
+    """Refuses (429 + Retry-After) while the client or the global key is locked."""
+    throttle = request.app.state.throttle
+    client = request.state.client
+    wait = max(throttle.retry_after(client), throttle.retry_after(mgmt.GLOBAL_THROTTLE_KEY))
+    if wait > 0:
+        return _error(429, 'rate_limited', 'too many failed attempts', {'Retry-After': str(wait)})
+    return None
+
+
+def _current_session(request: Request):
+    session = request.app.state.sessions.get(request.cookies.get(mgmt.SESSION_COOKIE))
+    return session
+
+
+def _require_session(request: Request) -> dict:
+    session = _current_session(request)
+    if session is None:
+        raise _Unauthorized()
+    return session
+
+
+class _Unauthorized(Exception):
+    pass
+
+
+def _require_csrf(request: Request, session: Annotated[dict, Depends(_require_session)]) -> dict:
+    token = request.headers.get('x-csrf-token', '')
+    if not hmac.compare_digest(token.encode('utf-8'), session['csrf'].encode('utf-8')):
+        raise _CsrfFailed()
+    return session
+
+
+class _CsrfFailed(Exception):
+    pass
+
+
+def create_app(install_root: Path, web: dict) -> FastAPI:
+    state = mgmt.web_state_dir(install_root)
+    state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # Corrupt auth.json raises here: the service refuses to start instead of offering login or setup.
+    mgmt.read_auth(state)
+    setup_path = mgmt.ensure_setup_token(state)
+    dist = install_root / 'web' / 'dist'
+    trusted = [ipaddress.ip_network(item, strict=False) for item in web['trusted_proxies']]
+
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+    app.state.sessions = mgmt.SessionStore()
+    app.state.throttle = mgmt.LoginThrottle()
+    app.state.setup_token_path = setup_path
+
+    @app.exception_handler(_Unauthorized)
+    async def _unauthorized(request: Request, exc: _Unauthorized):
+        return _error(401, 'unauthenticated', 'sign in first')
+
+    @app.exception_handler(_CsrfFailed)
+    async def _csrf(request: Request, exc: _CsrfFailed):
+        return _error(403, 'csrf_failed', 'missing or invalid X-CSRF-Token')
+
+    @app.exception_handler(mgmt.AuthError)
+    async def _auth_error(request: Request, exc: mgmt.AuthError):
+        return _error(503, 'auth_unavailable', str(exc))
+
+    @app.exception_handler(mgmt.ManagementError)
+    async def _management_error(request: Request, exc: mgmt.ManagementError):
+        return _error(422, 'invalid_request', str(exc))
+
+    @app.middleware('http')
+    async def _edge(request: Request, call_next):
+        """Resolves client/scheme/host once, enforces JSON + Origin on API mutations, adds security headers."""
+        try:
+            client, scheme, host = mgmt.resolve_request(
+                request.client.host if request.client else '', {k.lower(): v for k, v in request.headers.items()},
+                trusted)
+        except mgmt.ProxyHeaderError as exc:
+            return _error(400, 'bad_forwarded_headers', str(exc))
+        request.state.client = client
+        request.state.scheme = scheme
+        request.state.host = host
+        is_api = request.url.path.startswith(API_PREFIX + '/') or request.url.path == API_PREFIX
+        if is_api and request.method not in SAFE_METHODS:
+            media = request.headers.get('content-type', '').split(';')[0].strip().lower()
+            if media != 'application/json':
+                return _error(415, 'json_required', 'mutations require application/json')
+            origin = request.headers.get('origin')
+            if origin is not None and origin.lower() != f'{scheme}://{host}'.lower():
+                return _error(403, 'bad_origin', 'Origin does not match the external origin')
+        response = await call_next(request)
+        for name, value in mgmt.SECURITY_HEADERS.items():
+            response.headers[name] = value
+        if is_api:
+            response.headers['Cache-Control'] = 'no-store'
+        return response
+
+    def _session_response(token: str, csrf: str, request: Request, body: dict):
+        response = JSONResponse(body)
+        response.set_cookie(mgmt.SESSION_COOKIE, token, httponly=True, samesite='strict', secure=_secure(request),
+                            path='/', max_age=mgmt.SESSION_ABSOLUTE_SECONDS)
+        return response
+
+    @app.get(f'{API_PREFIX}/health')
+    async def health():
+        return {'status': 'ok'}
+
+    @app.get(f'{API_PREFIX}/setup')
+    async def setup_status():
+        return {'required': mgmt.read_auth(state) is None}
+
+    @app.post(f'{API_PREFIX}/setup')
+    async def setup(body: SetupIn, request: Request):
+        blocked = _throttle_check(request)
+        if blocked:
+            return blocked
+        throttle = request.app.state.throttle
+        if mgmt.read_auth(state) is not None:
+            return _error(409, 'already_configured', 'an admin already exists')
+        try:
+            mgmt.create_admin(state, body.password, body.token)
+        except mgmt.SetupTokenError as exc:
+            throttle.failure(request.state.client)
+            throttle.failure(mgmt.GLOBAL_THROTTLE_KEY)
+            return _error(403, 'invalid_setup_token', str(exc))
+        except mgmt.SetupError as exc:
+            return _error(409, 'already_configured', str(exc))
+        request.app.state.setup_token_path = None
+        token, csrf = request.app.state.sessions.create()
+        return _session_response(token, csrf, request, {'csrf_token': csrf})
+
+    @app.post(f'{API_PREFIX}/login')
+    async def login(body: LoginIn, request: Request):
+        blocked = _throttle_check(request)
+        if blocked:
+            return blocked
+        throttle = request.app.state.throttle
+        if not mgmt.verify_login(state, body.password):
+            throttle.failure(request.state.client)
+            throttle.failure(mgmt.GLOBAL_THROTTLE_KEY)
+            return _error(401, 'invalid_credentials', 'wrong password')
+        throttle.success(request.state.client)
+        token, csrf = request.app.state.sessions.create()
+        return _session_response(token, csrf, request, {'csrf_token': csrf})
+
+    @app.post(f'{API_PREFIX}/logout')
+    async def logout(request: Request, session: Annotated[dict, Depends(_require_csrf)]):
+        request.app.state.sessions.delete(request.cookies.get(mgmt.SESSION_COOKIE, ''))
+        response = JSONResponse({'status': 'ok'})
+        response.delete_cookie(mgmt.SESSION_COOKIE, path='/', httponly=True, samesite='strict',
+                               secure=_secure(request))
+        return response
+
+    @app.get(f'{API_PREFIX}/session')
+    async def session_status(session: Annotated[dict, Depends(_require_session)]):
+        return {'authenticated': True, 'csrf_token': session['csrf']}
+
+    @app.post(f'{API_PREFIX}/password')
+    async def password(body: PasswordIn, request: Request, session: Annotated[dict, Depends(_require_csrf)]):
+        blocked = _throttle_check(request)
+        if blocked:
+            return blocked
+        throttle = request.app.state.throttle
+        changed = mgmt.change_password(state, body.current_password, body.new_password)
+        if not changed:
+            throttle.failure(request.state.client)
+            throttle.failure(mgmt.GLOBAL_THROTTLE_KEY)
+            return _error(403, 'invalid_current_password', 'current password is wrong')
+        throttle.success(request.state.client)
+        current = request.cookies.get(mgmt.SESSION_COOKIE, '')
+        request.app.state.sessions.revoke_others(current)
+        return {'status': 'ok'}
+
+    @app.get(f'{API_PREFIX}/openapi.json')
+    async def openapi(session: Annotated[dict, Depends(_require_session)]):
+        return app.openapi()
+
+    @app.get('/{path:path}', include_in_schema=False)
+    async def gui(path: str):
+        if path == 'api' or path.startswith('api/'):
+            return _error(404, 'not_found', 'no such API route')
+        index = dist / 'index.html'
+        if not index.is_file():
+            return HTMLResponse(GUI_NOT_INSTALLED)
+        root = dist.resolve()
+        target = (dist / path).resolve() if path else index
+        if target.is_file() and target.is_relative_to(root):
+            return FileResponse(target)
+        return FileResponse(index)
+
+    return app
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description='AutoController web service (started by management.py serve).')
+    parser.add_argument('--install-root', type=Path, required=True)
+    args = parser.parse_args(argv)
+    install_root = args.install_root.resolve()
+    try:
+        web = mgmt.load_web_config(install_root)
+        app = create_app(install_root, web)
+    except mgmt.ManagementError as exc:
+        print(f'web service refused to start: {exc}', file=sys.stderr)
+        return 2
+    setup_path = app.state.setup_token_path
+    if setup_path is not None:
+        # Only the path is logged, never the token value.
+        print(f'first run: one-time setup token is in {setup_path}', file=sys.stderr)
+    import uvicorn
+    uvicorn.run(app, host=web['bind'], port=web['port'], proxy_headers=False, server_header=False,
+                workers=1, log_level='info')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

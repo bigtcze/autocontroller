@@ -33,6 +33,7 @@ from typing import Any
 # Lives alongside the controller, never inside a repository checkout.
 import ai_quota
 import lifecycle
+import management
 import release_policy as releases
 import memory as learning
 import bootstrap_policy as bootstrap
@@ -5237,9 +5238,15 @@ class ProjectWorker:
             self._idle_wait(seconds)
 
 
-def validate_config(config:dict):
+def validate_config(config:dict, require_projects:bool=True):
     if not isinstance(config,dict) or not isinstance(config.get("projects"),list):
         raise ControllerError("config.json must contain 'projects' array")
+    # Optional web section: one rule, owned by management.py (the web service reads the same section).
+    if "web" in config:
+        try:
+            management.validate_web_config(config["web"])
+        except management.ManagementError as exc:
+            raise ControllerError(str(exc)) from exc
     # Release source for `autocontroller update`; owner/repo only, never a URL or a flag.
     update_repo=config.get("update_repository","bigtcze/autocontroller")
     if not isinstance(update_repo,str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*",update_repo):
@@ -5301,7 +5308,7 @@ def validate_config(config:dict):
         if p["name"] in names or p["repo"].lower() in repos or p["directory"] in dirs or project_id in projects:
             raise ControllerError("Each enabled project must have its OWN GitHub Project, name, repo and checkout")
         names.add(p["name"]);repos.add(p["repo"].lower());dirs.add(p["directory"]);projects.add(project_id)
-    if not names: raise ControllerError("No enabled projects; configure per-project GitHub Projects before activation")
+    if require_projects and not names: raise ControllerError("No enabled projects; configure per-project GitHub Projects before activation")
 
 
 class ActivationBusy(Exception):

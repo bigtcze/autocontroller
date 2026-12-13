@@ -589,6 +589,7 @@ def stage_release(gh, repo: str, staging: Path, tag: str | None = None) -> dict:
 # checked here, then installed by the staged tree's own managed_runtime.py under the install root, before any stop.
 RUNTIME_LOCK = 'runtime.lock.json'
 RUNTIME_UNIT = 'autocontroller-runtime.service'
+WEB_UNIT = 'autocontroller-web.service'
 RUNTIME_INSTALL_TIMEOUT = 900
 SHA256_HEX = re.compile(r'[0-9a-f]{64}')
 
@@ -1420,7 +1421,9 @@ def uninstall(target: Path, *, unit_dir: Path, bin_dir: Path, environ, yes: bool
             raise LifecycleError('systemctl disable failed; program files left in place')
         if _owned_link(unit_dir / RUNTIME_UNIT, target) and systemctl('disable', '--now', unit=RUNTIME_UNIT) != 0:
             raise LifecycleError('systemctl disable --now of the runtime service failed; program files left in place')
-        for link in (unit_dir / UNIT, unit_dir / RUNTIME_UNIT, bin_dir / 'autocontroller'):
+        if _owned_link(unit_dir / WEB_UNIT, target) and systemctl('disable', '--now', unit=WEB_UNIT) != 0:
+            raise LifecycleError('systemctl disable --now of the web service failed; program files left in place')
+        for link in (unit_dir / UNIT, unit_dir / RUNTIME_UNIT, unit_dir / WEB_UNIT, bin_dir / 'autocontroller'):
             if _owned_link(link, target):
                 link.unlink()
         for name in ra.EXECUTABLE_PROGRAM_FILES + ra.DATA_PROGRAM_FILES + ra.GENERATED_FILES:

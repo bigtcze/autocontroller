@@ -313,7 +313,9 @@ class RepositoryContractTests(unittest.TestCase):
         # by validate_config, not by a global_cfg.get call).
         defaults = global_cfg_defaults()
         example = json.loads((ROOT / 'config.example.json').read_text(encoding='utf-8'))
-        self.assertEqual(set(defaults) | {'update_repository', 'projects'}, set(example))
+        self.assertEqual(set(defaults) | {'update_repository', 'projects', 'web'}, set(example))
+        # The optional web section is validated by management.validate_web_config (one rule, issue #119).
+        self.assertEqual(example['web'], {'bind': '0.0.0.0', 'port': 8790, 'trusted_proxies': []})
         for key, default in defaults.items():
             with self.subTest(key=key):
                 self.assertEqual(example[key], default)

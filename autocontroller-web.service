@@ -1,0 +1,17 @@
+[Unit]
+Description=AutoController web service (management GUI and API)
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 %h/scripts/autocontroller/management.py serve
+WorkingDirectory=%h/scripts/autocontroller
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=30
+UMask=0077
+NoNewPrivileges=true
+Environment=PYTHONUNBUFFERED=1
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+
+[Install]
+WantedBy=default.target
