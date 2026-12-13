@@ -20,8 +20,11 @@ python3 management.py web-env verify      # offline check that the venv imports 
 `install.sh` builds the same venv, links `autocontroller-web.service` into the user unit directory, and **enables and starts**
 the web unit (outside `--install-only`). A failure to enable or start it prints a warning and never blocks the
 controller. Under `--install-only` the installer only restarts a running web unit (`systemctl --user try-restart`) and
-never enables it. `python3-venv` is a prerequisite for the venv build, including for `--install-only`; on Debian and
-Ubuntu install it with `apt-get install python3-venv`. `autocontroller update` provisions the venv of the new release
+never enables it. When an update adds the web unit to an install that lacks it, the update links the unit, runs `systemctl --user daemon-reload`, and runs `systemctl --user enable --now autocontroller-web.service`. If either fails, the update still succeeds and prints a warning with the command to run by hand.
+`python3-venv` is a prerequisite for the venv build, including for `--install-only`; on Debian and
+Ubuntu install it with `apt-get install python3-venv`. The venv build downloads the hash-pinned wheels from PyPI. It runs
+pip with `--isolated`, which ignores pip configuration (`pip.conf`) and pip environment variables such as
+`PIP_INDEX_URL`, so a corporate mirror set that way is not used: the build always goes to the default index. `autocontroller update` provisions the venv of the new release
 before it swaps the program, and restarts the web unit after a committed update (a failed restart is a warning).
 
 To check or restart the service manually:
@@ -99,10 +102,16 @@ public TLS terminates there.
 - Every `/api/v1` route except health, setup status, setup, and login requires a session. There are no public API docs
   pages: the Swagger UI and ReDoc pages are disabled, and the schema (`/api/v1/openapi.json`) requires a session.
 - Sessions are server-side, keyed by a hash of the token, with an 8-hour idle timeout and a 7-day absolute lifetime.
-  A web restart drops all sessions; the next request returns 401 and the user signs in again.
+  Only real requests refresh the idle timer. An open event stream checks the session without refreshing it, so a
+  stream left open cannot keep an idle session alive; the stream ends when the session expires. A web restart drops
+  all sessions; the next request returns 401 and the user signs in again.
 - Login failures are throttled per resolved client (five failures in 15 min lock that client for 60 s, growing to
   15 min) and globally (100 failures in 15 min lock the global key for 60 s; a successful login does not clear it).
   The throttle is in memory and resets on restart.
+- **Trade-off of the global key.** The global limit protects the single admin account from guessing across many
+  clients, but it is shared. Sustained failures from many IP addresses (a distributed attempt, or a misconfigured
+  client) can lock the global key and delay admin login and password change for up to 60 s at a time, for as long as
+  the failures continue. The global lock does not affect the per-client limit or any session that already exists.
 - Every request body is capped at 1 MiB, checked before parsing. An oversized body gets `413 Content Too Large`
   (plain text from the framework), on every route including unauthenticated login.
 - The event stream re-checks its session on every poll: logout, revocation or expiry ends an open stream. A stream
@@ -171,6 +180,9 @@ pending change means `apply` (or a restart) is needed.
 ## Limitations
 
 - Web sessions are in memory; a web restart signs everyone out.
+- Old web venvs are never pruned. Each `web-env install` for a new `web-requirements.txt` adds a
+  `runtime/web-<sha12>/` directory and leaves the previous ones in place. They are small but accumulate across
+  releases; remove the ones no longer referenced by the installed `web-requirements.txt` by hand.
 - Web settings are read at start, so changing `web` needs a web-service restart.
 - The default `bind` is `0.0.0.0` (all interfaces). For remote access, set `bind` to loopback and put a reverse proxy
   in front, or firewall the port.

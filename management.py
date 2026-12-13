@@ -271,8 +271,16 @@ def _now() -> str:
     return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
 
 
+# X2: each scrypt call uses about 32 MiB, and the sync login/setup/password handlers run on a 40-thread pool. Without
+# a bound, concurrent unauthenticated requests could hold about 1.3 GiB at once. Two concurrent derivations keep the
+# peak near 64 MiB; a request waits for a slot rather than failing.
+SCRYPT_CONCURRENCY = 2
+_SCRYPT_SLOTS = threading.BoundedSemaphore(SCRYPT_CONCURRENCY)
+
+
 def _scrypt(password: str, salt: bytes, n: int, r: int, p: int, dklen: int) -> bytes:
-    return hashlib.scrypt(password.encode('utf-8'), salt=salt, n=n, r=r, p=p, maxmem=SCRYPT_MAXMEM, dklen=dklen)
+    with _SCRYPT_SLOTS:
+        return hashlib.scrypt(password.encode('utf-8'), salt=salt, n=n, r=r, p=p, maxmem=SCRYPT_MAXMEM, dklen=dklen)
 
 
 def validate_password(password) -> str:
@@ -483,8 +491,22 @@ class SessionStore:
             return session
 
     def alive(self, token) -> bool:
-        """True while the session still exists and is inside both lifetimes. Used by the event stream each loop."""
-        return self.get(token) is not None
+        """True while the session still exists and is inside both lifetimes. Used by the event stream each loop.
+
+        Read-only with respect to activity: it never updates last_seen, so an open stream cannot keep an idle
+        session alive past SESSION_IDLE_SECONDS. An expired session is removed, as in get()."""
+        if not token:
+            return False
+        key = _digest(token)
+        with self._lock:
+            session = self._sessions.get(key)
+            if session is None:
+                return False
+            now = self._clock()
+            if now - session['last_seen'] > SESSION_IDLE_SECONDS or now - session['created'] > SESSION_ABSOLUTE_SECONDS:
+                self._sessions.pop(key, None)
+                return False
+            return True
 
     def delete(self, token: str):
         with self._lock:
@@ -584,10 +606,10 @@ def config_digest(install_root: Path) -> str | None:
 
 
 def roles_digest(install_root: Path) -> str | None:
-    """sha256 of the canonical role rows in controller.db (same definition as managed_runtime._roles_digest)."""
+    """sha256 of the canonical role rows serve reads (same path rule and digest as managed_runtime._roles_digest)."""
     import storage
     try:
-        rows = storage.read_role_models(install_root / 'state' / storage.DB_NAME)
+        rows = storage.read_role_models(storage.role_db_path(os.environ, install_root))
     except Exception:
         return None
     return hashlib.sha256(json.dumps(rows, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()

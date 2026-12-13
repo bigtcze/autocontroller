@@ -729,20 +729,51 @@ def provision_web_venv(target: Path, stage: dict):
         raise LifecycleError(f'web venv build failed: {reason}; nothing changed')
 
 
-def ensure_web_unit_link(unit_dir: Path, target: Path) -> str | None:
+def ensure_web_unit_link(unit_dir: Path, target: Path) -> tuple[str | None, bool]:
     """Link the web unit into the user unit directory when the install lacks it (install.sh's link). Never replaces
-    a file or link that is not ours. Returns a warning for the caller, or None."""
+    a file or link that is not ours. Returns (warning, created): a warning for the caller or None, and whether this
+    call created the link (so the caller can load and enable a unit that was not installed before)."""
     link = unit_dir / WEB_UNIT
     if link.is_symlink() or link.exists():
-        return None if _owned_link(link, target) else f'{link} exists and is not this install; left unchanged'
+        if _owned_link(link, target):
+            return None, False
+        return f'{link} exists and is not this install; left unchanged', False
     if not _present(target / WEB_UNIT):
-        return None
+        return None, False
     try:
         unit_dir.mkdir(parents=True, exist_ok=True)
         os.symlink(target / WEB_UNIT, link)
     except OSError as exc:
-        return f'web unit link could not be created: {exc}'
-    return None
+        return f'web unit link could not be created: {exc}', False
+    return None, True
+
+
+def _enable_new_web_unit() -> list[str]:
+    """After a new web unit link: daemon-reload, then enable --now. Each failure is a warning, never an error (item 3).
+
+    Without this a release that adds the web service to an existing install leaves the unit linked but not loaded,
+    so it would not start until the operator runs the commands by hand."""
+    warnings = []
+    for argv in (['systemctl', '--user', 'daemon-reload'],
+                 ['systemctl', '--user', 'enable', '--now', WEB_UNIT]):
+        try:
+            code = subprocess.run(argv, capture_output=True, timeout=120, check=False).returncode
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            warnings.append(f'{" ".join(argv)} failed: {exc}; run: systemctl --user enable --now {WEB_UNIT}')
+            break
+        if code != 0:
+            warnings.append(f'{" ".join(argv)} failed (exit {code}); run: systemctl --user enable --now {WEB_UNIT}')
+            break
+    return warnings
+
+
+def _web_restart_note(target: Path) -> str:
+    """After a committed transition, restart the web unit when this install has one. Returns the warning lines
+    (each prefixed by a newline) for the caller's result, or '' when there is nothing to say. Never raises."""
+    if not _present(target / WEB_UNIT):  # an install without the web unit has nothing to restart
+        return ''
+    warning = _try_restart_web()
+    return f'\nwarning: {warning}' if warning else ''
 
 
 def _try_restart_web():
@@ -1325,13 +1356,15 @@ def update(target: Path, repo: str, *, gh, tag: str | None = None, yes: bool = F
             _remove(staging)
         # After the committed transition: the web unit runs the new code. Its failures are warnings only, because
         # the controller update is complete and the web service is independent of it.
-        warnings = []
+        link_notes = ''
         if unit_dir is not None:
-            warnings.append(ensure_web_unit_link(unit_dir, target))
-        if _present(target / WEB_UNIT):  # an install without the web unit (older release) has nothing to restart
-            warnings.append(_try_restart_web())
-        notes = ''.join(f'\nwarning: {w}' for w in warnings if w)
-        return f'updated {before or "unknown"} -> {stage["tag"]}{notes}'
+            link_warning, created = ensure_web_unit_link(unit_dir, target)
+            if link_warning:
+                link_notes += f'\nwarning: {link_warning}'
+            if created:  # a unit this install did not have: load it and enable it, failures are warnings
+                link_notes += ''.join(f'\nwarning: {w}' for w in _enable_new_web_unit())
+        return (f'updated {before or "unknown"} -> {stage["tag"]}{link_notes}'
+                + _web_restart_note(target))
 
 
 def rollback(target: Path, *, yes: bool = False, environ, ask=input, drain_timeout: float = DEFAULT_DRAIN_TIMEOUT,
@@ -1354,7 +1387,7 @@ def rollback(target: Path, *, yes: bool = False, environ, ask=input, drain_timeo
                     from_tag=before, to_tag=target_tag, drain_timeout=drain_timeout,
                     health_seconds=health_seconds, check=check, sleep=sleep, clock=clock,
                     ready_timeout=ready_timeout)
-        return f'rolled back {before or "unknown"} -> {target_tag or "unknown"}'
+        return f'rolled back {before or "unknown"} -> {target_tag or "unknown"}' + _web_restart_note(target)
 
 
 def _present(path: Path) -> bool:
@@ -1417,7 +1450,8 @@ def recover(target: Path, *, yes: bool = False, environ, ask=input, drain_timeou
             _remove(aside)
             append_history(target, {'action': doc['action'], 'from': doc.get('from'),
                                     'to': installed_version(target), 'result': 'recovered'})
-            return 'finished the committed transition; service left ' + ('running' if active else 'stopped')
+            return ('finished the committed transition; service left ' + ('running' if active else 'stopped')
+                    + _web_restart_note(target))
         # staged: the install may hold a partial set; incoming is the only copy of what it replaced.
         from_tag = doc.get('from') if doc else installed_version(incoming)
         if _present(incoming):
@@ -1446,7 +1480,8 @@ def recover(target: Path, *, yes: bool = False, environ, ask=input, drain_timeou
         # The record names the interrupted transition (from -> to); a bare incoming has only its snapshot's version.
         append_history(target, {'action': doc['action'] if doc else 'update', 'from': from_tag,
                                 'to': doc.get('to') if doc else installed_version(target), 'result': 'recovered'})
-    return 'recovered the interrupted transition; service left ' + ('running' if active else 'stopped')
+    return ('recovered the interrupted transition; service left ' + ('running' if active else 'stopped')
+            + _web_restart_note(target))
 
 
 def check_history(target: Path):

@@ -47,6 +47,20 @@ def _link_pinned_web_venv_into(install: Path):
     os.symlink(pinned, install / 'runtime' / f'web-{digest}')
 
 
+def assert_no_venv_build(install: Path):
+    """The install root holds exactly the linked pinned venv: nothing was built, staged or left behind.
+
+    A build would create a second runtime/web-<digest> directory or a .stage-web-* sibling, so this fails loudly
+    whether or not the build succeeded.
+    """
+    runtime = install / 'runtime'
+    entries = sorted(p.name for p in runtime.iterdir()) if runtime.is_dir() else []
+    web = [name for name in entries if name.startswith(('web-', '.stage-web-'))]
+    digest = hashlib.sha256((ROOT / 'web-requirements.txt').read_bytes()).hexdigest()[:12]
+    if web != [f'web-{digest}'] or not (runtime / f'web-{digest}').is_symlink():
+        raise AssertionError(f'a web venv was built or staged: {web}; expected only the linked web-{digest}')
+
+
 def git(cwd, *args) -> str:
     return subprocess.run(['git', *args], cwd=str(cwd), env=GIT_ENV, capture_output=True, text=True,
                           check=True, timeout=120).stdout.strip()
@@ -70,7 +84,9 @@ class CliWorld(World):
         for tag, text in (('v1.0.0', 'one'), ('v1.1.0', 'two')):
             for name in ra.EXECUTABLE_PROGRAM_FILES + ra.DATA_PROGRAM_FILES:
                 body = (ROOT / name).read_bytes()
-                if not name.endswith('.json'):
+                # web-requirements.txt has no marker: its digest names the web venv, and the linked pinned venv
+                # must stay the one the update verifies (a changed digest would make the update build a venv).
+                if not name.endswith('.json') and name != 'web-requirements.txt':
                     body += f'\n# release marker {text}\n'.encode()
                 (self.src / name).write_bytes(body)
             # The checkout's runtime.lock.json pins the REAL OpenCode and Engram packages, which an offline suite
@@ -132,9 +148,12 @@ class LifecycleCliTest(unittest.TestCase):
 
     def run_cli(self, *args, env=None, stdin=''):
         extra = dict(env or {})
-        return subprocess.run([sys.executable, str(self.world.install / 'onboarding.py'), *args],
+        proc = subprocess.run([sys.executable, str(self.world.install / 'onboarding.py'), *args],
                               input=stdin, capture_output=True, text=True, timeout=300,
                               cwd=str(self.world.install), env=self.world.env(**extra), check=False)
+        if args and args[0] == 'update':
+            assert_no_venv_build(self.world.install)  # X1: an update must reuse the linked venv, never build one
+        return proc
 
     def installed_tag(self):
         return json.loads((self.world.install / 'VERSION').read_text())['tag']

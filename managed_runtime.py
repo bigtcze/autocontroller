@@ -571,13 +571,10 @@ def _controller_agents() -> dict:
 def _role_models(base_env, root: Path) -> dict:
     """Role rows from the controller database (read-only, never created). AUTOCONTROLLER_DB must be absolute."""
     import storage
-    override = base_env.get(ENV_DB)
-    if override is not None:
-        if not os.path.isabs(override):
-            _fail(f'{ENV_DB} must be an absolute path')
-        db = Path(override)
-    else:
-        db = Path(root) / 'state' / 'controller.db'
+    try:
+        db = storage.role_db_path(base_env, root)
+    except ValueError as exc:
+        _fail(str(exc))
     return storage.read_role_models(db)
 
 

@@ -238,6 +238,22 @@ class RecoverTest(Base):
         self.assertFalse(self.incoming.exists())
         self.assertEqual(self.history()[-1]['result'], 'recovered')
 
+    def test_recover_restarts_the_web_unit_after_a_committed_recovery_and_warns_when_that_fails(self):
+        # Item 2: a committed recovery restarts the web unit (as update and rollback do). A failure is a warning.
+        # The release ships autocontroller-web.service (a manifested data file), so the gate sees it; an extra copy
+        # would fail the manifest check.
+        self.interrupt_rollback()
+        restarts = []
+        real_restart = lc._try_restart_web
+        self.addCleanup(setattr, lc, '_try_restart_web', real_restart)
+        lc._try_restart_web = lambda: restarts.append(1) or 'web service restart failed (exit 5)'
+        result = self.recover()
+        self.assertEqual(restarts, [1], 'exactly one web restart after the committed recovery')
+        self.assertIn('recovered the interrupted transition', result)
+        self.assertIn('warning: web service restart failed (exit 5)', result)
+        # A staged recovery restores the release the interrupted rollback replaced (v1.1.0); a failed restart keeps it.
+        self.assertEqual(self.world.tag(), 'v1.1.0', 'a failed web restart does not undo the recovery')
+
     def test_committing_record_finishes_the_commit_without_restoring(self):
         # The install already is the target (v1.0.0). Incoming is still present: finish the store move.
         self.interrupt_rollback()

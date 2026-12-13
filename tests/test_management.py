@@ -5,11 +5,15 @@ tests/test_web_service.py for the fix command); these tests use a missing venv o
 """
 import ipaddress
 import json
+import os
 import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
+import managed_runtime as mr
+import storage
 import management as mgmt
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -41,6 +45,44 @@ class ProxyResolutionTests(unittest.TestCase):
                         {'host': 'h', 'x-forwarded-host': 'a b'}):
             with self.subTest(headers=headers), self.assertRaises(mgmt.ProxyHeaderError):
                 mgmt.resolve_request('10.0.0.5', headers, TRUSTED)
+
+
+class ScryptConcurrencyTests(unittest.TestCase):
+    """X2: concurrent scrypt derivations are bounded, so unauthenticated requests cannot multiply the memory use."""
+
+    def test_concurrent_scrypt_calls_never_exceed_the_bound(self):
+        import threading
+        in_flight = 0
+        peak = 0
+        lock = threading.Lock()
+        release = threading.Event()
+        entered = threading.Semaphore(0)
+
+        def fake_scrypt(password, **kw):
+            nonlocal in_flight, peak
+            with lock:
+                in_flight += 1
+                peak = max(peak, in_flight)
+            entered.release()
+            release.wait(10)  # held until the test has seen every admitted caller
+            with lock:
+                in_flight -= 1
+            return b'\x00' * 32
+
+        workers = 6
+        threads = [threading.Thread(target=mgmt._scrypt, args=('pw', b'salt', 2, 1, 1, 32)) for _ in range(workers)]
+        with mock.patch.object(mgmt.hashlib, 'scrypt', side_effect=fake_scrypt):
+            for t in threads:
+                t.start()
+            # Exactly SCRYPT_CONCURRENCY callers reach the derivation; the rest wait on the semaphore.
+            for _ in range(mgmt.SCRYPT_CONCURRENCY):
+                self.assertTrue(entered.acquire(timeout=10), 'a permitted derivation never started')
+            self.assertFalse(entered.acquire(timeout=0.3), 'a third derivation started while two were in flight')
+            release.set()
+            for t in threads:
+                t.join(10)
+        self.assertFalse(any(t.is_alive() for t in threads), 'waiting callers must still finish')
+        self.assertEqual(peak, mgmt.SCRYPT_CONCURRENCY)
 
 
 class PasswordHashTests(unittest.TestCase):
@@ -178,6 +220,29 @@ class SessionStoreTests(unittest.TestCase):
         token, _ = store.create()
         now[0] = 0.0 + mgmt.SESSION_ABSOLUTE_SECONDS + 1
         self.assertIsNone(store.get(token))
+
+    def test_event_stream_liveness_does_not_extend_the_idle_timeout(self):
+        # SSE calls alive() every poll. Polling must not count as activity, or an open stream would keep an idle
+        # session alive forever. get() (a real request) does count, which is the contrast this test also shows.
+        now = [0.0]
+        store = mgmt.SessionStore(clock=lambda: now[0])
+        token, _ = store.create()
+        step = mgmt.SESSION_IDLE_SECONDS / 4
+        for _ in range(4):  # an open stream polling alive() across the whole idle window
+            now[0] += step
+            self.assertTrue(store.alive(token))
+        now[0] += 1
+        self.assertFalse(store.alive(token), 'polling alone must let an idle session expire')
+        self.assertIsNone(store.get(token))
+
+        now = [0.0]
+        store = mgmt.SessionStore(clock=lambda: now[0])
+        token, _ = store.create()
+        for _ in range(4):  # real requests keep the session alive across the same window
+            now[0] += step
+            self.assertIsNotNone(store.get(token))
+        now[0] += step
+        self.assertIsNotNone(store.get(token), 'an active session stays alive')
 
     def test_revoke_others_keeps_only_the_given_session(self):
         store = mgmt.SessionStore()
@@ -462,6 +527,29 @@ class ProjectLogTests(unittest.TestCase):
         with self.assertRaises(mgmt.NotFound):
             mgmt.project_log_tail(self.root, 'example-project', 'cycle-1.log')
 
+    def test_swap_after_the_symlink_check_is_refused_by_o_nofollow(self):
+        # The race path: the entry looks like a regular file at the is_symlink() check, then is a symlink when opened.
+        # The check is simulated (no timing race): is_symlink reports False, so the only guard left is O_NOFOLLOW.
+        from unittest import mock
+        logs = self.root / 'state' / 'projects' / 'example-project' / 'logs'
+        logs.mkdir(parents=True)
+        target = self.outside / 'cycle-1.log'
+        target.write_text('secret outside the install\n', encoding='utf-8')
+        (logs / 'cycle-1.log').symlink_to(target)
+        real_is_symlink = Path.is_symlink
+        real_is_file = Path.is_file
+
+        def checked_clean(self_path):
+            if self_path.name == 'cycle-1.log':
+                return False  # the check passes, as it would before the swap
+            return real_is_symlink(self_path)
+
+        with mock.patch.object(Path, 'is_symlink', checked_clean), \
+             mock.patch.object(Path, 'is_file', lambda self_path: True if self_path.name == 'cycle-1.log'
+                               else real_is_file(self_path)):
+            with self.assertRaises(mgmt.NotFound):
+                mgmt.project_log_tail(self.root, 'example-project', 'cycle-1.log')
+
 
 class PendingChangesTests(unittest.TestCase):
     """pending.config / pending.roles: true, false or 'unknown'; never guessed from missing evidence."""
@@ -473,6 +561,39 @@ class PendingChangesTests(unittest.TestCase):
 
     def test_no_running_controller_or_runtime_means_nothing_pending(self):
         self.assertEqual(self.pending(), {'config': False, 'roles': False})
+
+    def test_roles_digest_reads_the_database_the_served_rows_come_from(self):
+        # Item 7: roles_digest honours AUTOCONTROLLER_DB exactly as serve does (one rule, storage.role_db_path),
+        # so the digest describes the rows the runtime was started with, not a file it never reads.
+        root = Path(tempfile.mkdtemp(prefix='ac-roles-'))
+        self.addCleanup(shutil.rmtree, root, True)
+        override = root / 'elsewhere' / 'override.db'
+        override.parent.mkdir()
+        storage.create_database(override, origin='fresh')
+        store = storage.Store(override)
+        self.addCleanup(store.close)
+        with store.write() as tx:
+            tx.set_role_model('oracle', 'openai/gpt-5', 'high')
+        with mock.patch.dict(os.environ, {'AUTOCONTROLLER_DB': str(override)}):
+            served = mr._role_models(os.environ, root)
+            self.assertEqual(served, {'oracle': {'model': 'openai/gpt-5', 'variant': 'high'}})
+            self.assertEqual(mgmt.roles_digest(root), mr._roles_digest(served))
+        # Without the override the default <root>/state/controller.db is read instead. It does not exist here, so the
+        # served rows are empty ({}), and the digest is the digest of {} rather than the override's rows.
+        with mock.patch.dict(os.environ, {}):
+            os.environ.pop('AUTOCONTROLLER_DB', None)
+            self.assertEqual(mgmt.roles_digest(root), mr._roles_digest({}))
+            self.assertNotEqual(mgmt.roles_digest(root), mr._roles_digest(served))
+
+    def test_relative_database_override_is_refused_by_both_readers(self):
+        root = Path(tempfile.mkdtemp(prefix='ac-roles-rel-'))
+        self.addCleanup(shutil.rmtree, root, True)
+        with mock.patch.dict(os.environ, {'AUTOCONTROLLER_DB': 'relative.db'}):
+            self.assertIsNone(mgmt.roles_digest(root), 'the web digest must not read a relative override')
+            with self.assertRaises(ValueError):
+                storage.role_db_path(os.environ, root)
+            with self.assertRaises(mr.ManagedRuntimeError):
+                mr._role_models(os.environ, root)
 
     def test_matching_digests_are_not_pending(self):
         self.assertEqual(self.pending(controller_marker={'config_sha256': 'c' * 64},
@@ -565,12 +686,16 @@ class ApplyOperationTests(unittest.TestCase):
         self.assertIn('the runtime is inactive', message)
         self.assertEqual(self.calls, [])
 
-    def test_lock_acquisition_failure_is_recorded_as_failed_and_reraised(self):
-        # NB5: a failure before the body runs (lifecycle.lock acquisition) still leaves a failed record.
+    def test_lock_failure_does_not_overwrite_another_applies_in_progress_record(self):
+        # Item 8: a lock failure before this process wrote `applying` only re-raises. The in-progress record of the
+        # apply that holds the lock must stay exactly as it is.
         import contextlib
         import json as _json
         from unittest import mock
         import lifecycle
+
+        in_progress = {'schema': 1, 'status': 'applying', 'message': 'applying', 'at': 50.0}
+        self.record.write_text(_json.dumps(in_progress), encoding='utf-8')
 
         @contextlib.contextmanager
         def refusing_operation(target):
@@ -580,11 +705,34 @@ class ApplyOperationTests(unittest.TestCase):
         with mock.patch.object(self.onboarding.lifecycle, 'operation', refusing_operation), \
              mock.patch.object(self.onboarding, 'ROOT', self.root), \
              mock.patch.object(self.onboarding.lifecycle, 'agent_markers', return_value=[]):
-            with self.assertRaises(lifecycle.LifecycleError):
+            with self.assertRaisesRegex(lifecycle.LifecycleError, 'lifecycle.lock is held'):
+                self.onboarding.apply_action(yes=True, environ={}, clock=lambda: 100.0, sleep=lambda s: None)
+        self.assertEqual(_json.loads(self.record.read_text(encoding='utf-8')), in_progress,
+                         'a refused second apply must not overwrite the first apply record')
+
+    def test_failure_after_this_apply_wrote_applying_is_recorded_as_failed(self):
+        # Item 8 keeps the other half: once this process wrote `applying`, its failure is recorded.
+        import contextlib
+        import json as _json
+        from unittest import mock
+        import lifecycle
+
+        @contextlib.contextmanager
+        def operation_then_fail(target):
+            yield
+
+        def fail_under_lock(**kw):
+            raise lifecycle.LifecycleError('drain timed out')
+
+        with mock.patch.object(self.onboarding.lifecycle, 'operation', operation_then_fail), \
+             mock.patch.object(self.onboarding, 'ROOT', self.root), \
+             mock.patch.object(self.onboarding.lifecycle, 'agent_markers', return_value=[]), \
+             mock.patch.object(self.onboarding, '_apply_under_lock', side_effect=fail_under_lock):
+            with self.assertRaisesRegex(lifecycle.LifecycleError, 'drain timed out'):
                 self.onboarding.apply_action(yes=True, environ={}, clock=lambda: 100.0, sleep=lambda s: None)
         record = _json.loads(self.record.read_text(encoding='utf-8'))
         self.assertEqual(record['status'], 'failed')
-        self.assertIn('lifecycle.lock is held', record['message'])
+        self.assertIn('drain timed out', record['message'])
 
     def test_unexpected_exception_is_recorded_as_failed_and_reraised(self):
         # NB5: any BaseException, not only LifecycleError/OSError, is recorded as failed before it propagates.

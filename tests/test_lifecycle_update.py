@@ -138,6 +138,7 @@ class FakeService:
 
 
 RESTART_HELPER = getattr(lc, '_try_restart_web', None)  # the real helper, kept so one test can exercise it past setUp's stub
+ENABLE_HELPER = getattr(lc, '_enable_new_web_unit', None)  # likewise for the daemon-reload and enable helper (item 3)
 
 
 def no_web_venv(target, stage):
@@ -382,7 +383,7 @@ class Base(unittest.TestCase):
         self.addCleanup(self.world.cleanup)
         self.service = self.world.service
         saved = {n: getattr(lc, n) for n in ('service_active', 'unit_state', 'stop_service', 'start_service',
-                                             'process_start_ticks', '_try_restart_web')}
+                                             'process_start_ticks', '_try_restart_web', '_enable_new_web_unit')}
         self.addCleanup(lambda: [setattr(lc, n, v) for n, v in saved.items()])
         lc.service_active = self.service.is_active
         lc.unit_state = self.service.unit_state  # N1: no fixture may reach the real systemctl show
@@ -390,6 +391,7 @@ class Base(unittest.TestCase):
         lc.start_service = self.service.start
         lc.process_start_ticks = fake_start_ticks  # startup readiness: no fixture reads the real /proc
         lc._try_restart_web = lambda: None  # NB2: no fixture reaches the real systemctl try-restart
+        lc._enable_new_web_unit = lambda: []  # item 3: no fixture reaches the real daemon-reload or enable
 
     def update(self, **kw):
         return lc.update(self.world.install, REPO, **self.world.update_kw(**kw))
@@ -564,10 +566,56 @@ class UpdateTest(Base):
 
     def test_update_links_a_missing_web_unit_into_the_unit_dir(self):
         unit_dir = self.world.install.parent / 'units'
+        enabled = []
+        real_enable = lc._enable_new_web_unit
+        self.addCleanup(setattr, lc, '_enable_new_web_unit', real_enable)
+        lc._enable_new_web_unit = lambda: enabled.append(1) or []
         self.update(web_venv=lambda target, stage: None, unit_dir=unit_dir)
         link = unit_dir / 'autocontroller-web.service'
         self.assertTrue(link.is_symlink())
         self.assertEqual(Path(os.readlink(link)), self.world.install / 'autocontroller-web.service')
+        self.assertEqual(enabled, [1], 'a newly created link is loaded and enabled')
+
+    def test_an_existing_web_link_is_not_enabled_again_by_update(self):
+        # Only a link this call created is enabled: an install that already has its link is left as it is.
+        unit_dir = self.world.install.parent / 'units'
+        unit_dir.mkdir()
+        os.symlink(self.world.install / 'autocontroller-web.service', unit_dir / 'autocontroller-web.service')
+        enabled = []
+        real_enable = lc._enable_new_web_unit
+        self.addCleanup(setattr, lc, '_enable_new_web_unit', real_enable)
+        lc._enable_new_web_unit = lambda: enabled.append(1) or []
+        self.update(web_venv=lambda target, stage: None, unit_dir=unit_dir)
+        self.assertEqual(enabled, [])
+
+    def test_enable_failure_after_a_new_web_link_is_a_warning_not_an_error(self):
+        # Item 3: daemon-reload or enable failing does not undo the committed update; it is reported as a warning.
+        unit_dir = self.world.install.parent / 'units'
+        real_enable = lc._enable_new_web_unit
+        self.addCleanup(setattr, lc, '_enable_new_web_unit', real_enable)
+        lc._enable_new_web_unit = lambda: ['enable --now failed (exit 1); run: systemctl --user enable --now '
+                                           'autocontroller-web.service']
+        result = self.update(web_venv=lambda target, stage: None, unit_dir=unit_dir)
+        self.assertIn('updated v1.0.0 -> v1.1.0', result)
+        self.assertIn('warning: enable --now failed (exit 1)', result)
+        self.assertEqual(self.world.tag(), 'v1.1.0')
+
+    def test_enable_new_web_unit_runs_daemon_reload_then_enable_and_stops_at_the_first_failure(self):
+        # The fake systemctl is patched at subprocess.run, so no real systemctl runs. enable fails, and the warning
+        # names the manual command.
+        from unittest import mock
+        calls = []
+
+        def fake_run(argv, **kw):
+            calls.append(list(argv))
+            return subprocess.CompletedProcess(argv, 1 if 'enable' in argv else 0, stdout='', stderr='')
+        with mock.patch.object(lc, '_enable_new_web_unit', ENABLE_HELPER), \
+             mock.patch.object(subprocess, 'run', side_effect=fake_run):
+            warnings = lc._enable_new_web_unit()
+        self.assertEqual(calls, [['systemctl', '--user', 'daemon-reload'],
+                                 ['systemctl', '--user', 'enable', '--now', 'autocontroller-web.service']])
+        self.assertEqual(len(warnings), 1)
+        self.assertIn('systemctl --user enable --now autocontroller-web.service failed (exit 1)', warnings[0])
 
     def test_a_foreign_web_unit_file_is_never_replaced(self):
         # NB2: the link step never overwrites a file or link that does not point into this install.
@@ -575,9 +623,10 @@ class UpdateTest(Base):
         unit_dir.mkdir()
         link = unit_dir / 'autocontroller-web.service'
         link.write_text('someone else\n', encoding='utf-8')
-        warning = lc.ensure_web_unit_link(unit_dir, self.world.install)
+        warning, created = lc.ensure_web_unit_link(unit_dir, self.world.install)
         self.assertIsNotNone(warning)
         self.assertIn('exists and is not this install', warning)
+        self.assertFalse(created)
         self.assertFalse(link.is_symlink())
         self.assertEqual(link.read_text(), 'someone else\n')
 
@@ -805,6 +854,20 @@ class HealthAndRollbackTest(Base):
         self.update()
         self.assertIn('v1.1.0 -> v1.0.0', self.rollback())
         self.assertEqual(self.world.tag(), 'v1.0.0')
+
+    def test_committed_rollback_restarts_the_web_unit_and_warns_when_that_fails(self):
+        # Item 2: rollback restarts the web unit after the commit; a failed restart is a warning, not an error.
+        # The shipped release carries the web unit (a manifested data file), so the restart gate sees it.
+        self.update()
+        restarts = []
+        real_restart = lc._try_restart_web
+        self.addCleanup(setattr, lc, '_try_restart_web', real_restart)
+        lc._try_restart_web = lambda: restarts.append(1) or 'web service restart failed (exit 5)'
+        result = self.rollback()
+        self.assertEqual(restarts, [1])
+        self.assertIn('rolled back v1.1.0 -> v1.0.0', result)
+        self.assertIn('warning: web service restart failed (exit 5)', result)
+        self.assertEqual(self.world.tag(), 'v1.0.0', 'a failed web restart does not undo the rollback')
 
     def test_rollback_is_reversible(self):
         self.update()

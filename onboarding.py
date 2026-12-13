@@ -736,18 +736,23 @@ def apply_action(*, yes=False, environ=None, ask=input, clock=time.time, sleep=t
                       yes=yes, ask=ask)
     state_dir = ROOT / 'state'
     state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    # Any exit that is not a success (lock acquisition failure, interrupt, a bug) is recorded as failed, then re-raised.
+    # An apply that began (this process wrote `applying`) ends as `applied` or `failed`, and any exit after that point
+    # is recorded as failed, then re-raised. A failure before this process wrote `applying` (for example a lock that
+    # another apply holds) only re-raises: it must not overwrite the in-progress apply.json of that other process.
+    began = False
     try:
         with lifecycle.operation(ROOT):
             _write_apply(state_dir, 'applying', 'applying', clock())
+            began = True
             message = _apply_under_lock(drain_timeout=drain_timeout, health_seconds=health_seconds,
                                         sleep=sleep, clock=clock)
             _write_apply(state_dir, 'applied', message, clock())
     except BaseException as exc:
-        try:
-            _write_apply(state_dir, 'failed', str(exc) or exc.__class__.__name__, clock())
-        except OSError:
-            pass  # the original failure is what the caller must see; an unwritable record is reported by status
+        if began:
+            try:
+                _write_apply(state_dir, 'failed', str(exc) or exc.__class__.__name__, clock())
+            except OSError:
+                pass  # the original failure is what the caller must see; an unwritable record is reported by status
         raise
     return message
 
