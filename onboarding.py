@@ -690,7 +690,7 @@ def recover_action(project, *, yes=False, environ=None, ask=input, clock=time.mo
     state_dir=ROOT/'state'
     deadline=clock()+lifecycle.RECOVERY_WAIT_SECONDS
     while True:
-        result=lifecycle._read_recovery_result(state_dir,name)
+        result=lifecycle.read_recovery_result(state_dir,name)
         if result and result.get('nonce')==submitted['nonce'] and result.get('status') in ('completed','failed','rejected'):
             return f"recovery {result['status']}: {result.get('message','')}"
         if clock()>=deadline: break

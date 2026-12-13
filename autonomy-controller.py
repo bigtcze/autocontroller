@@ -89,6 +89,10 @@ class RecoveryInterrupted(Exception):
     """
 
 
+class RecoveryStateUpdateFailed(ControllerError):
+    """The old execution was verifiably stopped, but recording the same-task resume failed. The outcome must say so."""
+
+
 class _FilterRejected(Exception):
     """The host rejected the Project item status filter; only then is the unfiltered listing used."""
 
@@ -1248,6 +1252,7 @@ class ProjectWorker:
         self.openc=resolve_opencode(global_cfg)
         self.interval=int(global_cfg.get("poll_seconds",300))
         self.current=None
+        self.stuck_recovery_identity=None  # mailbox entry we could not remove: ignored until its identity changes
         self.base_branch=str(cfg.get("base_branch","main"))
         self.release_cfg=cfg.get("release",{}) or {}
         # Qualification default applies only to the controller's own repository (see validate_config).
@@ -1578,12 +1583,27 @@ class ProjectWorker:
     def recovery_request_path(self) -> Path:
         return lifecycle.recovery_paths(self.state_home,self.name)[0]
 
-    def recovery_request_pending(self) -> bool:
-        """Cheap stat: True when a request file (of any validity) exists. Symlinks and non-files still count."""
+    def recovery_entry_identity(self):
+        """(st_ino, st_mtime_ns, st_size) of the mailbox entry, or None when absent or unreadable."""
         try:
-            return os.path.lexists(self.recovery_request_path)
+            st=os.lstat(self.recovery_request_path)
+        except OSError:
+            return None
+        return (st.st_ino,st.st_mtime_ns,st.st_size)
+
+    def recovery_request_pending(self) -> bool:
+        """True when a request entry (of any validity) exists and is not one this worker already failed to remove.
+
+        An entry that could not be removed is remembered by identity (inode, mtime, size). It stays non-pending until
+        its identity changes, so run() and _idle_wait never spin on it.
+        """
+        try:
+            if not os.path.lexists(self.recovery_request_path):
+                return False
         except OSError:
             return False
+        identity=self.recovery_entry_identity()
+        return identity is None or identity!=self.stuck_recovery_identity
 
     def write_recovery_result(self, nonce: str|None, status: str, message: str):
         """Shared result writer (lifecycle.write_recovery_result). A write failure is logged and never raised."""
@@ -1595,6 +1615,18 @@ class ProjectWorker:
     def read_recovery_request(self) -> tuple[dict|None,str|None]:
         """Shared strict reader (lifecycle.read_recovery_request): (request, None) or (None, bounded reason)."""
         return lifecycle.read_recovery_request(self.state_home,self.name)
+
+    def request_stops_wrapper(self) -> bool:
+        """True only for a strictly valid request whose binding matches the live task now. Never raises.
+
+        A malformed, stale or mismatched request never stops a running execution: it is rejected later, with
+        nothing interrupted.
+        """
+        try:
+            request,_=self.read_recovery_request()
+            return request is not None and self.recovery_binding_matches(request) is None
+        except (ControllerError,storage.StorageError,sqlite3.Error,OSError,ValueError,TypeError,KeyError):
+            return False
 
     def recovery_binding_matches(self, request: dict) -> str|None:
         """None when the request still binds to the live task (and marker); otherwise a bounded rejection reason."""
@@ -1609,13 +1641,32 @@ class ProjectWorker:
         marker=self.marker()
         bound=request.get("execution")
         if bound is None:
-            return "execution changed" if marker is not None else None
+            # Bound to "no execution": any marker now is a new run that started after the request.
+            if marker is not None:
+                return "execution changed (a new run started after the request)"
+            return None
         if marker is None:
             return "execution finished"
-        if (marker.get("session_id"),marker.get("title"))!=(bound.get("session_id"),bound.get("title")) \
-                or (bound.get("started") is not None and float(marker.get("started") or 0)!=float(bound["started"])):
+        # Stable fields only: started is required; the guard fills in session_id/title after the marker exists, so
+        # those are compared only when the request recorded a non-null value.
+        if float(marker.get("started") or 0)!=float(bound["started"] or 0):
             return "execution changed"
+        for field in ("session_id","title"):
+            if bound.get(field) is not None and marker.get(field)!=bound[field]:
+                return "execution changed"
         return None
+
+    def guard_owned(self, pid: int) -> bool:
+        """True only when pid leads its own group and belongs to this project (environ name and cwd). Never raises."""
+        try:
+            if os.getpgid(pid)!=pid:
+                return False
+            environ=Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+            if f"AUTONOMY_PROJECT_NAME={self.name}".encode() not in environ:
+                return False
+            return Path(f"/proc/{pid}/cwd").resolve()==self.directory.resolve()
+        except OSError:
+            return False
 
     def terminate_guard_group(self, marker: dict) -> str|None:
         """Stop a live guard process group (pgid == pid) without the drain wait. None when gone; a reason when not verified.
@@ -1633,6 +1684,10 @@ class ProjectWorker:
             return "guard liveness not verified"
         if verdict!="live":
             return None
+        # Pid reuse must not reach another project's guard: the group leader, the project name in its environment, and
+        # its working directory must all match before any signal. An unreadable value fails closed, never as "gone".
+        if not self.guard_owned(pid):
+            return "guard ownership not verified"
         for sig,wait in ((signal.SIGTERM,10),(signal.SIGKILL,5)):
             try: os.killpg(pid,sig)
             except ProcessLookupError: pass
@@ -1647,10 +1702,15 @@ class ProjectWorker:
     def process_recovery_request(self):
         """Process one pending operator request. Never raises: every outcome is recorded in recovery.result.
 
+        Called only from run(), at the top of the loop inside its try block (directly, or after RecoveryInterrupted
+        makes the loop continue). A request is never processed while the controller is stopping.
+
         Order: stop a live guard group (fail closed), --interrupt-owned (rc 0 required), then retire_root(). Any failure
         keeps the checkpoint and marker and leaves retry/backoff untouched. Shared quota, drain, GitHub cooldowns and
         review/CI evidence are never touched here.
         """
+        if self.stop.is_set():
+            return  # shutdown: leave the request pending for the next controller start
         request,reason=self.read_recovery_request()
         if request is None:
             self.write_recovery_result(None,"rejected",f"request rejected: {reason}")
@@ -1660,6 +1720,9 @@ class ProjectWorker:
         self.write_recovery_result(nonce,"in-progress","recovery accepted; verifying the bound task")
         try:
             self._process_bound_request(request)
+        except RecoveryStateUpdateFailed as exc:
+            LOG.critical("%s: recovery stopped the old execution but the checkpoint update failed: %s",self.name,exc)
+            self.write_recovery_result(nonce,"failed",f"recovery failed: {str(exc)[:240]}")
         except (ControllerError,storage.StorageError,sqlite3.Error,OSError,ValueError,TypeError,KeyError) as exc:
             LOG.warning("%s: recovery failed, checkpoint and marker retained: %s",self.name,exc)
             self.write_recovery_result(nonce,"failed",f"recovery failed; checkpoint and marker kept: {str(exc)[:200]}")
@@ -1670,7 +1733,7 @@ class ProjectWorker:
         nonce=request["nonce"]
         rejection=self.recovery_binding_matches(request)
         if rejection:
-            self.write_recovery_result(nonce,"rejected",f"request rejected: {rejection}; nothing was changed")
+            self.write_recovery_result(nonce,"rejected",f"request rejected: {rejection}; nothing was interrupted or changed")
             return
         marker=self.marker()
         if marker is not None:
@@ -1700,13 +1763,18 @@ class ProjectWorker:
 
     def _resume_same_task(self, nonce: str, detail: str):
         """Only after a verified stop: keep the checkpoint, resume the same task, clear local retry/backoff only."""
-        checkpoint=self.load_checkpoint()
-        checkpoint["retry_same_task"]=True
-        self.save_checkpoint(checkpoint)
-        with self.db.write() as tx:
-            tx.set_recovery(self.name,None)
-        self.clear_retry(f"{checkpoint['kind']}:{checkpoint['number']}")
-        self.worker_success()
+        try:
+            checkpoint=self.load_checkpoint()
+            checkpoint["retry_same_task"]=True
+            # One transaction: the same-task resume, the cleared recovery record and the local retry/backoff agree.
+            with self.db.write() as tx:
+                tx.save_checkpoint(self.name,{k: v for k, v in checkpoint.items() if k != "revision"})
+                tx.set_recovery(self.name,None)
+                tx.clear_retry(self.name,checkpoint["kind"],int(checkpoint["number"]))
+                tx.set_backoff(self.name,failures=0,until=0.0,reason="")
+        except (storage.StorageError,sqlite3.Error,OSError,ValueError,TypeError,KeyError) as exc:
+            # The old execution is already stopped (and its root retired when one existed): never claim it was kept.
+            raise RecoveryStateUpdateFailed(f"recovery step done (any old root is already retired); checkpoint update failed: {str(exc)[:160]}") from exc
         message=self.honest_outcome_message(detail)
         self.write_recovery_result(nonce,"completed",message)
 
@@ -1723,13 +1791,16 @@ class ProjectWorker:
 
     def consume_recovery_request(self, nonce: str|None):
         """Remove the request file after its outcome is recorded. Only the file with this nonce is removed."""
+        identity=self.recovery_entry_identity()
         try:
             current,_=self.read_recovery_request()
             # Remove a malformed file, or the valid file with this nonce. A newer valid request stays for its own pass.
             if current is None or nonce is None or current.get("nonce")==nonce:
                 self.recovery_request_path.unlink(missing_ok=True)
         except OSError as exc:
-            LOG.warning("%s: recovery request not removed: %s",self.name,exc)
+            # The entry stays: remember its identity so passes and waits do not spin on it. A changed entry is pending.
+            self.stuck_recovery_identity=identity
+            LOG.warning("%s: recovery request not removed (ignored until it changes): %s",self.name,exc)
 
     def run_wrapper(self,prompt:str,kind:str,number:int,phase:str="code",timeout_seconds:int|None=None)->tuple[int,str]:
         """One process group per cycle. Preserve wrapper checkpoint on termination."""
@@ -1790,13 +1861,20 @@ class ProjectWorker:
             # after the kill wait could misread an operator request as a timeout (or the reverse).
             stop_cause=None
             try:
+                request_seen=None  # identity of the last request entry evaluated; re-evaluated only when it changes
+                operator_verdict=False
                 while process.poll() is None:
                     if stop_cause is None:
                         if self.stop.is_set():
                             stop_cause="stop"
-                        elif self.recovery_request_pending():
-                            stop_cause="operator"
-                        elif time.monotonic()>deadline:
+                        else:
+                            identity=self.recovery_entry_identity() if self.recovery_request_pending() else None
+                            if identity is not None and identity!=request_seen:
+                                request_seen=identity
+                                operator_verdict=self.request_stops_wrapper()
+                            if operator_verdict:
+                                stop_cause="operator"
+                        if stop_cause is None and time.monotonic()>deadline:
                             stop_cause="deadline"
                     if stop_cause is not None:
                         stopped=True
@@ -5123,8 +5201,8 @@ class ProjectWorker:
                 seconds=self.one_iteration()
                 self.worker_success()
             except RecoveryInterrupted:
-                # The wrapper group was stopped for an operator request. No backoff, retry or handoff: process it now.
-                self.process_recovery_request()
+                # The wrapper group was stopped for an operator request. No backoff, retry or handoff. The next pass
+                # processes the request at the top of the loop, inside this try block.
                 continue
             except GitHubRateLimited as exc:
                 # Not a task, AI or checkpoint failure: no backoff file, retry entry or quota change. Wait for the

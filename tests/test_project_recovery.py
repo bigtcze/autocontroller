@@ -67,7 +67,7 @@ class RecoveryBase(unittest.TestCase):
         return self.state / 'projects' / NAME / lc.RECOVERY_REQUEST
 
     def result(self):
-        return lc._read_recovery_result(self.state, NAME)
+        return lc.read_recovery_result(self.state, NAME)
 
     def retries(self):
         return cdb.read_retries(self.worker)
@@ -162,17 +162,30 @@ class ProcessingTests(RecoveryBase):
         return calls
 
     def test_running_group_is_stopped_then_interrupted_retired_and_resumed_same_task(self):
-        # A real short-lived process group stands in for the wrapper's guard; it must be gone afterwards.
+        # A foreign live group (same mark, but not this project's environment) is never signalled: fail closed.
+        foreign = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)', 'opencode-project-safe'],
+                                   start_new_session=True)
+        self.addCleanup(lambda: (foreign.kill(), foreign.wait()))
+        self.seed_live_marker(foreign.pid)
+        self.submit()
+        self.assertEqual(self.run_request(), [], 'an unowned group never reaches the wrapper')
+        self.assertIsNone(foreign.poll(), 'the foreign group was not signalled')
+        self.assertEqual(self.result()['status'], 'failed')
+        self.assertIn('guard ownership not verified', self.result()['message'])
+        self.assertFalse(self.request_path().exists(), 'the failed request is consumed')
+        cdb.release_marker(self.state, NAME)
+        # A real short-lived process group stands in for the wrapper's guard, with this project's environment and cwd.
         guard = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)', 'opencode-project-safe'],
-                                 start_new_session=True)
+                                 start_new_session=True, cwd=self.checkout,
+                                 env={**os.environ, 'AUTONOMY_PROJECT_NAME': NAME})
         self.addCleanup(lambda: (guard.kill(), guard.wait()))
-        self.seed_live_marker(guard.pid)
+        self.seed_live_marker(guard.pid, session_id='ses-owned', title='alpha issue #7 owned')
+        self.submit()
         cdb.seed_retry(self.worker, 'issue:7', {'failures': 3, 'until': NOW + 900, 'reason': 'OpenCode exit 1'})
         with self.worker.db.write() as tx:
             tx.set_backoff(NAME, failures=2, until=NOW + 300, reason='infra down')
         cdb.seed_recovery(self.worker, {'task': 'issue:7', 'phase': 'code', 'evidence': None, 'count': 2,
                                         'fresh_root_due': 'budget'})
-        self.submit()
         calls = self.run_request()
         self.assertEqual(calls, ['--interrupt-owned', '--retire-timed-out-root'])
         self.assertIsNotNone(guard.wait(timeout=60), 'the guard process group was terminated')
@@ -200,6 +213,49 @@ class ProcessingTests(RecoveryBase):
         self.assertFalse(self.worker.has_marker())
         # Next pass: the retained checkpoint is still the owned task, so the worker resumes it, not another task.
         self.assertEqual(cdb.read_checkpoint(self.worker)['retry_same_task'], True)
+
+    def test_request_without_execution_never_kills_a_run_that_started_later(self):
+        # Submitted while no marker existed (execution: null). A run starts inside run_wrapper; the loop must not kill
+        # it, the run exits normally, and the request is rejected honestly when processed.
+        child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(2)'], start_new_session=True)
+        self.addCleanup(lambda: (child.kill(), child.wait()))
+        cdb.release_marker(self.state, NAME)
+        self.submit()
+
+        class Proc:
+            """The wrapper stand-in: its marker is created on the first poll, after the request was submitted."""
+            pid = child.pid
+            seeded = False
+
+            def poll(self_inner):
+                if not self_inner.seeded:
+                    self_inner.seeded = True
+                    cdb.seed_marker(self.state, NAME, {'title': 'alpha issue #7 late', 'status': 'running',
+                                                       'session_id': 'ses-late', 'pid': child.pid,
+                                                       'boot_id': boot_id(), 'started': self.started + 1})
+                return child.poll()
+
+            def wait(self_inner, timeout=None):
+                return child.wait(timeout=timeout)
+
+        with patch.object(m.subprocess, 'Popen', return_value=Proc()), \
+             patch.object(self.worker, 'memory_gate'), patch.object(self.worker, 'env', return_value={}), \
+             patch.object(self.worker, 'quota_blocked', return_value=False), \
+             patch.object(self.worker, 'drain_group'), patch.object(self.worker, 'retry') as retry, \
+             patch.object(self.worker, 'request_fresh_root') as fresh:
+            rc, _ = self.worker.run_wrapper('PROMPT', 'issue', 7)
+        self.assertEqual(rc, 0, 'the run was not stopped by the request')
+        self.assertEqual(child.wait(timeout=60), 0, 'the running group ended normally, not by a signal')
+        retry.assert_not_called()
+        fresh.assert_not_called()
+        self.assertTrue(self.request_path().exists(), 'the request is still pending for processing')
+        with patch.object(m.subprocess, 'run') as run_call, patch.object(self.worker, 'quota_blocked', return_value=False):
+            self.worker.process_recovery_request()
+        run_call.assert_not_called()
+        self.assertEqual(self.result()['status'], 'rejected')
+        self.assertIn('a new run started after the request', self.result()['message'])
+        self.assertIn('nothing was interrupted', self.result()['message'])
+        self.assertFalse(self.request_path().exists())
 
     def test_duplicate_and_changed_task_are_rejected_without_interrupt(self):
         self.submit()
@@ -302,6 +358,55 @@ class WrapperInterruptionTests(RecoveryBase):
         retry.assert_not_called()
         fresh.assert_not_called()
         self.assertIsNotNone(child.wait(timeout=60), 'the wrapper group was terminated')
+
+    def test_unremovable_entry_is_reported_once_and_never_spins(self):
+        # A directory at recovery.request cannot be unlinked: one rejected result, then it is ignored until it changes.
+        self.request_path().parent.mkdir(parents=True, exist_ok=True)
+        self.request_path().mkdir()
+        self.assertTrue(self.worker.recovery_request_pending())
+        self.worker.process_recovery_request()
+        self.assertTrue(self.request_path().is_dir(), 'the directory is left in place')
+        first = self.result()
+        self.assertEqual(first['status'], 'rejected')
+        self.assertFalse(self.worker.recovery_request_pending(), 'the same unremovable entry is not pending again')
+        # A second pass does not reprocess it: the recorded result is untouched.
+        with patch.object(self.worker, 'write_recovery_result') as write, \
+             patch.object(self.worker, 'read_recovery_request') as read:
+            if self.worker.recovery_request_pending():
+                self.worker.process_recovery_request()
+        write.assert_not_called()
+        read.assert_not_called()
+        self.assertEqual(self.result(), first)
+        # _idle_wait does not return early for it: with a short bound it sleeps for the whole wait.
+        started = time.monotonic()
+        self.worker._idle_wait(1)
+        self.assertGreaterEqual(time.monotonic() - started, 0.9, '_idle_wait does not wake on a stuck entry')
+
+    def test_run_processes_a_recovery_interruption_on_the_next_pass_without_backoff(self):
+        # RecoveryInterrupted leads to the next loop pass, which processes the request; no pause, no backoff, no retry.
+        stop = self.worker.stop
+        calls = []
+
+        def interrupted_once():
+            calls.append('iteration')
+            self.submit()  # the operator request arrives while the wrapper runs
+            raise m.RecoveryInterrupted('operator recovery request')
+
+        def process(*_a, **_k):
+            calls.append('process')
+            stop.set()
+
+        with patch.object(self.worker, 'validate'), \
+             patch.object(self.worker, 'worker_ready', return_value=0), \
+             patch.object(self.worker, 'one_iteration', side_effect=interrupted_once), \
+             patch.object(self.worker, 'process_recovery_request', side_effect=process), \
+             patch.object(self.worker, 'worker_pause') as pause, \
+             patch.object(self.worker, '_idle_wait', side_effect=lambda s: calls.append(('wait', s))):
+            self.worker.run()
+        pause.assert_not_called()
+        self.assertEqual(calls, ['iteration', 'process'], 'the request is processed on the next pass, with no wait')
+        self.assertEqual(self.worker.db.load_backoff(NAME)['failures'], 0)
+        self.assertEqual(self.retries(), {})
 
 
 if __name__ == '__main__':

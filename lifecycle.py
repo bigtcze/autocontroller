@@ -2045,7 +2045,7 @@ def project_diagnostics(target: Path, project: str, now: float | None = None) ->
         pending_request = {'pending': True, 'requested': _recovery_request_summary(state_dir, name, now)}
     recovery_request = {'pending': pending_request is not None,
                         'request': pending_request['requested'] if pending_request else None,
-                        'latest_result': _read_recovery_result(state_dir, name)}
+                        'latest_result': read_recovery_result(state_dir, name)}
     if pending_request is not None and not pending_request['requested']['valid']:
         problems.append('malformed recovery request')
     base.update({
@@ -2205,13 +2205,19 @@ def write_recovery_result(state_dir: Path, name: str, nonce: str | None, status:
     os.replace(tmp, result)
 
 
-def _read_recovery_result(state_dir: Path, name: str) -> dict | None:
+def read_recovery_result(state_dir: Path, name: str) -> dict | None:
+    """The latest recovery outcome, or None. Never follows a symlink; reads at most RECOVERY_RESULT_MAX_BYTES + 1 and
+    treats an oversize file as absent."""
     _, result = recovery_paths(state_dir, name)
-    if not _no_symlink_file(result) or not result.exists():
+    if not _no_symlink_file(result):
         return None
     try:
-        raw = result.read_bytes()[:RECOVERY_RESULT_MAX_BYTES]
+        fd = os.open(result, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd, 'rb') as handle:
+            raw = handle.read(RECOVERY_RESULT_MAX_BYTES + 1)
     except OSError:
+        return None
+    if len(raw) > RECOVERY_RESULT_MAX_BYTES:
         return None
     doc = _read_json_bytes(raw)
     if not isinstance(doc, dict):
@@ -2292,10 +2298,16 @@ def submit_project_recovery(target: Path, project: str, *, now: float | None = N
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     if not _no_symlink_file(request_path) or not _no_symlink_file(folder / RECOVERY_RESULT):
         raise LifecycleError('recovery mailbox is not a regular file; refusing to use it')
+    # Publish atomically: a private temp file in the same folder, then os.link (fails if the request exists). The
+    # controller never sees a partial request.
+    tmp = folder / f'.{RECOVERY_REQUEST}.{request["nonce"]}.tmp'
+    _write_exclusive(tmp, request)
     try:
-        _write_exclusive(request_path, request)
+        os.link(tmp, request_path)
     except FileExistsError as exc:
         raise LifecycleError(f'{name} already has a pending recovery request; wait for its outcome') from exc
+    finally:
+        tmp.unlink(missing_ok=True)
     return {'project': name, 'nonce': request['nonce'], 'requested_at': request['requested_at'],
             'task': request['task'], 'execution': execution}
 
