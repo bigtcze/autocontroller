@@ -11,7 +11,7 @@ bash scripts/offline-tests.sh     # full unittest suite, hermetic
 
 `scripts/offline-tests.sh` requires Python ≥ 3.11, uses a temporary `HOME` and
 Git config, removes GitHub/provider tokens, and puts failing shims for `gh`,
-`opencode`, `systemctl`, `loginctl`, `sudo`, `curl` and `engram` first on
+`opencode`, `systemctl`, `systemd-run`, `loginctl`, `sudo`, `curl` and `engram` first on
 `PATH`, so an accidental real call fails loudly instead of touching services.
 
 ## Layers

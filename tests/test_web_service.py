@@ -212,12 +212,16 @@ class WebServiceTests(unittest.TestCase):
 
     def test_wrong_setup_token_is_refused_and_right_token_creates_the_admin(self):
         status, _, _ = self.server.request('POST', '/api/v1/setup',
-                                           {'token': 'wrong', 'password': PASSWORD})
+                                           {'token': 'wrong-token-value-0000', 'password': PASSWORD})
         self.assertEqual(status, 403)
+        self.assertFalse((self.root / 'state' / 'web' / 'auth.json').exists())
+        # NB10: a token shorter than 16 characters is rejected by validation before any token comparison.
+        status, _, _ = self.server.request('POST', '/api/v1/setup', {'token': 'wrong', 'password': PASSWORD})
+        self.assertEqual(status, 422)
         self.assertFalse((self.root / 'state' / 'web' / 'auth.json').exists())
         self.setup_admin()
         status, _, raw = self.server.request('POST', '/api/v1/setup',
-                                             {'token': 'again', 'password': PASSWORD})
+                                             {'token': 'again-setup-token-0', 'password': PASSWORD})
         self.assertEqual(status, 409, raw)
 
     def test_login_session_csrf_and_logout(self):
@@ -558,6 +562,34 @@ class SlicePlusWebTests(unittest.TestCase):
                 self.assertIn(status, (404, 422), raw)
                 self.assertNotIn(b'do not serve me', raw)
 
+    def test_logout_ends_an_open_event_stream(self):
+        # NB1: the stream re-checks the session each loop, so logout ends it within one poll (SSE_POLL_SECONDS = 2).
+        root, server = self.fixture_install()
+        headers, csrf = self.admin(root, server)
+        conn = http.client.HTTPConnection('127.0.0.1', server.port, timeout=REQUEST_TIMEOUT)
+        try:
+            conn.request('GET', '/api/v1/events', headers=headers)
+            response = conn.getresponse()
+            self.assertEqual(response.status, 200)
+            first = b''
+            while not first.endswith(b'\n\n'):
+                line = response.fp.readline()
+                if not line:
+                    raise AssertionError('stream ended before its first event')
+                first += line
+            self.assertIn(b'event: status', first)
+            status, _, raw = server.request('POST', '/api/v1/logout', {}, headers={**headers, 'X-CSRF-Token': csrf})
+            self.assertEqual(status, 200, raw)
+            # Within a few polls (SSE_POLL_SECONDS = 2) the stream must end: readline returns b'' at EOF.
+            ended = False
+            for _ in range(10):
+                if not response.fp.readline():
+                    ended = True
+                    break
+            self.assertTrue(ended, 'the stream must end after logout, not stay open')
+        finally:
+            conn.close()
+
     def test_sse_emits_a_new_status_event_after_a_change(self):
         root, server = self.fixture_install()
         headers, _ = self.admin(root, server)
@@ -748,6 +780,13 @@ class SlicePlusWebTests(unittest.TestCase):
         self.assertEqual(apply['record']['status'], 'failed')
         # NB5: the apply transient unit's own state is reported next to the record (fake shim: not loaded here).
         self.assertEqual(apply['unit'], {'state': 'unknown'})
+        # Loaded and running: the shim answers `show` for the apply unit from apply-unit.json.
+        (root / 'apply-unit.json').write_text(json.dumps({'ActiveState': 'active', 'SubState': 'running',
+                                                          'MainPID': 4242, 'NRestarts': 0}), encoding='utf-8')
+        status, _, raw = server.request('GET', '/api/v1/status', headers=headers)
+        self.assertEqual(status, 200, raw)
+        # systemctl show reports NRestarts as text; the status passes the unit's value through unchanged.
+        self.assertEqual(json.loads(raw)['apply']['unit'], {'state': 'active', 'sub': 'running', 'restarts': '0'})
 
     def test_settings_form_and_json_writes_agree_and_redact_over_http(self):
         root, server = self.fixture_install()

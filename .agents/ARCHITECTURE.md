@@ -16,7 +16,7 @@
 | `management.py` | Web service management (stdlib only): `web-env install|verify` for the private hash-pinned venv, `serve` (replaces the process with the venv's `web_app.py`); config validation for `web`; the stdlib services (status, projects, logs, settings, roles, apply launch) and auth/session/CSRF logic |
 | `web_app.py` | FastAPI/uvicorn adapter (venv only, `web-requirements.txt`): routes, sessions, security headers and SSE. Holds no business logic; errors map to HTTP in one place |
 | `web-requirements.txt` | Hash-pinned FastAPI, uvicorn and their closure; installed only into `runtime/web-<sha12>/` |
-| `autocontroller-web.service` | systemd user unit for the web service. Not enabled by `install.sh`; the operator enables it (see `docs/WEB.md`) |
+| `autocontroller-web.service` | systemd user unit for the web service. Enabled and started by `install.sh` (outside `--install-only`), restarted by `update` (see `docs/WEB.md`) |
 | `memory.py` | Engram runtime manager and agent-facing learning adapter |
 | `managed_runtime.py` | Pinned OpenCode/Engram packages from `runtime.lock.json`: fetch, install, verify, isolated `serve`, and the client passthrough (`api`, `run`) |
 | `managed-runtime-shell` | Shell for OpenCode tool commands run by the managed runtime; restores the caller's non-credential environment from `tool-env` |

@@ -86,9 +86,13 @@ ln -sfn "$TARGET/autocontroller-web.service" "$UNIT_DIR/autocontroller-web.servi
 ln -sfn "$TARGET/onboarding.py" "$HOME/.local/bin/autocontroller"
 systemctl --user daemon-reload
 if [[ "$MODE" == --install-only ]]; then
+ # Loads the new web code when the service already runs; it never enables or starts it.
+ systemctl --user try-restart autocontroller-web.service || true
  echo "Installed (not started). Run $HOME/.local/bin/autocontroller add or restart an existing configured service."
  exit 0
 fi
+# The web service is independent of the controller: a failure here is a warning and never blocks the controller.
+systemctl --user enable --now autocontroller-web.service || echo 'warning: autocontroller-web.service could not be enabled or started; see docs/WEB.md' >&2
 # On clean VMs this is the one entrypoint. Existing configured controllers are
 # not automatically re-onboarded; choose add explicitly to enroll another repo.
 if python3 -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1]))["projects"] else 1)' "$TARGET/config.json"; then

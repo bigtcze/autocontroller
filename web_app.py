@@ -45,7 +45,8 @@ GUI_NOT_INSTALLED = (
 
 
 class SetupIn(BaseModel):
-    token: str = Field(max_length=256)
+    # The generated token is 32 URL-safe characters; a shorter submission cannot be the real token.
+    token: str = Field(min_length=16, max_length=256)
     password: str = Field(max_length=mgmt.PASSWORD_MAX + 1)
 
 

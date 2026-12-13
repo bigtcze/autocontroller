@@ -42,6 +42,57 @@ def stat_line(pid: int, comm: str, starttime: int) -> str:
     return f'{pid} ({comm}) ' + ' '.join(fields) + '\n'
 
 
+class LoadConfigDigestTest(unittest.TestCase):
+    """NB8: main() parses config.json from the bytes it digests (one read), with json_read's error semantics."""
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(prefix='ac-cfg-'))
+        self.addCleanup(lambda: __import__('shutil').rmtree(self.dir, ignore_errors=True))
+        self.path = self.dir / 'config.json'
+
+    def test_digest_and_parse_come_from_the_same_bytes(self):
+        text = '{"projects": [{"name": "example-project"}]}\n'
+        self.path.write_text(text, encoding='utf-8')
+        config, digest = ctl.load_config(self.path)
+        self.assertEqual(config, {'projects': [{'name': 'example-project'}]})
+        self.assertEqual(digest, __import__('hashlib').sha256(text.encode('utf-8')).hexdigest())
+
+    def test_a_missing_file_gives_no_config_and_no_digest(self):
+        self.assertEqual(ctl.load_config(self.path), (None, None))
+
+    def test_a_file_replaced_between_reads_cannot_split_digest_and_parse(self):
+        # The old code read the bytes for the digest and then parsed the path again. Only one read happens now:
+        # the parse result must be exactly what the digest covers, even if the file changes after the read.
+        self.path.write_text('{"projects": []}', encoding='utf-8')
+        real_read = Path.read_bytes
+        calls = []
+
+        def read_then_swap(path):
+            data = real_read(path)
+            calls.append(path)
+            if len(calls) == 1:
+                path.write_text('{"projects": [{"name": "other"}]}', encoding='utf-8')
+            return data
+
+        with mock.patch.object(Path, 'read_bytes', read_then_swap):
+            config, digest = ctl.load_config(self.path)
+        self.assertEqual(len(calls), 1, 'config.json is read once')
+        self.assertEqual(config, {'projects': []})
+        self.assertEqual(digest, __import__('hashlib').sha256(b'{"projects": []}').hexdigest())
+
+    def test_invalid_json_keeps_json_reads_message(self):
+        self.path.write_text('{not json', encoding='utf-8')
+        with self.assertRaises(ctl.ControllerError) as raised:
+            ctl.load_config(self.path)
+        self.assertIn(f'Invalid persistent state {self.path}:', str(raised.exception))
+        expected = None
+        try:
+            ctl.json_read(self.path)
+        except ctl.ControllerError as exc:
+            expected = str(exc)
+        self.assertEqual(str(raised.exception), expected)
+
+
 class ProcessStartTicksTest(unittest.TestCase):
     def test_parses_starttime_when_comm_has_spaces_and_parentheses(self):
         line = stat_line(77, 'odd (name) x', 424242)

@@ -492,8 +492,11 @@ def _check_config(config_dir: Path) -> None:
             _fail(f'managed runtime requires update "disable" in {candidate.name}')
 
 
-def managed_env(base_env, root: Path = ROOT, *, write_tool_env: bool = False) -> dict:
+def managed_env(base_env, root: Path = ROOT, *, write_tool_env: bool = False, role_rows: dict | None = None) -> dict:
     """The environment for every managed OpenCode process: isolated HOME/XDG, inline pinned config.
+
+    role_rows: the role rows the caller already read (serve passes the same rows it digests for roles_sha256).
+    None reads them from the controller database.
 
     The server environment is an allow-list (SERVER_ENV_ALLOW). Every other caller variable is dropped
     from the server. Credentials (is_credential_env) are dropped from tool commands too and are never
@@ -521,7 +524,7 @@ def managed_env(base_env, root: Path = ROOT, *, write_tool_env: bool = False) ->
         'update': 'disable',
         'share': 'disabled',
         'shell': str(Path(root) / SHELL_NAME),
-        'agent': _native_agents().derived_agents(_role_models(base_env, root)),
+        'agent': _native_agents().derived_agents(role_rows if role_rows is not None else _role_models(base_env, root)),
         # Controller-owned hidden agents (release decision, quota probe), each single-sourced in its module.
         'agents': _controller_agents(),
         # Read-only status and interrupt-only cancel for the orchestrator's own child sessions (task_tools.py).
@@ -578,11 +581,9 @@ def _role_models(base_env, root: Path) -> dict:
     return storage.read_role_models(db)
 
 
-def _roles_digest(root: Path):
-    """sha256 of the canonical JSON of the role rows (None when the database cannot be read). Never raises."""
-    try:
-        rows = _role_models(os.environ, root)
-    except Exception:
+def _roles_digest(rows) -> str | None:
+    """sha256 of the canonical JSON of the role rows the server was started with (None for no rows). Never raises."""
+    if rows is None:
         return None
     return hashlib.sha256(json.dumps(rows, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()
 
@@ -676,7 +677,10 @@ def serve(root: Path = ROOT) -> int:
         binary(name, root, verify=True)
     base = state_dir(root)
     password = _read_secret(base)
-    env = managed_env(os.environ, root, write_tool_env=True)
+    # NB7: one read of the role rows. The server is configured from these rows and roles_sha256 digests the same rows,
+    # so the digest describes what this server was started with. An unreadable database fails here, as before.
+    role_rows = _role_models(os.environ, root)
+    env = managed_env(os.environ, root, write_tool_env=True, role_rows=role_rows)
     env['OPENCODE_SERVER_PASSWORD'] = password
     server_file = base / 'server.json'
     if server_file.is_symlink() or server_file.exists():
@@ -713,9 +717,9 @@ def serve(root: Path = ROOT) -> int:
             started = _start_ticks(child.pid)
             if started is None:
                 _fail(f'cannot read the start time of managed server pid {child.pid}')
-            # roles_sha256: the role rows this server was started with; the web service compares it with the
-            # current database to report pending role changes (issue #119). Unknown or unreadable rows => null.
-            roles_sha256 = _roles_digest(root)
+            # roles_sha256: the role rows this server was started with (the same read as above); the web service
+            # compares it with the current database to report pending role changes (issue #119).
+            roles_sha256 = _roles_digest(role_rows)
             _write_private(server_file, json.dumps({
                 'url': holder['url'],
                 'pid': child.pid,

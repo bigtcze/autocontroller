@@ -565,6 +565,37 @@ class ApplyOperationTests(unittest.TestCase):
         self.assertIn('the runtime is inactive', message)
         self.assertEqual(self.calls, [])
 
+    def test_lock_acquisition_failure_is_recorded_as_failed_and_reraised(self):
+        # NB5: a failure before the body runs (lifecycle.lock acquisition) still leaves a failed record.
+        import contextlib
+        import json as _json
+        from unittest import mock
+        import lifecycle
+
+        @contextlib.contextmanager
+        def refusing_operation(target):
+            raise lifecycle.LifecycleError('lifecycle.lock is held by another operation')
+            yield  # pragma: no cover
+
+        with mock.patch.object(self.onboarding.lifecycle, 'operation', refusing_operation), \
+             mock.patch.object(self.onboarding, 'ROOT', self.root), \
+             mock.patch.object(self.onboarding.lifecycle, 'agent_markers', return_value=[]):
+            with self.assertRaises(lifecycle.LifecycleError):
+                self.onboarding.apply_action(yes=True, environ={}, clock=lambda: 100.0, sleep=lambda s: None)
+        record = _json.loads(self.record.read_text(encoding='utf-8'))
+        self.assertEqual(record['status'], 'failed')
+        self.assertIn('lifecycle.lock is held', record['message'])
+
+    def test_unexpected_exception_is_recorded_as_failed_and_reraised(self):
+        # NB5: any BaseException, not only LifecycleError/OSError, is recorded as failed before it propagates.
+        import json as _json
+        result = self.run_apply(running=True, runtime_active=True,
+                                drain_raises=RuntimeError('unexpected bug in the drain path'))
+        self.assertIsInstance(result, RuntimeError)
+        record = _json.loads(self.record.read_text(encoding='utf-8'))
+        self.assertEqual(record['status'], 'failed')
+        self.assertIn('unexpected bug', record['message'])
+
     def test_failed_health_check_records_failed_and_stops_the_services(self):
         import json as _json
         result = self.run_apply(running=True, runtime_active=True, verified_ok=False)

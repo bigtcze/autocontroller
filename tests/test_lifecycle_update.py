@@ -137,6 +137,14 @@ class FakeService:
         return True
 
 
+RESTART_HELPER = getattr(lc, '_try_restart_web', None)  # the real helper, kept so one test can exercise it past setUp's stub
+
+
+def no_web_venv(target, stage):
+    """Default web-venv provisioning for offline tests: a no-op (see World.update_kw)."""
+    return None
+
+
 def no_network_download(url, limit):
     """The default pinned-URL download for every offline test: any call is a bug in the test, so it fails loudly."""
     raise AssertionError(f'network download attempted in an offline test: {url}')
@@ -352,7 +360,10 @@ class World:
                 'drain_timeout': 60, 'health_seconds': 2, 'check': lambda: True,
                 'sleep': self.answering_sleep, 'clock': self.clock,
                 # Fail closed: an offline test never reaches the pinned URL. Fallback tests pass their own stub.
-                'runtime_download': no_network_download}
+                'runtime_download': no_network_download,
+                # The fixture's management.py is a marker stub with no web-env command, and a real venv build is a
+                # network install: the web provisioning is a no-op here. Its behaviour is tested by passing its own.
+                'web_venv': no_web_venv}
         base.update(extra)
         return base
 
@@ -361,6 +372,7 @@ class World:
         base = self.update_kw(**extra)
         base.pop('gh')
         base.pop('runtime_download')
+        base.pop('web_venv')
         return base
 
 
@@ -370,13 +382,14 @@ class Base(unittest.TestCase):
         self.addCleanup(self.world.cleanup)
         self.service = self.world.service
         saved = {n: getattr(lc, n) for n in ('service_active', 'unit_state', 'stop_service', 'start_service',
-                                             'process_start_ticks')}
+                                             'process_start_ticks', '_try_restart_web')}
         self.addCleanup(lambda: [setattr(lc, n, v) for n, v in saved.items()])
         lc.service_active = self.service.is_active
         lc.unit_state = self.service.unit_state  # N1: no fixture may reach the real systemctl show
         lc.stop_service = self.service.stop
         lc.start_service = self.service.start
         lc.process_start_ticks = fake_start_ticks  # startup readiness: no fixture reads the real /proc
+        lc._try_restart_web = lambda: None  # NB2: no fixture reaches the real systemctl try-restart
 
     def update(self, **kw):
         return lc.update(self.world.install, REPO, **self.world.update_kw(**kw))
@@ -491,6 +504,82 @@ class UpdateTest(Base):
             raise EOFError
         with self.assertRaisesRegex(lc.LifecycleError, 'cancelled'):
             self.update(yes=False, ask=closed)
+
+    def test_web_venv_failure_refuses_before_any_stop_and_changes_nothing(self):
+        # NB2: the web venv is provisioned from the staged release before any stop or swap, with runtime semantics.
+        def failing_venv(target, stage):
+            raise lc.LifecycleError('web venv build failed: pip exited 1; nothing changed')
+        with self.assertRaisesRegex(lc.LifecycleError, 'web venv build failed'):
+            self.update(web_venv=failing_venv)
+        self.assertEqual(self.service.verbs, [], 'no stop before the venv is provisioned')
+        self.assertTrue(self.service.active)
+        self.assertEqual(self.world.tag(), 'v1.0.0')
+
+    def test_web_venv_is_provisioned_from_the_staged_release_before_the_stop(self):
+        seen = {}
+
+        def venv(target, stage):
+            seen['verbs_before'] = list(self.service.verbs)
+            seen['src'] = stage['src']
+            seen['target'] = target
+            seen['src_exists'] = (stage['src'] / 'autonomy-controller.py').exists()
+        self.update(web_venv=venv)
+        self.assertEqual(seen['verbs_before'], [], 'the venv is built before the service is stopped')
+        self.assertEqual(seen['target'], self.world.install)
+        self.assertTrue(seen['src_exists'], 'the provisioner is handed the staged release tree')
+
+    def test_committed_update_try_restarts_the_web_unit_after_the_commit(self):
+        order = []
+        real_restart = lc._try_restart_web
+        self.addCleanup(setattr, lc, '_try_restart_web', real_restart)
+        lc._try_restart_web = lambda: order.append(('restart', self.world.tag())) or None
+        (self.world.install / 'autocontroller-web.service').write_text('[Unit]\n', encoding='utf-8')
+        self.update(web_venv=lambda target, stage: None)
+        self.assertEqual(order, [('restart', 'v1.1.0')], 'the restart runs once, after the new release is installed')
+
+    def test_web_restart_failure_is_a_warning_and_never_undoes_the_update(self):
+        # The helper alone: a non-zero try-restart is a warning string, never an exception.
+        # setUp stubs the helper for every update; this test exercises the real one.
+        lc._try_restart_web = RESTART_HELPER
+        calls = []
+
+        def fake_run(argv, **kw):
+            calls.append(list(argv))
+            return subprocess.CompletedProcess(argv, 5, stdout='', stderr='boom')
+        real = subprocess.run
+        self.addCleanup(setattr, subprocess, 'run', real)
+        subprocess.run = fake_run
+        warning = lc._try_restart_web()
+        self.assertIn('web service restart failed', warning)
+        self.assertEqual(calls, [['systemctl', '--user', 'try-restart', 'autocontroller-web.service']])
+        subprocess.run = real
+        # The update: a failing restart is reported in its result and the committed update stands.
+        real_restart = lc._try_restart_web
+        self.addCleanup(setattr, lc, '_try_restart_web', real_restart)
+        lc._try_restart_web = lambda: 'web service restart failed (exit 5); run systemctl --user restart x'
+        result = self.update(web_venv=lambda target, stage: None)
+        self.assertIn('updated v1.0.0 -> v1.1.0', result)
+        self.assertIn('warning: web service restart failed (exit 5)', result)
+        self.assertEqual(self.world.tag(), 'v1.1.0', 'a web restart failure does not undo the controller update')
+
+    def test_update_links_a_missing_web_unit_into_the_unit_dir(self):
+        unit_dir = self.world.install.parent / 'units'
+        self.update(web_venv=lambda target, stage: None, unit_dir=unit_dir)
+        link = unit_dir / 'autocontroller-web.service'
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(Path(os.readlink(link)), self.world.install / 'autocontroller-web.service')
+
+    def test_a_foreign_web_unit_file_is_never_replaced(self):
+        # NB2: the link step never overwrites a file or link that does not point into this install.
+        unit_dir = self.world.install.parent / 'units'
+        unit_dir.mkdir()
+        link = unit_dir / 'autocontroller-web.service'
+        link.write_text('someone else\n', encoding='utf-8')
+        warning = lc.ensure_web_unit_link(unit_dir, self.world.install)
+        self.assertIsNotNone(warning)
+        self.assertIn('exists and is not this install', warning)
+        self.assertFalse(link.is_symlink())
+        self.assertEqual(link.read_text(), 'someone else\n')
 
     def test_drain_timeout_leaves_service_running_and_request_withdrawn(self):
         with self.assertRaisesRegex(lc.LifecycleError, 'did not drain'):

@@ -17,11 +17,18 @@ python3 management.py web-env install     # network, once; installs the pinned v
 python3 management.py web-env verify      # offline check that the venv imports the pinned fastapi and uvicorn
 ```
 
-`install.sh` builds the same venv and links `autocontroller-web.service` into the user unit directory. It does **not**
-enable or start the web unit. To run the service:
+`install.sh` builds the same venv, links `autocontroller-web.service` into the user unit directory, and **enables and starts**
+the web unit (outside `--install-only`). A failure to enable or start it prints a warning and never blocks the
+controller. Under `--install-only` the installer only restarts a running web unit (`systemctl --user try-restart`) and
+never enables it. `python3-venv` is a prerequisite for the venv build, including for `--install-only`; on Debian and
+Ubuntu install it with `apt-get install python3-venv`. `autocontroller update` provisions the venv of the new release
+before it swaps the program, and restarts the web unit after a committed update (a failed restart is a warning).
+
+To check or restart the service manually:
 
 ```sh
-systemctl --user enable --now autocontroller-web.service
+systemctl --user status autocontroller-web.service
+systemctl --user restart autocontroller-web.service
 ```
 
 The unit runs `/usr/bin/python3 %h/scripts/autocontroller/management.py serve`, which replaces itself with the venv's
@@ -30,6 +37,9 @@ Python running `web_app.py`. The venv is never used by the controller.
 ## Configuration
 
 The `web` object in `config.json` has three keys. An absent key uses its default; unknown keys are refused.
+
+The controller validates `web` at start, with the same rules the web service uses. An invalid `web` object stops the
+controller from starting, so fix the value and restart the controller. The web service itself is not started by this check.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -47,9 +57,11 @@ only after `systemctl --user restart autocontroller-web.service`.
   `state/web/auth.json` and deletes the token.
 - Read the token from the file on the host; the service never prints it in responses.
 - Password change (`POST /api/v1/password`) needs the current password and a valid CSRF token. It is covered by tests.
-- **Password reset without the current password** is not an API operation. If `auth.json` is corrupt, login and setup
-  are refused and the service says so. Restoring the file, or deleting `state/web/auth.json` and restarting the web
-  service, returns the service to first-run setup. This manual path is not covered by an automated test.
+- **Password reset without the current password** is not an API operation. A corrupt `state/web/auth.json` is treated as
+  unreadable, never as "no admin": at start the service refuses to run (it logs `web service refused to start` and
+  exits 2); if it becomes corrupt while running, login and setup return `503 auth_unavailable`. To reset, restore the
+  file, or delete `state/web/auth.json` and restart the web service, which returns the service to first-run setup.
+  The corrupt-file behaviour is from the code, not an automated test; the manual reset path is not tested.
 
 ## Reverse proxy
 
@@ -65,13 +77,36 @@ With a trusted peer the cookie is `Secure` when the forwarded scheme is `https`.
 peer ignores all forwarded headers. The stdlib streaming-proxy test covers this path locally; a real remote proxy
 host is not tested.
 
+The proxy **must send `X-Forwarded-Proto` and `X-Forwarded-Host`**, or at least preserve the original `Host` and send
+`X-Forwarded-Proto`. The scheme comes only from `X-Forwarded-Proto`: behind a TLS proxy that omits it, the service sees
+`http`, and a browser's `Origin: https://...` on a mutating request gets `403 bad_origin`. The origin check applies only
+when the browser sends an `Origin` header; a request without one is not checked by that rule.
+
+If `bind` is `::` (all IPv6 interfaces), an IPv4 peer shows up as an IPv4-mapped IPv6 address (`::ffff:a.b.c.d`). List
+it as `::ffff:a.b.c.d/128` in `trusted_proxies`, not as `a.b.c.d`.
+
+Remote access example (a reverse proxy on another host, reaching the service over a private address):
+
+```json
+"web": {"bind": "10.0.0.5", "port": 8790, "trusted_proxies": ["10.0.0.2/32"]}
+```
+
+Bind to the private interface, not `0.0.0.0`, and allow only the proxy's address in `trusted_proxies`. The proxy's
+public TLS terminates there.
+
 ## Security model
 
-- Every `/api/v1` route except health, setup, login and the schema pages requires a session.
+- Every `/api/v1` route except health, setup status, setup, and login requires a session. There are no public API docs
+  pages: the Swagger UI and ReDoc pages are disabled, and the schema (`/api/v1/openapi.json`) requires a session.
 - Sessions are server-side, keyed by a hash of the token, with an 8-hour idle timeout and a 7-day absolute lifetime.
   A web restart drops all sessions; the next request returns 401 and the user signs in again.
-- Login failures are throttled per resolved client and globally (five failures lock the key for 60 s, growing to
-  15 min). The throttle is in memory and resets on restart.
+- Login failures are throttled per resolved client (five failures in 15 min lock that client for 60 s, growing to
+  15 min) and globally (100 failures in 15 min lock the global key for 60 s; a successful login does not clear it).
+  The throttle is in memory and resets on restart.
+- Every request body is capped at 1 MiB, checked before parsing. An oversized body gets `413 Content Too Large`
+  (plain text from the framework), on every route including unauthenticated login.
+- The event stream re-checks its session on every poll: logout, revocation or expiry ends an open stream. A stream
+  also ends after one hour; the browser reconnects.
 - Mutating requests need `Content-Type: application/json`, a matching `Origin` when one is sent, and a CSRF token
   bound to the session.
 - Responses carry security headers. API responses are `Cache-Control: no-store` unless the route sets its own policy

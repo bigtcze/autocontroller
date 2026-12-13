@@ -64,7 +64,7 @@ They fail with that command when it is missing.
 
 `scripts/offline-tests.sh` runs `python3 -m unittest discover -s tests -v`
 with an isolated temporary `HOME`, no GitHub/provider tokens and blocking shims
-for `gh`, `opencode`, `systemctl`, `loginctl`, `sudo`, `curl` and `engram`.
+for `gh`, `opencode`, `systemctl`, `systemd-run`, `loginctl`, `sudo`, `curl` and `engram`.
 CI (`.github/workflows/required.yml` → `regression.yml`) runs the syntax checks,
 `mise run ci` on the hosted runner (the one full hermetic suite on every PR and
 `main` push) and a lightweight compatibility smoke (`scripts/compat-smoke.sh`) in

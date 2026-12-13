@@ -535,8 +535,9 @@ def lifecycle_action(action, args):
     repo=config.get('update_repository','bigtcze/autocontroller')
     if not isinstance(repo,str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*',repo):
         raise ValueError('update_repository must be OWNER/REPOSITORY')
+    unit_dir,_bin_dir=unit_and_bin_dirs()
     return lifecycle.update(ROOT,repo,gh=lifecycle.LiveGitHub(),tag=tag,yes=args.yes,environ=os.environ,
-                            health_seconds=args.health_seconds,drain_timeout=args.drain_timeout)
+                            health_seconds=args.health_seconds,drain_timeout=args.drain_timeout,unit_dir=unit_dir)
 
 
 def unit_and_bin_dirs():

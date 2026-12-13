@@ -33,6 +33,20 @@ GIT_ENV = {'GIT_AUTHOR_NAME': 't', 'GIT_AUTHOR_EMAIL': 't@example.invalid',
 UPDATE_REPO = 'example-owner/autocontroller'
 
 
+def _link_pinned_web_venv_into(install: Path):
+    """Give an install root the checkout's pinned web venv, so the update verifies it and never builds one.
+
+    `update` runs the staged management.py `install_web_venv`, which returns at verification when a venv is
+    present. Building one would run pip, so a missing checkout venv is an error with the fix command, not a build.
+    """
+    digest = hashlib.sha256((ROOT / 'web-requirements.txt').read_bytes()).hexdigest()[:12]
+    pinned = ROOT / 'runtime' / f'web-{digest}'
+    if not (pinned / 'bin' / 'python').exists():
+        raise RuntimeError(f'pinned web venv missing: {pinned}; run python3 management.py web-env install once')
+    (install / 'runtime').mkdir(parents=True, exist_ok=True)
+    os.symlink(pinned, install / 'runtime' / f'web-{digest}')
+
+
 def git(cwd, *args) -> str:
     return subprocess.run(['git', *args], cwd=str(cwd), env=GIT_ENV, capture_output=True, text=True,
                           check=True, timeout=120).stdout.strip()
@@ -49,6 +63,7 @@ class CliWorld(World):
         git(self.src, 'init', '-q', '-b', 'main')
         self.commits = {}
         self.runtime_assets: dict[str, dict[str, bytes]] = {}  # tag -> fake runtime archives the release carries
+        _link_pinned_web_venv_into(self.install)
         # Both releases are REAL copies of the checkout's program set, differing only by a
         # marker line. Stub files would leave the installed CLI unable to run its own commands.
         # JSON files get no marker: appending text makes config.example.json invalid JSON.

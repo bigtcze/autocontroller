@@ -5535,6 +5535,22 @@ def check_storage_readiness(state_dir: Path, config: dict) -> None:
         storage.dry_run_import(state_dir, config)
 
 
+def load_config(config_path: Path):
+    """(config, sha256) from one read of config.json, so the digest always describes the parsed config (NB8).
+
+    Same errors as json_read: a missing file gives (None, None); an unreadable file raises OSError as before; invalid
+    JSON raises ControllerError with json_read's message.
+    """
+    if not config_path.exists():
+        return None, None
+    config_bytes = config_path.read_bytes()
+    try:
+        config = json.loads(config_bytes.decode("utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ControllerError(f"Invalid persistent state {config_path}: {exc}") from exc
+    return config, hashlib.sha256(config_bytes).hexdigest()
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config",default=str(INSTALL_ROOT/"config.json"))
@@ -5543,9 +5559,7 @@ def main():
     os.umask(0o077)
     logging.basicConfig(level=logging.INFO,format="%(asctime)s %(levelname)s %(message)s",datefmt="%Y-%m-%d %H:%M:%S")
     config_path=Path(args.config)
-    config_bytes=config_path.read_bytes() if config_path.exists() else None
-    config=json_read(config_path)
-    config_sha256=hashlib.sha256(config_bytes).hexdigest() if config_bytes is not None else None
+    config, config_sha256 = load_config(config_path)
     validate_config(config)
     state_dir=Path(config.get("state_dir",str(DEFAULT_STATE))).expanduser().resolve()
     if state_dir != DEFAULT_STATE:

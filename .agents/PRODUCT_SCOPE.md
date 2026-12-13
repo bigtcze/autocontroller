@@ -34,8 +34,8 @@ Status: stable releases are published on GitHub (see the Releases page). Develop
   OpenCode. All agent sessions use it (#118). See `docs/RUNTIME.md`.
 - **Web management backend** (`management.py`, `web_app.py`, `autocontroller-web.service`; #119, see
   [docs/WEB.md](../docs/WEB.md)): a local HTTP API for status, project diagnostics, recovery requests, logs, settings,
-  native roles, and `apply` at a session boundary. One administrator with password login. The web unit is not enabled
-  by the installer. GUI assets are a separate Issue (#120).
+  native roles, and `apply` at a session boundary. One administrator with password login. The installer enables and
+  starts the web unit (outside `--install-only`). GUI assets are a separate Issue (#120).
 - **Bootstrap policy** (`bootstrap_policy.py`, `standards/GOLDEN_STANDARD.md`):
   versioned repository contract verified at the exact merged commit.
 - **Release artifacts** (`release_artifacts.py`, `.github/workflows/release.yml`;

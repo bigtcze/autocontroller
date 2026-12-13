@@ -705,6 +705,58 @@ def install_runtime_packages(target: Path, stage: dict, repo: str, gh, download=
         raise LifecycleError(f'runtime install failed: {reason}; nothing changed')
 
 
+WEB_VENV_TIMEOUT = 900
+
+
+def provision_web_venv(target: Path, stage: dict):
+    """Build the web venv of the STAGED release under target/runtime, before any stop or swap (NB2).
+
+    The staged tree's management.py owns the venv build (hash-pinned pip, verification, atomic rename), so it runs
+    from the staged tree in a subprocess; the running code is not involved. Any failure raises here, with nothing
+    changed, the same as install_runtime_packages. An absent staged web requirement (older release) builds nothing.
+    """
+    src = stage['src']
+    if not _present(src / 'management.py') or not _present(src / 'web-requirements.txt'):
+        return
+    command = [sys.executable, str(src / 'management.py'), 'web-env', 'install', '--target', str(target)]
+    try:
+        proc = subprocess.run(command, capture_output=True, text=True, timeout=WEB_VENV_TIMEOUT, check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise LifecycleError(f'web venv build did not finish: {exc}; nothing changed') from exc
+    if proc.returncode != 0:
+        lines = (proc.stderr or proc.stdout).strip().splitlines()
+        reason = lines[-1] if lines else f'exit {proc.returncode}'
+        raise LifecycleError(f'web venv build failed: {reason}; nothing changed')
+
+
+def ensure_web_unit_link(unit_dir: Path, target: Path) -> str | None:
+    """Link the web unit into the user unit directory when the install lacks it (install.sh's link). Never replaces
+    a file or link that is not ours. Returns a warning for the caller, or None."""
+    link = unit_dir / WEB_UNIT
+    if link.is_symlink() or link.exists():
+        return None if _owned_link(link, target) else f'{link} exists and is not this install; left unchanged'
+    if not _present(target / WEB_UNIT):
+        return None
+    try:
+        unit_dir.mkdir(parents=True, exist_ok=True)
+        os.symlink(target / WEB_UNIT, link)
+    except OSError as exc:
+        return f'web unit link could not be created: {exc}'
+    return None
+
+
+def _try_restart_web():
+    """systemctl --user try-restart of the web unit: a warning when it fails, never an error (NB2)."""
+    try:
+        code = subprocess.run(['systemctl', '--user', 'try-restart', WEB_UNIT], capture_output=True,
+                              timeout=120, check=False).returncode
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return f'web service restart failed: {exc}; run systemctl --user restart {WEB_UNIT}'
+    if code != 0:
+        return f'web service restart failed (exit {code}); run systemctl --user restart {WEB_UNIT}'
+    return None
+
+
 def _package_names(lock) -> set[str]:
     """The runtime/ directory names a lock's components resolve to (managed_runtime.package_dir's naming)."""
     components = lock.get('components') if isinstance(lock, dict) else None
@@ -1235,7 +1287,7 @@ def _transition(target: Path, action: str, source_tree: Path, source_program: di
 def update(target: Path, repo: str, *, gh, tag: str | None = None, yes: bool = False, environ,
            ask=input, drain_timeout: float = DEFAULT_DRAIN_TIMEOUT, health_seconds: int = 30,
            check=None, sleep=time.sleep, clock=time.monotonic, ready_timeout: float = DEFAULT_READY_TIMEOUT,
-           runtime_download=None) -> str:
+           runtime_download=None, web_venv=provision_web_venv, unit_dir: Path | None = None) -> str:
     refuse_agent(environ, 'update')
     confirm('Update AutoController from the latest release' if tag is None else f'Update AutoController to {tag}',
             yes=yes, ask=ask)
@@ -1258,8 +1310,10 @@ def update(target: Path, repo: str, *, gh, tag: str | None = None, yes: bool = F
         # The new release's own list decides what is installed; read and validated before any stop.
         try:
             new_program = program_set(stage['src'])
-            # Runtime packages are installed before any stop or program swap: a failure changes nothing.
+            # Runtime packages and the web venv are provisioned before any stop or program swap: a failure
+            # changes nothing (NB2 gives the web venv the same failure semantics as the runtime packages).
             install_runtime_packages(target, stage, repo, gh, runtime_download)
+            web_venv(target, stage)
         except LifecycleError:
             _remove(staging)
             raise
@@ -1269,7 +1323,15 @@ def update(target: Path, repo: str, *, gh, tag: str | None = None, yes: bool = F
                         clock=clock, ready_timeout=ready_timeout)
         finally:
             _remove(staging)
-        return f'updated {before or "unknown"} -> {stage["tag"]}'
+        # After the committed transition: the web unit runs the new code. Its failures are warnings only, because
+        # the controller update is complete and the web service is independent of it.
+        warnings = []
+        if unit_dir is not None:
+            warnings.append(ensure_web_unit_link(unit_dir, target))
+        if _present(target / WEB_UNIT):  # an install without the web unit (older release) has nothing to restart
+            warnings.append(_try_restart_web())
+        notes = ''.join(f'\nwarning: {w}' for w in warnings if w)
+        return f'updated {before or "unknown"} -> {stage["tag"]}{notes}'
 
 
 def rollback(target: Path, *, yes: bool = False, environ, ask=input, drain_timeout: float = DEFAULT_DRAIN_TIMEOUT,
