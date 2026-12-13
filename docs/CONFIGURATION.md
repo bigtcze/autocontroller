@@ -29,8 +29,20 @@ These apply to the whole installation. A key that is absent uses the default sho
 | `release_decision_model` | unset | Optional `provider/model`, passed as `--model` to the controller-owned tool-less agent `autocontroller-decision` for release decision, version and release-notes calls. |
 | `release_decision_timeout_seconds` | `300` | Time limit for one release decision, version or release-notes call (30–3600). |
 | `projects` | `[]` | List of per-repository objects (below). At least one enabled project is needed to run. |
+| `web` | `{"bind": "0.0.0.0", "port": 8790, "trusted_proxies": []}` | Optional web service (see the `web` keys below and [WEB.md](WEB.md)). Read by the web service only, not by the controller. |
 
 No new keys were added for GitHub API budgeting. The idle poll spreads each project by a fixed offset of under a tenth of `poll_seconds`, derived from its name; it is not configurable.
+
+## Web service keys (`web`)
+
+Read only by the optional web service. Unknown keys are refused. An absent key uses its default. Changes take effect
+after `systemctl --user restart autocontroller-web.service`. See [WEB.md](WEB.md).
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `bind` | `0.0.0.0` | IP address literal to listen on. |
+| `port` | `8790` | TCP port, 1–65535. |
+| `trusted_proxies` | `[]` | IP or CIDR list whose `X-Forwarded-*` headers are trusted. |
 
 ## Per-project keys
 

@@ -49,10 +49,17 @@ repositories. Relevant threats:
   path, against a local fixture. Other test paths:
   see the scope rule in `.agents/TEST_STRATEGY.md`.
 
+- Web service (#119, [docs/WEB.md](../docs/WEB.md)): sessions are server-side and in memory; login is throttled
+  per client and globally; mutations require JSON, a matching Origin and CSRF; forwarded headers are trusted only
+  from `web.trusted_proxies`; settings never return secrets and refuse identity changes. The default bind is
+  `0.0.0.0`. The web service's venv is hash-pinned and private to `runtime/web-<sha12>/`.
+
 ## Known limitations
 
 Agents are not sandboxed and run with the controller user's privileges; the
-memory scope is logical only. Use a dedicated account, trusted repositories and
+memory scope is logical only. The web service is single-administrator, and its
+proxy path and systemd launch are not verified against a live remote proxy or
+systemd. Use a dedicated account, trusted repositories and
 no passwordless sudo.
 
 ## Vulnerability reporting

@@ -59,6 +59,9 @@ bash scripts/check-syntax.sh
 bash scripts/offline-tests.sh
 ```
 
+The web service tests also need its private venv: run `python3 management.py web-env install` once (network).
+They fail with that command when it is missing.
+
 `scripts/offline-tests.sh` runs `python3 -m unittest discover -s tests -v`
 with an isolated temporary `HOME`, no GitHub/provider tokens and blocking shims
 for `gh`, `opencode`, `systemctl`, `loginctl`, `sudo`, `curl` and `engram`.
@@ -74,7 +77,8 @@ runs the full offline suite in all four containers. The Ruff lint runs as part o
 ## Coding guidance
 
 - Standard library only at runtime; no new runtime dependencies without an
-  owner-authorized Issue.
+  owner-authorized Issue. The one exception, authorized by owner Issue #119, is
+  the web service's hash-pinned FastAPI/uvicorn venv (`runtime/web-<sha12>/`).
 - Fail closed: ambiguous GitHub state, missing evidence or unverified identity
   must stop or wait, never proceed.
 - Behavior changes and bug fixes need offline regression evidence that fails

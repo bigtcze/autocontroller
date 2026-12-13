@@ -10,8 +10,9 @@
   reference), `ARCHITECTURE.md` (components, operating model, enforced versus
   prompt-directed behaviour, review protocol), `MEMORY.md`, `RUNTIME.md`
   (pinned OpenCode/Engram runtime and its version update procedure), `SECURITY.md`,
-  `OPERATIONS.md`, `TROUBLESHOOTING.md`, `DEVELOPMENT.md`, and `VALIDATION.md`
-  (release-readiness evidence and limitations). `E2E_TESTING.md`,
+  `OPERATIONS.md`, `TROUBLESHOOTING.md`, `DEVELOPMENT.md`, `VALIDATION.md`
+  (release-readiness evidence and limitations), and `WEB.md` (the optional web
+  service: install, `web` keys, security model, API, apply). `E2E_TESTING.md`,
   `ONBOARDING_TESTING.md` and `VM_TESTING.md` are linked,
   not duplicated. Public docs must be understandable without `AGENTS.md` or
   `.agents/`.

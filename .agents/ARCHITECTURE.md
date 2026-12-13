@@ -13,6 +13,10 @@
 | `release_artifacts.py` | Reproducible `autocontroller-<tag>.tar.gz` and `SHA256SUMS` from a git commit; validated extraction and verification; `qualify` CLI for the release workflow |
 | `lifecycle.py` | Installed-controller lifecycle: agent guard, locks, drain handshake, verified update and rollback, remove, uninstall, status, doctor and memory inspect helpers |
 | `bootstrap_policy.py` | Golden Standard prompt and exact-commit contract verification |
+| `management.py` | Web service management (stdlib only): `web-env install|verify` for the private hash-pinned venv, `serve` (replaces the process with the venv's `web_app.py`); config validation for `web`; the stdlib services (status, projects, logs, settings, roles, apply launch) and auth/session/CSRF logic |
+| `web_app.py` | FastAPI/uvicorn adapter (venv only, `web-requirements.txt`): routes, sessions, security headers and SSE. Holds no business logic; errors map to HTTP in one place |
+| `web-requirements.txt` | Hash-pinned FastAPI, uvicorn and their closure; installed only into `runtime/web-<sha12>/` |
+| `autocontroller-web.service` | systemd user unit for the web service. Not enabled by `install.sh`; the operator enables it (see `docs/WEB.md`) |
 | `memory.py` | Engram runtime manager and agent-facing learning adapter |
 | `managed_runtime.py` | Pinned OpenCode/Engram packages from `runtime.lock.json`: fetch, install, verify, isolated `serve`, and the client passthrough (`api`, `run`) |
 | `managed-runtime-shell` | Shell for OpenCode tool commands run by the managed runtime; restores the caller's non-credential environment from `tool-env` |
@@ -76,6 +80,11 @@ instance.
   boundary").
   Data flow: `runtime.lock.json` → `runtime fetch`/`install` (SHA256 and size
   checked) → `<install>/runtime/` → `runtime serve` → `state/runtime/`.
+- **Web service** (#119): listens on `web.bind` (default `0.0.0.0`) and trusts `X-Forwarded-*` only from peers in
+  `web.trusted_proxies`. Every API route except health, setup, login and schema pages needs a session; mutations
+  need JSON, a matching Origin and CSRF. Sessions are in memory and dropped on web restart. Writes go through the
+  same lifecycle gates as the CLI (`lifecycle.lock`, `onboarding.lock`). `apply` runs as the transient unit
+  `autocontroller-apply` via `systemd-run`, using `/usr/bin/python3`. See `docs/WEB.md`.
 - **CI**: `required.yml` runs untrusted PR code only under `pull_request` with
   read-only `contents` permission and no secrets.
 
