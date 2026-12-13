@@ -10,6 +10,7 @@ import hmac
 import ipaddress
 import json
 import sys
+import time
 from pathlib import Path
 from typing import Annotated
 
@@ -23,7 +24,9 @@ SAFE_METHODS = frozenset({'GET', 'HEAD', 'OPTIONS'})
 API_PREFIX = '/api/v1'
 SSE_POLL_SECONDS = 2
 SSE_KEEPALIVE_SECONDS = 15
-SETTINGS_MAX_BYTES = 1024 * 1024
+SSE_MAX_SECONDS = 60 * 60
+# One cap for every request body (the largest legitimate body is a settings document).
+BODY_MAX_BYTES = 1024 * 1024
 LifecycleRefusal = mgmt.LifecycleRefusal
 
 
@@ -124,7 +127,8 @@ def create_app(install_root: Path, web: dict) -> FastAPI:
     dist = install_root / 'web' / 'dist'
     trusted = [ipaddress.ip_network(item, strict=False) for item in web['trusted_proxies']]
 
-    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+    # B3: every route, before its body is parsed. Pinned fastapi 0.168 (max_body_size); the response is a 413.
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, max_body_size=BODY_MAX_BYTES)
     app.state.sessions = mgmt.SessionStore()
     app.state.throttle = mgmt.LoginThrottle()
     app.state.setup_token_path = setup_path
@@ -188,11 +192,11 @@ def create_app(install_root: Path, web: dict) -> FastAPI:
         return {'status': 'ok'}
 
     @app.get(f'{API_PREFIX}/setup')
-    async def setup_status():
+    def setup_status():
         return {'required': mgmt.read_auth(state) is None}
 
     @app.post(f'{API_PREFIX}/setup')
-    async def setup(body: SetupIn, request: Request):
+    def setup(body: SetupIn, request: Request):
         blocked = _throttle_check(request)
         if blocked:
             return blocked
@@ -212,7 +216,7 @@ def create_app(install_root: Path, web: dict) -> FastAPI:
         return _session_response(token, csrf, request, {'csrf_token': csrf})
 
     @app.post(f'{API_PREFIX}/login')
-    async def login(body: LoginIn, request: Request):
+    def login(body: LoginIn, request: Request):
         blocked = _throttle_check(request)
         if blocked:
             return blocked
@@ -238,7 +242,7 @@ def create_app(install_root: Path, web: dict) -> FastAPI:
         return {'authenticated': True, 'csrf_token': session['csrf']}
 
     @app.post(f'{API_PREFIX}/password')
-    async def password(body: PasswordIn, request: Request, session: Annotated[dict, Depends(_require_csrf)]):
+    def password(body: PasswordIn, request: Request, session: Annotated[dict, Depends(_require_csrf)]):
         blocked = _throttle_check(request)
         if blocked:
             return blocked
@@ -278,87 +282,95 @@ def create_app(install_root: Path, web: dict) -> FastAPI:
             raise _HttpError(409, 'refused', str(exc)) from exc
 
     @app.get(f'{API_PREFIX}/status', dependencies=[Depends(_require_session)])
-    async def status_route():
+    def status_route():
         return _call(mgmt.status, root)
 
     @app.get(f'{API_PREFIX}/projects', dependencies=[Depends(_require_session)])
-    async def projects_route():
+    def projects_route():
         return {'projects': _call(mgmt.projects, root)}
 
     @app.get(f'{API_PREFIX}/projects/{{name}}/diagnostics', dependencies=[Depends(_require_session)])
-    async def diagnostics_route(name: str):
+    def diagnostics_route(name: str):
         return _call(mgmt.project_diagnostics, root, name)
 
     @app.get(f'{API_PREFIX}/projects/{{name}}/recovery', dependencies=[Depends(_require_session)])
-    async def recovery_get(name: str):
+    def recovery_get(name: str):
         return _call(mgmt.recovery_status, root, name)
 
     @app.post(f'{API_PREFIX}/projects/{{name}}/recovery')
-    async def recovery_post(name: str, session: Annotated[dict, Depends(_require_csrf)]):
+    def recovery_post(name: str, session: Annotated[dict, Depends(_require_csrf)]):
         return _call(mgmt.recovery_submit, root, name)
 
     @app.get(f'{API_PREFIX}/projects/{{name}}/logs', dependencies=[Depends(_require_session)])
-    async def logs_route(name: str):
+    def logs_route(name: str):
         return {'logs': _call(mgmt.project_logs, root, name)}
 
     @app.get(f'{API_PREFIX}/projects/{{name}}/logs/{{file_name}}', dependencies=[Depends(_require_session)])
-    async def log_tail_route(name: str, file_name: str):
+    def log_tail_route(name: str, file_name: str):
         data = _call(mgmt.project_log_tail, root, name, file_name)
         return Response(content=data, media_type='text/plain; charset=utf-8')
 
     @app.get(f'{API_PREFIX}/engram', dependencies=[Depends(_require_session)])
-    async def engram_route():
+    def engram_route():
         return _call(mgmt.engram, root)
 
     @app.get(f'{API_PREFIX}/runtime', dependencies=[Depends(_require_session)])
-    async def runtime_route():
+    def runtime_route():
         return _call(mgmt.runtime_probe, root)
 
     @app.get(f'{API_PREFIX}/roles', dependencies=[Depends(_require_session)])
-    async def roles_get():
+    def roles_get():
         return _call(mgmt.roles_list, root)
 
     @app.get(f'{API_PREFIX}/settings', dependencies=[Depends(_require_session)])
-    async def settings_get():
+    def settings_get():
         return _call(mgmt.read_settings, root)
 
     # ---- slice B: writes (session + CSRF + the middleware's JSON/Origin checks)
 
     @app.put(f'{API_PREFIX}/settings')
-    async def settings_put(body: SettingsPutIn, session: Annotated[dict, Depends(_require_csrf)]):
+    def settings_put(body: SettingsPutIn, session: Annotated[dict, Depends(_require_csrf)]):
         return _call(mgmt.put_settings, root, body.revision, body.config)
 
     @app.patch(f'{API_PREFIX}/settings')
-    async def settings_patch(body: SettingsPatchIn, session: Annotated[dict, Depends(_require_csrf)]):
+    def settings_patch(body: SettingsPatchIn, session: Annotated[dict, Depends(_require_csrf)]):
         return _call(mgmt.patch_settings, root, body.revision, body.changes)
 
     @app.post(f'{API_PREFIX}/apply', status_code=202)
-    async def apply_post(session: Annotated[dict, Depends(_require_csrf)]):
+    def apply_post(session: Annotated[dict, Depends(_require_csrf)]):
         return _call(mgmt.apply_launch, root)
 
     @app.put(f'{API_PREFIX}/roles/{{role}}')
-    async def role_put(role: str, body: RoleIn, session: Annotated[dict, Depends(_require_csrf)]):
+    def role_put(role: str, body: RoleIn, session: Annotated[dict, Depends(_require_csrf)]):
         return _call(mgmt.roles_set, root, role, body.model, body.variant)
 
     @app.delete(f'{API_PREFIX}/roles/{{role}}')
-    async def role_delete(role: str, session: Annotated[dict, Depends(_require_csrf)]):
+    def role_delete(role: str, session: Annotated[dict, Depends(_require_csrf)]):
         return _call(mgmt.roles_clear, root, role)
 
     # ---- slice B: live events. Snapshot-based SSE: one `status` event now, then on change, plus keepalive comments.
 
     @app.get(f'{API_PREFIX}/events', dependencies=[Depends(_require_session)])
     async def events(request: Request):
-        return StreamingResponse(_event_stream(request), media_type='text/event-stream',
+        token = request.cookies.get(mgmt.SESSION_COOKIE, '')
+        return StreamingResponse(_event_stream(request, token), media_type='text/event-stream',
                                  headers={'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no'})
 
-    async def _event_stream(request: Request):
+    async def _event_stream(request: Request, token: str):
+        """Status snapshots while the session stays valid. Ends on disconnect, logout/revocation/expiry, or SSE_MAX_SECONDS."""
+        sessions = request.app.state.sessions
         last = None
         idle = 0.0
+        started = time.monotonic()
         while True:
             if await request.is_disconnected():
                 return
+            # NB1: re-checked every loop, so a logout or password change ends an open stream.
+            if not sessions.alive(token) or time.monotonic() - started >= SSE_MAX_SECONDS:
+                return
             try:
-                snapshot = mgmt.status(root)
+                # B4: status reads systemctl and the database; keep it off the event loop.
+                snapshot = await asyncio.to_thread(mgmt.status, root)
             except Exception:
                 snapshot = {'error': 'status_unavailable'}
             text = json.dumps(snapshot, sort_keys=True, default=str)

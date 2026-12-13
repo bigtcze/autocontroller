@@ -87,6 +87,15 @@ class SetupAndAuthStoreTests(unittest.TestCase):
             mgmt.create_admin(self.state, PASSWORD, 'wrong-token')
         self.assertFalse((self.state / 'auth.json').exists())
 
+    def test_empty_stored_token_never_matches_an_empty_submission(self):
+        # NB10: an empty setup-token file must refuse, even when the submitted token is empty too.
+        path = mgmt.ensure_setup_token(self.state)
+        path.write_text('\n', encoding='utf-8')
+        for submitted in ('', ' ', '\n'):
+            with self.subTest(submitted=repr(submitted)), self.assertRaises(mgmt.SetupTokenError):
+                mgmt.create_admin(self.state, PASSWORD, submitted)
+        self.assertFalse((self.state / 'auth.json').exists())
+
     def test_setup_is_refused_once_an_admin_exists_and_no_token_is_regenerated(self):
         token = mgmt.ensure_setup_token(self.state).read_text(encoding='utf-8').strip()
         mgmt.create_admin(self.state, PASSWORD, token)
@@ -123,6 +132,24 @@ class LoginThrottleTests(unittest.TestCase):
         self.assertEqual(throttle.retry_after('203.0.113.1'), 0)
         now[0] += mgmt.LOGIN_LOCK_BASE_SECONDS
         self.assertEqual(throttle.retry_after('198.51.100.9'), 0)
+
+    def test_global_key_allows_many_more_failures_than_one_client_and_is_not_cleared_by_a_success(self):
+        # NB3: one remote attacker's failures lock only that client; the global ceiling is far higher.
+        now = [0.0]
+        throttle = mgmt.LoginThrottle(clock=lambda: now[0])
+        for _ in range(mgmt.LOGIN_FAILURES):
+            throttle.failure('198.51.100.9')
+        self.assertGreater(throttle.retry_after('198.51.100.9'), 0)
+        self.assertEqual(throttle.retry_after(mgmt.GLOBAL_THROTTLE_KEY), 0,
+                         'five failures from one client must not trip the global key')
+        for _ in range(mgmt.GLOBAL_LOGIN_FAILURES - 1):
+            throttle.failure(mgmt.GLOBAL_THROTTLE_KEY)
+        self.assertEqual(throttle.retry_after(mgmt.GLOBAL_THROTTLE_KEY), 0, 'below the global ceiling nothing is locked')
+        throttle.failure(mgmt.GLOBAL_THROTTLE_KEY)
+        self.assertGreater(throttle.retry_after(mgmt.GLOBAL_THROTTLE_KEY), 0, 'the global ceiling locks')
+        throttle.success(mgmt.GLOBAL_THROTTLE_KEY)
+        self.assertGreater(throttle.retry_after(mgmt.GLOBAL_THROTTLE_KEY), 0,
+                           'a successful login must not clear the global ceiling')
 
     def test_lock_delay_doubles_and_is_capped(self):
         now = [0.0]
@@ -288,6 +315,44 @@ class SettingsTests(unittest.TestCase):
                 mgmt.patch_settings(self.root, current['revision'], changes)
         self.assertEqual((self.root / 'config.json').read_bytes(), before)
 
+    def test_put_dropping_a_bootstrap_identity_field_is_refused_and_file_unchanged(self):
+        # Dropping bootstrap_issue/standard_version disables the bootstrap gate, so presence counts, not only value.
+        self.write({**self.config, 'projects': [{**_project(), 'bootstrap_issue': 7, 'standard_version': '1.0.0'}]})
+        current = mgmt.read_settings(self.root)
+        before = (self.root / 'config.json').read_bytes()
+        body = json.loads(json.dumps(current['config']))
+        del body['projects'][0]['bootstrap_issue']
+        with self.assertRaises(mgmt.SettingsError):
+            mgmt.put_settings(self.root, current['revision'], body)
+        self.assertEqual((self.root / 'config.json').read_bytes(), before)
+
+    def test_put_dropping_an_identity_field_on_a_disabled_project_is_refused(self):
+        self.write({**self.config, 'projects': [{**_project(), 'enabled': False, 'bootstrap_issue': 7,
+                                                'standard_version': '1.0.0'}]})
+        current = mgmt.read_settings(self.root)
+        before = (self.root / 'config.json').read_bytes()
+        body = json.loads(json.dumps(current['config']))
+        del body['projects'][0]['standard_version']
+        with self.assertRaises(mgmt.SettingsError):
+            mgmt.put_settings(self.root, current['revision'], body)
+        self.assertEqual((self.root / 'config.json').read_bytes(), before)
+
+    def test_protected_top_level_keys_are_refused_and_nothing_is_written(self):
+        current = mgmt.read_settings(self.root)
+        before = (self.root / 'config.json').read_bytes()
+        for changes in ({'opencode': {'region': 'us'}}, {'wrapper': {'x': 1}}, {'state_dir': '/elsewhere'}):
+            with self.subTest(changes=changes), self.assertRaisesRegex(mgmt.SettingsError, 'cannot be changed'):
+                mgmt.patch_settings(self.root, current['revision'], changes)
+        self.assertEqual((self.root / 'config.json').read_bytes(), before)
+
+    def test_a_write_that_leaves_zero_enabled_projects_is_refused(self):
+        current = mgmt.read_settings(self.root)
+        before = (self.root / 'config.json').read_bytes()
+        with self.assertRaises(mgmt.SettingsError):
+            mgmt.patch_settings(self.root, current['revision'],
+                                {'projects': {'example-project': {'enabled': False}}})
+        self.assertEqual((self.root / 'config.json').read_bytes(), before)
+
     def test_put_removing_a_project_is_refused(self):
         current = mgmt.read_settings(self.root)
         body = json.loads(json.dumps(current['config']))
@@ -335,11 +400,67 @@ class SettingsTests(unittest.TestCase):
             mgmt.patch_settings(self.root, current['revision'], {'poll_seconds': 90})
         self.assertEqual((self.root / 'config.json').read_bytes(), before)
 
+    def test_patch_of_a_nested_release_key_keeps_its_siblings_and_replaces_lists(self):
+        release = {'enabled': True, 'workflow': 'release-main.yml', 'required_assets': ['a.tar.gz', 'b.tar.gz']}
+        self.write({**self.config, 'projects': [{**_project(), 'release': release}]})
+        current = mgmt.read_settings(self.root)
+        mgmt.patch_settings(self.root, current['revision'],
+                            {'projects': {'example-project': {'release': {'maintenance_days': 7,
+                                                                           'required_assets': ['c.tar.gz']}}}})
+        saved = self.read_disk()['projects'][0]['release']
+        self.assertEqual(saved, {'enabled': True, 'workflow': 'release-main.yml', 'maintenance_days': 7,
+                                 'required_assets': ['c.tar.gz']})
+
     def test_redacted_placeholder_without_a_stored_value_is_refused(self):
         self.write({**self.config, 'opencode': {'provider_api_key': ''}})
         current = mgmt.read_settings(self.root)
         with self.assertRaises(mgmt.SettingsError):
             mgmt.patch_settings(self.root, current['revision'], {'opencode': {'provider_api_key': mgmt.REDACTED}})
+
+
+class ProjectLogTests(unittest.TestCase):
+    """NB9: logs come from the canonical project folder; symlinked project or logs folders are refused."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix='ac-logs-'))
+        self.addCleanup(shutil.rmtree, self.root, True)
+        (self.root / 'config.json').write_text(json.dumps({'projects': [_project()]}), encoding='utf-8')
+        self.outside = self.root / 'outside'
+        self.outside.mkdir()
+        (self.outside / 'cycle-1.log').write_text('secret outside the state tree', encoding='utf-8')
+
+    def test_logs_list_and_tail_read_the_canonical_name_folder(self):
+        logs = self.root / 'state' / 'projects' / 'example-project' / 'logs'
+        logs.mkdir(parents=True)
+        (logs / 'cycle-1.log').write_text('line one\n', encoding='utf-8')
+        self.assertEqual([e['name'] for e in mgmt.project_logs(self.root, 'example-project')], ['cycle-1.log'])
+        # The lookup is by configured name; the repository spelling resolves to the same canonical folder.
+        self.assertEqual([e['name'] for e in mgmt.project_logs(self.root, 'example-owner/example-project')],
+                         ['cycle-1.log'])
+        self.assertEqual(mgmt.project_log_tail(self.root, 'example-project', 'cycle-1.log'), b'line one\n')
+
+    def test_symlinked_project_folder_is_refused_by_both_functions(self):
+        projects = self.root / 'state' / 'projects'
+        projects.mkdir(parents=True)
+        (projects / 'example-project').symlink_to(self.outside, target_is_directory=True)
+        self.assertEqual(mgmt.project_logs(self.root, 'example-project'), [])
+        with self.assertRaises(mgmt.NotFound):
+            mgmt.project_log_tail(self.root, 'example-project', 'cycle-1.log')
+
+    def test_symlinked_logs_folder_is_refused_by_both_functions(self):
+        project = self.root / 'state' / 'projects' / 'example-project'
+        project.mkdir(parents=True)
+        (project / 'logs').symlink_to(self.outside, target_is_directory=True)
+        self.assertEqual(mgmt.project_logs(self.root, 'example-project'), [])
+        with self.assertRaises(mgmt.NotFound):
+            mgmt.project_log_tail(self.root, 'example-project', 'cycle-1.log')
+
+    def test_a_log_file_swapped_for_a_symlink_is_not_read(self):
+        logs = self.root / 'state' / 'projects' / 'example-project' / 'logs'
+        logs.mkdir(parents=True)
+        (logs / 'cycle-1.log').symlink_to(self.outside / 'cycle-1.log')
+        with self.assertRaises(mgmt.NotFound):
+            mgmt.project_log_tail(self.root, 'example-project', 'cycle-1.log')
 
 
 class PendingChangesTests(unittest.TestCase):

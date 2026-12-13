@@ -14,9 +14,11 @@ import os
 import re
 import secrets
 import shutil
+import stat as stat_module
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -39,7 +41,11 @@ LOGIN_FAILURES = 5
 LOGIN_WINDOW_SECONDS = 15 * 60
 LOGIN_LOCK_BASE_SECONDS = 60
 LOGIN_LOCK_CAP_SECONDS = 15 * 60
+# The global key bounds total guessing across all clients. It is much higher than the per-client limit, so one remote
+# attacker rotating nothing but failures cannot lock the administrator out (per-client lockout still applies).
 GLOBAL_THROTTLE_KEY = '*'
+GLOBAL_LOGIN_FAILURES = 100
+GLOBAL_LOGIN_WINDOW_SECONDS = 15 * 60
 SECURITY_HEADERS = {
     'Content-Security-Policy': "default-src 'self'; frame-ancestors 'none'; base-uri 'none'",
     'X-Content-Type-Options': 'nosniff',
@@ -142,7 +148,7 @@ def install_web_venv(install_root: Path) -> Path:
     try:
         _run([sys.executable, '-m', 'venv', str(stage)], VENV_TIMEOUT,
              hint='; on Debian/Ubuntu install python3-venv (apt-get install python3-venv)')
-        _run([str(python_of(stage)), '-m', 'pip', 'install', '--no-deps', '--require-hashes',
+        _run([str(python_of(stage)), '-m', 'pip', 'install', '--isolated', '--no-deps', '--require-hashes',
               '--only-binary=:all:', '--no-cache-dir', '--disable-pip-version-check',
               '-r', str(REQUIREMENTS)], PIP_TIMEOUT)
         verify_web_venv(stage, install_root)
@@ -362,6 +368,9 @@ def create_admin(state: Path, password: str, token: str):
         stored = token_path.read_text(encoding='utf-8').strip()
     except FileNotFoundError:
         raise SetupTokenError('no setup token is pending; restart the web service to generate one') from None
+    if not stored:
+        # An empty token file must never match an empty submitted token.
+        raise SetupTokenError('the stored setup token is empty; restart the web service to generate one')
     if not hmac.compare_digest(stored.encode('utf-8'), str(token).encode('utf-8')):
         raise SetupTokenError('invalid setup token')
     doc = {'schema': 1, 'password': hash_password(validate_password(password)), 'changed_at': _now()}
@@ -399,24 +408,40 @@ class LoginThrottle:
         self._clock = clock
         self._failures = {}
         self._locked_until = {}
+        # Requests run in a threadpool (B4): the check-then-update sequences must not interleave.
+        self._lock = threading.Lock()
 
     def retry_after(self, key: str) -> int:
         """Seconds until the key may try again, 0 when allowed."""
-        remaining = self._locked_until.get(key, 0.0) - self._clock()
+        with self._lock:
+            remaining = self._locked_until.get(key, 0.0) - self._clock()
         return math.ceil(remaining) if remaining > 0 else 0
 
     def failure(self, key: str):
-        now = self._clock()
-        times = [t for t in self._failures.get(key, []) if now - t < LOGIN_WINDOW_SECONDS]
-        times.append(now)
-        self._failures[key] = times
-        if len(times) >= LOGIN_FAILURES:
-            delay = min(LOGIN_LOCK_CAP_SECONDS, LOGIN_LOCK_BASE_SECONDS * 2 ** (len(times) - LOGIN_FAILURES))
-            self._locked_until[key] = now + delay
+        with self._lock:
+            now = self._clock()
+            if key == GLOBAL_THROTTLE_KEY:
+                limit, window = GLOBAL_LOGIN_FAILURES, GLOBAL_LOGIN_WINDOW_SECONDS
+            else:
+                limit, window = LOGIN_FAILURES, LOGIN_WINDOW_SECONDS
+            times = [t for t in self._failures.get(key, []) if now - t < window]
+            times.append(now)
+            self._failures[key] = times
+            if len(times) >= limit:
+                if key == GLOBAL_THROTTLE_KEY:
+                    # The global key is a fixed ceiling, not an escalating lockout for everyone.
+                    delay = LOGIN_LOCK_BASE_SECONDS
+                else:
+                    delay = min(LOGIN_LOCK_CAP_SECONDS, LOGIN_LOCK_BASE_SECONDS * 2 ** (len(times) - limit))
+                self._locked_until[key] = now + delay
 
     def success(self, key: str):
-        self._failures.pop(key, None)
-        self._locked_until.pop(key, None)
+        # A successful login clears only the client's own key. The global key is a ceiling that expires by window.
+        if key == GLOBAL_THROTTLE_KEY:
+            return
+        with self._lock:
+            self._failures.pop(key, None)
+            self._locked_until.pop(key, None)
 
 
 # ---------------------------------------------------------------- sessions (in memory)
@@ -431,36 +456,45 @@ class SessionStore:
     def __init__(self, clock=time.time):
         self._clock = clock
         self._sessions = {}
+        self._lock = threading.Lock()
 
     def create(self) -> tuple:
         """(token, csrf_token). The token goes only into the HttpOnly cookie."""
         token = secrets.token_urlsafe(32)
         csrf = secrets.token_urlsafe(32)
-        now = self._clock()
-        self._sessions[_digest(token)] = {'created': now, 'last_seen': now, 'csrf': csrf}
+        with self._lock:
+            now = self._clock()
+            self._sessions[_digest(token)] = {'created': now, 'last_seen': now, 'csrf': csrf}
         return token, csrf
 
     def get(self, token):
         if not token:
             return None
         key = _digest(token)
-        session = self._sessions.get(key)
-        if session is None:
-            return None
-        now = self._clock()
-        if now - session['last_seen'] > SESSION_IDLE_SECONDS or now - session['created'] > SESSION_ABSOLUTE_SECONDS:
-            del self._sessions[key]
-            return None
-        session['last_seen'] = now
-        return session
+        with self._lock:
+            session = self._sessions.get(key)
+            if session is None:
+                return None
+            now = self._clock()
+            if now - session['last_seen'] > SESSION_IDLE_SECONDS or now - session['created'] > SESSION_ABSOLUTE_SECONDS:
+                self._sessions.pop(key, None)
+                return None
+            session['last_seen'] = now
+            return session
+
+    def alive(self, token) -> bool:
+        """True while the session still exists and is inside both lifetimes. Used by the event stream each loop."""
+        return self.get(token) is not None
 
     def delete(self, token: str):
-        self._sessions.pop(_digest(token), None)
+        with self._lock:
+            self._sessions.pop(_digest(token), None)
 
     def revoke_others(self, keep_token: str):
         keep = _digest(keep_token)
-        for key in [key for key in self._sessions if key != keep]:
-            del self._sessions[key]
+        with self._lock:
+            for key in [key for key in self._sessions if key != keep]:
+                del self._sessions[key]
 
 
 # ---------------------------------------------------------------- read-only status (slice B)
@@ -583,7 +617,8 @@ def status(install_root: Path, now: float | None = None) -> dict:
     now = time.time() if now is None else now
     controller = _controller_marker(install_root)
     runtime = _runtime_record(install_root)
-    units = {'controller': unit_state(UNIT_CONTROLLER), 'runtime': unit_state(UNIT_RUNTIME)}
+    units = {'controller': unit_state(UNIT_CONTROLLER), 'runtime': unit_state(UNIT_RUNTIME),
+             'apply': unit_state(f'{APPLY_UNIT}.service')}
     pending = pending_changes(install_root, config_digest(install_root), roles_digest(install_root),
                               controller, runtime)
     summary = {}
@@ -597,7 +632,8 @@ def status(install_root: Path, now: float | None = None) -> dict:
         'web': {'unit': _unit_summary(unit_state(UNIT_WEB))},
         'drain': {'requested': (install_root / 'state' / 'drain.request').exists()},
         'pending': pending,
-        'apply': _json_file(install_root / 'state' / 'apply.json'),
+        'apply': {'record': _json_file(install_root / 'state' / 'apply.json'),
+                  'unit': _unit_summary(units['apply'])},
         'projects': summary,
     }
 
@@ -679,11 +715,21 @@ def engram(install_root: Path) -> dict:
         raise _refusal(exc) from exc
 
 
+def _log_folder(install_root: Path, name: str) -> Path | None:
+    """state/projects/<canonical name>/logs, or None when the project or its folders are symlinks or missing."""
+    canonical = _resolved_name(install_root, name)
+    base = install_root / 'state' / 'projects'
+    project = base / canonical
+    folder = project / 'logs'
+    if any(part.is_symlink() for part in (base, project, folder)) or not folder.is_dir():
+        return None
+    return folder
+
+
 def project_logs(install_root: Path, name: str) -> list[dict]:
     """Cycle log names, sizes and mtimes from state/projects/<name>/logs (regular files only, no symlinks)."""
-    _resolved_name(install_root, name)
-    folder = install_root / 'state' / 'projects' / name / 'logs'
-    if folder.is_symlink() or not folder.is_dir():
+    folder = _log_folder(install_root, name)
+    if folder is None:
         return []
     out = []
     for entry in sorted(folder.iterdir()):
@@ -698,14 +744,24 @@ def project_log_tail(install_root: Path, name: str, file_name: str) -> bytes:
     """The last LOG_TAIL_BYTES of one cycle log. Strict name, no symlinks, regular files only; else NotFound."""
     if not LOG_NAME.fullmatch(file_name):
         raise NotFound('no such log')
-    _resolved_name(install_root, name)
-    path = install_root / 'state' / 'projects' / name / 'logs' / file_name
+    folder = _log_folder(install_root, name)
+    if folder is None:
+        raise NotFound('no such log')
+    path = folder / file_name
     if path.is_symlink() or not path.is_file():
         raise NotFound('no such log')
-    size = path.stat().st_size
-    with path.open('rb') as handle:
-        if size > LOG_TAIL_BYTES:
-            handle.seek(size - LOG_TAIL_BYTES)
+    # O_NOFOLLOW closes the race where the entry is swapped for a symlink after the check above; fstat confirms the
+    # opened object is a regular file before any byte is read.
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError as exc:
+        raise NotFound('no such log') from exc
+    with os.fdopen(fd, 'rb') as handle:
+        info = os.fstat(handle.fileno())
+        if not stat_module.S_ISREG(info.st_mode):
+            raise NotFound('no such log')
+        if info.st_size > LOG_TAIL_BYTES:
+            handle.seek(info.st_size - LOG_TAIL_BYTES)
         return handle.read(LOG_TAIL_BYTES)
 
 
@@ -817,12 +873,26 @@ def _restore(incoming, current, key=None):
     return incoming
 
 
+# Top-level keys that the web settings path never writes: they belong to onboarding, install or the operator's
+# runtime wiring (the same reason identity fields are refused).
+PROTECTED_TOP_LEVEL = frozenset({'opencode', 'wrapper', 'state_dir'})
+
+
+def _enabled_count(projects_list) -> int:
+    return sum(1 for p in projects_list if isinstance(p, dict) and p.get('enabled', True))
+
+
 def _check_projects(current: dict, new: dict):
     """Project names may not be added or removed, and identity fields may not change (onboarding owns those)."""
+    for key in sorted(PROTECTED_TOP_LEVEL):
+        if (key in new) != (key in current) or new.get(key) != current.get(key):
+            raise SettingsError(f'{key} cannot be changed through settings; edit config.json as the operator')
     old_list = current.get('projects') if isinstance(current.get('projects'), list) else []
     new_list = new.get('projects')
     if not isinstance(new_list, list):
         raise SettingsError('projects must be a list')
+    if _enabled_count(old_list) > 0 and _enabled_count(new_list) == 0:
+        raise SettingsError('the write would leave zero enabled projects; disable a project with the CLI instead')
     old_by_name = {p.get('name'): p for p in old_list if isinstance(p, dict)}
     new_names = [p.get('name') if isinstance(p, dict) else None for p in new_list]
     if sorted(map(str, new_names)) != sorted(map(str, old_by_name)):
@@ -830,7 +900,8 @@ def _check_projects(current: dict, new: dict):
     for entry in new_list:
         old = old_by_name[entry.get('name')]
         for field in IDENTITY_FIELDS:
-            if entry.get(field, old.get(field)) != old.get(field):
+            # Presence and value both count: dropping bootstrap_issue or standard_version disables the bootstrap gate.
+            if (field in entry) != (field in old) or entry.get(field) != old.get(field):
                 raise SettingsError(f'{entry["name"]}.{field} is a project identity field and cannot be changed here')
 
 
@@ -842,8 +913,18 @@ def _validated(install_root: Path, config) -> None:
         raise SettingsError(str(exc)) from exc
 
 
+def _deep_merge(base, changes):
+    """Recursive merge for PATCH: objects merge key by key at any depth; lists and scalars are replaced."""
+    if isinstance(changes, dict) and isinstance(base, dict):
+        out = dict(base)
+        for key, value in changes.items():
+            out[key] = _deep_merge(base.get(key), value) if key in base else value
+        return out
+    return changes
+
+
 def _merge(current: dict, changes: dict) -> dict:
-    """Form (PATCH) merge: nested objects merge key by key; a projects object is keyed by existing project name."""
+    """Form (PATCH) merge: nested objects merge at any depth; a projects object is keyed by existing project name."""
     merged = json.loads(json.dumps(current))
     for key, value in changes.items():
         if key == 'projects':
@@ -855,11 +936,9 @@ def _merge(current: dict, changes: dict) -> dict:
                     raise SettingsError(f'unknown project {name!r}; projects cannot be added here')
                 if not isinstance(fields, dict):
                     raise SettingsError(f'{name} fields must be an object')
-                by_name[name].update(fields)
-        elif isinstance(value, dict) and isinstance(merged.get(key), dict):
-            merged[key] = {**merged[key], **value}
+                by_name[name].update(_deep_merge(by_name[name], fields))
         else:
-            merged[key] = value
+            merged[key] = _deep_merge(merged.get(key), value) if key in merged else value
     return merged
 
 

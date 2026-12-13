@@ -27,12 +27,17 @@ REQUEST_TIMEOUT = 10
 
 FAKE_SYSTEMCTL_SHIM = r'''#!/usr/bin/env python3
 """systemctl shim for the web tests. `show` of the apply unit is answered from state/apply-unit.json (absent: not
-loaded). Everything else goes to tests/fake_systemctl.py, which models the controller and runtime units only."""
+loaded). Everything else goes to tests/fake_systemctl.py, which models the controller and runtime units only.
+When $FAKE_SYSTEMCTL_DELAY_FILE exists, every call first sleeps for its seconds (B4: a slow dependency)."""
 import json
 import os
 import subprocess
 import sys
+import time
 APPLY_UNIT = 'autocontroller-apply.service'
+DELAY_FILE = os.environ.get('FAKE_SYSTEMCTL_DELAY_FILE', '')
+if DELAY_FILE and os.path.exists(DELAY_FILE):
+    time.sleep(float(open(DELAY_FILE, encoding='utf-8').read().strip() or 0))
 if len(sys.argv) >= 4 and sys.argv[1:3] == ['--user', 'show'] and APPLY_UNIT in sys.argv[3:]:
     path = os.environ['FAKE_APPLY_UNIT_STATE']
     if not os.path.exists(path):
@@ -336,7 +341,7 @@ class SlicePlusWebTests(unittest.TestCase):
         if not mgmt.python_of(venv).is_file():
             raise AssertionError(f'web venv missing; run: python3 {ROOT / "management.py"} web-env install')
 
-    def fixture_install(self, *, trusted=None, bind='127.0.0.1'):
+    def fixture_install(self, *, trusted=None, bind='127.0.0.1', env_extra=None):
         root = Path(tempfile.mkdtemp(prefix='ac-web-b-'))
         self.addCleanup(shutil.rmtree, root, True)
         (root / 'state').mkdir(mode=0o700)
@@ -344,7 +349,7 @@ class SlicePlusWebTests(unittest.TestCase):
                    'directory': '/home/example/repositories/example-project', 'project_owner': 'example-owner',
                    'project_number': 1, 'enabled': True}
         extra = {'projects': [project], 'poll_seconds': 300, 'opencode': {'provider_api_key': 'fixture-secret'}}
-        server = WebServer(root, free_port(), extra=extra, trusted=trusted or [], bind=bind)
+        server = WebServer(root, free_port(), extra=extra, trusted=trusted or [], bind=bind, env_extra=env_extra)
         server.__enter__()
         self.addCleanup(server.close)
         return root, server
@@ -689,6 +694,49 @@ class SlicePlusWebTests(unittest.TestCase):
         self.assertEqual(json.loads(raw)['error'], 'runtime_unavailable')
         self.assertFalse((root / 'systemd-run.log').exists())
 
+    def test_health_answers_promptly_while_a_slow_status_call_is_in_flight(self):
+        # B4: a hung dependency (systemctl sleeping 3 s) must not freeze the whole service.
+        import threading
+        scratch = Path(tempfile.mkdtemp(prefix='ac-web-delay-'))
+        self.addCleanup(shutil.rmtree, scratch, True)
+        delay = scratch / 'systemctl-delay'
+        # Each `status` runs several systemctl calls; 2 s each keeps the whole /status inside the 10 s client timeout.
+        delay.write_text('2', encoding='utf-8')
+        # The shim reads the delay file on each call; the server is launched with its path in the environment.
+        root, server = self.fixture_install(env_extra={'FAKE_SYSTEMCTL_DELAY_FILE': str(delay)})
+        headers, _ = self.admin(root, server)
+        result = {}
+
+        def fetch_status():
+            result['status'] = server.request('GET', '/api/v1/status', headers=headers)[0]
+
+        worker = threading.Thread(target=fetch_status)
+        worker.start()
+        time.sleep(0.5)  # let /status reach the sleeping systemctl
+        started = time.monotonic()
+        health_status, _, _ = server.request('GET', '/api/v1/health')
+        health_seconds = time.monotonic() - started
+        self.assertTrue(worker.is_alive(), 'health must answer while /status is still in flight')
+        worker.join(timeout=60)
+        self.assertEqual(health_status, 200)
+        self.assertLess(health_seconds, 1.0, 'health must not wait for the slow status call')
+        self.assertEqual(result.get('status'), 200)
+
+    def test_request_bodies_over_the_limit_are_refused_with_413_before_parsing(self):
+        # B3: an unauthenticated route, a body far over BODY_MAX_BYTES; the limit applies before any handler runs.
+        root, server = self.fixture_install()
+        # The limit (web_app.BODY_MAX_BYTES, 1 MiB) is checked here without importing the venv-only adapter.
+        oversized = b'{"password": "' + b'a' * (1024 * 1024 + 1) + b'"}'
+        conn = http.client.HTTPConnection('127.0.0.1', server.port, timeout=REQUEST_TIMEOUT)
+        try:
+            conn.request('POST', '/api/v1/login', body=oversized, headers={'Content-Type': 'application/json'})
+            response = conn.getresponse()
+            raw = response.read()
+        finally:
+            conn.close()
+        self.assertEqual(response.status, 413, raw)
+        self.assertNotIn(b'invalid_credentials', raw)
+
     def test_status_reports_the_apply_record_over_http(self):
         root, server = self.fixture_install()
         headers, _ = self.admin(root, server)
@@ -696,7 +744,10 @@ class SlicePlusWebTests(unittest.TestCase):
             {'schema': 1, 'status': 'failed', 'message': 'drain timed out', 'at': 5}), encoding='utf-8')
         status, _, raw = server.request('GET', '/api/v1/status', headers=headers)
         self.assertEqual(status, 200, raw)
-        self.assertEqual(json.loads(raw)['apply']['status'], 'failed')
+        apply = json.loads(raw)['apply']
+        self.assertEqual(apply['record']['status'], 'failed')
+        # NB5: the apply transient unit's own state is reported next to the record (fake shim: not loaded here).
+        self.assertEqual(apply['unit'], {'state': 'unknown'})
 
     def test_settings_form_and_json_writes_agree_and_redact_over_http(self):
         root, server = self.fixture_install()
