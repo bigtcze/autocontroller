@@ -709,6 +709,64 @@ def recover_action(project, *, yes=False, environ=None, ask=input, clock=time.mo
     return f'recovery request pending; check: autocontroller status {name}'
 
 
+APPLY_RECORD = 'apply.json'
+APPLY_SCHEMA = 1
+
+
+def _write_apply(state_dir: Path, status: str, message: str, at: float):
+    """state/apply.json, atomically, 0600. The web status route reads this record; nothing else writes it."""
+    import management
+    text = json.dumps({'schema': APPLY_SCHEMA, 'status': status, 'message': message, 'at': at},
+                      sort_keys=True) + '\n'
+    management._write_private(state_dir / APPLY_RECORD, text)
+
+
+def apply_action(*, yes=False, environ=None, ask=input, clock=time.time, sleep=time.sleep,
+                 drain_timeout=lifecycle.DEFAULT_DRAIN_TIMEOUT, health_seconds=30):
+    """`apply`: make reload-requiring config and role changes take effect at a session boundary.
+
+    Refuses inside an agent session, confirms (--yes skips), then runs under lifecycle.operation (lifecycle.lock waits,
+    onboarding.lock fails fast). Controller running: the existing drain + stop, then the existing verified start of
+    runtime and controller. Controller not running: only the runtime is restarted (when active, so roles reload) and
+    the config applies at the next start. Every outcome is recorded in state/apply.json (applying -> applied|failed).
+    """
+    lifecycle.refuse_agent(os.environ if environ is None else environ, 'apply')
+    lifecycle.confirm('apply: drain the running controller at a session boundary, restart it and reload the runtime',
+                      yes=yes, ask=ask)
+    state_dir = ROOT / 'state'
+    state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with lifecycle.operation(ROOT):
+        _write_apply(state_dir, 'applying', 'applying', clock())
+        try:
+            message = _apply_under_lock(drain_timeout=drain_timeout, health_seconds=health_seconds,
+                                        sleep=sleep, clock=clock)
+        except (lifecycle.LifecycleError, OSError) as exc:
+            _write_apply(state_dir, 'failed', str(exc), clock())
+            raise
+        _write_apply(state_dir, 'applied', message, clock())
+    return message
+
+
+def _apply_under_lock(*, drain_timeout, health_seconds, sleep, clock) -> str:
+    running = lifecycle.controller_running(ROOT)
+    if not running:
+        runtime = lifecycle.unit_state(lifecycle.RUNTIME_UNIT)
+        if runtime['ActiveState'] == 'active':
+            if lifecycle.systemctl('restart', unit=lifecycle.RUNTIME_UNIT) != 0:
+                raise lifecycle.LifecycleError('restarting the runtime service failed; nothing else changed')
+            return 'runtime restarted to reload roles; the controller is not running, so config applies at its next start'
+        return 'the controller is not running and the runtime is inactive; config applies at the next start'
+    reasons = []
+    lifecycle._stop_after_drain(ROOT, drain_timeout, sleep, clock)
+    if not lifecycle.verified(ROOT, active=True, health_seconds=health_seconds, sleep=sleep, clock=clock,
+                              reasons=reasons):
+        lifecycle._stop_unhealthy(ROOT)
+        raise lifecycle.LifecycleError('apply restarted the services but they are not healthy: '
+                                       + ('; '.join(reasons) or 'health check failed')
+                                       + '; the services were stopped; inspect before retrying')
+    return 'controller drained, restarted and verified; config and roles applied'
+
+
 def project_status_action(project, *, doctor=False):
     """`status <project>` (read-only report) and `doctor <project>` (same report plus problems; nonzero when any)."""
     d=lifecycle.project_diagnostics(ROOT,project)
@@ -759,7 +817,7 @@ def main():
     if len(sys.argv)>1 and sys.argv[1]=='roles':
         os.umask(0o077); roles_action(sys.argv[2:]); return
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action',nargs='?',default='add',choices=['add','status','logs','doctor','recover','memory','start','stop','update','rollback','uninstall','remove'])
+    parser.add_argument('action',nargs='?',default='add',choices=['add','status','logs','doctor','recover','memory','start','stop','update','rollback','uninstall','remove','apply'])
     parser.add_argument('url',nargs='?')
     parser.add_argument('subject',nargs='?',help='memory: "inspect" (read-only)')
     parser.add_argument('--query',help='memory inspect: one read-only search of the project memory')
@@ -785,6 +843,9 @@ def main():
         print(uninstall_action(args)); return
     if args.action=='remove':
         print(remove_action(args)); return
+    if args.action=='apply':
+        if args.url is not None: raise ValueError('apply takes no arguments')
+        print(apply_action(yes=args.yes)); return
     if args.action=='memory' and args.url=='inspect':
         # `memory inspect OWNER/REPO`: the subcommand takes the url slot, the repo takes subject.
         args.url=args.subject

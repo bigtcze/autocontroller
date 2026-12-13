@@ -769,6 +769,10 @@ class SettingsBusy(SettingsError):
     """onboarding.lock or lifecycle.lock is held by another operation (409 busy)."""
 
 
+class ApplyBusy(SettingsBusy):
+    """An apply transient unit is already loaded or running (409 busy)."""
+
+
 def config_revision(raw: bytes) -> str:
     return hashlib.sha256(raw).hexdigest()
 
@@ -947,6 +951,40 @@ def roles_clear(install_root: Path, role: str) -> dict:
     except lifecycle.LifecycleError as exc:
         raise _refusal(exc) from exc
     return roles_list(install_root)
+
+
+APPLY_UNIT = 'autocontroller-apply'
+APPLY_LAUNCH_TIMEOUT = 30
+# The system interpreter, not the web venv's: the apply runs stdlib-only, like the controller (the web unit's ExecStart).
+SYSTEM_PYTHON = '/usr/bin/python3'
+
+
+def apply_launch(install_root: Path) -> dict:
+    """POST apply: start `onboarding.py apply --yes` in a transient user unit so it survives a web restart.
+
+    A unit name that is already loaded means an apply is running (SettingsBusy => 409). A missing systemd-run is
+    unavailable (RuntimeUnavailable => 503). The launch itself is bounded by APPLY_LAUNCH_TIMEOUT; the apply's own
+    progress is read from state/apply.json by status.
+    """
+    unit = f'{APPLY_UNIT}.service'
+    existing = unit_state(unit)
+    if existing is not None and existing.get('ActiveState') in ('activating', 'active', 'deactivating', 'reloading'):
+        raise ApplyBusy(f'an apply is already running ({unit} is {existing["ActiveState"]})')
+    argv = ['systemd-run', '--user', f'--unit={APPLY_UNIT}', '--collect', '--quiet', '--',
+            SYSTEM_PYTHON, str(install_root / 'onboarding.py'), 'apply', '--yes']
+    try:
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=APPLY_LAUNCH_TIMEOUT, check=False)
+    except FileNotFoundError as exc:
+        raise RuntimeUnavailable('systemd-run is not available; run `autocontroller apply` from a terminal') from exc
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RuntimeUnavailable(f'systemd-run did not complete: {exc.__class__.__name__}') from exc
+    if proc.returncode != 0:
+        # A name collision that appeared between the check and the launch is a busy apply, not a server fault.
+        again = unit_state(unit)
+        if again is not None and again.get('ActiveState') in ('activating', 'active', 'deactivating', 'reloading'):
+            raise ApplyBusy('an apply is already running')
+        raise RuntimeUnavailable(f'systemd-run refused the apply launch (exit {proc.returncode})')
+    return {'unit': unit, 'started': True}
 
 
 def recovery_submit(install_root: Path, name: str) -> dict:

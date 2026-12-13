@@ -332,6 +332,10 @@ def create_app(install_root: Path, web: dict) -> FastAPI:
     async def settings_patch(body: SettingsPatchIn, session: Annotated[dict, Depends(_require_csrf)]):
         return _call(mgmt.patch_settings, root, body.revision, body.changes)
 
+    @app.post(f'{API_PREFIX}/apply', status_code=202)
+    async def apply_post(session: Annotated[dict, Depends(_require_csrf)]):
+        return _call(mgmt.apply_launch, root)
+
     @app.put(f'{API_PREFIX}/roles/{{role}}')
     async def role_put(role: str, body: RoleIn, session: Annotated[dict, Depends(_require_csrf)]):
         return _call(mgmt.roles_set, root, role, body.model, body.variant)

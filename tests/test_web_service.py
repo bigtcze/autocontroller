@@ -25,20 +25,56 @@ START_TIMEOUT = 30
 REQUEST_TIMEOUT = 10
 
 
-def write_fake_systemctl(install_root: Path) -> None:
-    """A `systemctl` shim on PATH for the web server: it runs tests/fake_systemctl.py against a state file.
+FAKE_SYSTEMCTL_SHIM = r'''#!/usr/bin/env python3
+"""systemctl shim for the web tests. `show` of the apply unit is answered from state/apply-unit.json (absent: not
+loaded). Everything else goes to tests/fake_systemctl.py, which models the controller and runtime units only."""
+import json
+import os
+import subprocess
+import sys
+APPLY_UNIT = 'autocontroller-apply.service'
+if len(sys.argv) >= 4 and sys.argv[1:3] == ['--user', 'show'] and APPLY_UNIT in sys.argv[3:]:
+    path = os.environ['FAKE_APPLY_UNIT_STATE']
+    if not os.path.exists(path):
+        print('LoadState=not-found', file=sys.stderr)
+        sys.exit(1)
+    unit = json.load(open(path, encoding='utf-8'))
+    for key in (a[2:] for a in sys.argv[3:] if a.startswith('-p')):
+        print(f'{key}={unit[key]}')
+    sys.exit(0)
+sys.exit(subprocess.run([sys.executable, os.environ['FAKE_SYSTEMCTL_IMPL'], *sys.argv[1:]]).returncode)
+'''
 
-    The state file starts as an inactive controller unit. Tests change it through `set_unit_state`, never through
-    the real user manager.
-    """
+
+def write_fake_systemctl(install_root: Path) -> None:
+    """A `systemctl` shim on PATH for the web server (see FAKE_SYSTEMCTL_SHIM); tests never reach the real manager."""
     fake_bin = install_root / 'fake-bin'
     fake_bin.mkdir(mode=0o700, exist_ok=True)
     shim = fake_bin / 'systemctl'
-    shim.write_text(f'#!/bin/sh\nexec {sys.executable} {ROOT / "tests" / "fake_systemctl.py"} "$@"\n', encoding='utf-8')
+    shim.write_text(FAKE_SYSTEMCTL_SHIM, encoding='utf-8')
     shim.chmod(0o700)
     state = install_root / 'systemctl-state.json'
     if not state.exists():
         state.write_text(json.dumps({'calls': [], 'faults': []}), encoding='utf-8')
+
+
+FAKE_SYSTEMD_RUN = r'''#!/usr/bin/env python3
+"""Fake `systemd-run` for the web tests: records argv to $FAKE_SYSTEMD_RUN_LOG; exit code from $FAKE_SYSTEMD_RUN_RC."""
+import json
+import os
+import sys
+with open(os.environ['FAKE_SYSTEMD_RUN_LOG'], 'a', encoding='utf-8') as log:
+    log.write(json.dumps(sys.argv[1:]) + '\n')
+sys.exit(int(os.environ.get('FAKE_SYSTEMD_RUN_RC', '0')))
+'''
+
+
+def write_fake_systemd_run(install_root: Path) -> None:
+    """A `systemd-run` shim first on PATH (the web server's PATH). It only records argv; it never starts a unit."""
+    shim = install_root / 'fake-bin' / 'systemd-run'
+    shim.parent.mkdir(mode=0o700, exist_ok=True)
+    shim.write_text(FAKE_SYSTEMD_RUN, encoding='utf-8')
+    shim.chmod(0o700)
 
 
 def set_unit_state(install_root: Path, *, active: str, sub: str, pid: int = 0, restarts: int = 0) -> None:
@@ -59,13 +95,15 @@ def free_port() -> int:
 class WebServer:
     """One real `management.py serve` process bound to loopback, with a temporary install root."""
 
-    def __init__(self, install_root: Path, port: int, *, extra: dict | None = None, trusted=None, bind='127.0.0.1'):
+    def __init__(self, install_root: Path, port: int, *, extra: dict | None = None, trusted=None, bind='127.0.0.1',
+                 env_extra: dict | None = None):
         self.install_root = install_root
         self.port = port
         self.process = None
         self.extra = extra or {}
         self.trusted = trusted or []
         self.bind = bind
+        self.env_extra = env_extra or {}
 
     def __enter__(self):
         config = {'web': {'bind': self.bind, 'port': self.port, 'trusted_proxies': self.trusted}, **self.extra}
@@ -73,8 +111,13 @@ class WebServer:
         # Every unit query goes to the fake systemctl (first on PATH) and its state file, never the real user manager.
         env = {'PATH': f'{self.install_root / "fake-bin"}{os.pathsep}{os.environ.get("PATH", "")}',
                'HOME': str(self.install_root), 'PYTHONUNBUFFERED': '1',
-               'FAKE_SYSTEMCTL_STATE': str(self.install_root / 'systemctl-state.json')}
+               'FAKE_SYSTEMCTL_STATE': str(self.install_root / 'systemctl-state.json'),
+               'FAKE_SYSTEMD_RUN_LOG': str(self.install_root / 'systemd-run.log'),
+               'FAKE_SYSTEMCTL_IMPL': str(ROOT / 'tests' / 'fake_systemctl.py'),
+               'FAKE_APPLY_UNIT_STATE': str(self.install_root / 'apply-unit.json'),
+               **self.env_extra}
         write_fake_systemctl(self.install_root)
+        write_fake_systemd_run(self.install_root)
         self.process = subprocess.Popen(
             [sys.executable, str(ROOT / 'management.py'), 'serve', '--install-root', str(self.install_root)],
             cwd=str(ROOT), env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
@@ -306,6 +349,12 @@ class SlicePlusWebTests(unittest.TestCase):
         self.addCleanup(server.close)
         return root, server
 
+    def with_database(self, root):
+        """A current-schema controller.db (the same creator the controller's activation uses). Roles need it."""
+        import storage
+        storage.create_database(root / 'state' / storage.DB_NAME, origin='fresh', now=1.0)
+        return root / 'state' / storage.DB_NAME
+
     def admin(self, root, server):
         token = (root / 'state' / 'web' / 'setup-token').read_text(encoding='utf-8').strip()
         status, headers, raw = server.request('POST', '/api/v1/setup', {'token': token, 'password': PASSWORD})
@@ -416,6 +465,238 @@ class SlicePlusWebTests(unittest.TestCase):
         status, _, raw = restarted.request('GET', '/api/v1/status', headers=headers)
         self.assertEqual(status, 401, 'the restart keeps the store but a new process needs a fresh login')
         self.assertEqual(db.read_bytes(), db_before)
+
+    def test_roles_put_and_delete_round_trip_over_http_and_an_invalid_model_writes_nothing(self):
+        root, server = self.fixture_install()
+        headers, csrf = self.admin(root, server)
+        db = self.with_database(root)
+        mutate = {**headers, 'X-CSRF-Token': csrf}
+        status, _, raw = server.request('PUT', '/api/v1/roles/oracle', {'model': 'example-provider/big-model',
+                                                                       'variant': 'high'}, headers=mutate)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(json.loads(raw)['roles']['oracle'], {'model': 'example-provider/big-model', 'variant': 'high'})
+        status, _, raw = server.request('GET', '/api/v1/roles', headers=headers)
+        self.assertEqual(json.loads(raw)['roles']['oracle']['model'], 'example-provider/big-model')
+        status, _, raw = server.request('DELETE', '/api/v1/roles/oracle',
+                                        headers={**mutate, 'Content-Type': 'application/json'})
+        self.assertEqual(status, 200, raw)
+        self.assertIsNone(json.loads(raw)['roles']['oracle'])
+
+        before = db.read_bytes()
+        status, _, raw = server.request('PUT', '/api/v1/roles/oracle', {'model': 'not a model'}, headers=mutate)
+        self.assertEqual(status, 409, raw)
+        status, _, raw = server.request('PUT', '/api/v1/roles/not-a-role', {'model': 'example-provider/big-model'},
+                                        headers=mutate)
+        self.assertEqual(status, 409, raw)
+        self.assertEqual(db.read_bytes(), before, 'a refused role write must not modify controller.db')
+
+    def test_roles_write_is_refused_for_a_schema_one_database_and_nothing_changes(self):
+        root, server = self.fixture_install()
+        headers, csrf = self.admin(root, server)
+        db = self.with_database(root)
+        import sqlite3
+        conn = sqlite3.connect(db)
+        conn.execute('PRAGMA user_version = 1')
+        conn.commit()
+        conn.close()
+        before = db.read_bytes()
+        status, _, raw = server.request('PUT', '/api/v1/roles/oracle', {'model': 'example-provider/big-model'},
+                                        headers={**headers, 'X-CSRF-Token': csrf})
+        self.assertEqual(status, 409, raw)
+        self.assertIn('schema', json.loads(raw)['detail'])
+        self.assertEqual(db.read_bytes(), before)
+
+    def test_recovery_without_owned_work_is_409_and_nothing_is_written_while_the_controller_is_stopped(self):
+        root, server = self.fixture_install()
+        headers, csrf = self.admin(root, server)
+        self.with_database(root)
+        mutate = {**headers, 'X-CSRF-Token': csrf}
+        status, _, raw = server.request('POST', '/api/v1/projects/example-project/recovery', {}, headers=mutate)
+        self.assertEqual(status, 409, raw)
+        self.assertIn('no unfinished work', json.loads(raw)['detail'])
+        mailbox = root / 'state' / 'projects' / 'example-project'
+        self.assertFalse(any(mailbox.rglob('*recovery*')) if mailbox.exists() else False,
+                         'no recovery request is written when there is no owned task')
+        status, _, raw = server.request('GET', '/api/v1/projects/example-project/recovery', headers=headers)
+        self.assertEqual(status, 200, raw)
+        self.assertIsNone(json.loads(raw)['pending'])
+
+    def test_recovery_unknown_project_is_404_over_http(self):
+        root, server = self.fixture_install()
+        headers, csrf = self.admin(root, server)
+        status, _, raw = server.request('POST', '/api/v1/projects/no-such-project/recovery', {},
+                                        headers={**headers, 'X-CSRF-Token': csrf})
+        self.assertEqual(status, 404, raw)
+
+    def test_logs_list_and_tail_over_http_refuse_traversal_and_symlinks(self):
+        root, server = self.fixture_install()
+        headers, _ = self.admin(root, server)
+        logs = root / 'state' / 'projects' / 'example-project' / 'logs'
+        logs.mkdir(mode=0o700, parents=True)
+        (logs / 'cycle-1.log').write_text('line one\nline two\n', encoding='utf-8')
+        outside = root / 'outside-secret.txt'
+        outside.write_text('do not serve me', encoding='utf-8')
+        (logs / 'link.log').symlink_to(outside)
+
+        status, _, raw = server.request('GET', '/api/v1/projects/example-project/logs', headers=headers)
+        self.assertEqual(status, 200, raw)
+        names = [entry['name'] for entry in json.loads(raw)['logs']]
+        self.assertEqual(names, ['cycle-1.log'], 'symlinks are never listed')
+
+        status, _, raw = server.request('GET', '/api/v1/projects/example-project/logs/cycle-1.log', headers=headers)
+        self.assertEqual(status, 200)
+        self.assertEqual(raw, b'line one\nline two\n')
+
+        for bad in ('link.log', '..%2Foutside-secret.txt', '.hidden', 'cycle-1.log%00'):
+            with self.subTest(file=bad):
+                status, _, raw = server.request('GET', f'/api/v1/projects/example-project/logs/{bad}', headers=headers)
+                self.assertIn(status, (404, 422), raw)
+                self.assertNotIn(b'do not serve me', raw)
+
+    def test_sse_emits_a_new_status_event_after_a_change(self):
+        root, server = self.fixture_install()
+        headers, _ = self.admin(root, server)
+        conn = http.client.HTTPConnection('127.0.0.1', server.port, timeout=REQUEST_TIMEOUT)
+        try:
+            conn.request('GET', '/api/v1/events', headers=headers)
+            response = conn.getresponse()
+            try:
+                self.assertEqual(response.status, 200)
+
+                def next_event():
+                    data = b''
+                    while True:
+                        line = response.fp.readline()
+                        if not line:
+                            raise AssertionError(f'stream ended: {data!r}')
+                        data += line
+                        if data.endswith(b'\n\n') and b'event:' in data:
+                            return data
+
+                first = next_event()
+                self.assertIn(b'event: status', first)
+                # A change in the status snapshot (an apply record appears) must produce a new status event.
+                (root / 'state' / 'apply.json').write_text(json.dumps(
+                    {'schema': 1, 'status': 'applied', 'message': 'ok', 'at': 9}), encoding='utf-8')
+                second = next_event()
+                self.assertIn(b'"applied"', second)
+            finally:
+                response.close()
+        finally:
+            conn.close()
+
+    def test_pending_config_and_roles_are_reported_in_status_over_http(self):
+        root, server = self.fixture_install()
+        headers, _ = self.admin(root, server)
+        status, _, raw = server.request('GET', '/api/v1/status', headers=headers)
+        self.assertEqual(status, 200, raw)
+        pending = json.loads(raw)['pending']
+        # No controller and no runtime running: nothing is pending, and nothing is guessed.
+        self.assertEqual(pending, {'config': False, 'roles': False})
+
+        self.fake_controller(root)
+        status, _, raw = server.request('GET', '/api/v1/status', headers=headers)
+        pending = json.loads(raw)['pending']
+        self.assertEqual(pending['config'], 'unknown', 'a marker without a digest is unknown, never guessed')
+
+        marker = root / 'state' / 'ready.json'
+        doc = json.loads(marker.read_text(encoding='utf-8'))
+        doc['config_sha256'] = 'f' * 64
+        marker.write_text(json.dumps(doc), encoding='utf-8')
+        status, _, raw = server.request('GET', '/api/v1/status', headers=headers)
+        self.assertEqual(json.loads(raw)['pending']['config'], True,
+                         'a running controller that loaded a different config is pending')
+
+    def test_lifecycle_lock_held_is_409_busy_over_http_and_nothing_is_written(self):
+        import fcntl
+        root, server = self.fixture_install()
+        headers, csrf = self.admin(root, server)
+        status, _, raw = server.request('GET', '/api/v1/settings', headers=headers)
+        doc = json.loads(raw)
+        before = (root / 'config.json').read_bytes()
+        held = open(root / 'lifecycle.lock', 'a')
+        self.addCleanup(held.close)
+        fcntl.flock(held, fcntl.LOCK_EX)
+        status, _, raw = server.request('PATCH', '/api/v1/settings', {'revision': doc['revision'],
+                                                                      'changes': {'poll_seconds': 90}},
+                                        headers={**headers, 'X-CSRF-Token': csrf})
+        self.assertEqual(status, 409, raw)
+        self.assertEqual(json.loads(raw)['error'], 'busy')
+        self.assertEqual((root / 'config.json').read_bytes(), before)
+
+    def test_apply_post_launches_the_transient_unit_with_the_expected_argv(self):
+        root, server = self.fixture_install()
+        headers, csrf = self.admin(root, server)
+        mutate = {**headers, 'X-CSRF-Token': csrf}
+        status, _, raw = server.request('POST', '/api/v1/apply', {}, headers=mutate)
+        self.assertEqual(status, 202, raw)
+        lines = (root / 'systemd-run.log').read_text(encoding='utf-8').splitlines()
+        self.assertEqual(len(lines), 1)
+        argv = json.loads(lines[0])
+        self.assertEqual(argv[:5], ['--user', '--unit=autocontroller-apply', '--collect', '--quiet', '--'])
+        self.assertEqual(argv[5:], [mgmt.SYSTEM_PYTHON, str(root / 'onboarding.py'), 'apply', '--yes'])
+
+    def test_apply_post_requires_csrf_and_a_session(self):
+        root, server = self.fixture_install()
+        headers, _ = self.admin(root, server)
+        status, _, _ = server.request('POST', '/api/v1/apply', {}, headers=headers)
+        self.assertEqual(status, 403)
+        status, _, _ = server.request('POST', '/api/v1/apply', {}, headers={})
+        self.assertEqual(status, 401)
+        self.assertFalse((root / 'systemd-run.log').exists(), 'a refused request must not launch an apply')
+
+    def test_apply_while_a_unit_is_loaded_is_409_and_launches_nothing(self):
+        root, server = self.fixture_install()
+        headers, csrf = self.admin(root, server)
+        # The apply unit is loaded and activating (the shim answers `show` for it from this file).
+        (root / 'apply-unit.json').write_text(json.dumps(
+            {'ActiveState': 'activating', 'SubState': 'start', 'MainPID': 0, 'NRestarts': 0}), encoding='utf-8')
+        status, _, raw = server.request('POST', '/api/v1/apply', {}, headers={**headers, 'X-CSRF-Token': csrf})
+        self.assertEqual(status, 409, raw)
+        self.assertEqual(json.loads(raw)['error'], 'busy')
+        self.assertFalse((root / 'systemd-run.log').exists())
+
+    def test_systemd_run_failure_is_503_not_a_server_error(self):
+        root = Path(tempfile.mkdtemp(prefix='ac-web-b-'))
+        self.addCleanup(shutil.rmtree, root, True)
+        (root / 'state').mkdir(mode=0o700)
+        server = WebServer(root, free_port(), extra={'projects': [], 'poll_seconds': 300},
+                           env_extra={'FAKE_SYSTEMD_RUN_RC': '1'})
+        server.__enter__()
+        self.addCleanup(server.close)
+        headers, csrf = self.admin(root, server)
+        status, _, raw = server.request('POST', '/api/v1/apply', {}, headers={**headers, 'X-CSRF-Token': csrf})
+        self.assertEqual(status, 503, raw)
+        self.assertEqual(json.loads(raw)['error'], 'runtime_unavailable')
+
+    def test_missing_systemd_run_is_503_over_http(self):
+        root = Path(tempfile.mkdtemp(prefix='ac-web-b-'))
+        self.addCleanup(shutil.rmtree, root, True)
+        (root / 'state').mkdir(mode=0o700)
+        # The host has a real systemd-run in /usr/bin. The server's PATH drops /usr/bin entirely (only the fake dir and
+        # a python3 link for the systemctl shim), and the shim is removed after start, so no systemd-run resolves.
+        bare = root / 'bare-bin'
+        bare.mkdir(mode=0o700)
+        (bare / 'python3').symlink_to(sys.executable)
+        server = WebServer(root, free_port(), extra={'projects': [], 'poll_seconds': 300},
+                           env_extra={'PATH': os.pathsep.join([str(root / 'fake-bin'), str(bare)])})
+        server.__enter__()
+        self.addCleanup(server.close)
+        (root / 'fake-bin' / 'systemd-run').unlink()
+        headers, csrf = self.admin(root, server)
+        status, _, raw = server.request('POST', '/api/v1/apply', {}, headers={**headers, 'X-CSRF-Token': csrf})
+        self.assertEqual(status, 503, raw)
+        self.assertEqual(json.loads(raw)['error'], 'runtime_unavailable')
+        self.assertFalse((root / 'systemd-run.log').exists())
+
+    def test_status_reports_the_apply_record_over_http(self):
+        root, server = self.fixture_install()
+        headers, _ = self.admin(root, server)
+        (root / 'state' / 'apply.json').write_text(json.dumps(
+            {'schema': 1, 'status': 'failed', 'message': 'drain timed out', 'at': 5}), encoding='utf-8')
+        status, _, raw = server.request('GET', '/api/v1/status', headers=headers)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(json.loads(raw)['apply']['status'], 'failed')
 
     def test_settings_form_and_json_writes_agree_and_redact_over_http(self):
         root, server = self.fixture_install()

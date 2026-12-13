@@ -370,5 +370,162 @@ class PendingChangesTests(unittest.TestCase):
                          {'config': False, 'roles': 'unknown'})
 
 
+class ApplyOperationTests(unittest.TestCase):
+    """`autocontroller apply` (onboarding.apply_action): every systemctl and health step is patched, never a real unit."""
+
+    def setUp(self):
+        import onboarding
+        self.onboarding = onboarding
+        self.root = Path(tempfile.mkdtemp(prefix='ac-apply-'))
+        self.addCleanup(shutil.rmtree, self.root, True)
+        (self.root / 'state').mkdir(mode=0o700)
+        self.record = self.root / 'state' / 'apply.json'
+        self.calls = []
+
+    def run_apply(self, *, running, runtime_active, verified_ok=True, drain_raises=None):
+        from unittest import mock
+        import lifecycle
+        calls = self.calls
+
+        def fake_systemctl(*verb, timeout=120, unit=lifecycle.UNIT):
+            calls.append(('systemctl', verb, unit))
+            return 0
+
+        def fake_verified(target, *, active, health_seconds, **kw):
+            calls.append(('verified', active))
+            if not verified_ok:
+                kw.get('reasons', []).append('--check failed')
+            return verified_ok
+
+        def fake_stop_after_drain(target, timeout, sleep=None, clock=None):
+            # The real helper drains then stops; the drain failure surfaces from it, so the stub raises from here.
+            calls.append(('stop_after_drain', timeout))
+            if drain_raises:
+                raise drain_raises
+            return True
+
+        runtime = {'ActiveState': 'active' if runtime_active else 'inactive', 'SubState': 'running',
+                   'MainPID': 1, 'NRestarts': 0}
+        with mock.patch.object(self.onboarding, 'ROOT', self.root), \
+             mock.patch.object(self.onboarding.lifecycle, 'agent_markers', return_value=[]), \
+             mock.patch.object(self.onboarding.lifecycle, 'controller_running', return_value=running), \
+             mock.patch.object(self.onboarding.lifecycle, 'unit_state', lambda unit=lifecycle.UNIT: runtime), \
+             mock.patch.object(self.onboarding.lifecycle, 'systemctl', fake_systemctl), \
+             mock.patch.object(self.onboarding.lifecycle, 'verified', fake_verified), \
+             mock.patch.object(self.onboarding.lifecycle, '_stop_after_drain', fake_stop_after_drain), \
+             mock.patch.object(self.onboarding.lifecycle, 'stop_service', lambda: calls.append(('stop_service',))), \
+             mock.patch.object(self.onboarding.lifecycle, '_stop_unhealthy', lambda t: calls.append(('unhealthy',))):
+            try:
+                message = self.onboarding.apply_action(yes=True, environ={}, clock=lambda: 100.0,
+                                                       sleep=lambda s: None)
+            except Exception as exc:  # the failure record is asserted by the caller
+                return exc
+            return message
+
+    def test_running_controller_is_drained_stopped_and_restarted_then_recorded_applied(self):
+        import json as _json
+        message = self.run_apply(running=True, runtime_active=True)
+        self.assertIsInstance(message, str)
+        self.assertIn('restarted and verified', message)
+        self.assertIn(('verified', True), self.calls)
+        self.assertEqual(_json.loads(self.record.read_text(encoding='utf-8'))['status'], 'applied')
+
+    def test_stopped_controller_restarts_only_an_active_runtime(self):
+        message = self.run_apply(running=False, runtime_active=True)
+        self.assertIn('config applies at its next start', message)
+        restarts = [c for c in self.calls if c[0] == 'systemctl' and c[1] == ('restart',)]
+        self.assertEqual(len(restarts), 1)
+        self.assertEqual(restarts[0][2], 'autocontroller-runtime.service')
+        self.assertFalse([c for c in self.calls if c[0] in ('stop_after_drain', 'verified')],
+                         'no drain, stop or controller start when the controller is not running')
+
+    def test_stopped_controller_with_an_inactive_runtime_changes_nothing(self):
+        message = self.run_apply(running=False, runtime_active=False)
+        self.assertIn('the runtime is inactive', message)
+        self.assertEqual(self.calls, [])
+
+    def test_failed_health_check_records_failed_and_stops_the_services(self):
+        import json as _json
+        result = self.run_apply(running=True, runtime_active=True, verified_ok=False)
+        self.assertIsInstance(result, Exception)
+        self.assertIn('not healthy', str(result))
+        record = _json.loads(self.record.read_text(encoding='utf-8'))
+        self.assertEqual(record['status'], 'failed')
+        self.assertIn('not healthy', record['message'])
+        self.assertIn(('unhealthy',), self.calls)
+
+    def test_drain_timeout_records_failed_with_the_lifecycle_message(self):
+        import json as _json
+        import lifecycle
+        result = self.run_apply(running=True, runtime_active=True,
+                                drain_raises=lifecycle.LifecycleError('controller did not drain'))
+        self.assertIsInstance(result, lifecycle.LifecycleError)
+        record = _json.loads(self.record.read_text(encoding='utf-8'))
+        self.assertEqual(record['status'], 'failed')
+        self.assertIn('did not drain', record['message'])
+
+    def test_apply_record_is_private_and_schema_versioned(self):
+        import stat
+        self.run_apply(running=False, runtime_active=False)
+        self.assertEqual(stat.S_IMODE(self.record.stat().st_mode), 0o600)
+        import json as _json
+        doc = _json.loads(self.record.read_text(encoding='utf-8'))
+        self.assertEqual(set(doc), {'schema', 'status', 'message', 'at'})
+        self.assertEqual(doc['schema'], 1)
+
+
+class ApplyLaunchTests(unittest.TestCase):
+    """POST apply launches systemd-run with the exact argv; collision => busy, missing systemd-run => unavailable."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix='ac-apply-launch-'))
+        self.addCleanup(shutil.rmtree, self.root, True)
+
+    def test_argv_is_the_transient_unit_with_the_system_python_and_a_timeout(self):
+        import subprocess
+        from unittest import mock
+        seen = {}
+
+        def fake_run(argv, **kw):
+            seen['argv'] = argv
+            seen['timeout'] = kw.get('timeout')
+            return subprocess.CompletedProcess(argv, 0, '', '')
+
+        with mock.patch.object(mgmt, 'unit_state', return_value=None), \
+             mock.patch.object(mgmt.subprocess, 'run', fake_run):
+            result = mgmt.apply_launch(self.root)
+        self.assertEqual(result, {'unit': 'autocontroller-apply.service', 'started': True})
+        self.assertEqual(seen['argv'][:6], ['systemd-run', '--user', '--unit=autocontroller-apply', '--collect',
+                                            '--quiet', '--'])
+        self.assertEqual(seen['argv'][6:], [mgmt.SYSTEM_PYTHON, str(self.root / 'onboarding.py'), 'apply', '--yes'])
+        self.assertEqual(seen['timeout'], mgmt.APPLY_LAUNCH_TIMEOUT)
+        self.assertGreater(mgmt.APPLY_LAUNCH_TIMEOUT, 0)
+
+    def test_a_loaded_apply_unit_is_busy(self):
+        from unittest import mock
+        running = {'ActiveState': 'active', 'SubState': 'running', 'MainPID': 9, 'NRestarts': 0}
+        with mock.patch.object(mgmt, 'unit_state', return_value=running), \
+             mock.patch.object(mgmt.subprocess, 'run') as run:
+            with self.assertRaises(mgmt.ApplyBusy):
+                mgmt.apply_launch(self.root)
+        run.assert_not_called()
+
+    def test_missing_systemd_run_is_unavailable(self):
+        from unittest import mock
+        with mock.patch.object(mgmt, 'unit_state', return_value=None), \
+             mock.patch.object(mgmt.subprocess, 'run', side_effect=FileNotFoundError('systemd-run')):
+            with self.assertRaises(mgmt.RuntimeUnavailable):
+                mgmt.apply_launch(self.root)
+
+    def test_systemd_run_timeout_is_unavailable_not_a_hang(self):
+        import subprocess
+        from unittest import mock
+        with mock.patch.object(mgmt, 'unit_state', return_value=None), \
+             mock.patch.object(mgmt.subprocess, 'run',
+                               side_effect=subprocess.TimeoutExpired('systemd-run', 30)):
+            with self.assertRaises(mgmt.RuntimeUnavailable):
+                mgmt.apply_launch(self.root)
+
+
 if __name__ == '__main__':
     unittest.main()
