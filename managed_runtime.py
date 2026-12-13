@@ -341,15 +341,19 @@ def fetch(out_dir: Path, *, download=_default_download) -> list[Path]:
     return written
 
 
-def state_dir(root: Path = ROOT) -> Path:
-    """Runtime state: AUTOCONTROLLER_RUNTIME_STATE (absolute) or root/state/runtime; 0700 dirs."""
+def runtime_base(root: Path = ROOT) -> Path:
+    """The runtime state directory path, without creating anything: AUTOCONTROLLER_RUNTIME_STATE or root/state/runtime."""
     override = os.environ.get(ENV_STATE)
     if override is not None:
         if not os.path.isabs(override):
             _fail(f'{ENV_STATE} must be an absolute path')
-        base = Path(override)
-    else:
-        base = Path(root) / 'state' / 'runtime'
+        return Path(override)
+    return Path(root) / 'state' / 'runtime'
+
+
+def state_dir(root: Path = ROOT) -> Path:
+    """Runtime state: AUTOCONTROLLER_RUNTIME_STATE (absolute) or root/state/runtime; 0700 dirs."""
+    base = runtime_base(root)
     for sub in (base, base / 'home', base / 'config', base / 'data', base / 'state', base / 'cache'):
         sub.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chmod(sub, 0o700)
@@ -574,6 +578,15 @@ def _role_models(base_env, root: Path) -> dict:
     return storage.read_role_models(db)
 
 
+def _roles_digest(root: Path):
+    """sha256 of the canonical JSON of the role rows (None when the database cannot be read). Never raises."""
+    try:
+        rows = _role_models(os.environ, root)
+    except Exception:
+        return None
+    return hashlib.sha256(json.dumps(rows, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()
+
+
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
@@ -700,12 +713,16 @@ def serve(root: Path = ROOT) -> int:
             started = _start_ticks(child.pid)
             if started is None:
                 _fail(f'cannot read the start time of managed server pid {child.pid}')
+            # roles_sha256: the role rows this server was started with; the web service compares it with the
+            # current database to report pending role changes (issue #119). Unknown or unreadable rows => null.
+            roles_sha256 = _roles_digest(root)
             _write_private(server_file, json.dumps({
                 'url': holder['url'],
                 'pid': child.pid,
                 'started': started,
                 'version': version,
                 'binary_sha256': lock['components']['opencode']['binary_sha256'],
+                'roles_sha256': roles_sha256,
             }, sort_keys=True) + '\n')
         returncode = child.wait()
         reader.join(timeout=5)
@@ -738,6 +755,16 @@ def _server_record(base: Path) -> dict:
     if _start_ticks(doc['pid']) != doc['started']:
         raise _Unavailable(f'managed server is not running (stale server.json, pid {doc["pid"]})')
     return doc
+
+
+def live_endpoint(root: Path = ROOT) -> tuple[str, str]:
+    """(loopback URL, password) of the live managed server, for the web service's read-only runtime probe.
+
+    Reuses the client's own server.json and secret readers. Raises ManagedRuntimeError (including _Unavailable)
+    when the server is not running or its record is stale or malformed. The password is never logged.
+    """
+    base = runtime_base(Path(root))
+    return _server_record(base)['url'], _read_secret(base)
 
 
 def _client_argv(opencode: str, argv: list[str], url: str) -> list[str]:

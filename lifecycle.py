@@ -58,6 +58,38 @@ def agent_markers(environ) -> list[str]:
     return sorted(names)
 
 
+def write_role(target: Path, role: str, model, variant=None) -> None:
+    """The single role write gate, shared by `autocontroller roles` and the web API. model None clears the role.
+
+    Refuses a missing database, a schema other than the release's (never upgrades here: only the controller's locked
+    activation upgrades it and imports the OMO roles, issue #118), an unknown role, or a malformed model/variant.
+    Raises LifecycleError with the user-facing message. Callers own the agent-session refusal (refuse_agent).
+    """
+    import native_agents
+    if role not in native_agents.ROLES:
+        raise LifecycleError(f'unknown role {role!r}')
+    db = target / 'state' / storage.DB_NAME
+    if not db.exists():
+        raise LifecycleError('no controller.db yet; run autocontroller once to activate it')
+    found = current_schema_version(target)
+    if found is None:
+        raise LifecycleError('no controller.db yet; run autocontroller once to activate it')
+    if found > storage.SCHEMA_VERSION:
+        raise LifecycleError(f'controller.db is at schema {found}; this release supports {storage.SCHEMA_VERSION}')
+    if found < storage.SCHEMA_VERSION:
+        raise LifecycleError(f'controller.db is at schema {found}, not {storage.SCHEMA_VERSION}; '
+                             'start autocontroller once to upgrade it before changing roles')
+    store = storage.Store(db)
+    try:
+        with store.write() as tx:
+            try:
+                tx.set_role_model(role, model, variant)
+            except ValueError as exc:
+                raise LifecycleError(str(exc)) from exc
+    finally:
+        store.close()
+
+
 def refuse_agent(environ, action: str):
     markers = agent_markers(environ)
     if markers:

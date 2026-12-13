@@ -1205,17 +1205,19 @@ def process_start_ticks(pid: int) -> int | None:
         return None
 
 
-def sync_controller_ready(state_home: Path, workers: list) -> bool:
+def sync_controller_ready(state_home: Path, workers: list, config_sha256: str | None = None) -> bool:
     """Publish ready.json once every enabled worker is initialized. Returns True when it was written.
 
     Reaching the main loop means Engram startup succeeded. Startup readiness only: the marker is not
     unlinked on every tick; it is removed at startup and shutdown. The empty-list case is a helper edge
     case only: validate_config rejects zero enabled projects, so main() never passes an empty list.
+    config_sha256 is the digest of the config.json bytes this process loaded (web pending detection).
     """
     if not all(w.initialized.is_set() for w in workers):
         return False
     pid = os.getpid()
-    json_atomic(state_home / CONTROLLER_READY, {"schema": 1, "pid": pid, "started": process_start_ticks(pid), "at": time.time()})
+    json_atomic(state_home / CONTROLLER_READY, {"schema": 1, "pid": pid, "started": process_start_ticks(pid),
+                                                "at": time.time(), "config_sha256": config_sha256})
     return True
 
 
@@ -5540,7 +5542,10 @@ def main():
     args=parser.parse_args()
     os.umask(0o077)
     logging.basicConfig(level=logging.INFO,format="%(asctime)s %(levelname)s %(message)s",datefmt="%Y-%m-%d %H:%M:%S")
-    config=json_read(Path(args.config))
+    config_path=Path(args.config)
+    config_bytes=config_path.read_bytes() if config_path.exists() else None
+    config=json_read(config_path)
+    config_sha256=hashlib.sha256(config_bytes).hexdigest() if config_bytes is not None else None
     validate_config(config)
     state_dir=Path(config.get("state_dir",str(DEFAULT_STATE))).expanduser().resolve()
     if state_dir != DEFAULT_STATE:
@@ -5640,7 +5645,7 @@ def main():
             # workers to wait for; an active process waits for every enabled worker to initialize. Once published,
             # the marker stays for the process (never withdrawn or rewritten by the loop).
             if not published:
-                published=sync_controller_ready(state_dir,running)
+                published=sync_controller_ready(state_dir,running,config_sha256)
             stop.wait(5)
             if stop.is_set(): break
             if candidate and storage.transition_pending(INSTALL_ROOT) is None:

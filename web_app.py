@@ -5,20 +5,36 @@ Thin over management.py: routes, pydantic models and middleware only. Business r
 Started by `python3 management.py serve`, which execs this file with the venv interpreter.
 """
 import argparse
+import asyncio
 import hmac
 import ipaddress
+import json
 import sys
 from pathlib import Path
 from typing import Annotated
 
 from fastapi import Depends, FastAPI, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 import management as mgmt
 
 SAFE_METHODS = frozenset({'GET', 'HEAD', 'OPTIONS'})
 API_PREFIX = '/api/v1'
+SSE_POLL_SECONDS = 2
+SSE_KEEPALIVE_SECONDS = 15
+SETTINGS_MAX_BYTES = 1024 * 1024
+LifecycleRefusal = mgmt.LifecycleRefusal
+
+
+class _HttpError(Exception):
+    """A management refusal mapped to one HTTP status and a stable error code."""
+
+    def __init__(self, status: int, code: str, detail: str):
+        super().__init__(detail)
+        self.status = status
+        self.code = code
+        self.detail = detail
 GUI_NOT_INSTALLED = (
     '<!doctype html><meta charset="utf-8"><title>AutoController</title>'
     '<p>The AutoController web GUI is not installed. The API is available under /api/v1.</p>'
@@ -37,6 +53,21 @@ class LoginIn(BaseModel):
 class PasswordIn(BaseModel):
     current_password: str = Field(max_length=mgmt.PASSWORD_MAX + 1)
     new_password: str = Field(max_length=mgmt.PASSWORD_MAX + 1)
+
+
+class SettingsPutIn(BaseModel):
+    revision: str = Field(min_length=1, max_length=128)
+    config: dict
+
+
+class SettingsPatchIn(BaseModel):
+    revision: str = Field(min_length=1, max_length=128)
+    changes: dict
+
+
+class RoleIn(BaseModel):
+    model: str = Field(min_length=1, max_length=256)
+    variant: str | None = Field(default=None, max_length=32)
 
 
 def _error(status: int, code: str, detail: str = '', headers: dict | None = None) -> JSONResponse:
@@ -114,6 +145,10 @@ def create_app(install_root: Path, web: dict) -> FastAPI:
     async def _management_error(request: Request, exc: mgmt.ManagementError):
         return _error(422, 'invalid_request', str(exc))
 
+    @app.exception_handler(_HttpError)
+    async def _http_error(request: Request, exc: _HttpError):
+        return _error(exc.status, exc.code, exc.detail)
+
     @app.middleware('http')
     async def _edge(request: Request, call_next):
         """Resolves client/scheme/host once, enforces JSON + Origin on API mutations, adds security headers."""
@@ -137,7 +172,8 @@ def create_app(install_root: Path, web: dict) -> FastAPI:
         response = await call_next(request)
         for name, value in mgmt.SECURITY_HEADERS.items():
             response.headers[name] = value
-        if is_api:
+        if is_api and 'Cache-Control' not in response.headers:
+            # Routes that set their own policy (the SSE stream: no-cache) keep it; everything else is no-store.
             response.headers['Cache-Control'] = 'no-store'
         return response
 
@@ -220,6 +256,118 @@ def create_app(install_root: Path, web: dict) -> FastAPI:
     @app.get(f'{API_PREFIX}/openapi.json')
     async def openapi(session: Annotated[dict, Depends(_require_session)]):
         return app.openapi()
+
+    # ---- slice B: read routes (session required). Business logic lives in management.py; these only adapt HTTP.
+    root = install_root
+
+    def _call(fn, *args):
+        """Run one management call; map its refusals to HTTP. Used by every slice-B route."""
+        try:
+            return fn(*args)
+        except mgmt.NotFound as exc:
+            raise _HttpError(404, 'not_found', str(exc)) from exc
+        except mgmt.SettingsConflict as exc:
+            raise _HttpError(409, 'conflict', str(exc)) from exc
+        except mgmt.SettingsBusy as exc:
+            raise _HttpError(409, 'busy', str(exc)) from exc
+        except mgmt.RuntimeUnavailable as exc:
+            raise _HttpError(503, 'runtime_unavailable', str(exc)) from exc
+        except mgmt.SettingsError as exc:
+            raise _HttpError(422, 'invalid_settings', str(exc)) from exc
+        except LifecycleRefusal as exc:
+            raise _HttpError(409, 'refused', str(exc)) from exc
+
+    @app.get(f'{API_PREFIX}/status', dependencies=[Depends(_require_session)])
+    async def status_route():
+        return _call(mgmt.status, root)
+
+    @app.get(f'{API_PREFIX}/projects', dependencies=[Depends(_require_session)])
+    async def projects_route():
+        return {'projects': _call(mgmt.projects, root)}
+
+    @app.get(f'{API_PREFIX}/projects/{{name}}/diagnostics', dependencies=[Depends(_require_session)])
+    async def diagnostics_route(name: str):
+        return _call(mgmt.project_diagnostics, root, name)
+
+    @app.get(f'{API_PREFIX}/projects/{{name}}/recovery', dependencies=[Depends(_require_session)])
+    async def recovery_get(name: str):
+        return _call(mgmt.recovery_status, root, name)
+
+    @app.post(f'{API_PREFIX}/projects/{{name}}/recovery')
+    async def recovery_post(name: str, session: Annotated[dict, Depends(_require_csrf)]):
+        return _call(mgmt.recovery_submit, root, name)
+
+    @app.get(f'{API_PREFIX}/projects/{{name}}/logs', dependencies=[Depends(_require_session)])
+    async def logs_route(name: str):
+        return {'logs': _call(mgmt.project_logs, root, name)}
+
+    @app.get(f'{API_PREFIX}/projects/{{name}}/logs/{{file_name}}', dependencies=[Depends(_require_session)])
+    async def log_tail_route(name: str, file_name: str):
+        data = _call(mgmt.project_log_tail, root, name, file_name)
+        return Response(content=data, media_type='text/plain; charset=utf-8')
+
+    @app.get(f'{API_PREFIX}/engram', dependencies=[Depends(_require_session)])
+    async def engram_route():
+        return _call(mgmt.engram, root)
+
+    @app.get(f'{API_PREFIX}/runtime', dependencies=[Depends(_require_session)])
+    async def runtime_route():
+        return _call(mgmt.runtime_probe, root)
+
+    @app.get(f'{API_PREFIX}/roles', dependencies=[Depends(_require_session)])
+    async def roles_get():
+        return _call(mgmt.roles_list, root)
+
+    @app.get(f'{API_PREFIX}/settings', dependencies=[Depends(_require_session)])
+    async def settings_get():
+        return _call(mgmt.read_settings, root)
+
+    # ---- slice B: writes (session + CSRF + the middleware's JSON/Origin checks)
+
+    @app.put(f'{API_PREFIX}/settings')
+    async def settings_put(body: SettingsPutIn, session: Annotated[dict, Depends(_require_csrf)]):
+        return _call(mgmt.put_settings, root, body.revision, body.config)
+
+    @app.patch(f'{API_PREFIX}/settings')
+    async def settings_patch(body: SettingsPatchIn, session: Annotated[dict, Depends(_require_csrf)]):
+        return _call(mgmt.patch_settings, root, body.revision, body.changes)
+
+    @app.put(f'{API_PREFIX}/roles/{{role}}')
+    async def role_put(role: str, body: RoleIn, session: Annotated[dict, Depends(_require_csrf)]):
+        return _call(mgmt.roles_set, root, role, body.model, body.variant)
+
+    @app.delete(f'{API_PREFIX}/roles/{{role}}')
+    async def role_delete(role: str, session: Annotated[dict, Depends(_require_csrf)]):
+        return _call(mgmt.roles_clear, root, role)
+
+    # ---- slice B: live events. Snapshot-based SSE: one `status` event now, then on change, plus keepalive comments.
+
+    @app.get(f'{API_PREFIX}/events', dependencies=[Depends(_require_session)])
+    async def events(request: Request):
+        return StreamingResponse(_event_stream(request), media_type='text/event-stream',
+                                 headers={'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no'})
+
+    async def _event_stream(request: Request):
+        last = None
+        idle = 0.0
+        while True:
+            if await request.is_disconnected():
+                return
+            try:
+                snapshot = mgmt.status(root)
+            except Exception:
+                snapshot = {'error': 'status_unavailable'}
+            text = json.dumps(snapshot, sort_keys=True, default=str)
+            if text != last:
+                last = text
+                yield f'event: status\ndata: {text}\n\n'
+                idle = 0.0
+            else:
+                idle += SSE_POLL_SECONDS
+                if idle >= SSE_KEEPALIVE_SECONDS:
+                    idle = 0.0
+                    yield ': keepalive\n\n'
+            await asyncio.sleep(SSE_POLL_SECONDS)
 
     @app.get('/{path:path}', include_in_schema=False)
     async def gui(path: str):

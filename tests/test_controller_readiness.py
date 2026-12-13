@@ -142,11 +142,13 @@ class SyncControllerReadyTest(unittest.TestCase):
         self.assertTrue(self.marker.exists())
 
     def test_marker_binds_this_process_and_its_real_start_ticks(self):
-        ctl.sync_controller_ready(self.state, [self.worker(True)])
+        ctl.sync_controller_ready(self.state, [self.worker(True)], 'a' * 64)
         doc = json.loads(self.marker.read_text(encoding='utf-8'))
         self.assertEqual(doc['schema'], 1)
         self.assertEqual(doc['pid'], os.getpid())
         self.assertEqual(doc['started'], ctl.process_start_ticks(os.getpid()))
+        # config_sha256 is the digest of the config bytes this process loaded (web pending detection).
+        self.assertEqual(doc['config_sha256'], 'a' * 64)
         self.assertEqual(self.marker.stat().st_mode & 0o777, 0o600)
 
     def test_lifecycle_accepts_the_marker_written_by_this_process(self):
@@ -347,8 +349,8 @@ class MainReadinessTest(unittest.TestCase):
         real = ctl.sync_controller_ready
         calls = []
 
-        def counting(state_home, workers):
-            published = real(state_home, workers)
+        def counting(state_home, workers, config_sha256=None):
+            published = real(state_home, workers, config_sha256)
             calls.append(published)
             return published
         with mock.patch.object(ctl, 'sync_controller_ready', side_effect=counting):

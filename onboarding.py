@@ -570,6 +570,11 @@ def memory_inspect_action(args):
     print('\n'.join(lines))
 
 
+def write_role(root, role, model, variant=None):
+    """Delegates to lifecycle.write_role (the single role write gate shared with the web API)."""
+    lifecycle.write_role(Path(root), role, model, variant)
+
+
 def roles_action(argv):
     """Per-role model and reasoning variant in controller.db. Writes need a normal terminal (refuse_agent)."""
     import storage
@@ -594,23 +599,7 @@ def roles_action(argv):
         print('Changes take effect after: systemctl --user restart autocontroller-runtime.service')
         return
     lifecycle.refuse_agent(os.environ,'roles '+args.verb)
-    if not db.exists(): raise lifecycle.LifecycleError('no controller.db yet; run autocontroller once to activate it')
-    # Never upgrade the schema here: only the controller's locked activation upgrades it and then imports the OMO roles
-    # (issue #118). A database below the current schema would otherwise be upgraded without that import.
-    found = lifecycle.current_schema_version(ROOT)
-    if found is None:
-        raise lifecycle.LifecycleError('no controller.db yet; run autocontroller once to activate it')
-    if found > storage.SCHEMA_VERSION:
-        raise lifecycle.LifecycleError(f'controller.db is at schema {found}; this release supports {storage.SCHEMA_VERSION}')
-    if found < storage.SCHEMA_VERSION:
-        raise lifecycle.LifecycleError(f'controller.db is at schema {found}, not {storage.SCHEMA_VERSION}; '
-                                       'start autocontroller once to upgrade it before changing roles')
-    store=storage.Store(db)
-    try:
-        with store.write() as tx:
-            tx.set_role_model(args.role, args.model if args.verb=='set' else None, getattr(args,'variant',None))
-    finally:
-        store.close()
+    write_role(ROOT, args.role, args.model if args.verb=='set' else None, getattr(args,'variant',None))
     print(f'{args.role}: ' + (f'{args.model}' + (f' variant={args.variant}' if args.variant else '') if args.verb=='set' else '(runtime default)'))
     print('Changes take effect after: systemctl --user restart autocontroller-runtime.service')
 

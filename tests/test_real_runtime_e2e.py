@@ -797,5 +797,49 @@ def _alive(pid):
     return True
 
 
+class WebRuntimeTests(unittest.TestCase):
+    """The web /api/v1/runtime route against the real pinned OpenCode (issue #119, slice B).
+
+    The runtime serves from the default <install>/state/runtime, the web service reads the same install root,
+    and the loopback URL and secret come from server.json through managed_runtime.live_endpoint.
+    """
+
+    def setUp(self):
+        rr.require_real_runtime(self)
+        self.rt = rr.RealRuntime(self, default_state=True)
+
+    def test_web_runtime_route_reports_the_pinned_version_and_is_authenticated(self):
+        import test_web_service as tws
+        import management as mgmt
+        info = self.rt.start()
+        self.assertTrue(info['url'].startswith('http://127.0.0.1:'), 'server.json URL must be loopback')
+        self.assertEqual(info['version'], OPENCODE_VERSION)
+
+        root = self.rt.install_root
+        (root / 'config.json').write_text(json.dumps({'projects': [], 'web': {}}), encoding='utf-8')
+        web_port = tws.free_port()
+        server = tws.WebServer(root, web_port)
+        server.__enter__()
+        self.addCleanup(server.close)
+
+        status, _, raw = server.request('GET', '/api/v1/runtime')
+        self.assertEqual(status, 401, 'runtime route must refuse without a session')
+
+        token = (root / 'state' / 'web' / 'setup-token').read_text(encoding='utf-8').strip()
+        status, headers, raw = server.request('POST', '/api/v1/setup', {'token': token, 'password': tws.PASSWORD})
+        self.assertEqual(status, 200, raw)
+        session = {'Cookie': f'{mgmt.SESSION_COOKIE}={tws.cookie_of(headers)}'}
+
+        status, _, raw = server.request('GET', '/api/v1/runtime', headers=session)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(json.loads(raw)['version'], OPENCODE_VERSION)
+
+        # No OpenCode passthrough: the web API has no route that forwards to the managed server.
+        for path in ('/api/v1/opencode/api/info', '/api/v1/runtime/api/info', '/api/v1/passthrough'):
+            with self.subTest(path=path):
+                status, _, _ = server.request('GET', path, headers=session)
+                self.assertNotEqual(status, 200, f'{path} must not reach the managed server')
+
+
 if __name__ == '__main__':
     unittest.main()

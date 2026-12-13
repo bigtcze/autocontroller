@@ -221,5 +221,154 @@ class WebVenvTests(unittest.TestCase):
             self.assertEqual(pins.get(name), version)
 
 
+def _project(name='example-project'):
+    return {'name': name, 'repo': 'example-owner/example-project', 'directory': '/home/example/repositories/example',
+            'project_owner': 'example-owner', 'project_number': 1, 'enabled': True}
+
+
+class SettingsTests(unittest.TestCase):
+    """The one settings write path: redaction, placeholder restore, identity refusal, unknown fields, CAS, locks."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix='ac-settings-'))
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.config = {'poll_seconds': 300, 'agent': 'orchestrator', 'x_future_key': {'kept': True},
+                       'web': {'bind': '0.0.0.0', 'port': 8790, 'trusted_proxies': []},
+                       'opencode': {'provider_api_key': 'real-secret-value', 'region': 'eu'},
+                       'projects': [_project()]}
+        self.write(self.config)
+
+    def write(self, doc):
+        path = self.root / 'config.json'
+        path.write_text(json.dumps(doc, sort_keys=True, indent=2) + '\n', encoding='utf-8')
+        return mgmt.config_revision(path.read_bytes())
+
+    def read_disk(self):
+        return json.loads((self.root / 'config.json').read_text(encoding='utf-8'))
+
+    def test_read_redacts_credentials_and_keeps_other_values(self):
+        doc = mgmt.read_settings(self.root)
+        self.assertEqual(doc['config']['opencode'], {'provider_api_key': mgmt.REDACTED, 'region': 'eu'})
+        self.assertEqual(doc['config']['x_future_key'], {'kept': True})
+        self.assertNotIn('real-secret-value', json.dumps(doc))
+
+    def test_put_with_placeholder_keeps_the_stored_credential(self):
+        current = mgmt.read_settings(self.root)
+        body = json.loads(json.dumps(current['config']))
+        body['poll_seconds'] = 120
+        mgmt.put_settings(self.root, current['revision'], body)
+        disk = self.read_disk()
+        self.assertEqual(disk['opencode']['provider_api_key'], 'real-secret-value')
+        self.assertEqual(disk['poll_seconds'], 120)
+
+    def test_unknown_fields_are_preserved_on_patch(self):
+        current = mgmt.read_settings(self.root)
+        mgmt.patch_settings(self.root, current['revision'], {'poll_seconds': 90})
+        self.assertEqual(self.read_disk()['x_future_key'], {'kept': True})
+
+    def test_patch_merges_nested_objects_and_per_project_fields(self):
+        current = mgmt.read_settings(self.root)
+        mgmt.patch_settings(self.root, current['revision'],
+                            {'web': {'port': 9000}, 'projects': {'example-project': {'required_check': 'ci'}}})
+        disk = self.read_disk()
+        self.assertEqual(disk['web'], {'bind': '0.0.0.0', 'port': 9000, 'trusted_proxies': []})
+        self.assertEqual(disk['projects'][0]['required_check'], 'ci')
+
+    def test_identity_and_project_add_remove_are_refused_and_nothing_is_written(self):
+        current = mgmt.read_settings(self.root)
+        before = (self.root / 'config.json').read_bytes()
+        bad = [
+            {'projects': {'example-project': {'repo': 'other/repo'}}},
+            {'projects': {'example-project': {'directory': '/elsewhere'}}},
+            {'projects': {'example-project': {'project_number': 2}}},
+            {'projects': {'unknown-project': {'required_check': 'ci'}}},
+        ]
+        for changes in bad:
+            with self.subTest(changes=changes), self.assertRaises(mgmt.SettingsError):
+                mgmt.patch_settings(self.root, current['revision'], changes)
+        self.assertEqual((self.root / 'config.json').read_bytes(), before)
+
+    def test_put_removing_a_project_is_refused(self):
+        current = mgmt.read_settings(self.root)
+        body = json.loads(json.dumps(current['config']))
+        body['projects'] = []
+        with self.assertRaises(mgmt.SettingsError):
+            mgmt.put_settings(self.root, current['revision'], body)
+        self.assertEqual(len(self.read_disk()['projects']), 1)
+
+    def test_invalid_document_writes_nothing(self):
+        current = mgmt.read_settings(self.root)
+        before = (self.root / 'config.json').read_bytes()
+        with self.assertRaises(mgmt.SettingsError):
+            mgmt.patch_settings(self.root, current['revision'], {'web': {'port': 70000}})
+        with self.assertRaises(mgmt.SettingsError):
+            mgmt.patch_settings(self.root, current['revision'], {'update_repository': 'not a repo'})
+        self.assertEqual((self.root / 'config.json').read_bytes(), before)
+
+    def test_stale_revision_is_a_conflict_and_nothing_is_written(self):
+        current = mgmt.read_settings(self.root)
+        self.write({**self.config, 'poll_seconds': 999})
+        before = (self.root / 'config.json').read_bytes()
+        with self.assertRaises(mgmt.SettingsConflict):
+            mgmt.patch_settings(self.root, current['revision'], {'poll_seconds': 90})
+        self.assertEqual((self.root / 'config.json').read_bytes(), before)
+
+    def test_held_lifecycle_lock_is_busy_and_nothing_is_written(self):
+        import fcntl
+        current = mgmt.read_settings(self.root)
+        before = (self.root / 'config.json').read_bytes()
+        held = open(self.root / 'lifecycle.lock', 'a')
+        self.addCleanup(held.close)
+        fcntl.flock(held, fcntl.LOCK_EX)
+        with self.assertRaises(mgmt.SettingsBusy):
+            mgmt.patch_settings(self.root, current['revision'], {'poll_seconds': 90})
+        self.assertEqual((self.root / 'config.json').read_bytes(), before)
+
+    def test_held_onboarding_lock_is_busy_and_nothing_is_written(self):
+        import fcntl
+        current = mgmt.read_settings(self.root)
+        before = (self.root / 'config.json').read_bytes()
+        held = open(self.root / 'onboarding.lock', 'a')
+        self.addCleanup(held.close)
+        fcntl.flock(held, fcntl.LOCK_EX)
+        with self.assertRaises(mgmt.SettingsBusy):
+            mgmt.patch_settings(self.root, current['revision'], {'poll_seconds': 90})
+        self.assertEqual((self.root / 'config.json').read_bytes(), before)
+
+    def test_redacted_placeholder_without_a_stored_value_is_refused(self):
+        self.write({**self.config, 'opencode': {'provider_api_key': ''}})
+        current = mgmt.read_settings(self.root)
+        with self.assertRaises(mgmt.SettingsError):
+            mgmt.patch_settings(self.root, current['revision'], {'opencode': {'provider_api_key': mgmt.REDACTED}})
+
+
+class PendingChangesTests(unittest.TestCase):
+    """pending.config / pending.roles: true, false or 'unknown'; never guessed from missing evidence."""
+
+    def pending(self, **kw):
+        base = dict(current_config_sha256='c' * 64, roles_now='r' * 64, controller_marker=None, runtime_record=None)
+        base.update(kw)
+        return mgmt.pending_changes(Path('/x'), **base)
+
+    def test_no_running_controller_or_runtime_means_nothing_pending(self):
+        self.assertEqual(self.pending(), {'config': False, 'roles': False})
+
+    def test_matching_digests_are_not_pending(self):
+        self.assertEqual(self.pending(controller_marker={'config_sha256': 'c' * 64},
+                                      runtime_record={'roles_sha256': 'r' * 64}), {'config': False, 'roles': False})
+
+    def test_differing_digests_are_pending(self):
+        self.assertEqual(self.pending(controller_marker={'config_sha256': 'x' * 64},
+                                      runtime_record={'roles_sha256': 'y' * 64}), {'config': True, 'roles': True})
+
+    def test_missing_evidence_is_unknown_not_guessed(self):
+        self.assertEqual(self.pending(controller_marker={}, runtime_record={}),
+                         {'config': 'unknown', 'roles': 'unknown'})
+        self.assertEqual(self.pending(current_config_sha256=None, roles_now=None),
+                         {'config': 'unknown', 'roles': False})
+        self.assertEqual(self.pending(runtime_record={'roles_sha256': 'r' * 64}, roles_now=None),
+                         {'config': False, 'roles': 'unknown'})
+
+
 if __name__ == '__main__':
     unittest.main()
