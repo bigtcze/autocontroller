@@ -94,7 +94,7 @@ State is in `state/controller.db`. The controller never rebuilds it from JSON on
 
 ## Engram diagnostics
 
-`autocontroller status`, `autocontroller doctor` and `autocontroller memory` print an `engram:` section. All three are read-only and never start, probe or repair Engram.
+`autocontroller status`, `autocontroller doctor` and `autocontroller memory` print an `engram:` section. All three are read-only. They never run the functional probe and never start, repair or write to Engram; they make only a bounded socket connect and `GET /health`.
 
 | `engram:` state | Meaning | Next step |
 | --- | --- | --- |

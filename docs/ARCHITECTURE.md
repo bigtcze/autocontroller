@@ -217,7 +217,7 @@ Schema version 1 is recorded in `PRAGMA user_version`. Migrations are an ordered
 | `github_budget`, `github_resources`, `github_cooldowns`, `github_failures`, `github_usage` | GitHub API budget snapshot, rate-limit observations, cooldowns, failure counts and hourly call counters | `github_api.py` (`save_budget`) |
 | `memory_counters` | Memory operational counters (the `.prom` text files stay files) | memory CLI (`add_memory_counters`) |
 
-Some values stay outside the database by design: `config.json`, lock files, `state/drain.request`, `state/drain.ready`, `state/ready.json`, the Engram runtime files under `state/memory/` (`active.json`, `failure`), logs, `*.prom` files, and the install-level files under `rollback/` and `updates/`.
+Some values stay outside the database by design: `config.json`, lock files, `state/drain.request`, `state/drain.ready`, `state/ready.json`, the Engram runtime files under `state/memory/` (`active.json`, `failure`, `health.json`), logs, `*.prom` files, and the install-level files under `rollback/` and `updates/`.
 
 There are no JSON fallbacks and no dual writes. Retired per-file state is not read after activation. Before activation, the only pre-database reads of legacy files are the one-time import and the lifecycle's pre-activation removal guard (see [OPERATIONS.md](OPERATIONS.md#cutover-from-v100-json-state)).
 

@@ -214,7 +214,8 @@ class GatedStop(RecordingStop):
         self.delays.append(timeout); self.entered.set(); self.released.wait(5); return False
 
 def running_process(alive=True):
-    return Mock(**{'poll.return_value': None if alive else 1})
+    # An int pid so the health record serializes; the record stores the pid and start ticks, never the process.
+    return Mock(pid=os.getpid(),**{'poll.return_value': None if alive else 1})
 
 class RuntimeTests(unittest.TestCase):
     def setUp(self):
@@ -295,6 +296,7 @@ class RuntimeTests(unittest.TestCase):
                 self.assertEqual(stop.delays,[5]);start.assert_not_called()
                 if full: self.assertEqual(probe.call_count,2,'the functional probe fails once, then the retry probe succeeds')
                 else: self.assertEqual((health.call_count,probe.call_count),(1,1),'health fails, then the retry is the safe probe')
+                self.assertEqual((m.read_health(self.r.health)['phase'],m.read_health(self.r.health)['probe']['result']),('running','ok'))
     def test_persistent_failure_uses_three_attempts_then_fails_closed_and_sticks(self):
         attempts=[]
         class TimedOut:
@@ -307,6 +309,8 @@ class RuntimeTests(unittest.TestCase):
             self.assertEqual(len(attempts),3);self.assertEqual(stop.delays,[5,5])
             self.assertEqual(self.r.failed.read_text(),'','exhaustion records an untagged marker')
             self.assertIn('TimeoutError: timed out',' '.join(logs.output))
+            doc=m.read_health(self.r.health)
+            self.assertEqual((doc['phase'],doc['probe']['result'],doc['last_failure']['kind']),('failed','failed','transient'))
             # The exhausted budget is sticky: another gate caller fails at once and gets no second budget.
             with self.assertRaises(m.MemoryError):self.r.verify(stop)
         self.assertEqual(len(attempts),3);self.assertEqual(stop.delays,[5,5])
@@ -345,6 +349,8 @@ class RuntimeTests(unittest.TestCase):
             self.assertTrue(self.r.verify(stop))
         probe.assert_called_once_with();self.assertEqual(stop.delays,[5]);self.assertFalse(self.r.failed.exists())
         self.assertIn('adapter recorded a transient Engram communication failure',' '.join(logs.output))
+        doc=m.read_health(self.r.health)
+        self.assertEqual((doc['phase'],doc['probe']['result']),('running','ok'),'a recovered marker is verified by a passing probe')
     def test_untagged_marker_written_during_recovery_survives_a_successful_probe(self):
         """The adapter races the controller's recovery: its integrity marker lands during the successful retry. It must survive."""
         stop=RecordingStop()
@@ -368,12 +374,19 @@ class RuntimeTests(unittest.TestCase):
         with patch.object(self.r,'proc',running_process()),patch.object(self.r.api,'health',side_effect=m.MemoryError('Engram returned an unexpected observation scope')),patch.object(self.r.api,'probe') as probe:
             with self.assertRaisesRegex(m.MemoryError,'unexpected observation scope'):self.r.verify(stop)
         probe.assert_not_called();self.assertEqual(stop.delays,[])
+        doc=m.read_health(self.r.health)
+        self.assertEqual((doc['phase'],doc['last_failure']['kind']),('failed','startup'))  # first failure before any running phase; a non-full check writes no probe
         # A transient tag on disk must not mask the integrity failure that a retry then reports: the marker is truncated.
         self.r.failed.write_text(m.TRANSIENT)
         with patch.object(self.r,'proc',running_process()),patch.object(self.r.api,'probe',side_effect=m.MemoryError('Engram write/search probe failed')) as probe:
             with self.assertRaises(m.MemoryError):self.r.verify(RecordingStop())
         self.assertEqual(probe.call_count,1,'a non-transient retry result is not retried')
         self.assertEqual(self.r.failed.read_text(),'','the integrity failure overwrites the transient tag with an untagged marker')
+        # After a running phase, the same integrity class is recorded as non-transient.
+        self.r.record('running',probe='ok')
+        with patch.object(self.r,'proc',running_process()),patch.object(self.r.api,'health',side_effect=m.MemoryError('Engram returned an unexpected observation scope')):
+            with self.assertRaises(m.MemoryError):self.r.verify(RecordingStop())
+        self.assertEqual(m.read_health(self.r.health)['last_failure']['kind'],'non-transient')
     def test_dead_process_fails_at_once_without_waiting(self):
         stop=RecordingStop()
         with patch.object(self.r,'proc',running_process(alive=False)),patch.object(self.r.api,'probe') as probe:
@@ -386,6 +399,7 @@ class RuntimeTests(unittest.TestCase):
         with patch.object(self.r,'proc',running_process()),patch.object(self.r.api,'health',side_effect=m.Unavailable('Engram unhealthy')),patch.object(self.r.api,'probe') as probe:
             self.assertFalse(self.r.verify(stop))
         probe.assert_not_called();self.assertEqual(stop.delays,[5]);self.assertFalse(self.r.failed.exists())
+        self.assertNotEqual(m.read_health(self.r.health).get('phase'),'failed','a stop is never recorded as a failure')
     def test_admission_waits_while_another_verification_runs_then_proceeds(self):
         gated=GatedStop();results={}
         class LockSignal:

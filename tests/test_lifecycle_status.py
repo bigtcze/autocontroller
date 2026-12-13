@@ -728,6 +728,54 @@ class EngramDiagnosticsTest(unittest.TestCase):
         self.assertTrue(any(p.startswith('Engram HTTP health:') for p in d['problems']), d['problems'])
         self.assertTrue(lc.engram_doctor_failures(d, expected=True))
 
+    def test_clean_record_from_an_earlier_run_is_not_a_clean_stop_when_the_unit_is_not_inactive(self):
+        """A new start that fails or restarts before recording leaves the previous run's `stopped` record behind."""
+        self.record('stopped', controller_pid=2_000_000_000)  # the recording controller is gone
+        for unit_state in ('failed', 'activating', 'active'):
+            with self.subTest(unit=unit_state):
+                d = self.diag(unit={'ActiveState': unit_state})
+                self.assertNotEqual(d['state'], 'stopped')
+                self.assertIn('clean stop from an earlier run', d['cause'])
+                self.assertIn(unit_state, d['cause'] if unit_state == 'failed' else d['problems'][0])
+                failures = lc.engram_doctor_failures(d, expected=lc.engram_expected({'ActiveState': unit_state}))
+                self.assertTrue(failures)
+                self.assertNotIn('cleanly', ' '.join(failures))
+        d = self.diag(unit={'ActiveState': 'activating'})
+        self.assertEqual(d['state'], 'unknown')
+        self.assertEqual(d['next_step'], 'run autocontroller logs to see whether the controller is failing or starting')
+        self.assertNotEqual(self.diag(unit=None)['state'], 'stopped', 'an unknown unit never reads as an intentional stop')
+
+    def test_corrupt_health_record_reads_as_unknown_never_crashes(self):
+        """Wrong field types and out-of-range stamps are treated as unknown evidence; lifecycle.engram_lines must render."""
+        cases = {
+            'retry not a dict': {'phase': 'retrying', 'retry': 'x'},
+            'probe not a dict': {'phase': 'running', 'probe': ['ok']},
+            'last_failure not a dict': {'phase': 'failed', 'last_failure': 7},
+            'non-finite probe stamp': {'phase': 'running', 'probe': {'result': 'ok', 'at': float('inf')}},
+            'NaN probe stamp': {'phase': 'running', 'probe': {'result': 'ok', 'at': float('nan')}},
+            'huge failure stamp': {'phase': 'failed', 'last_failure': {'at': 1e300, 'kind': 'startup', 'message': 'x'}},
+            'controller not a dict': {'phase': 'running', 'controller': 'pid 1'},
+        }
+        for name, fields in cases.items():
+            with self.subTest(case=name):
+                doc = {'schema': 1, 'controller': {'pid': 2_000_000_000, 'start_ticks': 1}, 'engram': None}
+                doc.update(fields)
+                (self.root / 'health.json').write_text(json.dumps(doc, allow_nan=True))
+                d = self.diag(unit={'ActiveState': 'active'})  # must not raise
+                lines = lc.engram_lines(d, detail=True)  # must render, never raise
+                self.assertTrue(all(isinstance(line, str) for line in lines))
+                # A damaged stamp or field is unknown evidence: no bogus date, no age, no failure shown for it.
+                if name in ('non-finite probe stamp', 'NaN probe stamp'):
+                    self.assertIsNone(d['probe']['at'])
+                    self.assertIsNone(d['probe']['age_seconds'])
+                if name == 'huge failure stamp':
+                    self.assertIsNone(d['current_failure'])
+                if name == 'last_failure not a dict':
+                    self.assertIsNone(d['current_failure'])
+                    self.assertIsNone(d['historical_failure'])
+                if name == 'probe not a dict':
+                    self.assertIsNone(d['probe']['at'])
+
     def test_untagged_marker_after_a_stop_stays_a_failure(self):
         self.record('stopped', controller_pid=2_000_000_000)
         (self.root / 'failure').write_text('')
