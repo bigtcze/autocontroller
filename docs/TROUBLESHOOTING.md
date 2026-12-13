@@ -92,9 +92,26 @@ State is in `state/controller.db`. The controller never rebuilds it from JSON on
 - **`memory operational counters not recorded: state migration in progress`** (log line): memory is running before activation. Counters are skipped until the controller activates. This is not a failure.
 - **`state migration in progress`** (refusal of `memory` learning commands): the grant is refused until `controller.db` exists and no transition is pending. Wait for `autocontroller status` to show the project state, then retry from a task. Memory does not create the failure marker for this refusal.
 
+## Engram diagnostics
+
+`autocontroller status`, `autocontroller doctor` and `autocontroller memory` print an `engram:` section. All three are read-only. They never run the functional probe and never start, repair or write to Engram; they make only a bounded socket connect and `GET /health`.
+
+| `engram:` state | Meaning | Next step |
+| --- | --- | --- |
+| `healthy` | The controller runs Engram; its process, socket and HTTP health answer and the last functional probe passed. | None. |
+| `starting`, `retrying` | Startup, or a bounded transient recovery, is in progress. | None. If `retrying` does not clear, run `autocontroller logs`. |
+| `stopped` | The controller stopped cleanly. This counts only while the controller unit is `inactive` (or the recording controller is still shutting down). Engram is controller-managed and is not expected to run on its own. `doctor` does not fail for this. | `autocontroller start` when you want memory back. |
+| `failed` | Startup or recovery failed, and the controller is not running. `doctor` fails. The `last failure` line shows when and why. | Read `autocontroller logs`, fix the named cause, then `autocontroller start`. Do not delete `state/memory`. |
+| `unhealthy` | The controller runs, but the Engram process, socket, HTTP health or functional probe is bad, or the probe is stale. `doctor` fails. | Read `autocontroller logs`. If it stays unhealthy, `autocontroller stop` then `autocontroller start`. A foreign process that owns the socket must be stopped by its owner. Do not delete the store. |
+| `unknown` | No readable health record, or the unit state could not be read. A clean-stop record from an earlier run while the unit is not `inactive` also reads as `unknown` (or as `failed` when the unit is `failed`). `doctor` fails closed when the controller is expected to run. | Run `autocontroller doctor` and `autocontroller logs`. |
+
+- `evidence: historical` means the controller is not running, so the probe and failure lines describe an earlier run.
+- `last failure` shows the current failure while the controller is `failed` or `retrying`. Otherwise it is shown as `historical`, and it does not make the current state a failure.
+- `doctor` expects Engram to run unless the controller unit is cleanly `inactive`. An unknown unit state counts as expected.
+
 ## Memory is blocked
 
-- The controller stops memory-dependent work when Engram is unhealthy. `autocontroller memory` runs the health check.
+- The controller stops memory-dependent work when Engram is unhealthy. `autocontroller memory` prints the Engram section and then runs the functional check.
 - A communication failure (no answer, a reset or timeout, or a 5xx HTTP status) gets a bounded verification before the controller gives up: three availability checks in total, 5 s apart, with a 10 s request timeout. Each check can itself take up to that timeout per Engram request, so total recovery can exceed 3 × 5 s. Stop is honoured between attempts. New work is paused while it runs and running tasks continue. When a check succeeds, the failure marker is cleared and no restart is needed.
 - An ownership or integrity failure (an observation outside the project scope, a session identity mismatch, an unacknowledged write, an invalid response, or a 4xx refusal from Engram) fails closed at once with no retry, and the marker stays untagged. Check the logs for the named cause. Do not delete the store.
 - If all three checks fail, the controller stops and exits as `MEMORY/CONTROLLER BLOCKED`, with checkpoints preserved. The log names the exception type and a sanitized cause (for example `TimeoutError: timed out`). Fix the Engram cause, then restart the controller (the unit's `Restart=on-failure` also applies). Do not delete the store.

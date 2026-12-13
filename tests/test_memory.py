@@ -214,7 +214,8 @@ class GatedStop(RecordingStop):
         self.delays.append(timeout); self.entered.set(); self.released.wait(5); return False
 
 def running_process(alive=True):
-    return Mock(**{'poll.return_value': None if alive else 1})
+    # An int pid so the health record serializes; the record stores the pid and start ticks, never the process.
+    return Mock(pid=os.getpid(),**{'poll.return_value': None if alive else 1})
 
 class RuntimeTests(unittest.TestCase):
     def setUp(self):
@@ -285,6 +286,11 @@ class RuntimeTests(unittest.TestCase):
         self.r.proc=None
     def test_transient_failure_is_verified_by_safe_probe_without_restart(self):
         """Both the health path (full=False) and the functional-probe path (full=True) recover, with no restart."""
+        # A first-try functional probe that succeeds records running with ok (no recovery involved).
+        with patch.object(self.r,'proc',running_process()),patch.object(self.r.api,'probe',return_value={'status':'ok'}):
+            self.assertTrue(self.r.verify(RecordingStop(),full=True))
+        doc=m.read_health(self.r.health)
+        self.assertEqual((doc['phase'],doc['probe']['result']),('running','ok'))
         for full,failing in ((False,'health'),(True,'probe')):
             with self.subTest(full=full):
                 stop=RecordingStop()
@@ -295,18 +301,29 @@ class RuntimeTests(unittest.TestCase):
                 self.assertEqual(stop.delays,[5]);start.assert_not_called()
                 if full: self.assertEqual(probe.call_count,2,'the functional probe fails once, then the retry probe succeeds')
                 else: self.assertEqual((health.call_count,probe.call_count),(1,1),'health fails, then the retry is the safe probe')
+                self.assertEqual((m.read_health(self.r.health)['phase'],m.read_health(self.r.health)['probe']['result']),('running','ok'))
     def test_persistent_failure_uses_three_attempts_then_fails_closed_and_sticks(self):
         attempts=[]
         class TimedOut:
             def __init__(self,*_a,**_k): pass
             def request(self,method,path,*_a,**_k): attempts.append(path); raise TimeoutError('timed out')
             def close(self): pass
-        stop=RecordingStop()
+        snapshots=[]
+        class SnapshotOnWait(RecordingStop):
+            # Captures the record during each retry wait: the phase written before attempt N is the retrying state.
+            def wait(self,timeout=None):
+                snapshots.append(m.read_health(self.snap_path)); return super().wait(timeout)
+        stop=SnapshotOnWait(); stop.snap_path=self.r.health
         with patch.object(self.r,'proc',running_process()),patch.object(m,'UnixHTTP',TimedOut),self.assertLogs('autocontroller.memory',level='WARNING') as logs:
             with self.assertRaisesRegex(m.MemoryError,'not verified: TimeoutError: timed out'):self.r.verify(stop)
+            self.assertEqual([s['retry'] for s in snapshots],[{'attempt':1,'attempts':3},{'attempt':2,'attempts':3}],
+                             'each retry wait follows a retrying record for its attempt')
+            self.assertEqual(snapshots[-1]['probe']['result'],'failed','the failed retry probe is recorded')
             self.assertEqual(len(attempts),3);self.assertEqual(stop.delays,[5,5])
             self.assertEqual(self.r.failed.read_text(),'','exhaustion records an untagged marker')
             self.assertIn('TimeoutError: timed out',' '.join(logs.output))
+            doc=m.read_health(self.r.health)
+            self.assertEqual((doc['phase'],doc['probe']['result'],doc['last_failure']['kind']),('failed','failed','transient'))
             # The exhausted budget is sticky: another gate caller fails at once and gets no second budget.
             with self.assertRaises(m.MemoryError):self.r.verify(stop)
         self.assertEqual(len(attempts),3);self.assertEqual(stop.delays,[5,5])
@@ -345,6 +362,8 @@ class RuntimeTests(unittest.TestCase):
             self.assertTrue(self.r.verify(stop))
         probe.assert_called_once_with();self.assertEqual(stop.delays,[5]);self.assertFalse(self.r.failed.exists())
         self.assertIn('adapter recorded a transient Engram communication failure',' '.join(logs.output))
+        doc=m.read_health(self.r.health)
+        self.assertEqual((doc['phase'],doc['probe']['result']),('running','ok'),'a recovered marker is verified by a passing probe')
     def test_untagged_marker_written_during_recovery_survives_a_successful_probe(self):
         """The adapter races the controller's recovery: its integrity marker lands during the successful retry. It must survive."""
         stop=RecordingStop()
@@ -368,12 +387,19 @@ class RuntimeTests(unittest.TestCase):
         with patch.object(self.r,'proc',running_process()),patch.object(self.r.api,'health',side_effect=m.MemoryError('Engram returned an unexpected observation scope')),patch.object(self.r.api,'probe') as probe:
             with self.assertRaisesRegex(m.MemoryError,'unexpected observation scope'):self.r.verify(stop)
         probe.assert_not_called();self.assertEqual(stop.delays,[])
+        doc=m.read_health(self.r.health)
+        self.assertEqual((doc['phase'],doc['last_failure']['kind']),('failed','startup'))  # first failure before any running phase; a non-full check writes no probe
         # A transient tag on disk must not mask the integrity failure that a retry then reports: the marker is truncated.
         self.r.failed.write_text(m.TRANSIENT)
         with patch.object(self.r,'proc',running_process()),patch.object(self.r.api,'probe',side_effect=m.MemoryError('Engram write/search probe failed')) as probe:
             with self.assertRaises(m.MemoryError):self.r.verify(RecordingStop())
         self.assertEqual(probe.call_count,1,'a non-transient retry result is not retried')
         self.assertEqual(self.r.failed.read_text(),'','the integrity failure overwrites the transient tag with an untagged marker')
+        # After a running phase, the same integrity class is recorded as non-transient.
+        self.r.record('running',probe='ok')
+        with patch.object(self.r,'proc',running_process()),patch.object(self.r.api,'health',side_effect=m.MemoryError('Engram returned an unexpected observation scope')):
+            with self.assertRaises(m.MemoryError):self.r.verify(RecordingStop())
+        self.assertEqual(m.read_health(self.r.health)['last_failure']['kind'],'non-transient')
     def test_dead_process_fails_at_once_without_waiting(self):
         stop=RecordingStop()
         with patch.object(self.r,'proc',running_process(alive=False)),patch.object(self.r.api,'probe') as probe:
@@ -386,6 +412,8 @@ class RuntimeTests(unittest.TestCase):
         with patch.object(self.r,'proc',running_process()),patch.object(self.r.api,'health',side_effect=m.Unavailable('Engram unhealthy')),patch.object(self.r.api,'probe') as probe:
             self.assertFalse(self.r.verify(stop))
         probe.assert_not_called();self.assertEqual(stop.delays,[5]);self.assertFalse(self.r.failed.exists())
+        doc=m.read_health(self.r.health)
+        self.assertEqual((doc['phase'],doc['retry']),('retrying',{'attempt':1,'attempts':3}),'the stop leaves the attempt-1 retry state, never failed')
     def test_admission_waits_while_another_verification_runs_then_proceeds(self):
         gated=GatedStop();results={}
         class LockSignal:
@@ -416,13 +444,20 @@ class RuntimeTests(unittest.TestCase):
             with self.assertRaises(m.MemoryError):self.r.startup()
             stage.assert_not_called();start.assert_not_called()
     def test_first_install_from_pinned_bundle(self):
-        with patch.object(self.r,'start_process',side_effect=lambda folder:self.create_db_on_start(folder)),patch.object(self.r.api,'health',return_value={'version':'3.7.2'}):
+        seen_at_start=[]
+        def start_and_snapshot(folder):
+            seen_at_start.append(m.read_health(self.r.health).get('phase'))  # the record while Engram is starting
+            return self.create_db_on_start(folder)
+        with patch.object(self.r,'start_process',side_effect=start_and_snapshot),patch.object(self.r.api,'health',return_value={'version':'3.7.2'}):
             self.r.startup()
+        self.assertTrue(seen_at_start and set(seen_at_start)=={'starting'},'every Engram start follows a starting record: %r'%seen_at_start)
         self.assertEqual(self.r.current().name[:4],'gen-')
         self.assertEqual((self.r.current()/'engram').read_bytes(),PINNED_BYTES)
         self.assertEqual(json.loads(self.r.active.read_text()),{'generation':self.r.current().name,'version':'v3.7.2'})
         self.assertEqual(cdb.read_memory_counters(self.tmp.name,{}).get('upgrade_success_total'),1)
         self.bundle.install.assert_not_called()
+        doc=m.read_health(self.r.health)
+        self.assertEqual((doc['phase'],doc['probe']['result']),('running','ok'),'a successful startup records running with ok')
     def test_same_version_with_matching_binary_does_not_restage(self):
         old=self.old(version='v3.7.2',binary=PINNED_BYTES)
         with patch.object(self.r,'stage') as stage,patch.object(self.r,'start_process',return_value={'version':'3.7.2'}) as start,patch.object(self.r.api,'health',return_value={'version':'3.7.2'}):
@@ -492,6 +527,35 @@ class RuntimeTests(unittest.TestCase):
         self.bundle.install.assert_called_once()
         start.assert_called_once_with(old)
         self.assertEqual(cdb.read_memory_counters(self.tmp.name,{}).get('upgrade_failure_total'),1)
+
+class HealthRecordTests(unittest.TestCase):
+    """The persistent health record: phases, kept historical failure, and never a raised write error."""
+    setUp=RuntimeTests.setUp  # same private socket, controller.db and pinned bundle fixtures; no RuntimeTests rerun
+    def test_phases_and_failure_history_are_recorded_without_secrets(self):
+        self.r.record('starting')
+        self.assertEqual(m.read_health(self.r.health)['phase'],'starting')
+        proc=Mock(pid=os.getpid(),**{'poll.return_value':None})
+        with patch.object(self.r,'proc',proc):
+            self.r.record('running',probe='ok')
+        doc=m.read_health(self.r.health)
+        self.assertEqual((doc['phase'],doc['probe']['result']),('running','ok'))
+        self.assertEqual(doc['controller']['pid'],os.getpid())
+        self.assertEqual(doc['engram']['pid'],os.getpid())
+        self.assertIsNone(doc['last_failure'])
+        self.r.phase='starting'
+        self.r.record('failed',failure=m.Unavailable('Engram GET /health unavailable (TimeoutError: timed out)'))
+        self.assertEqual(m.read_health(self.r.health)['last_failure']['kind'],'startup')
+        self.r.phase='running'; self.r.record('retrying',failure=m.Unavailable('Engram GET /health unavailable'))
+        self.assertEqual(m.read_health(self.r.health)['last_failure']['kind'],'transient')
+        # A later start keeps the historical failure while the phase changes.
+        self.r.phase='starting'; self.r.record('running',probe='ok')
+        doc=m.read_health(self.r.health)
+        self.assertEqual((doc['phase'],doc['last_failure']['kind']),('running','transient'))
+        self.assertNotIn('observation',self.r.health.read_text().lower())
+
+    def test_health_write_failure_is_logged_and_never_raised(self):
+        with patch.object(m,'atomic',side_effect=OSError('disk full')),self.assertLogs('autocontroller.memory',level='ERROR'):
+            self.r.record('running',probe='ok')  # must not raise
 
 class ControllerIntegrationTests(unittest.TestCase):
     def test_memory_gate_failure_and_no_iteration(self):

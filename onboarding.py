@@ -623,12 +623,31 @@ def status_action(project=None):
     systemctl status output below still shows what the unit is doing. Only the summary line changes.
     """
     if project is not None: return project_status_action(project)
-    try:
-        active=lifecycle.service_active()
-    except lifecycle.LifecycleError:
-        active=None
-    for line in lifecycle.status_lines(ROOT,active=active): print(line)
+    unit=unit_or_none()
+    active=None if unit is None else lifecycle.needs_stop(unit)
+    for line in lifecycle.status_lines(ROOT,active=active,unit=unit): print(line)
     run('systemctl','--user','status','autocontroller.service','--no-pager')
+
+
+def unit_or_none():
+    """The controller unit state, or None when it cannot be read (unknown; never inferred as stopped)."""
+    try:
+        return lifecycle.unit_state()
+    except lifecycle.LifecycleError:
+        return None
+
+
+def engram_section(unit):
+    """Full Engram diagnostics lines (doctor, memory) for the given unit state, and the parsed diagnostics dict."""
+    d=lifecycle.engram_diagnostics(ROOT,unit=unit)
+    return lifecycle.engram_lines(d,detail=True), d
+
+
+def memory_action():
+    """`memory`: the read-only Engram diagnostics first, then the existing explicit functional check (memory.py --health)."""
+    lines,_=engram_section(unit_or_none())
+    for line in lines: print(line)
+    run(sys.executable,str(ROOT/'memory.py'),'--health')
 
 
 def project_lines(d):
@@ -719,6 +738,12 @@ def doctor_action(project=None):
     if project is not None: return project_status_action(project,doctor=True)
     unit_dir,bin_dir=unit_and_bin_dirs()
     failures,warnings=lifecycle.diagnose(ROOT,unit_dir=unit_dir,bin_dir=bin_dir)
+    unit=unit_or_none()
+    engram_lines,engram=engram_section(unit)
+    for line in engram_lines: print(line)
+    if unit is None: print('engram expectation: unknown unit state; Engram is treated as expected to run')
+    elif not lifecycle.engram_expected(unit): print('engram expectation: controller unit is inactive; Engram is controller-managed and not expected to run independently')
+    failures+=lifecycle.engram_doctor_failures(engram,expected=lifecycle.engram_expected(unit))
     for line in warnings: print(f'warning: {line}')
     for line in failures: print(f'FAILED: {line}')
     run(sys.executable,str(ROOT/'managed_runtime.py'),'runtime','verify')
@@ -785,7 +810,7 @@ def main():
     if args.action=='stop':
         run('systemctl','--user','stop','autocontroller.service')
         run('systemctl','--user','stop','autocontroller-runtime.service'); return
-    if args.action=='memory': run(sys.executable,str(ROOT/'memory.py'),'--health');return
+    if args.action=='memory': memory_action();return
     if args.action=='doctor': doctor_action(args.url);return
     if args.action=='recover':
         if args.url is None: raise lifecycle.LifecycleError('recover needs a project: autocontroller recover <project>')

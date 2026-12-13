@@ -5576,6 +5576,7 @@ def main():
             check_storage_readiness(state_dir,config)
         except storage.StorageError as exc:
             LOG.critical("candidate storage check failed; no readiness published: %s",exc)
+            learning.Runtime(state_dir).record("failed",failure=exc)  # a failed exit is never a clean stop
             lockfile.close()
             return 2
         github_api.API.configure(None,stop=stop,admission=admission)  # GitHub budget in memory only
@@ -5591,7 +5592,7 @@ def main():
     runtime=learning.Runtime(state_dir)
     threads=[]
     running=[]
-    failed=False
+    failed=False; failure=None; clean=False  # clean: set only when the loop ends normally on stop
 
     def start_workers():
         """The only worker-start path: startup (active) and the loop (after a transition clears) both call it."""
@@ -5612,6 +5613,7 @@ def main():
                     check_storage_readiness(state_dir,config)
                 except storage.StorageError as exc:
                     LOG.critical("candidate storage check failed; no readiness published: %s",exc)
+                    runtime.record("failed",failure=exc)  # a failed exit is never a clean stop
                     lockfile.close()
                     return 2
                 github_api.API.configure(None,stop=stop,admission=admission)  # GitHub budget in memory only
@@ -5666,8 +5668,9 @@ def main():
                     previous_quota_status=quota_status
             if any(not t.is_alive() for t in threads):
                 raise ControllerError("A worker exited unexpectedly")
+        clean=True
     except Exception as exc:
-        failed=True
+        failed=True; failure=exc
         learning.record_failure(runtime.failed)  # untagged: the shutdown path is fail-closed
         LOG.critical("MEMORY/CONTROLLER BLOCKED; stopping all development, preserving checkpoints: %s",exc)
     finally:
@@ -5686,6 +5689,10 @@ def main():
             except Exception: LOG.exception("%s: close failed at shutdown",worker.name)
         try: runtime.close()
         except Exception: LOG.exception("memory runtime close failed at shutdown")
+        # After close, so the record names no Engram child. A failure the runtime already recorded keeps its class.
+        if failed: runtime.record("failed",failure=None if runtime.phase=="failed" else failure)
+        elif clean: runtime.record("stopped")
+        # Neither: an exit that never reached the loop was recorded as failed above (the candidate return 2 paths).
         if quota is not None: quota.close()
         if github_store is not None: github_store.close()
         lockfile.close()
