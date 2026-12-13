@@ -220,16 +220,17 @@ class ProcessingTests(RecoveryBase):
         child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(2)'], start_new_session=True)
         self.addCleanup(lambda: (child.kill(), child.wait()))
         cdb.release_marker(self.state, NAME)
-        self.submit()
+        submit = self.submit
 
         class Proc:
-            """The wrapper stand-in: its marker is created on the first poll, after the request was submitted."""
+            """The wrapper stand-in: the request is submitted on the first poll, then its marker is created."""
             pid = child.pid
             seeded = False
 
             def poll(self_inner):
                 if not self_inner.seeded:
                     self_inner.seeded = True
+                    submit()
                     cdb.seed_marker(self.state, NAME, {'title': 'alpha issue #7 late', 'status': 'running',
                                                        'session_id': 'ses-late', 'pid': child.pid,
                                                        'boot_id': boot_id(), 'started': self.started + 1})
@@ -311,6 +312,65 @@ class ProcessingTests(RecoveryBase):
         self.assertFalse(cdb.read_checkpoint(self.worker).get('retry_same_task'),
                          'the settled path does not set retry_same_task')
 
+    def test_unstarted_marker_with_preallocated_session_is_cleared_and_resumed(self):
+        dead = subprocess.Popen([sys.executable, '-c', 'pass'])
+        dead.wait()
+        self.seed_live_marker(dead.pid, status='starting', session_id='ses-prealloc')
+        self.submit()
+
+        def clear(argv, **kwargs):
+            calls.append(argv[-1])
+            if argv[-1] == '--clear-unstarted':
+                cdb.release_marker(self.state, NAME)
+            return subprocess.CompletedProcess(argv, 0, '', '')
+
+        calls = []
+        with patch.object(m.subprocess, 'run', side_effect=clear), \
+             patch.object(self.worker, 'observe_pending', return_value={'state': 'unstarted', 'evidence': [], 'text': ''}), \
+             patch.object(self.worker, 'quota_blocked', return_value=False):
+            self.worker.process_recovery_request()
+        self.assertEqual(calls, ['--clear-unstarted'], 'no interrupt or retire for a root that never started')
+        self.assertEqual(self.result()['status'], 'completed')
+        self.assertFalse(self.worker.has_marker())
+        self.assertTrue(cdb.read_checkpoint(self.worker)['retry_same_task'])
+
+    def test_unreadable_gates_never_turn_a_done_recovery_into_failed(self):
+        dead = subprocess.Popen([sys.executable, '-c', 'pass'])
+        dead.wait()
+        self.seed_live_marker(dead.pid)
+        self.submit()
+        with patch.object(self.worker, 'honest_outcome_message', wraps=self.worker.honest_outcome_message), \
+             patch.object(m.subprocess, 'run', side_effect=lambda argv, **kw: (
+                 cdb.release_marker(self.state, NAME) if argv[-1] == '--retire-timed-out-root' else None,
+                 subprocess.CompletedProcess(argv, 0, '', ''))[1]), \
+             patch.object(self.worker, 'observe_pending', return_value={'state': 'stopped', 'evidence': [], 'text': ''}), \
+             patch.object(self.worker, 'quota_blocked', side_effect=ValueError('invalid quota state')):
+            self.worker.process_recovery_request()
+        self.assertEqual(self.result()['status'], 'completed')
+        self.assertIn('shared gates could not be read', self.result()['message'])
+        self.assertTrue(cdb.read_checkpoint(self.worker)['retry_same_task'])
+
+    def test_checkpoint_update_failure_after_retire_is_reported_honestly(self):
+        dead = subprocess.Popen([sys.executable, '-c', 'pass'])
+        dead.wait()
+        self.seed_live_marker(dead.pid)
+        self.submit()
+        with patch.object(self.worker, 'load_checkpoint', side_effect=[cdb.read_checkpoint(self.worker),
+                                                                      m.storage.StorageError('disk I/O error')]):
+            self.run_request()
+        self.assertEqual(self.result()['status'], 'failed')
+        self.assertIn('checkpoint update failed', self.result()['message'])
+        self.assertNotIn('checkpoint and marker kept', self.result()['message'])
+
+    def test_stopping_controller_leaves_the_request_pending(self):
+        self.submit()
+        self.worker.stop.set()
+        with patch.object(m.subprocess, 'run') as run_call:
+            self.worker.process_recovery_request()
+        run_call.assert_not_called()
+        self.assertTrue(self.request_path().exists())
+        self.assertIsNone(self.result())
+
     def test_isolation_other_project_marker_retries_and_request_untouched(self):
         cdb.seed_checkpoint(self.worker, {'kind': 'issue', 'number': 7, 'started': self.started, 'phase': 'code',
                                           'url': ''})
@@ -337,27 +397,76 @@ class WrapperInterruptionTests(RecoveryBase):
         child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'], start_new_session=True)
         self.addCleanup(lambda: (child.kill(), child.wait()))
 
+        submit = self.submit
+
         class Proc:
             pid = child.pid
+            submitted = False
 
             def poll(self_inner):
+                if not self_inner.submitted:
+                    self_inner.submitted = True
+                    submit()  # the request arrives while the wrapper runs (no marker: binds to "no execution")
                 return child.poll()
 
             def wait(self_inner, timeout=None):
                 return child.wait(timeout=timeout)
 
-        self.submit()  # the request exists while the wrapper runs
         with patch.object(m.subprocess, 'Popen', return_value=Proc()), \
              patch.object(self.worker, 'memory_gate'), patch.object(self.worker, 'env', return_value={}), \
              patch.object(self.worker, 'quota_blocked', return_value=False), \
              patch.object(self.worker, 'drain_group'), patch.object(self.worker, 'retry') as retry, \
-             patch.object(self.worker, 'request_fresh_root') as fresh, \
-             patch.object(self.worker, 'recovery_request_pending', return_value=True):
+             patch.object(self.worker, 'request_fresh_root') as fresh:
             with self.assertRaises(m.RecoveryInterrupted):
                 self.worker.run_wrapper('PROMPT', 'issue', 7)
         retry.assert_not_called()
         fresh.assert_not_called()
         self.assertIsNotNone(child.wait(timeout=60), 'the wrapper group was terminated')
+
+    def test_pending_request_starts_no_new_run(self):
+        self.submit()
+        with patch.object(m.subprocess, 'Popen') as popen, patch.object(self.worker, 'memory_gate'), \
+             patch.object(self.worker, 'quota_blocked', return_value=False), \
+             patch.object(self.worker, 'retry') as retry:
+            with self.assertRaises(m.RecoveryInterrupted):
+                self.worker.run_wrapper('PROMPT', 'issue', 7)
+        popen.assert_not_called()
+        retry.assert_not_called()
+
+    def test_transient_check_failure_is_retried_during_the_run(self):
+        child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'], start_new_session=True)
+        self.addCleanup(lambda: (child.kill(), child.wait()))
+        submit = self.submit
+
+        class Proc:
+            pid = child.pid
+            submitted = False
+
+            def poll(self_inner):
+                if not self_inner.submitted:
+                    self_inner.submitted = True
+                    submit()
+                return child.poll()
+
+            def wait(self_inner, timeout=None):
+                return child.wait(timeout=timeout)
+
+        real = self.worker.recovery_binding_matches
+        outcomes = iter([m.storage.StorageError('database is locked')])
+
+        def flaky(request):
+            for exc in outcomes:
+                raise exc
+            return real(request)
+
+        with patch.object(m.subprocess, 'Popen', return_value=Proc()), \
+             patch.object(self.worker, 'memory_gate'), patch.object(self.worker, 'env', return_value={}), \
+             patch.object(self.worker, 'quota_blocked', return_value=False), \
+             patch.object(self.worker, 'drain_group'), \
+             patch.object(self.worker, 'recovery_binding_matches', side_effect=flaky):
+            with self.assertRaises(m.RecoveryInterrupted):
+                self.worker.run_wrapper('PROMPT', 'issue', 7, timeout_seconds=60)
+        self.assertIsNotNone(child.wait(timeout=60), 'a failed check was retried, so the group was still stopped')
 
     def test_unremovable_entry_is_reported_once_and_never_spins(self):
         # A directory at recovery.request cannot be unlinked: one rejected result, then it is ignored until it changes.

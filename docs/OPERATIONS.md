@@ -142,8 +142,8 @@ Use `autocontroller status` and `autocontroller doctor` as described in [USAGE.m
 
 On a verified run the controller:
 
-1. Stops the project's guard process group if it is still alive (SIGTERM, then SIGKILL).
-2. Runs the wrapper's `--interrupt-owned` and requires success, then retires the old root with `--retire-timed-out-root`.
+1. Stops the project's guard process group if it is still alive (SIGTERM, then SIGKILL). It signals the group only after checking that the process leads its own group and runs with this project's name and checkout directory; otherwise it fails closed.
+2. Runs the wrapper's `--interrupt-owned` and requires success, then retires the old root with `--retire-timed-out-root`. A root that never started a turn is cleared with the wrapper's `--clear-unstarted` instead.
 3. Keeps the checkpoint, checkout, PR and review and CI evidence, and resumes the same task with a fresh root. It clears only that task's retry entry and the local worker backoff.
 
 Limits:
