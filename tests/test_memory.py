@@ -493,6 +493,35 @@ class RuntimeTests(unittest.TestCase):
         start.assert_called_once_with(old)
         self.assertEqual(cdb.read_memory_counters(self.tmp.name,{}).get('upgrade_failure_total'),1)
 
+class HealthRecordTests(unittest.TestCase):
+    """The persistent health record: phases, kept historical failure, and never a raised write error."""
+    setUp=RuntimeTests.setUp  # same private socket, controller.db and pinned bundle fixtures; no RuntimeTests rerun
+    def test_phases_and_failure_history_are_recorded_without_secrets(self):
+        self.r.record('starting')
+        self.assertEqual(m.read_health(self.r.health)['phase'],'starting')
+        proc=Mock(pid=os.getpid(),**{'poll.return_value':None})
+        with patch.object(self.r,'proc',proc):
+            self.r.record('running',probe='ok')
+        doc=m.read_health(self.r.health)
+        self.assertEqual((doc['phase'],doc['probe']['result']),('running','ok'))
+        self.assertEqual(doc['controller']['pid'],os.getpid())
+        self.assertEqual(doc['engram']['pid'],os.getpid())
+        self.assertIsNone(doc['last_failure'])
+        self.r.phase='starting'
+        self.r.record('failed',failure=m.Unavailable('Engram GET /health unavailable (TimeoutError: timed out)'))
+        self.assertEqual(m.read_health(self.r.health)['last_failure']['kind'],'startup')
+        self.r.phase='running'; self.r.record('retrying',failure=m.Unavailable('Engram GET /health unavailable'))
+        self.assertEqual(m.read_health(self.r.health)['last_failure']['kind'],'transient')
+        # A later start keeps the historical failure while the phase changes.
+        self.r.phase='starting'; self.r.record('running',probe='ok')
+        doc=m.read_health(self.r.health)
+        self.assertEqual((doc['phase'],doc['last_failure']['kind']),('running','transient'))
+        self.assertNotIn('observation',self.r.health.read_text().lower())
+
+    def test_health_write_failure_is_logged_and_never_raised(self):
+        with patch.object(m,'atomic',side_effect=OSError('disk full')),self.assertLogs('autocontroller.memory',level='ERROR'):
+            self.r.record('running',probe='ok')  # must not raise
+
 class ControllerIntegrationTests(unittest.TestCase):
     def test_memory_gate_failure_and_no_iteration(self):
         spec=importlib.util.spec_from_file_location('memory_controller',str(Path(__file__).resolve().parents[1]/'autonomy-controller.py')); mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(mod)

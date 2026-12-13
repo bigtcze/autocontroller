@@ -8,10 +8,17 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
+import socket
+import socketserver
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
+import unittest.mock
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -19,6 +26,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'tests'))
 import lifecycle as lc  # noqa: E402
+import memory  # noqa: E402
 import onboarding  # noqa: E402
 import release_artifacts as ra  # noqa: E402
 from test_lifecycle_update import World  # noqa: E402
@@ -92,7 +100,7 @@ class IntegrityTest(unittest.TestCase):
         self.addCleanup(self.world.cleanup)
         self.target = self.world.install
         self.links = Path(tempfile.mkdtemp(prefix='doctor-links-'))
-        self.addCleanup(lambda: __import__('shutil').rmtree(self.links, ignore_errors=True))
+        self.addCleanup(shutil.rmtree, self.links, ignore_errors=True)
         self.unit_dir = self.links / 'units'
         self.bin_dir = self.links / 'bin'
         self.unit_dir.mkdir()
@@ -587,6 +595,182 @@ class ProjectDiagnosticsTest(unittest.TestCase):
         before = hashlib.sha256(db.read_bytes()).hexdigest()
         self.diagnostics()
         self.assertEqual(hashlib.sha256(db.read_bytes()).hexdigest(), before)
+
+
+class EngramDiagnosticsTest(unittest.TestCase):
+    """engram_diagnostics: each operator state from evidence only; read-only; historical evidence after exit."""
+    NOW = 1_000_000.0
+
+    def setUp(self):
+        self.world = World()
+        self.addCleanup(self.world.cleanup)
+        self.target = self.world.install
+        self.root = self.target / 'state' / 'memory'
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.sock_dir = Path(tempfile.mkdtemp(prefix='engram-diag-'))  # private, never /run/user
+        self.addCleanup(shutil.rmtree, self.sock_dir, ignore_errors=True)
+        self.sock_dir.chmod(0o700)
+        self.sock = self.sock_dir / 'engram.sock'
+        sock_patch = unittest.mock.patch.object(memory, 'socket_path', return_value=self.sock)
+        sock_patch.start(); self.addCleanup(sock_patch.stop)
+        self.pinned_tag = 'v3.7.2'
+
+    def record(self, phase, *, controller_pid=None, probe='ok', last_failure=None, engram_pid=None):
+        pid = controller_pid or os.getpid()
+        doc = {'schema': 1, 'phase': phase,
+               'controller': {'pid': pid, 'start_ticks': lc.process_start_ticks(pid)},
+               'engram': None if engram_pid is None else {'pid': engram_pid, 'start_ticks': lc.process_start_ticks(engram_pid)},
+               'active_version': 'v3.7.2', 'retry': None,
+               'probe': {'result': probe, 'at': self.NOW - 5} if probe else None,
+               'last_failure': last_failure}
+        (self.root / 'health.json').write_text(json.dumps(doc))
+
+    def diag(self, unit=None):
+        return lc.engram_diagnostics(self.target, unit=unit, now=self.NOW)
+
+    def snapshot(self):
+        return sorted((str(p), p.stat().st_mtime_ns, p.stat().st_size) for p in (self.target / 'state').rglob('*'))
+
+    def start_standin(self, generation='gen-0123456789abcdef'):
+        """A real stand-in child launched as `<generation>/engram serve`, with a private socket and data dir.
+
+        Its cmdline names the generation binary (a direct-shebang script), which is the ownership evidence the
+        diagnostics read. Cleanup terminates it; the socket wait has a fixed deadline and no busy loop.
+        """
+        folder = self.root / generation
+        (folder / 'data').mkdir(parents=True, exist_ok=True)
+        binary = folder / 'engram'
+        shutil.copyfile(Path(__file__).resolve().parent / 'e2e_engram_standin.py', binary)
+        binary.chmod(0o700)
+        env = {k: v for k, v in os.environ.items() if not k.startswith('ENGRAM_')}
+        env.update(ENGRAM_DATA_DIR=str(folder / 'data'), ENGRAM_SOCKET=str(self.sock))
+        child = subprocess.Popen([str(binary), 'serve'], env=env, cwd=self.root, stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(self.stop_child, child)
+        deadline = time.monotonic() + 10
+        while not self.accepts(self.sock) and child.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(self.accepts(self.sock), 'the stand-in did not accept connections within the deadline')
+        return child, folder
+
+    @staticmethod
+    def accepts(path):
+        """True when a bounded connect succeeds: a socket file alone is not proof that something listens."""
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(0.5)
+            try:
+                s.connect(str(path))
+            except OSError:
+                return False
+            return True
+
+    @staticmethod
+    def stop_child(child):
+        if child.poll() is None:
+            child.terminate()
+            try:
+                child.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                child.kill(); child.wait(timeout=10)
+
+    def test_intentional_stop_is_not_a_failure_and_a_leftover_transient_marker_is_only_a_note(self):
+        self.record('stopped', controller_pid=2_000_000_000)  # a pid that does not exist: the controller is gone
+        (self.root / 'failure').write_text(memory.TRANSIENT)  # left by a stop during recovery
+        d = self.diag(unit={'ActiveState': 'inactive'})
+        self.assertEqual(d['state'], 'stopped')
+        self.assertEqual(d['problems'], [])
+        self.assertTrue(d['notes'])
+        self.assertEqual(lc.engram_doctor_failures(d, expected=lc.engram_expected({'ActiveState': 'inactive'})), [])
+
+    def test_live_standin_child_is_healthy_and_diagnostics_are_read_only(self):
+        child, folder = self.start_standin()
+        active = {'generation': folder.name, 'version': self.pinned_tag}
+        (self.root / 'active.json').write_text(json.dumps(active))
+        self.record('running', engram_pid=child.pid)
+        before = self.snapshot()
+        with unittest.mock.patch('subprocess.Popen') as popen, unittest.mock.patch('subprocess.run') as run:
+            d = self.diag(unit={'ActiveState': 'active'})
+        popen.assert_not_called()
+        run.assert_not_called()
+        self.assertEqual(self.snapshot(), before, 'diagnostics never write, create or unlink state, data dir included')
+        self.assertEqual(d['state'], 'healthy', d['problems'])
+        self.assertEqual(d['engram']['process'], 'running')
+        self.assertEqual(d['engram']['socket'], 'listening')
+        self.assertEqual(d['engram']['http'], 'ok')
+        self.assertEqual(d['problems'], [])
+        self.assertEqual(lc.engram_doctor_failures(d, expected=True), [])
+
+    def test_bad_http_health_on_a_listening_socket_is_unhealthy(self):
+        class UnixServer(socketserver.ThreadingUnixStreamServer):
+            daemon_threads = True
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = b'{"status": "error"}'
+                self.send_response(500)
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_):
+                pass
+
+        server = UnixServer(str(self.sock), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 10)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.record('running')
+        d = self.diag(unit={'ActiveState': 'active'})
+        self.assertEqual(d['engram']['socket'], 'listening')
+        self.assertEqual(d['state'], 'unhealthy')
+        self.assertTrue(any(p.startswith('Engram HTTP health:') for p in d['problems']), d['problems'])
+        self.assertTrue(lc.engram_doctor_failures(d, expected=True))
+
+    def test_untagged_marker_after_a_stop_stays_a_failure(self):
+        self.record('stopped', controller_pid=2_000_000_000)
+        (self.root / 'failure').write_text('')
+        d = self.diag(unit={'ActiveState': 'inactive'})
+        self.assertNotEqual(d['state'], 'stopped')
+        self.assertTrue(lc.engram_doctor_failures(d, expected=False))
+
+    def test_failed_startup_is_a_failure_and_historical_when_controller_gone(self):
+        self.record('failed', controller_pid=2_000_000_000,
+                    last_failure={'at': self.NOW - 60, 'kind': 'startup', 'message': 'MemoryError: Engram startup/functional probe failed'})
+        d = self.diag(unit={'ActiveState': 'failed'})
+        self.assertEqual(d['state'], 'failed')
+        self.assertEqual(d['evidence'], 'historical')
+        self.assertEqual(d['current_failure']['kind'], 'startup')
+        self.assertTrue(lc.engram_doctor_failures(d, expected=True))
+        self.assertTrue(lc.engram_doctor_failures(d, expected=False), 'a recorded failure is never an intentional stop')
+
+    def test_healthy_controller_with_bad_socket_is_unhealthy_and_doctor_fails_when_expected(self):
+        self.record('running')
+        d = self.diag(unit={'ActiveState': 'active'})
+        self.assertEqual(d['state'], 'unhealthy')
+        self.assertTrue(any('socket' in p for p in d['problems']))
+        self.assertTrue(lc.engram_doctor_failures(d, expected=True))
+
+    def test_stale_probe_while_controller_runs_is_flagged(self):
+        self.record('running', probe='ok')
+        with unittest.mock.patch.object(lc, 'process_start_ticks', return_value=lc.process_start_ticks(os.getpid())):
+            d = lc.engram_diagnostics(self.target, unit={'ActiveState': 'active'}, now=self.NOW + 10 * lc.ENGRAM_PROBE_PERIOD_SECONDS)
+        self.assertTrue(d['probe']['stale'])
+        self.assertIn('functional probe is stale', d['problems'])
+
+    def test_unknown_without_a_health_record_and_unknown_unit_fails_closed(self):
+        d = self.diag(unit=None)
+        self.assertEqual(d['state'], 'unknown')
+        self.assertEqual(d['evidence'], 'unknown')
+        self.assertTrue(lc.engram_expected(None))
+        self.assertTrue(lc.engram_doctor_failures(d, expected=True))
+
+    def test_failed_probe_while_running_is_reported_with_its_result(self):
+        self.record('running', probe='failed')
+        d = self.diag(unit={'ActiveState': 'active'})
+        self.assertIn('last functional probe: failed', d['problems'])
+        self.assertEqual(d['state'], 'unhealthy')
 
 
 if __name__ == '__main__':

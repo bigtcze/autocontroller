@@ -5591,7 +5591,7 @@ def main():
     runtime=learning.Runtime(state_dir)
     threads=[]
     running=[]
-    failed=False
+    failed=False; failure=None
 
     def start_workers():
         """The only worker-start path: startup (active) and the loop (after a transition clears) both call it."""
@@ -5667,7 +5667,7 @@ def main():
             if any(not t.is_alive() for t in threads):
                 raise ControllerError("A worker exited unexpectedly")
     except Exception as exc:
-        failed=True
+        failed=True; failure=exc
         learning.record_failure(runtime.failed)  # untagged: the shutdown path is fail-closed
         LOG.critical("MEMORY/CONTROLLER BLOCKED; stopping all development, preserving checkpoints: %s",exc)
     finally:
@@ -5686,6 +5686,9 @@ def main():
             except Exception: LOG.exception("%s: close failed at shutdown",worker.name)
         try: runtime.close()
         except Exception: LOG.exception("memory runtime close failed at shutdown")
+        # After close, so the record names no Engram child. A failure the runtime already recorded keeps its class.
+        if failed: runtime.record("failed",failure=None if runtime.phase=="failed" else failure)
+        else: runtime.record("stopped")
         if quota is not None: quota.close()
         if github_store is not None: github_store.close()
         lockfile.close()

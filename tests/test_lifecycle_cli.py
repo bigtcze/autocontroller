@@ -231,6 +231,7 @@ class LifecycleCliTest(unittest.TestCase):
         self.assertEqual(before, after)
         self.assertIn('version: v1.0.0', proc.stdout)
         self.assertIn('drain files: none', proc.stdout)
+        self.assertIn('engram: unknown', proc.stdout)  # no health record yet: unknown, never inferred as healthy
         self.assertEqual(self.world.gh_calls(), [])
 
     def test_status_with_unreadable_unit_state_prints_unknown_and_does_not_raise(self):

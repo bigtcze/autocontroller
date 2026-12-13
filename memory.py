@@ -108,20 +108,39 @@ def atomic(path, obj):
 def read(path):
     return json.loads(path.read_text())
 
+# Sanitized, persistent Engram health record (state/memory/health.json). Read by lifecycle.engram_diagnostics.
+HEALTH_FILE='health.json'
+HEALTH_SCHEMA=1
+
+def read_health(path):
+    """The health record, or {} when absent or unreadable: diagnostics never fail on it."""
+    try: doc=read(path)
+    except (OSError,ValueError): return {}
+    return doc if isinstance(doc,dict) else {}
+
+def process_identity(pid):
+    """{pid, start_ticks}: a live process is identified by pid AND start ticks, never by pid alone."""
+    import lifecycle
+    return {'pid':pid,'start_ticks':lifecycle.process_start_ticks(pid)}
+
+def active_version(active):
+    try: return read(active)['version']
+    except (OSError,ValueError,KeyError,TypeError): return None
+
 def scope(repo):
     return 'autocontroller-repo-' + hashlib.sha256(repo.lower().encode()).hexdigest()[:32]
 
 class UnixHTTP(http.client.HTTPConnection):
-    def __init__(self, path):
-        super().__init__('localhost',timeout=REQUEST_TIMEOUT_SECONDS); self.path=str(path)
+    def __init__(self, path, timeout=REQUEST_TIMEOUT_SECONDS):
+        super().__init__('localhost',timeout=timeout); self.path=str(path)
     def connect(self):
         self.sock=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
         self.sock.settimeout(self.timeout); self.sock.connect(self.path)
 
 class Backend:
-    def __init__(self, sock): self.sock=sock
+    def __init__(self, sock, timeout=REQUEST_TIMEOUT_SECONDS): self.sock=sock; self.timeout=timeout
     def request(self, method, path, body=None, **query):
-        conn=UnixHTTP(self.sock)
+        conn=UnixHTTP(self.sock,self.timeout)
         try:
             try:
                 conn.request(method,path+('?' + urllib.parse.urlencode(query) if query else ''),
@@ -219,6 +238,7 @@ class Runtime:
         self.root=Path(state)/'memory'; self.root.mkdir(mode=0o700,parents=True,exist_ok=True)
         self.sock=socket_path(); self.api=Backend(self.sock); self.proc=None
         self.active=self.root/'active.json'; self.boot=self.root/'checked-boot'; self.failed=self.root/'failure'
+        self.health=self.root/HEALTH_FILE; self.phase=None
         self.lock=threading.Lock(); self.exhausted=False
     def start_process(self, folder):
         if self.proc is not None: raise MemoryError('Engram already started')
@@ -285,6 +305,7 @@ class Runtime:
             raise
     def startup(self):
         self.exhausted=False  # a fresh start gets a fresh recovery budget
+        self.record('starting')
         old=self.current()
         # Refuse a surviving orphan before reading/copying its store.
         if self.sock.exists():
@@ -358,18 +379,39 @@ class Runtime:
             if p!=old and re.fullmatch(r'gen-[a-f0-9]{16}',p.name): shutil.rmtree(p,ignore_errors=True)
         self.failed.unlink(missing_ok=True)
         LOG.info('Engram ready, version=%s',self.api.health().get('version'))
+        self.record('running',probe='ok')
     def count(self, increments):
         """Operational counters for the startup path. Never raises: a counter failure must not fail Engram startup."""
         try: update_metrics(self.root,increments)
         except Exception: LOG.exception('Cannot update memory operational counters')
+    def record(self, phase, *, probe=None, failure=None, retry=None):
+        """Persist the sanitized health record. Diagnostics only: a write failure is logged and never raised.
+
+        `probe` is 'ok' or 'failed' for a functional probe (None keeps the previous one). `failure` is the exception
+        of a failed attempt (None keeps the previous last_failure, so a new start keeps the historical failure).
+        Only pids, start ticks, phase, version and a bounded message are stored: never secrets, observations or queries.
+        """
+        try:
+            now=time.time(); previous=read_health(self.health)
+            kind=None
+            if failure is not None:
+                # A failure before the first successful start is a startup failure, whatever its class.
+                kind='startup' if self.phase in (None,'starting') else ('transient' if isinstance(failure,Unavailable) else 'non-transient')
+            self.phase=phase
+            proc=self.proc
+            doc={'schema':HEALTH_SCHEMA,'updated_at':now,'phase':phase,
+                 'controller':process_identity(os.getpid()),
+                 'engram':process_identity(proc.pid) if proc is not None and proc.poll() is None else None,
+                 'active_version':active_version(self.active),'retry':retry,
+                 'probe':{'result':probe,'at':now} if probe is not None else previous.get('probe'),
+                 'last_failure':{'at':now,'kind':kind,'message':describe(failure)} if failure is not None else previous.get('last_failure')}
+            atomic(self.health,doc)
+        except Exception as exc: LOG.error('Cannot record Engram health state: %s',describe(exc))
     def metric(self, healthy):
         # Textfile collector can be configured to scrape this file; no host
         # monitoring config is modified by the installer.
         path=self.root/'memory.prom'; tmp=path.with_suffix('.tmp')
-        version='unknown'
-        if self.active.exists():
-            try: version=read(self.active)['version']
-            except (ValueError,OSError,KeyError): pass
+        version=active_version(self.active) or 'unknown'
         tmp.write_text(f'# TYPE autocontroller_memory_healthy gauge\nautocontroller_memory_healthy {int(healthy)}\n# TYPE autocontroller_memory_version_info gauge\nautocontroller_memory_version_info{{version="{version}"}} 1\n')
         os.replace(tmp,path)
     def running(self):
@@ -399,10 +441,14 @@ class Runtime:
             if self.exhausted: raise MemoryError('Engram availability not verified: recovery already exhausted')
             if stop.is_set(): return False
             try:
-                self.check(full=full); return True
+                self.check(full=full)
+                if full: self.record('running',probe='ok')
+                return True
             except MemoryError as exc: cause=exc
-            if not isinstance(cause,Unavailable) or not self.running(): raise cause
+            probe='failed' if full else None
+            if not isinstance(cause,Unavailable) or not self.running(): raise self.fail(cause,probe=probe)
             LOG.warning('Engram check failed (attempt 1/%d); new work paused until availability is verified: %s',RECOVERY_ATTEMPTS,describe(cause.__cause__ or cause))
+            self.record('retrying',failure=cause,probe=probe,retry={'attempt':1,'attempts':RECOVERY_ATTEMPTS})
             for attempt in range(2,RECOVERY_ATTEMPTS+1):
                 if stop.wait(RECOVERY_DELAY_SECONDS): return False
                 if not self.running(): cause=MemoryError('Engram process exited'); break
@@ -410,21 +456,27 @@ class Runtime:
                 except Unavailable as exc:
                     cause=exc
                     LOG.warning('Engram check failed (attempt %d/%d): %s',attempt,RECOVERY_ATTEMPTS,describe(exc.__cause__ or exc))
+                    self.record('retrying',failure=exc,probe='failed',retry={'attempt':attempt,'attempts':RECOVERY_ATTEMPTS})
                     continue
                 except MemoryError as exc:
                     cause=exc; LOG.error('Engram answered with a non-transient failure (attempt %d/%d); not retried: %s',attempt,RECOVERY_ATTEMPTS,describe(exc))
                     break
                 if self.clear_transient_marker():
                     LOG.info('Engram availability verified (attempt %d/%d); new work resumes',attempt,RECOVERY_ATTEMPTS)
+                    self.record('running',probe='ok')
                     return True
                 # The adapter wrote an integrity (untagged) marker during this recovery: never clear it.
                 self.exhausted=True
                 LOG.error('Engram availability verified, but the adapter recorded a non-transient failure; the controller fails closed: %s',describe(cause))
-                raise MemoryError('Engram adapter recorded a non-transient failure during recovery')
+                raise self.fail(MemoryError('Engram adapter recorded a non-transient failure during recovery'),probe='failed')
             self.exhausted=True
             record_failure(self.failed)  # untagged: a later check in this process or the adapter must not recover it
             LOG.error('Engram availability not verified; checkpoints are preserved and the controller fails closed: %s',describe(cause.__cause__ or cause))
-            raise MemoryError(f'Engram availability not verified: {describe(cause.__cause__ or cause)}') from cause
+            raise self.fail(MemoryError(f'Engram availability not verified: {describe(cause.__cause__ or cause)}'),cause=cause,probe='failed') from cause
+    def fail(self, exc, *, probe=None, cause=None):
+        """Record a fail-closed verification failure and return the exception to raise (the caller raises it)."""
+        self.record('failed',failure=cause or exc,probe=probe)
+        return exc
     def clear_transient_marker(self):
         """Remove the failure marker only if it is missing or tagged TRANSIENT. True when it is clear.
 

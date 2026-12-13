@@ -237,6 +237,7 @@ class MainReadinessTest(unittest.TestCase):
         startup_error = None
         worker_initialized = True
         observed: list = []
+        recorded: list = []
         marker_at_startup = 'unset'
         checks_before_stop = 1
         stop_event = None
@@ -246,8 +247,14 @@ class MainReadinessTest(unittest.TestCase):
             self.failed = Path(state) / 'memory' / 'failure'
             self.failed.parent.mkdir(parents=True, exist_ok=True)
 
+        phase = None
+
         def metric(self, healthy):
             pass
+
+        def record(self, phase, *, failure=None, **_):
+            self.phase = phase
+            MainReadinessTest.Harness.recorded.append((phase, failure))
 
         def startup(self):
             # A marker from a previous process must already be gone before Engram startup begins.
@@ -301,6 +308,7 @@ class MainReadinessTest(unittest.TestCase):
         MainReadinessTest.Harness.startup_error = None
         MainReadinessTest.Harness.worker_initialized = True
         MainReadinessTest.Harness.observed = []
+        MainReadinessTest.Harness.recorded = []
         MainReadinessTest.Harness.checks_before_stop = 1
         MainReadinessTest.Harness.stop_event = None
         self.marker = MainReadinessTest.state / ctl.CONTROLLER_READY
@@ -359,6 +367,9 @@ class MainReadinessTest(unittest.TestCase):
         self.assertFalse(MainReadinessTest.Harness.marker_at_startup, 'stale marker removed before Engram startup')
         self.assertFalse(self.marker.exists())
         self.assertEqual(MainReadinessTest.Harness.observed, [], 'the worker loop must not start')
+        # The controller's failure path records the failed phase with the startup cause, even before controller.db activation.
+        self.assertEqual(MainReadinessTest.Harness.recorded[-1][0], 'failed')
+        self.assertIsInstance(MainReadinessTest.Harness.recorded[-1][1], RuntimeError)
 
 
 class ProbeRequirementTest(unittest.TestCase):

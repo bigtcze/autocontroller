@@ -46,8 +46,24 @@ Evidence is provided by the agent. Deterministic policy checks structure, limits
 
 ## Health and inspection
 
-- `autocontroller memory` runs the health check (`memory.py --health`).
+- `autocontroller memory` prints the Engram diagnostics first (read-only, see below), then runs the explicit functional check (`memory.py --health`) and keeps its exit status.
 - `autocontroller memory inspect OWNER/REPO [--query TEXT] [--shared]` is a read-only view of one repository's memory. Use `--shared` to search the shared scope instead. The output includes the Engram version.
+- `autocontroller status` and `autocontroller doctor` show a short Engram section (state, cause, last functional probe, last failure). Both are read-only and never start Engram, probe it or write state.
+
+### Diagnostics record
+
+The controller writes a sanitized record to `state/memory/health.json` (atomic, private) when Engram starts, when a functional probe passes or fails, during a transient retry, when recovery succeeds or fails, and at clean shutdown. It holds only process ids and start times, the phase (`starting`, `running`, `retrying`, `stopped`, `failed`), the active version, the last probe result and the last failure: its time, a kind (`startup`, `transient`, `non-transient`) and a bounded message. It never holds secrets, observations, queries or request bodies. A later start keeps the previous failure as history. A write failure is logged and never changes controller or recovery behaviour.
+
+`lifecycle.engram_diagnostics` derives one state from this record, the failure marker, `active.json` against the pinned lock, the controller and Engram process identity (pid plus start ticks), a bounded socket connect and `GET /health`:
+
+- `healthy`: the controller runs, Engram is running, its socket and HTTP health answer, and the last functional probe passed.
+- `starting`, `retrying`: startup or bounded transient recovery is in progress.
+- `stopped`: intentional stop. The controller exited cleanly and Engram is controller-managed; this is not a failure.
+- `failed`: startup or exhausted recovery failed; the controller is not running. This is a failure, not an intentional stop.
+- `unhealthy`: the controller runs, but the Engram process, socket, HTTP health or probe is bad, or the probe is stale.
+- `unknown`: no or unreadable record. Evidence from a stopped or failed controller is reported as historical.
+
+The diagnostics dict is the reusable contract that a future management view can consume. It is not an existing API.
 
 ## Failure and recovery
 
