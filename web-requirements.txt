@@ -4,8 +4,9 @@
 # Installed with: python3 -m pip install --no-deps --require-hashes --only-binary=:all: -r web-requirements.txt
 # Regenerate by re-fetching PyPI metadata for every pin and keeping each wheel usable on CPython 3.11-3.14
 # (manylinux x86_64 or py3-none-any); the transitive closure is listed explicitly for --no-deps installs.
-fastapi==0.168.0 \
-    --hash=sha256:9f16e57ab409c564c4e344bc40630150a37777f68166e83cac170ec23617bc98
+fastapi==0.168.1 \
+    --hash=sha256:8d1c9698383b146ec270dbe27d117371d899e0976f703e2b4c404eadc0308e3e \
+    --hash=sha256:d1fb01eb0cd91bb28f9363dd7b5f836e51d38df9d03361fe936d968354cb3d28
 uvicorn==0.56.0 \
     --hash=sha256:978b4f27e7959078085df9213cc290aa1e3eb03de47dbee9dc3522dbd861827d
 starlette==1.10.0 \
