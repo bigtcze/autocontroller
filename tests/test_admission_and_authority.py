@@ -224,7 +224,7 @@ class BootstrapBlocksOrdinaryWork(ControllerCase):
         self.gh_json.side_effect = self.bootstrap_tree_fixture()
         # This test is about the CI gate; the review gate is given a trusted candidate for the head.
         self.p(self.w, 'review_evidence', return_value=({'sha': SHA, 'tree': '7' * 40, 'outcome': 'approve',
-                                                         'session': 'ses_oracle', 'root': 'ses_root'}, ''))
+                                                         'session': 'ses_oracle', 'root': 'ses_root'}, '', None))
         self.w._cycle('issue', BOOT, issue_url(BOOT), None)
         self.agent.assert_not_called()
         self.assertEqual(cdb.read_checkpoint(self.w)['phase'], 'code')

@@ -72,6 +72,18 @@ class RealWrapperReviewEvidenceTests(RealWrapperBase):
         self.assertEqual(self.gh.pr(R, number)['state'], 'open')
         self.assertEqual(self.checkpoint()['phase'], 'code')
 
+    def test_real_wrapper_wrong_format_oracle_verdict_never_merges_and_is_offered_one_clarification(self):
+        # Observed live defect (PR #169): the oracle wrote `VERDICT: APPROVE` on the head tree, no outcome line.
+        self._script_with_oracle({'title': 'review', 'agent': 'oracle', 'outcome': 'succeeded',
+                                  'snapshot_tree': 'head', 'final_text': 'VERDICT: APPROVE'})
+        number = self._run_to_ci_then_green()
+        self.drive('alpha', 3)
+        self.assertEqual(self.merges(), [], 'a verdict without the outcome line is not review evidence')
+        self.assertEqual(self.gh.pr(R, number)['state'], 'open')
+        cp = self.checkpoint()
+        self.assertEqual(cp['phase'], 'code')
+        self.assertIn('Continue oracle session', cp['review_feedback'])
+
     def test_real_wrapper_oracle_snapshot_on_a_different_tree_never_allows_merge(self):
         self._script_with_oracle({'title': 'review', 'agent': 'oracle', 'outcome': 'succeeded',
                                   'snapshot_tree': '5' * 40})

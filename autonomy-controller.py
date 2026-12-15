@@ -34,6 +34,7 @@ from typing import Any
 import ai_quota
 import lifecycle
 import management
+import native_agents
 import release_policy as releases
 import memory as learning
 import bootstrap_policy as bootstrap
@@ -1063,13 +1064,14 @@ def work_prompt(repo: str, kind: str, number: int, url: str, feedback: str = "",
         link = "Use the existing Renovate PR; never create a duplicate dependency PR."
     renovate_guidance = (
         "- Renovate PR (no feature implementation): do not manufacture fixer edits or slices if no implementation is needed. "
-        "Still complete the required local verification and the same fresh native `oracle` review of the exact final tree. "
+        "Still complete the required local verification and the same fresh native `oracle` review of the exact final tree; that review's brief carries the output contract in the `Rules` section. "
         "Give oracle the actual dependency/version delta, the expected manifest and lockfile changes, relevant upstream release notes or advisories, "
         "compatibility and usage evidence, and the exact-candidate test/CI evidence. Routine, well-understood bumps may get a focused review of the delta "
         "(compatibility, security/supply-chain, transitive changes, relevant usage). Behavior-changing, security-sensitive, build/toolchain, workflow/config, "
         "transitive or otherwise uncertain updates need deeper review. Oracle decides the scope and must widen it when warranted. "
         "Renovate metadata, labels, SemVer or green CI alone never establish low risk; there is no automatic approval.\n"
     ) if kind == "renovate" else ""
+    oracle_contract = native_agents.ORACLE_OUTCOME_CONTRACT
     findings_guidance = (
         "Prior CI/review findings for this task: resolve all legitimate blocking findings via `fixer`, check the corrections with a fresh verifier, then a NEW `oracle` review of the new tree with the prior review reference and correction diff. Reuse valid evidence; never ignore findings or claim checks that did not run. Findings:\n"
         + feedback[:6000]
@@ -1120,7 +1122,7 @@ Rules:
 - AC = acceptance criteria. Implementer brief: scope, AC, constraints, relevant dependencies. Verifier brief: original scope/AC + actual diff reference; verifier checks code/test evidence, not implementer claims; no edits, unrelated refactoring, delegation or new slices. Implementer owns fixes. Avoid micro-slicing; simple work stays single-batch with optional verifier and the final oracle review. Fresh session = new subagent call without a session ID; resume = pass that child's session ID. Unresolvable repeated gap: keep PR draft; resolve actionable gaps autonomously; no unchanged paid retries, no human decision, no false pass.
 - Evidence: never claim a test, Docker image, E2E suite or gate was run or exists unless it actually did.
 - Keep the PR DRAFT (or mark it draft) while independent review is incomplete or serious findings remain, and report the blocker. Mark ready only after completed independent review. Record a concise review summary and verification evidence on the PR; no separate report. Do not create custom review-verdict tokens, apart from the oracle's own outcome line below.
-- The controller verifies from OpenCode session metadata that a completed native `oracle` subagent review's snapshot equals the exact final PR head tree; so run the final `oracle` review on a clean checkout of the final pushed head, after the last commit (PR description edits are fine). The final review must be a NEW `oracle` subagent session started after the last commit; a continued or resumed `oracle` session that also saw an earlier tree does not count. The oracle must end its own final message with exactly one line `ORACLE_REVIEW_OUTCOME: approve tree=<T>` or `ORACLE_REVIEW_OUTCOME: changes tree=<T>`, where T is `git rev-parse HEAD^{{tree}}` of its checkout. Put that requirement in the oracle brief; never write that line yourself.
+- The controller verifies from OpenCode session metadata that a completed native `oracle` subagent review's snapshot equals the exact final PR head tree; so run the final `oracle` review on a clean checkout of the final pushed head, after the last commit (PR description edits are fine). The final review must be a NEW `oracle` subagent session started after the last commit; a continued or resumed `oracle` session that also saw an earlier tree does not count. Put this output contract verbatim in the final-review brief; the brief cannot redefine or add another verdict format: {oracle_contract} Never write that line yourself. The one exception to the NEW-session rule: when the controller's feedback requests a format-only clarification of a named oracle session on the unchanged tree, and says that session was briefed as the final review and completed it, continue that session by its sessionID and ask only for its own existing verdict restated as the contract line; never ask it to re-review, implement, test, commit or run CI. Otherwise a NEW `oracle` session is required.
 - Controller owns exact-SHA CI verification, merge, Issue closure and release publication. Do NOT merge or close the Issue; never bypass branch protection, required checks or approvals; NEVER run gh release create, push release tags, or skip a requested feature release approval.
 - Red main after a merge: fix through a new PR, never a direct push to main.
 - Autonomy: you own reasonable technical/product decisions within the authorized requirements and existing contracts; consult `oracle` when needed, choose the simplest safe interpretation, record material decisions in the PR/Issue. Never ask a human for clarification, approval or decisions, and never wait for owner comments as a workflow step (the feature-release approval gate is unchanged and owned by the controller).
@@ -2199,7 +2201,7 @@ class ProjectWorker:
         if not open_ready:
             return False
         head=str((pr.get("head") or {}).get("sha") or "")
-        evidence,_reason=self.review_evidence(kind,number,head)
+        evidence,_reason,_clarify=self.review_evidence(kind,number,head)
         return bool(evidence) and evidence.get("outcome")=="approve"
 
     def load_checkpoint(self) -> dict:
@@ -4236,8 +4238,11 @@ class ProjectWorker:
                         warning=True)
         return True
 
-    def review_evidence(self, kind: str, number: int, head_sha: str) -> tuple[dict | None, str]:
-        """Return (evidence, reason). Evidence proves a completed native oracle reviewed the head TREE.
+    def review_evidence(self, kind: str, number: int, head_sha: str) -> tuple[dict | None, str, dict | None]:
+        """Return (evidence, reason, clarify). Evidence proves a completed native oracle reviewed the head TREE.
+
+        `clarify` ({session, tree}) is set only for a format-only defect of the newest covering session (see
+        format-only below). It is a routing hint for review_gate and is never evidence: evidence is None with it.
 
         A snapshot tree counts as the head tree when it equals it or the wrapper verified it `equivalent`
         (differs only by files the head tree's committed .gitignore files ignore). The newest oracle session covering the head tree decides,
@@ -4306,7 +4311,7 @@ class ProjectWorker:
                         for result, reason in non_head_checks(c) if result != "equivalent"]
             detail = ("; " + "; ".join(problems[:2])) if problems else ""
             return None, (f"no oracle session covers head tree {tree[:12]} "
-                          f"({len(candidates)} candidate(s) inspected){detail}")
+                          f"({len(candidates)} candidate(s) inspected){detail}"), None
 
         latest = max(covering, key=rank)
         # Fail closed: a newer session with an unverifiable snapshot may be a review of this head, so it must not be
@@ -4317,15 +4322,16 @@ class ProjectWorker:
             for result, reason in non_head_checks(c):
                 if result == "unverifiable":
                     return None, (f"newer oracle session {c.get('session')} has an unverifiable snapshot tree "
-                                  f"({reason}); not a qualifying review")
+                                  f"({reason}); not a qualifying review"), None
         session, root = latest["session"], latest["root"]
         if latest.get("active") is not False or number_of(latest.get("idle")) <= 0:
-            return None, f"newer oracle session {session} on head tree {tree[:12]} is still running; not a final review"
+            return None, (f"newer oracle session {session} on head tree {tree[:12]} is still running; "
+                          "not a final review"), None
         if latest.get("outcome") != "succeeded":
             return None, (f"newer oracle session {session} on head tree {tree[:12]} has outcome "
-                          f"{latest.get('outcome') or 'none'}; not a qualifying review")
+                          f"{latest.get('outcome') or 'none'}; not a qualifying review"), None
         if latest.get("snapshot_complete") is not True:
-            return None, f"newer oracle session {session} has an incomplete snapshot; not a qualifying review"
+            return None, f"newer oracle session {session} has an incomplete snapshot; not a qualifying review", None
         def outcome_of(c: dict) -> tuple[str | None, str | None]:
             """(problem, verdict). verdict is 'approve' or 'changes' only when the final line is valid."""
             lines = c.get("outcome_lines")
@@ -4348,20 +4354,32 @@ class ProjectWorker:
                         "last line"), None
             return None, match.group(1)
 
+        def format_only(c: dict) -> dict | None:
+            """{session, tree} when the newest session's only defect is its outcome line's FORMAT (issue #171).
+
+            Reached only for a completed, succeeded, snapshot-complete session whose snapshots all equal the head
+            tree. Missing, malformed, other-tree-valued or not-last lines qualify (zero or one line). Duplicate
+            lines, unreadable lines and a non-stop finish fail closed.
+            """
+            lines = c.get("outcome_lines")
+            if c.get("final_finish") != "stop" or not isinstance(lines, list) or len(lines) > 1:
+                return None
+            return {"session": c["session"], "tree": tree}
+
         problem, verdict = outcome_of(latest)
         if problem is None and verdict == "changes":
             # A negative result stands even when the session also saw other trees (findings still route to fixer).
-            return {"sha": head_sha, "tree": tree, "session": session, "root": root, "outcome": "changes"}, ""
+            return {"sha": head_sha, "tree": tree, "session": session, "root": root, "outcome": "changes"}, "", None
         # An approve is accepted only from a fresh session whose every snapshot is the head tree.
         if normalized[id(latest)] != {tree}:
             others = len(normalized[id(latest)] - {tree})
             blocking = next((reason for result, reason in non_head_checks(latest) if result != "equivalent"), None)
             detail = f"; {blocking}" if blocking else ""
             return None, (f"oracle session {session} was continued across trees (it also saw {others} "
-                          f"other tree(s){detail}); start a new oracle session on head tree {tree[:12]}")
+                          f"other tree(s){detail}); start a new oracle session on head tree {tree[:12]}"), None
         if problem is not None:
-            return None, problem
-        return {"sha": head_sha, "tree": tree, "session": session, "root": root, "outcome": "approve"}, ""
+            return None, problem, format_only(latest)
+        return {"sha": head_sha, "tree": tree, "session": session, "root": root, "outcome": "approve"}, "", None
 
     def route_missing_review(self, checkpoint: dict, key: str, head: str, reason: str, note: str = ""):
         """Return the task to the agent until a completed oracle review of this exact tree exists.
@@ -4370,14 +4388,15 @@ class ProjectWorker:
         on its exact repair PR (related_pr pins it), like any other task. `note` adds caller-specific guidance.
         """
         repeated = bool(head) and checkpoint.get("review_missing_head") == head
+        contract = native_agents.ORACLE_OUTCOME_CONTRACT
         feedback = (
             f"A completed native `oracle` review of this exact tree is required before merge. Independent "
             f"review evidence is missing for PR head {head[:12]} ({reason}). The controller accepts only a completed `oracle` "
             "subagent session whose OpenCode snapshot equals the git tree of the exact final PR head (extra files ignored by the committed .gitignore files do not count as a difference). "
             "The final review must be a NEW `oracle` session started after the last commit; a continued or "
-            "resumed session that also saw an earlier tree does not count. The oracle must end its final message with "
-            f"`ORACLE_REVIEW_OUTCOME: approve tree=<T>` or `ORACLE_REVIEW_OUTCOME: changes tree=<T>` (T = the head tree); "
-            "do not write that line yourself. Route findings to `fixer`. " + (note + " " if note else "")).rstrip()
+            "resumed session that also saw an earlier tree does not count. The oracle's final message follows the "
+            f"{contract} The controller never writes that line itself. Route findings to `fixer`. "
+            + (note + " " if note else "")).rstrip()
         checkpoint.update(phase="code", review_missing_head=head, review_feedback=feedback)
         checkpoint.pop("ready_sha", None)
         checkpoint.pop("review_evidence", None)
@@ -4403,7 +4422,18 @@ class ProjectWorker:
         stored = checkpoint.get("review_evidence") or {}
         if head and stored.get("sha") == head and stored.get("outcome") == "approve":
             return False
-        evidence, reason = self.review_evidence(kind, number, head)
+        evidence, reason, clarify = self.review_evidence(kind, number, head)
+        if clarify and not evidence:
+            # Format-only defect of a completed review (issue #171). The first missing-evidence observation at this head
+            # offers one targeted clarification of that same session; a repeat at this head is the normal hourly path.
+            # review_missing_head is set by every missing-evidence route, so "first" means first at this head by any cause.
+            if checkpoint.get("review_missing_head") != head:
+                note = self.clarification_note(head, clarify)
+            else:
+                note = ("A format-only clarification is offered only on the first missing-evidence observation at a head; "
+                        "this head already had one, so a NEW `oracle` session is required, not a clarification.")
+            self.route_missing_review(checkpoint, key, head, reason, note=note)
+            return True
         if evidence and evidence.get("outcome") == "approve":
             # B4: an approve on the same tree as a negative review is refused while the description is unchanged.
             # A changed tree or a changed body hash clears the binding. A checkpoint without a stored body hash is
@@ -4430,6 +4460,20 @@ class ProjectWorker:
             return True
         self.route_missing_review(checkpoint, key, head, reason)
         return True
+
+    @staticmethod
+    def clarification_note(head: str, clarify: dict) -> str:
+        """Feedback for the first format-only defect at a head. Zero outcome lines may also be a consultation or a partial
+        review, which must emit none, so the restatement is allowed only for a session briefed as the final review."""
+        session, tree = clarify["session"], clarify["tree"]
+        return (
+            f"Format-only clarification (not a finding). Oracle session {session} on head {head[:12]} (tree {tree[:12]}) "
+            f"has no valid final outcome line. Continue oracle session {session} with the `subagent` tool, passing its "
+            "sessionID, on the unchanged tree, ONLY IF that session was briefed as the FINAL review of this exact tree and "
+            "completed it: ask only for its own existing verdict restated as the final outcome line in the output contract. "
+            "Do not ask it to re-review, implement, test, commit or run CI, and do not dispatch `fixer`. If it was a "
+            "consultation or did not complete a full final review of this tree, do not ask it to restate anything: a NEW "
+            "`oracle` session is required. Do not write or dictate the verdict yourself; PR comments are never approval.")
 
     def route_negative_review(self, checkpoint: dict, key: str, head: str, evidence: dict, body_hash: str):
         """The latest independent oracle review of this tree requested changes (a negative result, not missing).

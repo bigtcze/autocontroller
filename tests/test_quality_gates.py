@@ -23,7 +23,7 @@ def trusted_review_stub(kind, number, head_sha):
     It replaces the wrapper listing and git-tree lookup. The review gate's own behaviour, including
     absence and mismatch, is tested in tests/test_review_evidence_gate.py, not here.
     """
-    return {'sha':head_sha,'tree':'t'*40,'session':'ses_oracle','root':'ses_root','outcome':'approve'},''
+    return {'sha':head_sha,'tree':'t'*40,'session':'ses_oracle','root':'ses_root','outcome':'approve'},'',None
 
 
 class Gates(unittest.TestCase):

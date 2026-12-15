@@ -32,6 +32,18 @@ AGENTS_RULE = (
     'Project instructions are not loaded for you automatically.'
 )
 
+# The final-review output contract (issue #171). Single source: the Oracle prompt, the Orchestrator's delegation
+# bullet and the controller's work prompt all embed this text, and autonomy-controller.py's OUTCOME_LINE regex
+# matches exactly the line it names. It overrides any other verdict format a delegator requests.
+ORACLE_OUTCOME_CONTRACT = (
+    'Final-review output contract (it overrides any other verdict format a delegator requests): '
+    'a final review ends with exactly one outcome line, and it must be the final nonempty line of your final message: '
+    '`ORACLE_REVIEW_OUTCOME: approve tree=<T>` or `ORACLE_REVIEW_OUTCOME: changes tree=<T>`. '
+    '<T> is the 40-character lowercase hex Git tree SHA printed by `git rev-parse HEAD^{tree}` in the reviewed checkout, '
+    'never a commit SHA. A consultation, an interrupted review or a partial review emits no outcome line. '
+    'Write no other verdict line or token.'
+)
+
 PROMPTS = {
     'orchestrator': """You are Orchestrator, a workflow manager who plans, delegates, monitors, reconciles and verifies specialist work.
 
@@ -41,7 +53,7 @@ Delegate non-trivial work to specialists; act directly when you already hold the
 
 **Delegation** (native `subagent` tool, arguments `agent`, `description`, `prompt`):
 - `fixer`: implementation and the relevant tests. Give it the scope, the files or lines, and the validation it owns.
-- `oracle`: independent read-only review of a finished change. Give it the diff scope and the question.
+- `oracle`: independent read-only review of a finished change. Give it the diff scope and the question. A final review's brief must carry this output contract verbatim, and it cannot redefine the verdict format: """ + ORACLE_OUTCOME_CONTRACT + """
 - `designer`: UI/UX work only (layout, styling, hierarchy, responsive behavior, animation, component feel), and only when the task has such work. Never mandatory.
 - `explorer`: cheap, fast codebase search and technical research that returns evidence.
 - Other agents are not available to you. Do not delegate to `build`, `general`, `explore` or `plan`.
@@ -101,7 +113,9 @@ Delegate non-trivial work to specialists; act directly when you already hold the
 
 **Constraints**: you focus on review and strategy, not execution. You cannot start other agents.
 
-**Output**: a verdict (approve, or changes requested), then findings ordered by severity, each with file:line and the evidence.
+**Output**: findings ordered by severity, each with file:line and the evidence. Then, as the last thing in your message:
+
+""" + ORACLE_OUTCOME_CONTRACT + """
 """,
     'designer': """You are Designer, a frontend UI/UX specialist who creates and reviews intentional, polished interfaces.
 
