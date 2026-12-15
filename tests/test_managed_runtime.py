@@ -450,6 +450,46 @@ class ManagedEnvTests(unittest.TestCase):
         self.assertNotIn('model', agents['fixer'], 'an unset role keeps the managed default model')
         self.assertNotIn('variant', agents['fixer'])
 
+    def test_roles_digest_describes_the_rows_the_server_is_configured_from(self):
+        # NB7: the server's agents and the digest the web service compares both come from ONE set of rows. A row
+        # changed in the database after the read must not appear in the digest of a server started before it.
+        rows = {'oracle': {'model': 'openai/gpt-5', 'variant': 'high'}}
+        env = mr.managed_env({}, self.root, role_rows=rows)
+        agents = json.loads(env['OPENCODE_CONFIG_CONTENT'])['agent']
+        self.assertEqual(agents['oracle']['model'], 'openai/gpt-5')
+        digest = mr.roles_digest(rows)
+        self.assertEqual(digest, mr.roles_digest(dict(rows)))
+        changed = {'oracle': {'model': 'openai/gpt-6', 'variant': 'high'}}
+        self.assertNotEqual(digest, mr.roles_digest(changed))
+        self.assertIsNone(mr.roles_digest(None))
+
+    def test_serve_reads_the_role_rows_once_and_hands_those_rows_to_the_env(self):
+        # NB7: serve reads the rows once and passes that same object to managed_env (the agents) and to the digest.
+        # Everything before the read and everything after managed_env is stubbed; nothing starts a process.
+        from unittest import mock
+        rows = {'oracle': {'model': 'openai/gpt-5', 'variant': 'high'}}
+        reads = []
+        seen = {}
+
+        def read_once(base_env, root):
+            reads.append(1)
+            return rows
+
+        def stop_after_env(base_env, root=None, **kw):
+            seen['role_rows'] = kw.get('role_rows')
+            raise OSError('stop before any process starts')
+
+        with mock.patch.object(mr, 'load_lock', return_value={'components': {}}), \
+                mock.patch.object(mr, 'binary', return_value=self.root / 'opencode'), \
+                mock.patch.object(mr, '_read_secret', return_value='pw'), \
+                mock.patch.object(mr, '_role_models', side_effect=read_once), \
+                mock.patch.object(mr, 'managed_env', side_effect=stop_after_env):
+            with self.assertRaises(OSError):
+                mr.serve(self.root)
+        self.assertEqual(len(reads), 1, 'the role rows are read exactly once')
+        self.assertIs(seen.get('role_rows'), rows)
+        self.assertEqual(mr.roles_digest(seen['role_rows']), mr.roles_digest(rows))
+
     def test_database_path_must_be_absolute_and_is_never_created(self):
         with self.assertRaises(mr.ManagedRuntimeError):
             mr.managed_env({'AUTOCONTROLLER_DB': 'relative/controller.db'}, self.root)

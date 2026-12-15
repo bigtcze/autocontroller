@@ -11,7 +11,7 @@ bash scripts/offline-tests.sh     # full unittest suite, hermetic
 
 `scripts/offline-tests.sh` requires Python ≥ 3.11, uses a temporary `HOME` and
 Git config, removes GitHub/provider tokens, and puts failing shims for `gh`,
-`opencode`, `systemctl`, `loginctl`, `sudo`, `curl` and `engram` first on
+`opencode`, `systemctl`, `systemd-run`, `loginctl`, `sudo`, `curl` and `engram` first on
 `PATH`, so an accidental real call fails loudly instead of touching services.
 
 ## Layers
@@ -24,6 +24,14 @@ Git config, removes GitHub/provider tokens, and puts failing shims for `gh`,
   API-fault sessions (`tests/test_e2e_active_sessions.py`; live OpenCode timing
   remains a gap); Engram runtime with fake binaries and temporary
   SQLite stores and a private temporary socket.
+- **Web service** (#119): `tests/test_management.py` (pure services with fakes:
+  auth, sessions, throttle, settings, roles, apply op with patched lifecycle,
+  apply launch timeout) and `tests/test_web_service.py` (HTTP against the real
+  `web_app.py` process, with fake `systemctl` and `systemd-run` shims first on
+  PATH). `tests/test_real_runtime_e2e.py` (`WebRuntimeTests`) runs the API
+  against the pinned OpenCode offline. The web tests need the private venv
+  (`python3 management.py web-env install`) and fail with that command when it
+  is missing.
 - **Repository contracts**: `tests/test_repository_contracts.py` checks this
   repository's own bootstrap contract files, workflow safety properties
   (no `pull_request_target`, no secrets, pinned actions, aggregate `required`),
@@ -88,6 +96,7 @@ Git config, removes GitHub/provider tokens, and puts failing shims for `gh`,
 - Live agent follow-up admission (orchestrator `item-add` / `item-edit` / verification of Issues it creates): only the work-prompt contract and a simulated admission in the E2E double are tested.
 - Release workflow publication: has run on GitHub (first with v1.0.0, see `docs/VALIDATION.md`); changes to the publish path are simulated offline until a release runs them.
 - Managed `update` and `rollback` between two real published releases: not yet exercised; otherwise simulated (fake GitHub API and `gh`, local archives).
+- Web service (#119): the web unit, the `systemd-run` launch of the apply unit and the apply restart path are not run against live systemd (fake `systemctl`/`systemd-run` only). A remote reverse-proxy host is not live-tested; proxy headers are tested with a local stdlib proxy. The manual password-reset path (delete `auth.json`) is not tested.
 - Startup readiness (`state/ready.json`): live systemd verification is not automated. Offline tests use a fake service and simulated `/proc` start ticks; they prove the health rule, not that a real controller publishes the marker under systemd.
 
 These are tracked in `docs/VALIDATION.md` and dedicated Issues.

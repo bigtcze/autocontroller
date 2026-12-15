@@ -58,6 +58,38 @@ def agent_markers(environ) -> list[str]:
     return sorted(names)
 
 
+def write_role(target: Path, role: str, model, variant=None) -> None:
+    """The single role write gate, shared by `autocontroller roles` and the web API. model None clears the role.
+
+    Refuses a missing database, a schema other than the release's (never upgrades here: only the controller's locked
+    activation upgrades it and imports the OMO roles, issue #118), an unknown role, or a malformed model/variant.
+    Raises LifecycleError with the user-facing message. Callers own the agent-session refusal (refuse_agent).
+    """
+    import native_agents
+    if role not in native_agents.ROLES:
+        raise LifecycleError(f'unknown role {role!r}')
+    db = target / 'state' / storage.DB_NAME
+    if not db.exists():
+        raise LifecycleError('no controller.db yet; run autocontroller once to activate it')
+    found = current_schema_version(target)
+    if found is None:
+        raise LifecycleError('no controller.db yet; run autocontroller once to activate it')
+    if found > storage.SCHEMA_VERSION:
+        raise LifecycleError(f'controller.db is at schema {found}; this release supports {storage.SCHEMA_VERSION}')
+    if found < storage.SCHEMA_VERSION:
+        raise LifecycleError(f'controller.db is at schema {found}, not {storage.SCHEMA_VERSION}; '
+                             'start autocontroller once to upgrade it before changing roles')
+    store = storage.Store(db)
+    try:
+        with store.write() as tx:
+            try:
+                tx.set_role_model(role, model, variant)
+            except ValueError as exc:
+                raise LifecycleError(str(exc)) from exc
+    finally:
+        store.close()
+
+
 def refuse_agent(environ, action: str):
     markers = agent_markers(environ)
     if markers:
@@ -284,7 +316,7 @@ def _write_json(path: Path, value):
 def _read_json(path: Path):
     try:
         return json.loads(path.read_text(encoding='utf-8'))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):  # a deeply nested document is unreadable
         return None
 
 
@@ -420,11 +452,12 @@ UNIT_ACTIVE_STATES = frozenset({'active', 'activating', 'reloading', 'deactivati
                                 'maintenance', 'refreshing'})
 
 
-def unit_state() -> dict:
-    """Parse `systemctl --user show` for the unit. Raises LifecycleError on any unreadable or unknown value."""
-    argv = ['systemctl', '--user', 'show', UNIT, *(f'-p{p}' for p in SHOW_PROPERTIES)]
+def unit_state(unit: str = UNIT, timeout: float = 120) -> dict:
+    """Parse `systemctl --user show` for the unit (the controller by default). Raises LifecycleError on any unreadable
+    or unknown value, or when systemctl does not answer within `timeout` seconds."""
+    argv = ['systemctl', '--user', 'show', unit, *(f'-p{p}' for p in SHOW_PROPERTIES)]
     try:
-        proc = subprocess.run(argv, capture_output=True, text=True, timeout=120, check=False)
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise LifecycleError(f'systemctl show failed: {exc}') from exc
     if proc.returncode != 0:
@@ -589,6 +622,7 @@ def stage_release(gh, repo: str, staging: Path, tag: str | None = None) -> dict:
 # checked here, then installed by the staged tree's own managed_runtime.py under the install root, before any stop.
 RUNTIME_LOCK = 'runtime.lock.json'
 RUNTIME_UNIT = 'autocontroller-runtime.service'
+WEB_UNIT = 'autocontroller-web.service'
 RUNTIME_INSTALL_TIMEOUT = 900
 SHA256_HEX = re.compile(r'[0-9a-f]{64}')
 
@@ -669,6 +703,89 @@ def install_runtime_packages(target: Path, stage: dict, repo: str, gh, download=
         lines = (proc.stderr or proc.stdout).strip().splitlines()
         reason = lines[-1] if lines else f'exit {proc.returncode}'
         raise LifecycleError(f'runtime install failed: {reason}; nothing changed')
+
+
+WEB_VENV_TIMEOUT = 900
+
+
+def provision_web_venv(target: Path, stage: dict):
+    """Build the web venv of the STAGED release under target/runtime, before any stop or swap (NB2).
+
+    The staged tree's management.py owns the venv build (hash-pinned pip, verification, atomic rename), so it runs
+    from the staged tree in a subprocess; the running code is not involved. Any failure raises here, with nothing
+    changed, the same as install_runtime_packages. An absent staged web requirement (older release) builds nothing.
+    """
+    src = stage['src']
+    if not _present(src / 'management.py') or not _present(src / 'web-requirements.txt'):
+        return
+    command = [sys.executable, str(src / 'management.py'), 'web-env', 'install', '--target', str(target)]
+    try:
+        proc = subprocess.run(command, capture_output=True, text=True, timeout=WEB_VENV_TIMEOUT, check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise LifecycleError(f'web venv build did not finish: {exc}; nothing changed') from exc
+    if proc.returncode != 0:
+        lines = (proc.stderr or proc.stdout).strip().splitlines()
+        reason = lines[-1] if lines else f'exit {proc.returncode}'
+        raise LifecycleError(f'web venv build failed: {reason}; nothing changed')
+
+
+def ensure_web_unit_link(unit_dir: Path, target: Path) -> tuple[str | None, bool]:
+    """Link the web unit into the user unit directory when the install lacks it (install.sh's link). Never replaces
+    a file or link that is not ours. Returns (warning, created): a warning for the caller or None, and whether this
+    call created the link (so the caller can load and enable a unit that was not installed before)."""
+    link = unit_dir / WEB_UNIT
+    if link.is_symlink() or link.exists():
+        if _owned_link(link, target):
+            return None, False
+        return f'{link} exists and is not this install; left unchanged', False
+    if not _present(target / WEB_UNIT):
+        return None, False
+    try:
+        unit_dir.mkdir(parents=True, exist_ok=True)
+        os.symlink(target / WEB_UNIT, link)
+    except OSError as exc:
+        return f'web unit link could not be created: {exc}', False
+    return None, True
+
+
+def _enable_new_web_unit() -> list[str]:
+    """After a new web unit link: daemon-reload, then enable --now. Each failure is a warning, never an error (item 3).
+
+    Without this a release that adds the web service to an existing install leaves the unit linked but not loaded,
+    so it would not start until the operator runs the commands by hand."""
+    warnings = []
+    for argv in (['systemctl', '--user', 'daemon-reload'],
+                 ['systemctl', '--user', 'enable', '--now', WEB_UNIT]):
+        try:
+            code = subprocess.run(argv, capture_output=True, timeout=120, check=False).returncode
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            warnings.append(f'{" ".join(argv)} failed: {exc}; run: systemctl --user enable --now {WEB_UNIT}')
+            break
+        if code != 0:
+            warnings.append(f'{" ".join(argv)} failed (exit {code}); run: systemctl --user enable --now {WEB_UNIT}')
+            break
+    return warnings
+
+
+def _web_restart_note(target: Path) -> str:
+    """After a committed transition, restart the web unit when this install has one. Returns the warning lines
+    (each prefixed by a newline) for the caller's result, or '' when there is nothing to say. Never raises."""
+    if not _present(target / WEB_UNIT):  # an install without the web unit has nothing to restart
+        return ''
+    warning = _try_restart_web()
+    return f'\nwarning: {warning}' if warning else ''
+
+
+def _try_restart_web():
+    """systemctl --user try-restart of the web unit: a warning when it fails, never an error (NB2)."""
+    try:
+        code = subprocess.run(['systemctl', '--user', 'try-restart', WEB_UNIT], capture_output=True,
+                              timeout=120, check=False).returncode
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return f'web service restart failed: {exc}; run systemctl --user restart {WEB_UNIT}'
+    if code != 0:
+        return f'web service restart failed (exit {code}); run systemctl --user restart {WEB_UNIT}'
+    return None
 
 
 def _package_names(lock) -> set[str]:
@@ -1201,7 +1318,7 @@ def _transition(target: Path, action: str, source_tree: Path, source_program: di
 def update(target: Path, repo: str, *, gh, tag: str | None = None, yes: bool = False, environ,
            ask=input, drain_timeout: float = DEFAULT_DRAIN_TIMEOUT, health_seconds: int = 30,
            check=None, sleep=time.sleep, clock=time.monotonic, ready_timeout: float = DEFAULT_READY_TIMEOUT,
-           runtime_download=None) -> str:
+           runtime_download=None, web_venv=provision_web_venv, unit_dir: Path | None = None) -> str:
     refuse_agent(environ, 'update')
     confirm('Update AutoController from the latest release' if tag is None else f'Update AutoController to {tag}',
             yes=yes, ask=ask)
@@ -1224,8 +1341,10 @@ def update(target: Path, repo: str, *, gh, tag: str | None = None, yes: bool = F
         # The new release's own list decides what is installed; read and validated before any stop.
         try:
             new_program = program_set(stage['src'])
-            # Runtime packages are installed before any stop or program swap: a failure changes nothing.
+            # Runtime packages and the web venv are provisioned before any stop or program swap: a failure
+            # changes nothing (NB2 gives the web venv the same failure semantics as the runtime packages).
             install_runtime_packages(target, stage, repo, gh, runtime_download)
+            web_venv(target, stage)
         except LifecycleError:
             _remove(staging)
             raise
@@ -1235,7 +1354,17 @@ def update(target: Path, repo: str, *, gh, tag: str | None = None, yes: bool = F
                         clock=clock, ready_timeout=ready_timeout)
         finally:
             _remove(staging)
-        return f'updated {before or "unknown"} -> {stage["tag"]}'
+        # After the committed transition: the web unit runs the new code. Its failures are warnings only, because
+        # the controller update is complete and the web service is independent of it.
+        link_notes = ''
+        if unit_dir is not None:
+            link_warning, created = ensure_web_unit_link(unit_dir, target)
+            if link_warning:
+                link_notes += f'\nwarning: {link_warning}'
+            if created:  # a unit this install did not have: load it and enable it, failures are warnings
+                link_notes += ''.join(f'\nwarning: {w}' for w in _enable_new_web_unit())
+        return (f'updated {before or "unknown"} -> {stage["tag"]}{link_notes}'
+                + _web_restart_note(target))
 
 
 def rollback(target: Path, *, yes: bool = False, environ, ask=input, drain_timeout: float = DEFAULT_DRAIN_TIMEOUT,
@@ -1258,7 +1387,7 @@ def rollback(target: Path, *, yes: bool = False, environ, ask=input, drain_timeo
                     from_tag=before, to_tag=target_tag, drain_timeout=drain_timeout,
                     health_seconds=health_seconds, check=check, sleep=sleep, clock=clock,
                     ready_timeout=ready_timeout)
-        return f'rolled back {before or "unknown"} -> {target_tag or "unknown"}'
+        return f'rolled back {before or "unknown"} -> {target_tag or "unknown"}' + _web_restart_note(target)
 
 
 def _present(path: Path) -> bool:
@@ -1321,7 +1450,8 @@ def recover(target: Path, *, yes: bool = False, environ, ask=input, drain_timeou
             _remove(aside)
             append_history(target, {'action': doc['action'], 'from': doc.get('from'),
                                     'to': installed_version(target), 'result': 'recovered'})
-            return 'finished the committed transition; service left ' + ('running' if active else 'stopped')
+            return ('finished the committed transition; service left ' + ('running' if active else 'stopped')
+                    + _web_restart_note(target))
         # staged: the install may hold a partial set; incoming is the only copy of what it replaced.
         from_tag = doc.get('from') if doc else installed_version(incoming)
         if _present(incoming):
@@ -1350,7 +1480,8 @@ def recover(target: Path, *, yes: bool = False, environ, ask=input, drain_timeou
         # The record names the interrupted transition (from -> to); a bare incoming has only its snapshot's version.
         append_history(target, {'action': doc['action'] if doc else 'update', 'from': from_tag,
                                 'to': doc.get('to') if doc else installed_version(target), 'result': 'recovered'})
-    return 'recovered the interrupted transition; service left ' + ('running' if active else 'stopped')
+    return ('recovered the interrupted transition; service left ' + ('running' if active else 'stopped')
+            + _web_restart_note(target))
 
 
 def check_history(target: Path):
@@ -1420,7 +1551,9 @@ def uninstall(target: Path, *, unit_dir: Path, bin_dir: Path, environ, yes: bool
             raise LifecycleError('systemctl disable failed; program files left in place')
         if _owned_link(unit_dir / RUNTIME_UNIT, target) and systemctl('disable', '--now', unit=RUNTIME_UNIT) != 0:
             raise LifecycleError('systemctl disable --now of the runtime service failed; program files left in place')
-        for link in (unit_dir / UNIT, unit_dir / RUNTIME_UNIT, bin_dir / 'autocontroller'):
+        if _owned_link(unit_dir / WEB_UNIT, target) and systemctl('disable', '--now', unit=WEB_UNIT) != 0:
+            raise LifecycleError('systemctl disable --now of the web service failed; program files left in place')
+        for link in (unit_dir / UNIT, unit_dir / RUNTIME_UNIT, unit_dir / WEB_UNIT, bin_dir / 'autocontroller'):
             if _owned_link(link, target):
                 link.unlink()
         for name in ra.EXECUTABLE_PROGRAM_FILES + ra.DATA_PROGRAM_FILES + ra.GENERATED_FILES:

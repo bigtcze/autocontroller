@@ -33,6 +33,7 @@ from typing import Any
 # Lives alongside the controller, never inside a repository checkout.
 import ai_quota
 import lifecycle
+import management
 import release_policy as releases
 import memory as learning
 import bootstrap_policy as bootstrap
@@ -1204,17 +1205,19 @@ def process_start_ticks(pid: int) -> int | None:
         return None
 
 
-def sync_controller_ready(state_home: Path, workers: list) -> bool:
+def sync_controller_ready(state_home: Path, workers: list, config_sha256: str | None = None) -> bool:
     """Publish ready.json once every enabled worker is initialized. Returns True when it was written.
 
     Reaching the main loop means Engram startup succeeded. Startup readiness only: the marker is not
     unlinked on every tick; it is removed at startup and shutdown. The empty-list case is a helper edge
     case only: validate_config rejects zero enabled projects, so main() never passes an empty list.
+    config_sha256 is the digest of the config.json bytes this process loaded (web pending detection).
     """
     if not all(w.initialized.is_set() for w in workers):
         return False
     pid = os.getpid()
-    json_atomic(state_home / CONTROLLER_READY, {"schema": 1, "pid": pid, "started": process_start_ticks(pid), "at": time.time()})
+    json_atomic(state_home / CONTROLLER_READY, {"schema": 1, "pid": pid, "started": process_start_ticks(pid),
+                                                "at": time.time(), "config_sha256": config_sha256})
     return True
 
 
@@ -5237,9 +5240,42 @@ class ProjectWorker:
             self._idle_wait(seconds)
 
 
-def validate_config(config:dict):
+# Global numeric keys the controller reads with int(), with the smallest value it runs with. Intervals and timeouts
+# must be positive. post_cycle_seconds and ci_poll_seconds may be 0 (tests/e2e_world.py uses 0; the CI poll is
+# floored at 30 at its read site). Retention limits may be 0 (keep only the newest log).
+GLOBAL_INT_MINIMUMS = {
+    "poll_seconds": 1, "post_cycle_seconds": 0, "ci_poll_seconds": 0, "retry_max_seconds": 1,
+    "log_keep_count": 0, "log_keep_days": 0, "log_max_bytes": 0, "drain_timeout_seconds": 1,
+    "cycle_timeout_seconds": 1, "selection_timeout_seconds": 1,
+}
+
+
+def checked_int(value, key: str, minimum: int, maximum: int | None = None) -> int:
+    """The controller's own int() coercion for one numeric setting, plus its range. Bool, None and non-numeric
+    values are refused; ControllerError is the one validation error type."""
+    try:
+        if isinstance(value, bool):
+            raise ValueError("bool")
+        number = int(value)
+    except (TypeError, ValueError, OverflowError) as exc:  # OverflowError: int(float("inf"))
+        raise ControllerError(f"{key} must be an integer") from exc
+    if number < minimum or (maximum is not None and number > maximum):
+        bound = f"{minimum}-{maximum}" if maximum is not None else f"at least {minimum}"
+        raise ControllerError(f"{key} must be {bound}")
+    return number
+
+
+def validate_config(config:dict, require_projects:bool=True):
     if not isinstance(config,dict) or not isinstance(config.get("projects"),list):
         raise ControllerError("config.json must contain 'projects' array")
+    for key,minimum in GLOBAL_INT_MINIMUMS.items():
+        if key in config: checked_int(config[key],key,minimum)
+    # Optional web section: one rule, owned by management.py (the web service reads the same section).
+    if "web" in config:
+        try:
+            management.validate_web_config(config["web"])
+        except management.ManagementError as exc:
+            raise ControllerError(str(exc)) from exc
     # Release source for `autocontroller update`; owner/repo only, never a URL or a flag.
     update_repo=config.get("update_repository","bigtcze/autocontroller")
     if not isinstance(update_repo,str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*",update_repo):
@@ -5249,9 +5285,7 @@ def validate_config(config:dict):
     model=config.get("release_decision_model")
     if model is not None and not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.:-]+",str(model)):
         raise ControllerError("release_decision_model must be provider/model without a variant")
-    timeout=int(config.get("release_decision_timeout_seconds",300))
-    if timeout<30 or timeout>3600:
-        raise ControllerError("release_decision_timeout_seconds must be 30-3600")
+    checked_int(config.get("release_decision_timeout_seconds",300),"release_decision_timeout_seconds",30,3600)
     names=set(); repos=set(); dirs=set(); projects=set()
     for p in config["projects"]:
         if not p.get("enabled",True): continue
@@ -5271,9 +5305,7 @@ def validate_config(config:dict):
         if not isinstance(rc.get("enabled",True),bool): raise ControllerError("release.enabled must be true or false")
         if rc.get("enabled",True):
             for f,default in (("maintenance_days",14),("maintenance_min_renovate_prs",3)):
-                value=int(rc.get(f,default))
-                if value<1 or value>1000:
-                    raise ControllerError(f"Invalid release.{f}")
+                checked_int(rc.get(f,default),f"release.{f}",1,1000)
             target=rc.get("target_version")
             if target is not None and not releases.version(str(target)):
                 raise ControllerError("Invalid release.target_version (expected vX.Y.Z)")
@@ -5301,7 +5333,7 @@ def validate_config(config:dict):
         if p["name"] in names or p["repo"].lower() in repos or p["directory"] in dirs or project_id in projects:
             raise ControllerError("Each enabled project must have its OWN GitHub Project, name, repo and checkout")
         names.add(p["name"]);repos.add(p["repo"].lower());dirs.add(p["directory"]);projects.add(project_id)
-    if not names: raise ControllerError("No enabled projects; configure per-project GitHub Projects before activation")
+    if require_projects and not names: raise ControllerError("No enabled projects; configure per-project GitHub Projects before activation")
 
 
 class ActivationBusy(Exception):
@@ -5526,6 +5558,22 @@ def check_storage_readiness(state_dir: Path, config: dict) -> None:
         storage.dry_run_import(state_dir, config)
 
 
+def load_config(config_path: Path):
+    """(config, sha256) from one read of config.json, so the digest always describes the parsed config (NB8).
+
+    Same errors as json_read: a missing file gives (None, None); an unreadable file raises OSError as before; invalid
+    JSON raises ControllerError with json_read's message.
+    """
+    if not config_path.exists():
+        return None, None
+    config_bytes = config_path.read_bytes()
+    try:
+        config = json.loads(config_bytes.decode("utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ControllerError(f"Invalid persistent state {config_path}: {exc}") from exc
+    return config, hashlib.sha256(config_bytes).hexdigest()
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config",default=str(INSTALL_ROOT/"config.json"))
@@ -5533,7 +5581,8 @@ def main():
     args=parser.parse_args()
     os.umask(0o077)
     logging.basicConfig(level=logging.INFO,format="%(asctime)s %(levelname)s %(message)s",datefmt="%Y-%m-%d %H:%M:%S")
-    config=json_read(Path(args.config))
+    config_path=Path(args.config)
+    config, config_sha256 = load_config(config_path)
     validate_config(config)
     state_dir=Path(config.get("state_dir",str(DEFAULT_STATE))).expanduser().resolve()
     if state_dir != DEFAULT_STATE:
@@ -5633,7 +5682,7 @@ def main():
             # workers to wait for; an active process waits for every enabled worker to initialize. Once published,
             # the marker stays for the process (never withdrawn or rewritten by the loop).
             if not published:
-                published=sync_controller_ready(state_dir,running)
+                published=sync_controller_ready(state_dir,running,config_sha256)
             stop.wait(5)
             if stop.is_set(): break
             if candidate and storage.transition_pending(INSTALL_ROOT) is None:

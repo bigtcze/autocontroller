@@ -41,7 +41,7 @@ while IFS= read -r name; do
 done < <(compgen -e)
 
 # Blocking shims: any accidental call fails loudly with a distinct exit code.
-for name in gh opencode systemctl loginctl sudo curl engram; do
+for name in gh opencode systemctl systemd-run loginctl sudo curl engram; do
   cat > "$TMP/shims/$name" <<EOF
 #!/usr/bin/env bash
 echo "offline test guard: $name blocked" >&2

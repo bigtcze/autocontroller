@@ -24,7 +24,7 @@ fi
 if [[ "$MODE" != --install-only ]]; then
  sudo -v
  sudo apt-get update
- sudo apt-get install -y --no-install-recommends ca-certificates curl git python3 tar gzip extrepo
+ sudo apt-get install -y --no-install-recommends ca-certificates curl git python3 python3-venv tar gzip extrepo
  if ! command -v gh >/dev/null || ! gh project link --help >/dev/null 2>&1 || ! gh pr checks --help | grep -q -- --json; then
    tmp=$(mktemp); trap 'rm -f "$tmp"' EXIT
    curl --fail --silent --show-error --location --proto '=https' --max-time 60 https://cli.github.com/packages/githubcli-archive-keyring.gpg -o "$tmp"
@@ -53,10 +53,13 @@ elif python3 -c 'import json,os,sys; lock=json.load(open(sys.argv[1], encoding="
 else
  python3 "$SOURCE/managed_runtime.py" runtime install --target "$TARGET"
 fi
-for file in autonomy-controller.py opencode-project-safe.py opencode_probe.py ai_quota.py release_policy.py release_artifacts.py memory.py bootstrap_policy.py github_api.py onboarding.py lifecycle.py storage.py install.sh managed_runtime.py managed-runtime-shell native_agents.py task_tools.py; do
+# Web service venv (hash-pinned, private to runtime/web-<sha12>): built before any program file is copied, with the
+# same failure semantics as the runtime. The web service is independent of the controller and runtime units.
+python3 "$SOURCE/management.py" web-env install --target "$TARGET"
+for file in autonomy-controller.py opencode-project-safe.py opencode_probe.py ai_quota.py release_policy.py release_artifacts.py memory.py bootstrap_policy.py github_api.py onboarding.py lifecycle.py storage.py install.sh managed_runtime.py managed-runtime-shell native_agents.py task_tools.py management.py web_app.py; do
  [[ "$SOURCE/$file" == "$TARGET/$file" ]] || install -m 700 "$SOURCE/$file" "$TARGET/$file"
 done
-for file in README.md config.example.json autocontroller.service autocontroller-runtime.service runtime.lock.json LICENSE THIRD_PARTY.md; do
+for file in README.md config.example.json autocontroller.service autocontroller-runtime.service autocontroller-web.service web-requirements.txt runtime.lock.json LICENSE THIRD_PARTY.md; do
  [[ "$SOURCE/$file" == "$TARGET/$file" ]] || install -m 600 "$SOURCE/$file" "$TARGET/$file"
 done
 # Release archives carry VERSION and MANIFEST.sha256; source checkouts do not. A source
@@ -79,12 +82,17 @@ else
 fi
 ln -sfn "$TARGET/autocontroller.service" "$UNIT_DIR/autocontroller.service"
 ln -sfn "$TARGET/autocontroller-runtime.service" "$UNIT_DIR/autocontroller-runtime.service"
+ln -sfn "$TARGET/autocontroller-web.service" "$UNIT_DIR/autocontroller-web.service"
 ln -sfn "$TARGET/onboarding.py" "$HOME/.local/bin/autocontroller"
 systemctl --user daemon-reload
 if [[ "$MODE" == --install-only ]]; then
+ # Loads the new web code when the service already runs; it never enables or starts it.
+ systemctl --user try-restart autocontroller-web.service || true
  echo "Installed (not started). Run $HOME/.local/bin/autocontroller add or restart an existing configured service."
  exit 0
 fi
+# The web service is independent of the controller: a failure here is a warning and never blocks the controller.
+systemctl --user enable --now autocontroller-web.service || echo 'warning: autocontroller-web.service could not be enabled or started; see docs/WEB.md' >&2
 # On clean VMs this is the one entrypoint. Existing configured controllers are
 # not automatically re-onboarded; choose add explicitly to enroll another repo.
 if python3 -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1]))["projects"] else 1)' "$TARGET/config.json"; then

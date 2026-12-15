@@ -95,6 +95,7 @@ Live GitHub and AI behaviour is not verified by automated checks, and no live ru
 - Live OpenCode sessions, the real Renovate App, provider quotas and model behaviour. Issue #91's native quota-evidence collection, shared persistent state and serialized neutral-probe recovery are covered only by offline doubles; no live paid quota probe or provider recovery has been performed or is required for release validation.
 - Real Engram releases beyond the pinned `engram` v3.7.2 bundle. The VM suite installs that one pinned release through `install.sh` (`managed_runtime.py runtime install`, SHA256 verified); other Engram releases are not exercised.
 - Fresh-VM installation with the real onboarding flow (the VM suite covers systemd, lingering and reboot, but not GitHub authentication).
+- Web service (#119, [WEB.md](WEB.md)): the web unit and the `autocontroller-apply` transient unit are not run against live systemd; the proxy path is not tested against a remote proxy host; the manual password reset is not tested. The web tests cover the API offline with fake `systemctl` and `systemd-run`.
 
 Operational guidance for the items above, such as the `PATH` location of the CLI and restarting after a config change, is in [TROUBLESHOOTING.md](TROUBLESHOOTING.md) and [USAGE.md](USAGE.md).
 

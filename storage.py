@@ -33,6 +33,19 @@ from pathlib import Path
 LOG = logging.getLogger("autocontroller.storage")
 
 DB_NAME = "controller.db"
+DB_ENV = "AUTOCONTROLLER_DB"
+
+
+def role_db_path(environ, root):
+    """The controller database the managed runtime reads role rows from: AUTOCONTROLLER_DB when set (absolute),
+    else <root>/state/controller.db. One rule shared by serve and the web digest, so they always read the same file.
+    Raises ValueError for a relative override."""
+    override = environ.get(DB_ENV)
+    if override is None:
+        return Path(root) / "state" / DB_NAME
+    if not os.path.isabs(override):
+        raise ValueError(f"{DB_ENV} must be an absolute path")
+    return Path(override)
 SCHEMA_VERSION = 2
 # Read by lifecycle with ``ast`` from a target tree (never imported): keep a plain literal tuple.
 SCHEMA_READ_WRITE = (1, 2)

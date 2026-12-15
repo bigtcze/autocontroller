@@ -341,15 +341,19 @@ def fetch(out_dir: Path, *, download=_default_download) -> list[Path]:
     return written
 
 
-def state_dir(root: Path = ROOT) -> Path:
-    """Runtime state: AUTOCONTROLLER_RUNTIME_STATE (absolute) or root/state/runtime; 0700 dirs."""
+def runtime_base(root: Path = ROOT) -> Path:
+    """The runtime state directory path, without creating anything: AUTOCONTROLLER_RUNTIME_STATE or root/state/runtime."""
     override = os.environ.get(ENV_STATE)
     if override is not None:
         if not os.path.isabs(override):
             _fail(f'{ENV_STATE} must be an absolute path')
-        base = Path(override)
-    else:
-        base = Path(root) / 'state' / 'runtime'
+        return Path(override)
+    return Path(root) / 'state' / 'runtime'
+
+
+def state_dir(root: Path = ROOT) -> Path:
+    """Runtime state: AUTOCONTROLLER_RUNTIME_STATE (absolute) or root/state/runtime; 0700 dirs."""
+    base = runtime_base(root)
     for sub in (base, base / 'home', base / 'config', base / 'data', base / 'state', base / 'cache'):
         sub.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chmod(sub, 0o700)
@@ -488,8 +492,11 @@ def _check_config(config_dir: Path) -> None:
             _fail(f'managed runtime requires update "disable" in {candidate.name}')
 
 
-def managed_env(base_env, root: Path = ROOT, *, write_tool_env: bool = False) -> dict:
+def managed_env(base_env, root: Path = ROOT, *, write_tool_env: bool = False, role_rows: dict | None = None) -> dict:
     """The environment for every managed OpenCode process: isolated HOME/XDG, inline pinned config.
+
+    role_rows: the role rows the caller already read (serve passes the same rows it digests for roles_sha256).
+    None reads them from the controller database.
 
     The server environment is an allow-list (SERVER_ENV_ALLOW). Every other caller variable is dropped
     from the server. Credentials (is_credential_env) are dropped from tool commands too and are never
@@ -517,7 +524,7 @@ def managed_env(base_env, root: Path = ROOT, *, write_tool_env: bool = False) ->
         'update': 'disable',
         'share': 'disabled',
         'shell': str(Path(root) / SHELL_NAME),
-        'agent': _native_agents().derived_agents(_role_models(base_env, root)),
+        'agent': _native_agents().derived_agents(role_rows if role_rows is not None else _role_models(base_env, root)),
         # Controller-owned hidden agents (release decision, quota probe), each single-sourced in its module.
         'agents': _controller_agents(),
         # Read-only status and interrupt-only cancel for the orchestrator's own child sessions (task_tools.py).
@@ -564,14 +571,18 @@ def _controller_agents() -> dict:
 def _role_models(base_env, root: Path) -> dict:
     """Role rows from the controller database (read-only, never created). AUTOCONTROLLER_DB must be absolute."""
     import storage
-    override = base_env.get(ENV_DB)
-    if override is not None:
-        if not os.path.isabs(override):
-            _fail(f'{ENV_DB} must be an absolute path')
-        db = Path(override)
-    else:
-        db = Path(root) / 'state' / 'controller.db'
+    try:
+        db = storage.role_db_path(base_env, root)
+    except ValueError as exc:
+        _fail(str(exc))
     return storage.read_role_models(db)
+
+
+def roles_digest(rows) -> str | None:
+    """sha256 of the canonical JSON of the role rows the server was started with (None for no rows). Never raises."""
+    if rows is None:
+        return None
+    return hashlib.sha256(json.dumps(rows, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()
 
 
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -663,7 +674,10 @@ def serve(root: Path = ROOT) -> int:
         binary(name, root, verify=True)
     base = state_dir(root)
     password = _read_secret(base)
-    env = managed_env(os.environ, root, write_tool_env=True)
+    # NB7: one read of the role rows. The server is configured from these rows and roles_sha256 digests the same rows,
+    # so the digest describes what this server was started with. An unreadable database fails here, as before.
+    role_rows = _role_models(os.environ, root)
+    env = managed_env(os.environ, root, write_tool_env=True, role_rows=role_rows)
     env['OPENCODE_SERVER_PASSWORD'] = password
     server_file = base / 'server.json'
     if server_file.is_symlink() or server_file.exists():
@@ -700,12 +714,16 @@ def serve(root: Path = ROOT) -> int:
             started = _start_ticks(child.pid)
             if started is None:
                 _fail(f'cannot read the start time of managed server pid {child.pid}')
+            # roles_sha256: the role rows this server was started with (the same read as above); the web service
+            # compares it with the current database to report pending role changes (issue #119).
+            roles_sha256 = roles_digest(role_rows)
             _write_private(server_file, json.dumps({
                 'url': holder['url'],
                 'pid': child.pid,
                 'started': started,
                 'version': version,
                 'binary_sha256': lock['components']['opencode']['binary_sha256'],
+                'roles_sha256': roles_sha256,
             }, sort_keys=True) + '\n')
         returncode = child.wait()
         reader.join(timeout=5)
@@ -729,7 +747,8 @@ def _server_record(base: Path) -> dict:
         raise _Unavailable('no managed server is running; start it with `managed_runtime.py runtime serve`')
     try:
         doc = json.loads(path.read_text(encoding='utf-8'))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+        # RecursionError: a deeply nested document is unreadable, never a crash of the status read.
         raise _Unavailable(f'managed server record is unreadable: {exc}') from exc
     if not isinstance(doc, dict) or not isinstance(doc.get('url'), str) or not LOOPBACK_URL.fullmatch(doc['url']) \
             or isinstance(doc.get('pid'), bool) or not isinstance(doc.get('pid'), int) \
@@ -738,6 +757,21 @@ def _server_record(base: Path) -> dict:
     if _start_ticks(doc['pid']) != doc['started']:
         raise _Unavailable(f'managed server is not running (stale server.json, pid {doc["pid"]})')
     return doc
+
+
+def live_server_record(root: Path = ROOT) -> dict:
+    """The live managed server record (server.json) with its pid and start ticks checked. Raises ManagedRuntimeError."""
+    return _server_record(runtime_base(Path(root)))
+
+
+def live_endpoint(root: Path = ROOT) -> tuple[str, str]:
+    """(loopback URL, password) of the live managed server, for the web service's read-only runtime probe.
+
+    Reuses the client's own server.json and secret readers. Raises ManagedRuntimeError (including _Unavailable)
+    when the server is not running or its record is stale or malformed. The password is never logged.
+    """
+    base = runtime_base(Path(root))
+    return _server_record(base)['url'], _read_secret(base)
 
 
 def _client_argv(opencode: str, argv: list[str], url: str) -> list[str]:

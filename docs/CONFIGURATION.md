@@ -29,8 +29,30 @@ These apply to the whole installation. A key that is absent uses the default sho
 | `release_decision_model` | unset | Optional `provider/model`, passed as `--model` to the controller-owned tool-less agent `autocontroller-decision` for release decision, version and release-notes calls. |
 | `release_decision_timeout_seconds` | `300` | Time limit for one release decision, version or release-notes call (30–3600). |
 | `projects` | `[]` | List of per-repository objects (below). At least one enabled project is needed to run. |
+| `web` | `{"bind": "0.0.0.0", "port": 8790, "trusted_proxies": []}` | Optional web service (see the `web` keys below and [WEB.md](WEB.md)). Read by the web service only, not by the controller. |
+
+Numeric keys are read with Python `int()`: integers, whole-number strings such as `"300"` and floats (truncated) are
+accepted; JSON booleans, null, non-numeric strings and non-finite numbers are refused. The controller
+refuses to start, and the web service refuses the settings write with `422 invalid_settings` (and leaves
+`config.json` unchanged), when a value is below its minimum:
+
+- `poll_seconds`, `retry_max_seconds`, `drain_timeout_seconds`, `cycle_timeout_seconds`, `selection_timeout_seconds`: at least 1.
+- `post_cycle_seconds`, `ci_poll_seconds`, `log_keep_count`, `log_keep_days`, `log_max_bytes`: at least 0. A `post_cycle_seconds`
+  of 0 means no wait; `ci_poll_seconds` is still raised to 30 where it is used; a retention limit of 0 keeps only the newest log.
+- `release.maintenance_days` and `release.maintenance_min_renovate_prs`: 1–1000; `release_decision_timeout_seconds`: 30–3600.
 
 No new keys were added for GitHub API budgeting. The idle poll spreads each project by a fixed offset of under a tenth of `poll_seconds`, derived from its name; it is not configurable.
+
+## Web service keys (`web`)
+
+Read only by the optional web service. Unknown keys are refused. An absent key uses its default. Changes take effect
+after `systemctl --user restart autocontroller-web.service`. See [WEB.md](WEB.md).
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `bind` | `0.0.0.0` | IP address literal to listen on. |
+| `port` | `8790` | TCP port, 1–65535. |
+| `trusted_proxies` | `[]` | IP or CIDR list whose `X-Forwarded-*` headers are trusted. |
 
 ## Per-project keys
 

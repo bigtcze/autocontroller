@@ -1,6 +1,11 @@
 # Code quality
 
-- Python ≥ 3.11, standard library only. Scripts in Bash with
+- Python ≥ 3.11, standard library only. The one exception, authorized by owner
+  Issue #119, is the web service's FastAPI/uvicorn: they are hash-pinned in
+  `web-requirements.txt` and installed only into the private venv
+  `runtime/web-<sha12>/` (`python3 management.py web-env install`). Local
+  verification of the web tests needs that venv. `management.py`, the lifecycle
+  modules and the controller never import them. Scripts in Bash with
   `set -euo pipefail`; must pass `bash -n`.
 - Prefer the smallest maintainable solution that meets actual requirements.
   Reuse established tools and interfaces before adding custom mechanisms;

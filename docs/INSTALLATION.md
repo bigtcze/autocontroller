@@ -115,5 +115,6 @@ Run `autocontroller add`, or `autocontroller add URL`, from a normal terminal. E
 - Runtime data (`config.json`, `state/`, logs): inside the installed directory. These are private and must never be committed to the source repository.
 - Managed checkouts: `~/repositories`.
 - Pinned runtime packages: `~/scripts/autocontroller/runtime/`; managed runtime state: `~/scripts/autocontroller/state/runtime/` (see [RUNTIME.md](RUNTIME.md)).
-- Unit links: `~/.config/systemd/user/autocontroller.service` and `autocontroller-runtime.service`. Both are enabled by the installer; the controller unit requires the runtime unit.
+- Unit links: `~/.config/systemd/user/autocontroller.service`, `autocontroller-runtime.service` and `autocontroller-web.service`. The controller and runtime units are enabled by the installer; the controller unit requires the runtime unit. The web unit is enabled and started by the installer (outside `--install-only`); if that step fails the installer prints a warning and the controller is unaffected. See [WEB.md](WEB.md).
+- Prerequisite: `python3-venv` (on Debian and Ubuntu, `apt-get install python3-venv`) is needed for the web service's venv, including for `--install-only`.
 - CLI link: `~/.local/bin/autocontroller`. If `~/.local/bin` is not on your interactive `PATH`, use the full path.

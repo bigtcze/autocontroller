@@ -120,6 +120,16 @@ class SelectionTests(unittest.TestCase):
         with self.assertRaises(m.ControllerError):m.validate_config(cfg("example-owner/demo","ship-blocker",update_repository="example-owner/demo"))
         m.validate_config(cfg("example-owner/demo",canonical,update_repository="example-owner/demo"))
         m.validate_config(cfg("example-owner/demo","ship-blocker",update_repository="bigtcze/autocontroller"))
+    def test_numeric_globals_the_controller_reads_are_refused_with_controller_error_when_unusable(self):
+        # B1: a bad int()-read value is a ControllerError, never a bare ValueError/TypeError.
+        base={"projects":[{"name":"demo","repo":"example-owner/demo","directory":"/home/example/repositories/demo",
+                           "project_owner":"example-owner","project_number":1}]}
+        for key,value in (("poll_seconds","soon"),("poll_seconds",0),("poll_seconds",True),("retry_max_seconds",None),
+                          ("cycle_timeout_seconds",-1),("release_decision_timeout_seconds",10),
+                          ("poll_seconds",float("inf")),("release_decision_timeout_seconds",float("-inf"))):
+            with self.subTest(key=key,value=value), self.assertRaises(m.ControllerError):
+                m.validate_config({**base,key:value})
+        m.validate_config({**base,"poll_seconds":300,"post_cycle_seconds":0,"log_max_bytes":2*1024**3})
     def test_legacy_release_decision_agent_key_is_ignored_and_the_config_still_loads(self):
         # A config from before the controller-owned decision agent still names release_decision_agent.
         # The key has no effect, so the config must load, and a bad value must not fail either.

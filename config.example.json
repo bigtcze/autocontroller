@@ -12,5 +12,6 @@
   "update_repository": "bigtcze/autocontroller",
   "retry_max_seconds": 14400,
   "release_decision_timeout_seconds": 300,
+  "web": {"bind": "0.0.0.0", "port": 8790, "trusted_proxies": []},
   "projects": []
 }

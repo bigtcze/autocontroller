@@ -1,0 +1,1001 @@
+"""Real uvicorn web service over HTTP (issue #119, slice A): setup, login, CSRF, logout, password, headers, throttle.
+
+Starts `python3 management.py serve --install-root <tmp>` on 127.0.0.1 with a free port. Needs the hash-pinned web
+venv in this checkout: `python3 management.py web-env install` (network, once). Without it the tests FAIL with that
+command; they never skip.
+"""
+import http.client
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+import management as mgmt
+
+ROOT = Path(__file__).resolve().parents[1]
+PASSWORD = 'correct horse battery'
+NEW_PASSWORD = 'another long password'
+START_TIMEOUT = 30
+REQUEST_TIMEOUT = 10
+
+
+FAKE_SYSTEMCTL_SHIM = r'''#!/usr/bin/env python3
+"""systemctl shim for the web tests. `show` of the apply unit is answered from state/apply-unit.json (absent: not
+loaded). Everything else goes to tests/fake_systemctl.py, which models the controller and runtime units only.
+When $FAKE_SYSTEMCTL_DELAY_FILE exists, every call first sleeps for its seconds (B4: a slow dependency)."""
+import json
+import os
+import subprocess
+import sys
+import time
+APPLY_UNIT = 'autocontroller-apply.service'
+DELAY_FILE = os.environ.get('FAKE_SYSTEMCTL_DELAY_FILE', '')
+if DELAY_FILE and os.path.exists(DELAY_FILE):
+    time.sleep(float(open(DELAY_FILE, encoding='utf-8').read().strip() or 0))
+if len(sys.argv) >= 4 and sys.argv[1:3] == ['--user', 'show'] and APPLY_UNIT in sys.argv[3:]:
+    path = os.environ['FAKE_APPLY_UNIT_STATE']
+    if not os.path.exists(path):
+        print('LoadState=not-found', file=sys.stderr)
+        sys.exit(1)
+    unit = json.load(open(path, encoding='utf-8'))
+    for key in (a[2:] for a in sys.argv[3:] if a.startswith('-p')):
+        print(f'{key}={unit[key]}')
+    sys.exit(0)
+sys.exit(subprocess.run([sys.executable, os.environ['FAKE_SYSTEMCTL_IMPL'], *sys.argv[1:]]).returncode)
+'''
+
+
+def write_fake_systemctl(install_root: Path) -> None:
+    """A `systemctl` shim on PATH for the web server (see FAKE_SYSTEMCTL_SHIM); tests never reach the real manager."""
+    fake_bin = install_root / 'fake-bin'
+    fake_bin.mkdir(mode=0o700, exist_ok=True)
+    shim = fake_bin / 'systemctl'
+    shim.write_text(FAKE_SYSTEMCTL_SHIM, encoding='utf-8')
+    shim.chmod(0o700)
+    state = install_root / 'systemctl-state.json'
+    if not state.exists():
+        state.write_text(json.dumps({'calls': [], 'faults': []}), encoding='utf-8')
+
+
+FAKE_SYSTEMD_RUN = r'''#!/usr/bin/env python3
+"""Fake `systemd-run` for the web tests: records argv to $FAKE_SYSTEMD_RUN_LOG; exit code from $FAKE_SYSTEMD_RUN_RC."""
+import json
+import os
+import sys
+with open(os.environ['FAKE_SYSTEMD_RUN_LOG'], 'a', encoding='utf-8') as log:
+    log.write(json.dumps(sys.argv[1:]) + '\n')
+sys.exit(int(os.environ.get('FAKE_SYSTEMD_RUN_RC', '0')))
+'''
+
+
+def write_fake_systemd_run(install_root: Path) -> None:
+    """A `systemd-run` shim first on PATH (the web server's PATH). It only records argv; it never starts a unit."""
+    shim = install_root / 'fake-bin' / 'systemd-run'
+    shim.parent.mkdir(mode=0o700, exist_ok=True)
+    shim.write_text(FAKE_SYSTEMD_RUN, encoding='utf-8')
+    shim.chmod(0o700)
+
+
+def set_unit_state(install_root: Path, *, active: str, sub: str, pid: int = 0, restarts: int = 0) -> None:
+    """Script the fake controller unit's `show` result (the only unit state the web server reads)."""
+    path = install_root / 'systemctl-state.json'
+    data = json.loads(path.read_text(encoding='utf-8')) if path.exists() else {'calls': [], 'faults': []}
+    data['unit'] = {'ActiveState': active, 'SubState': sub, 'MainPID': pid, 'NRestarts': restarts}
+    data['active'] = active == 'active'
+    path.write_text(json.dumps(data), encoding='utf-8')
+
+
+def free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(('127.0.0.1', 0))
+        return probe.getsockname()[1]
+
+
+class WebServer:
+    """One real `management.py serve` process bound to loopback, with a temporary install root."""
+
+    def __init__(self, install_root: Path, port: int, *, extra: dict | None = None, trusted=None, bind='127.0.0.1',
+                 env_extra: dict | None = None):
+        self.install_root = install_root
+        self.port = port
+        self.process = None
+        self.extra = extra or {}
+        self.trusted = trusted or []
+        self.bind = bind
+        self.env_extra = env_extra or {}
+
+    def __enter__(self):
+        config = {'web': {'bind': self.bind, 'port': self.port, 'trusted_proxies': self.trusted}, **self.extra}
+        (self.install_root / 'config.json').write_text(json.dumps(config), encoding='utf-8')
+        # Every unit query goes to the fake systemctl (first on PATH) and its state file, never the real user manager.
+        env = {'PATH': f'{self.install_root / "fake-bin"}{os.pathsep}{os.environ.get("PATH", "")}',
+               'HOME': str(self.install_root), 'PYTHONUNBUFFERED': '1',
+               'FAKE_SYSTEMCTL_STATE': str(self.install_root / 'systemctl-state.json'),
+               'FAKE_SYSTEMD_RUN_LOG': str(self.install_root / 'systemd-run.log'),
+               'FAKE_SYSTEMCTL_IMPL': str(ROOT / 'tests' / 'fake_systemctl.py'),
+               'FAKE_APPLY_UNIT_STATE': str(self.install_root / 'apply-unit.json'),
+               **self.env_extra}
+        write_fake_systemctl(self.install_root)
+        write_fake_systemd_run(self.install_root)
+        self.process = subprocess.Popen(
+            [sys.executable, str(ROOT / 'management.py'), 'serve', '--install-root', str(self.install_root)],
+            cwd=str(ROOT), env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        deadline = time.monotonic() + START_TIMEOUT
+        while time.monotonic() < deadline:
+            if self.process.poll() is not None:
+                raise AssertionError(f'web service exited early: {self.process.stderr.read()[-600:]}')
+            try:
+                self.request('GET', '/api/v1/health')
+                return self
+            except OSError:
+                time.sleep(0.1)
+        self.close()
+        raise AssertionError('web service did not start listening within 30 s')
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def close(self):
+        if self.process is not None and self.process.poll() is None:
+            self.process.terminate()
+            try:
+                self.process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait(timeout=10)
+        if self.process is not None and self.process.stderr:
+            self.process.stderr.close()
+
+    def request(self, method, path, body=None, headers=None):
+        conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=REQUEST_TIMEOUT)
+        try:
+            data = None
+            head = dict(headers or {})
+            if body is not None:
+                data = json.dumps(body).encode('utf-8')
+                head.setdefault('Content-Type', 'application/json')
+            conn.request(method, path, body=data, headers=head)
+            response = conn.getresponse()
+            raw = response.read()
+            return response.status, {name.lower(): value for name, value in response.getheaders()}, raw
+        finally:
+            conn.close()
+
+
+def cookie_of(headers: dict) -> str:
+    for name, value in headers.items():
+        if name.lower() == 'set-cookie' and value.startswith(mgmt.SESSION_COOKIE + '='):
+            return value.split(';', 1)[0].split('=', 1)[1]
+    raise AssertionError('no session cookie in response')
+
+
+class WebTestBase(unittest.TestCase):
+    """Shared by the HTTP test classes: the venv must exist (the tests fail, never skip) and one admin setup helper."""
+
+    @classmethod
+    def setUpClass(cls):
+        venv = mgmt.web_venv_dir(ROOT)
+        if not mgmt.python_of(venv).is_file():
+            raise AssertionError(f'web venv missing; run: python3 {ROOT / "management.py"} web-env install')
+
+    def fixture_install(self, *, trusted=None, bind='127.0.0.1', env_extra=None):
+        root = Path(tempfile.mkdtemp(prefix='ac-web-b-'))
+        self.addCleanup(shutil.rmtree, root, True)
+        (root / 'state').mkdir(mode=0o700)
+        project = {'name': 'example-project', 'repo': 'example-owner/example-project',
+                   'directory': '/home/example/repositories/example-project', 'project_owner': 'example-owner',
+                   'project_number': 1, 'enabled': True}
+        extra = {'projects': [project], 'poll_seconds': 300, 'opencode': {'provider_api_key': 'fixture-secret'}}
+        server = WebServer(root, free_port(), extra=extra, trusted=trusted or [], bind=bind, env_extra=env_extra)
+        server.__enter__()
+        self.addCleanup(server.close)
+        return root, server
+
+    def admin(self, root, server):
+        """Completes first-run setup through the real token file; returns (session headers, CSRF token)."""
+        token = (root / 'state' / 'web' / 'setup-token').read_text(encoding='utf-8').strip()
+        status, headers, raw = server.request('POST', '/api/v1/setup', {'token': token, 'password': PASSWORD})
+        self.assertEqual(status, 200, raw)
+        return {'Cookie': f'{mgmt.SESSION_COOKIE}={cookie_of(headers)}'}, json.loads(raw)['csrf_token']
+
+
+class WebServiceTests(WebTestBase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix='ac-web-'))
+        self.server = WebServer(self.root, free_port())
+        self.server.__enter__()
+        self.addCleanup(self.cleanup_server)
+
+    def cleanup_server(self):
+        self.server.close()
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def setup_admin(self) -> tuple:
+        token = (self.root / 'state' / 'web' / 'setup-token').read_text(encoding='utf-8').strip()
+        status, headers, raw = self.server.request('POST', '/api/v1/setup',
+                                                   {'token': token, 'password': PASSWORD})
+        self.assertEqual(status, 200, raw)
+        return cookie_of(headers), json.loads(raw)['csrf_token']
+
+    def test_health_is_minimal_and_setup_is_required_on_a_fresh_install(self):
+        status, _, raw = self.server.request('GET', '/api/v1/health')
+        self.assertEqual((status, json.loads(raw)), (200, {'status': 'ok'}))
+        status, _, raw = self.server.request('GET', '/api/v1/setup')
+        self.assertEqual(json.loads(raw), {'required': True})
+
+    def test_wrong_setup_token_is_refused_and_right_token_creates_the_admin(self):
+        status, _, _ = self.server.request('POST', '/api/v1/setup',
+                                           {'token': 'wrong-token-value-0000', 'password': PASSWORD})
+        self.assertEqual(status, 403)
+        self.assertFalse((self.root / 'state' / 'web' / 'auth.json').exists())
+        # NB10: a token shorter than 16 characters is rejected by validation before any token comparison.
+        status, _, _ = self.server.request('POST', '/api/v1/setup', {'token': 'wrong', 'password': PASSWORD})
+        self.assertEqual(status, 422)
+        self.assertFalse((self.root / 'state' / 'web' / 'auth.json').exists())
+        self.setup_admin()
+        status, _, raw = self.server.request('POST', '/api/v1/setup',
+                                             {'token': 'again-setup-token-0', 'password': PASSWORD})
+        self.assertEqual(status, 409, raw)
+
+    def test_login_session_csrf_and_logout(self):
+        cookie, csrf = self.setup_admin()
+        session_headers = {'Cookie': f'{mgmt.SESSION_COOKIE}={cookie}'}
+        status, _, _ = self.server.request('GET', '/api/v1/session', headers=session_headers)
+        self.assertEqual(status, 200)
+
+        status, _, _ = self.server.request('POST', '/api/v1/logout', {}, headers=session_headers)
+        self.assertEqual(status, 403, 'logout without X-CSRF-Token must be refused')
+        status, _, _ = self.server.request('POST', '/api/v1/logout', {},
+                                           headers={**session_headers, 'X-CSRF-Token': csrf})
+        self.assertEqual(status, 200)
+        status, _, _ = self.server.request('GET', '/api/v1/session', headers=session_headers)
+        self.assertEqual(status, 401, 'logout must delete the server-side session')
+
+        status, headers, _ = self.server.request('POST', '/api/v1/login', {'password': PASSWORD})
+        self.assertEqual(status, 200)
+        self.assertIn('HttpOnly', headers.get('set-cookie', ''))
+        self.assertIn('SameSite=strict', headers.get('set-cookie', ''))
+        self.assertNotIn('Secure', headers.get('set-cookie', ''), 'http origin must not get a Secure cookie')
+
+    def test_wrong_password_is_refused_and_repeated_failures_are_throttled_over_http(self):
+        self.setup_admin()
+        for _ in range(mgmt.LOGIN_FAILURES):
+            status, _, _ = self.server.request('POST', '/api/v1/login', {'password': 'wrong password here'})
+            self.assertEqual(status, 401)
+        status, headers, raw = self.server.request('POST', '/api/v1/login', {'password': PASSWORD})
+        self.assertEqual(status, 429, raw)
+        self.assertGreaterEqual(int(headers['retry-after']), 1)
+
+    def test_csrf_is_required_for_password_change_and_other_sessions_are_revoked(self):
+        cookie, csrf = self.setup_admin()
+        session = {'Cookie': f'{mgmt.SESSION_COOKIE}={cookie}'}
+        _, headers, raw = self.server.request('POST', '/api/v1/login', {'password': PASSWORD})
+        other = cookie_of(headers)
+        other_session = {'Cookie': f'{mgmt.SESSION_COOKIE}={other}'}
+
+        body = {'current_password': PASSWORD, 'new_password': NEW_PASSWORD}
+        status, _, _ = self.server.request('POST', '/api/v1/password', body, headers=session)
+        self.assertEqual(status, 403)
+        status, _, _ = self.server.request('POST', '/api/v1/password', body,
+                                           headers={**session, 'X-CSRF-Token': csrf})
+        self.assertEqual(status, 200)
+
+        status, _, _ = self.server.request('GET', '/api/v1/session', headers=other_session)
+        self.assertEqual(status, 401, 'password change must invalidate the other sessions')
+        status, _, _ = self.server.request('GET', '/api/v1/session', headers=session)
+        self.assertEqual(status, 200)
+        status, _, _ = self.server.request('POST', '/api/v1/login', {'password': NEW_PASSWORD})
+        self.assertEqual(status, 200)
+
+    def test_security_headers_and_no_store_on_api_responses(self):
+        status, headers, _ = self.server.request('GET', '/api/v1/health')
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get('x-content-type-options'), 'nosniff')
+        self.assertEqual(headers.get('x-frame-options'), 'DENY')
+        self.assertEqual(headers.get('referrer-policy'), 'same-origin')
+        self.assertIn("default-src 'self'", headers.get('content-security-policy', ''))
+        self.assertEqual(headers.get('cache-control'), 'no-store')
+        self.assertNotIn('server', headers)
+
+    def test_mutations_require_json_and_a_matching_origin(self):
+        status, _, _ = self.server.request('POST', '/api/v1/login', None,
+                                           headers={'Content-Type': 'text/plain'})
+        self.assertEqual(status, 415)
+        status, _, _ = self.server.request('POST', '/api/v1/login', {'password': PASSWORD},
+                                           headers={'Origin': 'https://attacker.example.invalid'})
+        self.assertEqual(status, 403)
+
+    def test_openapi_schema_needs_a_session_and_docs_pages_are_not_the_schema(self):
+        status, _, _ = self.server.request('GET', '/api/v1/openapi.json')
+        self.assertEqual(status, 401)
+        for path in ('/docs', '/redoc', '/openapi.json'):
+            with self.subTest(path=path):
+                status, _, raw = self.server.request('GET', path)
+                self.assertNotIn(b'"openapi"', raw)
+                self.assertNotIn(b'"paths"', raw)
+
+
+_ROUTE_LISTING = r'''
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import web_app, management as mgmt
+from pathlib import Path
+app = web_app.create_app(Path(sys.argv[2]), mgmt.web_defaults())
+out = []
+for route in app.routes:
+    path = getattr(route, 'path', '')
+    if path.startswith('/api/v1/'):
+        for method in sorted(getattr(route, 'methods', ()) - {'HEAD', 'OPTIONS'}):
+            out.append([method, path])
+print(json.dumps(out))
+'''
+
+
+def _app_routes(install_root: Path):
+    """(method, path) for every /api/v1 route of the real app, built by the venv python (FastAPI lives there).
+
+    Runs in a subprocess with a timeout; the test fails (never skips) if the listing cannot be produced.
+    """
+    venv_python = mgmt.python_of(mgmt.web_venv_dir(ROOT))
+    proc = subprocess.run([str(venv_python), '-I', '-c', _ROUTE_LISTING, str(ROOT), str(install_root)],
+                          capture_output=True, text=True, timeout=60, check=False)
+    if proc.returncode != 0:
+        raise AssertionError(f'route listing failed: {proc.stderr[-600:]}')
+    return [tuple(item) for item in json.loads(proc.stdout)]
+
+
+def _concrete(path: str) -> str:
+    """Fill route parameters with safe sample values so the request reaches the auth check."""
+    return path.replace('{name}', 'example-project').replace('{file_name}', 'cycle.log').replace('{role}', 'oracle')
+
+
+class SlicePlusWebTests(WebTestBase):
+    """Slice B over real HTTP: fixture install, controller-stopped reads, proxy/SSE, independence, auth iteration."""
+
+    def with_database(self, root):
+        """A current-schema controller.db (the same creator the controller's activation uses). Roles need it."""
+        import storage
+        storage.create_database(root / 'state' / storage.DB_NAME, origin='fresh', now=1.0)
+        return root / 'state' / storage.DB_NAME
+
+    def test_every_api_route_refuses_requests_without_a_session(self):
+        root, server = self.fixture_install()
+        routes = _app_routes(root)
+        self.assertTrue(routes, 'the app exposes API routes')
+        public = {('GET', '/api/v1/health'), ('GET', '/api/v1/setup'), ('POST', '/api/v1/setup'),
+                  ('POST', '/api/v1/login')}
+        for method, path in routes:
+            if (method, path) in public:
+                continue
+            with self.subTest(method=method, path=path):
+                status, _, _ = server.request(method, _concrete(path), body={} if method != 'GET' else None,
+                                              headers={'Content-Type': 'application/json'})
+                self.assertEqual(status, 401, f'{method} {path} must need a session')
+
+    def test_controller_stopped_reads_work_and_runtime_is_503(self):
+        root, server = self.fixture_install()
+        headers, _ = self.admin(root, server)
+        for path in ('/api/v1/status', '/api/v1/projects', '/api/v1/projects/example-project/diagnostics',
+                     '/api/v1/projects/example-project/logs', '/api/v1/engram', '/api/v1/roles',
+                     '/api/v1/settings', '/api/v1/projects/example-project/recovery'):
+            with self.subTest(path=path):
+                status, _, raw = server.request('GET', path, headers=headers)
+                self.assertEqual(status, 200, raw)
+        status, _, raw = server.request('GET', '/api/v1/runtime', headers=headers)
+        self.assertEqual(status, 503, raw)
+        self.assertEqual(json.loads(raw)['error'], 'runtime_unavailable')
+
+    def fake_controller(self, root):
+        """A live stand-in for the controller process: a sleeping child whose identity ready.json records.
+
+        Returns the Popen. The test kills it to model a controller failure; the web service must report and keep serving.
+        """
+        proc = subprocess.Popen([sys.executable, '-c', 'import time\ntime.sleep(600)'])
+        # Cleanups run last-in first-out: the kill must be registered after the wait so it runs first.
+        self.addCleanup(proc.wait)
+        self.addCleanup(lambda: proc.poll() is None and proc.kill())
+        # Field 22 (starttime) after the last ')', the same rule as lifecycle.process_start_ticks.
+        ticks = int(Path(f'/proc/{proc.pid}/stat').read_text().rsplit(')', 1)[1].split()[19])
+        (root / 'state').mkdir(exist_ok=True)
+        (root / 'state' / 'ready.json').write_text(json.dumps(
+            {'schema': 1, 'pid': proc.pid, 'started': ticks, 'config_sha256': None}), encoding='utf-8')
+        set_unit_state(root, active='active', sub='running', pid=proc.pid)
+        return proc
+
+    def test_controller_failure_and_restart_keep_the_same_session(self):
+        root, server = self.fixture_install()
+        headers, csrf = self.admin(root, server)
+        proc = self.fake_controller(root)
+        status, _, raw = server.request('GET', '/api/v1/status', headers=headers)
+        self.assertEqual(status, 200, raw)
+        self.assertTrue(json.loads(raw)['controller']['running'])
+
+        proc.kill()
+        proc.wait()
+        set_unit_state(root, active='activating', sub='auto-restart', pid=0, restarts=1)
+        status, _, raw = server.request('GET', '/api/v1/status', headers=headers)
+        self.assertEqual(status, 200, 'a dead controller is reported, not an error for the panel')
+        self.assertFalse(json.loads(raw)['controller']['running'])
+
+        self.fake_controller(root)
+        set_unit_state(root, active='active', sub='running', pid=0, restarts=1)
+        status, _, raw = server.request('GET', '/api/v1/status', headers=headers)
+        self.assertEqual(status, 200, raw)
+        self.assertTrue(json.loads(raw)['controller']['running'])
+        # The same browser session still works after the controller restarted; CSRF unchanged.
+        status, _, _ = server.request('GET', '/api/v1/session', headers=headers)
+        self.assertEqual(status, 200)
+
+    def test_engram_unavailable_is_reported_without_failing_the_panel(self):
+        root, server = self.fixture_install()
+        headers, _ = self.admin(root, server)
+        memory = root / 'state' / 'memory'
+        memory.mkdir(mode=0o700, parents=True)
+        (memory / 'health.json').write_text('{not json', encoding='utf-8')
+        status, _, raw = server.request('GET', '/api/v1/engram', headers=headers)
+        self.assertEqual(status, 200, raw)
+        self.assertIn(json.loads(raw).get('state'), ('unknown', 'stopped', 'failed', 'unhealthy', 'retrying'))
+        status, _, raw = server.request('GET', '/api/v1/status', headers=headers)
+        self.assertEqual(status, 200, raw)
+
+    def test_web_restart_leaves_a_fake_controller_and_its_checkpoint_untouched(self):
+        root, server = self.fixture_install()
+        headers, _ = self.admin(root, server)
+        proc = self.fake_controller(root)
+        import storage
+        db = root / 'state' / storage.DB_NAME
+        storage.create_database(db, origin='fresh', now=1.0)
+        db_before = db.read_bytes()
+        ready_before = (root / 'state' / 'ready.json').read_bytes()
+
+        server.close()
+        status_code = server.process.poll() if server.process else None
+        self.assertIsNotNone(status_code, 'the web service stopped')
+        self.assertIsNone(proc.poll(), 'stopping the web service must not stop the controller')
+        self.assertEqual(db.read_bytes(), db_before, 'the web service must not write controller.db')
+        self.assertEqual((root / 'state' / 'ready.json').read_bytes(), ready_before)
+
+        restarted = WebServer(root, free_port(), extra={'projects': [], 'poll_seconds': 300})
+        restarted.__enter__()
+        self.addCleanup(restarted.close)
+        self.assertIsNone(proc.poll(), 'the controller process is still alive after the web restart')
+        status, _, raw = restarted.request('GET', '/api/v1/status', headers=headers)
+        self.assertEqual(status, 401, 'the restart keeps the store but a new process needs a fresh login')
+        self.assertEqual(db.read_bytes(), db_before)
+
+    def test_roles_put_and_delete_round_trip_over_http_and_an_invalid_model_writes_nothing(self):
+        root, server = self.fixture_install()
+        headers, csrf = self.admin(root, server)
+        db = self.with_database(root)
+        mutate = {**headers, 'X-CSRF-Token': csrf}
+        status, _, raw = server.request('PUT', '/api/v1/roles/oracle', {'model': 'example-provider/big-model',
+                                                                       'variant': 'high'}, headers=mutate)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(json.loads(raw)['roles']['oracle'], {'model': 'example-provider/big-model', 'variant': 'high'})
+        status, _, raw = server.request('GET', '/api/v1/roles', headers=headers)
+        self.assertEqual(json.loads(raw)['roles']['oracle']['model'], 'example-provider/big-model')
+        status, _, raw = server.request('DELETE', '/api/v1/roles/oracle',
+                                        headers={**mutate, 'Content-Type': 'application/json'})
+        self.assertEqual(status, 200, raw)
+        self.assertIsNone(json.loads(raw)['roles']['oracle'])
+
+        before = db.read_bytes()
+        status, _, raw = server.request('PUT', '/api/v1/roles/oracle', {'model': 'not a model'}, headers=mutate)
+        self.assertEqual(status, 409, raw)
+        status, _, raw = server.request('PUT', '/api/v1/roles/not-a-role', {'model': 'example-provider/big-model'},
+                                        headers=mutate)
+        self.assertEqual(status, 409, raw)
+        self.assertEqual(db.read_bytes(), before, 'a refused role write must not modify controller.db')
+
+    def test_roles_write_is_refused_for_a_schema_one_database_and_nothing_changes(self):
+        root, server = self.fixture_install()
+        headers, csrf = self.admin(root, server)
+        db = self.with_database(root)
+        import sqlite3
+        conn = sqlite3.connect(db)
+        conn.execute('PRAGMA user_version = 1')
+        conn.commit()
+        conn.close()
+        before = db.read_bytes()
+        status, _, raw = server.request('PUT', '/api/v1/roles/oracle', {'model': 'example-provider/big-model'},
+                                        headers={**headers, 'X-CSRF-Token': csrf})
+        self.assertEqual(status, 409, raw)
+        self.assertIn('schema', json.loads(raw)['detail'])
+        self.assertEqual(db.read_bytes(), before)
+
+    def test_recovery_without_owned_work_is_409_and_nothing_is_written_while_the_controller_is_stopped(self):
+        root, server = self.fixture_install()
+        headers, csrf = self.admin(root, server)
+        self.with_database(root)
+        mutate = {**headers, 'X-CSRF-Token': csrf}
+        status, _, raw = server.request('POST', '/api/v1/projects/example-project/recovery', {}, headers=mutate)
+        self.assertEqual(status, 409, raw)
+        self.assertIn('no unfinished work', json.loads(raw)['detail'])
+        mailbox = root / 'state' / 'projects' / 'example-project'
+        self.assertFalse(any(mailbox.rglob('*recovery*')) if mailbox.exists() else False,
+                         'no recovery request is written when there is no owned task')
+        status, _, raw = server.request('GET', '/api/v1/projects/example-project/recovery', headers=headers)
+        self.assertEqual(status, 200, raw)
+        self.assertIsNone(json.loads(raw)['pending'])
+
+    def test_recovery_unknown_project_is_404_over_http(self):
+        root, server = self.fixture_install()
+        headers, csrf = self.admin(root, server)
+        status, _, raw = server.request('POST', '/api/v1/projects/no-such-project/recovery', {},
+                                        headers={**headers, 'X-CSRF-Token': csrf})
+        self.assertEqual(status, 404, raw)
+
+    def test_logs_list_and_tail_over_http_refuse_traversal_and_symlinks(self):
+        root, server = self.fixture_install()
+        headers, _ = self.admin(root, server)
+        logs = root / 'state' / 'projects' / 'example-project' / 'logs'
+        logs.mkdir(mode=0o700, parents=True)
+        (logs / 'cycle-1.log').write_text('line one\nline two\n', encoding='utf-8')
+        outside = root / 'outside-secret.txt'
+        outside.write_text('do not serve me', encoding='utf-8')
+        (logs / 'link.log').symlink_to(outside)
+
+        status, _, raw = server.request('GET', '/api/v1/projects/example-project/logs', headers=headers)
+        self.assertEqual(status, 200, raw)
+        names = [entry['name'] for entry in json.loads(raw)['logs']]
+        self.assertEqual(names, ['cycle-1.log'], 'symlinks are never listed')
+
+        status, _, raw = server.request('GET', '/api/v1/projects/example-project/logs/cycle-1.log', headers=headers)
+        self.assertEqual(status, 200)
+        self.assertEqual(raw, b'line one\nline two\n')
+
+        for bad in ('link.log', '..%2Foutside-secret.txt', '.hidden', 'cycle-1.log%00'):
+            with self.subTest(file=bad):
+                status, _, raw = server.request('GET', f'/api/v1/projects/example-project/logs/{bad}', headers=headers)
+                self.assertIn(status, (404, 422), raw)
+                self.assertNotIn(b'do not serve me', raw)
+
+    def test_logout_ends_an_open_event_stream(self):
+        # NB1: the stream re-checks the session each loop, so logout ends it within one poll (SSE_POLL_SECONDS = 2).
+        root, server = self.fixture_install()
+        headers, csrf = self.admin(root, server)
+        conn = http.client.HTTPConnection('127.0.0.1', server.port, timeout=REQUEST_TIMEOUT)
+        try:
+            conn.request('GET', '/api/v1/events', headers=headers)
+            response = conn.getresponse()
+            self.assertEqual(response.status, 200)
+            first = b''
+            while not first.endswith(b'\n\n'):
+                line = response.fp.readline()
+                if not line:
+                    raise AssertionError('stream ended before its first event')
+                first += line
+            self.assertIn(b'event: status', first)
+            status, _, raw = server.request('POST', '/api/v1/logout', {}, headers={**headers, 'X-CSRF-Token': csrf})
+            self.assertEqual(status, 200, raw)
+            # Within a few polls (SSE_POLL_SECONDS = 2) the stream must end: readline returns b'' at EOF.
+            ended = False
+            for _ in range(10):
+                if not response.fp.readline():
+                    ended = True
+                    break
+            self.assertTrue(ended, 'the stream must end after logout, not stay open')
+        finally:
+            conn.close()
+
+    def test_sse_emits_a_new_status_event_after_a_change(self):
+        root, server = self.fixture_install()
+        headers, _ = self.admin(root, server)
+        conn = http.client.HTTPConnection('127.0.0.1', server.port, timeout=REQUEST_TIMEOUT)
+        try:
+            conn.request('GET', '/api/v1/events', headers=headers)
+            response = conn.getresponse()
+            try:
+                self.assertEqual(response.status, 200)
+
+                def next_event():
+                    data = b''
+                    while True:
+                        line = response.fp.readline()
+                        if not line:
+                            raise AssertionError(f'stream ended: {data!r}')
+                        data += line
+                        if data.endswith(b'\n\n') and b'event:' in data:
+                            return data
+
+                first = next_event()
+                self.assertIn(b'event: status', first)
+                # A change in the status snapshot (an apply record appears) must produce a new status event.
+                (root / 'state' / 'apply.json').write_text(json.dumps(
+                    {'schema': 1, 'status': 'applied', 'message': 'ok', 'at': 9}), encoding='utf-8')
+                second = next_event()
+                self.assertIn(b'"applied"', second)
+            finally:
+                response.close()
+        finally:
+            conn.close()
+
+    def test_pending_config_and_roles_are_reported_in_status_over_http(self):
+        root, server = self.fixture_install()
+        headers, _ = self.admin(root, server)
+        status, _, raw = server.request('GET', '/api/v1/status', headers=headers)
+        self.assertEqual(status, 200, raw)
+        pending = json.loads(raw)['pending']
+        # No controller and no runtime running: nothing is pending, and nothing is guessed.
+        self.assertEqual(pending, {'config': False, 'roles': False})
+
+        self.fake_controller(root)
+        status, _, raw = server.request('GET', '/api/v1/status', headers=headers)
+        pending = json.loads(raw)['pending']
+        self.assertEqual(pending['config'], 'unknown', 'a marker without a digest is unknown, never guessed')
+
+        marker = root / 'state' / 'ready.json'
+        doc = json.loads(marker.read_text(encoding='utf-8'))
+        doc['config_sha256'] = 'f' * 64
+        marker.write_text(json.dumps(doc), encoding='utf-8')
+        status, _, raw = server.request('GET', '/api/v1/status', headers=headers)
+        self.assertEqual(json.loads(raw)['pending']['config'], True,
+                         'a running controller that loaded a different config is pending')
+
+        # A deeply nested marker or server record is unreadable, not a 500 (RecursionError is not a ValueError).
+        marker.write_text('[' * 100000, encoding='utf-8')
+        runtime = root / 'state' / 'runtime'
+        runtime.mkdir(parents=True)
+        (runtime / 'server.json').write_text('[' * 100000, encoding='utf-8')
+        status, _, raw = server.request('GET', '/api/v1/status', headers=headers)
+        self.assertEqual(status, 200, raw[:200])
+        body = json.loads(raw)
+        self.assertFalse(body['controller']['running'])
+        self.assertFalse(body['runtime']['live'])
+
+    def test_lifecycle_lock_held_is_409_busy_over_http_and_nothing_is_written(self):
+        import fcntl
+        root, server = self.fixture_install()
+        headers, csrf = self.admin(root, server)
+        status, _, raw = server.request('GET', '/api/v1/settings', headers=headers)
+        doc = json.loads(raw)
+        before = (root / 'config.json').read_bytes()
+        held = open(root / 'lifecycle.lock', 'a')
+        self.addCleanup(held.close)
+        fcntl.flock(held, fcntl.LOCK_EX)
+        status, _, raw = server.request('PATCH', '/api/v1/settings', {'revision': doc['revision'],
+                                                                      'changes': {'poll_seconds': 90}},
+                                        headers={**headers, 'X-CSRF-Token': csrf})
+        self.assertEqual(status, 409, raw)
+        self.assertEqual(json.loads(raw)['error'], 'busy')
+        self.assertEqual((root / 'config.json').read_bytes(), before)
+
+    def test_apply_post_launches_the_transient_unit_with_the_expected_argv(self):
+        root, server = self.fixture_install()
+        headers, csrf = self.admin(root, server)
+        mutate = {**headers, 'X-CSRF-Token': csrf}
+        status, _, raw = server.request('POST', '/api/v1/apply', {}, headers=mutate)
+        self.assertEqual(status, 202, raw)
+        lines = (root / 'systemd-run.log').read_text(encoding='utf-8').splitlines()
+        self.assertEqual(len(lines), 1)
+        argv = json.loads(lines[0])
+        self.assertEqual(argv[:5], ['--user', '--unit=autocontroller-apply', '--collect', '--quiet', '--'])
+        self.assertEqual(argv[5:], [mgmt.SYSTEM_PYTHON, str(root / 'onboarding.py'), 'apply', '--yes'])
+
+    def test_apply_post_requires_csrf_and_a_session(self):
+        root, server = self.fixture_install()
+        headers, _ = self.admin(root, server)
+        status, _, _ = server.request('POST', '/api/v1/apply', {}, headers=headers)
+        self.assertEqual(status, 403)
+        status, _, _ = server.request('POST', '/api/v1/apply', {}, headers={})
+        self.assertEqual(status, 401)
+        self.assertFalse((root / 'systemd-run.log').exists(), 'a refused request must not launch an apply')
+
+    def test_apply_while_a_unit_is_loaded_is_409_and_launches_nothing(self):
+        root, server = self.fixture_install()
+        headers, csrf = self.admin(root, server)
+        # The apply unit is loaded and activating (the shim answers `show` for it from this file).
+        (root / 'apply-unit.json').write_text(json.dumps(
+            {'ActiveState': 'activating', 'SubState': 'start', 'MainPID': 0, 'NRestarts': 0}), encoding='utf-8')
+        status, _, raw = server.request('POST', '/api/v1/apply', {}, headers={**headers, 'X-CSRF-Token': csrf})
+        self.assertEqual(status, 409, raw)
+        self.assertEqual(json.loads(raw)['error'], 'busy')
+        self.assertFalse((root / 'systemd-run.log').exists())
+
+    def test_systemd_run_failure_is_503_not_a_server_error(self):
+        root, server = self.fixture_install(env_extra={'FAKE_SYSTEMD_RUN_RC': '1'})
+        headers, csrf = self.admin(root, server)
+        status, _, raw = server.request('POST', '/api/v1/apply', {}, headers={**headers, 'X-CSRF-Token': csrf})
+        self.assertEqual(status, 503, raw)
+        self.assertEqual(json.loads(raw)['error'], 'runtime_unavailable')
+
+    def test_health_answers_promptly_while_a_slow_status_call_is_in_flight(self):
+        # B4: a hung dependency (systemctl sleeping 3 s) must not freeze the whole service.
+        import threading
+        scratch = Path(tempfile.mkdtemp(prefix='ac-web-delay-'))
+        self.addCleanup(shutil.rmtree, scratch, True)
+        delay = scratch / 'systemctl-delay'
+        # Each `status` runs several systemctl calls; 2 s each keeps the whole /status inside the 10 s client timeout.
+        delay.write_text('2', encoding='utf-8')
+        # The shim reads the delay file on each call; the server is launched with its path in the environment.
+        root, server = self.fixture_install(env_extra={'FAKE_SYSTEMCTL_DELAY_FILE': str(delay)})
+        headers, _ = self.admin(root, server)
+        result = {}
+
+        def fetch_status():
+            result['status'] = server.request('GET', '/api/v1/status', headers=headers)[0]
+
+        worker = threading.Thread(target=fetch_status)
+        worker.start()
+        time.sleep(0.5)  # let /status reach the sleeping systemctl
+        started = time.monotonic()
+        health_status, _, _ = server.request('GET', '/api/v1/health')
+        health_seconds = time.monotonic() - started
+        self.assertTrue(worker.is_alive(), 'health must answer while /status is still in flight')
+        worker.join(timeout=60)
+        self.assertEqual(health_status, 200)
+        self.assertLess(health_seconds, 1.0, 'health must not wait for the slow status call')
+        self.assertEqual(result.get('status'), 200)
+
+    def test_request_bodies_over_the_limit_are_refused_with_413_before_parsing(self):
+        # B3: an unauthenticated route, a body far over BODY_MAX_BYTES; the limit applies before any handler runs.
+        root, server = self.fixture_install()
+        # The limit (web_app.BODY_MAX_BYTES, 1 MiB) is checked here without importing the venv-only adapter.
+        oversized = b'{"password": "' + b'a' * (1024 * 1024 + 1) + b'"}'
+        conn = http.client.HTTPConnection('127.0.0.1', server.port, timeout=REQUEST_TIMEOUT)
+        try:
+            conn.request('POST', '/api/v1/login', body=oversized, headers={'Content-Type': 'application/json'})
+            response = conn.getresponse()
+            raw = response.read()
+        finally:
+            conn.close()
+        self.assertEqual(response.status, 413, raw)
+        self.assertNotIn(b'invalid_credentials', raw)
+
+    def test_status_reports_the_apply_record_over_http(self):
+        root, server = self.fixture_install()
+        headers, _ = self.admin(root, server)
+        (root / 'state' / 'apply.json').write_text(json.dumps(
+            {'schema': 1, 'status': 'failed', 'message': 'drain timed out', 'at': 5}), encoding='utf-8')
+        status, _, raw = server.request('GET', '/api/v1/status', headers=headers)
+        self.assertEqual(status, 200, raw)
+        apply = json.loads(raw)['apply']
+        self.assertEqual(apply['record']['status'], 'failed')
+        # NB5: the apply transient unit's own state is reported next to the record (fake shim: not loaded here).
+        self.assertEqual(apply['unit'], {'state': 'unknown'})
+        # Loaded and running: the shim answers `show` for the apply unit from apply-unit.json.
+        (root / 'apply-unit.json').write_text(json.dumps({'ActiveState': 'active', 'SubState': 'running',
+                                                          'MainPID': 4242, 'NRestarts': 0}), encoding='utf-8')
+        status, _, raw = server.request('GET', '/api/v1/status', headers=headers)
+        self.assertEqual(status, 200, raw)
+        # lifecycle.unit_state parses NRestarts to an int; the status reports that typed value.
+        self.assertEqual(json.loads(raw)['apply']['unit'], {'state': 'active', 'sub': 'running', 'restarts': 0})
+
+    def test_settings_form_and_json_writes_agree_and_redact_over_http(self):
+        root, server = self.fixture_install()
+        headers, csrf = self.admin(root, server)
+        status, _, raw = server.request('GET', '/api/v1/settings', headers=headers)
+        self.assertEqual(status, 200)
+        doc = json.loads(raw)
+        self.assertEqual(doc['config']['opencode']['provider_api_key'], mgmt.REDACTED)
+        self.assertNotIn(b'fixture-secret', raw)
+        mutate = {**headers, 'X-CSRF-Token': csrf}
+        status, _, raw = server.request('PATCH', '/api/v1/settings',
+                                        {'revision': doc['revision'], 'changes': {'poll_seconds': 90}}, headers=mutate)
+        self.assertEqual(status, 200, raw)
+        after_patch = json.loads(raw)
+        status, _, raw = server.request('PUT', '/api/v1/settings',
+                                        {'revision': after_patch['revision'], 'config': {
+                                            **after_patch['config'], 'poll_seconds': 60}}, headers=mutate)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(json.loads((root / 'config.json').read_text(encoding='utf-8'))['poll_seconds'], 60)
+        self.assertEqual(json.loads((root / 'config.json').read_text(encoding='utf-8'))['opencode']['provider_api_key'],
+                         'fixture-secret', 'a redacted placeholder must keep the stored credential')
+
+    def test_settings_with_an_unusable_numeric_value_is_422_over_http_and_nothing_is_written(self):
+        root, server = self.fixture_install()
+        headers, csrf = self.admin(root, server)
+        status, _, raw = server.request('GET', '/api/v1/settings', headers=headers)
+        doc = json.loads(raw)
+        before = (root / 'config.json').read_bytes()
+        for bad in ('"soon"', 'Infinity', '-Infinity'):
+            # The raw JSON token (not a string) reaches the body parser; a non-finite float must be a 422, not a 500.
+            body = f'{{"revision": "{doc["revision"]}", "changes": {{"poll_seconds": {bad}}}}}'.encode('utf-8')
+            conn = http.client.HTTPConnection('127.0.0.1', server.port, timeout=REQUEST_TIMEOUT)
+            try:
+                conn.request('PATCH', '/api/v1/settings', body=body,
+                             headers={**headers, 'X-CSRF-Token': csrf, 'Content-Type': 'application/json'})
+                response = conn.getresponse()
+                status, raw = response.status, response.read()
+            finally:
+                conn.close()
+            with self.subTest(value=bad):
+                self.assertEqual(status, 422, raw)
+                self.assertEqual(json.loads(raw)['error'], 'invalid_settings')
+                self.assertEqual((root / 'config.json').read_bytes(), before)
+
+    def test_stale_settings_revision_is_409_over_http(self):
+        root, server = self.fixture_install()
+        headers, csrf = self.admin(root, server)
+        status, _, raw = server.request('GET', '/api/v1/settings', headers=headers)
+        revision = json.loads(raw)['revision']
+        (root / 'config.json').write_text(json.dumps({'projects': [], 'poll_seconds': 1}), encoding='utf-8')
+        status, _, raw = server.request('PATCH', '/api/v1/settings', {'revision': revision, 'changes': {'poll_seconds': 2}},
+                                        headers={**headers, 'X-CSRF-Token': csrf})
+        self.assertEqual(status, 409, raw)
+
+    def test_reverse_proxy_from_a_trusted_peer_gives_secure_cookie_origin_and_sse(self):
+        """Default bind (0.0.0.0) + a stdlib streaming proxy adding X-Forwarded-* from a trusted loopback peer.
+
+        The app sees the peer 127.0.0.1 (trusted), resolves https + the panel host, sets a Secure cookie, accepts
+        the matching Origin and rejects a foreign one, and delivers the first SSE event through the proxy.
+        """
+        import threading
+        import http.server
+        # The app listens on the default bind (0.0.0.0) and trusts only the loopback peer the proxy connects from.
+        root, server = self.fixture_install(trusted=['127.0.0.1/32'], bind='0.0.0.0')
+        proxy_port = free_port()
+        upstream = ('127.0.0.1', server.port)
+
+        class Proxy(http.server.BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
+
+            def log_message(self, *args):
+                pass
+
+            def _forward(self):
+                conn = http.client.HTTPConnection(*upstream, timeout=REQUEST_TIMEOUT)
+                try:
+                    length = int(self.headers.get('Content-Length') or 0)
+                    body = self.rfile.read(length) if length else None
+                    headers = {k: v for k, v in self.headers.items() if k.lower() not in ('host', 'connection')}
+                    headers['X-Forwarded-For'] = '198.51.100.20'
+                    headers['X-Forwarded-Proto'] = 'https'
+                    headers['X-Forwarded-Host'] = 'panel.example.invalid'
+                    conn.request(self.command, self.path, body=body, headers=headers)
+                    response = conn.getresponse()
+                    try:
+                        self.send_response(response.status)
+                        for name, value in response.getheaders():
+                            if name.lower() not in ('connection', 'transfer-encoding', 'content-length'):
+                                self.send_header(name, value)
+                        self.send_header('Connection', 'close')
+                        self.end_headers()
+                        while True:
+                            chunk = response.read1(4096) if hasattr(response, 'read1') else response.read(4096)
+                            if not chunk:
+                                break
+                            self.wfile.write(chunk)
+                            self.wfile.flush()
+                    finally:
+                        response.close()
+                finally:
+                    conn.close()
+
+            do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = _forward
+
+        httpd = http.server.ThreadingHTTPServer(('127.0.0.1', proxy_port), Proxy)
+        httpd.daemon_threads = True
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+
+        def proxied(method, path, body=None, headers=None):
+            conn = http.client.HTTPConnection('127.0.0.1', proxy_port, timeout=REQUEST_TIMEOUT)
+            try:
+                data = json.dumps(body).encode('utf-8') if body is not None else None
+                head = {'Content-Type': 'application/json', 'Host': 'panel.example.invalid', **(headers or {})}
+                conn.request(method, path, body=data, headers=head)
+                response = conn.getresponse()
+                raw = response.read()
+                return response.status, {k.lower(): v for k, v in response.getheaders()}, raw
+            finally:
+                conn.close()
+
+        # Fresh install: setup through the proxy gives a Secure cookie because the resolved scheme is https.
+        token = (root / 'state' / 'web' / 'setup-token').read_text(encoding='utf-8').strip()
+        status, headers, raw = proxied('POST', '/api/v1/setup', {'token': token, 'password': PASSWORD})
+        self.assertEqual(status, 200, raw)
+        cookie_header = headers.get('set-cookie', '')
+        self.assertIn('Secure', cookie_header)
+        self.assertIn('HttpOnly', cookie_header)
+        self.assertIn('SameSite=strict', cookie_header)
+        cookie = cookie_of({'set-cookie': cookie_header})
+        csrf = json.loads(raw)['csrf_token']
+        session = {'Cookie': f'{mgmt.SESSION_COOKIE}={cookie}'}
+
+        # Origin: the resolved external origin is accepted; a foreign origin is refused.
+        status, _, raw = proxied('PATCH', '/api/v1/settings', {'revision': 'x', 'changes': {}},
+                                 headers={**session, 'X-CSRF-Token': csrf, 'Origin': 'https://attacker.example.invalid'})
+        self.assertEqual(status, 403, raw)
+        status, _, raw = proxied('GET', '/api/v1/settings', headers=session)
+        self.assertEqual(status, 200, raw)
+        revision = json.loads(raw)['revision']
+        status, _, raw = proxied('PATCH', '/api/v1/settings', {'revision': revision, 'changes': {'poll_seconds': 77}},
+                                 headers={**session, 'X-CSRF-Token': csrf, 'Origin': 'https://panel.example.invalid'})
+        self.assertEqual(status, 200, raw)
+
+        # SSE: the first status event arrives through the proxy (read the stream until the event line).
+        conn = http.client.HTTPConnection('127.0.0.1', proxy_port, timeout=REQUEST_TIMEOUT)
+        try:
+            conn.request('GET', '/api/v1/events', headers={**session, 'Host': 'panel.example.invalid'})
+            response = conn.getresponse()
+            try:
+                self.assertEqual(response.status, 200)
+                self.assertTrue(response.getheader('content-type', '').startswith('text/event-stream'))
+                self.assertEqual(response.getheader('cache-control'), 'no-cache')
+                self.assertEqual(response.getheader('x-accel-buffering'), 'no')
+                first = b''
+                while b'\n\n' not in first:
+                    line = response.fp.readline()
+                    if not line:
+                        break
+                    first += line
+                self.assertIn(b'event: status', first, first)
+            finally:
+                response.close()
+        finally:
+            conn.close()
+
+    def test_gui_serves_only_files_inside_dist_and_never_the_secret_outside_it(self):
+        # B4: web_app.gui serves install_root/web/dist. Traversal (raw, unnormalized) and a symlink out of dist must
+        # return index.html, never the secret; unknown API paths are JSON 404; with no dist the install page is served.
+        root, server = self.fixture_install()
+        (root / 'secret.txt').write_text('do not serve me', encoding='utf-8')
+        dist = root / 'web' / 'dist'
+        dist.mkdir(parents=True)
+        (dist / 'index.html').write_text('<!doctype html>index', encoding='utf-8')
+        (dist / 'app.js').write_text('console.log(1)', encoding='utf-8')
+        (dist / 'escape.txt').symlink_to(root / 'secret.txt')
+
+        def raw_get(path):
+            conn = http.client.HTTPConnection('127.0.0.1', server.port, timeout=REQUEST_TIMEOUT)
+            try:
+                conn.putrequest('GET', path, skip_host=False, skip_accept_encoding=True)
+                conn.endheaders()
+                response = conn.getresponse()
+                return response.status, response.read()
+            finally:
+                conn.close()
+
+        self.assertEqual(raw_get('/app.js'), (200, b'console.log(1)'))
+        status, body = raw_get('/')
+        self.assertEqual((status, body), (200, b'<!doctype html>index'))
+        for path in ('/../secret.txt', '/%2e%2e/secret.txt', '/..%2fsecret.txt', '/escape.txt', '/%00', '/a%00b.js',
+                     '/' + 'a' * 300):
+            with self.subTest(path=path):
+                status, body = raw_get(path)
+                self.assertEqual(status, 200)
+                self.assertNotIn(b'do not serve me', body)
+                self.assertEqual(body, b'<!doctype html>index')
+        status, body = raw_get('/api/whatever')
+        self.assertEqual(status, 404)
+        self.assertEqual(json.loads(body)['error'], 'not_found')
+
+        (dist / 'index.html').unlink()
+        (dist / 'app.js').unlink()
+        (dist / 'escape.txt').unlink()
+        dist.rmdir()
+        status, body = raw_get('/')
+        self.assertEqual(status, 200)
+        self.assertIn(b'not installed', body)
+
+    def test_untrusted_peer_forwarded_headers_are_ignored(self):
+        """A direct request from an untrusted peer with forged X-Forwarded-* gets an insecure cookie and the real host."""
+        root, server = self.fixture_install()
+        token = (root / 'state' / 'web' / 'setup-token').read_text(encoding='utf-8').strip()
+        status, headers, raw = server.request('POST', '/api/v1/setup', {'token': token, 'password': PASSWORD},
+                                              headers={'X-Forwarded-Proto': 'https',
+                                                       'X-Forwarded-Host': 'panel.example.invalid',
+                                                       'X-Forwarded-For': '203.0.113.5'})
+        self.assertEqual(status, 200, raw)
+        self.assertNotIn('Secure', headers.get('set-cookie', ''), 'forged proto must not make the cookie Secure')
+
+    def test_unit_files_are_independent_of_each_other(self):
+        web = (ROOT / 'autocontroller-web.service').read_text(encoding='utf-8')
+        for directive in ('Requires=', 'Requisite=', 'BindsTo=', 'PartOf=', 'After=', 'Wants='):
+            self.assertNotIn(directive, web, f'the web unit must not declare {directive}')
+        for unit in ('autocontroller.service', 'autocontroller-runtime.service'):
+            text = (ROOT / unit).read_text(encoding='utf-8')
+            self.assertNotIn('autocontroller-web', text, f'{unit} must not reference the web unit')
+
+
+if __name__ == '__main__':
+    unittest.main()

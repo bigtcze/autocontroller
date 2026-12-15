@@ -17,6 +17,7 @@ Command reference for the `autocontroller` CLI. Run these from a normal terminal
 | `autocontroller memory inspect OWNER/REPO [--query TEXT] [--shared]` | Read-only inspection of one repository's memory, optionally filtered by query, or of the shared scope. |
 | `autocontroller start` / `stop` | Starts the managed runtime, then the controller. `stop` stops the controller, then the runtime. |
 | `autocontroller roles list`, `roles set ROLE MODEL [--variant V]`, `roles clear ROLE` | Shows or changes a native role's model and variant (`orchestrator`, `fixer`, `oracle`, `designer`, `explorer`). Then restart `autocontroller-runtime.service`. |
+| `autocontroller apply [--yes]` | Makes pending role and config changes take effect at a session boundary. A running controller is drained, stopped, then started and verified; a stopped controller only has an active runtime restarted (config then applies at its next start). Writes `state/apply.json`. Asks for confirmation (`--yes` skips it). See [WEB.md](WEB.md#apply). |
 | `autocontroller update [--tag vX.Y.Z] [--yes] [--health-seconds N] [--drain-timeout S]` | Updates to the latest stable release, or to `--tag`. See [OPERATIONS.md](OPERATIONS.md). |
 | `autocontroller rollback [--yes] [--health-seconds N] [--drain-timeout S] [--recover]` | Restores the previous release kept by the last successful update. `--recover` resolves an interrupted rollback. |
 | `autocontroller remove <repo> [--force] [--delete-local-data] [--drain-timeout S]` | Removes one repository from the configuration. |

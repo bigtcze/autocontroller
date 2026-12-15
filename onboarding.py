@@ -535,8 +535,9 @@ def lifecycle_action(action, args):
     repo=config.get('update_repository','bigtcze/autocontroller')
     if not isinstance(repo,str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*',repo):
         raise ValueError('update_repository must be OWNER/REPOSITORY')
+    unit_dir,_bin_dir=unit_and_bin_dirs()
     return lifecycle.update(ROOT,repo,gh=lifecycle.LiveGitHub(),tag=tag,yes=args.yes,environ=os.environ,
-                            health_seconds=args.health_seconds,drain_timeout=args.drain_timeout)
+                            health_seconds=args.health_seconds,drain_timeout=args.drain_timeout,unit_dir=unit_dir)
 
 
 def unit_and_bin_dirs():
@@ -594,23 +595,7 @@ def roles_action(argv):
         print('Changes take effect after: systemctl --user restart autocontroller-runtime.service')
         return
     lifecycle.refuse_agent(os.environ,'roles '+args.verb)
-    if not db.exists(): raise lifecycle.LifecycleError('no controller.db yet; run autocontroller once to activate it')
-    # Never upgrade the schema here: only the controller's locked activation upgrades it and then imports the OMO roles
-    # (issue #118). A database below the current schema would otherwise be upgraded without that import.
-    found = lifecycle.current_schema_version(ROOT)
-    if found is None:
-        raise lifecycle.LifecycleError('no controller.db yet; run autocontroller once to activate it')
-    if found > storage.SCHEMA_VERSION:
-        raise lifecycle.LifecycleError(f'controller.db is at schema {found}; this release supports {storage.SCHEMA_VERSION}')
-    if found < storage.SCHEMA_VERSION:
-        raise lifecycle.LifecycleError(f'controller.db is at schema {found}, not {storage.SCHEMA_VERSION}; '
-                                       'start autocontroller once to upgrade it before changing roles')
-    store=storage.Store(db)
-    try:
-        with store.write() as tx:
-            tx.set_role_model(args.role, args.model if args.verb=='set' else None, getattr(args,'variant',None))
-    finally:
-        store.close()
+    lifecycle.write_role(ROOT, args.role, args.model if args.verb=='set' else None, getattr(args,'variant',None))
     print(f'{args.role}: ' + (f'{args.model}' + (f' variant={args.variant}' if args.variant else '') if args.verb=='set' else '(runtime default)'))
     print('Changes take effect after: systemctl --user restart autocontroller-runtime.service')
 
@@ -720,6 +705,73 @@ def recover_action(project, *, yes=False, environ=None, ask=input, clock=time.mo
     return f'recovery request pending; check: autocontroller status {name}'
 
 
+APPLY_RECORD = 'apply.json'
+APPLY_SCHEMA = 1
+
+
+def _write_apply(state_dir: Path, status: str, message: str, at: float):
+    """state/apply.json, atomically, 0600. The web status route reads this record; nothing else writes it."""
+    import management
+    text = json.dumps({'schema': APPLY_SCHEMA, 'status': status, 'message': message, 'at': at},
+                      sort_keys=True) + '\n'
+    management._write_private(state_dir / APPLY_RECORD, text)
+
+
+def apply_action(*, yes=False, environ=None, ask=input, clock=time.time, sleep=time.sleep,
+                 drain_timeout=lifecycle.DEFAULT_DRAIN_TIMEOUT, health_seconds=30):
+    """`apply`: make reload-requiring config and role changes take effect at a session boundary.
+
+    Refuses inside an agent session, confirms (--yes skips), then runs under lifecycle.operation (lifecycle.lock waits,
+    onboarding.lock fails fast). Controller running: the existing drain + stop, then the existing verified start of
+    runtime and controller. Controller not running: only the runtime is restarted (when active, so roles reload) and
+    the config applies at the next start. Every outcome is recorded in state/apply.json (applying -> applied|failed).
+    """
+    lifecycle.refuse_agent(os.environ if environ is None else environ, 'apply')
+    lifecycle.confirm('apply: drain the running controller at a session boundary, restart it and reload the runtime',
+                      yes=yes, ask=ask)
+    state_dir = ROOT / 'state'
+    state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # An apply that began (this process wrote `applying`) ends as `applied` or `failed`, and any exit after that point
+    # is recorded as failed, then re-raised. A failure before this process wrote `applying` (for example a lock that
+    # another apply holds) only re-raises: it must not overwrite the in-progress apply.json of that other process.
+    began = False
+    try:
+        with lifecycle.operation(ROOT):
+            _write_apply(state_dir, 'applying', 'applying', clock())
+            began = True
+            message = _apply_under_lock(drain_timeout=drain_timeout, health_seconds=health_seconds,
+                                        sleep=sleep, clock=clock)
+            _write_apply(state_dir, 'applied', message, clock())
+    except BaseException as exc:
+        if began:
+            try:
+                _write_apply(state_dir, 'failed', str(exc) or exc.__class__.__name__, clock())
+            except OSError:
+                pass  # the original failure is what the caller must see; an unwritable record is reported by status
+        raise
+    return message
+
+
+def _apply_under_lock(*, drain_timeout, health_seconds, sleep, clock) -> str:
+    running = lifecycle.controller_running(ROOT)
+    if not running:
+        runtime = lifecycle.unit_state(lifecycle.RUNTIME_UNIT)
+        if runtime['ActiveState'] == 'active':
+            if lifecycle.systemctl('restart', unit=lifecycle.RUNTIME_UNIT) != 0:
+                raise lifecycle.LifecycleError('restarting the runtime service failed; nothing else changed')
+            return 'runtime restarted to reload roles; the controller is not running, so config applies at its next start'
+        return 'the controller is not running and the runtime is inactive; config applies at the next start'
+    reasons = []
+    lifecycle._stop_after_drain(ROOT, drain_timeout, sleep, clock)
+    if not lifecycle.verified(ROOT, active=True, health_seconds=health_seconds, sleep=sleep, clock=clock,
+                              reasons=reasons):
+        lifecycle._stop_unhealthy(ROOT)
+        raise lifecycle.LifecycleError('apply restarted the services but they are not healthy: '
+                                       + ('; '.join(reasons) or 'health check failed')
+                                       + '; the services were stopped; inspect before retrying')
+    return 'controller drained, restarted and verified; config and roles applied'
+
+
 def project_status_action(project, *, doctor=False):
     """`status <project>` (read-only report) and `doctor <project>` (same report plus problems; nonzero when any)."""
     d=lifecycle.project_diagnostics(ROOT,project)
@@ -770,7 +822,7 @@ def main():
     if len(sys.argv)>1 and sys.argv[1]=='roles':
         os.umask(0o077); roles_action(sys.argv[2:]); return
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action',nargs='?',default='add',choices=['add','status','logs','doctor','recover','memory','start','stop','update','rollback','uninstall','remove'])
+    parser.add_argument('action',nargs='?',default='add',choices=['add','status','logs','doctor','recover','memory','start','stop','update','rollback','uninstall','remove','apply'])
     parser.add_argument('url',nargs='?')
     parser.add_argument('subject',nargs='?',help='memory: "inspect" (read-only)')
     parser.add_argument('--query',help='memory inspect: one read-only search of the project memory')
@@ -796,6 +848,9 @@ def main():
         print(uninstall_action(args)); return
     if args.action=='remove':
         print(remove_action(args)); return
+    if args.action=='apply':
+        if args.url is not None: raise ValueError('apply takes no arguments')
+        print(apply_action(yes=args.yes)); return
     if args.action=='memory' and args.url=='inspect':
         # `memory inspect OWNER/REPO`: the subcommand takes the url slot, the repo takes subject.
         args.url=args.subject

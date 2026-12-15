@@ -1,0 +1,204 @@
+# Web management service
+
+The web service is an optional local HTTP API and panel for the installed controller: status, project diagnostics,
+recovery requests, logs, Engram and runtime status, settings, native role models, and a session-boundary `apply`.
+It is a separate unit (`autocontroller-web.service`) and is independent of the controller and runtime units. The
+service serves a built GUI from `web/dist` under the install root, same-origin with the API, when
+`web/dist/index.html` is present; otherwise `/` returns a not-installed page. The GUI itself is Issue #120; the API is the supported
+interface.
+
+Scope limits: one administrator, password login, no OIDC, no multi-user or RBAC, and no second controller.
+
+## Install
+
+The web service runs from a private, hash-pinned virtualenv (`runtime/web-<sha12>/`) that holds FastAPI and uvicorn
+only. The controller, runtime and onboarding stay standard-library only.
+
+```sh
+python3 management.py web-env install     # network, once; installs the pinned venv into the install root
+python3 management.py web-env verify      # offline check that the venv imports the pinned fastapi and uvicorn
+```
+
+`install.sh` builds the same venv, links `autocontroller-web.service` into the user unit directory, and **enables and starts**
+the web unit (outside `--install-only`). A failure to enable or start it prints a warning and never blocks the
+controller. Under `--install-only` the installer only restarts a running web unit (`systemctl --user try-restart`) and
+never enables it. When an update adds the web unit to an install that lacks it, the update links the unit, runs `systemctl --user daemon-reload`, and runs `systemctl --user enable --now autocontroller-web.service`. If either fails, the update still succeeds and prints a warning with the command to run by hand.
+`python3-venv` is a prerequisite for the venv build, including for `--install-only`; on Debian and
+Ubuntu install it with `apt-get install python3-venv`. The venv build downloads the hash-pinned wheels from PyPI. It runs
+pip with `--isolated`, which ignores pip configuration (`pip.conf`) and pip environment variables such as
+`PIP_INDEX_URL`, so a corporate mirror set that way is not used: the build always goes to the default index. `autocontroller update` provisions the venv of the new release
+before it swaps the program, and restarts the web unit after a committed update (a failed restart is a warning).
+
+To check or restart the service manually:
+
+```sh
+systemctl --user status autocontroller-web.service
+systemctl --user restart autocontroller-web.service
+```
+
+The unit runs `/usr/bin/python3 %h/scripts/autocontroller/management.py serve`, which replaces itself with the venv's
+Python running `web_app.py`. The venv is never used by the controller.
+
+## Configuration
+
+The `web` object in `config.json` has three keys. An absent key uses its default; unknown keys are refused.
+
+The controller validates `web` at start, with the same rules the web service uses. An invalid `web` object stops the
+controller from starting, so fix the value and restart the controller. The web service itself is not started by this check.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `bind` | `0.0.0.0` | IP address literal to listen on. |
+| `port` | `8790` | TCP port, 1-65535. |
+| `trusted_proxies` | `[]` | IP or CIDR list. Only a peer in this list may supply `X-Forwarded-*` headers. |
+
+The web service reads `config.json` once, at start. Changing `web` settings through the API or by hand takes effect
+only after `systemctl --user restart autocontroller-web.service`.
+
+## First run and the admin password
+
+- On a fresh install with no admin, the service creates a one-time setup token in `state/web/setup-token` (0600).
+  Setup (`POST /api/v1/setup`) needs that token and a password of at least 12 characters. A successful setup creates
+  `state/web/auth.json` and deletes the token.
+- Read the token from the file on the host; the service never prints it in responses.
+- Password change (`POST /api/v1/password`) needs the current password and a valid CSRF token. It is covered by tests.
+- **Password reset without the current password** is not an API operation. A corrupt `state/web/auth.json` is treated as
+  unreadable, never as "no admin": at start the service refuses to run (it logs `web service refused to start` and
+  exits 2); if it becomes corrupt while running, login and setup return `503 auth_unavailable`. To reset, restore the
+  file, or delete `state/web/auth.json` and restart the web service, which returns the service to first-run setup.
+  The corrupt-file behaviour is from the code, not an automated test; the manual reset path is not tested.
+
+## Reverse proxy
+
+The service sees the TCP peer address. A reverse proxy that terminates TLS must be listed in `trusted_proxies`, so
+the service accepts its `X-Forwarded-For`, `X-Forwarded-Proto` and `X-Forwarded-Host` headers. Only the rightmost
+untrusted hop is used. Example (the proxy runs on the same host, as loopback):
+
+```json
+"web": {"bind": "127.0.0.1", "port": 8790, "trusted_proxies": ["127.0.0.1/32"]}
+```
+
+With a trusted peer the cookie is `Secure` when the forwarded scheme is `https`. A direct request from an untrusted
+peer ignores all forwarded headers. The stdlib streaming-proxy test covers this path locally; a real remote proxy
+host is not tested.
+
+The proxy **must send `X-Forwarded-Proto` and `X-Forwarded-Host`**, or at least preserve the original `Host` and send
+`X-Forwarded-Proto`. The scheme comes only from `X-Forwarded-Proto`: behind a TLS proxy that omits it, the service sees
+`http`, and a browser's `Origin: https://...` on a mutating request gets `403 bad_origin`. The origin check applies only
+when the browser sends an `Origin` header; a request without one is not checked by that rule.
+
+If `bind` is `::` (all IPv6 interfaces), an IPv4 peer shows up as an IPv4-mapped IPv6 address (`::ffff:a.b.c.d`). List
+it as `::ffff:a.b.c.d/128` in `trusted_proxies`, not as `a.b.c.d`.
+
+Remote access example (a reverse proxy on another host, reaching the service over a private address):
+
+```json
+"web": {"bind": "10.0.0.5", "port": 8790, "trusted_proxies": ["10.0.0.2/32"]}
+```
+
+Bind to the private interface, not `0.0.0.0`, and allow only the proxy's address in `trusted_proxies`. The proxy's
+public TLS terminates there.
+
+## Security model
+
+- Every `/api/v1` route except health, setup status, setup, and login requires a session. There are no public API docs
+  pages: the Swagger UI and ReDoc pages are disabled, and the schema (`/api/v1/openapi.json`) requires a session.
+- Sessions are server-side, keyed by a hash of the token, with an 8-hour idle timeout and a 7-day absolute lifetime.
+  Only real requests refresh the idle timer. An open event stream checks the session without refreshing it, so a
+  stream left open cannot keep an idle session alive; the stream ends when the session expires. A web restart drops
+  all sessions; the next request returns 401 and the user signs in again.
+- Login failures are throttled per resolved client (five failures in 15 min lock that client for 60 s, growing to
+  15 min) and globally (100 failures in 15 min lock the global key for 60 s; a successful login does not clear it).
+  The throttle is in memory and resets on restart.
+- **Trade-off of the global key.** The global limit protects the single admin account from guessing across many
+  clients, but it is shared. Sustained failures from many IP addresses (a distributed attempt, or a misconfigured
+  client) can lock the global key and delay admin login and password change for up to 60 s at a time, for as long as
+  the failures continue. The global lock does not affect the per-client limit or any session that already exists.
+- Every request body is capped at 1 MiB, checked before parsing. An oversized body gets `413 Content Too Large`
+  (plain text from the framework), on every route including unauthenticated login.
+- The event stream re-checks its session on every poll: logout, revocation or expiry ends an open stream. A stream
+  also ends after one hour; the browser reconnects.
+- Mutating requests need `Content-Type: application/json`, a matching `Origin` when one is sent, and a CSRF token
+  bound to the session.
+- Responses carry security headers. API responses are `Cache-Control: no-store` unless the route sets its own policy
+  (the event stream uses `no-cache`).
+- Settings never return secrets: stored values are shown as `********` and a submitted placeholder keeps the stored
+  value. Identity fields and project add/remove are refused through settings. The top-level keys `opencode`,
+  `wrapper`, `state_dir` and `update_repository` (the release source `update` fetches from) are operator-only and
+  refused through settings.
+- Numeric settings are checked against the controller's own rules before anything is written; an unusable value is
+  refused with `422 invalid_settings` and `config.json` is left unchanged.
+- Settings writes refuse while `lifecycle.lock` is held (409) and while onboarding runs, and check the revision
+  (409 on conflict). Writes are atomic, 0600.
+- Recovery and apply only submit requests or launch the apply unit. The running controller executes project recovery.
+
+## API overview
+
+Base path `/api/v1`. Responses are JSON; the event stream is `text/event-stream`. The live schema is at
+`/api/v1/openapi.json` (session required).
+
+| Area | Routes |
+| --- | --- |
+| Public | `GET health`, `GET setup`, `POST setup`, `POST login` |
+| Session | `POST logout`, `GET session`, `POST password` |
+| Status | `GET status` (includes `pending` and the apply record), `GET events` (SSE: `status` events, `: keepalive` every 15 s) |
+| Projects | `GET projects`, `GET projects/{name}/diagnostics`, `GET`/`POST projects/{name}/recovery`, `GET projects/{name}/logs`, `GET projects/{name}/logs/{file}` |
+| Services | `GET engram`, `GET runtime` |
+| Config | `GET`/`PUT`/`PATCH settings`, `GET roles`, `PUT`/`DELETE roles/{role}` |
+| Apply | `POST apply` |
+
+Errors use `{"error": <code>, "detail": <text>}`. Common codes: `busy` (409, a lock is held), `conflict` (409,
+revision changed), `json_required` (415), `bad_origin` (403), `runtime_unavailable` (503).
+
+## Recovery
+
+`POST projects/{name}/recovery` only writes a request file; the running controller alone executes it. It is refused
+(409) when the project has no unfinished work, and a second request while one is pending is refused. The HTTP tests
+cover the no-work refusal and the empty pending state. Submitting while the controller is stopped, and the
+controller's execution of the request, are covered by the lifecycle recovery tests, not by an HTTP round-trip.
+
+## Apply
+
+Some changes only take effect after a restart. `apply` makes them take effect at a session boundary.
+
+- **Via CLI:** `autocontroller apply` (confirmation, or `--yes`). It refuses inside an agent session and runs under the
+  lifecycle lock.
+- **Via API:** `POST /api/v1/apply` (CSRF) starts the same command as a transient unit,
+  `autocontroller-apply.service`, with `systemd-run --user --unit=autocontroller-apply --collect --quiet`, using
+  `/usr/bin/python3` (the same interpreter as the unit files) and a 30 s launch timeout. The unit runs past a web
+  restart. A loaded apply unit returns 409; a missing or failing `systemd-run` returns 503.
+- **Controller running:** the controller is drained at a session boundary and stopped, then the runtime and controller
+  are started and verified with the same health check as `update`. A failed check stops the services and records `failed`.
+- **Controller not running:** if the runtime is active it is restarted to reload roles; the controller is not started,
+  and config applies at its next start.
+- **Record:** `state/apply.json` (`schema`, `status` = `applying` | `applied` | `failed`, `message`, `at`), 0600, written
+  atomically. `GET status` returns it.
+
+Tests cover the operation with patched lifecycle calls (running, stopped, failed health, drain timeout) and the HTTP
+launch with a fake `systemd-run` (argv, 409, 503). They do not run against systemd.
+
+## Pending changes
+
+`GET status` reports `pending.config` and `pending.roles`: `true` when the running controller or runtime was started
+with a different config or role set, `false` when they match, and `"unknown"` when the marker has no digest. A
+pending change means `apply` (or a restart) is needed.
+
+## Limitations
+
+- Web sessions are in memory; a web restart signs everyone out.
+- Old web venvs are never pruned. Each `web-env install` for a new `web-requirements.txt` adds a
+  `runtime/web-<sha12>/` directory and leaves the previous ones in place. They are small but accumulate across
+  releases; remove the ones no longer referenced by the installed `web-requirements.txt` by hand.
+- Web settings are read at start, so changing `web` needs a web-service restart.
+- The default `bind` is `0.0.0.0` (all interfaces). For a reverse proxy on the same host, bind loopback
+  (`127.0.0.1`); for one on another host, bind the private interface and list only that proxy in `trusted_proxies`
+  (see Reverse proxy). Otherwise firewall the port.
+- No GUI of its own in this release: `web/dist` is served same-origin only when present, and the not-installed page
+  is shown otherwise (the GUI is Issue #120). No OIDC, multi-user accounts, RBAC or second controller.
+- Not verified against live systemd: the web unit, `systemd-run` launch of the apply unit, the `apply` restart path
+  on a real unit, and `systemctl`-based status. These are covered only by fake-systemctl tests and the offline
+  regression suite.
+- Not verified against a remote reverse proxy host; the proxy behaviour is tested with a local stdlib proxy.
+- Password reset without a valid session is a manual file operation, not tested.
+- The real-runtime E2E (`WebRuntimeTests`) checks the API against the pinned OpenCode offline; it does not check a live
+  provider.

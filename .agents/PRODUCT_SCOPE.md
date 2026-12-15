@@ -32,6 +32,10 @@ Status: stable releases are published on GitHub (see the Releases page). Develop
   real OpenCode E2E suite in `tests/test_real_runtime_e2e.py`): ships a pinned,
   unmodified OpenCode and Engram in the release, isolated from the operator's
   OpenCode. All agent sessions use it (#118). See `docs/RUNTIME.md`.
+- **Web management backend** (`management.py`, `web_app.py`, `autocontroller-web.service`; #119, see
+  [docs/WEB.md](../docs/WEB.md)): a local HTTP API for status, project diagnostics, recovery requests, logs, settings,
+  native roles, and `apply` at a session boundary. One administrator with password login. The installer enables and
+  starts the web unit (outside `--install-only`). GUI assets are a separate Issue (#120).
 - **Bootstrap policy** (`bootstrap_policy.py`, `standards/GOLDEN_STANDARD.md`):
   versioned repository contract verified at the exact merged commit.
 - **Release artifacts** (`release_artifacts.py`, `.github/workflows/release.yml`;
@@ -50,7 +54,8 @@ Status: stable releases are published on GitHub (see the Releases page). Develop
 
 ## Non-goals
 
-Web UI, database service, Docker runtime requirement, own model/provider,
+A second controller, OIDC or other external identity, multi-user accounts and RBAC (the web service is one administrator
+only; GUI assets come from #120), a database service, Docker runtime requirement, own model/provider,
 sandboxing agents, managing non-GitHub forges, desktop OSes or other Linux
 distributions, unrestricted automatic adding of Issues to the Project (admission
 is explicit; see `.agents/SECURITY.md`), bypassing protections.

@@ -49,6 +49,21 @@ class InstallContract(unittest.TestCase):
         controller = self.script.index('enable --now autocontroller.service')
         self.assertLess(runtime, controller)
 
+    def test_web_unit_is_enabled_outside_install_only_and_never_blocks_the_controller(self):
+        # B5: enabled and started before the onboarding exec or the controller enable, and a failure only warns.
+        enable = self.script.index('enable --now autocontroller-web.service')
+        self.assertIn('|| echo', self.script[enable:enable + 200])
+        self.assertLess(enable, self.script.index('exec python3 "$TARGET/onboarding.py" add'))
+        self.assertLess(enable, self.script.index('enable --now autocontroller.service'))
+        self.assertLess(self.script.index('--install-only'), enable)
+
+    def test_install_only_try_restarts_the_web_unit_without_enabling_it(self):
+        install_only = self.script.index('if [[ "$MODE" == --install-only ]]; then')
+        exit_line = self.script.index('exit 0', install_only)
+        block = self.script[install_only:exit_line]
+        self.assertIn('try-restart autocontroller-web.service || true', block)
+        self.assertNotIn('systemctl --user enable', block)
+
 
 class StartStopOrder(unittest.TestCase):
     def run_action(self, action):

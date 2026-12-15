@@ -30,9 +30,11 @@ import release_policy as releases
 EXECUTABLE_PROGRAM_FILES = ('autonomy-controller.py', 'opencode-project-safe.py', 'opencode_probe.py', 'ai_quota.py',
                             'release_policy.py', 'release_artifacts.py', 'memory.py', 'bootstrap_policy.py',
                             'github_api.py', 'onboarding.py', 'lifecycle.py', 'storage.py', 'install.sh',
-                            'managed_runtime.py', 'managed-runtime-shell', 'native_agents.py', 'task_tools.py')
+                            'managed_runtime.py', 'managed-runtime-shell', 'native_agents.py', 'task_tools.py',
+                            'management.py', 'web_app.py')
 DATA_PROGRAM_FILES = ('README.md', 'config.example.json', 'autocontroller.service', 'autocontroller-runtime.service',
-                      'runtime.lock.json', 'LICENSE', 'THIRD_PARTY.md')
+                      'autocontroller-web.service', 'web-requirements.txt', 'runtime.lock.json', 'LICENSE',
+                      'THIRD_PARTY.md')
 DATA_PROGRAM_DIRS = ('skills', 'standards', 'tests', 'licenses')
 GENERATED_FILES = ('VERSION', 'MANIFEST.sha256', 'PROGRAM.json')
 PROGRAM_LISTS = ('EXECUTABLE_PROGRAM_FILES', 'DATA_PROGRAM_FILES', 'DATA_PROGRAM_DIRS')

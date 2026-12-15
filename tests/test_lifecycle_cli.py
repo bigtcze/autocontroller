@@ -33,6 +33,34 @@ GIT_ENV = {'GIT_AUTHOR_NAME': 't', 'GIT_AUTHOR_EMAIL': 't@example.invalid',
 UPDATE_REPO = 'example-owner/autocontroller'
 
 
+def _link_pinned_web_venv_into(install: Path):
+    """Give an install root the checkout's pinned web venv, so the update verifies it and never builds one.
+
+    `update` runs the staged management.py `install_web_venv`, which returns at verification when a venv is
+    present. Building one would run pip, so a missing checkout venv is an error with the fix command, not a build.
+    """
+    digest = hashlib.sha256((ROOT / 'web-requirements.txt').read_bytes()).hexdigest()[:12]
+    pinned = ROOT / 'runtime' / f'web-{digest}'
+    if not (pinned / 'bin' / 'python').exists():
+        raise RuntimeError(f'pinned web venv missing: {pinned}; run python3 management.py web-env install once')
+    (install / 'runtime').mkdir(parents=True, exist_ok=True)
+    os.symlink(pinned, install / 'runtime' / f'web-{digest}')
+
+
+def assert_no_venv_build(install: Path):
+    """The install root holds exactly the linked pinned venv: nothing was built, staged or left behind.
+
+    A build would create a second runtime/web-<digest> directory or a .stage-web-* sibling, so this fails loudly
+    whether or not the build succeeded.
+    """
+    runtime = install / 'runtime'
+    entries = sorted(p.name for p in runtime.iterdir()) if runtime.is_dir() else []
+    web = [name for name in entries if name.startswith(('web-', '.stage-web-'))]
+    digest = hashlib.sha256((ROOT / 'web-requirements.txt').read_bytes()).hexdigest()[:12]
+    if web != [f'web-{digest}'] or not (runtime / f'web-{digest}').is_symlink():
+        raise AssertionError(f'a web venv was built or staged: {web}; expected only the linked web-{digest}')
+
+
 def git(cwd, *args) -> str:
     return subprocess.run(['git', *args], cwd=str(cwd), env=GIT_ENV, capture_output=True, text=True,
                           check=True, timeout=120).stdout.strip()
@@ -49,13 +77,16 @@ class CliWorld(World):
         git(self.src, 'init', '-q', '-b', 'main')
         self.commits = {}
         self.runtime_assets: dict[str, dict[str, bytes]] = {}  # tag -> fake runtime archives the release carries
+        _link_pinned_web_venv_into(self.install)
         # Both releases are REAL copies of the checkout's program set, differing only by a
         # marker line. Stub files would leave the installed CLI unable to run its own commands.
         # JSON files get no marker: appending text makes config.example.json invalid JSON.
         for tag, text in (('v1.0.0', 'one'), ('v1.1.0', 'two')):
             for name in ra.EXECUTABLE_PROGRAM_FILES + ra.DATA_PROGRAM_FILES:
                 body = (ROOT / name).read_bytes()
-                if not name.endswith('.json'):
+                # web-requirements.txt has no marker: its digest names the web venv, and the linked pinned venv
+                # must stay the one the update verifies (a changed digest would make the update build a venv).
+                if not name.endswith('.json') and name != 'web-requirements.txt':
                     body += f'\n# release marker {text}\n'.encode()
                 (self.src / name).write_bytes(body)
             # The checkout's runtime.lock.json pins the REAL OpenCode and Engram packages, which an offline suite
@@ -117,9 +148,12 @@ class LifecycleCliTest(unittest.TestCase):
 
     def run_cli(self, *args, env=None, stdin=''):
         extra = dict(env or {})
-        return subprocess.run([sys.executable, str(self.world.install / 'onboarding.py'), *args],
+        proc = subprocess.run([sys.executable, str(self.world.install / 'onboarding.py'), *args],
                               input=stdin, capture_output=True, text=True, timeout=300,
                               cwd=str(self.world.install), env=self.world.env(**extra), check=False)
+        if args and args[0] == 'update':
+            assert_no_venv_build(self.world.install)  # X1: an update must reuse the linked venv, never build one
+        return proc
 
     def installed_tag(self):
         return json.loads((self.world.install / 'VERSION').read_text())['tag']
