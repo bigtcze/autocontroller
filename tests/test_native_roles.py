@@ -100,6 +100,23 @@ class ReviewWorkflowContract(unittest.TestCase):
         self.assertIn('re-run failed jobs', p)
         self.assertIn('existing approve of that exact tree stays valid', p)
 
+    def test_final_review_output_contract_is_verbatim_in_the_oracle_prompt_and_the_work_prompt(self):
+        # One source (native_agents.ORACLE_OUTCOME_CONTRACT): the oracle, the orchestrator delegation rule and the
+        # final-review brief carry it verbatim, and no alternate verdict format is written anywhere.
+        na = mod.native_agents
+        contract = na.ORACLE_OUTCOME_CONTRACT
+        self.assertIn(contract, na.PROMPTS['oracle'])
+        self.assertIn(contract, na.PROMPTS['orchestrator'])
+        self.assertIn(contract, self.prompt())
+        self.assertIn('ORACLE_REVIEW_OUTCOME: approve tree=<T>', contract)
+        self.assertIn('ORACLE_REVIEW_OUTCOME: changes tree=<T>', contract)
+        self.assertIn('HEAD^{tree}', contract)
+        self.assertIn('never a commit SHA', contract)
+        self.assertIn('overrides any other verdict format', contract)
+        for text in (na.PROMPTS['oracle'], na.PROMPTS['orchestrator'], self.prompt()):
+            with self.subTest(text=text[:40]):
+                self.assertNotRegex(text, r'VERDICT\s*[:=]|APPROVE\b')
+
     def test_renovate_block_is_only_in_renovate_prompts(self):
         renovate = self.prompt(kind='renovate')
         self.assertIn('focused review of the delta', renovate)

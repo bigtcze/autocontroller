@@ -498,6 +498,99 @@ class ReviewGate(unittest.TestCase):
                 self.assertNotEqual(cp['phase'], 'merge')
                 self.assertEqual(self.merges, [])
 
+    # ----- format-only defects (issue #171): one clarification of the same session per head ----------------------
+    def test_format_only_defect_offers_one_clarification_then_a_restated_approve_merges_the_exact_sha(self):
+        # Observed live defect: the oracle wrote `VERDICT: APPROVE` (no outcome line). Its snapshot is the head tree.
+        self.candidates = [cand(None, session='ses_format', trees=[TREE1], outcome_lines=[], last_line='VERDICT: APPROVE')]
+        self.checkpoint('ci')
+        self.cycle()
+        cp = self.cp()
+        self.assertEqual(cp['phase'], 'code')
+        self.assertNotIn('review_evidence', cp)
+        self.assertEqual(self.merges, [])
+        feedback = ' '.join(cp['review_feedback'].split())
+        self.assertIn('Continue oracle session ses_format', feedback)
+        self.assertIn(TREE1[:12], feedback)
+        self.assertIn('restated as the final outcome line', feedback)
+        self.assertIn('Do not ask it to re-review', feedback)
+        self.assertIn('PR comments are never approval', feedback)
+        self.assertEqual(self.w.db.load_notices(self.w.name).get('review-missing:issue:68'), None)
+        # The agent continues the same session: it restates its verdict as the contract line, on the same tree.
+        self.candidates = [cand('approve', session='ses_format', trees=[TREE1])]
+        cp['phase'] = 'ci'
+        self.w.save_checkpoint(cp)
+        self.w.clear_retry('issue:68')
+        self.finish()
+        self.assertEqual(len(self.merges), 1)
+        self.assertEqual(self.merges[0][-1], SHA, 'the restated approve merges the exact head SHA, no new commit')
+        self.assertEqual(self.prompts, [], 'the clarification is routed by the controller, no new paid session is needed')
+
+    def test_commit_sha_as_tree_is_a_format_only_defect_and_is_offered_one_clarification(self):
+        # Observed live defect: the oracle wrote the commit SHA where the tree belongs; its snapshot is the head tree.
+        self.candidates = [cand(None, session='ses_sha', trees=[TREE1],
+                                outcome_lines=[f'ORACLE_REVIEW_OUTCOME: approve tree={SHA}'],
+                                last_line=f'ORACLE_REVIEW_OUTCOME: approve tree={SHA}')]
+        self.checkpoint('ci')
+        self.cycle()
+        self.assertEqual(self.merges, [])
+        self.assertNotIn('review_evidence', self.cp())
+        self.assertIn('Continue oracle session ses_sha', ' '.join(self.cp()['review_feedback'].split()))
+
+    def test_repeat_format_only_defect_at_the_same_head_gets_no_offer_and_the_hourly_blocker(self):
+        self.candidates = [cand(None, session='ses_format', trees=[TREE1], outcome_lines=[], last_line='VERDICT: APPROVE')]
+        self.checkpoint('ci')
+        self.cycle()  # first observation: the one clarification is offered
+        cp = self.cp()
+        cp['phase'] = 'ci'
+        self.w.save_checkpoint(cp)
+        self.w.clear_retry('issue:68')
+        self.cycle()  # the same head, still format-defective: no second offer
+        cp = self.cp()
+        feedback = ' '.join(cp['review_feedback'].split())
+        self.assertNotIn('Continue oracle session', feedback)
+        self.assertIn('a NEW `oracle` session is required, not a clarification', feedback)
+        self.assertIn('BLOCKER', self.w.db.load_notices(self.w.name)['review-missing:issue:68']['message'])
+        self.assertGreater(self.w.retry_map()['issue:68']['until'] - m.time.time(), 3000)
+        self.assertEqual(self.merges, [])
+
+    def test_format_only_clarification_on_a_new_head_is_offered_again(self):
+        # The offer is bounded per head (review_missing_head), not forever: a new head starts a new first observation.
+        self.candidates = [cand(None, session='ses_format', trees=[TREE1], outcome_lines=[], last_line='VERDICT: APPROVE')]
+        self.checkpoint('ci')
+        self.cycle()
+        self.assertIn('Continue oracle session ses_format', ' '.join(self.cp()['review_feedback'].split()))
+        self.candidates = [cand(None, session='ses_format_b', trees=[TREE2], outcome_lines=[], last_line='VERDICT: APPROVE')]
+        self.pr['head']['sha'] = NEW
+        cp = self.cp()
+        cp['phase'] = 'ci'
+        self.w.save_checkpoint(cp)
+        self.w.clear_retry('issue:68')
+        self.cycle()
+        self.assertIn('Continue oracle session ses_format_b', ' '.join(self.cp()['review_feedback'].split()))
+
+    def test_format_only_defects_that_are_not_clarifiable_get_no_offer(self):
+        # Fail closed: duplicate lines, non-stop finish, an incomplete snapshot, a failed or running newest session,
+        # and a session continued across non-equivalent trees are never offered a clarification.
+        variants = {
+            'duplicate_lines': dict(outcome_lines=[outcome_line('approve', TREE1), outcome_line('approve', TREE1)]),
+            'non_stop_finish': dict(final_finish='length'),
+            'incomplete_snapshot': dict(snapshot_complete=False),
+            'failed': dict(outcome='failed'),
+            'running': dict(active=True, idle=None),
+            'continued_across_trees': dict(trees=[TREE2, TREE1]),
+        }
+        for name, override in variants.items():
+            with self.subTest(variant=name):
+                cdb.clear_checkpoint(self.w)
+                self.w.clear_retry('issue:68')
+                self.candidates = [cand(None, session='ses_x', **dict(dict(outcome_lines=[], last_line='VERDICT: APPROVE'),
+                                                                       **override))]
+                self.checkpoint('ci')
+                self.cycle()
+                feedback = ' '.join(self.cp()['review_feedback'].split())
+                self.assertNotIn('Continue oracle session', feedback)
+                self.assertEqual(self.merges, [])
+
     def test_n_outcome_line_followed_by_other_text_is_not_the_last_line_and_never_merges(self):
         # The contract says the line ENDS the final message. A valid line followed by more text is refused.
         self.candidates = [cand('approve', last_line='thanks, done')]
