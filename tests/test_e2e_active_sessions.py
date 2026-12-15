@@ -15,6 +15,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from unittest.mock import patch
 
 import e2e_world as ew
 from test_e2e_real_wrapper import RealWrapperBase
@@ -876,8 +877,10 @@ class PendingDeadlineTests(ActiveSessionBase):
         issue = self.add_backlog('Feature Q')
         self.seed_expired_attempt(issue, started_ago=20000, ignore_interrupts=True)
         worker = self.world.worker('alpha')
-        with self.assertRaises(ew.ctl.ControllerError):
+        with patch.object(worker, 'retire_root', wraps=worker.retire_root) as retire, \
+             self.assertRaises(ew.ctl.ControllerError):
             worker.one_iteration()
+        retire.assert_not_called()  # retirement is never attempted without a verified interrupt
         self.assertTrue(self.pending_marker().exists(), 'the marker is kept when the interrupt is not verified')
         self.assertEqual(self.checkpoint()['number'], issue)
         self.assertFalse(self.checkpoint().get('retry_same_task'))
