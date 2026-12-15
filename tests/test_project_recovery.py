@@ -56,6 +56,8 @@ class RecoveryBase(unittest.TestCase):
                                       threading.Event(), threading.Lock())
         self.addCleanup(self.worker.close)
         self.worker.reconcile_legacy_workflow_issues = lambda: None
+        # No model-stall probe (no OpenCode event stream) unless a test resets the throttle.
+        self.worker.stall_next = float('inf')
         self.started = NOW - 500
         cdb.seed_checkpoint(self.worker, {'kind': 'issue', 'number': 7, 'started': self.started, 'phase': 'code',
                                           'url': f'https://github.com/{REPO}/issues/7'})
@@ -446,6 +448,146 @@ class PendingDeadlineUnitTests(RecoveryBase):
         self.assertEqual(calls, ['--interrupt-owned', '--retire-timed-out-root'])
 
 
+class ModelStallRecoveryTests(RecoveryBase):
+    """Issue #162: a verified model stall uses the deadline's scoped stop/retire tail, exactly once, with a reason."""
+
+    REASON = 'model request msg-1 in ses-dl idle 900s over http threshold 900s; owned root stopped and retired'
+
+    def seed_pending(self, extra=None):
+        cdb.seed_marker(self.state, NAME, {'title': 'alpha issue #7 st', 'status': 'running', 'session_id': 'ses-dl',
+                                           'pid': 0, 'boot_id': None, 'opencode': 'v2', 'started': time.time() - 60,
+                                           **(extra or {})})
+
+    def run_stall(self, *, reason=REASON, observed=('stopped',), run_rc=0, interrupt_rc=0):
+        calls = []
+
+        def fake_run(argv, **kwargs):
+            calls.append(argv[-1])
+            if argv[-1] == '--retire-timed-out-root' and run_rc == 0:
+                cdb.release_marker(self.state, NAME)
+            rc = interrupt_rc if argv[-1] == '--interrupt-owned' else run_rc
+            return subprocess.CompletedProcess(argv, rc, '', '')
+
+        states = iter(observed)
+        self.seed_pending()
+        with patch.object(m.subprocess, 'run', side_effect=fake_run), \
+             patch.object(self.worker, 'stall_check', return_value=reason), \
+             patch.object(self.worker, 'observe_pending', side_effect=lambda: {'state': next(states), 'evidence': [], 'text': ''}), \
+             patch.object(self.worker, 'quota_blocked', return_value=False), \
+             patch.object(self.worker, 'terminate_guard_group', return_value=None):
+            self.assertEqual(self.worker.enforce_pending_deadline(), m.QUOTA_POLL_SECONDS)
+        return calls
+
+    def test_verified_stall_interrupts_retires_and_records_one_retry_with_the_reason(self):
+        calls = self.run_stall()
+        self.assertEqual(calls, ['--interrupt-owned', '--retire-timed-out-root'])
+        self.assertFalse(self.worker.has_marker(), 'the verified retirement released the marker')
+        self.assertEqual(list(self.retries()), ['issue:7'])
+        self.assertIn('model request msg-1', self.retries()['issue:7']['reason'])
+        self.assertTrue(cdb.read_checkpoint(self.worker).get('retry_same_task'))
+
+    def test_no_stall_means_nothing_is_interrupted(self):
+        self.seed_pending()
+        with patch.object(m.subprocess, 'run') as run, patch.object(self.worker, 'stall_check', return_value=None), \
+             patch.object(self.worker, 'quota_blocked', return_value=False):
+            self.assertEqual(self.worker.enforce_pending_deadline(), m.QUOTA_POLL_SECONDS)
+        run.assert_not_called()
+        self.assertTrue(self.worker.has_marker())
+
+    def test_settled_reobservation_wins_over_a_stall(self):
+        calls = self.run_stall(observed=('settled',))
+        self.assertEqual(calls, ['--interrupt-owned'], 'a settled re-observation is never retired')
+        self.assertTrue(self.worker.has_marker())
+        self.assertFalse(self.retries())
+
+    def test_unverified_interrupt_raises_and_keeps_the_marker(self):
+        with self.assertRaises(m.ControllerError):
+            self.run_stall(interrupt_rc=2)
+        self.assertTrue(self.worker.has_marker())
+        self.assertFalse(self.retries())
+
+    def test_deadline_still_enforced_and_wins_over_a_stall(self):
+        self.seed_pending({'started': time.time() - 20000})
+        calls = []
+        with patch.object(m.subprocess, 'run', side_effect=lambda argv, **k: calls.append(argv[-1]) or
+                          subprocess.CompletedProcess(argv, 2, '', '')), \
+             patch.object(self.worker, 'stall_check') as stall, \
+             patch.object(self.worker, 'terminate_guard_group', return_value='guard pid unknown'), \
+             patch.object(self.worker, 'quota_blocked', return_value=False):
+            with self.assertRaises(m.ControllerError):
+                self.worker.enforce_pending_deadline()
+        stall.assert_not_called()
+        self.assertEqual(calls, [])
+
+    def test_stall_check_fails_open_when_the_wrapper_snapshot_fails(self):
+        self.seed_pending()
+        self.worker.stall_next = 0.0
+        self.worker.stall = None
+        fake_monitor = type('FakeMonitor', (), {})()
+        fake_monitor.ensure = lambda: None
+        fake_monitor.open_requests = lambda: True
+        fake_monitor.candidate = lambda owned, threshold_for: ('ses-dl', 'msg-1', 999.0, 'http', 900)
+        fake_monitor.generation = 1
+        fake_monitor.close = lambda: None
+        with patch.object(m, 'ModelStallMonitor', return_value=fake_monitor), \
+             patch.object(m, 'command', side_effect=m.ControllerError('wrapper snapshot unavailable')):
+            self.assertIsNone(self.worker.stall_check())
+
+    def stub_monitor(self, *candidates):
+        """A monitor whose candidate() answers come from `candidates` in order (None = nothing stalled)."""
+        answers = iter(candidates)
+        monitor = type('FakeMonitor', (), {})()
+        monitor.ensure = lambda: None
+        monitor.open_requests = lambda: True
+        monitor.candidate = lambda owned, threshold_for: next(answers)
+        monitor.generation = 1
+        monitor.close = lambda: None
+        return monitor
+
+    def snapshot(self, jobs=()):
+        import json as _json
+        return _json.dumps({'root': 'ses-dl', 'sessions': ['ses-dl'], 'jobs': list(jobs)})
+
+    def check_with(self, monitor, command_result):
+        self.seed_pending()
+        self.worker.stall_next = 0.0
+        self.worker.stall = None
+        with patch.object(m, 'ModelStallMonitor', return_value=monitor), \
+             patch.object(m, 'command', side_effect=command_result):
+            return self.worker.stall_check()
+
+    def test_stall_check_returns_the_reason_only_when_the_reobservation_still_matches(self):
+        candidate = ('ses-dl', 'msg-1', 999.0, 'http', 900)
+        reason = self.check_with(self.stub_monitor(candidate, candidate), [self.snapshot()])
+        self.assertIn('model request msg-1 in ses-dl', reason)
+        self.assertIn('owned root stopped and retired', reason)
+
+    def test_progress_or_a_new_request_after_the_snapshot_means_no_stall(self):
+        candidate = ('ses-dl', 'msg-1', 999.0, 'http', 900)
+        newer = ('ses-dl', 'msg-2', 999.0, 'http', 900)
+        self.assertIsNone(self.check_with(self.stub_monitor(candidate, None), [self.snapshot()]))
+        self.assertIsNone(self.check_with(self.stub_monitor(candidate, newer), [self.snapshot()]))
+
+    def test_running_shell_job_blocks_recovery_but_a_finished_subagent_does_not(self):
+        candidate = ('ses-dl', 'msg-1', 999.0, 'http', 900)
+        running = {'id': 'job-1', 'kind': 'shell', 'status': 'running', 'sessionID': 'ses-dl'}
+        self.assertIsNone(self.check_with(self.stub_monitor(candidate, candidate),
+                                          [self.snapshot([running])]))
+        missing = {'id': 'job-2', 'kind': 'shell', 'sessionID': 'ses-dl'}
+        self.assertIsNone(self.check_with(self.stub_monitor(candidate, candidate),
+                                          [self.snapshot([missing])]), 'a job with no status is not finished')
+        subagent = {'id': 'job-3', 'kind': 'subagent', 'status': 'running', 'sessionID': 'ses-dl'}
+        self.assertIsNotNone(self.check_with(self.stub_monitor(candidate, candidate),
+                                             [self.snapshot([subagent])]))
+
+    def test_stall_check_is_throttled_to_the_quota_poll_interval(self):
+        self.seed_pending()
+        self.worker.stall_next = float('inf')
+        with patch.object(m, 'ModelStallMonitor') as monitor:
+            self.assertIsNone(self.worker.stall_check())
+        monitor.assert_not_called()
+
+
 class WrapperInterruptionTests(RecoveryBase):
     """run_wrapper: a request stops the group through the normal termination path and unwinds without failure handling."""
 
@@ -478,6 +620,46 @@ class WrapperInterruptionTests(RecoveryBase):
         retry.assert_not_called()
         fresh.assert_not_called()
         self.assertIsNotNone(child.wait(timeout=60), 'the wrapper group was terminated')
+
+    def test_verified_stall_during_run_stops_the_group_and_records_one_retry(self):
+        child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'], start_new_session=True)
+        self.addCleanup(lambda: (child.kill(), child.wait()))
+        dead = subprocess.Popen([sys.executable, '-c', 'pass'])
+        dead.wait()  # a guard that is gone: the stop step passes without signalling anything
+        cdb.seed_marker(self.state, NAME, {'title': 'alpha issue #7 rw', 'status': 'running', 'session_id': 'ses-rw',
+                                           'pid': dead.pid, 'boot_id': None, 'opencode': 'v2', 'started': time.time()})
+
+        class Proc:
+            pid = child.pid
+
+            def poll(self_inner):
+                return child.poll()
+
+            def wait(self_inner, timeout=None):
+                return child.wait(timeout=timeout)
+
+        def fake_run(argv, **kwargs):
+            if argv[-1] == '--retire-timed-out-root':
+                cdb.release_marker(self.state, NAME)
+            return subprocess.CompletedProcess(argv, 0, '', '')
+
+        with patch.object(m.subprocess, 'Popen', return_value=Proc()), \
+             patch.object(m.subprocess, 'run', side_effect=fake_run) as run, \
+             patch.object(self.worker, 'memory_gate'), patch.object(self.worker, 'env', return_value={}), \
+             patch.object(self.worker, 'quota_blocked', return_value=False), \
+             patch.object(self.worker, 'drain_group'), patch.object(self.worker, 'retry') as retry, \
+             patch.object(self.worker, 'request_fresh_root') as fresh, \
+             patch.object(self.worker, 'stall_check', return_value='model request msg-1 in ses-rw idle 900s'), \
+             patch.object(self.worker, 'observe_pending', return_value={'state': 'stopped', 'evidence': [], 'text': ''}):
+            with self.assertRaises(m.StallRecovered):
+                self.worker.run_wrapper('PROMPT', 'issue', 7, timeout_seconds=60)
+        self.assertIsNotNone(child.wait(timeout=60), 'the wrapper group was stopped')
+        wrapper_calls = [c.args[0][-1] for c in run.call_args_list if c.args[0][1:2] == [self.worker.wrapper]]
+        self.assertEqual(wrapper_calls, ['--interrupt-owned', '--retire-timed-out-root'])
+        fresh.assert_not_called()
+        # The tail records the single retry itself; run_wrapper's caller adds no second one.
+        retry.assert_called_once()
+        self.assertIn('model request msg-1', retry.call_args.args[1])
 
     def test_pending_request_starts_no_new_run(self):
         self.submit()

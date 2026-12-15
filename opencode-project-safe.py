@@ -1337,6 +1337,22 @@ def retire_timed_out_root():
     return 0
 
 
+def stall_snapshot():
+    """Read-only owned-tree snapshot for the controller's model-stall check. Never interrupts or writes the marker."""
+    verify_v2_service()
+    if not marker_exists():
+        raise RuntimeError("No pending marker; nothing owned to inspect")
+    root = load_marker().get("session_id")
+    if not isinstance(root, str) or not root:
+        raise RuntimeError("Pending marker has no session_id")
+    tree = _owned_tree(root)
+    jobs = _owned_jobs(tree)
+    return {"root": root,
+            "sessions": [session_id for session_id, _ in tree],
+            "jobs": [{"id": job["id"], "kind": job.get("kind"), "status": job.get("status"),
+                      "sessionID": job.get("sessionID")} for job in jobs]}
+
+
 ORACLE_PAGE_CAP = 20
 
 
@@ -2061,6 +2077,14 @@ def main():
         try: sys.exit(interrupt_owned())
         except Exception as exc:
             log("INTERRUPT NOT VERIFIED: " + str(exc))
+            sys.exit(2)
+
+    if sys.argv[1:] == ["--stall-snapshot"]:
+        try:
+            print(json.dumps(stall_snapshot(), sort_keys=True))
+            sys.exit(0)
+        except Exception as exc:
+            log("STALL SNAPSHOT FAILED: " + str(exc))
             sys.exit(2)
 
     if sys.argv[1:] == ["--retire-timed-out-root"]:

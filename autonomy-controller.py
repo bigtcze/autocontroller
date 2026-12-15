@@ -93,6 +93,10 @@ class RecoveryInterrupted(Exception):
     """
 
 
+class StallRecovered(RecoveryInterrupted):
+    """run_wrapper stopped a stalled model request and retired its root; the retry is already recorded by the tail."""
+
+
 class RecoveryStateUpdateFailed(ControllerError):
     """The old execution was verifiably stopped, but recording the same-task resume failed. The outcome must say so."""
 
@@ -1237,7 +1241,236 @@ def sync_drain_ready(state_home: Path, workers: list, lock_path: Path | None = N
     json_atomic(ready, {"nonce": request["nonce"], "pid": os.getpid(), "at": time.time()})
 
 
+# Issue #162: OpenCode 2.5.1 native inactivity defaults for model streams, in seconds. Explicit numeric transport
+# timeouts (milliseconds in provider settings) can only lengthen them.
+STALL_HTTP_SECONDS = 900
+STALL_WEBSOCKET_SECONDS = 1800
+STALL_PROGRESS_EVENTS = frozenset({
+    "session.step.started", "session.step.first-token", "session.step.streamed", "session.step.ended",
+    "session.step.failed", "session.tool.called", "session.tool.progress", "session.tool.success",
+    "session.tool.failed", "session.shell.started", "session.shell.ended", "session.compaction.started",
+    "session.compaction.delta", "session.compaction.ended", "session.compaction.failed"})
+STALL_PROGRESS_PREFIXES = ("session.text.", "session.reasoning.", "session.tool.input.")
+STALL_END_EVENTS = frozenset({"session.execution.succeeded", "session.execution.failed", "session.execution.interrupted"})
+
+
+def stall_threshold(provider: object):
+    """(transport, seconds) for one OpenCode provider record, or None when it cannot be classified safely.
+
+    Absent transport or tls=true means HTTP. Unknown transports, non-boolean tls, non-dict settings, and a false
+    chunkTimeout/headerTimeout (disabled) fail closed. A false `timeout` only disables the whole-request limit.
+    """
+    if not isinstance(provider, dict) or not isinstance(provider.get("settings"), dict):
+        return None
+    settings = provider["settings"]
+    tls = settings.get("tls", False)
+    if not isinstance(tls, bool):
+        return None
+    transport = "http" if tls or "transport" not in settings else settings["transport"]
+    if transport not in ("http", "websocket"):
+        return None
+    base = STALL_HTTP_SECONDS if transport == "http" else STALL_WEBSOCKET_SECONDS
+    explicit = []
+    for key in ("chunkTimeout", "headerTimeout", "timeout"):
+        if key not in settings:
+            continue
+        value = settings[key]
+        if value is False and key == "timeout":
+            continue
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < value < float("inf"):
+            return None
+        explicit.append(value / 1000)
+    return transport, max([base, *explicit])
+
+
+def _stop_process_group(proc: subprocess.Popen):
+    if proc.poll() is None:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=5)
+    if proc.stdout is not None:
+        proc.stdout.close()
+
+
+class ModelStallMonitor:
+    """Inactivity observer over OpenCode's native event stream (issue #162). Keeps timestamps and IDs only.
+
+    A reader thread feeds each SSE line to feed(). A disconnect, a malformed frame or a missing stream clears all
+    state, so unobserved time is never counted as inactivity; a reconnect starts a new baseline.
+    """
+
+    def __init__(self, argv: list[str], *, cwd: Path, env: dict, clock=time.time):
+        self.argv = argv
+        self.cwd = cwd
+        self.env = env
+        self.clock = clock
+        self.lock = threading.Lock()
+        self.proc = None
+        self.broken = False
+        self.closed = False
+        self.generation = 0  # increments on every new stream: provider lookups are cached per connection
+        self.connected = False
+        self.sessions: dict[str, dict] = {}
+        self.baseline = clock()
+
+    def _blank(self, now: float) -> dict:
+        return {"progress": now, "request": None, "tools": set(), "shells": 0, "compactions": 0}
+
+    def ensure(self):
+        """Start the stream, or restart a dead or broken one with a new baseline."""
+        with self.lock:
+            if self.closed:
+                return
+            if self.proc is not None and self.proc.poll() is None and not self.broken:
+                return
+            if self.proc is not None:
+                _stop_process_group(self.proc)
+            self.proc = subprocess.Popen(self.argv, cwd=self.cwd, env=self.env, stdout=subprocess.PIPE,
+                                         stderr=subprocess.DEVNULL, text=True, start_new_session=True)
+            self.broken = False
+            self.connected = False
+            self.sessions = {}
+            self.generation += 1
+            self.baseline = self.clock()
+            proc = self.proc
+        threading.Thread(target=self._read, args=(proc,), daemon=True).start()
+
+    def _read(self, proc: subprocess.Popen):
+        try:
+            for line in proc.stdout:
+                self.feed(line)
+        except (OSError, ValueError, AttributeError):
+            pass  # a closed or unreadable stream is an ordinary disconnect: the state is cleared below
+        with self.lock:
+            if self.proc is proc:
+                self._break()
+
+    def _break(self):
+        """Lock held: the stream is no longer a complete observation."""
+        self.broken = True
+        self.connected = False
+        self.sessions = {}
+
+    def feed(self, line: str):
+        """Apply one SSE line. Blank lines and heartbeat comments are ignored; malformed frames break the stream."""
+        text = line.strip()
+        if not text or text.startswith(":") or not text.startswith("data:"):
+            return
+        try:
+            event = json.loads(text[5:].strip())
+        except ValueError:
+            with self.lock:
+                self._break()
+            return
+        with self.lock:
+            if self.closed:
+                return
+            if not isinstance(event, dict):
+                self._break()
+                return
+            kind = event.get("type")
+            data = event["data"] if isinstance(event.get("data"), dict) else {}
+            if kind == "server.connected":
+                self.connected = True
+                self.sessions = {}
+                self.baseline = self.clock()
+                return
+            sid = data.get("sessionID")
+            if not self.connected or not isinstance(sid, str) or not sid:
+                return
+            now = self.clock()
+            if kind in STALL_END_EVENTS:
+                # The session is idle: only its last progress survives, for its parent's silence check.
+                self.sessions[sid] = self._blank(now)
+                return
+            state = self.sessions.setdefault(sid, self._blank(now))
+            if kind == "session.step.started":
+                model = data.get("model") if isinstance(data.get("model"), dict) else {}
+                request_id = data.get("assistantMessageID")
+                provider = model.get("providerID")
+                if not isinstance(request_id, str) or not request_id or not isinstance(provider, str) or not provider:
+                    provider = None  # unclassifiable: the owned request never gets a shortened timeout
+                state["request"] = {"id": request_id if isinstance(request_id, str) else None, "provider": provider}
+            elif kind in ("session.step.ended", "session.step.failed"):
+                state["request"] = None
+            elif kind == "session.tool.called":
+                state["tools"].add(data.get("id"))
+            elif kind in ("session.tool.success", "session.tool.failed"):
+                state["tools"].discard(data.get("id"))
+            elif kind == "session.shell.started":
+                state["shells"] += 1
+            elif kind == "session.shell.ended":
+                state["shells"] = max(0, state["shells"] - 1)
+            elif kind == "session.compaction.started":
+                state["compactions"] += 1
+            elif kind in ("session.compaction.ended", "session.compaction.failed"):
+                state["compactions"] = max(0, state["compactions"] - 1)
+            elif kind == "session.retry.scheduled":
+                # A native retry counts as progress at its scheduled time (data.at is epoch milliseconds).
+                at = data.get("at")
+                if isinstance(at, (int, float)) and not isinstance(at, bool):
+                    state["progress"] = max(now, at / 1000)
+                return
+            if kind in STALL_PROGRESS_EVENTS or (isinstance(kind, str) and kind.startswith(STALL_PROGRESS_PREFIXES)):
+                state["progress"] = now
+
+    def candidate(self, owned_ids: set[str], threshold_for):
+        """(sid, request_id, idle_seconds, transport) for one owned request past its inactivity threshold, else None.
+
+        threshold_for(provider_id) -> (transport, seconds) or None. Any unclassifiable owned request, running tool,
+        shell or compaction, disconnect or future scheduled retry means no candidate. Progress of any owned session
+        (descendants included) resets the silence of the whole owned tree.
+        """
+        with self.lock:
+            if self.closed or not self.connected or self.broken:
+                return None
+            now = self.clock()
+            owned = {sid: self.sessions[sid] for sid in owned_ids if sid in self.sessions}
+            if not owned:
+                return None
+            newest = max(state["progress"] for state in owned.values())
+            requests = []
+            for sid in sorted(owned):
+                state = owned[sid]
+                if state["tools"] or state["shells"] or state["compactions"]:
+                    return None
+                request = state["request"]
+                if request is None:
+                    continue
+                if not request["id"] or not request["provider"]:
+                    return None
+                requests.append((sid, request))
+        verdict = None
+        for sid, request in requests:
+            classified = threshold_for(request["provider"])
+            if classified is None:
+                return None  # every owned open request must be classifiable, not only the first stalled one
+            transport, seconds = classified
+            if verdict is None and now - newest >= seconds:
+                verdict = (sid, request["id"], now - newest, transport, seconds)
+        return verdict
+
+    def open_requests(self) -> bool:
+        """Cheap gate before any wrapper or provider call: a connected stream with an open model request."""
+        with self.lock:
+            return bool(self.connected and not self.broken and not self.closed
+                        and any(state["request"] is not None for state in self.sessions.values()))
+
+    def close(self):
+        """Stop the stream process group. Later lines from the old stream are ignored."""
+        with self.lock:
+            self.closed = True
+            proc = self.proc
+            self.proc = None
+            self.connected = False
+            self.sessions = {}
+        if proc is not None:
+            _stop_process_group(proc)
+
+
 class ProjectWorker:
+
     def __init__(self,cfg:dict,global_cfg:dict,stop:threading.Event,quota_lock:threading.Lock):
         self.name=str(cfg["name"])
         self.repo=str(cfg["repo"])
@@ -1261,6 +1494,12 @@ class ProjectWorker:
         self.openc=resolve_opencode(global_cfg)
         self.interval=int(global_cfg.get("poll_seconds",300))
         self.current=None
+        # Issue #162: model-stall monitor (started lazily while a marker exists), its throttle and per-connection
+        # provider cache.
+        self.stall=None
+        self.stall_next=0.0
+        self.stall_generation=None
+        self.stall_providers={}
         self.stuck_recovery_identity=None  # mailbox entry we could not remove: ignored until its identity changes
         self.base_branch=str(cfg.get("base_branch","main"))
         self.release_cfg=cfg.get("release",{}) or {}
@@ -1297,6 +1536,81 @@ class ProjectWorker:
             self._db.close()
             self._db = None
         self.quota.close()
+        self.stall_close()
+
+    def stall_close(self):
+        """Stop the stall monitor's stream. Safe to call when it never started."""
+        monitor, self.stall = self.stall, None
+        if monitor is not None:
+            monitor.close()
+        self.stall_generation = None
+        self.stall_providers = {}
+
+    def stall_provider(self, provider_id: str):
+        """Cached per connection: the OpenCode provider record's stall threshold, or None when unclassifiable."""
+        generation = self.stall.generation
+        if self.stall_generation != generation:
+            self.stall_providers = {}
+            self.stall_generation = generation
+        if provider_id not in self.stall_providers:
+            quoted = urllib.parse.quote(provider_id, safe="")
+            record = json.loads(command([self.openc, "api", "GET", f"/api/provider/{quoted}"],
+                                        cwd=self.directory, env=self.env(), timeout=30))
+            self.stall_providers[provider_id] = stall_threshold(record.get("data", record) if isinstance(record, dict) else None)
+        return self.stall_providers[provider_id]
+
+    def stall_snapshot(self) -> dict:
+        """Owned sessions and background jobs from the wrapper's read-only --stall-snapshot. Raises when malformed."""
+        snapshot = json.loads(command([sys.executable, self.wrapper, "--stall-snapshot"],
+                                      cwd=self.directory, env=self.env(), timeout=90))
+        sessions = snapshot.get("sessions") if isinstance(snapshot, dict) else None
+        jobs = snapshot.get("jobs") if isinstance(snapshot, dict) else None
+        if (not isinstance(sessions, list) or not sessions or not all(isinstance(s, str) and s for s in sessions)
+                or not isinstance(jobs, list) or not all(isinstance(j, dict) for j in jobs)):
+            raise ControllerError("Invalid stall snapshot from the wrapper")
+        return snapshot
+
+    def stall_check(self) -> str | None:
+        """A diagnostic reason when the owned model request is stalled and safe to recover, else None. Never raises.
+
+        Throttled to QUOTA_POLL_SECONDS. Steps: SSE candidate, wrapper snapshot (owned sessions and jobs), provider
+        transport, no owned non-subagent job running or missing, then the same candidate re-observed after the
+        snapshot. Any failure fails open to the existing four-hour deadline.
+        """
+        now = time.monotonic()
+        if now < self.stall_next:
+            return None
+        self.stall_next = now + QUOTA_POLL_SECONDS
+        try:
+            if not self.has_marker():
+                self.stall_close()
+                return None
+            if self.stall is None:
+                self.stall = ModelStallMonitor([self.openc, "api", "GET", "/api/event"], cwd=self.directory,
+                                               env=self.env())
+            self.stall.ensure()
+            if not self.stall.open_requests():
+                return None
+            snapshot = self.stall_snapshot()
+            owned = set(snapshot["sessions"])
+            candidate = self.stall.candidate(owned, self.stall_provider)
+            if candidate is None:
+                return None
+            # Owned background jobs other than subagents must be finished: a running shell, sleep or tool is legitimate.
+            # Fail closed: anything other than a finished status (running, missing or unknown) blocks recovery.
+            for job in snapshot["jobs"]:
+                if job.get("kind") != "subagent" and job.get("status") not in ("completed", "error", "cancelled"):
+                    return None
+            # Re-observe after the snapshot: the same session and request must still be stalled and connected.
+            again = self.stall.candidate(owned, self.stall_provider)
+            if again is None or again[:2] != candidate[:2]:
+                return None
+            sid, request_id, idle, transport, seconds = again
+            return (f"model request {request_id} in {sid} idle {int(idle)}s over {transport} threshold "
+                    f"{int(seconds)}s; owned root stopped and retired")
+        except Exception as exc:
+            LOG.warning("%s: model stall check failed open to the deadline: %s", self.name, str(exc)[:200])
+            return None
 
     def notice(self, key: str, message: str, *, warning=True, period=3600):
         """Suppress repeated journal messages, including across service reboots."""
@@ -1488,29 +1802,53 @@ class ProjectWorker:
                 self.notice("pending-deadline", "owned OpenCode execution has no valid start time; deadline not enforced, checkpoint retained")
                 return QUOTA_POLL_SECONDS
             if time.time() - start < budget:
-                return QUOTA_POLL_SECONDS
-            self.notice("pending-deadline", f"owned OpenCode execution exceeded its {budget}s deadline; stopping it")
+                # Progress never extends the absolute budget: only a verified model stall may end the attempt early.
+                stall = self.stall_check()
+                if stall is None:
+                    return QUOTA_POLL_SECONDS
+                notice_key = "model-stall"
+                notice_text = f"owned OpenCode model request stalled; stopping it: {stall}"
+                reason = stall
+            else:
+                notice_key = "pending-deadline"
+                notice_text = f"owned OpenCode execution exceeded its {budget}s deadline; stopping it"
+                reason = f"OpenCode deadline of {budget}s exceeded; owned root stopped and retired"
+        except (ControllerError, storage.StorageError, sqlite3.Error, OSError, ValueError, TypeError, KeyError) as exc:
+            self.notice("pending-deadline-failed", "owned execution could not be stopped or retired; "
+                                                   "checkpoint and marker retained, no new work")
+            raise ControllerError(f"owned execution could not be stopped or retired: {str(exc)[:200]}") from exc
+        self.stop_and_retire_pending(checkpoint, key, marker, reason, notice_key=notice_key, notice_text=notice_text)
+        return QUOTA_POLL_SECONDS
+
+    def stop_and_retire_pending(self, checkpoint: dict, key: str, marker: dict, reason: str, *,
+                                notice_key: str, notice_text: str) -> None:
+        """Shared tail of the deadline and the model-stall recovery: stop the group, interrupt, re-observe, retire.
+
+        A settled re-observation wins: nothing is retired and reconciliation takes over. Otherwise the same-task resume
+        is recorded and the retry backoff is set with the given reason. Raises as enforce_pending_deadline documents.
+        """
+        try:
+            self.notice(notice_key, notice_text)
             guard_problem = self.terminate_guard_group(marker)
             if guard_problem:
                 raise ControllerError(guard_problem)
             self.interrupt_owned_execution()
             if self.observe_pending()["state"] == "settled":
                 # Normal completion won the race: nothing is retired, reconciliation takes over.
-                return QUOTA_POLL_SECONDS
+                return
             self.retire_root()
         except (ControllerError, storage.StorageError, sqlite3.Error, OSError, ValueError, TypeError, KeyError) as exc:
-            self.notice("pending-deadline-failed", "owned execution could not be stopped or retired; "
-                                                   "checkpoint and marker retained, no new work")
+            self.notice(f"{notice_key}-failed", "owned execution could not be stopped or retired; "
+                                                "checkpoint and marker retained, no new work")
             raise ControllerError(f"owned execution could not be stopped or retired: {str(exc)[:200]}") from exc
         try:
             # The root is verifiably retired: the next pass starts a fresh root for the same task after the backoff.
             self.save_checkpoint({**checkpoint, "retry_same_task": True})
-            self.retry(key, f"OpenCode deadline of {budget}s exceeded; owned root stopped and retired", min_seconds=900)
+            self.retry(key, reason, min_seconds=900)
         except (ControllerError, storage.StorageError, sqlite3.Error, OSError, ValueError, TypeError, KeyError) as exc:
             # Honest: the old root is already retired; only the same-task resume record failed (as the operator path).
-            self.notice("pending-deadline-failed", "owned root retired but the same-task resume could not be recorded")
+            self.notice(f"{notice_key}-failed", "owned root retired but the same-task resume could not be recorded")
             raise RecoveryStateUpdateFailed(f"owned root retired; same-task resume not recorded: {str(exc)[:160]}") from exc
-        return QUOTA_POLL_SECONDS
 
     def wrapper_failed(self) -> bool:
         """Return whether failure handling must defer to the already-owned execution."""
@@ -1931,6 +2269,7 @@ class ProjectWorker:
             # The cause is decided once, when the loop stops the group, and branched on afterwards. Re-reading the clock
             # after the kill wait could misread an operator request as a timeout (or the reverse).
             stop_cause=None
+            stall_reason=None
             try:
                 request_seen=None  # identity of the last request entry evaluated; re-evaluated only when it changes
                 operator_verdict=False
@@ -1949,6 +2288,11 @@ class ProjectWorker:
                                 stop_cause="operator"
                         if stop_cause is None and time.monotonic()>deadline:
                             stop_cause="deadline"
+                        if stop_cause is None:
+                            stall=self.stall_check()
+                            if stall is not None:
+                                stall_reason=stall
+                                stop_cause="stall"
                     if stop_cause is not None:
                         stopped=True
                         try: os.killpg(process.pid,signal.SIGTERM)
@@ -1976,6 +2320,18 @@ class ProjectWorker:
             if budgeted and self.resume_attempts()>attempts_before and not self.stop.is_set() \
                     and not self.quota_blocked() and not drain_requested(self.state_home,self.lock_path):
                 self.count_recovery_attempt(kind,number,phase)
+            if stop_cause=="stall":
+                # Model stall: the group is stopped; the shared tail retires the root and records one retry. Callers
+                # then see StallRecovered (a RecoveryInterrupted), so no second retry, handoff or fresh root runs.
+                self.prune_logs()
+                checkpoint=self.load_checkpoint()
+                marker=self.marker()
+                if not checkpoint or marker is None:
+                    raise ControllerError("model stall recovery has no checkpoint or marker; nothing retired, no new work")
+                self.stop_and_retire_pending(checkpoint,f"{checkpoint['kind']}:{checkpoint['number']}",marker,stall_reason,
+                                             notice_key="model-stall",
+                                             notice_text=f"owned OpenCode model request stalled; stopping it: {stall_reason}")
+                raise StallRecovered(stall_reason)
             if stopped:
                 self.prune_logs()
                 if recovering and not self.stop.is_set() and self.has_marker():
