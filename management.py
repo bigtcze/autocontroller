@@ -538,7 +538,7 @@ def _json_file(path: Path):
         if path.is_symlink() or not path.is_file():
             return None
         doc = json.loads(path.read_text(encoding='utf-8'))
-    except (OSError, UnicodeDecodeError, ValueError, RecursionError, MemoryError):
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
         return None
     return doc if isinstance(doc, dict) else None
 

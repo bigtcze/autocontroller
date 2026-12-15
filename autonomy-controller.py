@@ -5242,7 +5242,7 @@ class ProjectWorker:
 
 # Global numeric keys the controller reads with int(), with the smallest value it runs with. Intervals and timeouts
 # must be positive. post_cycle_seconds and ci_poll_seconds may be 0 (tests/e2e_world.py uses 0; the CI poll is
-# floored at 30 at its read site). Retention limits may be 0 (keep only the newest log, or no size budget).
+# floored at 30 at its read site). Retention limits may be 0 (keep only the newest log).
 GLOBAL_INT_MINIMUMS = {
     "poll_seconds": 1, "post_cycle_seconds": 0, "ci_poll_seconds": 0, "retry_max_seconds": 1,
     "log_keep_count": 0, "log_keep_days": 0, "log_max_bytes": 0, "drain_timeout_seconds": 1,

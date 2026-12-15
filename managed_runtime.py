@@ -747,9 +747,9 @@ def _server_record(base: Path) -> dict:
         raise _Unavailable('no managed server is running; start it with `managed_runtime.py runtime serve`')
     try:
         doc = json.loads(path.read_text(encoding='utf-8'))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError, MemoryError) as exc:
-        # RecursionError/MemoryError: a deeply nested document is unreadable, never a crash of the status read.
-        raise _Unavailable(f'managed server record is unreadable: {exc.__class__.__name__}') from exc
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+        # RecursionError: a deeply nested document is unreadable, never a crash of the status read.
+        raise _Unavailable(f'managed server record is unreadable: {exc}') from exc
     if not isinstance(doc, dict) or not isinstance(doc.get('url'), str) or not LOOPBACK_URL.fullmatch(doc['url']) \
             or isinstance(doc.get('pid'), bool) or not isinstance(doc.get('pid'), int) \
             or isinstance(doc.get('started'), bool) or not isinstance(doc.get('started'), int):

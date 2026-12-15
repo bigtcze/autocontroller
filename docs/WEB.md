@@ -3,8 +3,8 @@
 The web service is an optional local HTTP API and panel for the installed controller: status, project diagnostics,
 recovery requests, logs, Engram and runtime status, settings, native role models, and a session-boundary `apply`.
 It is a separate unit (`autocontroller-web.service`) and is independent of the controller and runtime units. The
-service serves a built GUI from `web/dist` under the install root, same-origin with the API, when that directory
-is present; otherwise `/` returns a not-installed page. The GUI itself is Issue #120; the API is the supported
+service serves a built GUI from `web/dist` under the install root, same-origin with the API, when
+`web/dist/index.html` is present; otherwise `/` returns a not-installed page. The GUI itself is Issue #120; the API is the supported
 interface.
 
 Scope limits: one administrator, password login, no OIDC, no multi-user or RBAC, and no second controller.
