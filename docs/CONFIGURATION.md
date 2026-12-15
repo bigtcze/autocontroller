@@ -16,8 +16,8 @@ These apply to the whole installation. A key that is absent uses the default sho
 | --- | --- | --- |
 | `agent` | `orchestrator` | OpenCode agent name used for work sessions. |
 | `poll_seconds` | `300` | Idle interval between checks when there is nothing to do. |
-| `post_cycle_seconds` | `15` | Delay before the next cycle after a normal cycle. |
-| `ci_poll_seconds` | `90` | Delay between CI status checks while waiting on CI or a merge. Minimum 30 is enforced. |
+| `post_cycle_seconds` | `15` | Delay before the next cycle after a normal cycle, and after a release coordinator pass that advances its phase. |
+| `ci_poll_seconds` | `90` | Delay between CI status checks while waiting on CI or a merge, and while a release coordinator waits on required or qualification CI, publish rechecks or the native release. Minimum 30 is enforced. |
 | `log_keep_days` | `30` | Per-project cycle logs older than this are deleted. |
 | `log_keep_count` | `200` | Maximum number of per-project cycle logs kept (the newest is always kept). |
 | `log_max_bytes` | `2147483648` | Total size cap (2 GiB) for per-project cycle logs. |

@@ -55,6 +55,8 @@ QUOTA_POLL_SECONDS = 60
 # Checkpoint phases that never start an agent session. While the shared quota is blocked an existing
 # checkpoint in these phases still reconciles (respecting its retry gate). code, repair and selection never do.
 QUOTA_RECONCILED_PHASES = ("ci", "merge", "postmerge")
+# Release coordinator phases in order; a pass that moves to a higher rank advanced the release (issue #166).
+RELEASE_PHASE_RANK = {"create": 0, "prepare": 1, "qualify": 2, "approval": 3, "publish": 4, "verify": 5}
 # Graceful drain handshake, written by the user-invoked updater (request) and the main loop (ready).
 DRAIN_REQUEST = "drain.request"
 DRAIN_READY = "drain.ready"
@@ -1262,6 +1264,7 @@ class ProjectWorker:
         self.stuck_recovery_identity=None  # mailbox entry we could not remove: ignored until its identity changes
         self.base_branch=str(cfg.get("base_branch","main"))
         self.release_cfg=cfg.get("release",{}) or {}
+        self.release_ci_wait=False  # set by a pass that is waiting on CI or native publication (issue #166)
         # Qualification default applies only to the controller's own repository (see validate_config).
         self.update_repository=str(global_cfg.get("update_repository","bigtcze/autocontroller"))
         self.bootstrap_issue=int(cfg.get("bootstrap_issue",0))
@@ -2536,6 +2539,34 @@ class ProjectWorker:
         coord=self.load_release_state().get("coordinator")
         return isinstance(coord,dict) and coord.get("phase")=="verify"
 
+    def release_phase(self) -> str | None:
+        """The coordinator's persisted phase, or None when no coordinator exists."""
+        coord=self.load_release_state().get("coordinator")
+        return coord.get("phase") if isinstance(coord,dict) else None
+
+    def release_wait_on_ci(self) -> None:
+        """Mark this pass as waiting on required CI or native publication: the CI poll interval applies (issue #166)."""
+        self.release_ci_wait=True
+
+    def release_poll_delay(self, before: str | None) -> int | None:
+        """Delay after a release pass that ran, or None for the idle interval (issue #166).
+
+        A pass that advanced the coordinator (a new one counts from create) returns the post-cycle delay, so the
+        next deterministic step runs soon. An unchanged phase polls at the CI interval only when the pass recorded a
+        genuine CI or publication wait. Every other wait (approval, a blocked gate or decision, a backward move, a
+        finished or absent coordinator) uses the idle interval: no fast loop.
+        """
+        after=self.release_phase()
+        if after is None or after=="prepare":
+            return None
+        if after==before:
+            if self.release_ci_wait:
+                return max(30,int(self.global_cfg.get("ci_poll_seconds",90)))
+            return None
+        if RELEASE_PHASE_RANK.get(after,-1)>RELEASE_PHASE_RANK.get(before or "create",-1):
+            return int(self.global_cfg.get("post_cycle_seconds",15))
+        return None
+
     def coordinator_number(self) -> int | None:
         coord=self.load_release_state().get("coordinator") or {}
         number=coord.get("number")
@@ -3281,6 +3312,8 @@ class ProjectWorker:
         ci = main_ci_state(self.repo, coord["candidate"], self.required_workflow)
         if ci != "passed":
             self.notice("release-qualify-ci", f"{self.required_workflow} on candidate {coord['candidate'][:12]} is {ci}; waiting", warning=False)
+            if ci == "pending":
+                self.release_wait_on_ci()
             return
         qual = self.qualification_config() if coord["type"] == "FEATURE" else None
         if qual is None:
@@ -3295,6 +3328,7 @@ class ProjectWorker:
         q = coord["qualification"]
         if run_id is None:
             if pending:
+                self.release_wait_on_ci()
                 return
             failed_id, failed_errors = releases.failed_qualification_run(self.repo, workflow, coord["candidate"], gh_json)
             if failed_errors:
@@ -3308,6 +3342,7 @@ class ProjectWorker:
                 return
             dispatched = q.get("dispatched_at") if q.get("sha") == coord["candidate"] else None
             if dispatched and time.time() - float(dispatched) < 6 * 3600:
+                self.release_wait_on_ci()
                 return
             previous = q.copy()
             q.update(sha=coord["candidate"], run_id=None, dispatched_at=time.time())
@@ -3321,6 +3356,7 @@ class ProjectWorker:
                     self.save_release_state(state)
                 raise
             self.notice("release-qualify-dispatch", f"dispatched {workflow} for {coord['candidate'][:12]}", warning=False)
+            self.release_wait_on_ci()
             return
         q.update(sha=coord["candidate"], run_id=run_id)
         coord["phase"] = "approval" if coord["type"] == "FEATURE" else "publish"
@@ -3439,7 +3475,10 @@ class ProjectWorker:
         tag = coord["tag"]
         if self.base_head() != sha:
             return False
-        if self.main_ci_state_or_wait(sha) != "passed":
+        ci = self.main_ci_state_or_wait(sha)
+        if ci != "passed":
+            if ci == "pending":
+                self.release_wait_on_ci()
             return False
         if baseline and not releases.compare_tag_to_sha(self.repo, baseline["tag_name"], sha, gh_json):
             # The candidate must still be ahead of the baseline it was prepared against.
@@ -3504,6 +3543,7 @@ class ProjectWorker:
         if published is None:
             # The GitHub release may be created by the native workflow; wait for it, never create one here.
             self.notice("release-verify", f"tag {tag} pushed; waiting for the published release", warning=False)
+            self.release_wait_on_ci()
             return
         # `{tag}` lets one configuration name per-version assets (for example the archive).
         expected = {a.replace("{tag}", tag) for a in self.release_cfg.get("required_assets", [])}
@@ -3511,6 +3551,7 @@ class ProjectWorker:
         if not expected.issubset(found):
             self.notice(f"release-assets:{tag}", f"waiting for required release assets {sorted(expected - found)}",
                         warning=False)
+            self.release_wait_on_ci()
             return
         notes_ok = self.verify_published_notes(state, tag, published)
         if notes_ok is not True:
@@ -5240,9 +5281,13 @@ class ProjectWorker:
                   and f"issue:{i['number']}" not in parked]
         # Release coordination runs only when no other work is open. The exception is the verify phase: the tag is
         # already pushed and immutable, and verification is read-mostly with no AI, so it may finish even then.
+        release_before,release_ran=None,False
+        self.release_ci_wait=False
         if not self.open_work(project_items,prs,retries):
+            release_before,release_ran=self.release_phase(),True
             self.release_step(project_items)
         elif self.release_verifying():
+            release_before,release_ran=self.release_phase(),True
             self.release_verify_pass(project_items)
         if eligible:
             idle=self.load_selector_idle()
@@ -5256,6 +5301,10 @@ class ProjectWorker:
                     return self.idle_poll_seconds()
             self.select_next_issue(eligible)
             return self.next_cycle_delay()
+        if release_ran:
+            delay=self.release_poll_delay(release_before)
+            if delay is not None:
+                return delay
         seconds=self.idle_poll_seconds()
         self.notice("idle",f"idle, polling every {seconds}s",warning=False)
         return seconds

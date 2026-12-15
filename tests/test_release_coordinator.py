@@ -2766,6 +2766,88 @@ class ReleaseVerifyAndBlockerLabelScenario(CoordinatorHarness):
         self.assertIsNone(self.store.tag(REPO, 'v1.3.0'), 'no tag is pushed while work is open')
         self.assertEqual(self.ai_count(), ai_before, 'open work never reaches the release AI')
 
+    # Issue #166: a pass that advances the coordinator returns the post-cycle delay, a wait on CI or the native
+    # release returns the CI interval, and approval, reset and completed states return the idle interval.
+    def test_feature_release_passes_poll_at_the_advancing_cadence_and_idle_while_awaiting_the_owner(self):
+        self._stub_gates()
+        self.set_baseline()
+        self.set_main(MAIN_A)
+        self.green_run(MAIN_A)
+        self.merged_pr(title='feat: thing', renovate=False)
+        self.ai_replies.extend(['FEATURE', 'v1.3.0'])
+        idle = self.worker.idle_poll_seconds()
+        self.assertEqual(self.worker.one_iteration(), 15, 'decision and prepare: qualify is the next step')
+        self.assertEqual(self.worker.one_iteration(), 15, 'qualify passes straight to approval')
+        self.assertEqual(self.coord()['phase'], 'approval')
+        self.assertEqual(self.worker.one_iteration(), idle, 'the pass that posts the request waits for the owner')
+        self.assertEqual(self.worker.one_iteration(), idle, 'approval waiting stays at the idle interval')
+        self.approve(self.coord()['number'], 'v1.3.0', MAIN_A)
+        self.assertEqual(self.worker.one_iteration(), 15, 'approval observed: publish is the next step')
+        self.assertEqual(self.worker.one_iteration(), 15, 'publish pushes the tag: verify is the next step')
+        self.assertEqual(self.coord()['phase'], 'verify')
+        self.assertEqual(self.worker.one_iteration(), 90, 'verify waits for the native release at the CI interval')
+        self.publish_release('v1.3.0', days_ago=0)
+        self.assertEqual(self.worker.one_iteration(), idle, 'completion clears the coordinator: idle again')
+        self.assertEqual(self.state(), {})
+
+    def test_technical_release_steps_advance_at_the_post_cycle_cadence(self):
+        self._stub_gates()
+        self._technical_baseline()
+        self.ai_replies.append('MAINTENANCE')
+        self.assertEqual(self.worker.one_iteration(), 15, 'decision and prepare: qualify is the next step')
+        self.assertEqual(self.worker.one_iteration(), 15, 'technical qualify skips approval: publish is next')
+        self.assertEqual(self.worker.one_iteration(), 15, 'publish pushes the patch tag: verify is next')
+        self.assertEqual(self.tag_commit('v1.2.5'), MAIN_A)
+
+    def test_waiting_on_candidate_ci_polls_at_the_ci_interval(self):
+        self._stub_gates()
+        self._technical_baseline()
+        self.ai_replies.append('MAINTENANCE')
+        self.assertEqual(self.worker.one_iteration(), 15, 'decision and prepare: qualify is the next step')
+        self.store.add_push_run(REPO, MAIN_A, 'completed', 'failure')  # the newest required run failed: blocked, not waiting
+        self.assertEqual(self.worker.one_iteration(), self.worker.idle_poll_seconds(), 'a failed required run waits at idle')
+        self.assertEqual(self.coord()['phase'], 'qualify')
+        self.store.add_push_run(REPO, MAIN_A, 'in_progress')          # the candidate's required run is still running
+        self.assertEqual(self.worker.one_iteration(), 90, 'qualify waits for the required CI run')
+        self.assertEqual(self.coord()['phase'], 'qualify')
+        self.store.add_push_run(REPO, MAIN_A, 'completed', 'success')
+        self.assertEqual(self.worker.one_iteration(), 15, 'green CI: qualify passes to publish')
+        self.store.add_push_run(REPO, MAIN_A, 'in_progress')          # CI reruns before the publish recheck
+        self.assertEqual(self.worker.one_iteration(), 90, 'publish waits for its CI recheck at the CI interval')
+        self.assertEqual(self.coord()['phase'], 'publish')
+        self.assertIsNone(self.store.tag(REPO, 'v1.2.5'), 'no tag is pushed while the recheck waits')
+
+    def test_blocked_non_ci_wait_in_an_unchanged_phase_polls_at_the_idle_interval(self):
+        # A disabled native workflow holds qualify for days; it is not a CI wait, so it must not poll at the CI cadence.
+        self._stub_gates()
+        self.set_baseline()
+        self.set_main(MAIN_A)
+        self.green_run(MAIN_A)
+        self.merged_pr(title='feat: thing', renovate=False)
+        self.ai_replies.extend(['FEATURE', 'v1.3.0'])
+        self.assertEqual(self.worker.one_iteration(), 15, 'decision and prepare: qualify is the next step')
+        self.store.set_workflow(REPO, 'release.yml', state='disabled_manually')
+        idle = self.worker.idle_poll_seconds()
+        self.assertEqual(self.worker.one_iteration(), idle, 'a disabled workflow waits at the idle interval')
+        self.assertEqual(self.coord()['phase'], 'qualify', 'the blocked wait does not advance or reset the coordinator')
+
+    def test_main_moving_during_approval_resets_to_prepare_and_polls_at_the_idle_interval(self):
+        self._stub_gates()
+        self.set_baseline()
+        self.set_main(MAIN_A)
+        self.green_run(MAIN_A)
+        self.merged_pr(title='feat: thing', renovate=False)
+        self.ai_replies.extend(['FEATURE', 'v1.3.0'])
+        for _ in range(3):
+            self.worker.one_iteration()                               # decision, qualify, request posted
+        self.assertEqual(self.coord()['phase'], 'approval')
+        idle = self.worker.idle_poll_seconds()
+        self.set_main(MAIN_B)
+        self.green_run(MAIN_B)
+        self.assertEqual(self.worker.one_iteration(), idle, 'a reset back to prepare is not a forward step')
+        self.assertEqual(self.coord()['candidate'], MAIN_B)
+        self.assertEqual(self.coord()['phase'], 'qualify')
+
     # Issue #76: completion of a published release must be idempotent across crashes and API failures.
     def _to_published_verify(self):
         self._feature_to_publish()
