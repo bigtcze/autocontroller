@@ -405,7 +405,8 @@ class SettingsTests(unittest.TestCase):
     def test_protected_top_level_keys_are_refused_and_nothing_is_written(self):
         current = mgmt.read_settings(self.root)
         before = (self.root / 'config.json').read_bytes()
-        for changes in ({'opencode': {'region': 'us'}}, {'wrapper': {'x': 1}}, {'state_dir': '/elsewhere'}):
+        for changes in ({'opencode': {'region': 'us'}}, {'wrapper': {'x': 1}}, {'state_dir': '/elsewhere'},
+                        {'update_repository': 'attacker/autocontroller'}):
             with self.subTest(changes=changes), self.assertRaisesRegex(mgmt.SettingsError, 'cannot be changed'):
                 mgmt.patch_settings(self.root, current['revision'], changes)
         self.assertEqual((self.root / 'config.json').read_bytes(), before)
@@ -482,6 +483,20 @@ class SettingsTests(unittest.TestCase):
         with self.assertRaises(mgmt.SettingsError):
             mgmt.patch_settings(self.root, current['revision'], {'opencode': {'provider_api_key': mgmt.REDACTED}})
 
+    def test_numeric_settings_the_controller_reads_are_type_and_range_checked(self):
+        # B1: a value the controller cannot run with is a SettingsError (422), never a bare ValueError/TypeError (500).
+        current = mgmt.read_settings(self.root)
+        before = (self.root / 'config.json').read_bytes()
+        release = {'enabled': True}
+        bad = [{'poll_seconds': 'soon'}, {'poll_seconds': True}, {'poll_seconds': None}, {'poll_seconds': 0},
+               {'retry_max_seconds': -5}, {'drain_timeout_seconds': -1}, {'log_keep_count': 'x'},
+               {'projects': {'example-project': {'release': {**release, 'maintenance_days': 'abc'}}}},
+               {'projects': {'example-project': {'release': {**release, 'maintenance_days': 0}}}}]
+        for changes in bad:
+            with self.subTest(changes=changes), self.assertRaises(mgmt.SettingsError):
+                mgmt.patch_settings(self.root, current['revision'], changes)
+        self.assertEqual((self.root / 'config.json').read_bytes(), before)
+
 
 class ProjectLogTests(unittest.TestCase):
     """NB9: logs come from the canonical project folder; symlinked project or logs folders are refused."""
@@ -557,7 +572,7 @@ class PendingChangesTests(unittest.TestCase):
     def pending(self, **kw):
         base = dict(current_config_sha256='c' * 64, roles_now='r' * 64, controller_marker=None, runtime_record=None)
         base.update(kw)
-        return mgmt.pending_changes(Path('/x'), **base)
+        return mgmt.pending_changes(**base)
 
     def test_no_running_controller_or_runtime_means_nothing_pending(self):
         self.assertEqual(self.pending(), {'config': False, 'roles': False})
@@ -577,13 +592,13 @@ class PendingChangesTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {'AUTOCONTROLLER_DB': str(override)}):
             served = mr._role_models(os.environ, root)
             self.assertEqual(served, {'oracle': {'model': 'openai/gpt-5', 'variant': 'high'}})
-            self.assertEqual(mgmt.roles_digest(root), mr._roles_digest(served))
+            self.assertEqual(mgmt.roles_digest(root), mr.roles_digest(served))
         # Without the override the default <root>/state/controller.db is read instead. It does not exist here, so the
         # served rows are empty ({}), and the digest is the digest of {} rather than the override's rows.
         with mock.patch.dict(os.environ, {}):
             os.environ.pop('AUTOCONTROLLER_DB', None)
-            self.assertEqual(mgmt.roles_digest(root), mr._roles_digest({}))
-            self.assertNotEqual(mgmt.roles_digest(root), mr._roles_digest(served))
+            self.assertEqual(mgmt.roles_digest(root), mr.roles_digest({}))
+            self.assertNotEqual(mgmt.roles_digest(root), mr.roles_digest(served))
 
     def test_relative_database_override_is_refused_by_both_readers(self):
         root = Path(tempfile.mkdtemp(prefix='ac-roles-rel-'))
@@ -775,56 +790,25 @@ class ApplyOperationTests(unittest.TestCase):
 
 
 class ApplyLaunchTests(unittest.TestCase):
-    """POST apply launches systemd-run with the exact argv; collision => busy, missing systemd-run => unavailable."""
-
-    def setUp(self):
-        self.root = Path(tempfile.mkdtemp(prefix='ac-apply-launch-'))
-        self.addCleanup(shutil.rmtree, self.root, True)
-
-    def test_argv_is_the_transient_unit_with_the_system_python_and_a_timeout(self):
-        import subprocess
-        from unittest import mock
-        seen = {}
-
-        def fake_run(argv, **kw):
-            seen['argv'] = argv
-            seen['timeout'] = kw.get('timeout')
-            return subprocess.CompletedProcess(argv, 0, '', '')
-
-        with mock.patch.object(mgmt, 'unit_state', return_value=None), \
-             mock.patch.object(mgmt.subprocess, 'run', fake_run):
-            result = mgmt.apply_launch(self.root)
-        self.assertEqual(result, {'unit': 'autocontroller-apply.service', 'started': True})
-        self.assertEqual(seen['argv'][:6], ['systemd-run', '--user', '--unit=autocontroller-apply', '--collect',
-                                            '--quiet', '--'])
-        self.assertEqual(seen['argv'][6:], [mgmt.SYSTEM_PYTHON, str(self.root / 'onboarding.py'), 'apply', '--yes'])
-        self.assertEqual(seen['timeout'], mgmt.APPLY_LAUNCH_TIMEOUT)
-        self.assertGreater(mgmt.APPLY_LAUNCH_TIMEOUT, 0)
-
-    def test_a_loaded_apply_unit_is_busy(self):
-        from unittest import mock
-        running = {'ActiveState': 'active', 'SubState': 'running', 'MainPID': 9, 'NRestarts': 0}
-        with mock.patch.object(mgmt, 'unit_state', return_value=running), \
-             mock.patch.object(mgmt.subprocess, 'run') as run:
-            with self.assertRaises(mgmt.ApplyBusy):
-                mgmt.apply_launch(self.root)
-        run.assert_not_called()
-
-    def test_missing_systemd_run_is_unavailable(self):
-        from unittest import mock
-        with mock.patch.object(mgmt, 'unit_state', return_value=None), \
-             mock.patch.object(mgmt.subprocess, 'run', side_effect=FileNotFoundError('systemd-run')):
-            with self.assertRaises(mgmt.RuntimeUnavailable):
-                mgmt.apply_launch(self.root)
+    """The launch timeout is bounded (argv, busy and unavailable are checked over HTTP in test_web_service)."""
 
     def test_systemd_run_timeout_is_unavailable_not_a_hang(self):
         import subprocess
         from unittest import mock
+        root = Path(tempfile.mkdtemp(prefix='ac-apply-launch-'))
+        self.addCleanup(shutil.rmtree, root, True)
+        seen = {}
+
+        def timed_out(argv, **kw):
+            seen['timeout'] = kw.get('timeout')
+            raise subprocess.TimeoutExpired('systemd-run', kw.get('timeout'))
+
         with mock.patch.object(mgmt, 'unit_state', return_value=None), \
-             mock.patch.object(mgmt.subprocess, 'run',
-                               side_effect=subprocess.TimeoutExpired('systemd-run', 30)):
+             mock.patch.object(mgmt.subprocess, 'run', side_effect=timed_out):
             with self.assertRaises(mgmt.RuntimeUnavailable):
-                mgmt.apply_launch(self.root)
+                mgmt.apply_launch(root)
+        self.assertEqual(seen['timeout'], mgmt.APPLY_LAUNCH_TIMEOUT)
+        self.assertGreater(mgmt.APPLY_LAUNCH_TIMEOUT, 0)
 
 
 if __name__ == '__main__':

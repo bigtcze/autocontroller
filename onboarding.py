@@ -571,11 +571,6 @@ def memory_inspect_action(args):
     print('\n'.join(lines))
 
 
-def write_role(root, role, model, variant=None):
-    """Delegates to lifecycle.write_role (the single role write gate shared with the web API)."""
-    lifecycle.write_role(Path(root), role, model, variant)
-
-
 def roles_action(argv):
     """Per-role model and reasoning variant in controller.db. Writes need a normal terminal (refuse_agent)."""
     import storage
@@ -600,7 +595,7 @@ def roles_action(argv):
         print('Changes take effect after: systemctl --user restart autocontroller-runtime.service')
         return
     lifecycle.refuse_agent(os.environ,'roles '+args.verb)
-    write_role(ROOT, args.role, args.model if args.verb=='set' else None, getattr(args,'variant',None))
+    lifecycle.write_role(ROOT, args.role, args.model if args.verb=='set' else None, getattr(args,'variant',None))
     print(f'{args.role}: ' + (f'{args.model}' + (f' variant={args.variant}' if args.variant else '') if args.verb=='set' else '(runtime default)'))
     print('Changes take effect after: systemctl --user restart autocontroller-runtime.service')
 

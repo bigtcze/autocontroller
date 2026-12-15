@@ -26,7 +26,7 @@ Git config, removes GitHub/provider tokens, and puts failing shims for `gh`,
   SQLite stores and a private temporary socket.
 - **Web service** (#119): `tests/test_management.py` (pure services with fakes:
   auth, sessions, throttle, settings, roles, apply op with patched lifecycle,
-  apply launch argv) and `tests/test_web_service.py` (HTTP against the real
+  apply launch timeout) and `tests/test_web_service.py` (HTTP against the real
   `web_app.py` process, with fake `systemctl` and `systemd-run` shims first on
   PATH). `tests/test_real_runtime_e2e.py` (`WebRuntimeTests`) runs the API
   against the pinned OpenCode offline. The web tests need the private venv

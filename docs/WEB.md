@@ -121,7 +121,11 @@ public TLS terminates there.
 - Responses carry security headers. API responses are `Cache-Control: no-store` unless the route sets its own policy
   (the event stream uses `no-cache`).
 - Settings never return secrets: stored values are shown as `********` and a submitted placeholder keeps the stored
-  value. Identity fields and project add/remove are refused through settings.
+  value. Identity fields and project add/remove are refused through settings. The top-level keys `opencode`,
+  `wrapper`, `state_dir` and `update_repository` (the release source `update` fetches from) are operator-only and
+  refused through settings.
+- Numeric settings are checked against the controller's own rules before anything is written; an unusable value is
+  refused with `422 invalid_settings` and `config.json` is left unchanged.
 - Settings writes refuse while `lifecycle.lock` is held (409) and while onboarding runs, and check the revision
   (409 on conflict). Writes are atomic, 0600.
 - Recovery and apply only submit requests or launch the apply unit. The running controller executes project recovery.
@@ -184,8 +188,9 @@ pending change means `apply` (or a restart) is needed.
   `runtime/web-<sha12>/` directory and leaves the previous ones in place. They are small but accumulate across
   releases; remove the ones no longer referenced by the installed `web-requirements.txt` by hand.
 - Web settings are read at start, so changing `web` needs a web-service restart.
-- The default `bind` is `0.0.0.0` (all interfaces). For remote access, set `bind` to loopback and put a reverse proxy
-  in front, or firewall the port.
+- The default `bind` is `0.0.0.0` (all interfaces). For a reverse proxy on the same host, bind loopback
+  (`127.0.0.1`); for one on another host, bind the private interface and list only that proxy in `trusted_proxies`
+  (see Reverse proxy). Otherwise firewall the port.
 - No GUI assets, OIDC, multi-user accounts, RBAC or second controller.
 - Not verified against live systemd: the web unit, `systemd-run` launch of the apply unit, the `apply` restart path
   on a real unit, and `systemctl`-based status. These are covered only by fake-systemctl tests and the offline

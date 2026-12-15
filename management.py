@@ -526,7 +526,6 @@ class SessionStore:
 UNIT_CONTROLLER = 'autocontroller.service'
 UNIT_RUNTIME = 'autocontroller-runtime.service'
 UNIT_WEB = 'autocontroller-web.service'
-UNIT_PROPERTIES = ('ActiveState', 'SubState', 'MainPID', 'NRestarts')
 UNIT_TIMEOUT = 10
 RUNTIME_TIMEOUT = 5
 LOG_TAIL_BYTES = 256 * 1024
@@ -545,36 +544,15 @@ def _json_file(path: Path):
 
 
 def unit_state(unit: str) -> dict | None:
-    """systemctl --user show for one unit. None when it cannot be read (the caller reports unknown, never stopped)."""
-    argv = ['systemctl', '--user', 'show', unit, *(f'-p{p}' for p in UNIT_PROPERTIES)]
+    """lifecycle.unit_state with a bounded wait. None when it cannot be read (the caller reports unknown, never stopped)."""
+    import lifecycle
     try:
-        proc = subprocess.run(argv, capture_output=True, text=True, timeout=UNIT_TIMEOUT, check=False)
-    except (OSError, subprocess.TimeoutExpired):
+        return lifecycle.unit_state(unit, timeout=UNIT_TIMEOUT)
+    except lifecycle.LifecycleError:
         return None
-    if proc.returncode != 0:
-        return None
-    values = {}
-    for line in proc.stdout.splitlines():
-        key, sep, value = line.partition('=')
-        if not sep or key not in UNIT_PROPERTIES or key in values:
-            return None
-        values[key] = value
-    return values if set(values) == set(UNIT_PROPERTIES) else None
 
 
-def _identity_alive(pid, started) -> bool:
-    """The pid + start-ticks identity rule (same as lifecycle.controller_ready): both must match the live process."""
-    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
-        return False
-    try:
-        stat_text = Path(f'/proc/{pid}/stat').read_text(encoding='utf-8', errors='replace')
-        ticks = int(stat_text[stat_text.rindex(')') + 2:].split()[19])
-    except (OSError, ValueError, IndexError):
-        return False
-    return isinstance(started, int) and not isinstance(started, bool) and ticks == started
-
-
-def pending_changes(install_root: Path, current_config_sha256: str, roles_now: str | None,
+def pending_changes(current_config_sha256: str | None, roles_now: str | None,
                     controller_marker: dict | None, runtime_record: dict | None) -> dict:
     """pending.config / pending.roles as true, false or 'unknown' (never guessed).
 
@@ -606,27 +584,29 @@ def config_digest(install_root: Path) -> str | None:
 
 
 def roles_digest(install_root: Path) -> str | None:
-    """sha256 of the canonical role rows serve reads (same path rule and digest as managed_runtime._roles_digest)."""
+    """sha256 of the canonical role rows serve reads (managed_runtime's digest over the same path rule)."""
+    import managed_runtime
     import storage
     try:
         rows = storage.read_role_models(storage.role_db_path(os.environ, install_root))
     except Exception:
         return None
-    return hashlib.sha256(json.dumps(rows, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()
+    return managed_runtime.roles_digest(rows)
 
 
 def _runtime_record(install_root: Path) -> dict | None:
-    """The live managed server record (pid + start ticks checked), or None. Same path rule as managed_runtime."""
+    """The live managed server record, or None. Liveness is managed_runtime's own rule (pid + start ticks)."""
     import managed_runtime
-    doc = _json_file(managed_runtime.runtime_base(install_root) / 'server.json')
-    if doc is None or not _identity_alive(doc.get('pid'), doc.get('started')):
+    try:
+        return managed_runtime.live_server_record(install_root)
+    except managed_runtime.ManagedRuntimeError:
         return None
-    return doc
 
 
 def _controller_marker(install_root: Path) -> dict | None:
-    doc = _json_file(install_root / 'state' / 'ready.json')
-    return doc if doc is not None and _identity_alive(doc.get('pid'), doc.get('started')) else None
+    """ready.json while lifecycle says the controller it names is live (pid + start ticks), else None."""
+    import lifecycle
+    return _json_file(install_root / 'state' / 'ready.json') if lifecycle.controller_running(install_root) else None
 
 
 def status(install_root: Path, now: float | None = None) -> dict:
@@ -641,7 +621,7 @@ def status(install_root: Path, now: float | None = None) -> dict:
     runtime = _runtime_record(install_root)
     units = {'controller': unit_state(UNIT_CONTROLLER), 'runtime': unit_state(UNIT_RUNTIME),
              'apply': unit_state(f'{APPLY_UNIT}.service')}
-    pending = pending_changes(install_root, config_digest(install_root), roles_digest(install_root),
+    pending = pending_changes(config_digest(install_root), roles_digest(install_root),
                               controller, runtime)
     summary = {}
     for project in projects(install_root, now):
@@ -897,7 +877,7 @@ def _restore(incoming, current, key=None):
 
 # Top-level keys that the web settings path never writes: they belong to onboarding, install or the operator's
 # runtime wiring (the same reason identity fields are refused).
-PROTECTED_TOP_LEVEL = frozenset({'opencode', 'wrapper', 'state_dir'})
+PROTECTED_TOP_LEVEL = frozenset({'opencode', 'wrapper', 'state_dir', 'update_repository'})
 
 
 def _enabled_count(projects_list) -> int:
@@ -933,6 +913,9 @@ def _validated(install_root: Path, config) -> None:
         controller.validate_config(config, require_projects=False)
     except controller.ControllerError as exc:
         raise SettingsError(str(exc)) from exc
+    except (ValueError, TypeError, KeyError, AttributeError) as exc:
+        # A value the controller's validation does not type-check must still be a refusal (422), never a 500.
+        raise SettingsError(f'settings are invalid: {exc.__class__.__name__}') from exc
 
 
 def _deep_merge(base, changes):

@@ -452,12 +452,12 @@ UNIT_ACTIVE_STATES = frozenset({'active', 'activating', 'reloading', 'deactivati
                                 'maintenance', 'refreshing'})
 
 
-def unit_state(unit: str = UNIT) -> dict:
+def unit_state(unit: str = UNIT, timeout: float = 120) -> dict:
     """Parse `systemctl --user show` for the unit (the controller by default). Raises LifecycleError on any unreadable
-    or unknown value."""
+    or unknown value, or when systemctl does not answer within `timeout` seconds."""
     argv = ['systemctl', '--user', 'show', unit, *(f'-p{p}' for p in SHOW_PROPERTIES)]
     try:
-        proc = subprocess.run(argv, capture_output=True, text=True, timeout=120, check=False)
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise LifecycleError(f'systemctl show failed: {exc}') from exc
     if proc.returncode != 0:

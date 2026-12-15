@@ -457,11 +457,11 @@ class ManagedEnvTests(unittest.TestCase):
         env = mr.managed_env({}, self.root, role_rows=rows)
         agents = json.loads(env['OPENCODE_CONFIG_CONTENT'])['agent']
         self.assertEqual(agents['oracle']['model'], 'openai/gpt-5')
-        digest = mr._roles_digest(rows)
-        self.assertEqual(digest, mr._roles_digest(dict(rows)))
+        digest = mr.roles_digest(rows)
+        self.assertEqual(digest, mr.roles_digest(dict(rows)))
         changed = {'oracle': {'model': 'openai/gpt-6', 'variant': 'high'}}
-        self.assertNotEqual(digest, mr._roles_digest(changed))
-        self.assertIsNone(mr._roles_digest(None))
+        self.assertNotEqual(digest, mr.roles_digest(changed))
+        self.assertIsNone(mr.roles_digest(None))
 
     def test_serve_reads_the_role_rows_once_and_hands_those_rows_to_the_env(self):
         # NB7: serve reads the rows once and passes that same object to managed_env (the agents) and to the digest.
@@ -488,7 +488,7 @@ class ManagedEnvTests(unittest.TestCase):
                 mr.serve(self.root)
         self.assertEqual(len(reads), 1, 'the role rows are read exactly once')
         self.assertIs(seen.get('role_rows'), rows)
-        self.assertEqual(mr._roles_digest(seen['role_rows']), mr._roles_digest(rows))
+        self.assertEqual(mr.roles_digest(seen['role_rows']), mr.roles_digest(rows))
 
     def test_database_path_must_be_absolute_and_is_never_created(self):
         with self.assertRaises(mr.ManagedRuntimeError):

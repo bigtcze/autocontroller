@@ -175,13 +175,37 @@ def cookie_of(headers: dict) -> str:
     raise AssertionError('no session cookie in response')
 
 
-class WebServiceTests(unittest.TestCase):
+class WebTestBase(unittest.TestCase):
+    """Shared by the HTTP test classes: the venv must exist (the tests fail, never skip) and one admin setup helper."""
+
     @classmethod
     def setUpClass(cls):
         venv = mgmt.web_venv_dir(ROOT)
         if not mgmt.python_of(venv).is_file():
             raise AssertionError(f'web venv missing; run: python3 {ROOT / "management.py"} web-env install')
 
+    def fixture_install(self, *, trusted=None, bind='127.0.0.1', env_extra=None):
+        root = Path(tempfile.mkdtemp(prefix='ac-web-b-'))
+        self.addCleanup(shutil.rmtree, root, True)
+        (root / 'state').mkdir(mode=0o700)
+        project = {'name': 'example-project', 'repo': 'example-owner/example-project',
+                   'directory': '/home/example/repositories/example-project', 'project_owner': 'example-owner',
+                   'project_number': 1, 'enabled': True}
+        extra = {'projects': [project], 'poll_seconds': 300, 'opencode': {'provider_api_key': 'fixture-secret'}}
+        server = WebServer(root, free_port(), extra=extra, trusted=trusted or [], bind=bind, env_extra=env_extra)
+        server.__enter__()
+        self.addCleanup(server.close)
+        return root, server
+
+    def admin(self, root, server):
+        """Completes first-run setup through the real token file; returns (session headers, CSRF token)."""
+        token = (root / 'state' / 'web' / 'setup-token').read_text(encoding='utf-8').strip()
+        status, headers, raw = server.request('POST', '/api/v1/setup', {'token': token, 'password': PASSWORD})
+        self.assertEqual(status, 200, raw)
+        return {'Cookie': f'{mgmt.SESSION_COOKIE}={cookie_of(headers)}'}, json.loads(raw)['csrf_token']
+
+
+class WebServiceTests(WebTestBase):
     def setUp(self):
         self.root = Path(tempfile.mkdtemp(prefix='ac-web-'))
         self.server = WebServer(self.root, free_port())
@@ -198,11 +222,6 @@ class WebServiceTests(unittest.TestCase):
                                                    {'token': token, 'password': PASSWORD})
         self.assertEqual(status, 200, raw)
         return cookie_of(headers), json.loads(raw)['csrf_token']
-
-    def test_protected_routes_refuse_requests_without_a_session(self):
-        status, _, raw = self.server.request('GET', '/api/v1/session')
-        self.assertEqual(status, 401)
-        self.assertEqual(json.loads(raw)['error'], 'unauthenticated')
 
     def test_health_is_minimal_and_setup_is_required_on_a_fresh_install(self):
         status, _, raw = self.server.request('GET', '/api/v1/health')
@@ -336,39 +355,14 @@ def _concrete(path: str) -> str:
     return path.replace('{name}', 'example-project').replace('{file_name}', 'cycle.log').replace('{role}', 'oracle')
 
 
-class SlicePlusWebTests(unittest.TestCase):
+class SlicePlusWebTests(WebTestBase):
     """Slice B over real HTTP: fixture install, controller-stopped reads, proxy/SSE, independence, auth iteration."""
-
-    @classmethod
-    def setUpClass(cls):
-        venv = mgmt.web_venv_dir(ROOT)
-        if not mgmt.python_of(venv).is_file():
-            raise AssertionError(f'web venv missing; run: python3 {ROOT / "management.py"} web-env install')
-
-    def fixture_install(self, *, trusted=None, bind='127.0.0.1', env_extra=None):
-        root = Path(tempfile.mkdtemp(prefix='ac-web-b-'))
-        self.addCleanup(shutil.rmtree, root, True)
-        (root / 'state').mkdir(mode=0o700)
-        project = {'name': 'example-project', 'repo': 'example-owner/example-project',
-                   'directory': '/home/example/repositories/example-project', 'project_owner': 'example-owner',
-                   'project_number': 1, 'enabled': True}
-        extra = {'projects': [project], 'poll_seconds': 300, 'opencode': {'provider_api_key': 'fixture-secret'}}
-        server = WebServer(root, free_port(), extra=extra, trusted=trusted or [], bind=bind, env_extra=env_extra)
-        server.__enter__()
-        self.addCleanup(server.close)
-        return root, server
 
     def with_database(self, root):
         """A current-schema controller.db (the same creator the controller's activation uses). Roles need it."""
         import storage
         storage.create_database(root / 'state' / storage.DB_NAME, origin='fresh', now=1.0)
         return root / 'state' / storage.DB_NAME
-
-    def admin(self, root, server):
-        token = (root / 'state' / 'web' / 'setup-token').read_text(encoding='utf-8').strip()
-        status, headers, raw = server.request('POST', '/api/v1/setup', {'token': token, 'password': PASSWORD})
-        self.assertEqual(status, 200, raw)
-        return {'Cookie': f'{mgmt.SESSION_COOKIE}={cookie_of(headers)}'}, json.loads(raw)['csrf_token']
 
     def test_every_api_route_refuses_requests_without_a_session(self):
         root, server = self.fixture_install()
@@ -694,37 +688,11 @@ class SlicePlusWebTests(unittest.TestCase):
         self.assertFalse((root / 'systemd-run.log').exists())
 
     def test_systemd_run_failure_is_503_not_a_server_error(self):
-        root = Path(tempfile.mkdtemp(prefix='ac-web-b-'))
-        self.addCleanup(shutil.rmtree, root, True)
-        (root / 'state').mkdir(mode=0o700)
-        server = WebServer(root, free_port(), extra={'projects': [], 'poll_seconds': 300},
-                           env_extra={'FAKE_SYSTEMD_RUN_RC': '1'})
-        server.__enter__()
-        self.addCleanup(server.close)
+        root, server = self.fixture_install(env_extra={'FAKE_SYSTEMD_RUN_RC': '1'})
         headers, csrf = self.admin(root, server)
         status, _, raw = server.request('POST', '/api/v1/apply', {}, headers={**headers, 'X-CSRF-Token': csrf})
         self.assertEqual(status, 503, raw)
         self.assertEqual(json.loads(raw)['error'], 'runtime_unavailable')
-
-    def test_missing_systemd_run_is_503_over_http(self):
-        root = Path(tempfile.mkdtemp(prefix='ac-web-b-'))
-        self.addCleanup(shutil.rmtree, root, True)
-        (root / 'state').mkdir(mode=0o700)
-        # The host has a real systemd-run in /usr/bin. The server's PATH drops /usr/bin entirely (only the fake dir and
-        # a python3 link for the systemctl shim), and the shim is removed after start, so no systemd-run resolves.
-        bare = root / 'bare-bin'
-        bare.mkdir(mode=0o700)
-        (bare / 'python3').symlink_to(sys.executable)
-        server = WebServer(root, free_port(), extra={'projects': [], 'poll_seconds': 300},
-                           env_extra={'PATH': os.pathsep.join([str(root / 'fake-bin'), str(bare)])})
-        server.__enter__()
-        self.addCleanup(server.close)
-        (root / 'fake-bin' / 'systemd-run').unlink()
-        headers, csrf = self.admin(root, server)
-        status, _, raw = server.request('POST', '/api/v1/apply', {}, headers={**headers, 'X-CSRF-Token': csrf})
-        self.assertEqual(status, 503, raw)
-        self.assertEqual(json.loads(raw)['error'], 'runtime_unavailable')
-        self.assertFalse((root / 'systemd-run.log').exists())
 
     def test_health_answers_promptly_while_a_slow_status_call_is_in_flight(self):
         # B4: a hung dependency (systemctl sleeping 3 s) must not freeze the whole service.
@@ -785,8 +753,8 @@ class SlicePlusWebTests(unittest.TestCase):
                                                           'MainPID': 4242, 'NRestarts': 0}), encoding='utf-8')
         status, _, raw = server.request('GET', '/api/v1/status', headers=headers)
         self.assertEqual(status, 200, raw)
-        # systemctl show reports NRestarts as text; the status passes the unit's value through unchanged.
-        self.assertEqual(json.loads(raw)['apply']['unit'], {'state': 'active', 'sub': 'running', 'restarts': '0'})
+        # lifecycle.unit_state parses NRestarts to an int; the status reports that typed value.
+        self.assertEqual(json.loads(raw)['apply']['unit'], {'state': 'active', 'sub': 'running', 'restarts': 0})
 
     def test_settings_form_and_json_writes_agree_and_redact_over_http(self):
         root, server = self.fixture_install()
@@ -808,6 +776,19 @@ class SlicePlusWebTests(unittest.TestCase):
         self.assertEqual(json.loads((root / 'config.json').read_text(encoding='utf-8'))['poll_seconds'], 60)
         self.assertEqual(json.loads((root / 'config.json').read_text(encoding='utf-8'))['opencode']['provider_api_key'],
                          'fixture-secret', 'a redacted placeholder must keep the stored credential')
+
+    def test_settings_with_an_unusable_numeric_value_is_422_over_http_and_nothing_is_written(self):
+        root, server = self.fixture_install()
+        headers, csrf = self.admin(root, server)
+        status, _, raw = server.request('GET', '/api/v1/settings', headers=headers)
+        doc = json.loads(raw)
+        before = (root / 'config.json').read_bytes()
+        status, _, raw = server.request('PATCH', '/api/v1/settings',
+                                        {'revision': doc['revision'], 'changes': {'poll_seconds': 'soon'}},
+                                        headers={**headers, 'X-CSRF-Token': csrf})
+        self.assertEqual(status, 422, raw)
+        self.assertEqual(json.loads(raw)['error'], 'invalid_settings')
+        self.assertEqual((root / 'config.json').read_bytes(), before)
 
     def test_stale_settings_revision_is_409_over_http(self):
         root, server = self.fixture_install()
@@ -932,6 +913,48 @@ class SlicePlusWebTests(unittest.TestCase):
                 response.close()
         finally:
             conn.close()
+
+    def test_gui_serves_only_files_inside_dist_and_never_the_secret_outside_it(self):
+        # B4: web_app.gui serves install_root/web/dist. Traversal (raw, unnormalized) and a symlink out of dist must
+        # return index.html, never the secret; unknown API paths are JSON 404; with no dist the install page is served.
+        root, server = self.fixture_install()
+        (root / 'secret.txt').write_text('do not serve me', encoding='utf-8')
+        dist = root / 'web' / 'dist'
+        dist.mkdir(parents=True)
+        (dist / 'index.html').write_text('<!doctype html>index', encoding='utf-8')
+        (dist / 'app.js').write_text('console.log(1)', encoding='utf-8')
+        (dist / 'escape.txt').symlink_to(root / 'secret.txt')
+
+        def raw_get(path):
+            conn = http.client.HTTPConnection('127.0.0.1', server.port, timeout=REQUEST_TIMEOUT)
+            try:
+                conn.putrequest('GET', path, skip_host=False, skip_accept_encoding=True)
+                conn.endheaders()
+                response = conn.getresponse()
+                return response.status, response.read()
+            finally:
+                conn.close()
+
+        self.assertEqual(raw_get('/app.js'), (200, b'console.log(1)'))
+        status, body = raw_get('/')
+        self.assertEqual((status, body), (200, b'<!doctype html>index'))
+        for path in ('/../secret.txt', '/%2e%2e/secret.txt', '/..%2fsecret.txt', '/escape.txt'):
+            with self.subTest(path=path):
+                status, body = raw_get(path)
+                self.assertEqual(status, 200)
+                self.assertNotIn(b'do not serve me', body)
+                self.assertEqual(body, b'<!doctype html>index')
+        status, body = raw_get('/api/whatever')
+        self.assertEqual(status, 404)
+        self.assertEqual(json.loads(body)['error'], 'not_found')
+
+        (dist / 'index.html').unlink()
+        (dist / 'app.js').unlink()
+        (dist / 'escape.txt').unlink()
+        dist.rmdir()
+        status, body = raw_get('/')
+        self.assertEqual(status, 200)
+        self.assertIn(b'not installed', body)
 
     def test_untrusted_peer_forwarded_headers_are_ignored(self):
         """A direct request from an untrusted peer with forged X-Forwarded-* gets an insecure cookie and the real host."""

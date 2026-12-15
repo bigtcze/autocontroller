@@ -5240,9 +5240,36 @@ class ProjectWorker:
             self._idle_wait(seconds)
 
 
+# Global numeric keys the controller reads with int(), with the smallest value it runs with. Intervals and timeouts
+# must be positive. post_cycle_seconds and ci_poll_seconds may be 0 (tests/e2e_world.py uses 0; the CI poll is
+# floored at 30 at its read site). Retention limits may be 0 (keep only the newest log, or no size budget).
+GLOBAL_INT_MINIMUMS = {
+    "poll_seconds": 1, "post_cycle_seconds": 0, "ci_poll_seconds": 0, "retry_max_seconds": 1,
+    "log_keep_count": 0, "log_keep_days": 0, "log_max_bytes": 0, "drain_timeout_seconds": 1,
+    "cycle_timeout_seconds": 1, "selection_timeout_seconds": 1,
+}
+
+
+def checked_int(value, key: str, minimum: int, maximum: int | None = None) -> int:
+    """The controller's own int() coercion for one numeric setting, plus its range. Bool, None and non-numeric
+    values are refused; ControllerError is the one validation error type."""
+    try:
+        if isinstance(value, bool):
+            raise ValueError("bool")
+        number = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ControllerError(f"{key} must be an integer") from exc
+    if number < minimum or (maximum is not None and number > maximum):
+        bound = f"{minimum}-{maximum}" if maximum is not None else f"at least {minimum}"
+        raise ControllerError(f"{key} must be {bound}")
+    return number
+
+
 def validate_config(config:dict, require_projects:bool=True):
     if not isinstance(config,dict) or not isinstance(config.get("projects"),list):
         raise ControllerError("config.json must contain 'projects' array")
+    for key,minimum in GLOBAL_INT_MINIMUMS.items():
+        if key in config: checked_int(config[key],key,minimum)
     # Optional web section: one rule, owned by management.py (the web service reads the same section).
     if "web" in config:
         try:
@@ -5258,9 +5285,7 @@ def validate_config(config:dict, require_projects:bool=True):
     model=config.get("release_decision_model")
     if model is not None and not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.:-]+",str(model)):
         raise ControllerError("release_decision_model must be provider/model without a variant")
-    timeout=int(config.get("release_decision_timeout_seconds",300))
-    if timeout<30 or timeout>3600:
-        raise ControllerError("release_decision_timeout_seconds must be 30-3600")
+    checked_int(config.get("release_decision_timeout_seconds",300),"release_decision_timeout_seconds",30,3600)
     names=set(); repos=set(); dirs=set(); projects=set()
     for p in config["projects"]:
         if not p.get("enabled",True): continue
@@ -5280,9 +5305,7 @@ def validate_config(config:dict, require_projects:bool=True):
         if not isinstance(rc.get("enabled",True),bool): raise ControllerError("release.enabled must be true or false")
         if rc.get("enabled",True):
             for f,default in (("maintenance_days",14),("maintenance_min_renovate_prs",3)):
-                value=int(rc.get(f,default))
-                if value<1 or value>1000:
-                    raise ControllerError(f"Invalid release.{f}")
+                checked_int(rc.get(f,default),f"release.{f}",1,1000)
             target=rc.get("target_version")
             if target is not None and not releases.version(str(target)):
                 raise ControllerError("Invalid release.target_version (expected vX.Y.Z)")

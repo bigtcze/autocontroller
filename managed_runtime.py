@@ -578,7 +578,7 @@ def _role_models(base_env, root: Path) -> dict:
     return storage.read_role_models(db)
 
 
-def _roles_digest(rows) -> str | None:
+def roles_digest(rows) -> str | None:
     """sha256 of the canonical JSON of the role rows the server was started with (None for no rows). Never raises."""
     if rows is None:
         return None
@@ -716,7 +716,7 @@ def serve(root: Path = ROOT) -> int:
                 _fail(f'cannot read the start time of managed server pid {child.pid}')
             # roles_sha256: the role rows this server was started with (the same read as above); the web service
             # compares it with the current database to report pending role changes (issue #119).
-            roles_sha256 = _roles_digest(role_rows)
+            roles_sha256 = roles_digest(role_rows)
             _write_private(server_file, json.dumps({
                 'url': holder['url'],
                 'pid': child.pid,
@@ -756,6 +756,11 @@ def _server_record(base: Path) -> dict:
     if _start_ticks(doc['pid']) != doc['started']:
         raise _Unavailable(f'managed server is not running (stale server.json, pid {doc["pid"]})')
     return doc
+
+
+def live_server_record(root: Path = ROOT) -> dict:
+    """The live managed server record (server.json) with its pid and start ticks checked. Raises ManagedRuntimeError."""
+    return _server_record(runtime_base(Path(root)))
 
 
 def live_endpoint(root: Path = ROOT) -> tuple[str, str]:

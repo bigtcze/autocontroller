@@ -816,7 +816,6 @@ class WebRuntimeTests(unittest.TestCase):
         self.assertEqual(info['version'], OPENCODE_VERSION)
 
         root = self.rt.install_root
-        (root / 'config.json').write_text(json.dumps({'projects': [], 'web': {}}), encoding='utf-8')
         web_port = tws.free_port()
         server = tws.WebServer(root, web_port)
         server.__enter__()
