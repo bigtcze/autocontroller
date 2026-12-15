@@ -1122,7 +1122,7 @@ Rules:
 - AC = acceptance criteria. Implementer brief: scope, AC, constraints, relevant dependencies. Verifier brief: original scope/AC + actual diff reference; verifier checks code/test evidence, not implementer claims; no edits, unrelated refactoring, delegation or new slices. Implementer owns fixes. Avoid micro-slicing; simple work stays single-batch with optional verifier and the final oracle review. Fresh session = new subagent call without a session ID; resume = pass that child's session ID. Unresolvable repeated gap: keep PR draft; resolve actionable gaps autonomously; no unchanged paid retries, no human decision, no false pass.
 - Evidence: never claim a test, Docker image, E2E suite or gate was run or exists unless it actually did.
 - Keep the PR DRAFT (or mark it draft) while independent review is incomplete or serious findings remain, and report the blocker. Mark ready only after completed independent review. Record a concise review summary and verification evidence on the PR; no separate report. Do not create custom review-verdict tokens, apart from the oracle's own outcome line below.
-- The controller verifies from OpenCode session metadata that a completed native `oracle` subagent review's snapshot equals the exact final PR head tree; so run the final `oracle` review on a clean checkout of the final pushed head, after the last commit (PR description edits are fine). The final review must be a NEW `oracle` subagent session started after the last commit; a continued or resumed `oracle` session that also saw an earlier tree does not count. Put this output contract verbatim in the final-review brief; the brief cannot redefine or add another verdict format: {oracle_contract} Never write that line yourself. The one exception to the NEW-session rule: when the controller's feedback requests a format-only clarification of a named oracle session on the unchanged tree, continue that session by its sessionID and ask only for its own existing verdict restated as the contract line; never ask it to re-review, implement, test, commit or run CI.
+- The controller verifies from OpenCode session metadata that a completed native `oracle` subagent review's snapshot equals the exact final PR head tree; so run the final `oracle` review on a clean checkout of the final pushed head, after the last commit (PR description edits are fine). The final review must be a NEW `oracle` subagent session started after the last commit; a continued or resumed `oracle` session that also saw an earlier tree does not count. Put this output contract verbatim in the final-review brief; the brief cannot redefine or add another verdict format: {oracle_contract} Never write that line yourself. The one exception to the NEW-session rule: when the controller's feedback requests a format-only clarification of a named oracle session on the unchanged tree, and says that session was briefed as the final review and completed it, continue that session by its sessionID and ask only for its own existing verdict restated as the contract line; never ask it to re-review, implement, test, commit or run CI. Otherwise a NEW `oracle` session is required.
 - Controller owns exact-SHA CI verification, merge, Issue closure and release publication. Do NOT merge or close the Issue; never bypass branch protection, required checks or approvals; NEVER run gh release create, push release tags, or skip a requested feature release approval.
 - Red main after a merge: fix through a new PR, never a direct push to main.
 - Autonomy: you own reasonable technical/product decisions within the authorized requirements and existing contracts; consult `oracle` when needed, choose the simplest safe interpretation, record material decisions in the PR/Issue. Never ask a human for clarification, approval or decisions, and never wait for owner comments as a workflow step (the feature-release approval gate is unchanged and owned by the controller).
@@ -4388,14 +4388,15 @@ class ProjectWorker:
         on its exact repair PR (related_pr pins it), like any other task. `note` adds caller-specific guidance.
         """
         repeated = bool(head) and checkpoint.get("review_missing_head") == head
+        contract = native_agents.ORACLE_OUTCOME_CONTRACT
         feedback = (
             f"A completed native `oracle` review of this exact tree is required before merge. Independent "
             f"review evidence is missing for PR head {head[:12]} ({reason}). The controller accepts only a completed `oracle` "
             "subagent session whose OpenCode snapshot equals the git tree of the exact final PR head (extra files ignored by the committed .gitignore files do not count as a difference). "
             "The final review must be a NEW `oracle` session started after the last commit; a continued or "
-            "resumed session that also saw an earlier tree does not count. The oracle must end its final message with "
-            f"`ORACLE_REVIEW_OUTCOME: approve tree=<T>` or `ORACLE_REVIEW_OUTCOME: changes tree=<T>` (T = the head tree); "
-            "do not write that line yourself. Route findings to `fixer`. " + (note + " " if note else "")).rstrip()
+            "resumed session that also saw an earlier tree does not count. The oracle's final message must follow this "
+            f"output contract: {contract} The controller never writes that line itself. Route findings to `fixer`. "
+            + (note + " " if note else "")).rstrip()
         checkpoint.update(phase="code", review_missing_head=head, review_feedback=feedback)
         checkpoint.pop("ready_sha", None)
         checkpoint.pop("review_evidence", None)
@@ -4425,12 +4426,12 @@ class ProjectWorker:
         if clarify and not evidence:
             # Format-only defect of a completed review (issue #171). The first missing-evidence observation at this head
             # offers one targeted clarification of that same session; a repeat at this head is the normal hourly path.
-            note = ""
+            # review_missing_head is set by every missing-evidence route, so "first" means first at this head by any cause.
             if checkpoint.get("review_missing_head") != head:
                 note = self.clarification_note(head, clarify)
             else:
-                note = (f"The format-only clarification of oracle session {clarify['session']} was already offered at this "
-                        "head and did not give a valid outcome line; a NEW `oracle` session is required, not a clarification.")
+                note = ("A format-only clarification is offered only on the first missing-evidence observation at a head; "
+                        "this head already had one, so a NEW `oracle` session is required, not a clarification.")
             self.route_missing_review(checkpoint, key, head, reason, note=note)
             return True
         if evidence and evidence.get("outcome") == "approve":
@@ -4462,15 +4463,17 @@ class ProjectWorker:
 
     @staticmethod
     def clarification_note(head: str, clarify: dict) -> str:
-        """Feedback for the first format-only defect at a head: restate the same session's verdict, nothing else."""
+        """Feedback for the first format-only defect at a head. Zero outcome lines may also be a consultation or a partial
+        review, which must emit none, so the restatement is allowed only for a session briefed as the final review."""
         session, tree = clarify["session"], clarify["tree"]
         return (
-            f"Format-only clarification (not a finding, not a new review): the completed oracle review of head {head[:12]} "
-            f"(tree {tree[:12]}, session {session}) has no valid final outcome line. Continue oracle session {session} "
-            f"with the `subagent` tool, passing its sessionID, on the unchanged tree {tree[:12]}, and ask only for its own "
-            "existing verdict restated as the final outcome line in the output contract. Do not ask it to re-review, "
-            "implement, test, commit or run CI, and do not dispatch `fixer`. Do not write or dictate the verdict yourself; "
-            "PR comments are never approval. If that does not yield a valid outcome line, a NEW `oracle` session is required.")
+            f"Format-only clarification (not a finding). Oracle session {session} on head {head[:12]} (tree {tree[:12]}) "
+            f"has no valid final outcome line. Continue oracle session {session} with the `subagent` tool, passing its "
+            "sessionID, on the unchanged tree, ONLY IF that session was briefed as the FINAL review of this exact tree and "
+            "completed it: ask only for its own existing verdict restated as the final outcome line in the output contract. "
+            "Do not ask it to re-review, implement, test, commit or run CI, and do not dispatch `fixer`. If it was a "
+            "consultation or did not complete a full final review of this tree, do not ask it to restate anything: a NEW "
+            "`oracle` session is required. Do not write or dictate the verdict yourself; PR comments are never approval.")
 
     def route_negative_review(self, checkpoint: dict, key: str, head: str, evidence: dict, body_hash: str):
         """The latest independent oracle review of this tree requested changes (a negative result, not missing).

@@ -514,6 +514,11 @@ class ReviewGate(unittest.TestCase):
         self.assertIn('restated as the final outcome line', feedback)
         self.assertIn('Do not ask it to re-review', feedback)
         self.assertIn('PR comments are never approval', feedback)
+        # Zero lines may also be a consultation or partial review: restating is allowed only for a session briefed as
+        # the FINAL review of this tree and completed; otherwise a NEW session is required, never a restatement.
+        self.assertIn('ONLY IF that session was briefed as the FINAL review of this exact tree and completed it', feedback)
+        self.assertIn('If it was a consultation or did not complete a full final review of this tree', feedback)
+        self.assertIn('a NEW `oracle` session is required', feedback)
         self.assertEqual(self.w.db.load_notices(self.w.name).get('review-missing:issue:68'), None)
         # The agent continues the same session: it restates its verdict as the contract line, on the same tree.
         self.candidates = [cand('approve', session='ses_format', trees=[TREE1])]
@@ -523,7 +528,6 @@ class ReviewGate(unittest.TestCase):
         self.finish()
         self.assertEqual(len(self.merges), 1)
         self.assertEqual(self.merges[0][-1], SHA, 'the restated approve merges the exact head SHA, no new commit')
-        self.assertEqual(self.prompts, [], 'the clarification is routed by the controller, no new paid session is needed')
 
     def test_commit_sha_as_tree_is_a_format_only_defect_and_is_offered_one_clarification(self):
         # Observed live defect: the oracle wrote the commit SHA where the tree belongs; its snapshot is the head tree.
@@ -548,9 +552,29 @@ class ReviewGate(unittest.TestCase):
         cp = self.cp()
         feedback = ' '.join(cp['review_feedback'].split())
         self.assertNotIn('Continue oracle session', feedback)
+        self.assertIn('A format-only clarification is offered only on the first missing-evidence observation at a head', feedback)
         self.assertIn('a NEW `oracle` session is required, not a clarification', feedback)
         self.assertIn('BLOCKER', self.w.db.load_notices(self.w.name)['review-missing:issue:68']['message'])
         self.assertGreater(self.w.retry_map()['issue:68']['until'] - m.time.time(), 3000)
+        self.assertEqual(self.merges, [])
+
+    def test_format_only_defect_after_a_missing_review_at_the_same_head_gets_no_offer(self):
+        # B2: review_missing_head is set by every missing-evidence route, so a first "no review yet" observation at
+        # head H also counts as the first observation at H. A later format-only session at H must not claim an offer.
+        self.candidates = []
+        self.checkpoint('ci')
+        self.cycle()  # no oracle session at all: a plain missing-evidence route at this head
+        self.assertEqual(self.cp().get('review_missing_head'), SHA)
+        self.candidates = [cand(None, session='ses_format', trees=[TREE1], outcome_lines=[], last_line='VERDICT: APPROVE')]
+        cp = self.cp()
+        cp['phase'] = 'ci'
+        self.w.save_checkpoint(cp)
+        self.w.clear_retry('issue:68')
+        self.cycle()
+        feedback = ' '.join(self.cp()['review_feedback'].split())
+        self.assertNotIn('Continue oracle session', feedback)
+        self.assertNotIn('Format-only clarification (not a finding)', feedback, 'no offer was made at this head')
+        self.assertIn('a NEW `oracle` session is required, not a clarification', feedback)
         self.assertEqual(self.merges, [])
 
     def test_format_only_clarification_on_a_new_head_is_offered_again(self):
