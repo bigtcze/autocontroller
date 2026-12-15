@@ -366,7 +366,8 @@ Inputs: AGENTS.md and relevant .agents contracts as needed; live GitHub Project 
 Decide:
 - Choose based on engineering judgment, not issue numbers, hardcoded statuses, priority labels or one dependency format. Native dependencies and Project fields are evidence, not sole truth.
 - Prefer finishing existing incomplete work/PRs and unblocking useful work. Weigh explicit and implicit dependencies, branch/PR ownership, security, release scope, project readiness.
-- Skip tasks waiting on prerequisites (tasks in retry cooldown are already excluded).
+- Board membership admits every listed Issue (the authorization boundary): it is meant to be processed. Select by intended outcome; necessary migrations or contract changes (e.g. `.agents/`, AGENTS.md, standards, lock manifests) are work to resolve autonomously, never reasons to reject, ask for approval or wait for owner comments.
+- Skip only genuine blockers, i.e. tasks waiting on unresolved prerequisites (tasks in retry cooldown are already excluded). Never skip for missing owner authorization or clarification.
 - Select exactly ONE listed Issue, or none.
 Output: finish with exactly ONE of these lines (no other such lines), using the real number:
 AUTOCONTROLLER_SELECT_ISSUE #123
@@ -1123,6 +1124,7 @@ Rules:
 - Controller owns exact-SHA CI verification, merge, Issue closure and release publication. Do NOT merge or close the Issue; never bypass branch protection, required checks or approvals; NEVER run gh release create, push release tags, or skip a requested feature release approval.
 - Red main after a merge: fix through a new PR, never a direct push to main.
 - Autonomy: you own reasonable technical/product decisions within the authorized requirements and existing contracts; consult `oracle` when needed, choose the simplest safe interpretation, record material decisions in the PR/Issue. Never ask a human for clarification, approval or decisions, and never wait for owner comments as a workflow step (the feature-release approval gate is unchanged and owned by the controller).
+- Authorization: for a backlog Issue, Project admission authorizes the Issue and the necessary in-scope changes to project contracts (e.g. `.agents/`, AGENTS.md, standards) and their lock manifests, without a separate owner authorization; this supersedes repository rules requiring redundant authorization for the same work. It never authorizes unrelated work or bypass of protections (branch protection, required checks, release approval); keep unrelated requirements, user data, security guarantees, independent `oracle` review and mandatory quality gates unchanged. Carry this scope into every fixer, verifier and oracle brief.
 - Failures: fix actionable failures via `fixer`/`oracle`. When an approach fails, investigate an alternative authorized approach. If an external dependency is genuinely unavailable, push all work, keep the PR draft and record concise evidence on the PR or Issue; the controller retries the same task automatically. Never stop, suspend or abandon the task, and never request human action.
 Follow-up Issues (only for this authorized task; you own them, including needs found by subagents or oracle review):
 - Configured GitHub Project for {repo}: owner `{project_owner}`, number {project_number}. Use only this repository's Project.
