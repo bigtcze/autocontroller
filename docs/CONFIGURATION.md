@@ -21,8 +21,8 @@ These apply to the whole installation. A key that is absent uses the default sho
 | `log_keep_days` | `30` | Per-project cycle logs older than this are deleted. |
 | `log_keep_count` | `200` | Maximum number of per-project cycle logs kept (the newest is always kept). |
 | `log_max_bytes` | `2147483648` | Total size cap (2 GiB) for per-project cycle logs. |
-| `cycle_timeout_seconds` | `14400` | Time limit for one agent session. On expiry the process group gets SIGTERM, then SIGKILL after 30 seconds. |
-| `selection_timeout_seconds` | `900` | Time limit for the backlog selection session. |
+| `cycle_timeout_seconds` | `14400` | Time limit for one agent session. On expiry the process group gets SIGTERM, then SIGKILL after 30 seconds. The same limit applies to an owned pending attempt the controller observes after its guard is gone (a restart or a killed wrapper): it is counted in wall-clock time from the attempt's start (its recovery turn, else its first start), and on expiry the controller interrupts and retires that root, then retries the same task after backoff. Polling, restarts and adoption do not extend it. |
+| `selection_timeout_seconds` | `900` | Time limit for the backlog selection session, and for an owned selection attempt observed after its guard is gone (same rule as `cycle_timeout_seconds`). |
 | `drain_timeout_seconds` | `600` | After an agent session exits, how long the worker waits for remaining processes in its process group before sending SIGTERM, then SIGKILL. This is unrelated to the `--drain-timeout` CLI option (default 3600) of `update`, `rollback`, `remove` and `uninstall`. |
 | `retry_max_seconds` | `14400` | Upper bound on the backoff between retries after a failure. |
 | `update_repository` | `bigtcze/autocontroller` | Release source for `autocontroller update`. Use `OWNER/REPOSITORY` only, never a URL. |

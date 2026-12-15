@@ -13,7 +13,9 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
+from unittest.mock import patch
 
 import e2e_world as ew
 from test_e2e_real_wrapper import RealWrapperBase
@@ -287,6 +289,28 @@ class ApiOutageTests(ActiveSessionBase):
         self.assertEqual(next(iter(self.world.opencode_sessions())), sid)
         self.assertEqual(len([row for row in self.log_rows() if row.get('kind') == 'session']), 1)
 
+    def test_absent_preallocation_admission_refreshes_the_attempt_start(self):
+        # Issue #163 (B1): an absent preallocation (no root yet) is POSTed and admitted as the attempt's first turn, so
+        # its start is `started` now, not the stale start of the marker it retries.
+        import secrets
+        sid = 'ses_' + secrets.token_hex(16)
+        title = 'alpha code #1 [guard:absent-1]'
+        self.seed_marker(sid, title=title, status='starting')
+        marker = self.marker_doc()
+        marker.update(session_allocated=False, requested_title='alpha code #1', started=time.time() - 20000)
+        self.pending_marker().write_text(json.dumps(marker), encoding='utf-8')
+        self.world.script('alpha', [{'output': 'fresh preallocated attempt'}])
+        before = time.time()
+        rc, out = self.direct('run', '--auto', '--title', 'x', 'PROMPT', quota=True)
+        self.assertEqual(rc, 0, out)
+        admitted = [r for r in self.log_rows() if r.get('kind') == 'session']
+        self.assertEqual(len(admitted), 1, 'the retried preallocation runs once')
+        self.assertEqual(admitted[0]['session_id'], sid, 'on the preallocated ID, not a new root')
+        self.assertIsNotNone(admitted[0].get('marker_started'))
+        self.assertGreaterEqual(admitted[0]['marker_started'], before,
+                                'the attempt start is the admission time, not the stale allocation start')
+        self.assertFalse(self.pending_marker().exists(), 'the verified completion releases the marker')
+
     def test_unallocated_marker_adopts_committed_exact_allocation_after_lost_post_response(self):
         import secrets
         sid = 'ses_' + secrets.token_hex(16)
@@ -474,6 +498,29 @@ class ClearUnstartedTests(ActiveSessionBase):
         self.assertEqual(rc, 0, out)
         self.assertFalse(self.pending_marker().exists(), 'the unstarted marker is removed')
 
+    def test_reuse_admission_refreshes_the_attempt_start_of_an_unstarted_allocation(self):
+        # Issue #163: the verified unstarted reuse admits the attempt's first turn, so its start is `started` now,
+        # not the allocation's old start (which would expire the new attempt at once).
+        import secrets
+        sid = 'ses_' + secrets.token_hex(16)
+        title = 'alpha code #1 [guard:1-1]'  # the title seed_owned_root gives its root; the marker must match it
+        self.seed_marker(sid, title=title, status='running')
+        marker = self.marker_doc()
+        marker.update(session_allocated=True, started=time.time() - 20000)
+        self.pending_marker().write_text(json.dumps(marker), encoding='utf-8')
+        self.seed_owned_root(sid)
+        self.world.script('alpha', [{'output': 'reused the original prompt'}])
+        before = time.time()
+        rc, out = self.direct('run', '--auto', '--title', 'x', 'PROMPT', quota=True)
+        self.assertEqual(rc, 0, out)
+        admitted = [r for r in self.log_rows() if r.get('kind') == 'session']
+        self.assertEqual(len(admitted), 1, 'the reuse admission runs the original root once')
+        self.assertEqual(admitted[0]['session_id'], sid, 'and starts no new root')
+        self.assertIsNotNone(admitted[0].get('marker_started'))
+        self.assertGreaterEqual(admitted[0]['marker_started'], before,
+                                'the attempt start is the admission time, not the allocation start')
+        self.assertFalse(self.pending_marker().exists(), 'the verified completion releases the marker')
+
     def test_owned_root_with_a_started_execution_is_preserved(self):
         import e2e_opencode as op
         self.seed_marker('ses_started', status='running')
@@ -659,6 +706,9 @@ class FreshRootAfterRecoveryTimeoutTests(ActiveSessionBase):
         root = self.marker_doc()['session_id']
         self.assertFalse(self.fresh_flag().exists(), 'an initial-run timeout is a plain retry')
         self.expire_retries('alpha')
+        # The initial attempt's 4 s budget has passed, but the restored attempt is still owned and inside its budget:
+        # observe it under a budget it has not exceeded (the deadline itself is covered by PendingDeadlineTests).
+        self.world.cycle_timeout_seconds = 60
         self.drive('alpha', 1)
         self.assertFalse(self.fresh_flag().exists(), 'restored active work is observed, not retried')
         self.assertFalse(any(row.get('kind') == 'resume' and row['session_id'] == root for row in self.log_rows()))
@@ -776,6 +826,66 @@ class FreshRootAfterRecoveryTimeoutTests(ActiveSessionBase):
         self.assertFalse(self.fresh_flag().exists())
         self.assertEqual(len(self.sessions('code')), 2)
         self.assertEqual(len(self.roots('alpha issue #')), 2)
+
+
+class PendingDeadlineTests(ActiveSessionBase):
+    """Issue #163 slice A: an owned pending attempt past its wall-clock budget is stopped and its root retired."""
+
+    def seed_expired_attempt(self, issue: int, *, started_ago: float, ignore_interrupts: bool = False) -> str:
+        """An owned, still-active root whose guard is gone (dead pid) and whose attempt started `started_ago` s ago."""
+        import e2e_opencode as op
+        sid = 'ses_deadline_root'
+        title = f'alpha issue #{issue} [guard:dl-1]'
+        self.seed_root(sid, title=title, active_polls=-1, ignore_interrupts=ignore_interrupts)
+        op._execution(self.world.e2e, sid, 'started')
+        dead = subprocess.Popen([sys.executable, '-c', 'pass'])
+        dead.wait()
+        started = time.time() - started_ago
+        cdb.seed_checkpoint(self.world.worker('alpha'), {'kind': 'issue', 'number': issue, 'url': '',
+                                                         'phase': 'code', 'started': started})
+        cdb.seed_marker(self.world.state, 'alpha', {'title': title, 'status': 'running', 'session_id': sid,
+                                                    'pid': dead.pid, 'boot_id': None, 'opencode': 'v2',
+                                                    'started': started})
+        return sid
+
+    def test_expired_attempt_is_interrupted_retired_and_the_same_task_gets_one_fresh_root(self):
+        issue = self.add_backlog('Feature P')
+        root = self.seed_expired_attempt(issue, started_ago=20000)
+        self.world.script('alpha', [{'output': 'fresh root finished', 'actions': [pr_action(issue)]}])
+        self.drive('alpha', 1)  # deadline: interrupt, re-observe (stopped), retire, same-task retry
+        self.assertEqual([r['session_id'] for r in self.log_rows() if r.get('kind') == 'interrupt'], [root])
+        self.assertFalse(self.pending_marker().exists(), 'the retired attempt marker is released')
+        self.assertEqual(self.checkpoint()['number'], issue)
+        self.assertTrue(self.checkpoint()['retry_same_task'])
+        retry = cdb.read_retries(self.world.worker('alpha'))[f'issue:{issue}']
+        self.assertIn('deadline', retry['reason'])
+        self.assertFalse(self.sessions('code'), 'no new root is started at expiry')
+
+        self.drive('alpha', 1)  # still inside the retry backoff
+        self.assertFalse(self.sessions('code'))
+
+        self.expire_retries('alpha')
+        self.drive('alpha', 1)
+        code = self.sessions('code')
+        self.assertEqual(len(code), 1, 'exactly one fresh root for the same task')
+        self.assertNotEqual(code[0]['session_id'], root)
+        self.assertIn('#%d' % issue, code[0]['prompt'])
+        self.assertEqual(len(self.roots(f'alpha issue #{issue}')), 2, 'the old root is kept, never deleted')
+        self.assertEqual(self.checkpoint()['phase'], 'ci')
+
+    def test_ignored_interrupt_keeps_the_attempt_and_starts_no_new_root(self):
+        issue = self.add_backlog('Feature Q')
+        self.seed_expired_attempt(issue, started_ago=20000, ignore_interrupts=True)
+        worker = self.world.worker('alpha')
+        with patch.object(worker, 'retire_root', wraps=worker.retire_root) as retire, \
+             self.assertRaises(ew.ctl.ControllerError):
+            worker.one_iteration()
+        retire.assert_not_called()  # retirement is never attempted without a verified interrupt
+        self.assertTrue(self.pending_marker().exists(), 'the marker is kept when the interrupt is not verified')
+        self.assertEqual(self.checkpoint()['number'], issue)
+        self.assertFalse(self.checkpoint().get('retry_same_task'))
+        self.assertEqual(cdb.read_retries(self.world.worker('alpha')), {}, 'no retry is recorded')
+        self.assertFalse(self.sessions('code'), 'no new root is started')
 
 
 class PreviousGuardTests(ActiveSessionBase):

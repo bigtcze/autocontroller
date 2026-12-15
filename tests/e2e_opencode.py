@@ -15,7 +15,8 @@ talks to it exactly as it would talk to OpenCode V2:
 - `api GET /api/session` -> list of sessions
 - `api GET /api/session/<id>` -> session, or exit 1 with "404" on stderr when unknown
 - `api POST /api/session/<id>/interrupt` -> {"data": {"ok": true}} and logs an `interrupt` row; the
-  session becomes inactive unless flagged `ignore_interrupts`. Unknown id -> exit 1 with "404".
+  session becomes inactive unless flagged `ignore_interrupts`, and an open execution (last event
+  `session.execution.started`) gets a `session.execution.interrupted` terminal with reason "user". Unknown id -> exit 1 with "404".
 - `api GET /api/experimental/job?sessionID=<id>&descendants=true` -> the store's `jobs[<id>]` list (one entry per job,
   each with its `sessionID`, as OpenCode serves it).
 - `api POST /api/experimental/job/<id>/cancel` -> empty body, exit 0 (OpenCode's 204). The job is removed from the
@@ -293,6 +294,11 @@ def api(root: Path, args: list[str]) -> int:
                 return False
             if not session.get('ignore_interrupts'):
                 session['active_polls'] = 0  # interrupted: inactive from the next poll on
+                # As OpenCode does, an interrupt ends an open execution with a terminal event (reason "user").
+                events = doc.setdefault('event_logs', {}).setdefault(sid, [])
+                if events and events[-1].get('type') == 'session.execution.started':
+                    events.append({'type': 'session.execution.interrupted', 'data': {'sessionID': sid, 'reason': 'user'},
+                                   'seq': len(events) + 1, 'version': 1})
             return True
         if not _locked(root, change):
             print(f'session {sid} not found: 404', file=sys.stderr)
@@ -497,6 +503,15 @@ MESSAGE_TYPES = frozenset({'agent-switched', 'model-switched', 'location-switche
                            'skill', 'shell', 'assistant', 'compaction', 'idle'})
 
 
+def _marker_started(controller_db: str | None, project: str) -> float | None:
+    """The project's pending marker `started`, read from the controller DB the wrapper writes (test-only)."""
+    if not controller_db:
+        return None
+    import controller_db as cdb  # test-only: the same DB the wrapper writes
+    marker = cdb.read_marker(Path(controller_db).resolve().parent, project)
+    return None if marker is None else marker.get('started')
+
+
 def run_new(folder: Path, opts: dict, prompt: str, allocated_sid: str | None = None) -> int:
     title = opts['title']
     if not title:
@@ -536,6 +551,8 @@ def run_new(folder: Path, opts: dict, prompt: str, allocated_sid: str | None = N
         'phase': phase, 'agent': opts['agent'], 'title': title, 'prompt': prompt,
         'argv': sys.argv[1:], 'learning_instructions': learning_present(prompt),
         'env': {k: os.environ.get(k) for k in agent.ENV_KEYS}, 'pid': os.getpid(), 'at': time.time(),
+        # The pending marker's `started` as the admitted run sees it (the wrapper wrote it before this run spawned).
+        'marker_started': _marker_started(os.environ.get('AUTONOMY_CONTROLLER_DB'), project),
     })
     rc = agent.perform_step(folder, agent.marker_project_dir(project), project, step, title, None)
     _spawn(folder, directory, sid, late)
