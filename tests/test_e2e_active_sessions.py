@@ -288,6 +288,28 @@ class ApiOutageTests(ActiveSessionBase):
         self.assertEqual(next(iter(self.world.opencode_sessions())), sid)
         self.assertEqual(len([row for row in self.log_rows() if row.get('kind') == 'session']), 1)
 
+    def test_absent_preallocation_admission_refreshes_the_attempt_start(self):
+        # Issue #163 (B1): an absent preallocation (no root yet) is POSTed and admitted as the attempt's first turn, so
+        # its start is `started` now, not the stale start of the marker it retries.
+        import secrets
+        sid = 'ses_' + secrets.token_hex(16)
+        title = 'alpha code #1 [guard:absent-1]'
+        self.seed_marker(sid, title=title, status='starting')
+        marker = self.marker_doc()
+        marker.update(session_allocated=False, requested_title='alpha code #1', started=time.time() - 20000)
+        self.pending_marker().write_text(json.dumps(marker), encoding='utf-8')
+        self.world.script('alpha', [{'output': 'fresh preallocated attempt'}])
+        before = time.time()
+        rc, out = self.direct('run', '--auto', '--title', 'x', 'PROMPT', quota=True)
+        self.assertEqual(rc, 0, out)
+        admitted = [r for r in self.log_rows() if r.get('kind') == 'session']
+        self.assertEqual(len(admitted), 1, 'the retried preallocation runs once')
+        self.assertEqual(admitted[0]['session_id'], sid, 'on the preallocated ID, not a new root')
+        self.assertIsNotNone(admitted[0].get('marker_started'))
+        self.assertGreaterEqual(admitted[0]['marker_started'], before,
+                                'the attempt start is the admission time, not the stale allocation start')
+        self.assertFalse(self.pending_marker().exists(), 'the verified completion releases the marker')
+
     def test_unallocated_marker_adopts_committed_exact_allocation_after_lost_post_response(self):
         import secrets
         sid = 'ses_' + secrets.token_hex(16)

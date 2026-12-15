@@ -1458,11 +1458,13 @@ class ProjectWorker:
         return observation
 
     def enforce_pending_deadline(self) -> int:
-        """Stop and retire an owned pending attempt whose wall-clock budget expired. Always returns the poll cadence.
+        """Stop and retire an owned pending attempt whose wall-clock budget expired.
 
-        The attempt start is the marker's last_resume (a recovery turn the wrapper admitted) else its started time;
-        neither is refreshed by polling, restarts or adoption. The budget is the one run_wrapper applies. Ordinary
-        waits inside the budget are unchanged. Any unverified step keeps the checkpoint and marker and starts no work.
+        Returns the poll cadence. The attempt start is the marker's last_resume (a recovery turn the wrapper admitted)
+        else its started time; polling, restarts and adoption do not move it. The budget is the one run_wrapper applies.
+        An unverified stop or retire raises ControllerError and keeps the checkpoint and marker. A verified retire whose
+        same-task resume record fails raises RecoveryStateUpdateFailed (the retirement may already have released the
+        marker, so nothing is claimed as retained). Either way no new work starts; the run loop backs off.
         """
         if self.stop.is_set() or drain_requested(self.state_home, self.lock_path):
             return QUOTA_POLL_SECONDS
@@ -1472,7 +1474,8 @@ class ProjectWorker:
             return QUOTA_POLL_SECONDS
         key = f"{checkpoint['kind']}:{checkpoint['number']}"
         if self.worker_ready() > 0:
-            # The failed enforcement's backoff (worker_pause) is still running: no second --interrupt-owned yet.
+            # Defence in depth: run() already holds the worker while its backoff runs, but a direct caller must not
+            # repeat --interrupt-owned inside a failed enforcement's backoff window.
             return QUOTA_POLL_SECONDS
         try:
             if checkpoint.get("kind") == "selection":
@@ -1494,16 +1497,18 @@ class ProjectWorker:
                 # Normal completion won the race: nothing is retired, reconciliation takes over.
                 return QUOTA_POLL_SECONDS
             self.retire_root()
-            # The retired root is gone, so the next pass starts a fresh root for the same task after the retry backoff.
-            self.save_checkpoint({**checkpoint, "retry_same_task": True})
-            self.retry(key, f"OpenCode deadline of {budget}s exceeded; owned root stopped and retired", min_seconds=900)
         except (ControllerError, storage.StorageError, sqlite3.Error, OSError, ValueError, TypeError, KeyError) as exc:
-            # A stable, deduplicated notice; the detail goes to the run loop's worker_pause journal line (bounded).
-            # Raised so the loop's existing exponential backoff applies: worker_success() would clear a backoff
-            # written inside this pass, and worker_ready() holds the whole worker, fail-closed, until it expires.
             self.notice("pending-deadline-failed", "owned execution could not be stopped or retired; "
                                                    "checkpoint and marker retained, no new work")
             raise ControllerError(f"owned execution could not be stopped or retired: {str(exc)[:200]}") from exc
+        try:
+            # The root is verifiably retired: the next pass starts a fresh root for the same task after the backoff.
+            self.save_checkpoint({**checkpoint, "retry_same_task": True})
+            self.retry(key, f"OpenCode deadline of {budget}s exceeded; owned root stopped and retired", min_seconds=900)
+        except (ControllerError, storage.StorageError, sqlite3.Error, OSError, ValueError, TypeError, KeyError) as exc:
+            # Honest: the old root is already retired; only the same-task resume record failed (as the operator path).
+            self.notice("pending-deadline-failed", "owned root retired but the same-task resume could not be recorded")
+            raise RecoveryStateUpdateFailed(f"owned root retired; same-task resume not recorded: {str(exc)[:160]}") from exc
         return QUOTA_POLL_SECONDS
 
     def wrapper_failed(self) -> bool:

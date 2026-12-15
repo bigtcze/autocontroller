@@ -2237,9 +2237,10 @@ def main():
         with _paid_admission() as allowed:
             if not allowed:
                 raise RuntimeError("Shared AI quota state blocks paid project admission")
-            if reuse_session:
-                # This admits the allocation's first real turn, so `started` is refreshed to the attempt start (the
-                # pending deadline reads it). Not a recovery: resume_attempts and last_resume stay unchanged.
+            if reuse_session or retry_preallocation:
+                # Admission of a root's first real turn: an unstarted allocation re-run (reuse) or an absent
+                # preallocation retried (retry_preallocation). `started` is refreshed to this attempt's start, which
+                # the pending deadline reads; the turn is not a recovery, so resume_attempts and last_resume stay.
                 marker.update(pid=os.getpid(), boot_id=current_boot_id(), started=time.time())
                 save_marker(marker)
             process = subprocess.Popen(command, cwd=ROOT)

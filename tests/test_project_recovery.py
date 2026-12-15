@@ -433,6 +433,16 @@ class PendingDeadlineUnitTests(RecoveryBase):
         self.assertEqual(calls, [])
         self.assertTrue(self.worker.has_marker())
 
+    def test_retired_root_whose_resume_record_fails_reports_the_retirement_honestly(self):
+        # The root is verifiably retired; only the same-task resume record fails. The outcome must not claim the
+        # checkpoint and marker were retained (the marker is released by the retirement).
+        with patch.object(self.worker, 'save_checkpoint', side_effect=m.storage.StorageError('disk I/O error')):
+            with self.assertRaises(m.RecoveryStateUpdateFailed) as ctx:
+                self.run_deadline({}, run_rc=0)
+        self.assertIn('owned root retired', str(ctx.exception))
+        self.assertNotIn('retained', str(ctx.exception))
+        self.assertEqual(self.calls_for_failure, ['--interrupt-owned', '--retire-timed-out-root'])
+
     def test_failed_interrupt_keeps_checkpoint_and_marker_and_records_no_retry(self):
         with self.assertRaises(m.ControllerError):
             self.run_deadline({}, run_rc=2)
