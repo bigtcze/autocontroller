@@ -574,6 +574,7 @@ class ReviewGate(unittest.TestCase):
         feedback = ' '.join(self.cp()['review_feedback'].split())
         self.assertNotIn('Continue oracle session', feedback)
         self.assertNotIn('Format-only clarification (not a finding)', feedback, 'no offer was made at this head')
+        self.assertNotIn('already offered', feedback, 'the note must not claim an offer that never happened')
         self.assertIn('a NEW `oracle` session is required, not a clarification', feedback)
         self.assertEqual(self.merges, [])
 

@@ -4394,8 +4394,8 @@ class ProjectWorker:
             f"review evidence is missing for PR head {head[:12]} ({reason}). The controller accepts only a completed `oracle` "
             "subagent session whose OpenCode snapshot equals the git tree of the exact final PR head (extra files ignored by the committed .gitignore files do not count as a difference). "
             "The final review must be a NEW `oracle` session started after the last commit; a continued or "
-            "resumed session that also saw an earlier tree does not count. The oracle's final message must follow this "
-            f"output contract: {contract} The controller never writes that line itself. Route findings to `fixer`. "
+            "resumed session that also saw an earlier tree does not count. The oracle's final message follows the "
+            f"{contract} The controller never writes that line itself. Route findings to `fixer`. "
             + (note + " " if note else "")).rstrip()
         checkpoint.update(phase="code", review_missing_head=head, review_feedback=feedback)
         checkpoint.pop("ready_sha", None)
