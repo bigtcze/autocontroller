@@ -958,7 +958,8 @@ class SlicePlusWebTests(WebTestBase):
         self.assertEqual(raw_get('/app.js'), (200, b'console.log(1)'))
         status, body = raw_get('/')
         self.assertEqual((status, body), (200, b'<!doctype html>index'))
-        for path in ('/../secret.txt', '/%2e%2e/secret.txt', '/..%2fsecret.txt', '/escape.txt', '/%00', '/a%00b.js'):
+        for path in ('/../secret.txt', '/%2e%2e/secret.txt', '/..%2fsecret.txt', '/escape.txt', '/%00', '/a%00b.js',
+                     '/' + 'a' * 300):
             with self.subTest(path=path):
                 status, body = raw_get(path)
                 self.assertEqual(status, 200)

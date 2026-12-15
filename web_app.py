@@ -396,10 +396,10 @@ def create_app(install_root: Path, web: dict) -> FastAPI:
         root = dist.resolve()
         try:
             target = (dist / path).resolve() if path else index
-        except (ValueError, OSError):  # for example a NUL byte in the path: not a file, so index.html
-            return FileResponse(index)
-        if target.is_file() and target.is_relative_to(root):
-            return FileResponse(target)
+            if target.is_file() and target.is_relative_to(root):
+                return FileResponse(target)
+        except (ValueError, OSError):  # for example a NUL byte or an over-long name: not a file, so index.html
+            pass
         return FileResponse(index)
 
     return app
