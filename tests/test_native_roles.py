@@ -127,6 +127,28 @@ class NativeRolePrompts(unittest.TestCase):
         self.assertIn('AUTOCONTROLLER_SELECT_ISSUE #123',p)
         self.assertIn('AUTOCONTROLLER_NO_ACTION',p)
 
+    def test_admitted_issue_needing_migration_and_contract_update_is_selectable(self):
+        """Prompt-contract only: proves the triage text sent to the orchestrator, not how a model actually selects work."""
+        p=mod.selection_prompt('org/project',[{'number':7,'url':'https://github.com/org/project/issues/7'}])
+        self.assertIn('Board membership admits every listed Issue',p)
+        self.assertIn('meant to be processed',p)
+        self.assertIn('necessary migrations or contract changes',p)
+        self.assertIn('never reasons to reject',p)
+        self.assertIn('Skip only genuine blockers',p)
+        self.assertIn('unresolved prerequisites',p)
+        self.assertIn('Never skip for missing owner authorization or clarification',p)
+        self.assertIn('AUTOCONTROLLER_NO_ACTION',p)
+
+    def test_admission_authorizes_contract_migrations_but_not_protection_bypass(self):
+        """Prompt-contract only: proves the authorization text sent to the orchestrator, not how a model actually behaves."""
+        p=mod.work_prompt('org/project','issue',42,ISSUE_URL,**PROJECT)
+        self.assertIn('Project admission authorizes the Issue and the necessary in-scope changes to project contracts',p)
+        self.assertIn('lock manifests, without a separate owner authorization',p)
+        self.assertIn('supersedes repository rules requiring redundant authorization',p)
+        self.assertIn('never authorizes unrelated work or bypass of protections (branch protection, required checks, release approval)',p)
+        self.assertIn('independent `oracle` review',p)
+        self.assertIn('Carry this scope into every fixer, verifier and oracle brief',p)
+
     def test_orchestrator_delegates_implementation_to_fixer(self):
         p=mod.work_prompt('org/project','issue',42,ISSUE_URL,**PROJECT)
         self.assertIn('`fixer`',p)
