@@ -2201,7 +2201,7 @@ class ProjectWorker:
         if not open_ready:
             return False
         head=str((pr.get("head") or {}).get("sha") or "")
-        evidence,_reason=self.review_evidence(kind,number,head)
+        evidence,_reason,_clarify=self.review_evidence(kind,number,head)
         return bool(evidence) and evidence.get("outcome")=="approve"
 
     def load_checkpoint(self) -> dict:
@@ -4238,12 +4238,7 @@ class ProjectWorker:
                         warning=True)
         return True
 
-    def review_evidence(self, kind: str, number: int, head_sha: str) -> tuple[dict | None, str]:
-        """Return (evidence, reason); see review_verdict. Callers that only need approval use this form."""
-        evidence, reason, _clarify = self.review_verdict(kind, number, head_sha)
-        return evidence, reason
-
-    def review_verdict(self, kind: str, number: int, head_sha: str) -> tuple[dict | None, str, dict | None]:
+    def review_evidence(self, kind: str, number: int, head_sha: str) -> tuple[dict | None, str, dict | None]:
         """Return (evidence, reason, clarify). Evidence proves a completed native oracle reviewed the head TREE.
 
         `clarify` ({session, tree}) is set only for a format-only defect of the newest covering session (see
@@ -4426,7 +4421,7 @@ class ProjectWorker:
         stored = checkpoint.get("review_evidence") or {}
         if head and stored.get("sha") == head and stored.get("outcome") == "approve":
             return False
-        evidence, reason, clarify = self.review_verdict(kind, number, head)
+        evidence, reason, clarify = self.review_evidence(kind, number, head)
         if clarify and not evidence:
             # Format-only defect of a completed review (issue #171). The first missing-evidence observation at this head
             # offers one targeted clarification of that same session; a repeat at this head is the normal hourly path.
