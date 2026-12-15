@@ -1471,6 +1471,9 @@ class ProjectWorker:
         if not checkpoint or marker is None:
             return QUOTA_POLL_SECONDS
         key = f"{checkpoint['kind']}:{checkpoint['number']}"
+        if self.worker_ready() > 0:
+            # The failed enforcement's backoff (worker_pause) is still running: no second --interrupt-owned yet.
+            return QUOTA_POLL_SECONDS
         try:
             if checkpoint.get("kind") == "selection":
                 budget = int(self.global_cfg.get("selection_timeout_seconds", 900))
@@ -1482,8 +1485,7 @@ class ProjectWorker:
                 return QUOTA_POLL_SECONDS
             if time.time() - start < budget:
                 return QUOTA_POLL_SECONDS
-            self.notice("pending-deadline", f"owned OpenCode execution exceeded its {budget}s deadline "
-                                            f"(attempt age {int(time.time()-start)}s); stopping it")
+            self.notice("pending-deadline", f"owned OpenCode execution exceeded its {budget}s deadline; stopping it")
             guard_problem = self.terminate_guard_group(marker)
             if guard_problem:
                 raise ControllerError(guard_problem)
@@ -1496,7 +1498,12 @@ class ProjectWorker:
             self.save_checkpoint({**checkpoint, "retry_same_task": True})
             self.retry(key, f"OpenCode deadline of {budget}s exceeded; owned root stopped and retired", min_seconds=900)
         except (ControllerError, storage.StorageError, sqlite3.Error, OSError, ValueError, TypeError, KeyError) as exc:
-            self.notice("pending-deadline", f"owned execution could not be stopped or retired; checkpoint and marker retained: {str(exc)[:200]}")
+            # A stable, deduplicated notice; the detail goes to the run loop's worker_pause journal line (bounded).
+            # Raised so the loop's existing exponential backoff applies: worker_success() would clear a backoff
+            # written inside this pass, and worker_ready() holds the whole worker, fail-closed, until it expires.
+            self.notice("pending-deadline-failed", "owned execution could not be stopped or retired; "
+                                                   "checkpoint and marker retained, no new work")
+            raise ControllerError(f"owned execution could not be stopped or retired: {str(exc)[:200]}") from exc
         return QUOTA_POLL_SECONDS
 
     def wrapper_failed(self) -> bool:

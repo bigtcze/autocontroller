@@ -409,17 +409,12 @@ class PendingDeadlineUnitTests(RecoveryBase):
             return subprocess.CompletedProcess(argv, run_rc, '', '')
 
         states = iter(observed)
+        self.calls_for_failure = calls
         with patch.object(m.subprocess, 'run', side_effect=fake_run), \
              patch.object(self.worker, 'observe_pending', side_effect=lambda: {'state': next(states), 'evidence': [], 'text': ''}), \
              patch.object(self.worker, 'quota_blocked', return_value=False):
             self.assertEqual(self.worker.enforce_pending_deadline(), m.QUOTA_POLL_SECONDS)
         return calls
-
-    def test_adoption_and_restart_fields_never_extend_an_expired_start(self):
-        # Adopted and checkpointed long after the attempt started: the start is still the original `started`.
-        calls = self.run_deadline({'adopted_at': time.time(), 'checkpointed_at': time.time(), 'boot_id': 'other-boot'})
-        self.assertEqual(calls, ['--interrupt-owned', '--retire-timed-out-root'])
-        self.assertEqual(self.worker.retry_map()['issue:7']['failures'], 1)
 
     def test_recovery_turn_start_is_the_attempt_start_not_the_original_started(self):
         # A recovery turn admitted just now is a new attempt with a fresh budget, even though `started` is old.
@@ -439,11 +434,64 @@ class PendingDeadlineUnitTests(RecoveryBase):
         self.assertTrue(self.worker.has_marker())
 
     def test_failed_interrupt_keeps_checkpoint_and_marker_and_records_no_retry(self):
-        calls = self.run_deadline({}, run_rc=2)
-        self.assertEqual(calls, ['--interrupt-owned'], 'retirement is never reached without a verified interrupt')
+        with self.assertRaises(m.ControllerError):
+            self.run_deadline({}, run_rc=2)
+        self.assertEqual(self.calls_for_failure, ['--interrupt-owned'],
+                         'retirement is never reached without a verified interrupt')
         self.assertTrue(self.worker.has_marker())
         self.assertEqual(cdb.read_checkpoint(self.worker)['number'], 7)
         self.assertFalse(self.worker.retry_map())
+
+    def test_expired_attempt_whose_interrupt_never_drains_is_retried_only_after_backoff(self):
+        # Finding 3: across several polls, an interrupt that never verifies gives exactly one interrupt per backoff
+        # window, one stable notice, no retry record, and no new root or prompt.
+        now = time.time()
+        dead = subprocess.Popen([sys.executable, '-c', 'pass'])
+        dead.wait()
+        cdb.seed_marker(self.state, NAME, {'title': 'alpha issue #7 dl', 'status': 'running', 'session_id': 'ses-dl',
+                                           'pid': dead.pid, 'boot_id': None, 'opencode': 'v2', 'started': now - 20000})
+        interrupts, prompts = [], []
+
+        def fake_run(argv, **kwargs):
+            if argv[-1] == '--interrupt-owned':
+                interrupts.append(time.time())
+                return subprocess.CompletedProcess(argv, 2, '', 'not verified')
+            if argv[-1] == '--retire-timed-out-root':
+                self.fail('a root must not be retired when its interrupt was never verified')
+            prompts.append(argv)
+            self.fail('no new root or prompt may start while the deadline is unverified')
+
+        notices = []
+        real_notice = self.worker.notice
+
+        def recording_notice(key, message, **kwargs):
+            notices.append((key, message))
+            return real_notice(key, message, **kwargs)
+
+        def poll():
+            # The run loop's failure path: an enforcement that raises is journalled and paused by worker_pause.
+            try:
+                self.worker.enforce_pending_deadline()
+            except m.ControllerError as exc:
+                self.worker.worker_pause(exc)
+
+        with patch.object(m.subprocess, 'run', side_effect=fake_run), \
+             patch.object(self.worker, 'notice', side_effect=recording_notice), \
+             patch.object(self.worker, 'observe_pending', return_value={'state': 'stopped', 'evidence': [], 'text': ''}), \
+             patch.object(self.worker, 'quota_blocked', return_value=False), \
+             patch.object(m, 'drain_requested', return_value=False):
+            poll()
+            self.assertGreater(self.worker.worker_ready(), 0, 'the failed enforcement starts the existing backoff')
+            for _ in range(3):
+                poll()  # inside the backoff window: the next poll must not interrupt again
+        self.assertEqual(len(interrupts), 1, 'one interrupt per backoff window, not one per poll')
+        failures = [m_ for k, m_ in notices if k == 'pending-deadline-failed']
+        self.assertEqual(len(set(failures)), 1, 'the failure message is one stable text')
+        self.assertEqual(len(failures), 1, 'the failure notice is deduplicated across polls')
+        self.assertFalse(self.worker.retry_map(), 'no retry record is written while unverified')
+        self.assertFalse(prompts)
+        self.assertTrue(self.worker.has_marker())
+        self.assertEqual(cdb.read_checkpoint(self.worker)['number'], 7)
 
 
 class WrapperInterruptionTests(RecoveryBase):

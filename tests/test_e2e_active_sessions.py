@@ -475,6 +475,29 @@ class ClearUnstartedTests(ActiveSessionBase):
         self.assertEqual(rc, 0, out)
         self.assertFalse(self.pending_marker().exists(), 'the unstarted marker is removed')
 
+    def test_reuse_admission_refreshes_the_attempt_start_of_an_unstarted_allocation(self):
+        # Issue #163: the verified unstarted reuse admits the attempt's first turn, so its start is `started` now,
+        # not the allocation's old start (which would expire the new attempt at once).
+        import secrets
+        sid = 'ses_' + secrets.token_hex(16)
+        title = 'alpha code #1 [guard:1-1]'  # the title seed_owned_root gives its root; the marker must match it
+        self.seed_marker(sid, title=title, status='running')
+        marker = self.marker_doc()
+        marker.update(session_allocated=True, started=time.time() - 20000)
+        self.pending_marker().write_text(json.dumps(marker), encoding='utf-8')
+        self.seed_owned_root(sid)
+        self.world.script('alpha', [{'output': 'reused the original prompt'}])
+        before = time.time()
+        rc, out = self.direct('run', '--auto', '--title', 'x', 'PROMPT', quota=True)
+        self.assertEqual(rc, 0, out)
+        admitted = [r for r in self.log_rows() if r.get('kind') == 'session']
+        self.assertEqual(len(admitted), 1, 'the reuse admission runs the original root once')
+        self.assertEqual(admitted[0]['session_id'], sid, 'and starts no new root')
+        self.assertIsNotNone(admitted[0].get('marker_started'))
+        self.assertGreaterEqual(admitted[0]['marker_started'], before,
+                                'the attempt start is the admission time, not the allocation start')
+        self.assertFalse(self.pending_marker().exists(), 'the verified completion releases the marker')
+
     def test_owned_root_with_a_started_execution_is_preserved(self):
         import e2e_opencode as op
         self.seed_marker('ses_started', status='running')
@@ -830,7 +853,12 @@ class PendingDeadlineTests(ActiveSessionBase):
     def test_ignored_interrupt_keeps_the_attempt_and_starts_no_new_root(self):
         issue = self.add_backlog('Feature Q')
         self.seed_expired_attempt(issue, started_ago=20000, ignore_interrupts=True)
-        self.drive('alpha', 1)
+        # The run loop's failure path: an unverified enforcement raises and worker_pause applies the backoff.
+        worker = self.world.worker('alpha')
+        with self.assertRaises(ew.ctl.ControllerError):
+            worker.one_iteration()
+        worker.worker_pause(ew.ctl.ControllerError('owned execution could not be stopped'))
+        self.assertGreater(worker.worker_ready(), 0, 'the unverified interrupt starts the existing backoff')
         self.assertTrue(self.pending_marker().exists(), 'the marker is kept when the interrupt is not verified')
         self.assertEqual(self.checkpoint()['number'], issue)
         self.assertFalse(self.checkpoint().get('retry_same_task'))

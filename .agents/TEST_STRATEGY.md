@@ -97,6 +97,7 @@ Git config, removes GitHub/provider tokens, and puts failing shims for `gh`,
 - Release workflow publication: has run on GitHub (first with v1.0.0, see `docs/VALIDATION.md`); changes to the publish path are simulated offline until a release runs them.
 - Managed `update` and `rollback` between two real published releases: not yet exercised; otherwise simulated (fake GitHub API and `gh`, local archives).
 - Web service (#119): the web unit, the `systemd-run` launch of the apply unit and the apply restart path are not run against live systemd (fake `systemctl`/`systemd-run` only). A remote reverse-proxy host is not live-tested; proxy headers are tested with a local stdlib proxy. The manual password-reset path (delete `auth.json`) is not tested.
+- Pending-execution deadlock after a runtime crash (issue #170): a crashed runtime can leave a background subagent job listed forever, so observation stays `unresolved`, the interrupt never drains and retirement refuses. The pending-deadline tests (issue #163) cover only a verified, draining interrupt; this stuck case is not reproduced by automation.
 - Startup readiness (`state/ready.json`): live systemd verification is not automated. Offline tests use a fake service and simulated `/proc` start ticks; they prove the health rule, not that a real controller publishes the marker under systemd.
 
 These are tracked in `docs/VALIDATION.md` and dedicated Issues.
