@@ -538,7 +538,7 @@ def _json_file(path: Path):
         if path.is_symlink() or not path.is_file():
             return None
         doc = json.loads(path.read_text(encoding='utf-8'))
-    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError, MemoryError):
         return None
     return doc if isinstance(doc, dict) else None
 
@@ -913,7 +913,7 @@ def _validated(install_root: Path, config) -> None:
         controller.validate_config(config, require_projects=False)
     except controller.ControllerError as exc:
         raise SettingsError(str(exc)) from exc
-    except (ValueError, TypeError, KeyError, AttributeError) as exc:
+    except (ValueError, TypeError, KeyError, AttributeError, OverflowError) as exc:
         # A value the controller's validation does not type-check must still be a refusal (422), never a 500.
         raise SettingsError(f'settings are invalid: {exc.__class__.__name__}') from exc
 

@@ -490,6 +490,7 @@ class SettingsTests(unittest.TestCase):
         release = {'enabled': True}
         bad = [{'poll_seconds': 'soon'}, {'poll_seconds': True}, {'poll_seconds': None}, {'poll_seconds': 0},
                {'retry_max_seconds': -5}, {'drain_timeout_seconds': -1}, {'log_keep_count': 'x'},
+               {'poll_seconds': float('inf')}, {'release_decision_timeout_seconds': float('-inf')},
                {'projects': {'example-project': {'release': {**release, 'maintenance_days': 'abc'}}}},
                {'projects': {'example-project': {'release': {**release, 'maintenance_days': 0}}}}]
         for changes in bad:
@@ -809,6 +810,15 @@ class ApplyLaunchTests(unittest.TestCase):
                 mgmt.apply_launch(root)
         self.assertEqual(seen['timeout'], mgmt.APPLY_LAUNCH_TIMEOUT)
         self.assertGreater(mgmt.APPLY_LAUNCH_TIMEOUT, 0)
+
+    def test_missing_systemd_run_is_unavailable_not_a_crash(self):
+        from unittest import mock
+        root = Path(tempfile.mkdtemp(prefix='ac-apply-launch-'))
+        self.addCleanup(shutil.rmtree, root, True)
+        with mock.patch.object(mgmt, 'unit_state', return_value=None), \
+             mock.patch.object(mgmt.subprocess, 'run', side_effect=FileNotFoundError('systemd-run')):
+            with self.assertRaises(mgmt.RuntimeUnavailable):
+                mgmt.apply_launch(root)
 
 
 if __name__ == '__main__':

@@ -638,6 +638,17 @@ class SlicePlusWebTests(WebTestBase):
         self.assertEqual(json.loads(raw)['pending']['config'], True,
                          'a running controller that loaded a different config is pending')
 
+        # A deeply nested marker or server record is unreadable, not a 500 (RecursionError is not a ValueError).
+        marker.write_text('[' * 100000, encoding='utf-8')
+        runtime = root / 'state' / 'runtime'
+        runtime.mkdir(parents=True)
+        (runtime / 'server.json').write_text('[' * 100000, encoding='utf-8')
+        status, _, raw = server.request('GET', '/api/v1/status', headers=headers)
+        self.assertEqual(status, 200, raw[:200])
+        body = json.loads(raw)
+        self.assertFalse(body['controller']['running'])
+        self.assertFalse(body['runtime']['live'])
+
     def test_lifecycle_lock_held_is_409_busy_over_http_and_nothing_is_written(self):
         import fcntl
         root, server = self.fixture_install()
@@ -783,12 +794,21 @@ class SlicePlusWebTests(WebTestBase):
         status, _, raw = server.request('GET', '/api/v1/settings', headers=headers)
         doc = json.loads(raw)
         before = (root / 'config.json').read_bytes()
-        status, _, raw = server.request('PATCH', '/api/v1/settings',
-                                        {'revision': doc['revision'], 'changes': {'poll_seconds': 'soon'}},
-                                        headers={**headers, 'X-CSRF-Token': csrf})
-        self.assertEqual(status, 422, raw)
-        self.assertEqual(json.loads(raw)['error'], 'invalid_settings')
-        self.assertEqual((root / 'config.json').read_bytes(), before)
+        for bad in ('"soon"', 'Infinity', '-Infinity'):
+            # The raw JSON token (not a string) reaches the body parser; a non-finite float must be a 422, not a 500.
+            body = f'{{"revision": "{doc["revision"]}", "changes": {{"poll_seconds": {bad}}}}}'.encode('utf-8')
+            conn = http.client.HTTPConnection('127.0.0.1', server.port, timeout=REQUEST_TIMEOUT)
+            try:
+                conn.request('PATCH', '/api/v1/settings', body=body,
+                             headers={**headers, 'X-CSRF-Token': csrf, 'Content-Type': 'application/json'})
+                response = conn.getresponse()
+                status, raw = response.status, response.read()
+            finally:
+                conn.close()
+            with self.subTest(value=bad):
+                self.assertEqual(status, 422, raw)
+                self.assertEqual(json.loads(raw)['error'], 'invalid_settings')
+                self.assertEqual((root / 'config.json').read_bytes(), before)
 
     def test_stale_settings_revision_is_409_over_http(self):
         root, server = self.fixture_install()
@@ -938,7 +958,7 @@ class SlicePlusWebTests(WebTestBase):
         self.assertEqual(raw_get('/app.js'), (200, b'console.log(1)'))
         status, body = raw_get('/')
         self.assertEqual((status, body), (200, b'<!doctype html>index'))
-        for path in ('/../secret.txt', '/%2e%2e/secret.txt', '/..%2fsecret.txt', '/escape.txt'):
+        for path in ('/../secret.txt', '/%2e%2e/secret.txt', '/..%2fsecret.txt', '/escape.txt', '/%00', '/a%00b.js'):
             with self.subTest(path=path):
                 status, body = raw_get(path)
                 self.assertEqual(status, 200)

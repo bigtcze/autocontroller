@@ -3,7 +3,9 @@
 The web service is an optional local HTTP API and panel for the installed controller: status, project diagnostics,
 recovery requests, logs, Engram and runtime status, settings, native role models, and a session-boundary `apply`.
 It is a separate unit (`autocontroller-web.service`) and is independent of the controller and runtime units. The
-GUI assets are not part of this release; the API is the supported interface.
+service serves a built GUI from `web/dist` under the install root, same-origin with the API, when that directory
+is present; otherwise `/` returns a not-installed page. The GUI itself is Issue #120; the API is the supported
+interface.
 
 Scope limits: one administrator, password login, no OIDC, no multi-user or RBAC, and no second controller.
 
@@ -191,7 +193,8 @@ pending change means `apply` (or a restart) is needed.
 - The default `bind` is `0.0.0.0` (all interfaces). For a reverse proxy on the same host, bind loopback
   (`127.0.0.1`); for one on another host, bind the private interface and list only that proxy in `trusted_proxies`
   (see Reverse proxy). Otherwise firewall the port.
-- No GUI assets, OIDC, multi-user accounts, RBAC or second controller.
+- No GUI of its own in this release: `web/dist` is served same-origin only when present, and the not-installed page
+  is shown otherwise (the GUI is Issue #120). No OIDC, multi-user accounts, RBAC or second controller.
 - Not verified against live systemd: the web unit, `systemd-run` launch of the apply unit, the `apply` restart path
   on a real unit, and `systemctl`-based status. These are covered only by fake-systemctl tests and the offline
   regression suite.

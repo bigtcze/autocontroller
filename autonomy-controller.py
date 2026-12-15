@@ -5257,7 +5257,7 @@ def checked_int(value, key: str, minimum: int, maximum: int | None = None) -> in
         if isinstance(value, bool):
             raise ValueError("bool")
         number = int(value)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:  # OverflowError: int(float("inf"))
         raise ControllerError(f"{key} must be an integer") from exc
     if number < minimum or (maximum is not None and number > maximum):
         bound = f"{minimum}-{maximum}" if maximum is not None else f"at least {minimum}"

@@ -125,7 +125,8 @@ class SelectionTests(unittest.TestCase):
         base={"projects":[{"name":"demo","repo":"example-owner/demo","directory":"/home/example/repositories/demo",
                            "project_owner":"example-owner","project_number":1}]}
         for key,value in (("poll_seconds","soon"),("poll_seconds",0),("poll_seconds",True),("retry_max_seconds",None),
-                          ("cycle_timeout_seconds",-1),("release_decision_timeout_seconds",10)):
+                          ("cycle_timeout_seconds",-1),("release_decision_timeout_seconds",10),
+                          ("poll_seconds",float("inf")),("release_decision_timeout_seconds",float("-inf"))):
             with self.subTest(key=key,value=value), self.assertRaises(m.ControllerError):
                 m.validate_config({**base,key:value})
         m.validate_config({**base,"poll_seconds":300,"post_cycle_seconds":0,"log_max_bytes":2*1024**3})

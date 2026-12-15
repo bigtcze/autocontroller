@@ -394,7 +394,10 @@ def create_app(install_root: Path, web: dict) -> FastAPI:
         if not index.is_file():
             return HTMLResponse(GUI_NOT_INSTALLED)
         root = dist.resolve()
-        target = (dist / path).resolve() if path else index
+        try:
+            target = (dist / path).resolve() if path else index
+        except (ValueError, OSError):  # for example a NUL byte in the path: not a file, so index.html
+            return FileResponse(index)
         if target.is_file() and target.is_relative_to(root):
             return FileResponse(target)
         return FileResponse(index)

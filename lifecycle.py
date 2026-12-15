@@ -316,7 +316,7 @@ def _write_json(path: Path, value):
 def _read_json(path: Path):
     try:
         return json.loads(path.read_text(encoding='utf-8'))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError, MemoryError):  # a deeply nested document is unreadable
         return None
 
 
