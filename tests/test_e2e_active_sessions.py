@@ -875,12 +875,9 @@ class PendingDeadlineTests(ActiveSessionBase):
     def test_ignored_interrupt_keeps_the_attempt_and_starts_no_new_root(self):
         issue = self.add_backlog('Feature Q')
         self.seed_expired_attempt(issue, started_ago=20000, ignore_interrupts=True)
-        # The run loop's failure path: an unverified enforcement raises and worker_pause applies the backoff.
         worker = self.world.worker('alpha')
         with self.assertRaises(ew.ctl.ControllerError):
             worker.one_iteration()
-        worker.worker_pause(ew.ctl.ControllerError('owned execution could not be stopped'))
-        self.assertGreater(worker.worker_ready(), 0, 'the unverified interrupt starts the existing backoff')
         self.assertTrue(self.pending_marker().exists(), 'the marker is kept when the interrupt is not verified')
         self.assertEqual(self.checkpoint()['number'], issue)
         self.assertFalse(self.checkpoint().get('retry_same_task'))

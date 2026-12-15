@@ -1473,10 +1473,6 @@ class ProjectWorker:
         if not checkpoint or marker is None:
             return QUOTA_POLL_SECONDS
         key = f"{checkpoint['kind']}:{checkpoint['number']}"
-        if self.worker_ready() > 0:
-            # Defence in depth: run() already holds the worker while its backoff runs, but a direct caller must not
-            # repeat --interrupt-owned inside a failed enforcement's backoff window.
-            return QUOTA_POLL_SECONDS
         try:
             if checkpoint.get("kind") == "selection":
                 budget = int(self.global_cfg.get("selection_timeout_seconds", 900))
