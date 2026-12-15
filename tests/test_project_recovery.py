@@ -390,6 +390,62 @@ class ProcessingTests(RecoveryBase):
         self.assertFalse((self.state / 'projects' / 'beta' / lc.RECOVERY_REQUEST).exists())
 
 
+class PendingDeadlineUnitTests(RecoveryBase):
+    """Issue #163 slice A: the pending-attempt deadline reads the marker's identity, not adoption or poll fields."""
+
+    def run_deadline(self, marker_extra, *, observed=('stopped',), run_rc=0):
+        now = time.time()
+        dead = subprocess.Popen([sys.executable, '-c', 'pass'])
+        dead.wait()  # a guard that is gone: the stop step passes without signalling anything
+        marker = {'title': 'alpha issue #7 dl', 'status': 'running', 'session_id': 'ses-dl', 'pid': dead.pid,
+                  'boot_id': None, 'opencode': 'v2', 'started': now - 20000, **marker_extra}
+        cdb.seed_marker(self.state, NAME, marker)
+        calls = []
+
+        def fake_run(argv, **kwargs):
+            calls.append(argv[-1])
+            if argv[-1] == '--retire-timed-out-root' and run_rc == 0:
+                cdb.release_marker(self.state, NAME)
+            return subprocess.CompletedProcess(argv, run_rc, '', '')
+
+        states = iter(observed)
+        with patch.object(m.subprocess, 'run', side_effect=fake_run), \
+             patch.object(self.worker, 'observe_pending', side_effect=lambda: {'state': next(states), 'evidence': [], 'text': ''}), \
+             patch.object(self.worker, 'quota_blocked', return_value=False):
+            self.assertEqual(self.worker.enforce_pending_deadline(), m.QUOTA_POLL_SECONDS)
+        return calls
+
+    def test_adoption_and_restart_fields_never_extend_an_expired_start(self):
+        # Adopted and checkpointed long after the attempt started: the start is still the original `started`.
+        calls = self.run_deadline({'adopted_at': time.time(), 'checkpointed_at': time.time(), 'boot_id': 'other-boot'})
+        self.assertEqual(calls, ['--interrupt-owned', '--retire-timed-out-root'])
+        self.assertEqual(self.worker.retry_map()['issue:7']['failures'], 1)
+
+    def test_recovery_turn_start_is_the_attempt_start_not_the_original_started(self):
+        # A recovery turn admitted just now is a new attempt with a fresh budget, even though `started` is old.
+        calls = self.run_deadline({'last_resume': time.time()})
+        self.assertEqual(calls, [], 'a still-valid recovery attempt is never interrupted')
+        self.assertFalse(self.worker.retry_map(), 'no retry is recorded for a valid attempt')
+
+    def test_completion_that_wins_the_race_is_reconciled_not_retired(self):
+        calls = self.run_deadline({}, observed=('settled',))
+        self.assertEqual(calls, ['--interrupt-owned'], 'a settled re-observation is never retired')
+        self.assertTrue(self.worker.has_marker(), 'the marker is left to reconciliation')
+        self.assertFalse(self.worker.retry_map(), 'no timeout retry is recorded')
+
+    def test_invalid_start_fails_closed_without_interrupting(self):
+        calls = self.run_deadline({'started': None})
+        self.assertEqual(calls, [])
+        self.assertTrue(self.worker.has_marker())
+
+    def test_failed_interrupt_keeps_checkpoint_and_marker_and_records_no_retry(self):
+        calls = self.run_deadline({}, run_rc=2)
+        self.assertEqual(calls, ['--interrupt-owned'], 'retirement is never reached without a verified interrupt')
+        self.assertTrue(self.worker.has_marker())
+        self.assertEqual(cdb.read_checkpoint(self.worker)['number'], 7)
+        self.assertFalse(self.worker.retry_map())
+
+
 class WrapperInterruptionTests(RecoveryBase):
     """run_wrapper: a request stops the group through the normal termination path and unwinds without failure handling."""
 

@@ -1457,6 +1457,48 @@ class ProjectWorker:
             LOG.warning("%s: owned OpenCode quota failure; new AI work paused",self.name)
         return observation
 
+    def enforce_pending_deadline(self) -> int:
+        """Stop and retire an owned pending attempt whose wall-clock budget expired. Always returns the poll cadence.
+
+        The attempt start is the marker's last_resume (a recovery turn the wrapper admitted) else its started time;
+        neither is refreshed by polling, restarts or adoption. The budget is the one run_wrapper applies. Ordinary
+        waits inside the budget are unchanged. Any unverified step keeps the checkpoint and marker and starts no work.
+        """
+        if self.stop.is_set() or drain_requested(self.state_home, self.lock_path):
+            return QUOTA_POLL_SECONDS
+        checkpoint = self.load_checkpoint()
+        marker = self.marker()
+        if not checkpoint or marker is None:
+            return QUOTA_POLL_SECONDS
+        key = f"{checkpoint['kind']}:{checkpoint['number']}"
+        try:
+            if checkpoint.get("kind") == "selection":
+                budget = int(self.global_cfg.get("selection_timeout_seconds", 900))
+            else:
+                budget = int(self.global_cfg.get("cycle_timeout_seconds", 14400))
+            start = marker.get("last_resume") if marker.get("last_resume") is not None else marker.get("started")
+            if not isinstance(start, (int, float)) or isinstance(start, bool) or not 0 < start < float("inf"):
+                self.notice("pending-deadline", "owned OpenCode execution has no valid start time; deadline not enforced, checkpoint retained")
+                return QUOTA_POLL_SECONDS
+            if time.time() - start < budget:
+                return QUOTA_POLL_SECONDS
+            self.notice("pending-deadline", f"owned OpenCode execution exceeded its {budget}s deadline "
+                                            f"(attempt age {int(time.time()-start)}s); stopping it")
+            guard_problem = self.terminate_guard_group(marker)
+            if guard_problem:
+                raise ControllerError(guard_problem)
+            self.interrupt_owned_execution()
+            if self.observe_pending()["state"] == "settled":
+                # Normal completion won the race: nothing is retired, reconciliation takes over.
+                return QUOTA_POLL_SECONDS
+            self.retire_root()
+            # The retired root is gone, so the next pass starts a fresh root for the same task after the retry backoff.
+            self.save_checkpoint({**checkpoint, "retry_same_task": True})
+            self.retry(key, f"OpenCode deadline of {budget}s exceeded; owned root stopped and retired", min_seconds=900)
+        except (ControllerError, storage.StorageError, sqlite3.Error, OSError, ValueError, TypeError, KeyError) as exc:
+            self.notice("pending-deadline", f"owned execution could not be stopped or retired; checkpoint and marker retained: {str(exc)[:200]}")
+        return QUOTA_POLL_SECONDS
+
     def wrapper_failed(self) -> bool:
         """Return whether failure handling must defer to the already-owned execution."""
         try:
@@ -1763,8 +1805,7 @@ class ProjectWorker:
                     self.clear_unstarted_marker()
                 self._resume_same_task(nonce,"no OpenCode turn had started; marker cleared and the same task resumes")
                 return
-            # command() raises ControllerError on any nonzero rc or timeout: an unverified interrupt never reaches retire.
-            command([sys.executable,self.wrapper,"--interrupt-owned"],cwd=self.directory,env=self.env(),timeout=90)
+            self.interrupt_owned_execution()
             self.retire_root()
             self._resume_same_task(nonce,"owned execution stopped and retired; same task resumes with a fresh root")
             return
@@ -2314,6 +2355,11 @@ class ProjectWorker:
         return ("Recovery context: the previous OpenCode root for this task made no verified progress after "
                 f"{count} recovery attempts" + (f"; last retry reason: {reason}" if reason else "")
                 + ". Pursue an alternative authorized approach and verify the phase evidence before finishing.\n\n")
+
+    def interrupt_owned_execution(self):
+        """Interrupt the owned execution through the wrapper (rc 0 required). Raises ControllerError when unverified."""
+        # command() raises ControllerError on any nonzero rc or timeout: an unverified interrupt never reaches retire.
+        command([sys.executable,self.wrapper,"--interrupt-owned"],cwd=self.directory,env=self.env(),timeout=90)
 
     def retire_root(self):
         """Retire the timed-out or positively stopped recovery root through the wrapper. Raises when unverified."""
@@ -5055,7 +5101,7 @@ class ProjectWorker:
                 self.notice("pending-observation","OpenCode pending execution could not be verified; checkpoint retained")
                 return QUOTA_POLL_SECONDS
             if observed["state"] in {"active","unresolved"}:
-                return QUOTA_POLL_SECONDS
+                return self.enforce_pending_deadline()
         blocked=self.quota_blocked()
         if blocked and (not observed or observed["state"]!="settled"):
             if checkpoint and checkpoint.get("phase") in QUOTA_RECONCILED_PHASES:

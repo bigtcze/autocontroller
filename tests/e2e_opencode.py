@@ -15,7 +15,8 @@ talks to it exactly as it would talk to OpenCode V2:
 - `api GET /api/session` -> list of sessions
 - `api GET /api/session/<id>` -> session, or exit 1 with "404" on stderr when unknown
 - `api POST /api/session/<id>/interrupt` -> {"data": {"ok": true}} and logs an `interrupt` row; the
-  session becomes inactive unless flagged `ignore_interrupts`. Unknown id -> exit 1 with "404".
+  session becomes inactive unless flagged `ignore_interrupts`, and an open execution (last event
+  `session.execution.started`) gets a `session.execution.interrupted` terminal with reason "user". Unknown id -> exit 1 with "404".
 - `api GET /api/experimental/job?sessionID=<id>&descendants=true` -> the store's `jobs[<id>]` list (one entry per job,
   each with its `sessionID`, as OpenCode serves it).
 - `api POST /api/experimental/job/<id>/cancel` -> empty body, exit 0 (OpenCode's 204). The job is removed from the
@@ -293,6 +294,11 @@ def api(root: Path, args: list[str]) -> int:
                 return False
             if not session.get('ignore_interrupts'):
                 session['active_polls'] = 0  # interrupted: inactive from the next poll on
+                # As OpenCode does, an interrupt ends an open execution with a terminal event (reason "user").
+                events = doc.setdefault('event_logs', {}).setdefault(sid, [])
+                if events and events[-1].get('type') == 'session.execution.started':
+                    events.append({'type': 'session.execution.interrupted', 'data': {'sessionID': sid, 'reason': 'user'},
+                                   'seq': len(events) + 1, 'version': 1})
             return True
         if not _locked(root, change):
             print(f'session {sid} not found: 404', file=sys.stderr)
