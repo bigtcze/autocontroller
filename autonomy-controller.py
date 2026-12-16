@@ -1254,19 +1254,37 @@ STALL_PROGRESS_PREFIXES = ("session.text.", "session.reasoning.", "session.tool.
 STALL_END_EVENTS = frozenset({"session.execution.succeeded", "session.execution.failed", "session.execution.interrupted"})
 
 
+# One controller poll of grace, so OpenCode's own chunkTimeout or retry lands before the controller acts.
+STALL_GRACE_SECONDS = QUOTA_POLL_SECONDS
+# A heartbeat arrives every 15 s: a stream silent for longer than this is no longer a complete observation.
+STALL_SILENCE_SECONDS = 60
+
+
 def stall_threshold(provider: object):
     """(transport, seconds) for one OpenCode provider record, or None when it cannot be classified safely.
 
-    Absent transport or tls=true means HTTP. Unknown transports, non-boolean tls, non-dict settings, and a false
-    chunkTimeout/headerTimeout (disabled) fail closed. A false `timeout` only disables the whole-request limit.
+    An absent settings object is the HTTP default. A tls object with non-empty cert and key, or tls=true, means HTTP.
+    Unknown transports, other tls values, non-dict settings, and a false chunkTimeout/headerTimeout (disabled) fail
+    closed. A false `timeout` only disables the whole-request limit. The result includes one poll of grace.
     """
-    if not isinstance(provider, dict) or not isinstance(provider.get("settings"), dict):
+    if not isinstance(provider, dict):
         return None
-    settings = provider["settings"]
+    settings = provider.get("settings", {})
+    if not isinstance(settings, dict):
+        return None
     tls = settings.get("tls", False)
-    if not isinstance(tls, bool):
+    if tls is True:
+        tls_http = True
+    elif isinstance(tls, dict):
+        cert, key = tls.get("cert"), tls.get("key")
+        tls_http = isinstance(cert, str) and bool(cert) and isinstance(key, str) and bool(key)
+        if not tls_http:
+            return None
+    elif tls is False:
+        tls_http = False
+    else:
         return None
-    transport = "http" if tls or "transport" not in settings else settings["transport"]
+    transport = "http" if tls_http or "transport" not in settings else settings["transport"]
     if transport not in ("http", "websocket"):
         return None
     base = STALL_HTTP_SECONDS if transport == "http" else STALL_WEBSOCKET_SECONDS
@@ -1280,7 +1298,7 @@ def stall_threshold(provider: object):
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < value < float("inf"):
             return None
         explicit.append(value / 1000)
-    return transport, max([base, *explicit])
+    return transport, max([base, *explicit]) + STALL_GRACE_SECONDS
 
 
 def _stop_process_group(proc: subprocess.Popen):
@@ -1300,7 +1318,7 @@ class ModelStallMonitor:
     state, so unobserved time is never counted as inactivity; a reconnect starts a new baseline.
     """
 
-    def __init__(self, argv: list[str], *, cwd: Path, env: dict, clock=time.time):
+    def __init__(self, argv: list[str], *, cwd: Path, env: dict, clock=time.monotonic):
         self.argv = argv
         self.cwd = cwd
         self.env = env
@@ -1311,14 +1329,14 @@ class ModelStallMonitor:
         self.closed = False
         self.generation = 0  # increments on every new stream: provider lookups are cached per connection
         self.connected = False
+        self.last_line = clock()  # time of the last line of the current stream (heartbeats are every 15 s)
         self.sessions: dict[str, dict] = {}
-        self.baseline = clock()
 
     def _blank(self, now: float) -> dict:
         return {"progress": now, "request": None, "tools": set(), "shells": 0, "compactions": 0}
 
     def ensure(self):
-        """Start the stream, or restart a dead or broken one with a new baseline."""
+        """Start the stream, or restart a dead or broken one with a new observation."""
         with self.lock:
             if self.closed:
                 return
@@ -1332,19 +1350,20 @@ class ModelStallMonitor:
             self.connected = False
             self.sessions = {}
             self.generation += 1
-            self.baseline = self.clock()
+            self.last_line = self.clock()
             proc = self.proc
         threading.Thread(target=self._read, args=(proc,), daemon=True).start()
 
     def _read(self, proc: subprocess.Popen):
         try:
             for line in proc.stdout:
-                self.feed(line)
-        except (OSError, ValueError, AttributeError):
-            pass  # a closed or unreadable stream is an ordinary disconnect: the state is cleared below
-        with self.lock:
-            if self.proc is proc:
-                self._break()
+                self.feed(line, proc)
+        except Exception:  # any reader failure ends the observation; it must never leave a stale "connected" state
+            pass
+        finally:
+            with self.lock:
+                if self.proc is proc:
+                    self._break()
 
     def _break(self):
         """Lock held: the stream is no longer a complete observation."""
@@ -1352,20 +1371,28 @@ class ModelStallMonitor:
         self.connected = False
         self.sessions = {}
 
-    def feed(self, line: str):
-        """Apply one SSE line. Blank lines and heartbeat comments are ignored; malformed frames break the stream."""
+    def feed(self, line: str, proc=None):
+        """Apply one SSE line. Blank lines and heartbeat comments are ignored; malformed frames break the stream.
+
+        With proc, a line from a stream that is no longer the current one is ignored (a stale reader thread).
+        """
         text = line.strip()
         if not text or text.startswith(":") or not text.startswith("data:"):
+            with self.lock:
+                if proc is None or self.proc is proc:
+                    self.last_line = self.clock()
             return
         try:
             event = json.loads(text[5:].strip())
         except ValueError:
             with self.lock:
-                self._break()
+                if proc is None or self.proc is proc:
+                    self._break()
             return
         with self.lock:
-            if self.closed:
+            if self.closed or (proc is not None and self.proc is not proc):
                 return
+            self.last_line = self.clock()
             if not isinstance(event, dict):
                 self._break()
                 return
@@ -1374,15 +1401,17 @@ class ModelStallMonitor:
             if kind == "server.connected":
                 self.connected = True
                 self.sessions = {}
-                self.baseline = self.clock()
                 return
             sid = data.get("sessionID")
             if not self.connected or not isinstance(sid, str) or not sid:
                 return
             now = self.clock()
             if kind in STALL_END_EVENTS:
-                # The session is idle: only its last progress survives, for its parent's silence check.
-                self.sessions[sid] = self._blank(now)
+                # The session is idle: keep only its last progress, for its parent's silence check. A session with no
+                # open request and nothing running is pruned to that timestamp alone, never accumulating more state.
+                state = self.sessions.get(sid)
+                if state is not None:
+                    self.sessions[sid] = self._blank(state["progress"])
                 return
             state = self.sessions.setdefault(sid, self._blank(now))
             if kind == "session.step.started":
@@ -1407,10 +1436,11 @@ class ModelStallMonitor:
             elif kind in ("session.compaction.ended", "session.compaction.failed"):
                 state["compactions"] = max(0, state["compactions"] - 1)
             elif kind == "session.retry.scheduled":
-                # A native retry counts as progress at its scheduled time (data.at is epoch milliseconds).
+                # A native retry counts as progress at its scheduled time. data.at is epoch milliseconds: convert once,
+                # against the wall clock, onto the monotonic timeline used for progress.
                 at = data.get("at")
                 if isinstance(at, (int, float)) and not isinstance(at, bool):
-                    state["progress"] = max(now, at / 1000)
+                    state["progress"] = max(now, now + (at / 1000 - time.time()))
                 return
             if kind in STALL_PROGRESS_EVENTS or (isinstance(kind, str) and kind.startswith(STALL_PROGRESS_PREFIXES)):
                 state["progress"] = now
@@ -1426,6 +1456,8 @@ class ModelStallMonitor:
             if self.closed or not self.connected or self.broken:
                 return None
             now = self.clock()
+            if now - self.last_line > STALL_SILENCE_SECONDS:
+                return None  # no heartbeat or event recently: the stream may be wedged, not idle
             owned = {sid: self.sessions[sid] for sid in owned_ids if sid in self.sessions}
             if not owned:
                 return None
@@ -1451,11 +1483,17 @@ class ModelStallMonitor:
                 verdict = (sid, request["id"], now - newest, transport, seconds)
         return verdict
 
-    def open_requests(self) -> bool:
-        """Cheap gate before any wrapper or provider call: a connected stream with an open model request."""
+    def open_requests(self, owned_ids: set[str]) -> bool:
+        """Cheap gate before any wrapper or provider call: an owned open request whose own progress is already stale.
+
+        A request still making progress, a foreign session or an idle stream never justifies the snapshot subprocess.
+        """
         with self.lock:
-            return bool(self.connected and not self.broken and not self.closed
-                        and any(state["request"] is not None for state in self.sessions.values()))
+            if self.closed or not self.connected or self.broken:
+                return False
+            now = self.clock()
+            return any(state["request"] is not None and now - state["progress"] >= STALL_HTTP_SECONDS
+                       for sid, state in self.sessions.items() if sid in owned_ids)
 
     def close(self):
         """Stop the stream process group. Later lines from the old stream are ignored."""
@@ -1500,6 +1538,7 @@ class ProjectWorker:
         self.stall_next=0.0
         self.stall_generation=None
         self.stall_providers={}
+        self.stall_owned=set()  # owned session IDs from the last snapshot: descendants the gate must consider
         self.stuck_recovery_identity=None  # mailbox entry we could not remove: ignored until its identity changes
         self.base_branch=str(cfg.get("base_branch","main"))
         self.release_cfg=cfg.get("release",{}) or {}
@@ -1545,6 +1584,7 @@ class ProjectWorker:
             monitor.close()
         self.stall_generation = None
         self.stall_providers = {}
+        self.stall_owned = set()
 
     def stall_provider(self, provider_id: str):
         """Cached per connection: the OpenCode provider record's stall threshold, or None when unclassifiable."""
@@ -1565,9 +1605,15 @@ class ProjectWorker:
                                       cwd=self.directory, env=self.env(), timeout=90))
         sessions = snapshot.get("sessions") if isinstance(snapshot, dict) else None
         jobs = snapshot.get("jobs") if isinstance(snapshot, dict) else None
+        busy = snapshot.get("busy") if isinstance(snapshot, dict) else None
         if (not isinstance(sessions, list) or not sessions or not all(isinstance(s, str) and s for s in sessions)
-                or not isinstance(jobs, list) or not all(isinstance(j, dict) for j in jobs)):
+                or not isinstance(jobs, list) or not all(isinstance(j, dict) for j in jobs)
+                or not isinstance(busy, dict) or set(busy) != set(sessions)
+                or not all(isinstance(v, bool) for v in busy.values())):
             raise ControllerError("Invalid stall snapshot from the wrapper")
+        if any(busy.values()):
+            # A foreground tool, shell or compaction is running in an owned session: legitimate work, never recovered.
+            raise ControllerError("owned session has foreground work in progress")
         return snapshot
 
     def stall_check(self) -> str | None:
@@ -1589,9 +1635,12 @@ class ProjectWorker:
                 self.stall = ModelStallMonitor([self.openc, "api", "GET", "/api/event"], cwd=self.directory,
                                                env=self.env())
             self.stall.ensure()
-            if not self.stall.open_requests():
+            root = (self.marker() or {}).get("session_id")
+            # Cheap gate first: the owned root, plus any descendant the last snapshot listed, with a stale open request.
+            if not self.stall.open_requests({root, *self.stall_owned}):
                 return None
             snapshot = self.stall_snapshot()
+            self.stall_owned = set(snapshot["sessions"])
             owned = set(snapshot["sessions"])
             candidate = self.stall.candidate(owned, self.stall_provider)
             if candidate is None:
@@ -2313,6 +2362,8 @@ class ProjectWorker:
                 # The request itself is processed by run() (see RecoveryInterrupted).
                 self.prune_logs()
                 raise RecoveryInterrupted("operator recovery request")
+            if not self.has_marker():
+                self.stall_close()  # the owned execution ended: its event stream is no longer needed (issue #162)
             if self.global_cfg.get("_memory_runtime") is not None and not self.has_marker():
                 self.clear_memory_grant()
             # Only a turn the wrapper admitted is an attempt: it increments resume_attempts on the marker. A refusal
@@ -2320,6 +2371,10 @@ class ProjectWorker:
             if budgeted and self.resume_attempts()>attempts_before and not self.stop.is_set() \
                     and not self.quota_blocked() and not drain_requested(self.state_home,self.lock_path):
                 self.count_recovery_attempt(kind,number,phase)
+            if stop_cause=="stall" and (self.stop.is_set() or drain_requested(self.state_home,self.lock_path)):
+                # A stop or drain arrived while the group was being killed: the stall is not recovered here. The
+                # ordinary stopped path below returns rc 124 and keeps the marker for the next pass.
+                stop_cause="stop"
             if stop_cause=="stall":
                 # Model stall: the group is stopped; the shared tail retires the root and records one retry. Callers
                 # then see StallRecovered (a RecoveryInterrupted), so no second retry, handoff or fresh root runs.
@@ -5541,6 +5596,8 @@ class ProjectWorker:
         self.restore_parked()
         checkpoint=self.migrate_legacy_review(self.load_checkpoint() or None)
         observed=None
+        if not self.has_marker():
+            self.stall_close()  # no owned execution: the model-stall stream must not outlive its marker (issue #162)
         if self.has_marker():
             if not checkpoint:
                 raise ControllerError(f"{self.name}: pending wrapper marker but no task checkpoint; refusing new task")

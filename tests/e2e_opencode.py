@@ -169,6 +169,10 @@ def api(root: Path, args: list[str]) -> int:
             payload = json.loads(args[4])
         except json.JSONDecodeError as exc:
             raise Unmodelled('invalid api --data JSON') from exc
+    if (method, path) == ('GET', '/api/event'):
+        # The controller's model-stall monitor: an empty stream that ends at once (a disconnect). Modelled before the
+        # fault check so that it never consumes a scripted API fault.
+        return 0
     if _consume_api_fault(root, path):
         print(f'fake OpenCode V2: API unavailable: {method} {path}', file=sys.stderr)
         return 1
