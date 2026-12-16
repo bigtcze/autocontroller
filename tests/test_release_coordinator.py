@@ -2359,6 +2359,18 @@ class StaleRetryScheduling(CoordinatorHarness):
         self._retry(f'issue:{number}')
         self.assertFalse(self._open_work(), 'a Done item with only an expired retry is not work')
 
+    def test_a_deferred_external_wait_issue_holds_release_until_its_item_is_done(self):
+        """Issue #181: a deferred task keeps its non-terminal Project item and its `issue:` wait row. Release stays
+        held for it (the wait is live engineering work), and only the item reaching a terminal status releases it."""
+        number = self.store.add_issue(REPO, title='deferred wait', body='', project=f'{OWNER}/7', status='In Progress')
+        reason = ctl.external_wait_reason_text(41, 'a' * 40, time.time() + 86400, 'upstream release not published')
+        self._retry(f'issue:{number}', reason=reason)
+        self.assertTrue(self._open_work(), 'a deferred wait on an open In Progress item holds release')
+        notices = self.worker.db.load_notices(self.worker.name)
+        self.assertIn(f'issue:{number} is retrying', notices['release-held']['message'])
+        self.store.set_project_status(f'{OWNER}/7', number, 'Done')
+        self.assertFalse(self._open_work(), 'once the deferred item is Done, its wait no longer holds release')
+
     def test_the_hold_reason_is_noticed_once_and_names_the_work(self):
         number = self.store.add_issue(REPO, title='queued', body='', project=f'{OWNER}/7', status='Backlog')
         self.assertTrue(self._open_work())

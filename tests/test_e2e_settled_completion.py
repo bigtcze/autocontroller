@@ -24,26 +24,6 @@ ORACLE_APPROVE = {'title': 'review', 'agent': 'oracle', 'outcome': 'succeeded', 
 
 
 class SettledBase(ActiveSessionBase):
-    def verify_settled_final_message(self, text: str) -> None:
-        """Issue #181: the wrapper's verified observation of the settled root, whose final message is `text`.
-
-        The controller reads an external wait only from this verified text (observe_pending), never from the run log.
-        The scripted wrapper answers --observe-pending from the `observe_pending` key of the controller.db marker row,
-        so the seam writes that row through the controller's own store, keeping the marker's other fields."""
-        marker = self.marker_row()
-        (self.world.e2e / 'observe.json').write_text(json.dumps({
-            'state': 'settled', 'evidence': [], 'text': text, 'head_before': marker.get('head_before'),
-            'attempt_id': marker.get('session_id')}), encoding='utf-8')
-
-    def marker_row(self) -> dict:
-        """The alpha marker row of controller.db (read-only)."""
-        import storage
-        store = storage.Store(self.world.state / storage.DB_NAME, readonly=True)
-        try:
-            return dict(store.load_marker('alpha') or {})
-        finally:
-            store.close()
-
     def pushed_pr_branch(self, branch: str) -> tuple[str, str]:
         """A real commit on a feature branch pushed to the project's remote, with the checkout on it (issue #181).
 
@@ -682,8 +662,8 @@ class AgentObstacleRetryE2ETests(SettledBase):
 class ExternalWaitTests(SettledBase):
     """Issue #181 slice 1: a settled draft PR with a valid external wait line defers the task, not a paid loop.
 
-    Fails on main: the draft PR was retried on the generic backoff, so the paid same-root reconciliation repeated
-    and no `external-wait` outcome or explicit eligible time existed.
+    Fails on the pre-#181 controller (checked against the parent commit): the draft PR was retried on the generic
+    backoff, so the same root ran a second paid turn (`2 != 1`) and no `external-wait` outcome existed.
     """
 
     def wait_output(self, pr: int, head: str, until: str, reason: str) -> str:
@@ -706,13 +686,11 @@ class ExternalWaitTests(SettledBase):
         self.world.script('alpha', [{'root_final': {'outcome': 'succeeded', 'finish': 'stop'}, 'descendants': [],
                                      'output': output}])
         self.world.script_resume('alpha', 'code', [{}])
-        self.drive('alpha', 1)  # the coding pass settles; its wait is not read from the run log
+        self.drive('alpha', 1)  # the coding pass settles; the wait is paced, not yet acted on
         self.assertEqual(self.paid_code_turns(), 1, 'the first coding pass is the only paid code turn')
-        # The wrapper's verified settled final message carries the wait line; the next due pass reads only that.
-        self.verify_settled_final_message(output)
-        self.expire_retries('alpha')  # the paced settled backoff is due; the verified pass reads the wait
-        self.drive('alpha', 1)  # the settled marker is now verified: the deferral releases it AI-free
-        self.assertEqual(self.paid_code_turns(), 1, 'the verified wait defers without a second paid turn')
+        self.expire_retries('alpha')  # the paced settled backoff is due; the next pass reads the settled final message
+        self.drive('alpha', 1)  # the due pass reads the settled final message: the deferral releases it AI-free
+        self.assertEqual(self.paid_code_turns(), 1, 'the wait defers without a second paid turn')
         # The deferral itself releases the settled marker and finishes the task, before any later pass runs.
         self.assertFalse(self.pending_marker().exists(), 'the settled marker is released by the deferral')
         finished = self.world.worker('alpha').db.load_latest_finished_checkpoint('alpha', 'issue', issue)
@@ -768,11 +746,11 @@ class ExternalWaitSafetyTests(SettledBase):
     def wait_step(output: str) -> dict:
         return {'root_final': {'outcome': 'succeeded', 'finish': 'stop'}, 'descendants': [], 'output': output}
 
-    def drive_verified_wait(self, text: str) -> None:
-        """Issue #181: the coding pass settles and is paced (no wait is read from its run output). The wrapper's
-        verified settled final message then carries `text`, and the due pass reads only that and defers AI-free."""
+    def drive_settled_then_due(self) -> None:
+        """Issue #181 timing: the coding pass settles and is paced by hold_settled backoff, which is the only paid
+        turn. Once that backoff is due, the next pass reads the settled final message through the real wrapper (the
+        step output, stored as the root's final assistant message) and defers AI-free when its wait is valid."""
         self.drive('alpha', 1)
-        self.verify_settled_final_message(text)
         self.expire_retries('alpha')
         self.drive('alpha', 1)
 
@@ -794,7 +772,7 @@ class ExternalWaitSafetyTests(SettledBase):
         checkout = self.world.checkout('alpha')
         e2e_git(['commit', '-q', '--allow-empty', '-m', 'local, unpushed'], cwd=checkout)
         local_head = e2e_git(['rev-parse', 'HEAD'], cwd=checkout).strip()
-        self.drive_verified_wait(text)  # the verified wait is not safe to hand off with unpushed work
+        self.drive_settled_then_due()  # an unpushed checkout must not be handed off, even with a valid wait
         self.assertIsNotNone(self.checkpoint(), 'ownership is kept')
         self.assertEqual(e2e_git(['rev-parse', 'HEAD'], cwd=checkout).strip(), local_head,
                          'the unpushed commit is not reset or discarded')
@@ -806,7 +784,7 @@ class ExternalWaitSafetyTests(SettledBase):
         checkout = self.world.checkout('alpha')
         stray = checkout / 'stray.txt'
         stray.write_text('uncommitted work\n', encoding='utf-8')
-        self.drive_verified_wait(text)
+        self.drive_settled_then_due()
         self.assertIsNotNone(self.checkpoint(), 'ownership is kept')
         self.assertTrue(stray.exists(), 'the uncommitted file is never discarded')
         self.assertEqual(stray.read_text(encoding='utf-8'), 'uncommitted work\n')
@@ -814,7 +792,7 @@ class ExternalWaitSafetyTests(SettledBase):
     def test_refused_marker_release_keeps_ownership_and_the_wait_row(self):
         issue, pr_number, head, text = self.start_wait_on_pr_branch('Feature refused release')
         with patch.object(ew.ctl.ProjectWorker, 'release_settled', return_value=False):
-            self.drive_verified_wait(text)
+            self.drive_settled_then_due()
         self.assertIsNotNone(self.checkpoint(), 'a refused release keeps ownership')
         self.assertTrue(self.pending_marker().exists(), 'the marker is kept when the wrapper refuses')
 
@@ -824,7 +802,7 @@ class ExternalWaitSafetyTests(SettledBase):
         checkpoint = worker.load_checkpoint()
         checkpoint['repairing'] = True
         worker.save_checkpoint(checkpoint)
-        self.drive_verified_wait(text)
+        self.drive_settled_then_due()
         self.assertIsNotNone(self.checkpoint(), 'a repairing checkpoint keeps its obligation')
         finished = self.world.worker('alpha').db.load_latest_finished_checkpoint('alpha', 'issue', issue) or {}
         self.assertNotEqual(finished.get('outcome'), 'external-wait', 'a repairing task is never handed off')
@@ -843,7 +821,6 @@ class ExternalWaitSafetyTests(SettledBase):
             raise RuntimeError('simulated crash after the wait row was persisted')
 
         self.drive('alpha', 1)  # the coding pass settles and is paced
-        self.verify_settled_final_message(text)
         self.expire_retries('alpha')
         with patch.object(ew.ctl.ProjectWorker, 'complete_external_wait', crash_before_finish):
             with self.assertRaisesRegex(RuntimeError, 'simulated crash'):
@@ -881,7 +858,7 @@ class ExternalWaitSafetyTests(SettledBase):
         text = self.wait_line(pr_number, stale, self.wait_until())
         self.world.script('alpha', [self.wait_step(text)])
         self.world.script_resume('alpha', 'code', [{}])
-        self.drive_verified_wait(text)
+        self.drive_settled_then_due()
         entry = cdb.read_retries(self.world.worker('alpha')).get(f'issue:{issue}', {})
         self.assertFalse(str(entry.get('reason', '')).startswith('external wait: '), 'a mismatched wait is not a wait')
         self.assertIn('invalid external wait outcome', str(entry.get('reason', '')))
@@ -893,7 +870,7 @@ class ExternalWaitSafetyTests(SettledBase):
         checkpoint = worker.load_checkpoint()
         checkpoint.update(review_negative_tree='c' * 40, review_negative_session='ses_negative')
         worker.save_checkpoint(checkpoint)
-        self.drive_verified_wait(text)
+        self.drive_settled_then_due()
         finished = worker.db.load_latest_finished_checkpoint('alpha', 'issue', issue)
         self.assertEqual(finished.get('outcome'), 'external-wait')
         resumed = worker.new_task_checkpoint('issue', issue, finished['url'])
@@ -908,7 +885,7 @@ class ExternalWaitSafetyTests(SettledBase):
         checkpoint = worker.load_checkpoint()
         checkpoint.update(review_negative_tree='c' * 40, review_negative_session='ses_negative')
         worker.save_checkpoint(checkpoint)
-        self.drive_verified_wait(text)
+        self.drive_settled_then_due()
         finished = worker.db.load_latest_finished_checkpoint('alpha', 'issue', issue)
         # The same wait, but its known time is now in the past: the binding covers this head and tree.
         elapsed = ew.ctl.external_wait_reason_text(pr_number, head, time.time() - 60, 'upstream pending')
@@ -920,7 +897,7 @@ class ExternalWaitSafetyTests(SettledBase):
 
     def test_candidate_head_changed_during_wait_ends_the_wait_early_without_ai(self):
         issue, pr_number, head, text = self.start_wait_on_pr_branch('Feature head moved')
-        self.drive_verified_wait(text)  # the verified pass defers the wait
+        self.drive_settled_then_due()  # the due pass after settlement defers the wait
         self.assertEqual(self.paid_code_turns(), 1)
         self.gh.set_pr_head(R, pr_number, 'd' * 40)
         worker = self.world.worker('alpha')
@@ -939,7 +916,7 @@ class ExternalWaitSafetyTests(SettledBase):
         text = self.wait_line(pr_number, head, self.wait_until())
         self.world.script('alpha', [self.wait_step(text)])
         self.world.script_resume('alpha', 'code', [{}])
-        self.drive_verified_wait(text)
+        self.drive_settled_then_due()
         self.assertEqual(self.paid_code_turns(), 1)
         self.gh.set_pr_closed(R, pr_number)
         worker = self.world.worker('alpha')

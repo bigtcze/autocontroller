@@ -269,8 +269,7 @@ def run_session(argv: list[str]) -> int:
     folder = e2e_dir(os.environ['AUTONOMY_CONTROLLER_DB'])
     if argv[:1] == ['--observe-pending']:
         state = read_marker_row(project) or {}
-        override = folder / 'observe.json'  # test-only: a verified observation the scripted wrapper reports (issue #181)
-        result = (json.loads(override.read_text(encoding='utf-8')) if override.exists() else {
+        result = state.get('observe_pending', {
             'state': 'unstarted' if not state.get('session_id') else 'unresolved',
             'evidence': [], 'text': '', 'head_before': state.get('head_before'),
         })
