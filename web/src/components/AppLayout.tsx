@@ -1,4 +1,4 @@
-import { ActionIcon, AppShell, Box, Burger, Group, Menu, NavLink, ScrollArea, SegmentedControl, Text,
+import { ActionIcon, Alert, AppShell, Box, Burger, Group, Menu, NavLink, ScrollArea, SegmentedControl, Text,
   useMantineColorScheme } from '@mantine/core';
 import { useDisclosure } from '@mantine/hooks';
 import {
@@ -7,6 +7,7 @@ import {
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { Link, Outlet, useLocation } from 'react-router';
+import { errorText } from '../api/errors';
 import { useLogout, useSession } from '../api/queries';
 
 type NavItem = { path: string; labelKey: 'nav.overview' | 'nav.projects' | 'nav.sessions' | 'nav.aiAgents' |
@@ -70,6 +71,9 @@ export function AppLayout() {
       </AppShell.Navbar>
 
       <AppShell.Main>
+        {logout.isError ? (
+          <Alert color="red" variant="light" role="alert" mb="md">{errorText(logout.error, t)}</Alert>
+        ) : null}
         <Outlet />
       </AppShell.Main>
     </AppShell>

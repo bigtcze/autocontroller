@@ -28,7 +28,7 @@ export function OverviewPage() {
   const projects = useProjects();
   const engram = useEngram();
   const runtime = useRuntime();
-  const [updatedAt, setUpdatedAt] = useState<Date | null>(null);
+  const updatedAt = status.dataUpdatedAt ? new Date(status.dataUpdatedAt) : null;
 
   // Live refresh: the SSE stream pushes status snapshots. A snapshot is cached only if it is a status response;
   // an error snapshot (status_unavailable) marks the stream not live and refetches, so ErrorState shows instead.
@@ -41,7 +41,6 @@ export function OverviewPage() {
       const snapshot: unknown = JSON.parse((event as MessageEvent).data);
       if (isStatusResponse(snapshot)) {
         queryClient.setQueryData<StatusResponse>(queryKeys.status, snapshot);
-        setUpdatedAt(new Date());
         setLive(true);
       } else {
         setLive(false);
@@ -51,12 +50,6 @@ export function OverviewPage() {
     source.onerror = () => setLive(false);
     return () => source.close();
   }, [queryClient]);
-
-  useEffect(() => {
-    if (status.dataUpdatedAt) {
-      setUpdatedAt(new Date(status.dataUpdatedAt));
-    }
-  }, [status.dataUpdatedAt]);
 
   const refreshAll = () => {
     void status.refetch();

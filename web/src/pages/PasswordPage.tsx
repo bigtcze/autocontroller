@@ -23,7 +23,7 @@ export function PasswordPage() {
       return;
     }
     if (next.length < MIN_PASSWORD) {
-      setError(t('error.passwordTooShort'));
+      setError(t('error.passwordTooShort', { min: MIN_PASSWORD }));
       return;
     }
     if (next !== confirm) {
@@ -54,7 +54,7 @@ export function PasswordPage() {
           onChange={(event) => setNext(event.currentTarget.value)} required />
         <PasswordInput label={t('password.confirm')} value={confirm} autoComplete="new-password"
           onChange={(event) => setConfirm(event.currentTarget.value)} required />
-        <Text size="xs" c="dimmed">{t('setup.passwordHint')}</Text>
+        <Text size="xs" c="dimmed">{t('setup.passwordHint', { min: MIN_PASSWORD })}</Text>
         <Button type="submit" loading={change.isPending}>{t('action.changePassword')}</Button>
       </Stack>
     </form>

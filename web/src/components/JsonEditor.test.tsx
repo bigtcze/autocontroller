@@ -18,6 +18,11 @@ const SCHEMA: JsonSchema = {
 };
 
 describe('JsonEditor', () => {
+  it('shows the field error for schema-invalid initial text on first render', () => {
+    renderApp(<JsonEditor label="Config" initialText='{"port": 70000}' schema={SCHEMA} />);
+    expect(screen.getByText(translated('invalidValue', { path: '/port', message: en.json.problem.maximum.replace('{{limit}}', '65535') }))).toBeTruthy();
+  });
+
   it('reports syntax and schema errors and reports only valid values', async () => {
     const onValid = vi.fn();
     renderApp(<JsonEditor label="Config" initialText='{"port": 8790}' schema={SCHEMA} onValidChange={onValid} />);

@@ -162,6 +162,50 @@ describe('overview and navigation', () => {
     expect(await screen.findByRole('heading', { name: 'Change password' })).toBeTruthy();
   });
 
+  it('sign-out posts with the CSRF token and returns to the login screen', async () => {
+    const { calls } = mockApi({
+      ...SIGNED_IN,
+      'POST /api/v1/logout': () => json({ status: 'ok' }),
+    });
+    renderApp(<App />);
+    await userEvent.click(await screen.findByRole('button', { name: 'Account' }));
+    await userEvent.click(await screen.findByRole('menuitem', { name: 'Sign out' }));
+    expect(await screen.findByRole('button', { name: /sign in/i })).toBeTruthy();
+    const logout = calls.find((c) => c.key === 'POST /api/v1/logout')!;
+    expect((logout.init?.headers as Record<string, string>)['X-CSRF-Token']).toBe('csrf-1');
+  });
+
+  it('a failed sign-out keeps the user signed in and shows the error', async () => {
+    mockApi({
+      ...SIGNED_IN,
+      'POST /api/v1/logout': () => apiError(503, 'auth_unavailable'),
+    });
+    renderApp(<App />);
+    await userEvent.click(await screen.findByRole('button', { name: 'Account' }));
+    await userEvent.click(await screen.findByRole('menuitem', { name: 'Sign out' }));
+    expect(await screen.findByText(/Sign-in is temporarily unavailable/)).toBeTruthy();
+    expect(screen.getByRole('heading', { name: 'Overview' })).toBeTruthy();
+  });
+
+  it('password change posts the new password with the CSRF token and shows success', async () => {
+    const { calls } = mockApi({
+      ...SIGNED_IN,
+      'POST /api/v1/password': () => json({ status: 'ok' }),
+    });
+    renderApp(<App />, '/account/password');
+    await userEvent.type(await screen.findByLabelText(/^Current password/), 'correct horse battery');
+    await userEvent.type(screen.getByLabelText(/^New password/), 'a brand new passphrase');
+    await userEvent.type(screen.getByLabelText(/^Confirm new password/), 'a brand new passphrase');
+    await userEvent.click(screen.getByRole('button', { name: 'Change password' }));
+    expect(await screen.findByText('Password changed. Other sessions were signed out.')).toBeTruthy();
+    const change = calls.find((c) => c.key === 'POST /api/v1/password')!;
+    expect(JSON.parse(String(change.init?.body))).toEqual({
+      current_password: 'correct horse battery',
+      new_password: 'a brand new passphrase',
+    });
+    expect((change.init?.headers as Record<string, string>)['X-CSRF-Token']).toBe('csrf-1');
+  });
+
   it('theme control changes the color scheme', async () => {
     mockApi(SIGNED_IN);
     renderApp(<App />, '/', { persistColorScheme: true });

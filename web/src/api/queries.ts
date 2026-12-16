@@ -77,11 +77,20 @@ export function useSetup() {
   });
 }
 
+/**
+ * Sign-out. The session ends only when the server confirms it (or says it already ended, 401). A failed request
+ * keeps the user signed in, because the session cookie may still be valid; the caller shows the error.
+ */
 export function useLogout(csrfToken: string | null) {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: () => apiFetch<{ status: string }>('/logout', { method: 'POST', body: {}, csrfToken }),
-    onSettled: () => endSignedInSession(queryClient),
+    onSuccess: () => endSignedInSession(queryClient),
+    onError: (error) => {
+      if (error instanceof ApiError && error.status === 401) {
+        endSignedInSession(queryClient);
+      }
+    },
   });
 }
 

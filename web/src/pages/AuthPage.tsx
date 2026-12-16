@@ -63,7 +63,7 @@ function SetupForm() {
       return;
     }
     if (password.length < MIN_PASSWORD) {
-      setError(t('error.passwordTooShort'));
+      setError(t('error.passwordTooShort', { min: MIN_PASSWORD }));
       return;
     }
     if (password !== confirm) {
@@ -84,7 +84,7 @@ function SetupForm() {
         {error && <Alert color="red" variant="light" role="alert">{error}</Alert>}
         <TextInput label={t('setup.token')} description={t('setup.tokenHint')} value={token}
           autoComplete="off" onChange={(event) => setToken(event.currentTarget.value)} required />
-        <PasswordInput label={t('setup.password')} description={t('setup.passwordHint')} value={password}
+        <PasswordInput label={t('setup.password')} description={t('setup.passwordHint', { min: MIN_PASSWORD })} value={password}
           autoComplete="new-password" onChange={(event) => setPassword(event.currentTarget.value)} required />
         <PasswordInput label={t('setup.confirm')} value={confirm} autoComplete="new-password"
           onChange={(event) => setConfirm(event.currentTarget.value)} required />

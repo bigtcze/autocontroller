@@ -27,12 +27,12 @@ export type JsonProblem =
 export type FieldError = JsonProblem & { path: string };
 
 export type ParseResult =
-  | { ok: true; value: unknown; errors: [] }
+  | { ok: true; value: unknown }
   | { ok: false; value: null; syntaxMessage: string };
 
 export function parseJson(text: string): ParseResult {
   try {
-    return { ok: true, value: JSON.parse(text), errors: [] };
+    return { ok: true, value: JSON.parse(text) };
   } catch (error) {
     return { ok: false, value: null, syntaxMessage: error instanceof SyntaxError ? error.message : '' };
   }
