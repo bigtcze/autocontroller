@@ -36,6 +36,12 @@ DB_NAME = "controller.db"
 DB_ENV = "AUTOCONTROLLER_DB"
 
 
+# Notice keys that are controller bookkeeping (external-wait dedup state, issue #181), never user-visible progress.
+# Diagnostics must not show them as the newest notice. Controller constants import these names, one source of truth.
+EXTERNAL_WAIT_BOOKKEEPING_PREFIXES = ("external-wait-notify:", "external-wait-resumed:",
+                                      "external-wait-resume-pending:", "external-wait-last:")
+
+
 def role_db_path(environ, root):
     """The controller database the managed runtime reads role rows from: AUTOCONTROLLER_DB when set (absolute),
     else <root>/state/controller.db. One rule shared by serve and the web digest, so they always read the same file.
@@ -1229,6 +1235,11 @@ class Tx:
                                  (pid,)).fetchone() is not None
 
     # --- retries / notices / runtime ----------------------------------------------------------------
+    def clear_notice(self, project: str, key: str) -> None:
+        """Delete one notice row (no-op when absent). Used for one-shot bookkeeping, e.g. a delivered pending resumption."""
+        pid = self._project_id(project)
+        self.conn.execute("DELETE FROM notices WHERE project_id = ? AND key = ?", (pid, key))
+
     def set_notice(self, project: str, key: str, message: str, *, at: float) -> None:
         pid = self._project_id(project)
         self.conn.execute("INSERT INTO notices (project_id, key, message, at) VALUES (?, ?, ?, ?) "

@@ -527,6 +527,16 @@ class ProjectDiagnosticsTest(unittest.TestCase):
         self.assertNotIn('pending marker without a live guard process', d['problems'])
         self.assertEqual(d['opencode'], 'not queried by diagnostics')
 
+    def test_newest_notice_skips_external_wait_bookkeeping_rows(self):
+        """Issue #181 S1: a dedup digest row is never shown as the newest notice; only visible progress is."""
+        self.register()
+        store = storage.Store(self.state / storage.DB_NAME)
+        with store.write() as tx:
+            tx.set_notice(self.NAME, 'external-wait-notify:issue:7', 'a' * 32, at=self.NOW - 10)
+            tx.set_notice(self.NAME, 'triage-selected', 'orchestrator selected Issue #7', at=self.NOW - 60)
+        d = self.diagnostics()
+        self.assertEqual(d['progress']['newest_notice']['message'], 'orchestrator selected Issue #7')
+
     def test_marker_whose_guard_is_not_running_is_an_unresolved_execution_problem(self):
         self.register()
         cdb.seed_marker(self.state, self.NAME, {'title': 'demo task', 'status': 'running', 'pid': self.dead_pid(),

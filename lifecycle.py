@@ -2478,8 +2478,9 @@ def project_diagnostics(target: Path, project: str, now: float | None = None) ->
                 'marker_checkpointed': _age(marker.get('checkpointed_at') if marker else None, now),
                 'marker_settled': _age(marker.get('settled_at') if marker else None, now),
                 'newest_notice': None}
-    if notices:
-        newest = max(notices.values(), key=lambda n: float(n.get('at') or 0))
+    visible = {k: v for k, v in notices.items() if not k.startswith(storage.EXTERNAL_WAIT_BOOKKEEPING_PREFIXES)}
+    if visible:
+        newest = max(visible.values(), key=lambda n: float(n.get('at') or 0))
         progress['newest_notice'] = {'message': str(newest.get('message', ''))[:STATUS_REASON_LIMIT],
                                      **_age(newest.get('at'), now)}
     problems = []

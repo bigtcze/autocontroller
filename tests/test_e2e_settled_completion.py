@@ -7,6 +7,7 @@ own phase evidence is complete. Every other case keeps the existing same-root re
 Simulated only: the fake OpenCode store and its message/time fields (tests/e2e_opencode.py). Live
 OpenCode V2 completion semantics are not verified here (not verified live).
 """
+import hashlib
 import json
 import time
 from datetime import datetime, timedelta, timezone
@@ -667,13 +668,18 @@ class ExternalWaitHelpers:
         return (datetime.now(timezone.utc).replace(second=0, microsecond=0) + timedelta(days=2)).strftime('%Y-%m-%dT%H:%MZ')
 
     @staticmethod
-    def wait_line(pr_number: int, head: str, until: str) -> str:
-        return ('coding blocked\nAUTOCONTROLLER_EXTERNAL_WAIT: pr=%d head=%s until=%s reason=upstream pending'
-                % (pr_number, head, until))
+    def wait_line(pr_number: int, head: str, until: str, reason: str = 'upstream pending') -> str:
+        return ('coding blocked on an external prerequisite\n'
+                'AUTOCONTROLLER_EXTERNAL_WAIT: pr=%d head=%s until=%s reason=%s' % (pr_number, head, until, reason))
 
     @staticmethod
     def wait_step(output: str) -> dict:
         return {'root_final': {'outcome': 'succeeded', 'finish': 'stop'}, 'descendants': [], 'output': output}
+
+    def notices_on(self, number: int, marker: str) -> list[dict]:
+        """Comments on the subject that carry an AutoController wait marker (a fake-store read, not controller state)."""
+        rows = self.gh.read()['repos'][R]['comments'].get(str(number), [])
+        return [c for c in rows if marker in str(c.get('body') or '')]
 
     def drive_settled_then_due(self) -> None:
         """Issue #181 timing: the coding pass settles and is paced by hold_settled backoff, which is the only paid
@@ -683,14 +689,20 @@ class ExternalWaitHelpers:
         self.expire_retries('alpha')
         self.drive('alpha', 1)
 
+    def open_draft_pr_for(self, issue: int, title: str, branch_name: str):
+        """The PR branch commit made while the task owns the checkout, pushed, then opened as a draft at that real head
+        (the binding matches the checkout HEAD to the live PR head). Returns (pr_number, head)."""
+        head, branch = self.pushed_pr_branch(branch_name)
+        pr_number = self.gh.add_pr(R, title=title, body=f'Closes #{issue}', head_sha=head,
+                                   head_ref=branch, draft=True)
+        return pr_number, head
+
     def start_wait_on_pr_branch(self, title: str):
         """Select the task, then make the PR branch and draft PR as the agent would. Returns (issue, pr, head, text)."""
         issue = self.add_backlog(title)
         self.world.script('alpha', [{'output': 'AUTOCONTROLLER_SELECT_ISSUE #%d' % issue}])
         self.drive('alpha', 1)
-        head, branch = self.pushed_pr_branch('feature/' + title.lower().replace(' ', '-'))
-        pr_number = self.gh.add_pr(R, title=title, body=f'Closes #{issue}', head_sha=head,
-                                   head_ref=branch, draft=True)
+        pr_number, head = self.open_draft_pr_for(issue, title, 'feature/' + title.lower().replace(' ', '-'))
         text = self.wait_line(pr_number, head, self.wait_until())
         self.world.script('alpha', [self.wait_step(text)])
         self.world.script_resume('alpha', 'code', [{}])
@@ -704,10 +716,6 @@ class ExternalWaitTests(ExternalWaitHelpers, SettledBase):
     backoff, so the same root ran a second paid turn (`2 != 1`) and no `external-wait` outcome existed.
     """
 
-    def wait_output(self, pr: int, head: str, until: str, reason: str) -> str:
-        return ('coding blocked on an external prerequisite\n'
-                f'AUTOCONTROLLER_EXTERNAL_WAIT: pr={pr} head={head} until={until} reason={reason}')
-
     def test_draft_pr_with_known_future_wait_defers_without_paid_loop_and_runs_backlog(self):
         issue = self.add_backlog('Feature wait main')
         other = self.add_backlog('Feature independent during wait')
@@ -717,10 +725,8 @@ class ExternalWaitTests(ExternalWaitHelpers, SettledBase):
         self.drive('alpha', 1)  # selection admits the task; the checkout is the task's own now
         # The PR-branch commit is made while the task owns the checkout, pushed, then opened as a draft at that real
         # head so the binding can match the checkout HEAD to the live PR head.
-        head, branch = self.pushed_pr_branch('feature/wait-181')
-        pr_number = self.gh.add_pr(R, title='Feature wait main', body=f'Closes #{issue}', head_sha=head,
-                                   head_ref=branch, draft=True)
-        output = self.wait_output(pr_number, head, until, 'upstream release v9 not yet published')
+        pr_number, head = self.open_draft_pr_for(issue, 'Feature wait main', 'feature/wait-181')
+        output = self.wait_line(pr_number, head, until, 'upstream release v9 not yet published')
         self.world.script('alpha', [{'root_final': {'outcome': 'succeeded', 'finish': 'stop'}, 'descendants': [],
                                      'output': output}])
         self.world.script_resume('alpha', 'code', [{}])
@@ -767,11 +773,6 @@ class ExternalWaitTests(ExternalWaitHelpers, SettledBase):
         entry = cdb.read_retries(self.world.worker('alpha')).get(f'issue:{issue}', {})
         self.assertTrue(str(entry.get('reason', '')).startswith('external wait: '), 'the wait is still recorded')
 
-    def notices_on(self, number: int, marker: str) -> list[dict]:
-        """Comments on the subject that carry an AutoController wait marker (a fake-store read, not controller state)."""
-        rows = self.gh.read()['repos'][R]['comments'].get(str(number), [])
-        return [c for c in rows if marker in str(c.get('body') or '')]
-
     def test_deferral_and_resumption_post_one_system_comment_each_and_survive_polls_and_restarts(self):
         """Issue #181 slice 2: one deterministic deferral comment (UTC time, marker), then one concise resumption comment.
         Further due passes, a restart (a fresh worker on the same state) and a re-run of the completion hook post nothing
@@ -779,9 +780,7 @@ class ExternalWaitTests(ExternalWaitHelpers, SettledBase):
         issue = self.add_backlog('Feature notify once')
         self.world.script('alpha', [{'output': 'AUTOCONTROLLER_SELECT_ISSUE #%d' % issue}])
         self.drive('alpha', 1)
-        head, branch = self.pushed_pr_branch('feature/notify-once')
-        pr_number = self.gh.add_pr(R, title='Feature notify once', body=f'Closes #{issue}', head_sha=head,
-                                   head_ref=branch, draft=True)
+        pr_number, head = self.open_draft_pr_for(issue, 'Feature notify once', 'feature/notify-once')
         until = self.wait_until()
         self.world.script('alpha', [self.wait_step(self.wait_line(pr_number, head, until))])
         self.world.script_resume('alpha', 'code', [{}])
@@ -846,9 +845,7 @@ class ExternalWaitTests(ExternalWaitHelpers, SettledBase):
         issue = self.add_backlog('Feature notify fail')
         self.world.script('alpha', [{'output': 'AUTOCONTROLLER_SELECT_ISSUE #%d' % issue}])
         self.drive('alpha', 1)
-        head, branch = self.pushed_pr_branch('feature/notify-fail')
-        pr_number = self.gh.add_pr(R, title='Feature notify fail', body=f'Closes #{issue}', head_sha=head,
-                                   head_ref=branch, draft=True)
+        pr_number, head = self.open_draft_pr_for(issue, 'Feature notify fail', 'feature/notify-fail')
         until = self.wait_until()
         self.world.script('alpha', [self.wait_step(self.wait_line(pr_number, head, until))])
         self.world.script_resume('alpha', 'code', [{}])
@@ -863,6 +860,14 @@ class ExternalWaitTests(ExternalWaitHelpers, SettledBase):
         self.assertTrue(str(entry['reason']).startswith('external wait: '), 'the wait row is unchanged')
         self.assertEqual(self.notices_on(issue, 'autocontroller:external-wait '), [], 'the failed POST left no comment')
         self.assertEqual(self.paid_code_turns(), 1, 'the failed notice triggered no paid AI')
+        # The failed attempt starts the bounded retry interval: an idle pass inside it skips the subject (no POST).
+        self.drive('alpha', 1)
+        self.assertEqual(self.notices_on(issue, 'autocontroller:external-wait '), [], 'inside the interval: no retry yet')
+        # The interval is bounded by a stored timestamp, not a sleep: age the failed attempt past it, then retry.
+        worker = self.world.worker('alpha')
+        with worker.db.write() as tx:
+            tx.set_notice(worker.name, f'external-wait-notify-failed:issue:{issue}', 'aged',
+                          at=time.time() - ew.ctl.EXTERNAL_WAIT_RETRY_INTERVAL_SECONDS - 1)
         self.drive('alpha', 1)                                # a later idle pass retries the undelivered notice
         self.assertEqual(len(self.notices_on(issue, 'autocontroller:external-wait ')), 1, 'delivered once, later')
         self.assertEqual(self.paid_code_turns(), 1)
@@ -936,7 +941,9 @@ class ExternalWaitSafetyTests(ExternalWaitHelpers, SettledBase):
         self.assertIsNotNone(self.checkpoint(), 'a refused release keeps ownership')
         self.assertTrue(self.pending_marker().exists(), 'the marker is kept when the wrapper refuses')
 
-    def test_repairing_checkpoint_is_never_handed_off(self):
+    def test_repairing_checkpoint_gets_no_wait_row_no_notice_and_a_paced_retry(self):
+        """Issue #181 B2: a red-main repair never gets an external-wait row or a notice. A valid wait line takes the
+        ordinary paced retry instead, and the repair keeps its ownership and obligation."""
         issue, pr_number, head, text = self.start_wait_on_pr_branch('Feature repairing wait')
         worker = self.world.worker('alpha')
         checkpoint = worker.load_checkpoint()
@@ -946,6 +953,10 @@ class ExternalWaitSafetyTests(ExternalWaitHelpers, SettledBase):
         self.assertIsNotNone(self.checkpoint(), 'a repairing checkpoint keeps its obligation')
         finished = self.world.worker('alpha').db.load_latest_finished_checkpoint('alpha', 'issue', issue) or {}
         self.assertNotEqual(finished.get('outcome'), 'external-wait', 'a repairing task is never handed off')
+        entry = cdb.read_retries(self.world.worker('alpha')).get(f'issue:{issue}', {})
+        self.assertFalse(str(entry.get('reason') or '').startswith('external wait: '), 'no external-wait retry row')
+        self.assertTrue(float(entry.get('until') or 0) > time.time(), 'the ordinary paced retry is scheduled')
+        self.assertEqual(self.notices_on(issue, 'autocontroller:external-wait'), [], 'no notice comment is posted')
 
     def test_crash_after_persist_before_finish_converges_on_restart_without_duplicate_work(self):
         """Crash window: the wait row is persisted, but the process dies before the marker release / finish.
@@ -1004,7 +1015,7 @@ class ExternalWaitSafetyTests(ExternalWaitHelpers, SettledBase):
         self.assertIn('invalid external wait outcome', str(entry.get('reason', '')))
         self.assertIsNotNone(self.checkpoint(), 'ownership is kept on an ordinary retry')
 
-    def test_resume_after_deferral_is_a_code_task_with_feedback_and_keeps_unknown_time_negative(self):
+    def test_resume_after_deferral_is_a_code_task_with_feedback_and_keeps_future_time_negative(self):
         issue, pr_number, head, text = self.start_wait_on_pr_branch('Feature readmit keep')
         worker = self.world.worker('alpha')
         checkpoint = worker.load_checkpoint()
@@ -1019,21 +1030,79 @@ class ExternalWaitSafetyTests(ExternalWaitHelpers, SettledBase):
         self.assertEqual(resumed.get('review_negative_tree'), 'c' * 40,
                          'B4 is carried while the wait is still in force (fail closed)')
 
+    def _elapsed_negative_resume(self, *, tree, body, negative_body, until_offset=-60, unknown=False,
+                                 negative_tree='c' * 40):
+        """Issue #181 B1 seam: a deferred wait with a negative binding, resumed by new_task_checkpoint with the head tree
+        and the live PR body patched. Returns the resumed checkpoint."""
+        issue, pr_number, head, text = self.start_wait_on_pr_branch('Feature b1 case')
+        worker = self.world.worker('alpha')
+        checkpoint = worker.load_checkpoint()
+        checkpoint.update(review_negative_session='ses_negative', review_negative_body=negative_body)
+        if negative_tree is not None:
+            checkpoint['review_negative_tree'] = negative_tree
+        worker.save_checkpoint(checkpoint)
+        self.drive_settled_then_due()
+        finished = worker.db.load_latest_finished_checkpoint('alpha', 'issue', issue)
+        when = None if unknown else time.time() + until_offset
+        reason = ew.ctl.external_wait_reason_text(pr_number, head, when, 'upstream pending')
+        cdb.seed_retry(worker, f'issue:{issue}', {**cdb.read_retries(worker)[f'issue:{issue}'], 'reason': reason})
+        live = {'number': pr_number, 'state': 'open', 'merged_at': None, 'body': body,
+                'head': {'sha': head, 'ref': 'feature/b1-case'}}
+        with patch.object(ew.ctl.ProjectWorker, 'head_tree', return_value=tree), \
+                patch.object(ew.ctl.ProjectWorker, 'related_pr', return_value=live):
+            return worker.new_task_checkpoint('issue', issue, finished['url'])
+
+    def test_unknown_tree_keeps_the_negative_binding_fail_closed(self):
+        """B1: an unreadable head tree (None) never matches the negative binding, so the elapsed time does not drop it."""
+        body = 'same body'
+        digest = hashlib.sha256(body.encode('utf-8')).hexdigest()
+        # Unreadable head tree (None) and a negative binding without a recorded tree: HEAD compared None == None.
+        resumed = self._elapsed_negative_resume(tree=None, body=body, negative_body=digest, negative_tree=None)
+        self.assertEqual(resumed.get('review_negative_session'), 'ses_negative',
+                         'an unknown tree keeps the negative binding; None == None must not drop it')
+
+    def test_changed_pr_body_keeps_the_negative_binding_after_elapsed_time(self):
+        """B1(a): the PR body changed since the negative review, so the elapsed time does not resolve the finding."""
+        negative_body = hashlib.sha256(b'reviewed body').hexdigest()
+        resumed = self._elapsed_negative_resume(tree='c' * 40, body='edited body after review',
+                                                negative_body=negative_body)
+        self.assertEqual(resumed.get('review_negative_tree'), 'c' * 40, 'a changed body keeps the binding')
+
+    def test_elapsed_known_time_on_a_different_tree_keeps_the_negative_binding(self):
+        """B1: the time has elapsed and the body is unchanged, but the head tree differs from the reviewed tree, so
+        the negative finding still applies to code that was never reviewed."""
+        body = 'same body'
+        digest = hashlib.sha256(body.encode('utf-8')).hexdigest()
+        resumed = self._elapsed_negative_resume(tree='d' * 40, body=body, negative_body=digest)
+        self.assertEqual(resumed.get('review_negative_tree'), 'c' * 40,
+                         'a different head tree keeps the binding even after the elapsed time')
+
+    def test_unknown_time_wait_keeps_the_negative_binding(self):
+        """B1: an unknown time never elapses, so the negative binding stays (the same as the future-time case)."""
+        body = 'same body'
+        digest = hashlib.sha256(body.encode('utf-8')).hexdigest()
+        resumed = self._elapsed_negative_resume(tree='c' * 40, body=body, negative_body=digest, unknown=True)
+        self.assertEqual(resumed.get('review_negative_tree'), 'c' * 40, 'an unknown time keeps the binding')
+
     def test_elapsed_known_time_on_the_same_reviewed_tree_drops_the_negative_binding(self):
         issue, pr_number, head, text = self.start_wait_on_pr_branch('Feature readmit drop')
         worker = self.world.worker('alpha')
         checkpoint = worker.load_checkpoint()
-        checkpoint.update(review_negative_tree='c' * 40, review_negative_session='ses_negative')
+        checkpoint.update(review_negative_tree='c' * 40, review_negative_session='ses_negative',
+                          review_negative_body=hashlib.sha256(b'reviewed body').hexdigest())
         worker.save_checkpoint(checkpoint)
         self.drive_settled_then_due()
         finished = worker.db.load_latest_finished_checkpoint('alpha', 'issue', issue)
         # The same wait, but its known time is now in the past: the binding covers this head and tree.
         elapsed = ew.ctl.external_wait_reason_text(pr_number, head, time.time() - 60, 'upstream pending')
         cdb.seed_retry(worker, f'issue:{issue}', {**cdb.read_retries(worker)[f'issue:{issue}'], 'reason': elapsed})
-        with patch.object(ew.ctl.ProjectWorker, 'head_tree', return_value='c' * 40):
+        live = {'number': pr_number, 'state': 'open', 'merged_at': None, 'body': 'reviewed body',
+                'head': {'sha': head, 'ref': 'feature/readmit-drop'}}
+        with patch.object(ew.ctl.ProjectWorker, 'head_tree', return_value='c' * 40), \
+                patch.object(ew.ctl.ProjectWorker, 'related_pr', return_value=live):
             resumed = worker.new_task_checkpoint('issue', issue, finished['url'])
         self.assertEqual(resumed['phase'], 'code')
-        self.assertNotIn('review_negative_tree', resumed, 'the elapsed, same-tree binding drops B4')
+        self.assertNotIn('review_negative_tree', resumed, 'the elapsed, same-tree, unchanged-body binding drops B4')
 
     def test_candidate_head_changed_during_wait_ends_the_wait_early_without_ai(self):
         issue, pr_number, head, text = self.start_wait_on_pr_branch('Feature head moved')

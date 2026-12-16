@@ -980,14 +980,12 @@ class ExternalWaitNoticeTests(unittest.TestCase):
         self.assertNotEqual(base, m.external_wait_digest({**self.binding(), 'pr': 22}))
         self.assertNotEqual(base, m.external_wait_digest({**self.binding(), 'head': 'c' * 40}))
         self.assertNotEqual(base, m.external_wait_digest(self.binding(until=1893456060.0)))
+        self.assertNotEqual(base, m.external_wait_digest(self.binding(until=None)), 'unknown time has its own digest')
+        self.assertEqual(m.external_wait_digest(self.binding(until=None)), m.external_wait_digest(self.binding(until=None)))
         self.assertNotEqual(base, m.external_wait_digest(self.binding(reason='other')))
         self.assertNotEqual(base, m.external_wait_digest(self.binding(), 'resume-token'),
                             'a resumption token gives its own digest')
         self.assertEqual(len(base), 32)
-
-    def test_unknown_time_digests_without_a_timestamp(self):
-        self.assertEqual(m.external_wait_digest(self.binding(until=None)), m.external_wait_digest(self.binding(until=None)))
-        self.assertNotEqual(m.external_wait_digest(self.binding(until=None)), m.external_wait_digest(self.binding()))
 
     def test_body_renders_the_utc_time_marker_and_no_user_action_text(self):
         digest = m.external_wait_digest(self.binding())
