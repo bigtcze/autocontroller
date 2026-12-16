@@ -47,7 +47,10 @@ GLOBAL_THROTTLE_KEY = '*'
 GLOBAL_LOGIN_FAILURES = 100
 GLOBAL_LOGIN_WINDOW_SECONDS = 15 * 60
 SECURITY_HEADERS = {
-    'Content-Security-Policy': "default-src 'self'; frame-ancestors 'none'; base-uri 'none'",
+    # style-src allows inline styles only: Mantine injects <style> and style attributes at runtime. Scripts stay
+    # 'self' (no inline or eval), and nothing is loaded from a remote origin (fonts are self-hosted).
+    'Content-Security-Policy': "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; "
+                               "base-uri 'none'",
     'X-Content-Type-Options': 'nosniff',
     'X-Frame-Options': 'DENY',
     'Referrer-Policy': 'same-origin',

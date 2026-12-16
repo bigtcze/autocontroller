@@ -3,9 +3,38 @@
 The web service is an optional local HTTP API and panel for the installed controller: status, project diagnostics,
 recovery requests, logs, Engram and runtime status, settings, native role models, and a session-boundary `apply`.
 It is a separate unit (`autocontroller-web.service`) and is independent of the controller and runtime units. The
-service serves a built GUI from `web/dist` under the install root, same-origin with the API, when
-`web/dist/index.html` is present; otherwise `/` returns a not-installed page. The GUI itself is Issue #120; the API is the supported
-interface.
+service serves the built web GUI from `web/dist` under the install root, same-origin with the API, when
+`web/dist/index.html` is present; otherwise `/` returns a not-installed page. The API is the supported interface; the GUI is a
+thin client over it.
+
+## The GUI
+
+The GUI is a React + TypeScript single-page app in `web/` (Mantine, TanStack Query, React Router, i18next). It has a
+login and first-run setup screen, a password change, and an authenticated shell with ten sections in a collapsible,
+keyboard-accessible sidebar. Light, dark and system colour schemes are available. Only **Overview** is implemented: it
+shows real controller, runtime, web, project and Engram state from the management API, and it updates from the live
+event stream when available (polling otherwise). The other nine sections are honest "not available yet" placeholders;
+no data is invented. Ordinary users never see raw JSON, package names or CLI syntax. The reusable schema-validated
+JSON editor is a component for later settings screens.
+
+Build (developers and CI, not the controller at runtime):
+
+```sh
+mise run web          # npm ci from package-lock.json, TypeScript check, Vitest, production build
+cd web && npm run build   # after an npm ci, builds web/dist only
+```
+
+Node is pinned in `mise.toml` for this purpose only. The release output is static files in `web/dist`; Node and npm are
+never a runtime dependency of the controller or the web service. Fonts (Inter, JetBrains Mono, both SIL OFL 1.1) are
+self-hosted from `@fontsource` packages and bundled into `web/dist`.
+
+Packaging: the GUI is not yet part of the release artifacts. An installed controller serves `web/dist` only if it is
+present under the install root, and until Issue #127 packages it an installed controller shows the not-installed page.
+
+Content Security Policy: `default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'`.
+Scripts are limited to same-origin files (no inline scripts, no `eval`, which is why the colour scheme is applied by the
+static `color-scheme.js` file). `style-src 'self' 'unsafe-inline'` is the one relaxation, needed because Mantine injects
+`<style>` elements and `style` attributes at runtime. Nothing is loaded from a remote origin, so the GUI works offline.
 
 Scope limits: one administrator, password login, no OIDC, no multi-user or RBAC, and no second controller.
 
@@ -193,8 +222,9 @@ pending change means `apply` (or a restart) is needed.
 - The default `bind` is `0.0.0.0` (all interfaces). For a reverse proxy on the same host, bind loopback
   (`127.0.0.1`); for one on another host, bind the private interface and list only that proxy in `trusted_proxies`
   (see Reverse proxy). Otherwise firewall the port.
-- No GUI of its own in this release: `web/dist` is served same-origin only when present, and the not-installed page
-  is shown otherwise (the GUI is Issue #120). No OIDC, multi-user accounts, RBAC or second controller.
+- The GUI covers only Overview and the account screens in this release; the other sections are placeholders. `web/dist`
+  is served same-origin only when present, and the not-installed page is shown otherwise (packaging is Issue #127).
+  No OIDC, multi-user accounts, RBAC or second controller.
 - Not verified against live systemd: the web unit, `systemd-run` launch of the apply unit, the `apply` restart path
   on a real unit, and `systemctl`-based status. These are covered only by fake-systemctl tests and the offline
   regression suite.
