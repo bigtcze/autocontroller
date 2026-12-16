@@ -888,6 +888,94 @@ class PendingDeadlineTests(ActiveSessionBase):
         self.assertFalse(self.sessions('code'), 'no new root is started')
 
 
+class ModelStallSnapshotTests(ActiveSessionBase):
+    """Issue #162: the real read-only `--stall-snapshot` (shape, failures, and foreground work in any owned session)."""
+
+    def seed_log(self, sid: str, events: list[dict]) -> None:
+        def change(doc):
+            doc.setdefault('event_logs', {})[sid] = events
+        self.world.opencode_store(change)
+
+    def snapshot(self) -> tuple[int, dict | None, str]:
+        rc, out = self.direct('--stall-snapshot')
+        try:
+            return rc, json.loads(out.strip().splitlines()[0]), out
+        except (ValueError, IndexError):
+            return rc, None, out
+
+    def test_snapshot_lists_owned_sessions_jobs_and_busy_flags_when_idle(self):
+        self.seed_marker('ses_snap_root')
+        self.seed_root('ses_snap_root', active_polls=-1)
+        self.seed_child('ses_snap_child', 'ses_snap_root', active_polls=-1)
+        self.seed_log('ses_snap_root', [])
+        self.seed_log('ses_snap_child', [])
+        rc, doc, out = self.snapshot()
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(doc['root'], 'ses_snap_root')
+        self.assertEqual(set(doc['sessions']), {'ses_snap_root', 'ses_snap_child'})
+        self.assertEqual(doc['busy'], {'ses_snap_root': False, 'ses_snap_child': False})
+        self.assertEqual(doc['jobs'], [])
+
+    def test_open_tool_in_a_sibling_session_reports_busy_without_any_background_job(self):
+        # The owned child runs a foreground tool that started before the controller's stream baseline. Foreground
+        # tools are not background jobs, so only the durable log shows it.
+        self.seed_marker('ses_busy_root')
+        self.seed_root('ses_busy_root', active_polls=-1)
+        self.seed_child('ses_busy_child', 'ses_busy_root', active_polls=-1)
+        self.seed_log('ses_busy_root', [])
+        self.seed_log('ses_busy_child', [{'type': 'session.tool.called', 'data': {'sessionID': 'ses_busy_child',
+                                                                                 'id': 'tool-1'},
+                                          'seq': 1, 'version': 1}])
+        rc, doc, out = self.snapshot()
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(doc['busy'], {'ses_busy_root': False, 'ses_busy_child': True})
+        self.assertEqual(doc['jobs'], [])
+
+    def test_finished_tool_is_not_busy(self):
+        self.seed_marker('ses_done_root')
+        self.seed_root('ses_done_root', active_polls=-1)
+        self.seed_log('ses_done_root', [
+            {'type': 'session.tool.called', 'data': {'sessionID': 'ses_done_root', 'id': 't9'}, 'seq': 1, 'version': 1},
+            {'type': 'session.tool.success', 'data': {'sessionID': 'ses_done_root', 'id': 't9'}, 'seq': 2, 'version': 1}])
+        rc, doc, out = self.snapshot()
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(doc['busy'], {'ses_done_root': False})
+
+    def test_no_marker_fails_closed_with_rc_2(self):
+        rc, doc, out = self.snapshot()
+        self.assertEqual(rc, 2, out)
+        self.assertIsNone(doc)
+        self.assertIn('STALL SNAPSHOT FAILED', out)
+
+    def test_marker_without_session_id_fails_closed_with_rc_2(self):
+        self.seed_marker(None)
+        rc, doc, out = self.snapshot()
+        self.assertEqual(rc, 2, out)
+        self.assertIsNone(doc)
+        self.assertIn('STALL SNAPSHOT FAILED', out)
+
+    def test_log_without_synced_watermark_fails_closed_with_rc_2(self):
+        self.seed_marker('ses_unsynced_root')
+        self.seed_root('ses_unsynced_root', active_polls=-1)
+        self.seed_log('ses_unsynced_root', [])
+        self.world.opencode_store(lambda doc: doc.setdefault('event_logs_unsynced', []).append('ses_unsynced_root'))
+        rc, doc, out = self.snapshot()
+        self.assertEqual(rc, 2, out)
+        self.assertIsNone(doc)
+        self.assertIn('STALL SNAPSHOT FAILED', out)
+
+    def test_listed_background_job_is_projected_to_its_id_kind_status_and_session(self):
+        self.seed_marker('ses_jobs_root')
+        self.seed_root('ses_jobs_root', active_polls=-1)
+        self.seed_log('ses_jobs_root', [])
+        job = {'id': 'job_snap', 'sessionID': 'ses_jobs_root', 'kind': 'shell', 'status': 'running'}
+        self.world.opencode_store(lambda doc: doc.setdefault('jobs', {}).setdefault('ses_jobs_root', []).append(job))
+        rc, doc, out = self.snapshot()
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(doc['jobs'], [{'id': 'job_snap', 'kind': 'shell', 'status': 'running',
+                                        'sessionID': 'ses_jobs_root'}])
+
+
 class PreviousGuardTests(ActiveSessionBase):
     def test_live_previous_guard_refuses_recovery_and_preserves_the_marker(self):
         # A live process whose cmdline contains the wrapper's name: the previous guard is still running.

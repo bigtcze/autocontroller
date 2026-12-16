@@ -101,6 +101,8 @@ Operational guidance for the items above, such as the `PATH` location of the CLI
 
 ## Current known limitations
 
+- **Model-stall recovery (issue #162).** The inactivity monitor, the durable-log busy check and the re-observation are verified only against fake SSE frames, a fake `/api/event` stream (empty, ends at once) and the fake OpenCode store. The thresholds are OpenCode 2.5.1 native defaults read from source; live provider stall timing and live `/api/event` behaviour are not verified.
+
 - **Settled completion fallback (issue #49).** When the settled-completion evidence check raises (a GitHub or OpenCode outage) or the controller crashes between the wrapper's settle and the marker release, the settled marker gets one conservative same-root paid reconciliation turn on the next pass, never a new session. A branch without an upstream, or one tracking a ref other than its pushed branch (e.g. created from `origin/main` and pushed without `-u`), fails closed into that same one-turn reconciliation: cost only, no release. A selection that leaves the checkout dirty or detached is not reconciled automatically: the settled marker is kept and the pre-selection `checkout_neutral()` guard refuses further selection with a `worker-error` notice and backoff until an operator cleans the checkout. The fast path is verified only against the fake OpenCode store; live OpenCode completion semantics are not verified.
 
 - **Runtime-crash orphaned-tree deadlock (issue #170).** After a runtime crash, a background subagent job can stay listed forever: observation stays `unresolved`, the interrupt never drains and retirement refuses. The pending-deadline path fails closed and retries with backoff, but does not clear this state. Not reproduced by the offline suite.

@@ -1337,6 +1337,72 @@ def retire_timed_out_root():
     return 0
 
 
+def stall_snapshot():
+    """Read-only owned-tree snapshot for the controller's model-stall check. Never interrupts or writes the marker."""
+    verify_v2_service()
+    if not marker_exists():
+        raise RuntimeError("No pending marker; nothing owned to inspect")
+    root = load_marker().get("session_id")
+    if not isinstance(root, str) or not root:
+        raise RuntimeError("Pending marker has no session_id")
+    tree = _owned_tree(root)
+    jobs = _owned_jobs(tree)
+    return {"root": root,
+            "sessions": [session_id for session_id, _ in tree],
+            "jobs": [{"id": job["id"], "kind": job.get("kind"), "status": job.get("status"),
+                      "sessionID": job.get("sessionID")} for job in jobs],
+            "busy": {session_id: _session_busy(session_id) for session_id, _ in tree}}
+
+
+def _session_busy(session_id):
+    """True while the durable log shows a foreground tool, shell or compaction still open.
+
+    Foreground shells, MCP tools and compactions are not background jobs, so the job list cannot see them. The
+    synced watermark is required, as in _native_execution_state: an unsynchronized or malformed log fails closed.
+    """
+    events = _session_log(session_id)
+    if not isinstance(events, list):
+        raise RuntimeError("Invalid durable session log")
+    watermark = None
+    durable_rows = []
+    for event in events:
+        if not isinstance(event, dict):
+            raise RuntimeError("Malformed durable session event")
+        if event.get("type") == "log.synced":
+            if event.get("aggregateID") != session_id:
+                raise RuntimeError("Session log watermark aggregate mismatch")
+            watermark = event.get("seq")
+            continue
+        durable = event.get("durable")
+        if not isinstance(durable, dict) or durable.get("aggregateID") != session_id:
+            continue
+        seq = durable.get("seq")
+        if not isinstance(seq, int) or isinstance(seq, bool):
+            raise RuntimeError("Invalid durable session sequence")
+        durable_rows.append((seq, event))
+    if not isinstance(watermark, int) or isinstance(watermark, bool):
+        raise RuntimeError("Session log lacks a valid synchronized watermark")
+    if any(seq > watermark for seq, _ in durable_rows):
+        raise RuntimeError("Session log has events beyond its synchronized watermark")
+    tools, shells, compactions = set(), 0, 0
+    for _, event in durable_rows:
+        typ = event.get("type")
+        data = event.get("data") if isinstance(event.get("data"), dict) else {}
+        if typ == "session.tool.called":
+            tools.add(data.get("id"))
+        elif typ in ("session.tool.success", "session.tool.failed"):
+            tools.discard(data.get("id"))
+        elif typ == "session.shell.started":
+            shells += 1
+        elif typ == "session.shell.ended":
+            shells = max(0, shells - 1)
+        elif typ == "session.compaction.started":
+            compactions += 1
+        elif typ in ("session.compaction.ended", "session.compaction.failed"):
+            compactions = max(0, compactions - 1)
+    return bool(tools or shells or compactions)
+
+
 ORACLE_PAGE_CAP = 20
 
 
@@ -2061,6 +2127,14 @@ def main():
         try: sys.exit(interrupt_owned())
         except Exception as exc:
             log("INTERRUPT NOT VERIFIED: " + str(exc))
+            sys.exit(2)
+
+    if sys.argv[1:] == ["--stall-snapshot"]:
+        try:
+            print(json.dumps(stall_snapshot(), sort_keys=True))
+            sys.exit(0)
+        except Exception as exc:
+            log("STALL SNAPSHOT FAILED: " + str(exc))
             sys.exit(2)
 
     if sys.argv[1:] == ["--retire-timed-out-root"]:

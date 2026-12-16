@@ -169,6 +169,10 @@ def api(root: Path, args: list[str]) -> int:
             payload = json.loads(args[4])
         except json.JSONDecodeError as exc:
             raise Unmodelled('invalid api --data JSON') from exc
+    if (method, path) == ('GET', '/api/event'):
+        # The controller's model-stall monitor: an empty stream that ends at once (a disconnect). Modelled before the
+        # fault check so that it never consumes a scripted API fault.
+        return 0
     if _consume_api_fault(root, path):
         print(f'fake OpenCode V2: API unavailable: {method} {path}', file=sys.stderr)
         return 1
@@ -464,8 +468,10 @@ def _session_log(root: Path, sid: str) -> int:
                'durable': {'aggregateID': sid, 'seq': event['seq'], 'version': event['version']}}
               for event in events]
     last = events[-1]['durable'] if events else {'seq': 0, 'version': 1}
-    events.append({'type': 'log.synced', 'aggregateID': sid, 'seq': last['seq'],
-                   'version': last['version']})
+    # A store flag (event_logs_unsynced) lists sessions whose log never reaches its synced watermark.
+    if sid not in doc.get('event_logs_unsynced', []):
+        events.append({'type': 'log.synced', 'aggregateID': sid, 'seq': last['seq'],
+                       'version': last['version']})
     output = ''.join('data: ' + json.dumps(event, separators=(',', ':')) + '\n\n' for event in events)
     print(output, end='')
     return 0

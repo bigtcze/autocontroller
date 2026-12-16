@@ -212,6 +212,8 @@ class FreshRootFlagTests(unittest.TestCase):
         self.addCleanup(lambda: self.w._db and self.w._db.close())
         cdb.seed_checkpoint(self.w,{'kind':'issue','number':1,'url':'https://github.com/own/repo/issues/1'})
         self.w.pdir.mkdir(parents=True)
+        # No model-stall probe (no OpenCode event stream) in these fake-process runs.
+        self.w.stall_next=float('inf')
         # The fake process pid must never reach a real os.killpg on this host.
         killpg=patch.object(m.os,'killpg');killpg.start();self.addCleanup(killpg.stop)
 
