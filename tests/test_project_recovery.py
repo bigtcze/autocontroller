@@ -527,6 +527,7 @@ class ModelStallRecoveryTests(RecoveryBase):
         fake_monitor.ensure = lambda: None
         fake_monitor.stale_sessions = lambda: {'ses-dl'}
         fake_monitor.candidate = lambda owned, threshold_for: ('ses-dl', 'msg-1', 999.0, 'http', 900)
+        fake_monitor.clock = lambda: 0.0
         fake_monitor.generation = 1
         fake_monitor.close = lambda: None
         with patch.object(m, 'ModelStallMonitor', return_value=fake_monitor), \
@@ -542,7 +543,8 @@ class ModelStallRecoveryTests(RecoveryBase):
         monitor = type('FakeMonitor', (), {})()
         monitor.ensure = lambda: None
         monitor.stale_sessions = lambda: {'ses-dl'}
-        monitor.prune = lambda owned_ids: None
+        monitor.prune = lambda owned_ids, since: None
+        monitor.clock = lambda: 0.0
         monitor.candidate = lambda owned, threshold_for: next(answers)
         monitor.generation = 1
         monitor.close = lambda: None
@@ -677,8 +679,14 @@ class ModelStallRecoveryTests(RecoveryBase):
         self.worker.stall = None
         snapshot = json.dumps({'root': 'ses-dl', 'sessions': ['ses-dl', 'ses-child'], 'jobs': [],
                                'busy': {'ses-dl': False, 'ses-child': False}})
+        provider = json.dumps({'data': {'id': 'openai', 'settings': {}}})  # a real provider record (envelope)
+
+        def route(argv, **kwargs):
+            # The provider lookup and the wrapper snapshot are different commands: answer each as the real one would.
+            return snapshot if argv[-1] == '--stall-snapshot' else provider
+
         with patch.object(m, 'ModelStallMonitor', return_value=monitor), \
-             patch.object(m, 'command', return_value=snapshot) as command:
+             patch.object(m, 'command', side_effect=route) as command:
             reason = self.worker.stall_check()
         self.assertIsNotNone(reason, 'the stalled child must not be hidden by the finished root step')
         self.assertIn('msg-child in ses-child', reason)
@@ -715,9 +723,17 @@ class ModelStallRecoveryTests(RecoveryBase):
             self.assertIsNone(self.worker.stall_check())
             self.worker.stall_next = 0.0
             self.assertIsNone(self.worker.stall_check())
+            snapshots = [c for c in command.call_args_list if c.args[0][-1] == '--stall-snapshot']
+            self.assertEqual(len(snapshots), 1, 'a foreign stale session triggers one snapshot per connection')
+            self.assertEqual(self.worker.stall_foreign, {'ses-other'})
+            # A new connection re-judges the foreign session: exactly one more snapshot, then none again.
+            monitor.generation += 1
+            self.worker.stall_next = 0.0
+            self.assertIsNone(self.worker.stall_check())
+            self.worker.stall_next = 0.0
+            self.assertIsNone(self.worker.stall_check())
         snapshots = [c for c in command.call_args_list if c.args[0][-1] == '--stall-snapshot']
-        self.assertEqual(len(snapshots), 1, 'a foreign stale session triggers one snapshot per connection')
-        self.assertEqual(self.worker.stall_foreign, {'ses-other'})
+        self.assertEqual(len(snapshots), 2, 'exactly two snapshots: one per connection')
 
     def test_stall_check_is_throttled_to_the_quota_poll_interval(self):
         self.seed_pending()

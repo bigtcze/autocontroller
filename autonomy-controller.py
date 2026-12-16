@@ -65,6 +65,10 @@ DRAIN_READY = "drain.ready"
 CONTROLLER_READY = "ready.json"
 
 
+class StallBusy(Exception):
+    """Owned foreground work (issue #162): an expected, quiet reason not to recover a stall. Not a failure."""
+
+
 class ControllerError(Exception):
     pass
 
@@ -1307,8 +1311,8 @@ def _stop_process_group(proc: subprocess.Popen):
             os.killpg(proc.pid, signal.SIGKILL)
     with contextlib.suppress(subprocess.TimeoutExpired):
         proc.wait(timeout=5)
-    # stdout is not closed here: the reader thread ends on EOF once the process is gone, and closing it under the
-    # monitor's lock could block on a pipe the reader is still draining.
+    # Not closing stdout here: a reader thread may still be draining it, and EOF ends that reader once the process is
+    # gone. The monitor closes it after the reader has finished (see ModelStallMonitor._read).
 
 
 class ModelStallMonitor:
@@ -1344,16 +1348,23 @@ class ModelStallMonitor:
             if self.proc is not None and self.proc.poll() is None and not self.broken and not silent:
                 return  # a live, non-silent stream is kept; a silent one may be wedged and is restarted (S-b)
             old, self.proc = self.proc, None
-            self.proc = subprocess.Popen(self.argv, cwd=self.cwd, env=self.env, stdout=subprocess.PIPE,
-                                         stderr=subprocess.DEVNULL, text=True, start_new_session=True)
+            self._break()  # before the spawn: if Popen raises, the observation is broken, never "connected"
+        try:
+            proc = subprocess.Popen(self.argv, cwd=self.cwd, env=self.env, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL, text=True, start_new_session=True)
+        finally:
+            if old is not None:
+                _stop_process_group(old)  # outside the lock, and also when the spawn above raised (no orphan)
+        with self.lock:
+            if self.closed:
+                _stop_process_group(proc)
+                return
+            self.proc = proc
             self.broken = False
             self.connected = False
             self.sessions = {}
             self.generation += 1
             self.last_line = self.clock()
-            proc = self.proc
-        if old is not None:
-            _stop_process_group(old)  # outside the lock: a stop may wait up to 5 s
         threading.Thread(target=self._read, args=(proc,), daemon=True).start()
 
     def _read(self, proc: subprocess.Popen):
@@ -1363,6 +1374,8 @@ class ModelStallMonitor:
         except Exception:  # any reader failure ends the observation; it must never leave a stale "connected" state
             pass
         finally:
+            if proc.stdout is not None:
+                proc.stdout.close()  # the reader owns the pipe: it ends at EOF (or here) and never under the lock
             with self.lock:
                 if self.proc is proc:
                     self._break()
@@ -1485,12 +1498,15 @@ class ModelStallMonitor:
                 verdict = (sid, request["id"], now - newest, transport, seconds)
         return verdict
 
-    def prune(self, owned_ids: set[str]):
-        """Drop ended sessions that no owned set needs any more: the dict stays bounded by the live tree."""
+    def prune(self, owned_ids: set[str], since: float):
+        """Drop ended, non-owned sessions last seen before `since` (the snapshot's start): the dict stays bounded.
+
+        A session that made progress after `since` is kept: the snapshot may not have listed it yet.
+        """
         with self.lock:
             ended = [sid for sid, state in self.sessions.items()
-                     if sid not in owned_ids and state["request"] is None and not state["tools"]
-                     and not state["shells"] and not state["compactions"]]
+                     if sid not in owned_ids and state["progress"] < since and state["request"] is None
+                     and not state["tools"] and not state["shells"] and not state["compactions"]]
             for sid in ended:
                 del self.sessions[sid]
 
@@ -1506,20 +1522,10 @@ class ModelStallMonitor:
             now = self.clock()
             if now - self.last_line > STALL_SILENCE_SECONDS:
                 return set()
+            # Foreground tools, shells and compactions are legitimate work: a session running one is not a candidate.
             return {sid for sid, state in self.sessions.items()
-                    if state["request"] is not None and now - state["progress"] >= STALL_HTTP_SECONDS}
-
-    def open_requests(self, owned_ids: set[str]) -> bool:
-        """Cheap gate before any wrapper or provider call: an owned open request whose own progress is already stale.
-
-        A request still making progress, a foreign session or an idle stream never justifies the snapshot subprocess.
-        """
-        with self.lock:
-            if self.closed or not self.connected or self.broken:
-                return False
-            now = self.clock()
-            return any(state["request"] is not None and now - state["progress"] >= STALL_HTTP_SECONDS
-                       for sid, state in self.sessions.items() if sid in owned_ids)
+                    if state["request"] is not None and now - state["progress"] >= STALL_HTTP_SECONDS
+                    and not state["tools"] and not state["shells"] and not state["compactions"]}
 
     def close(self):
         """Stop the stream process group. Later lines from the old stream are ignored."""
@@ -1641,7 +1647,7 @@ class ProjectWorker:
             raise ControllerError("Invalid stall snapshot from the wrapper")
         if any(busy.values()):
             # A foreground tool, shell or compaction is running in an owned session: legitimate work, never recovered.
-            raise ControllerError("owned session has foreground work in progress")
+            raise StallBusy("owned session has foreground work in progress")
         return snapshot
 
     def stall_check(self) -> str | None:
@@ -1671,10 +1677,11 @@ class ProjectWorker:
             stale = self.stall.stale_sessions()
             if not stale or stale <= self.stall_foreign:
                 return None
+            since = self.stall.clock()  # before the snapshot: sessions progressing after this may be unlisted yet
             snapshot = self.stall_snapshot()
             owned = set(snapshot["sessions"])
             self.stall_foreign |= stale - owned
-            self.stall.prune(owned)
+            self.stall.prune(owned, since)
             candidate = self.stall.candidate(owned, self.stall_provider)
             if candidate is None:
                 return None
@@ -1690,6 +1697,8 @@ class ProjectWorker:
             sid, request_id, idle, transport, seconds = again
             return (f"model request {request_id} in {sid} idle {int(idle)}s over {transport} threshold "
                     f"{int(seconds)}s; owned root stopped and retired")
+        except StallBusy:
+            return None  # expected while foreground work runs: quiet, no warning
         except Exception as exc:
             LOG.warning("%s: model stall check failed open to the deadline: %s", self.name, str(exc)[:200])
             return None

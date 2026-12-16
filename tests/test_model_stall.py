@@ -5,10 +5,12 @@ plus one real subprocess that prints frames and exits, to prove the disconnect a
 """
 import importlib.util
 import json
+import subprocess
 import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -203,7 +205,7 @@ class MonitorTests(unittest.TestCase):
         monitor.feed('data: {not json\n')  # a disconnect: the old observation is dropped
         monitor.feed(CONNECTED)  # reconnect: no history, so nothing is stalled until fresh silence is observed
         self.assertIsNone(monitor.candidate({SID}, self.threshold))
-        self.assertFalse(monitor.open_requests({SID}), 'no fresh open request after reconnect')
+        self.assertEqual(monitor.stale_sessions(), set(), 'no stale open request after reconnect')
 
     def test_a_foreign_session_is_ignored(self):
         monitor, clock = self.monitor()
@@ -221,6 +223,37 @@ class MonitorTests(unittest.TestCase):
 
 
 class ReaderTests(unittest.TestCase):
+    def test_a_failed_restart_still_stops_the_silent_process_it_replaces(self):
+        # Round-3 should-fix: the replaced process group must be stopped even when the replacement Popen raises. The
+        # first process is real and running; the second ensure() after a silent interval fails to start.
+        clock = Clock()
+        monitor = m.ModelStallMonitor([sys.executable, '-c', 'import time; time.sleep(60)'],
+                                      cwd=Path('.'), env={}, clock=clock)
+        self.addCleanup(monitor.close)
+        monitor.ensure()
+        first = monitor.proc
+        self.assertIsNone(first.poll(), 'the first stream is running')
+        clock.now += m.STALL_SILENCE_SECONDS + 1
+
+        def failing_popen(*args, **kwargs):
+            raise OSError('simulated spawn failure')
+
+        with unittest.mock.patch.object(m.subprocess, 'Popen', side_effect=failing_popen):
+            with self.assertRaises(OSError):
+                monitor.ensure()
+        try:
+            first.wait(timeout=2)
+            stopped = True
+        except subprocess.TimeoutExpired:
+            stopped = False
+        finally:
+            if first.poll() is None:  # never leak the simulated orphan, whatever the outcome
+                first.kill()
+                first.wait()
+        self.assertTrue(stopped, 'the replaced process was stopped despite the spawn failure (it was orphaned)')
+        self.assertTrue(monitor.broken, 'the observation is broken until a new stream starts')
+        self.assertFalse(monitor.connected)
+
     def test_a_live_but_silent_stream_is_restarted_with_a_new_baseline(self):
         # S-b: the process is alive but has sent nothing for longer than the silence limit, so it may be wedged. The
         # next ensure() replaces it (a new generation, a new baseline); a fresh, non-silent process is kept.
