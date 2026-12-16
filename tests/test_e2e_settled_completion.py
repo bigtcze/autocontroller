@@ -9,10 +9,13 @@ OpenCode V2 completion semantics are not verified here (not verified live).
 """
 import json
 import time
+from datetime import datetime, timedelta, timezone
 
 import controller_db as cdb
 
 import e2e_world as ew
+from e2e_world import git as e2e_git
+from unittest.mock import patch
 from test_e2e_active_sessions import ActiveSessionBase, WRAPPER_RC_BLOCKED, pr_action
 from test_e2e_controller import R, SHA_ISSUE
 
@@ -21,11 +24,53 @@ ORACLE_APPROVE = {'title': 'review', 'agent': 'oracle', 'outcome': 'succeeded', 
 
 
 class SettledBase(ActiveSessionBase):
+    def verify_settled_final_message(self, text: str) -> None:
+        """Issue #181: the wrapper's verified observation of the settled root, whose final message is `text`.
+
+        The controller reads an external wait only from this verified text (observe_pending), never from the run log.
+        The scripted wrapper answers --observe-pending from the `observe_pending` key of the controller.db marker row,
+        so the seam writes that row through the controller's own store, keeping the marker's other fields."""
+        marker = self.marker_row()
+        (self.world.e2e / 'observe.json').write_text(json.dumps({
+            'state': 'settled', 'evidence': [], 'text': text, 'head_before': marker.get('head_before'),
+            'attempt_id': marker.get('session_id')}), encoding='utf-8')
+
+    def marker_row(self) -> dict:
+        """The alpha marker row of controller.db (read-only)."""
+        import storage
+        store = storage.Store(self.world.state / storage.DB_NAME, readonly=True)
+        try:
+            return dict(store.load_marker('alpha') or {})
+        finally:
+            store.close()
+
+    def pushed_pr_branch(self, branch: str) -> tuple[str, str]:
+        """A real commit on a feature branch pushed to the project's remote, with the checkout on it (issue #181).
+
+        The wait binding needs the checkout HEAD to equal the live PR head, so the PR head must be a real SHA.
+        Returns (head SHA, branch name). Uses only the harness's git helper; the agent harness is unchanged.
+        """
+        checkout = self.world.checkout('alpha')
+        e2e_git(['switch', '-q', '-c', branch], cwd=checkout)
+        e2e_git(['commit', '-q', '--allow-empty', '-m', 'feature work'], cwd=checkout)
+        e2e_git(['push', '-q', '-u', 'origin', branch], cwd=checkout)
+        head = e2e_git(['rev-parse', 'HEAD'], cwd=checkout).strip()
+        return head, branch
+
     def resumes_into_any(self) -> list[dict]:
         return [r for r in self.log_rows() if r.get('kind') == 'resume']
 
     def resumes_into(self, sid: str) -> list[dict]:
         return [r for r in self.log_rows() if r.get('kind') == 'resume' and r['session_id'] == sid]
+
+    def code_resumes(self) -> list[dict]:
+        """Resumes into a code-phase root only (selection resumes are not a paid code turn)."""
+        code_ids = {s['session_id'] for s in self.sessions('code')}
+        return [r for r in self.log_rows() if r.get('kind') == 'resume' and r['session_id'] in code_ids]
+
+    def paid_code_turns(self) -> int:
+        """Code-phase paid turns: new code sessions plus same-root reconciliation resumes into them."""
+        return len(self.sessions('code')) + len(self.code_resumes())
 
     def release_direct(self) -> tuple[int, str]:
         return self.direct('--release-settled')
@@ -173,6 +218,8 @@ class ReconciliationFallbackTests(SettledBase):
         self.assertEqual(self.checkpoint().get('agent_completed_phase'), 'code')
         self.drive('alpha', 1)  # incomplete evidence clears marker, normal retry is scheduled
         self.assertNotIn('agent_completed_phase', self.checkpoint())
+        self.assertEqual(self.code_resumes(), [], 'the paced retry does not reconcile in the same pass')
+        self.expire_retries('alpha')  # the paced backoff is due
         self.drive('alpha', 1)  # same-root reconciliation, not evidence-only retry forever
         code = self.sessions('code')
         self.assertEqual(len(code), 1)
@@ -181,8 +228,11 @@ class ReconciliationFallbackTests(SettledBase):
     def test_code_run_without_pr_keeps_the_marker_and_resumes_the_same_root_once(self):
         issue = self.add_backlog('Feature R5')
         self.selection_then_code(issue, self.finish_pr_code(issue, pr=False), resume_plans=[{}])
-        # selection; coding (settled, evidence incomplete, marker kept); next pass reconciles the same root.
-        self.drive('alpha', 3)
+        # selection; coding (settled, evidence incomplete, marker kept, paced by backoff).
+        self.drive('alpha', 2)
+        self.assertEqual(self.code_resumes(), [], 'paced: no reconciliation before the backoff is due')
+        self.expire_retries('alpha')
+        self.drive('alpha', 1)  # the next pass reconciles the same root once
         code = self.sessions('code')
         self.assertEqual(len(code), 1, 'no new code session')
         self.assertEqual(len(self.resumes_into(code[0]['session_id'])), 1, 'one reconciliation into the same root')
@@ -191,7 +241,9 @@ class ReconciliationFallbackTests(SettledBase):
         issue = self.add_backlog('Feature R6')
         step = self.finish_pr_code(issue, draft=True, descendants=[])
         self.selection_then_code(issue, step, resume_plans=[{}])
-        self.drive('alpha', 3)  # selection; coding (settled, evidence incomplete); same-root reconciliation
+        self.drive('alpha', 2)  # selection; coding (settled, evidence incomplete, paced)
+        self.expire_retries('alpha')
+        self.drive('alpha', 1)  # same-root reconciliation once the backoff is due
         code = self.sessions('code')
         self.assertEqual(len(code), 1, 'no new code session')
         self.assertEqual(len(self.resumes_into(code[0]['session_id'])), 1, 'one reconciliation into the same root')
@@ -297,7 +349,9 @@ class UnpushedWorkTests(SettledBase):
         self.assertEqual(self.marker_doc()['status'], 'settled')
         code = self.sessions('code')
         self.assertEqual(len(code), 1, 'no second code session')
-        self.drive('alpha', 1)  # next pass: exactly one reconciliation into the same root
+        self.assertEqual(self.code_resumes(), [], 'paced: no reconciliation before the backoff is due')
+        self.expire_retries('alpha')
+        self.drive('alpha', 1)  # the backoff is due: exactly one reconciliation into the same root
         self.assertEqual(len(self.resumes_into(code[0]['session_id'])), 1)
         self.assertEqual(len(self.sessions('code')), 1)
 
@@ -413,7 +467,10 @@ class DirtyCheckoutTests(SettledBase):
         step = self.finish_pr_code(issue)
         step['dirty_file'] = 'stray.txt'
         self.selection_then_code(issue, step, resume_plans=[{}])
-        self.drive('alpha', 3)  # selection; coding (settled, dirty checkout); same-root reconciliation
+        self.drive('alpha', 2)  # selection; coding (settled, dirty checkout): paced, no same-pass reconciliation
+        self.assertEqual(self.code_resumes(), [], 'paced: no reconciliation before the backoff is due')
+        self.expire_retries('alpha')
+        self.drive('alpha', 1)  # backoff due: same-root reconciliation once
         code = self.sessions('code')
         self.assertEqual(len(code), 1)
         self.assertEqual(len(self.resumes_into(code[0]['session_id'])), 1)
@@ -583,14 +640,14 @@ class AgentObstacleRetryE2ETests(SettledBase):
         self.assertNotIn('parked', entry)
         self.assertNotIn('blocked', entry)
         self.drive('alpha', 1)
-        self.assertEqual(len(self.sessions('code')), 1, 'the backoff prevents an immediate rerun')
+        self.assertEqual(self.paid_code_turns(), 1, 'the backoff prevents an immediate rerun')
         worker = self.world.worker('alpha')
         for key, entry in cdb.read_retries(worker).items():
             cdb.seed_retry(worker, key, {**entry, 'until': 0})
         self.world.script('alpha', [{'root_final': {'outcome': 'succeeded', 'finish': 'stop'},
                                      'output': 'continued the same task'}])
         self.drive('alpha', 1)
-        self.assertEqual(len(self.sessions('code')), 2, 'the same task runs the agent again once due')
+        self.assertEqual(self.paid_code_turns(), 2, 'the same task runs the agent again once due')
         self.assertIsNotNone(self.checkpoint(), 'still the same unfinished task')
 
     def test_no_pr_with_an_obstacle_is_a_normal_backoff_and_the_same_issue_runs_again(self):
@@ -617,9 +674,280 @@ class AgentObstacleRetryE2ETests(SettledBase):
                                     {'root_final': {'outcome': 'succeeded', 'finish': 'stop'},
                                      'output': 'continued the same task'}])
         self.drive('alpha', 2)
-        self.assertGreaterEqual(len(self.sessions('code')), 2, 'the same Issue runs the agent again')
+        self.assertGreaterEqual(self.paid_code_turns(), 2, 'the same Issue runs the agent again')
         self.assertEqual(self.gh.issue(R, issue)['state'], 'open', 'still not closed by the obstacle')
         self.assertNotEqual(self.gh.project_status('example-owner/1', issue), 'Done')
+
+
+class ExternalWaitTests(SettledBase):
+    """Issue #181 slice 1: a settled draft PR with a valid external wait line defers the task, not a paid loop.
+
+    Fails on main: the draft PR was retried on the generic backoff, so the paid same-root reconciliation repeated
+    and no `external-wait` outcome or explicit eligible time existed.
+    """
+
+    def wait_output(self, pr: int, head: str, until: str, reason: str) -> str:
+        return ('coding blocked on an external prerequisite\n'
+                f'AUTOCONTROLLER_EXTERNAL_WAIT: pr={pr} head={head} until={until} reason={reason}')
+
+    def test_draft_pr_with_known_future_wait_defers_without_paid_loop_and_runs_backlog(self):
+        issue = self.add_backlog('Feature wait main')
+        other = self.add_backlog('Feature independent during wait')
+        until_dt = datetime.now(timezone.utc).replace(second=0, microsecond=0) + timedelta(days=2)
+        until = until_dt.strftime('%Y-%m-%dT%H:%MZ')
+        self.world.script('alpha', [{'output': 'AUTOCONTROLLER_SELECT_ISSUE #%d' % issue}])
+        self.drive('alpha', 1)  # selection admits the task; the checkout is the task's own now
+        # The PR-branch commit is made while the task owns the checkout, pushed, then opened as a draft at that real
+        # head so the binding can match the checkout HEAD to the live PR head.
+        head, branch = self.pushed_pr_branch('feature/wait-181')
+        pr_number = self.gh.add_pr(R, title='Feature wait main', body=f'Closes #{issue}', head_sha=head,
+                                   head_ref=branch, draft=True)
+        output = self.wait_output(pr_number, head, until, 'upstream release v9 not yet published')
+        self.world.script('alpha', [{'root_final': {'outcome': 'succeeded', 'finish': 'stop'}, 'descendants': [],
+                                     'output': output}])
+        self.world.script_resume('alpha', 'code', [{}])
+        self.drive('alpha', 1)  # the coding pass settles; its wait is not read from the run log
+        self.assertEqual(self.paid_code_turns(), 1, 'the first coding pass is the only paid code turn')
+        # The wrapper's verified settled final message carries the wait line; the next due pass reads only that.
+        self.verify_settled_final_message(output)
+        self.expire_retries('alpha')  # the paced settled backoff is due; the verified pass reads the wait
+        self.drive('alpha', 1)  # the settled marker is now verified: the deferral releases it AI-free
+        self.assertEqual(self.paid_code_turns(), 1, 'the verified wait defers without a second paid turn')
+        # The deferral itself releases the settled marker and finishes the task, before any later pass runs.
+        self.assertFalse(self.pending_marker().exists(), 'the settled marker is released by the deferral')
+        finished = self.world.worker('alpha').db.load_latest_finished_checkpoint('alpha', 'issue', issue)
+        self.assertEqual(finished.get('outcome'), 'external-wait')
+        self.assertTrue(self.world.worker('alpha').checkout_neutral(), 'the checkout is back on base')
+        entry = cdb.read_retries(self.world.worker('alpha')).get(f'issue:{issue}', {})
+        self.assertTrue(str(entry.get('reason', '')).startswith('external wait: '))
+        # The explicit eligible time is the wait's own time, beyond the 4 h retry_max_seconds cap.
+        self.assertAlmostEqual(entry['until'], until_dt.timestamp(), delta=60)
+        self.assertGreater(entry['until'], time.time() + 14400)
+        self.drive('alpha', 2)  # the wait is pending: no further paid session, even on later passes
+        self.assertEqual(self.paid_code_turns(), 1, 'no further paid session before eligibility')
+        owned = self.checkpoint() or {}
+        self.assertFalse(owned.get('kind') == 'issue' and owned.get('number') == issue,
+                         'the waiting task is no longer the owned task (selection may start for other work)')
+        # An independent backlog task runs while the wait is pending: the selection picks it, not the waiting one.
+        # Selection has its own ordinary backoff (not part of this slice); make only that due. The wait row is untouched.
+        worker = self.world.worker('alpha')
+        wait_until = cdb.read_retries(worker)[f'issue:{issue}']['until']
+        for key, entry in cdb.read_retries(worker).items():
+            if key.startswith('selection:'):
+                cdb.seed_retry(worker, key, {**entry, 'until': 0})
+        self.world.script('alpha', [{'output': 'AUTOCONTROLLER_SELECT_ISSUE #%d' % other},
+                                    {'root_final': {'outcome': 'succeeded', 'finish': 'stop'},
+                                     'output': 'independent work done', 'descendants': []}])
+        self.drive('alpha', 2)  # selection during the wait admits the backlog task; its code pass then runs
+        self.assertEqual(cdb.read_retries(worker)[f'issue:{issue}']['until'], wait_until,
+                         'the wait keeps its eligible time while the other task runs')
+        owned = self.checkpoint() or {}
+        self.assertEqual((owned.get('kind'), owned.get('number')), ('issue', other),
+                         'the independent backlog task is the owned task during the wait')
+        self.assertEqual(self.gh.project_status('example-owner/1', other), 'In Progress')
+        self.assertEqual(len(self.sessions('code')), 2, 'the independent backlog task started its own code session')
+        self.assertNotEqual(self.gh.project_status('example-owner/1', issue), 'Done',
+                            'the waiting issue is still not Done')
+        entry = cdb.read_retries(self.world.worker('alpha')).get(f'issue:{issue}', {})
+        self.assertTrue(str(entry.get('reason', '')).startswith('external wait: '), 'the wait is still recorded')
+
+
+class ExternalWaitSafetyTests(SettledBase):
+    """Issue #181: a wait is handed off only from a clean, pushed checkout on the PR branch; otherwise ownership stays."""
+
+    @staticmethod
+    def wait_until() -> str:
+        return (datetime.now(timezone.utc).replace(second=0, microsecond=0) + timedelta(days=2)).strftime('%Y-%m-%dT%H:%MZ')
+
+    @staticmethod
+    def wait_line(pr_number: int, head: str, until: str) -> str:
+        return ('coding blocked\nAUTOCONTROLLER_EXTERNAL_WAIT: pr=%d head=%s until=%s reason=upstream pending'
+                % (pr_number, head, until))
+
+    @staticmethod
+    def wait_step(output: str) -> dict:
+        return {'root_final': {'outcome': 'succeeded', 'finish': 'stop'}, 'descendants': [], 'output': output}
+
+    def drive_verified_wait(self, text: str) -> None:
+        """Issue #181: the coding pass settles and is paced (no wait is read from its run output). The wrapper's
+        verified settled final message then carries `text`, and the due pass reads only that and defers AI-free."""
+        self.drive('alpha', 1)
+        self.verify_settled_final_message(text)
+        self.expire_retries('alpha')
+        self.drive('alpha', 1)
+
+    def start_wait_on_pr_branch(self, title: str):
+        """Select the task, then make the PR branch and draft PR as the agent would. Returns (issue, pr, head, text)."""
+        issue = self.add_backlog(title)
+        self.world.script('alpha', [{'output': 'AUTOCONTROLLER_SELECT_ISSUE #%d' % issue}])
+        self.drive('alpha', 1)
+        head, branch = self.pushed_pr_branch('feature/' + title.lower().replace(' ', '-'))
+        pr_number = self.gh.add_pr(R, title=title, body=f'Closes #{issue}', head_sha=head,
+                                   head_ref=branch, draft=True)
+        text = self.wait_line(pr_number, head, self.wait_until())
+        self.world.script('alpha', [self.wait_step(text)])
+        self.world.script_resume('alpha', 'code', [{}])
+        return issue, pr_number, head, text
+
+    def test_unpushed_commit_keeps_ownership_and_is_not_reset(self):
+        issue, pr_number, head, text = self.start_wait_on_pr_branch('Feature unpushed wait')
+        checkout = self.world.checkout('alpha')
+        e2e_git(['commit', '-q', '--allow-empty', '-m', 'local, unpushed'], cwd=checkout)
+        local_head = e2e_git(['rev-parse', 'HEAD'], cwd=checkout).strip()
+        self.drive_verified_wait(text)  # the verified wait is not safe to hand off with unpushed work
+        self.assertIsNotNone(self.checkpoint(), 'ownership is kept')
+        self.assertEqual(e2e_git(['rev-parse', 'HEAD'], cwd=checkout).strip(), local_head,
+                         'the unpushed commit is not reset or discarded')
+        self.assertNotEqual(self.world.worker('alpha').retry_map().get(f'issue:{issue}', {}).get('outcome'),
+                            'external-wait')
+
+    def test_dirty_checkout_keeps_ownership_and_the_dirty_file(self):
+        issue, pr_number, head, text = self.start_wait_on_pr_branch('Feature dirty wait')
+        checkout = self.world.checkout('alpha')
+        stray = checkout / 'stray.txt'
+        stray.write_text('uncommitted work\n', encoding='utf-8')
+        self.drive_verified_wait(text)
+        self.assertIsNotNone(self.checkpoint(), 'ownership is kept')
+        self.assertTrue(stray.exists(), 'the uncommitted file is never discarded')
+        self.assertEqual(stray.read_text(encoding='utf-8'), 'uncommitted work\n')
+
+    def test_refused_marker_release_keeps_ownership_and_the_wait_row(self):
+        issue, pr_number, head, text = self.start_wait_on_pr_branch('Feature refused release')
+        with patch.object(ew.ctl.ProjectWorker, 'release_settled', return_value=False):
+            self.drive_verified_wait(text)
+        self.assertIsNotNone(self.checkpoint(), 'a refused release keeps ownership')
+        self.assertTrue(self.pending_marker().exists(), 'the marker is kept when the wrapper refuses')
+
+    def test_repairing_checkpoint_is_never_handed_off(self):
+        issue, pr_number, head, text = self.start_wait_on_pr_branch('Feature repairing wait')
+        worker = self.world.worker('alpha')
+        checkpoint = worker.load_checkpoint()
+        checkpoint['repairing'] = True
+        worker.save_checkpoint(checkpoint)
+        self.drive_verified_wait(text)
+        self.assertIsNotNone(self.checkpoint(), 'a repairing checkpoint keeps its obligation')
+        finished = self.world.worker('alpha').db.load_latest_finished_checkpoint('alpha', 'issue', issue) or {}
+        self.assertNotEqual(finished.get('outcome'), 'external-wait', 'a repairing task is never handed off')
+
+    def test_crash_after_persist_before_finish_converges_on_restart_without_duplicate_work(self):
+        """Crash window: the wait row is persisted, but the process dies before the marker release / finish.
+
+        The restart must converge: the same wait is completed once, no second paid coding turn runs, and the
+        completion is idempotent (a second restart changes nothing more).
+        """
+        issue, pr_number, head, text = self.start_wait_on_pr_branch('Feature crash window')
+        crashed = []
+
+        def crash_before_finish(worker, key):
+            crashed.append(key)
+            raise RuntimeError('simulated crash after the wait row was persisted')
+
+        self.drive('alpha', 1)  # the coding pass settles and is paced
+        self.verify_settled_final_message(text)
+        self.expire_retries('alpha')
+        with patch.object(ew.ctl.ProjectWorker, 'complete_external_wait', crash_before_finish):
+            with self.assertRaisesRegex(RuntimeError, 'simulated crash'):
+                self.drive('alpha', 1)
+        self.assertEqual(crashed, [f'issue:{issue}'], 'the crash happened in the completion window')
+        worker = self.world.worker('alpha')
+        entry = cdb.read_retries(worker)[f'issue:{issue}']
+        self.assertTrue(str(entry.get('reason', '')).startswith('external wait: '), 'the wait row survived the crash')
+        self.assertEqual(self.paid_code_turns(), 1, 'the crash did not start a second paid turn')
+
+        # Restart: the idempotent path converges with the finish and no further paid turn.
+        self.drive('alpha', 1)
+        self.assertEqual(self.paid_code_turns(), 1, 'the restart does not repeat the paid coding turn')
+        finished = self.world.worker('alpha').db.load_latest_finished_checkpoint('alpha', 'issue', issue) or {}
+        self.assertEqual(finished.get('outcome'), 'external-wait', 'the restart completes the handoff once')
+        self.assertFalse(self.pending_marker().exists(), 'the marker is released exactly once')
+        # A second restart is a no-op: exactly one finished external-wait row for this issue, no new paid turn.
+        self.drive('alpha', 1)
+        self.assertEqual(self.paid_code_turns(), 1)
+        conn = self.world.worker('alpha').db._conn()
+        finished_rows = conn.execute(
+            "SELECT COUNT(*) FROM tasks t JOIN projects p ON p.id = t.project_id "
+            "WHERE p.name = 'alpha' AND t.kind = 'issue' AND t.number = ? AND t.outcome = 'external-wait'",
+            (issue,)).fetchone()[0]
+        self.assertEqual(finished_rows, 1, 'the handoff is finished exactly once across restarts')
+
+    def test_wait_line_with_a_mismatched_head_takes_an_ordinary_bounded_retry(self):
+        issue = self.add_backlog('Feature mismatched wait')
+        self.world.script('alpha', [{'output': 'AUTOCONTROLLER_SELECT_ISSUE #%d' % issue}])
+        self.drive('alpha', 1)
+        head, branch = self.pushed_pr_branch('feature/mismatched-wait')
+        pr_number = self.gh.add_pr(R, title='mismatch', body=f'Closes #{issue}', head_sha=head,
+                                   head_ref=branch, draft=True)
+        stale = 'e' * 40  # a real-looking SHA that is not the live PR head
+        text = self.wait_line(pr_number, stale, self.wait_until())
+        self.world.script('alpha', [self.wait_step(text)])
+        self.world.script_resume('alpha', 'code', [{}])
+        self.drive_verified_wait(text)
+        entry = cdb.read_retries(self.world.worker('alpha')).get(f'issue:{issue}', {})
+        self.assertFalse(str(entry.get('reason', '')).startswith('external wait: '), 'a mismatched wait is not a wait')
+        self.assertIn('invalid external wait outcome', str(entry.get('reason', '')))
+        self.assertIsNotNone(self.checkpoint(), 'ownership is kept on an ordinary retry')
+
+    def test_resume_after_deferral_is_a_code_task_with_feedback_and_keeps_unknown_time_negative(self):
+        issue, pr_number, head, text = self.start_wait_on_pr_branch('Feature readmit keep')
+        worker = self.world.worker('alpha')
+        checkpoint = worker.load_checkpoint()
+        checkpoint.update(review_negative_tree='c' * 40, review_negative_session='ses_negative')
+        worker.save_checkpoint(checkpoint)
+        self.drive_verified_wait(text)
+        finished = worker.db.load_latest_finished_checkpoint('alpha', 'issue', issue)
+        self.assertEqual(finished.get('outcome'), 'external-wait')
+        resumed = worker.new_task_checkpoint('issue', issue, finished['url'])
+        self.assertEqual(resumed['phase'], 'code', 'a normal code task is re-admitted')
+        self.assertIn('deferred for an external wait', resumed.get('review_feedback', ''))
+        self.assertEqual(resumed.get('review_negative_tree'), 'c' * 40,
+                         'B4 is carried while the wait is still in force (fail closed)')
+
+    def test_elapsed_known_time_on_the_same_reviewed_tree_drops_the_negative_binding(self):
+        issue, pr_number, head, text = self.start_wait_on_pr_branch('Feature readmit drop')
+        worker = self.world.worker('alpha')
+        checkpoint = worker.load_checkpoint()
+        checkpoint.update(review_negative_tree='c' * 40, review_negative_session='ses_negative')
+        worker.save_checkpoint(checkpoint)
+        self.drive_verified_wait(text)
+        finished = worker.db.load_latest_finished_checkpoint('alpha', 'issue', issue)
+        # The same wait, but its known time is now in the past: the binding covers this head and tree.
+        elapsed = ew.ctl.external_wait_reason_text(pr_number, head, time.time() - 60, 'upstream pending')
+        cdb.seed_retry(worker, f'issue:{issue}', {**cdb.read_retries(worker)[f'issue:{issue}'], 'reason': elapsed})
+        with patch.object(ew.ctl.ProjectWorker, 'head_tree', return_value='c' * 40):
+            resumed = worker.new_task_checkpoint('issue', issue, finished['url'])
+        self.assertEqual(resumed['phase'], 'code')
+        self.assertNotIn('review_negative_tree', resumed, 'the elapsed, same-tree binding drops B4')
+
+    def test_candidate_head_changed_during_wait_ends_the_wait_early_without_ai(self):
+        issue, pr_number, head, text = self.start_wait_on_pr_branch('Feature head moved')
+        self.drive_verified_wait(text)  # the verified pass defers the wait
+        self.assertEqual(self.paid_code_turns(), 1)
+        self.gh.set_pr_head(R, pr_number, 'd' * 40)
+        worker = self.world.worker('alpha')
+        worker.reevaluate_external_waits()
+        entry = cdb.read_retries(worker)[f'issue:{issue}']
+        self.assertLessEqual(entry['until'], time.time() + 1, 'a changed head ends the wait early')
+        self.assertEqual(self.paid_code_turns(), 1, 'ending the wait spends no AI turn by itself')
+
+    def test_candidate_closed_during_wait_ends_the_wait_early_without_ai(self):
+        issue = self.add_backlog('Feature closed during wait')
+        self.world.script('alpha', [{'output': 'AUTOCONTROLLER_SELECT_ISSUE #%d' % issue}])
+        self.drive('alpha', 1)
+        head, branch = self.pushed_pr_branch('feature/closed-wait')
+        pr_number = self.gh.add_pr(R, title='closed', body=f'Closes #{issue}', head_sha=head,
+                                   head_ref=branch, draft=True)
+        text = self.wait_line(pr_number, head, self.wait_until())
+        self.world.script('alpha', [self.wait_step(text)])
+        self.world.script_resume('alpha', 'code', [{}])
+        self.drive_verified_wait(text)
+        self.assertEqual(self.paid_code_turns(), 1)
+        self.gh.set_pr_closed(R, pr_number)
+        worker = self.world.worker('alpha')
+        worker.reevaluate_external_waits()
+        entry = cdb.read_retries(worker)[f'issue:{issue}']
+        self.assertLessEqual(entry['until'], time.time() + 1, 'a closed candidate ends the wait early')
+        self.drive('alpha', 1)
+        self.assertEqual(self.paid_code_turns(), 1, 'the early end does not spend an AI turn by itself')
 
 
 if __name__ == '__main__':

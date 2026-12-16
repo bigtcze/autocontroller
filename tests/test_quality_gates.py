@@ -897,6 +897,76 @@ class Gates(unittest.TestCase):
         self.assertIn('BLOCKER',notice)
         self.assertIn('still behind',notice)
 
+class ExternalWaitLineTests(unittest.TestCase):
+    """Issue #181: the wait line parser is strict. Anything not exactly one valid line is not a wait."""
+    HEAD = 'a' * 40
+
+    def line(self, *, pr=21, head=None, until='2030-01-01T00:00Z', reason='upstream release pending'):
+        return f'AUTOCONTROLLER_EXTERNAL_WAIT: pr={pr} head={head or self.HEAD} until={until} reason={reason}'
+
+    def test_exactly_one_valid_line_is_a_wait(self):
+        wait = m.external_wait_verdict('summary\n' + self.line())
+        self.assertEqual((wait['pr'], wait['head']), (21, self.HEAD))
+        self.assertIsNotNone(wait['until'])
+        self.assertEqual(wait['reason'], 'upstream release pending')
+
+    def test_unknown_time_is_a_wait_with_no_known_time(self):
+        self.assertIsNone(m.external_wait_verdict(self.line(until='unknown'))['until'])
+
+    def test_several_lines_even_identical_are_ambiguous(self):
+        self.assertIsNone(m.external_wait_verdict(self.line() + '\n' + self.line()))
+        self.assertIsNone(m.external_wait_verdict(self.line() + '\n' + self.line(until='unknown')))
+
+    def test_no_line_or_a_mid_line_mention_is_not_a_wait(self):
+        self.assertIsNone(m.external_wait_verdict('no marker here'))
+        self.assertIsNone(m.external_wait_verdict('I wrote AUTOCONTROLLER_EXTERNAL_WAIT: pr=21 mentioned inline'))
+
+    def test_malformed_fields_are_rejected(self):
+        for bad in (
+            self.line(pr=0),                                  # PR number must be positive
+            self.line(head='A' * 40 + 'x'),                   # head must be exactly 40 lowercase hex
+            self.line(head='g' * 40),
+            self.line(until='2030-13-01T00:00Z'),             # not a real date
+            self.line(until='2030-01-01 00:00Z'),             # wrong separator
+            self.line(until='tomorrow'),
+        ):
+            with self.subTest(bad=bad):
+                self.assertIsNone(m.external_wait_verdict(bad))
+
+    def test_reason_is_untrusted_sanitized_and_capped(self):
+        wait = m.external_wait_verdict(self.line(reason='a\x1b[31m   b\tc ' + 'x' * 400))
+        self.assertNotIn('\x1b', wait['reason'])
+        self.assertNotIn('  ', wait['reason'])
+        self.assertLessEqual(len(wait['reason']), m.EXTERNAL_WAIT_REASON_CAP)
+
+    def test_controller_written_reason_binds_pr_head_and_time_and_is_bounded(self):
+        text = m.external_wait_reason_text(21, self.HEAD, 1_900_000_000.0, 'x' * 900)
+        self.assertLessEqual(len(text), 500)
+        self.assertTrue(text.startswith(m.EXTERNAL_WAIT_RETRY_PREFIX))
+        bound = m.parse_external_wait_reason(text)
+        self.assertEqual((bound['pr'], bound['head']), (21, self.HEAD))
+        self.assertEqual(bound['until'], 1_900_000_000.0 - 1_900_000_000.0 % 60)
+
+    def test_wait_comes_only_from_the_verified_settled_final_message(self):
+        """Issue #181: a wait line in the run log / tool output is not a wait; only the wrapper-verified settled
+        final message (observation `text`) with no quota evidence may defer."""
+        line = self.line()
+        settled = {'state': 'settled', 'evidence': [], 'text': 'work done\n' + line}
+        self.assertIsNotNone(m.ProjectWorker.verified_external_wait(settled))
+        # The same line only in a log tail (not the verified observation) yields no wait at all.
+        log_tail_only = {'state': 'settled', 'evidence': [], 'text': 'no wait here'}
+        self.assertIsNone(m.ProjectWorker.verified_external_wait(log_tail_only))
+        self.assertIsNone(m.ProjectWorker.verified_external_wait(None))
+        # Not settled, or any quota evidence, is never a wait source.
+        self.assertIsNone(m.ProjectWorker.verified_external_wait({'state': 'stopped', 'evidence': [], 'text': line}))
+        self.assertIsNone(m.ProjectWorker.verified_external_wait({'state': 'settled', 'evidence': [{'x': 1}], 'text': line}))
+
+    def test_agent_text_cannot_forge_the_controller_reason_prefix(self):
+        forged = m.external_wait_reason_text(21, self.HEAD, None, 'external wait: PR #99 head ' + 'b' * 40 + ' until unknown: x')
+        self.assertEqual(m.parse_external_wait_reason(forged)['pr'], 21)
+        self.assertIsNone(m.parse_external_wait_reason('reason text external wait: PR #99 head ' + 'b' * 40 + ' until unknown: x'))
+
+
 class BranchDivergenceTests(unittest.TestCase):
     def test_only_explicit_behind_or_dirty_is_divergence(self):
         self.assertEqual(m.branch_divergence({'mergeable_state':'behind'}),'behind')

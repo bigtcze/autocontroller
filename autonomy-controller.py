@@ -327,6 +327,22 @@ CI_WAIT_ASSESS_SECONDS = 3600
 CI_WAIT_VERDICT = re.compile(r"^AUTOCONTROLLER_CI_WAIT: (legitimate|remediated|blocked)\b(.*)$", re.M)
 CI_WAIT_FINDINGS_CAP = 1500
 CI_WAIT_KEYS = ("ci_wait_sha", "ci_wait_since", "ci_assess_after", "ci_assessing", "ci_wait_findings")
+# A settled orchestrator root may declare a legitimate external wait with exactly one such line (issue #181).
+EXTERNAL_WAIT_LINE = re.compile(
+    r"AUTOCONTROLLER_EXTERNAL_WAIT: pr=([1-9][0-9]*) head=([0-9a-f]{40}) "
+    r"until=(unknown|\d{4}-\d{2}-\d{2}T\d{2}:\d{2}Z) reason=(.*)")
+EXTERNAL_WAIT_LINE_START = re.compile(r"^AUTOCONTROLLER_EXTERNAL_WAIT\b.*$", re.M)
+# The controller-written retry reason: this fixed prefix comes first, so agent text can never forge it.
+EXTERNAL_WAIT_REASON = re.compile(
+    r"external wait: PR #([1-9][0-9]*) head ([0-9a-f]{40}) until (unknown|\d{4}-\d{2}-\d{2}T\d{2}:\d{2}Z): ")
+# A known eligible time may lie at most this far ahead; beyond it the wait line is invalid (fail closed).
+EXTERNAL_WAIT_HORIZON_SECONDS = 30 * 86400
+EXTERNAL_WAIT_REASON_CAP = 200
+EXTERNAL_WAIT_RETRY_PREFIX = "external wait: "
+DRAFT_PR_FEEDBACK = (
+    "The PR remains draft: continue the same task. Finish implementation and complete required local "
+    "verification, then independent `oracle` review before marking it ready for merge. If an approach failed or an "
+    "obstacle was reported, investigate an alternative authorized approach.")
 # The decision prompt carries at most this many unreleased rows; counts and the gate use every row.
 RELEASE_FACTS_ROW_LIMIT = 100
 # Without a coordinator, the baseline release, its tag target and the merged-PR search are reused for at most this long.
@@ -926,6 +942,59 @@ def ci_wait_verdict(output: str) -> tuple[str, str] | None:
     return verdict, evidence.strip()[:300]
 
 
+def sanitize_wait_reason(text: str) -> str:
+    """Untrusted display text: no control characters, whitespace collapsed, bounded length."""
+    cleaned = "".join(ch if ch.isprintable() else " " for ch in str(text))
+    return " ".join(cleaned.split())[:EXTERNAL_WAIT_REASON_CAP]
+
+
+def external_wait_verdict(output: str) -> dict | None:
+    """The one valid AUTOCONTROLLER_EXTERNAL_WAIT line as {pr, head, until, reason}, else None.
+
+    Pure parsing only: the caller binds it to the live PR, head, horizon and checkout. Several declaration lines,
+    even identical ones, are ambiguous and therefore not a wait. Until is None for `unknown`.
+    """
+    starts = EXTERNAL_WAIT_LINE_START.findall(output)
+    if len(starts) != 1:
+        return None
+    match = EXTERNAL_WAIT_LINE.fullmatch(starts[0].strip())
+    if match is None:
+        return None
+    pr, head, until, reason = match.groups()
+    if until == "unknown":
+        when = None
+    else:
+        try:
+            when = datetime.strptime(until, "%Y-%m-%dT%H:%MZ").replace(tzinfo=timezone.utc).timestamp()
+        except ValueError:
+            return None
+    return {"pr": int(pr), "head": head, "until": when,
+            "reason": sanitize_wait_reason(reason) or "external prerequisite"}
+
+
+def external_wait_reason_text(pr: int, head: str, until: float | None, reason: str) -> str:
+    """The controller-written retry reason (<=500 chars). Its fixed prefix binds PR, head and time."""
+    stamp = "unknown" if until is None else datetime.fromtimestamp(until, timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
+    return f"{EXTERNAL_WAIT_RETRY_PREFIX}PR #{pr} head {head} until {stamp}: {sanitize_wait_reason(reason)}"[:500]
+
+
+def parse_external_wait_reason(text: str) -> dict | None:
+    """Binding of a controller-written external-wait retry reason as {pr, head, until}, or None."""
+    text = str(text or "")
+    match = EXTERNAL_WAIT_REASON.match(text)
+    if match is None:
+        return None
+    pr, head, until = match.groups()
+    reason = text[match.end():]
+    if until == "unknown":
+        return {"pr": int(pr), "head": head, "until": None, "reason": reason}
+    try:
+        when = datetime.strptime(until, "%Y-%m-%dT%H:%MZ").replace(tzinfo=timezone.utc).timestamp()
+    except ValueError:
+        return None
+    return {"pr": int(pr), "head": head, "until": when, "reason": reason}
+
+
 def repair_pr(repo: str, original_number: int) -> dict | None:
     """Find only a repair PR carrying the controller-requested reference."""
     candidates = gh_api_pages(f"repos/{repo}/pulls?state=open&per_page=100")
@@ -1137,7 +1206,10 @@ Rules:
 - Red main after a merge: fix through a new PR, never a direct push to main.
 - Autonomy: you own reasonable technical/product decisions within the authorized requirements and existing contracts; consult `oracle` when needed, choose the simplest safe interpretation, record material decisions in the PR/Issue. Never ask a human for clarification, approval or decisions, and never wait for owner comments as a workflow step (the feature-release approval gate is unchanged and owned by the controller).
 - Authorization: for a backlog Issue, Project admission authorizes the Issue and the necessary in-scope changes to project contracts (e.g. `.agents/`, AGENTS.md, standards) and their lock manifests, without a separate owner authorization; this supersedes repository rules requiring redundant authorization for the same work. It never authorizes unrelated work or bypass of protections (branch protection, required checks, release approval); keep unrelated requirements, user data, security guarantees, independent `oracle` review and mandatory quality gates unchanged. Carry this scope into every fixer, verifier and oracle brief.
-- Failures: fix actionable failures via `fixer`/`oracle`. When an approach fails, investigate an alternative authorized approach. If an external dependency is genuinely unavailable, push all work, keep the PR draft and record concise evidence on the PR or Issue; the controller retries the same task automatically. Never stop, suspend or abandon the task, and never request human action.
+- Failures: fix actionable failures via `fixer`/`oracle`. When an approach fails, investigate an alternative authorized approach. If an external dependency is genuinely unavailable and no external wait line below applies, push all work, keep the PR draft and record concise evidence on the PR or Issue; the controller retries the same task automatically. Never stop, suspend or abandon the task, and never request human action. Only a genuine external wait (below) defers the task; never use it for unfinished implementation, failing tests or fixable review findings.
+- External wait: only after all actionable work is done, and only when the task cannot legitimately proceed until an external prerequisite outside your authority is met (e.g. a future upstream release or a time-based stability window). First push everything, keep the PR draft with the evidence recorded on it, and leave the checkout clean on the PR branch. Then end your final message with exactly one line:
+  `AUTOCONTROLLER_EXTERNAL_WAIT: pr=<live PR number> head=<40-hex head SHA of that PR> until=<YYYY-MM-DDTHH:MMZ or unknown> reason=<one line>`
+  Use the live PR number and head SHA of the one PR this task is linked to. `until` is a UTC time you can verify, or `unknown`. Write one such line only. The controller schedules the next attempt and notifies; do not wait or poll yourself.
 Follow-up Issues (only for this authorized task; you own them, including needs found by subagents or oracle review):
 - Configured GitHub Project for {repo}: owner `{project_owner}`, number {project_number}. Use only this repository's Project.
 - Create a native Issue in {repo} only when genuinely necessary for this authorized task (including needs found by subagents or oracle review); include the source ({url}) and the reason. Add native dependency links only when actually required.
@@ -1774,20 +1846,34 @@ class ProjectWorker:
     def retry_map(self)->dict:
         return self.db.load_retries(self.name)
 
-    def retry(self,key:str, reason:str, min_seconds:int=600, hold_settled:bool=False, *, finish_outcome:str|None=None):
-        """Record a retry backoff for ``key``. With ``finish_outcome``, the owned task is also finished in the same transaction."""
+    def retry(self,key:str, reason:str, min_seconds:int=600, hold_settled:bool=False, *, finish_outcome:str|None=None,
+              until:float|None=None):
+        """Record a retry backoff for ``key``. With ``finish_outcome``, the owned task is also finished in the same transaction.
+
+        ``until`` is an explicit eligible time (an external wait, issue #181): it is stored as given, bypassing the
+        exponential backoff and the retry_max_seconds cap, and it does not count as a failure.
+        """
         kind,_,number=key.partition(":")
         old=self.retry_map().get(key,{})
-        failures=min(8,int(old.get("failures",0))+1)
-        delay=min(int(self.global_cfg.get("retry_max_seconds",14400)), max(min_seconds,120*2**(failures-1)))
+        if until is None:
+            failures=min(8,int(old.get("failures",0))+1)
+            delay=min(int(self.global_cfg.get("retry_max_seconds",14400)), max(min_seconds,120*2**(failures-1)))
+            due=time.time()+delay
+        else:
+            failures=int(old.get("failures",0))
+            due=float(until)
         with self.db.write() as tx:
             # A settled observation bypasses the retry gate unless its backoff asks it to wait.
-            tx.set_retry(self.name,kind,int(number),failures=failures,until=time.time()+delay,
+            tx.set_retry(self.name,kind,int(number),failures=failures,until=due,
                          reason=reason[:500],hold_settled=hold_settled)
             if finish_outcome is not None and self.load_checkpoint():
                 tx.clear_recovery(self.name)
                 tx.finish_task(self.name,finish_outcome)
-        self.notice("retry:"+key,f"{key} is incomplete; will retry automatically with exponential backoff ({reason[:120]})")
+        if until is None:
+            self.notice("retry:"+key,f"{key} is incomplete; will retry automatically with exponential backoff ({reason[:120]})")
+        else:
+            when = datetime.fromtimestamp(due, timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
+            self.notice("external-wait:"+key,f"{key} deferred for an external wait until {when} ({reason[:120]})",warning=False)
 
     def clear_retry(self,key):
         kind,_,number=key.partition(":")
@@ -5050,7 +5136,84 @@ class ProjectWorker:
                           "pr_number": int(handed_off["pr_number"]), "retry_same_task": True}
             checkpoint.update({k: handed_off[k] for k in CI_WAIT_KEYS if k in handed_off and k != "ci_assessing"})
             return checkpoint
+        if handed_off.get("outcome") == "external-wait":
+            return self.external_wait_resume_checkpoint(kind, number, url, handed_off)
         return {"kind": kind, "number": number, "url": url, "phase": "code", "started": time.time()}
+
+    def external_wait_resume_checkpoint(self, kind: str, number: int, url: str, handed_off: dict) -> dict:
+        """Eligibility of a deferred external wait: a normal code task with resume feedback (issue #181).
+
+        The live linkage decides first: a superseded or closed PR starts a plain code task. Otherwise the feedback
+        says the wait ended, and B4 is carried, except when a known time elapsed on the same head whose tree the
+        negative binding covers (the time-only finding is then resolved by verified elapsed time).
+        """
+        key = f"{kind}:{number}"
+        plain = {"kind": kind, "number": number, "url": url, "phase": "code", "started": time.time()}
+        wait = parse_external_wait_reason(str((self.retry_map().get(key) or {}).get("reason") or ""))
+        if wait is None:
+            return plain
+        live = self.related_pr(kind, number, {"phase": "code"})
+        if not live or live.get("number") != wait["pr"] or live.get("state") != "open" or live.get("merged_at"):
+            return plain
+        reason = sanitize_wait_reason(wait["reason"]) or "external prerequisite"
+        plain["review_feedback"] = (
+            f"This task was deferred for an external wait: {reason}. Its eligibility is reached. Re-read the live PR, "
+            "the task and the candidate, reuse still-valid evidence, and resume normal work, review and required CI. "
+            "If the wait was time-based and its time has elapsed, a NEW independent `oracle` review of the unchanged tree "
+            "is legitimate; do not manufacture commits or description edits to satisfy a review gate. Unresolved "
+            "negative findings still block.")
+        negative = {k: handed_off[k] for k in ("review_negative_tree", "review_negative_session",
+                                               "review_negative_body", "review_negative_seen_body")
+                    if handed_off.get(k) is not None}
+        if negative and wait and wait["until"] is not None and wait["until"] <= time.time() \
+                and wait["head"] == str((live.get("head") or {}).get("sha") or "") \
+                and negative.get("review_negative_tree") == self.head_tree(wait["head"]):
+            negative = {}
+        plain.update(negative)
+        return plain
+
+    def reevaluate_external_waits(self) -> None:
+        """AI-free check of each handed-off external wait (one PR read per deferred subject per idle pass).
+
+        A closed or merged PR, a changed head, or an unidentifiable PR ends the wait early: `until` becomes now and the
+        row is kept, so the existing selection/Renovate and release gates decide. GitHub errors never fail the pass.
+        """
+        now = time.time()
+        for key, entry in self.retry_map().items():
+            if not (entry.get("reason") or "").startswith(EXTERNAL_WAIT_RETRY_PREFIX) or float(entry.get("until", 0)) <= now:
+                continue
+            wait = parse_external_wait_reason(entry["reason"])
+            _, _, raw = key.partition(":")
+            if wait is None or not raw.isdigit():
+                self._end_external_wait(key, entry)
+                continue
+            try:
+                live = pr_data(self.repo, wait["pr"])
+            except GitHubRateLimited:
+                raise
+            except ControllerError:
+                continue  # unreadable now: keep the wait, the normal recheck decides later
+            if (live.get("state") != "open" or live.get("merged_at")
+                    or str((live.get("head") or {}).get("sha") or "") != wait["head"]):
+                self._end_external_wait(key, entry)
+
+    def _end_external_wait(self, key: str, entry: dict) -> None:
+        kind, _, number = key.partition(":")
+        with self.db.write() as tx:
+            tx.set_retry(self.name, kind, int(number), failures=int(entry.get("failures", 0)), until=time.time(),
+                         reason=str(entry.get("reason") or "")[:500], hold_settled=bool(entry.get("hold_settled")))
+        self.notice(f"external-wait-ended:{key}", f"{key} external wait ended early (candidate changed or unreadable)", warning=False)
+
+    def head_tree(self, head: str) -> str | None:
+        """The tree SHA of a commit via GitHub (None when unreadable: the binding is then kept, fail closed)."""
+        try:
+            commit = gh_json("api", f"repos/{self.repo}/git/commits/{head}")
+        except GitHubRateLimited:
+            raise
+        except ControllerError:
+            return None
+        tree = (commit.get("tree") or {}).get("sha") if isinstance(commit, dict) else None
+        return tree if isinstance(tree, str) and re.fullmatch(r"[a-fA-F0-9]{40}", tree) else None
 
     def ci_wait_due(self, checkpoint: dict, key: str, pr: dict) -> bool:
         """Keep the pending-CI clock for this head; True when a wait assessment was routed to the code phase.
@@ -5094,6 +5257,117 @@ class ProjectWorker:
             self.notice(f"ci-wait-blocked:{key}", f"PR #{pr['number']} CI wait blocked: {verdict[1]}", warning=True)
             return verdict[1] or "blocked"
         return None
+
+    def external_wait_binding(self, wait: dict, pr: dict | None) -> bool:
+        """True only when a parsed wait line is bound to the live task: same open, unmerged PR and head, clean pushed
+        checkout on the PR's own branch, and a known time (if any) still inside the horizon. Pure reads, no AI."""
+        if not wait or not pr or pr.get("state") != "open" or pr.get("merged_at"):
+            return False
+        if int(pr.get("number") or 0) != wait["pr"]:
+            return False
+        head = str((pr.get("head") or {}).get("sha") or "")
+        if head != wait["head"] or not re.fullmatch(r"[a-fA-F0-9]{40}", head):
+            return False
+        now = time.time()
+        if wait["until"] is not None and not now < wait["until"] <= now + EXTERNAL_WAIT_HORIZON_SECONDS:
+            return False  # a past/now time is stale; beyond the horizon it is invalid
+        branch, dirty = self.checkout_state()
+        if dirty or not branch or self.unpushed_work():
+            return False
+        if branch != str((pr.get("head") or {}).get("ref") or "") or self.checkout_head() != head:
+            return False
+        return True
+
+    def complete_external_wait(self, key: str) -> bool:
+        """Idempotent completion of an active external-wait deferral. Safe to call at any crash window.
+
+        Releases a settled marker (refusal keeps ownership). A non-repairing task then needs a clean, pushed checkout:
+        it returns to base through cleanup_checkout (which never discards work) and must end checkout_neutral. Only
+        then is the owned task finished as `external-wait`, keeping the retry row. Any failed step keeps ownership,
+        returns False and leaves the retry row as the pause. Returns True when the task is finished or was not owned.
+        """
+        checkpoint = self.load_checkpoint()
+        if not checkpoint:
+            return True
+        if self.has_marker() and not self.release_settled(reconciling=False):
+            return False
+        if checkpoint.get("repairing"):
+            return False  # a repair obligation is never handed off; ownership and the wait are kept
+        try:
+            if self.unpushed_work():
+                return False
+            branch, dirty = self.checkout_state()
+            if dirty or not branch:
+                return False
+            if branch != self.base_branch:
+                self.cleanup_checkout()
+            if not self.checkout_neutral() or self.unpushed_work():
+                return False
+        except ControllerError as exc:
+            self.notice(f"external-wait-handoff:{key}", f"external wait kept ownership; checkout not safe to hand off: {str(exc)[:200]}")
+            return False
+        with self.db.write() as tx:
+            tx.clear_recovery(self.name)
+            tx.finish_task(self.name, "external-wait")
+        self.notice(f"external-wait:{key}", f"{key} deferred for an external wait; other work continues", warning=False)
+        return True
+
+    @staticmethod
+    def observed_settled_no_quota(observed: dict | None) -> bool:
+        """A wait may come only from a verified settled execution with no quota evidence (the settled-only gate)."""
+        return bool(observed) and observed["state"] == "settled" and not observed["evidence"]
+
+    @classmethod
+    def verified_external_wait(cls, observed: dict | None) -> dict | None:
+        """The one wait source: the wrapper-verified settled final message, and only with no quota evidence.
+
+        The run log tail is never used: it can echo untrusted Issue/PR text, so a line there is not an agent's wait."""
+        if not cls.observed_settled_no_quota(observed):
+            return None
+        return external_wait_verdict(observed.get("text") or "")
+
+    @staticmethod
+    def external_wait_invalid_reason(wait: dict | None, pr: dict) -> str:
+        """Short, bounded retry-reason fragment for a rejected wait line (never approval, never deferral)."""
+        if wait is None:
+            return "missing or ambiguous wait line"
+        if int(pr.get("number") or 0) != wait["pr"]:
+            return "wait line names another PR"
+        if str((pr.get("head") or {}).get("sha") or "") != wait["head"]:
+            return "wait line head is stale"
+        if wait["until"] is not None and wait["until"] <= time.time():
+            return "wait time is not in the future"
+        if wait["until"] is not None and wait["until"] > time.time() + EXTERNAL_WAIT_HORIZON_SECONDS:
+            return "wait time is beyond the horizon"
+        return "checkout or PR state does not support a wait"
+
+    def pace_settled_incomplete(self, checkpoint: dict, key: str, pr: dict | None, observed: dict | None) -> None:
+        """A settled pass whose evidence is incomplete: a valid external wait defers it; otherwise an ordinary
+        exponential retry with hold_settled, so paid same-root recovery waits for the backoff (AI-free reconcile
+        still runs at due time when the evidence is complete).
+
+        The wait comes only from the wrapper-verified settled final message (`observed`), never from the run log."""
+        wait = self.verified_external_wait(observed)
+        if wait and pr and self.external_wait_binding(wait, pr):
+            self.defer_external_wait(checkpoint, key, wait, pr)
+            return
+        reason = "settled attempt evidence incomplete; same-root reconciliation paced by backoff"
+        if wait is not None:
+            reason = f"invalid external wait outcome ({self.external_wait_invalid_reason(wait, pr or {})}); ordinary retry"
+        if pr and pr.get("draft"):
+            # The paced retry is the only next step, so it carries the same draft guidance the reconciliation would.
+            checkpoint["review_feedback"] = DRAFT_PR_FEEDBACK
+            self.save_checkpoint(checkpoint)
+        self.retry(key, reason, min_seconds=600, hold_settled=True)
+
+    def defer_external_wait(self, checkpoint: dict, key: str, wait: dict, pr: dict) -> None:
+        """Persist the deferral as the task's retry row first (one transaction, explicit eligible time). The
+        controller-written reason binds PR, head and time; the agent reason is sanitized display text only."""
+        now = time.time()
+        until = wait["until"] if wait["until"] is not None else now + int(self.global_cfg.get("retry_max_seconds", 14400))
+        reason = external_wait_reason_text(wait["pr"], wait["head"], wait["until"], wait["reason"])
+        self.retry(key, reason, until=until)
+        self.complete_external_wait(key)
 
     def repo_readable(self) -> bool:
         """One read of the repository itself: True only when GitHub answers for it. Any error reads as unreadable."""
@@ -5250,6 +5524,20 @@ class ProjectWorker:
                     self.save_checkpoint(checkpoint)
                     return
             if tail is None:
+                # Crash window (issue #181): a verified settled final message carries a bound external wait, but the
+                # retry row was never persisted. Defer it AI-free now, instead of spending a paid resume on it.
+                wait=self.verified_external_wait(observed)
+                if wait is not None:
+                    if pr and self.external_wait_binding(wait,pr):
+                        clear_agent_completion(checkpoint)
+                        checkpoint.pop("ci_assessing",None)
+                        self.defer_external_wait(checkpoint,key,wait,pr)
+                        return
+                    # A rejected verified wait records its reason once and is paced; after that backoff the ordinary
+                    # same-root reconciliation runs (never a paid resume without a reason or a backoff).
+                    if not str(self.retry_map().get(key,{}).get("reason") or "").startswith("invalid external wait outcome"):
+                        self.pace_settled_incomplete(checkpoint,key,pr,observed)
+                        return
                 if self.quota_blocked() or (observed and not self.project_retry_due(key)):
                     return
                 prompt=work_prompt(self.repo,kind,number,url,checkpoint.get("review_feedback",""),
@@ -5291,9 +5579,10 @@ class ProjectWorker:
                 complete=self.settled_pending() and self.code_evidence_complete(kind,number,pr)
                 if not complete:
                     if self.settled_pending():
-                        # Settled but unproven: drop the completion so the same root reconciles on the next pass.
+                        # Settled but unproven: drop the completion so the same root reconciles, paced by backoff.
                         clear_agent_completion(checkpoint)
                         self.save_checkpoint(checkpoint)
+                        self.pace_settled_incomplete(checkpoint,key,pr,observed)
                     return
                 if not self.release_settled():
                     return  # retry the deterministic release, not the completed agent pass
@@ -5311,12 +5600,15 @@ class ProjectWorker:
             if pr.get("draft"):
                 clear_agent_completion(checkpoint)
                 checkpoint.pop("ci_assessing",None)
-                checkpoint["review_feedback"]=(
-                    "The PR remains draft: continue the same task. Finish implementation and complete required local "
-                    "verification, then independent `oracle` review before marking it ready for merge. If an approach failed or an "
-                    "obstacle was reported, investigate an alternative authorized approach.")
+                wait=self.verified_external_wait(observed)
+                if wait and self.external_wait_binding(wait,pr):
+                    self.defer_external_wait(checkpoint,key,wait,pr)
+                    return
+                checkpoint["review_feedback"]=DRAFT_PR_FEEDBACK
                 self.save_checkpoint(checkpoint)
-                self.retry(key,"PR is draft / review not complete",min_seconds=600)
+                self.retry(key,("PR is draft / review not complete" if wait is None else
+                                f"invalid external wait outcome ({self.external_wait_invalid_reason(wait, pr)}); ordinary retry"),
+                           min_seconds=600,hold_settled=True)
                 return
             clear_agent_completion(checkpoint)
             assessed=bool(checkpoint.pop("ci_assessing",False))
@@ -5582,6 +5874,7 @@ class ProjectWorker:
                     if self.settled_pending():
                         clear_agent_completion(checkpoint)
                         self.save_checkpoint(checkpoint)
+                        self.pace_settled_incomplete(checkpoint,key,repair_candidate,observed)
                     return
                 # Release before the CI checkpoint is saved (crash window), as in the code phase.
                 if not self.release_settled():
@@ -5673,6 +5966,14 @@ class ProjectWorker:
         # One-time legacy reconciliation, before any paid run or checkpoint cycle in this pass. Quota-blocked passes
         # (other than AI-free ci/merge/postmerge reconciliation) have already returned above and make no call here.
         self.reconcile_legacy_workflow_issues()
+        if checkpoint and checkpoint.get("kind")!="selection" and not checkpoint.get("repairing"):
+            # Idempotent completion of an external-wait deferral whose retry row is already persisted (issue #181).
+            pending_key=f"{checkpoint['kind']}:{checkpoint['number']}"
+            wait_entry=self.retry_map().get(pending_key,{})
+            if (wait_entry.get("reason") or "").startswith(EXTERNAL_WAIT_RETRY_PREFIX) and float(wait_entry.get("until",0))>time.time():
+                if not self.complete_external_wait(pending_key):
+                    return max(5,min(self.interval,float(wait_entry["until"])-time.time()))
+                return QUOTA_POLL_SECONDS if blocked else self.next_cycle_delay()
         if checkpoint and checkpoint.get("kind")=="selection":
             key="selection:0"
             until=float(self.retry_map().get(key,{}).get("until",0))
@@ -5718,6 +6019,7 @@ class ProjectWorker:
         # Bootstrap is mandatory for newly onboarded repositories, including before Renovate.
         if self.bootstrap_gate(): return self.next_cycle_delay() if self.load_checkpoint() else self.interval
         # The Git checkout is neutral. Existing PRs have priority over new backlog Issues.
+        self.reevaluate_external_waits()
         retries=self.retry_map()
         parked=self.parked_keys()
         prs=renovate_prs(self.repo)

@@ -265,6 +265,14 @@ class FakeGitHub:
     def set_draft(self, repo: str, n: int, draft: bool):
         self._txn(lambda d: d['repos'][repo]['prs'][str(n)].__setitem__('draft', draft))
 
+    def set_pr_closed(self, repo: str, n: int):
+        """Test-side: the PR is closed without merge (a candidate change during an external wait, issue #181)."""
+        self._txn(lambda d: d['repos'][repo]['prs'][str(n)].update(state='closed', merged_at=None))
+
+    def set_pr_head(self, repo: str, n: int, sha: str):
+        """Test-side: the PR head moved to a new commit (a candidate change during an external wait, issue #181)."""
+        self._txn(lambda d: d['repos'][repo]['prs'][str(n)]['head'].__setitem__('sha', sha))
+
     def set_pr_merged(self, repo: str, n: int):
         """Test-side: the original PR merged (red main), the state a repair runs from."""
         def change(d):
