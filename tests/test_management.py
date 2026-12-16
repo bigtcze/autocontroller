@@ -309,7 +309,7 @@ class WebVenvTests(unittest.TestCase):
 
     def test_requirements_pin_the_web_stack_exactly(self):
         pins = mgmt.requirements_pins()
-        for name, version in {'fastapi': '0.168.1', 'uvicorn': '0.57.0', 'starlette': '1.10.0'}.items():
+        for name, version in {'fastapi': '0.168.1', 'uvicorn': '0.58.0', 'starlette': '1.10.0'}.items():
             self.assertEqual(pins.get(name), version)
 
 
