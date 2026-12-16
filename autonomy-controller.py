@@ -5479,6 +5479,12 @@ class ProjectWorker:
             return False
         return True
 
+    @staticmethod
+    def repair_obligation(checkpoint: dict | None) -> bool:
+        """A red-main repair owes main a fix: phase `repair` (before its PR is set) or `repairing` (the PR is pinned).
+        Such a task is never deferred, announced or handed off by an external wait (issue #181 B2)."""
+        return bool(checkpoint) and (bool(checkpoint.get("repairing")) or checkpoint.get("phase") == "repair")
+
     def complete_external_wait(self, key: str) -> bool:
         """Idempotent completion of an active external-wait deferral. Safe to call at any crash window.
 
@@ -5492,8 +5498,8 @@ class ProjectWorker:
             return True
         if self.has_marker() and not self.release_settled(reconciling=False):
             return False
-        if checkpoint.get("repairing"):
-            return False  # defensive only: every defer path routes a repairing checkpoint to the paced retry (B2)
+        if self.repair_obligation(checkpoint):
+            return False  # defensive only: every defer path routes a repair obligation to the paced retry (B2)
         try:
             if self.unpushed_work():
                 return False
@@ -5549,7 +5555,7 @@ class ProjectWorker:
         The wait comes only from the wrapper-verified settled final message (`observed`), never from the run log."""
         wait = self.verified_external_wait(observed)
         # B2: a repair obligation is never deferred or announced; it takes the ordinary paced retry.
-        if wait and pr and not checkpoint.get("repairing") and self.external_wait_binding(wait, pr):
+        if wait and pr and not self.repair_obligation(checkpoint) and self.external_wait_binding(wait, pr):
             self.defer_external_wait(checkpoint, key, wait, pr)
             return
         reason = "settled attempt evidence incomplete; same-root reconciliation paced by backoff"
@@ -5737,7 +5743,7 @@ class ProjectWorker:
                 # Crash window (issue #181): a verified settled final message carries a bound external wait, but the
                 # retry row was never persisted. Defer it AI-free now, instead of spending a paid resume on it.
                 wait=self.verified_external_wait(observed)
-                if wait is not None and not checkpoint.get("repairing"):
+                if wait is not None and not self.repair_obligation(checkpoint):
                     if pr and self.external_wait_binding(wait,pr):
                         clear_agent_completion(checkpoint)
                         checkpoint.pop("ci_assessing",None)
@@ -5760,6 +5766,9 @@ class ProjectWorker:
                 if checkpoint.pop("review_evidence",None) is not None:
                     self.save_checkpoint(checkpoint)
                 rc,tail=self.run_wrapper(prompt,kind,number)
+                # A new paid turn makes the pre-turn observation stale: a wait is read only from the next pass's
+                # fresh verified observation, never from the one before this turn (issue #181 B2 / timing).
+                observed=None
                 if self.stop.is_set(): return
                 if rc:
                     defer=self.wrapper_failed()
@@ -5811,7 +5820,7 @@ class ProjectWorker:
                 clear_agent_completion(checkpoint)
                 checkpoint.pop("ci_assessing",None)
                 wait=self.verified_external_wait(observed)
-                if wait and not checkpoint.get("repairing") and self.external_wait_binding(wait,pr):
+                if wait and not self.repair_obligation(checkpoint) and self.external_wait_binding(wait,pr):
                     self.defer_external_wait(checkpoint,key,wait,pr)
                     return
                 checkpoint["review_feedback"]=DRAFT_PR_FEEDBACK
@@ -6066,6 +6075,7 @@ class ProjectWorker:
                 if checkpoint.pop("review_evidence",None) is not None:
                     self.save_checkpoint(checkpoint)
                 rc,tail=self.run_wrapper(prompt,kind,number,phase="repair")
+                observed=None  # a new paid turn: no wait is read from the pre-turn observation (see the code phase)
                 if self.stop.is_set(): return
                 if rc:
                     if not self.wrapper_failed():
@@ -6176,7 +6186,7 @@ class ProjectWorker:
         # One-time legacy reconciliation, before any paid run or checkpoint cycle in this pass. Quota-blocked passes
         # (other than AI-free ci/merge/postmerge reconciliation) have already returned above and make no call here.
         self.reconcile_legacy_workflow_issues()
-        if checkpoint and checkpoint.get("kind")!="selection" and not checkpoint.get("repairing"):
+        if checkpoint and checkpoint.get("kind")!="selection" and not self.repair_obligation(checkpoint):
             # Idempotent completion of an external-wait deferral whose retry row is already persisted (issue #181).
             pending_key=f"{checkpoint['kind']}:{checkpoint['number']}"
             wait_entry=self.retry_map().get(pending_key,{})

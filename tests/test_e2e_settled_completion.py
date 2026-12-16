@@ -941,22 +941,35 @@ class ExternalWaitSafetyTests(ExternalWaitHelpers, SettledBase):
         self.assertIsNotNone(self.checkpoint(), 'a refused release keeps ownership')
         self.assertTrue(self.pending_marker().exists(), 'the marker is kept when the wrapper refuses')
 
-    def test_repairing_checkpoint_gets_no_wait_row_no_notice_and_a_paced_retry(self):
-        """Issue #181 B2: a red-main repair never gets an external-wait row or a notice. A valid wait line takes the
-        ordinary paced retry instead, and the repair keeps its ownership and obligation."""
-        issue, pr_number, head, text = self.start_wait_on_pr_branch('Feature repairing wait')
-        worker = self.world.worker('alpha')
-        checkpoint = worker.load_checkpoint()
-        checkpoint['repairing'] = True
-        worker.save_checkpoint(checkpoint)
-        self.drive_settled_then_due()
-        self.assertIsNotNone(self.checkpoint(), 'a repairing checkpoint keeps its obligation')
-        finished = self.world.worker('alpha').db.load_latest_finished_checkpoint('alpha', 'issue', issue) or {}
-        self.assertNotEqual(finished.get('outcome'), 'external-wait', 'a repairing task is never handed off')
-        entry = cdb.read_retries(self.world.worker('alpha')).get(f'issue:{issue}', {})
-        self.assertFalse(str(entry.get('reason') or '').startswith('external wait: '), 'no external-wait retry row')
-        self.assertTrue(float(entry.get('until') or 0) > time.time(), 'the ordinary paced retry is scheduled')
-        self.assertEqual(self.notices_on(issue, 'autocontroller:external-wait'), [], 'no notice comment is posted')
+    def test_repair_obligation_is_never_deferred_by_a_valid_wait(self):
+        """Issue #181 B2: a red-main repair obligation never gets an external-wait row, a notice or a hand-off, even
+        with a valid, bound wait line. Covers `phase='repair'` with no `repairing` flag (the production shape set when
+        main goes red) and the `repairing` shape. The unit seam is the repair branch's defer gate, called on a real
+        worker with a real draft repair PR (Autocontroller-Repair-For marker) at the checkout head."""
+        for shape in ({'phase': 'repair'}, {'phase': 'ci', 'repairing': True}):
+            with self.subTest(shape=shape):
+                original = self.gh.add_pr(R, title='Bump dep', body='', head_sha=SHA_ISSUE, head_ref='renovate/dep',
+                                          user={'login': 'renovate[bot]', 'type': 'Bot', 'id': 1}, draft=False)
+                self.gh.set_pr_merged(R, original)
+                head, branch = self.pushed_pr_branch(f'repair/{original}-{shape["phase"]}')
+                repair = self.gh.add_pr(R, title='Repair main', body=f'Autocontroller-Repair-For: #{original}',
+                                        head_sha=head, head_ref=branch, draft=True)
+                live = next(p for p in self.gh.read()['repos'][R]['prs'].values() if p['number'] == repair)
+                worker = self.world.worker('alpha')
+                checkpoint = {'kind': 'issue', 'number': 1, 'url': 'https://github.com/example-owner/alpha/issues/1',
+                              'pr_number': original, 'review_feedback': 'Fix failing main CI', **shape}
+                worker.save_checkpoint(checkpoint)
+                observed = {'state': 'settled', 'evidence': [], 'text': self.wait_line(repair, head, self.wait_until())}
+                worker.pace_settled_incomplete(dict(checkpoint), 'issue:1', live, observed)
+                entry = cdb.read_retries(worker).get('issue:1', {})
+                self.assertFalse(str(entry.get('reason') or '').startswith('external wait: '),
+                                 'no external-wait retry row')
+                self.assertTrue(float(entry.get('until') or 0) > time.time() or entry.get('hold_settled'),
+                                'the ordinary paced retry is scheduled')
+                self.assertEqual(self.notices_on(1, 'autocontroller:external-wait'), [],
+                                 'no notice comment is posted')
+                finished = worker.db.load_latest_finished_checkpoint('alpha', 'issue', 1) or {}
+                self.assertNotEqual(finished.get('outcome'), 'external-wait', 'a repair obligation is never handed off')
 
     def test_crash_after_persist_before_finish_converges_on_restart_without_duplicate_work(self):
         """Crash window: the wait row is persisted, but the process dies before the marker release / finish.
