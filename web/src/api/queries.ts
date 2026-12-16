@@ -92,6 +92,9 @@ export function usePasswordChange(csrfToken: string | null) {
   });
 }
 
+/** Polling interval for Overview data that the live event stream does not carry (and status while the stream is off). */
+export const POLL_MS = 15_000;
+
 /** Overview data: the real management API. Refetch interval is the fallback when the live event stream is off. */
 export function useStatus(options: { refetchInterval?: number | false } = {}) {
   return useQuery({ queryKey: queryKeys.status, queryFn: () => apiFetch<StatusResponse>('/status'),
@@ -102,8 +105,10 @@ export function useProjects() {
   return useQuery({ queryKey: queryKeys.projects, queryFn: () => apiFetch<ProjectsResponse>('/projects'), retry: 1 });
 }
 
+/** Engram is not part of the status snapshot, so it always polls. */
 export function useEngram() {
-  return useQuery({ queryKey: queryKeys.engram, queryFn: () => apiFetch<EngramResponse>('/engram'), retry: 1 });
+  return useQuery({ queryKey: queryKeys.engram, queryFn: () => apiFetch<EngramResponse>('/engram'),
+    refetchInterval: POLL_MS, retry: 1 });
 }
 
 export function useRuntime() {

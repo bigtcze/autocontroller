@@ -1,10 +1,10 @@
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 // Testing-library's findBy* / getBy* throw when nothing matches, so plain truthy checks are sufficient here.
-import { screen, waitFor, within } from '@testing-library/react';
+import { act, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { App } from './App';
 import { apiError, json, mockApi, renderApp } from './test/render';
-import { EventSourceStub } from './test/eventSource';
+import { EventSourceStub } from './test/setup';
 
 const STATUS = {
   version: '1.2.3',
@@ -19,6 +19,16 @@ const STATUS = {
 const PROJECTS = { projects: [{ name: 'example-project', repo: 'example-owner/example-project', enabled: true, state: 'IDLE' }] };
 const ENGRAM = { state: 'healthy', problems: [], notes: [], evidence: 'current' };
 const RUNTIME = { version: '2.5.1', live: true };
+
+/** A signed-in session with every Overview endpoint answering normally. Tests override only the routes they change. */
+const SIGNED_IN = {
+  'GET /api/v1/setup': () => json({ required: false }),
+  'GET /api/v1/session': () => json({ authenticated: true, csrf_token: 'csrf-1' }),
+  'GET /api/v1/status': () => json(STATUS),
+  'GET /api/v1/projects': () => json(PROJECTS),
+  'GET /api/v1/engram': () => json(ENGRAM),
+  'GET /api/v1/runtime': () => json(RUNTIME),
+};
 
 const PASSWORD = 'correct horse battery';
 
@@ -66,47 +76,51 @@ describe('authentication gate', () => {
 
   it('a 401 from a signed-in request sends the user back to login', async () => {
     mockApi({
-      'GET /api/v1/setup': () => json({ required: false }),
-      'GET /api/v1/session': () => json({ authenticated: true, csrf_token: 'csrf-1' }),
+      ...SIGNED_IN,
       'GET /api/v1/status': () => apiError(401, 'unauthenticated'),
       'GET /api/v1/projects': () => apiError(401, 'unauthenticated'),
       'GET /api/v1/engram': () => apiError(401, 'unauthenticated'),
       'GET /api/v1/runtime': () => apiError(401, 'unauthenticated'),
-      'GET /api/v1/events': () => apiError(401, 'unauthenticated'),
     });
-    vi.stubGlobal('EventSource', EventSourceStub);
     renderApp(<App />);
     expect(await screen.findByRole('button', { name: /sign in/i })).toBeTruthy();
   });
 });
 
 describe('overview and navigation', () => {
-  it('renders the real controller state from the management API', async () => {
-    mockApi({
-      'GET /api/v1/setup': () => json({ required: false }),
-      'GET /api/v1/session': () => json({ authenticated: true, csrf_token: 'csrf-1' }),
-      'GET /api/v1/status': () => json(STATUS),
-      'GET /api/v1/projects': () => json(PROJECTS),
-      'GET /api/v1/engram': () => json(ENGRAM),
-      'GET /api/v1/runtime': () => json(RUNTIME),
-    });
-    vi.stubGlobal('EventSource', EventSourceStub);
+  it('renders real state with translated labels, not raw backend values', async () => {
+    mockApi(SIGNED_IN);
     renderApp(<App />);
     expect(await screen.findByText('1.2.3')).toBeTruthy();
     expect(within(screen.getByRole('main')).getByText('example-owner/example-project')).toBeTruthy();
     expect(screen.getByText('2.5.1')).toBeTruthy();
+    // controller, runtime and web units are all 'active' in the fixture, so the label appears more than once.
+    expect((await screen.findAllByText('Active')).length).toBeGreaterThan(0);
+    expect(await screen.findByText('Idle')).toBeTruthy();
+    expect(await screen.findByText('Healthy')).toBeTruthy();
+    expect(screen.queryByText('IDLE')).toBeNull();
+    expect(screen.queryByText('healthy')).toBeNull();
+  });
+
+  it('keeps the last good state when the live stream sends an error, then applies a live project-state change', async () => {
+    mockApi(SIGNED_IN);
+    renderApp(<App />);
+    expect(await screen.findByText('Idle')).toBeTruthy();
+    await waitFor(() => expect(EventSourceStub.instances.length).toBeGreaterThan(0));
+
+    // The backend emits {"error": "status_unavailable"} when status reads fail. It must not blank the page.
+    act(() => EventSourceStub.emit('status', { error: 'status_unavailable' }));
+    expect(screen.getByRole('heading', { name: 'Overview' })).toBeTruthy();
+    expect(await screen.findByText('Idle')).toBeTruthy();
+
+    // A valid snapshot with a changed project state updates the project badge.
+    act(() => EventSourceStub.emit('status', { ...STATUS, projects: { 'example-project': 'RUNNING' } }));
+    expect(await screen.findByText('Running')).toBeTruthy();
+    expect(screen.queryByText('Idle')).toBeNull();
   });
 
   it('shows an actionable message for 503 runtime_unavailable, with the rest of the page still usable', async () => {
-    mockApi({
-      'GET /api/v1/setup': () => json({ required: false }),
-      'GET /api/v1/session': () => json({ authenticated: true, csrf_token: 'csrf-1' }),
-      'GET /api/v1/status': () => json(STATUS),
-      'GET /api/v1/projects': () => json(PROJECTS),
-      'GET /api/v1/engram': () => json(ENGRAM),
-      'GET /api/v1/runtime': () => apiError(503, 'runtime_unavailable'),
-    });
-    vi.stubGlobal('EventSource', EventSourceStub);
+    mockApi({ ...SIGNED_IN, 'GET /api/v1/runtime': () => apiError(503, 'runtime_unavailable') });
     renderApp(<App />);
     expect(await screen.findByText(/AI runtime is not reachable/)).toBeTruthy();
     expect(screen.getByText('example-project')).toBeTruthy();
@@ -115,17 +129,12 @@ describe('overview and navigation', () => {
   it('shows a network failure with a retry action', async () => {
     let online = false;
     mockApi({
-      'GET /api/v1/setup': () => json({ required: false }),
-      'GET /api/v1/session': () => json({ authenticated: true, csrf_token: 'csrf-1' }),
+      ...SIGNED_IN,
       'GET /api/v1/status': () => {
         if (!online) throw new TypeError('Failed to fetch');
         return json(STATUS);
       },
-      'GET /api/v1/projects': () => json(PROJECTS),
-      'GET /api/v1/engram': () => json(ENGRAM),
-      'GET /api/v1/runtime': () => json(RUNTIME),
     });
-    vi.stubGlobal('EventSource', EventSourceStub);
     renderApp(<App />);
     // The query retries once (about 1 s) before it shows the error, so allow for the retry delay here.
     expect(await screen.findByText(/Cannot reach the controller/, {}, { timeout: 5000 })).toBeTruthy();
@@ -135,15 +144,7 @@ describe('overview and navigation', () => {
   });
 
   it('exposes all ten navigation entries with accessible names', async () => {
-    mockApi({
-      'GET /api/v1/setup': () => json({ required: false }),
-      'GET /api/v1/session': () => json({ authenticated: true, csrf_token: 'csrf-1' }),
-      'GET /api/v1/status': () => json(STATUS),
-      'GET /api/v1/projects': () => json(PROJECTS),
-      'GET /api/v1/engram': () => json(ENGRAM),
-      'GET /api/v1/runtime': () => json(RUNTIME),
-    });
-    vi.stubGlobal('EventSource', EventSourceStub);
+    mockApi(SIGNED_IN);
     renderApp(<App />);
     const nav = await screen.findByRole('navigation', { name: /main navigation/i });
     const names = within(nav).getAllByRole('link').map((link) => link.textContent);
@@ -153,35 +154,8 @@ describe('overview and navigation', () => {
     ]);
   });
 
-  it('shows translated status labels instead of raw backend values', async () => {
-    mockApi({
-      'GET /api/v1/setup': () => json({ required: false }),
-      'GET /api/v1/session': () => json({ authenticated: true, csrf_token: 'csrf-1' }),
-      'GET /api/v1/status': () => json(STATUS),
-      'GET /api/v1/projects': () => json(PROJECTS),
-      'GET /api/v1/engram': () => json(ENGRAM),
-      'GET /api/v1/runtime': () => json(RUNTIME),
-    });
-    vi.stubGlobal('EventSource', EventSourceStub);
-    renderApp(<App />);
-    // controller, runtime and web units are all 'active' in the fixture, so the label appears more than once.
-    expect((await screen.findAllByText('Active')).length).toBeGreaterThan(0);
-    expect(screen.getByText('Idle')).toBeTruthy();
-    expect(screen.getByText('Healthy')).toBeTruthy();
-    expect(screen.queryByText('IDLE')).toBeNull();
-    expect(screen.queryByText('healthy')).toBeNull();
-  });
-
   it('reaches the password change page from the account menu', async () => {
-    mockApi({
-      'GET /api/v1/setup': () => json({ required: false }),
-      'GET /api/v1/session': () => json({ authenticated: true, csrf_token: 'csrf-1' }),
-      'GET /api/v1/status': () => json(STATUS),
-      'GET /api/v1/projects': () => json(PROJECTS),
-      'GET /api/v1/engram': () => json(ENGRAM),
-      'GET /api/v1/runtime': () => json(RUNTIME),
-    });
-    vi.stubGlobal('EventSource', EventSourceStub);
+    mockApi(SIGNED_IN);
     renderApp(<App />);
     await userEvent.click(await screen.findByRole('button', { name: 'Account' }));
     await userEvent.click(await screen.findByRole('menuitem', { name: 'Change password' }));
@@ -189,15 +163,7 @@ describe('overview and navigation', () => {
   });
 
   it('theme control changes the color scheme', async () => {
-    mockApi({
-      'GET /api/v1/setup': () => json({ required: false }),
-      'GET /api/v1/session': () => json({ authenticated: true, csrf_token: 'csrf-1' }),
-      'GET /api/v1/status': () => json(STATUS),
-      'GET /api/v1/projects': () => json(PROJECTS),
-      'GET /api/v1/engram': () => json(ENGRAM),
-      'GET /api/v1/runtime': () => json(RUNTIME),
-    });
-    vi.stubGlobal('EventSource', EventSourceStub);
+    mockApi(SIGNED_IN);
     renderApp(<App />, '/', { persistColorScheme: true });
     await userEvent.click(await screen.findByRole('radio', { name: 'Dark' }));
     await waitFor(() => expect(window.localStorage.getItem('autocontroller-color-scheme')).toBe('dark'));

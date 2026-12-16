@@ -3,8 +3,7 @@ import { Alert, Button, Card, Center, Stack, Text, TextInput, PasswordInput, Tit
 import { useTranslation } from 'react-i18next';
 import { useLogin, useSetup } from '../api/queries';
 import { errorText } from '../api/errors';
-
-const MIN_PASSWORD = 12;
+import { MIN_PASSWORD } from '../api/limits';
 
 /** First-run setup (token + new password) or login. Both are needed before the console is reachable. */
 export function AuthPage({ mode }: { mode: 'setup' | 'login' }) {

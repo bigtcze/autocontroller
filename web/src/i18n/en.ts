@@ -32,8 +32,6 @@ export const en = {
   status: {
     loading: 'Loading…',
     unknown: 'Unknown',
-    running: 'Running',
-    stopped: 'Stopped',
     unitActive: 'Active',
     unitActivating: 'Starting',
     unitInactive: 'Inactive',
@@ -90,7 +88,8 @@ export const en = {
     noProjects: 'No projects are configured.',
     refresh: 'Refresh',
     live: 'Live',
-    lastUpdated: 'Updated',
+    lastUpdated: 'Updated {{time}}',
+    noRepo: 'No repository',
   },
   error: {
     title: 'Something went wrong',
@@ -117,6 +116,16 @@ export const en = {
     valid: 'Valid JSON.',
     invalidSyntax: 'Invalid JSON: {{message}}',
     invalidValue: 'Invalid value at {{path}}: {{message}}',
+    problem: {
+      type: 'Expected {{expected}}, found {{actual}}.',
+      enum: 'Must be one of {{options}}.',
+      minimum: 'Must be at least {{limit}}.',
+      maximum: 'Must be at most {{limit}}.',
+      minLength: 'Must be at least {{limit}} characters.',
+      maxLength: 'Must be at most {{limit}} characters.',
+      required: 'This field is required.',
+      additionalProperty: 'This field is not allowed here.',
+    },
   },
 } as const;
 

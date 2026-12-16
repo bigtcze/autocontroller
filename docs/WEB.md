@@ -12,8 +12,10 @@ thin client over it.
 The GUI is a React + TypeScript single-page app in `web/` (Mantine, TanStack Query, React Router, i18next). It has a
 login and first-run setup screen, a password change, and an authenticated shell with ten sections in a collapsible,
 keyboard-accessible sidebar. Light, dark and system colour schemes are available. Only **Overview** is implemented: it
-shows real controller, runtime, web, project and Engram state from the management API, and it updates from the live
-event stream when available (polling otherwise). The other nine sections are honest "not available yet" placeholders;
+shows real controller, runtime, web and project state from the management API. Controller, runtime, web and project
+states come from the status snapshot: they update from the live event stream when it is delivering, and every 15 seconds
+otherwise. Engram state polls every 15 seconds. The project list (names and repositories) and the runtime version load
+once per page view; use Refresh to reload them. The other nine sections are honest "not available yet" placeholders;
 no data is invented. Ordinary users never see raw JSON, package names or CLI syntax. The reusable schema-validated
 JSON editor is a component for later settings screens.
 

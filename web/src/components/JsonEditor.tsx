@@ -1,7 +1,24 @@
 import { useState } from 'react';
 import { Alert, Stack, Textarea, Text } from '@mantine/core';
 import { useTranslation } from 'react-i18next';
+import type { TFunction } from 'i18next';
 import { parseJson, validateAgainstSchema, type FieldError, type JsonSchema } from './jsonSchema';
+
+type Problem = { key: string; message: string };
+
+/** One literal key per problem code, so a missing or misspelt translation is a compile error. */
+function problemText(problem: FieldError, t: TFunction): string {
+  switch (problem.code) {
+    case 'type': return t('json.problem.type', problem.params);
+    case 'enum': return t('json.problem.enum', problem.params);
+    case 'minimum': return t('json.problem.minimum', problem.params);
+    case 'maximum': return t('json.problem.maximum', problem.params);
+    case 'minLength': return t('json.problem.minLength', problem.params);
+    case 'maxLength': return t('json.problem.maxLength', problem.params);
+    case 'required': return t('json.problem.required');
+    case 'additionalProperty': return t('json.problem.additionalProperty');
+  }
+}
 
 /**
  * Reusable advanced JSON editor: edits raw JSON text, validates it against a schema on every change and shows
@@ -15,17 +32,20 @@ export function JsonEditor({ label, initialText, schema, onValidChange }: {
 }) {
   const { t } = useTranslation();
   const [text, setText] = useState(initialText);
-  const [errors, setErrors] = useState<FieldError[]>([]);
+  const [errors, setErrors] = useState<Problem[]>([]);
 
   const change = (next: string) => {
     setText(next);
     const parsed = parseJson(next);
     if (!parsed.ok) {
-      setErrors(parsed.errors.map((error) => ({ path: '', message: t('json.invalidSyntax', { message: error.message }) })));
+      setErrors([{ key: 'syntax', message: t('json.invalidSyntax', { message: parsed.syntaxMessage }) }]);
       return;
     }
     const found = validateAgainstSchema(parsed.value, schema);
-    setErrors(found.map((error) => ({ path: error.path, message: t('json.invalidValue', { path: error.path || '/', message: error.message }) })));
+    setErrors(found.map((error) => ({
+      key: `${error.path}:${error.code}`,
+      message: t('json.invalidValue', { path: error.path || '/', message: problemText(error, t) }),
+    })));
     if (found.length === 0) {
       onValidChange?.(parsed.value);
     }
@@ -40,7 +60,7 @@ export function JsonEditor({ label, initialText, schema, onValidChange }: {
         <Alert color="red" variant="light" role="alert">
           <Stack gap={2}>
             {errors.map((error) => (
-              <Text key={error.path + error.message} size="sm">{error.message}</Text>
+              <Text key={error.key} size="sm">{error.message}</Text>
             ))}
           </Stack>
         </Alert>

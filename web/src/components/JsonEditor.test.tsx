@@ -4,6 +4,11 @@ import userEvent from '@testing-library/user-event';
 import { JsonEditor } from './JsonEditor';
 import { renderApp } from '../test/render';
 import type { JsonSchema } from './jsonSchema';
+import { en } from '../i18n/en';
+
+// Expected text comes from the English catalog, so the test follows translations rather than validator prose.
+const translated = (key: 'invalidValue', values: { path: string; message: string }) =>
+  en.json[key].replace('{{path}}', values.path).replace('{{message}}', values.message);
 
 const SCHEMA: JsonSchema = {
   type: 'object',
@@ -23,13 +28,13 @@ describe('JsonEditor', () => {
     await userEvent.clear(box);
     await userEvent.click(box);
     await userEvent.paste('{"port": 70000, "extra": 1}');
-    expect(await screen.findByText(/at \/port: must be at most 65535/)).toBeTruthy();
-    expect(screen.getByText(/at \/extra: is not allowed here/)).toBeTruthy();
+    expect(await screen.findByText(translated('invalidValue', { path: '/port', message: en.json.problem.maximum.replace('{{limit}}', '65535') }))).toBeTruthy();
+    expect(screen.getByText(translated('invalidValue', { path: '/extra', message: en.json.problem.additionalProperty }))).toBeTruthy();
     expect(onValid).not.toHaveBeenCalled();
 
     await userEvent.clear(box);
     await userEvent.click(box);
     await userEvent.paste('{"port": ');
-    expect(await screen.findByText(/Invalid JSON/)).toBeTruthy();
+    expect(await screen.findByText(/^Invalid JSON: /)).toBeTruthy();
   });
 });

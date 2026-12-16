@@ -1,11 +1,9 @@
 import { useState, type FormEvent } from 'react';
 import { Alert, Button, PasswordInput, Stack, Text, Title } from '@mantine/core';
 import { useTranslation } from 'react-i18next';
-import { usePasswordChange } from '../api/queries';
+import { usePasswordChange, useSession } from '../api/queries';
 import { errorText } from '../api/errors';
-import { useSession } from '../api/queries';
-
-const MIN_PASSWORD = 12;
+import { MIN_PASSWORD } from '../api/limits';
 
 export function PasswordPage() {
   const { t } = useTranslation();

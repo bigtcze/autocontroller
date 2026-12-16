@@ -2,32 +2,51 @@ import { useEffect, useState, type ReactNode } from 'react';
 import { Group, Paper, SimpleGrid, Stack, Table, Text, Title, Button, Badge } from '@mantine/core';
 import { useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
-import { useEngram, useProjects, useRuntime, useStatus, queryKeys } from '../api/queries';
+import { POLL_MS, useEngram, useProjects, useRuntime, useStatus, queryKeys } from '../api/queries';
 import { EmptyState, ErrorState, LoadingState } from '../components/StateViews';
 import { StatusBadge } from '../components/StatusBadge';
-import type { StatusResponse } from '../api/client';
+import type { ProjectSummary, StatusResponse } from '../api/client';
+
+/** A real status snapshot has a controller object; an error object (e.g. {error: 'status_unavailable'}) does not. */
+function isStatusResponse(value: unknown): value is StatusResponse {
+  return typeof value === 'object' && value !== null && 'controller' in value &&
+    typeof (value as { controller: unknown }).controller === 'object';
+}
+
+/** Live project state comes from the status snapshot (same lifecycle value); /projects is the fallback. */
+function projectState(status: StatusResponse | undefined, project: ProjectSummary): string {
+  return status?.projects[project.name] ?? project.state;
+}
 
 /** Real controller state from the management API. No metrics are invented; each card shows its own error. */
 export function OverviewPage() {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
   const [live, setLive] = useState(false);
-  const status = useStatus({ refetchInterval: live ? false : 15_000 });
+  // Status is pushed by the live stream when it works; otherwise it polls. Projects come from the status snapshot too.
+  const status = useStatus({ refetchInterval: live ? false : POLL_MS });
   const projects = useProjects();
   const engram = useEngram();
   const runtime = useRuntime();
   const [updatedAt, setUpdatedAt] = useState<Date | null>(null);
 
-  // Live refresh: the SSE stream pushes status snapshots. If it is unavailable, polling (above) keeps the page current.
+  // Live refresh: the SSE stream pushes status snapshots. A snapshot is cached only if it is a status response;
+  // an error snapshot (status_unavailable) marks the stream not live and refetches, so ErrorState shows instead.
   useEffect(() => {
     if (typeof EventSource === 'undefined') {
       return;
     }
     const source = new EventSource('/api/v1/events');
     source.addEventListener('status', (event) => {
-      queryClient.setQueryData<StatusResponse>(queryKeys.status, JSON.parse((event as MessageEvent).data));
-      setUpdatedAt(new Date());
-      setLive(true);
+      const snapshot: unknown = JSON.parse((event as MessageEvent).data);
+      if (isStatusResponse(snapshot)) {
+        queryClient.setQueryData<StatusResponse>(queryKeys.status, snapshot);
+        setUpdatedAt(new Date());
+        setLive(true);
+      } else {
+        setLive(false);
+        void queryClient.invalidateQueries({ queryKey: queryKeys.status });
+      }
     });
     source.onerror = () => setLive(false);
     return () => source.close();
@@ -53,7 +72,7 @@ export function OverviewPage() {
         <Group gap="xs">
           {live ? <Badge color="green" variant="light">{t('overview.live')}</Badge> : null}
           {updatedAt ? (
-            <Text size="xs" c="dimmed">{t('overview.lastUpdated')} {updatedAt.toLocaleTimeString()}</Text>
+            <Text size="xs" c="dimmed">{t('overview.lastUpdated', { time: updatedAt.toLocaleTimeString() })}</Text>
           ) : null}
           <Button size="xs" variant="default" onClick={refreshAll}>{t('overview.refresh')}</Button>
         </Group>
@@ -100,8 +119,10 @@ export function OverviewPage() {
                   {projects.data.projects.map((project) => (
                     <Table.Tr key={project.name}>
                       <Table.Td><Text size="sm" fw={500}>{project.name}</Text></Table.Td>
-                      <Table.Td><Text size="sm" ff="monospace" c="dimmed">{project.repo ?? '—'}</Text></Table.Td>
-                      <Table.Td><StatusBadge kind="project" value={project.state} /></Table.Td>
+                      <Table.Td><Text size="sm" ff="monospace" c="dimmed">{project.repo ?? t('overview.noRepo')}</Text></Table.Td>
+                      <Table.Td>
+                        <StatusBadge kind="project" value={projectState(status.data, project)} />
+                      </Table.Td>
                     </Table.Tr>
                   ))}
                 </Table.Tbody>
