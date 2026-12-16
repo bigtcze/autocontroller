@@ -787,13 +787,13 @@ class RoleModelTests(unittest.TestCase):
         conn.execute("UPDATE meta SET origin = 'fresh' WHERE id = 1")
         conn.commit()
         conn.close()
-        self.assertTrue(storage.migrate_existing(path), "the upgrade reports that it ran")
+        self.assertEqual(storage.migrate_existing(path), 1, "the upgrade reports the schema it started from")
         conn = sqlite3.connect(path)
         self.addCleanup(conn.close)
         self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], storage.SCHEMA_VERSION)
         self.assertEqual(conn.execute("SELECT origin FROM meta").fetchone()[0], "fresh")
         self.assertEqual(storage.read_role_models(path), {})
-        self.assertFalse(storage.migrate_existing(path), "a current database is not upgraded again")
+        self.assertEqual(storage.migrate_existing(path), storage.SCHEMA_VERSION, "a current database is not upgraded again")
 
     def test_schema_two_database_upgrades_in_place_and_keeps_retries_as_not_deferred(self):
         path = new_db(self)
@@ -808,7 +808,7 @@ class RoleModelTests(unittest.TestCase):
         conn.execute("PRAGMA user_version = 2")
         conn.commit()
         conn.close()
-        self.assertTrue(storage.migrate_existing(path))
+        self.assertEqual(storage.migrate_existing(path), 2)
         store = storage.Store(path, readonly=True)
         self.addCleanup(store.close)
         self.assertEqual(store.load_retries("demo"), {"issue:7": {"failures": 3, "until": 42.0, "reason": "old",

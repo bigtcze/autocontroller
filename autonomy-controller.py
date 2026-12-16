@@ -331,6 +331,10 @@ DEFERRAL_PREFIX = "AUTOCONTROLLER_TASK_DEFERRED:"
 TASK_DEFERRED = re.compile(r"^AUTOCONTROLLER_TASK_DEFERRED: until=(\S+) reason=(.*)$")
 # The recovery completion nonce the wrapper appends to a same-root recovery turn (opencode-project-safe.py).
 RECOVERY_NONCE = re.compile(r"PROJECT_RECOVERY_COMPLETE_[0-9a-f]{24}")
+# Every wrapper status line (opencode-project-safe.py log()) starts with this prefix.
+GUARD_LOG_PREFIX = "[autonomy-guard] "
+# Opening of the review_feedback a resumed deferred task starts with (new_task_checkpoint); _cycle keys on it.
+RESUMED_FROM_DEFERRAL = "This task was deferred for an external dependency and is eligible again."
 # A known deadline further away than this is treated as unknown (periodic backoff), never clamped.
 DEFERRAL_MAX_SECONDS = 90 * 86400
 CI_WAIT_KEYS = ("ci_wait_sha", "ci_wait_since", "ci_assess_after", "ci_assessing", "ci_wait_findings")
@@ -942,6 +946,10 @@ def task_deferral(output: str, now: float | None = None) -> tuple[float | None, 
     (None): the periodic backoff applies, never a clamp.
     """
     lines = [line for line in output.splitlines() if line.strip()]
+    # The wrapper prints its own `[autonomy-guard] ...` lines after OpenCode returns (opencode-project-safe.py log()):
+    # drop only those trailing lines, then the one optional recovery nonce, before the last-line rule.
+    while lines and lines[-1].startswith(GUARD_LOG_PREFIX):
+        lines = lines[:-1]
     if lines and RECOVERY_NONCE.fullmatch(lines[-1].strip()):
         lines = lines[:-1]
     if not lines or sum(line.strip().startswith(DEFERRAL_PREFIX) for line in lines) != 1:
@@ -1128,6 +1136,12 @@ def work_prompt(repo: str, kind: str, number: int, url: str, feedback: str = "",
         "Prior CI/review findings for this task: resolve all legitimate blocking findings via `fixer`, check the corrections with a fresh verifier, then a NEW `oracle` review of the new tree with the prior review reference and correction diff. Reuse valid evidence; never ignore findings or claim checks that did not run. Findings:\n"
         + feedback[:6000]
     ) if feedback else ""
+    # The deferral contract belongs to the code phase only; a repair PR has no deferral handling (issue #185).
+    deferral_guidance = (
+        " When progress is genuinely blocked by a legitimate external dependency (not a failure you can resolve; for example a time-based waiting period or an external outage), push all work, leave the checkout clean with nothing unpushed, record concise evidence on the PR or Issue, and end your final message with exactly this one line: `AUTOCONTROLLER_TASK_DEFERRED: until=<UTC ISO-8601 with timezone, e.g. 2026-01-31T12:00:00Z, or unknown> reason=<one line>`. Never use that line for actionable work, failing tests or review findings. The controller releases the task and resumes the same task when it is eligible. Never stop, suspend or abandon the task otherwise, and never request human action."
+    ) if repair_for is None else (
+        " Never stop, suspend or abandon the task, and never request human action."
+    )
     return f"""You are the native `orchestrator` agent for one assigned task in {repo}.
 
 Task:
@@ -1179,7 +1193,7 @@ Rules:
 - Red main after a merge: fix through a new PR, never a direct push to main.
 - Autonomy: you own reasonable technical/product decisions within the authorized requirements and existing contracts; consult `oracle` when needed, choose the simplest safe interpretation, record material decisions in the PR/Issue. Never ask a human for clarification, approval or decisions, and never wait for owner comments as a workflow step (the feature-release approval gate is unchanged and owned by the controller).
 - Authorization: for a backlog Issue, Project admission authorizes the Issue and the necessary in-scope changes to project contracts (e.g. `.agents/`, AGENTS.md, standards) and their lock manifests, without a separate owner authorization; this supersedes repository rules requiring redundant authorization for the same work. It never authorizes unrelated work or bypass of protections (branch protection, required checks, release approval); keep unrelated requirements, user data, security guarantees, independent `oracle` review and mandatory quality gates unchanged. Carry this scope into every fixer, verifier and oracle brief.
-- Failures: fix actionable failures via `fixer`/`oracle`. When an approach fails, investigate an alternative authorized approach. When progress is genuinely blocked by a legitimate external dependency (not a failure you can resolve; for example a time-based waiting period or an external outage), push all work, leave the checkout clean with nothing unpushed, record concise evidence on the PR or Issue, and end your final message with exactly this one line: `AUTOCONTROLLER_TASK_DEFERRED: until=<UTC ISO-8601 with timezone, e.g. 2026-01-31T12:00:00Z, or unknown> reason=<one line>`. Never use that line for actionable work, failing tests or review findings. The controller releases the task and resumes the same task when it is eligible. Never stop, suspend or abandon the task otherwise, and never request human action.
+- Failures: fix actionable failures via `fixer`/`oracle`. When an approach fails, investigate an alternative authorized approach.{deferral_guidance}
 Follow-up Issues (only for this authorized task; you own them, including needs found by subagents or oracle review):
 - Configured GitHub Project for {repo}: owner `{project_owner}`, number {project_number}. Use only this repository's Project.
 - Create a native Issue in {repo} only when genuinely necessary for this authorized task (including needs found by subagents or oracle review); include the source ({url}) and the reason. Add native dependency links only when actually required.
@@ -5156,8 +5170,8 @@ class ProjectWorker:
         if handed_off.get("outcome") == "deferred":
             # The dependency's deadline has passed (the retry was due). Resume the standard workflow on the same PR/branch.
             return {"kind": kind, "number": number, "url": url, "phase": "code", "started": time.time(),
-                    "review_feedback": (
-                        "This task was deferred for an external dependency and is eligible again. Re-check that dependency, "
+                    "review_feedback": RESUMED_FROM_DEFERRAL + (
+                        " Re-check that dependency, "
                         "then continue the standard workflow on the existing PR and branch. If the dependency is resolved and "
                         "the tree is unchanged, a NEW `oracle` review of the same tree is valid; no artificial code or PR "
                         "description change is needed. If it is still unresolved, defer again with the controller's contract line.")}
@@ -5227,9 +5241,16 @@ class ProjectWorker:
         if not checkpoint:
             checkpoint=self.new_task_checkpoint(kind,number,url)
             # A new task never inherits another task's recovery count: the reset and the new task commit together.
+            # A resumed deferral is consumed here too: its entry stays (failures and until keep the backoff growing) but
+            # is no longer deferred, so a new root's own settled deferral is judged fresh, not as replayed text (B2).
+            resumed=self.retry_map().get(key,{})
             with self.db.write() as tx:
                 tx.clear_recovery(self.name)
                 tx.save_checkpoint(self.name,checkpoint)
+                if resumed.get("deferred") and checkpoint.get("review_feedback","").startswith(RESUMED_FROM_DEFERRAL):
+                    tx.set_retry(self.name,kind,number,failures=int(resumed.get("failures",0)),
+                                 until=float(resumed.get("until",0)),reason=str(resumed.get("reason",""))[:500],
+                                 hold_settled=bool(resumed.get("hold_settled")),deferred=False)
         if item is not None and item["status"].lower() not in ("in progress", "review"):
             self.project.set_status(item,"In Progress")
         phase=checkpoint.get("phase","code")
@@ -6223,24 +6244,27 @@ def activate_in_process(state_dir: Path, config: dict, lock_path: Path | None = 
     Holds lifecycle.lock for the whole activation (raises ActivationBusy instead of racing a transition).
     Raises StorageError or ImportRefused; the caller treats that as the fatal path (readiness withdrawn, exit 70).
     The OMO role import runs once, in its own write transaction after the schema is current: the schema 1 -> 2
-    upgrade (``migrate_existing`` commits by itself), or the build of controller.db from legacy JSON or a fresh install.
+    upgrade (``migrate_existing`` commits by itself and reports the version it started from), or the build of
+    controller.db from legacy JSON or a fresh install. Later upgrades (2 -> 3 and on) never re-import.
     When that import writes at least one role, the managed runtime is asked to restart once, under the same lock,
     because it derives its agents from the database only when it starts.
     """
     with lifecycle_lock_exclusive(lock_path or INSTALL_ROOT_LOCK):
         built = storage.activate(state_dir, config, install_root=INSTALL_ROOT, lock_held_by_caller=True)
-        upgraded = False
+        import_roles = built is not None
         if built is not None:
             LOG.info("controller.db built from legacy state: %s project(s) imported", built.get("projects", 0))
         else:
             # An existing database from an earlier release: upgrade its schema in place, under the same lock.
-            upgraded = storage.migrate_existing(state_dir / storage.DB_NAME)
+            # The one-time OMO import belongs to the schema 1 -> 2 upgrade only; later upgrades keep operator role choices.
+            previous = storage.migrate_existing(state_dir / storage.DB_NAME)
+            import_roles = previous < 2
         store = storage.Store(state_dir / storage.DB_NAME)
         try:
             imported = 0
             with store.write() as tx:
                 storage.sync_projects(tx, config)
-                if upgraded or built is not None:
+                if import_roles:
                     imported = import_omo_roles(tx)
             # The import is committed. Queue the restart before anything else that can fail (retire_legacy), so a later
             # failure cannot leave the runtime serving without the roles while the next start skips the import.
