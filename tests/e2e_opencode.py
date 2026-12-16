@@ -468,8 +468,10 @@ def _session_log(root: Path, sid: str) -> int:
                'durable': {'aggregateID': sid, 'seq': event['seq'], 'version': event['version']}}
               for event in events]
     last = events[-1]['durable'] if events else {'seq': 0, 'version': 1}
-    events.append({'type': 'log.synced', 'aggregateID': sid, 'seq': last['seq'],
-                   'version': last['version']})
+    # A store flag (event_logs_unsynced) lists sessions whose log never reaches its synced watermark.
+    if sid not in doc.get('event_logs_unsynced', []):
+        events.append({'type': 'log.synced', 'aggregateID': sid, 'seq': last['seq'],
+                       'version': last['version']})
     output = ''.join('data: ' + json.dumps(event, separators=(',', ':')) + '\n\n' for event in events)
     print(output, end='')
     return 0

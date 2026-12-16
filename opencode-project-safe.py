@@ -1364,7 +1364,7 @@ def _session_busy(session_id):
     if not isinstance(events, list):
         raise RuntimeError("Invalid durable session log")
     watermark = None
-    tools, shells, compactions = set(), 0, 0
+    durable_rows = []
     for event in events:
         if not isinstance(event, dict):
             raise RuntimeError("Malformed durable session event")
@@ -1376,6 +1376,16 @@ def _session_busy(session_id):
         durable = event.get("durable")
         if not isinstance(durable, dict) or durable.get("aggregateID") != session_id:
             continue
+        seq = durable.get("seq")
+        if not isinstance(seq, int) or isinstance(seq, bool):
+            raise RuntimeError("Invalid durable session sequence")
+        durable_rows.append((seq, event))
+    if not isinstance(watermark, int) or isinstance(watermark, bool):
+        raise RuntimeError("Session log lacks a valid synchronized watermark")
+    if any(seq > watermark for seq, _ in durable_rows):
+        raise RuntimeError("Session log has events beyond its synchronized watermark")
+    tools, shells, compactions = set(), 0, 0
+    for _, event in durable_rows:
         typ = event.get("type")
         data = event.get("data") if isinstance(event.get("data"), dict) else {}
         if typ == "session.tool.called":
@@ -1390,8 +1400,6 @@ def _session_busy(session_id):
             compactions += 1
         elif typ in ("session.compaction.ended", "session.compaction.failed"):
             compactions = max(0, compactions - 1)
-    if not isinstance(watermark, int) or isinstance(watermark, bool):
-        raise RuntimeError("Session log lacks a valid synchronized watermark")
     return bool(tools or shells or compactions)
 
 

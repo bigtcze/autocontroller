@@ -525,20 +525,24 @@ class ModelStallRecoveryTests(RecoveryBase):
         self.worker.stall = None
         fake_monitor = type('FakeMonitor', (), {})()
         fake_monitor.ensure = lambda: None
-        fake_monitor.open_requests = lambda: True
+        fake_monitor.stale_sessions = lambda: {'ses-dl'}
         fake_monitor.candidate = lambda owned, threshold_for: ('ses-dl', 'msg-1', 999.0, 'http', 900)
         fake_monitor.generation = 1
         fake_monitor.close = lambda: None
         with patch.object(m, 'ModelStallMonitor', return_value=fake_monitor), \
-             patch.object(m, 'command', side_effect=m.ControllerError('wrapper snapshot unavailable')):
+             patch.object(m, 'command', side_effect=m.ControllerError('wrapper snapshot unavailable')) as command:
             self.assertIsNone(self.worker.stall_check())
+        # The gate passed, so the snapshot really ran exactly once; a stub signature mismatch would skip it silently.
+        command.assert_called_once()
+        self.assertEqual(command.call_args.args[0][-1], '--stall-snapshot')
 
     def stub_monitor(self, *candidates):
         """A monitor whose candidate() answers come from `candidates` in order (None = nothing stalled)."""
         answers = iter(candidates)
         monitor = type('FakeMonitor', (), {})()
         monitor.ensure = lambda: None
-        monitor.open_requests = lambda owned_ids: True
+        monitor.stale_sessions = lambda: {'ses-dl'}
+        monitor.prune = lambda owned_ids: None
         monitor.candidate = lambda owned, threshold_for: next(answers)
         monitor.generation = 1
         monitor.close = lambda: None
@@ -615,7 +619,7 @@ class ModelStallRecoveryTests(RecoveryBase):
         self.seed_pending()
         previous = type('FakeMonitor', (), {})()
         previous.ensure = lambda: None
-        previous.open_requests = lambda owned_ids: False
+        previous.stale_sessions = lambda: set()
         previous.generation = 1
         closed = []
         previous.close = lambda: closed.append(True)
@@ -626,6 +630,94 @@ class ModelStallRecoveryTests(RecoveryBase):
         self.assertIsNone(self.worker.stall_check())
         self.assertEqual(closed, [True], 'the previous monitor was closed')
         self.assertIsNone(self.worker.stall, 'no monitor outlives the marker')
+
+    def real_monitor_with(self, frames, clock):
+        """A real ModelStallMonitor (fake clock, no subprocess) fed SSE frames, the way the reader thread would."""
+        monitor = m.ModelStallMonitor(['unused'], cwd=self.checkout, env={}, clock=clock)
+        monitor.ensure = lambda: None  # no stream process: the frames are fed directly
+        monitor.connected = True
+        monitor.broken = False
+        monitor.last_line = clock()
+        for frame in frames:
+            monitor.feed(frame)
+        return monitor
+
+    def heartbeat_for(self, monitor, clock, seconds):
+        """Advance the fake clock with a heartbeat every 15 s, the way a live stream stays non-silent."""
+        while seconds > 0:
+            step = min(15, seconds)
+            clock.now += step
+            seconds -= step
+            monitor.feed(': heartbeat\n')
+
+    def test_a_stalled_subagent_is_recovered_after_the_root_step_ended(self):
+        # N1: the root's step has ended, so only the child (a background subagent) has an open request. The gate must
+        # see the child on its own; the snapshot lists both sessions and the reason names the child.
+        class Clock:
+            now = 1000.0
+
+            def __call__(self):
+                return self.now
+
+        clock = Clock()
+        step = {'model': {'providerID': 'openai', 'id': 'gpt'}}
+        frames = [
+            'data: ' + json.dumps({'type': 'server.connected', 'data': {}}) + '\n',
+            'data: ' + json.dumps({'type': 'session.step.started', 'data': {
+                'sessionID': 'ses-dl', 'assistantMessageID': 'msg-root', **step}}) + '\n',
+            'data: ' + json.dumps({'type': 'session.step.ended', 'data': {'sessionID': 'ses-dl'}}) + '\n',
+            'data: ' + json.dumps({'type': 'session.step.started', 'data': {
+                'sessionID': 'ses-child', 'assistantMessageID': 'msg-child', **step}}) + '\n',
+        ]
+        monitor = self.real_monitor_with(frames, clock)
+        self.heartbeat_for(monitor, clock, 1000)
+        self.assertEqual(monitor.stale_sessions(), {'ses-child'})
+        self.seed_pending()
+        self.worker.stall_next = 0.0
+        self.worker.stall = None
+        snapshot = json.dumps({'root': 'ses-dl', 'sessions': ['ses-dl', 'ses-child'], 'jobs': [],
+                               'busy': {'ses-dl': False, 'ses-child': False}})
+        with patch.object(m, 'ModelStallMonitor', return_value=monitor), \
+             patch.object(m, 'command', return_value=snapshot) as command:
+            reason = self.worker.stall_check()
+        self.assertIsNotNone(reason, 'the stalled child must not be hidden by the finished root step')
+        self.assertIn('msg-child in ses-child', reason)
+        snapshots = [c for c in command.call_args_list if c.args[0][-1] == '--stall-snapshot']
+        self.assertEqual(len(snapshots), 1, 'exactly one wrapper snapshot for this connection')
+
+    def test_a_foreign_stale_session_costs_one_snapshot_per_connection(self):
+        # N1 (b): a stale session the snapshot does not own is remembered as foreign; the next checks on the same
+        # connection stop before the snapshot, and a new connection re-judges it.
+        class Clock:
+            now = 1000.0
+
+            def __call__(self):
+                return self.now
+
+        clock = Clock()
+        frames = [
+            'data: ' + json.dumps({'type': 'server.connected', 'data': {}}) + '\n',
+            'data: ' + json.dumps({'type': 'session.step.started', 'data': {
+                'sessionID': 'ses-other', 'assistantMessageID': 'msg-o',
+                'model': {'providerID': 'openai', 'id': 'gpt'}}}) + '\n',
+        ]
+        monitor = self.real_monitor_with(frames, clock)
+        self.heartbeat_for(monitor, clock, 1000)
+        self.seed_pending()
+        self.worker.stall_next = 0.0
+        self.worker.stall = monitor
+        snapshot = json.dumps({'root': 'ses-dl', 'sessions': ['ses-dl'], 'jobs': [],
+                               'busy': {'ses-dl': False}})
+        with patch.object(m, 'command', return_value=snapshot) as command, \
+             patch.object(m, 'ModelStallMonitor', return_value=monitor):
+            self.assertIsNone(self.worker.stall_check())
+            self.worker.stall_next = 0.0
+            self.assertIsNone(self.worker.stall_check())
+            self.worker.stall_next = 0.0
+            self.assertIsNone(self.worker.stall_check())
+        snapshots = [c for c in command.call_args_list if c.args[0][-1] == '--stall-snapshot']
+        self.assertEqual(len(snapshots), 1, 'a foreign stale session triggers one snapshot per connection')
+        self.assertEqual(self.worker.stall_foreign, {'ses-other'})
 
     def test_stall_check_is_throttled_to_the_quota_poll_interval(self):
         self.seed_pending()

@@ -221,6 +221,25 @@ class MonitorTests(unittest.TestCase):
 
 
 class ReaderTests(unittest.TestCase):
+    def test_a_live_but_silent_stream_is_restarted_with_a_new_baseline(self):
+        # S-b: the process is alive but has sent nothing for longer than the silence limit, so it may be wedged. The
+        # next ensure() replaces it (a new generation, a new baseline); a fresh, non-silent process is kept.
+        clock = Clock()
+        monitor = m.ModelStallMonitor([sys.executable, '-c', 'import time; time.sleep(60)'],
+                                      cwd=Path('.'), env={}, clock=clock)
+        self.addCleanup(monitor.close)
+        monitor.ensure()
+        first = monitor.proc
+        self.assertEqual(monitor.generation, 1)
+        monitor.ensure()  # not silent yet: kept
+        self.assertIs(monitor.proc, first)
+        self.assertEqual(monitor.generation, 1)
+        clock.now += m.STALL_SILENCE_SECONDS + 1  # silent beyond the limit while the process still runs
+        monitor.ensure()
+        self.assertIsNot(monitor.proc, first, 'a silent live stream is replaced')
+        self.assertEqual(monitor.generation, 2)
+        self.assertIsNotNone(first.wait(timeout=10), 'the replaced process is gone')
+
     def test_unexpected_error_in_feed_breaks_a_live_stream_instead_of_freezing_it(self):
         # An unhashable tool id raises TypeError inside feed(). The process stays alive (no EOF), so only the reader's
         # own failure handling can clear the "connected" state. Before S1 it could not.

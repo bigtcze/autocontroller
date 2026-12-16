@@ -1307,8 +1307,8 @@ def _stop_process_group(proc: subprocess.Popen):
             os.killpg(proc.pid, signal.SIGKILL)
     with contextlib.suppress(subprocess.TimeoutExpired):
         proc.wait(timeout=5)
-    if proc.stdout is not None:
-        proc.stdout.close()
+    # stdout is not closed here: the reader thread ends on EOF once the process is gone, and closing it under the
+    # monitor's lock could block on a pipe the reader is still draining.
 
 
 class ModelStallMonitor:
@@ -1340,10 +1340,10 @@ class ModelStallMonitor:
         with self.lock:
             if self.closed:
                 return
-            if self.proc is not None and self.proc.poll() is None and not self.broken:
-                return
-            if self.proc is not None:
-                _stop_process_group(self.proc)
+            silent = self.clock() - self.last_line > STALL_SILENCE_SECONDS
+            if self.proc is not None and self.proc.poll() is None and not self.broken and not silent:
+                return  # a live, non-silent stream is kept; a silent one may be wedged and is restarted (S-b)
+            old, self.proc = self.proc, None
             self.proc = subprocess.Popen(self.argv, cwd=self.cwd, env=self.env, stdout=subprocess.PIPE,
                                          stderr=subprocess.DEVNULL, text=True, start_new_session=True)
             self.broken = False
@@ -1352,6 +1352,8 @@ class ModelStallMonitor:
             self.generation += 1
             self.last_line = self.clock()
             proc = self.proc
+        if old is not None:
+            _stop_process_group(old)  # outside the lock: a stop may wait up to 5 s
         threading.Thread(target=self._read, args=(proc,), daemon=True).start()
 
     def _read(self, proc: subprocess.Popen):
@@ -1483,6 +1485,30 @@ class ModelStallMonitor:
                 verdict = (sid, request["id"], now - newest, transport, seconds)
         return verdict
 
+    def prune(self, owned_ids: set[str]):
+        """Drop ended sessions that no owned set needs any more: the dict stays bounded by the live tree."""
+        with self.lock:
+            ended = [sid for sid, state in self.sessions.items()
+                     if sid not in owned_ids and state["request"] is None and not state["tools"]
+                     and not state["shells"] and not state["compactions"]]
+            for sid in ended:
+                del self.sessions[sid]
+
+    def stale_sessions(self) -> set[str]:
+        """Sessions (any, not only owned) with an open request whose own progress is at least STALL_HTTP_SECONDS old.
+
+        Empty unless the stream is a complete observation: connected, not broken and not silent. This is the cheap
+        gate for the snapshot, so it must see subagent descendants that no earlier snapshot has listed (N1).
+        """
+        with self.lock:
+            if self.closed or not self.connected or self.broken:
+                return set()
+            now = self.clock()
+            if now - self.last_line > STALL_SILENCE_SECONDS:
+                return set()
+            return {sid for sid, state in self.sessions.items()
+                    if state["request"] is not None and now - state["progress"] >= STALL_HTTP_SECONDS}
+
     def open_requests(self, owned_ids: set[str]) -> bool:
         """Cheap gate before any wrapper or provider call: an owned open request whose own progress is already stale.
 
@@ -1504,7 +1530,7 @@ class ModelStallMonitor:
             self.connected = False
             self.sessions = {}
         if proc is not None:
-            _stop_process_group(proc)
+            _stop_process_group(proc)  # outside the lock, like ensure()
 
 
 class ProjectWorker:
@@ -1538,7 +1564,8 @@ class ProjectWorker:
         self.stall_next=0.0
         self.stall_generation=None
         self.stall_providers={}
-        self.stall_owned=set()  # owned session IDs from the last snapshot: descendants the gate must consider
+        self.stall_foreign=set()  # stale sessions a snapshot judged not owned: not re-snapshotted per connection (N1)
+        self.stall_generation_seen=None
         self.stuck_recovery_identity=None  # mailbox entry we could not remove: ignored until its identity changes
         self.base_branch=str(cfg.get("base_branch","main"))
         self.release_cfg=cfg.get("release",{}) or {}
@@ -1584,7 +1611,8 @@ class ProjectWorker:
             monitor.close()
         self.stall_generation = None
         self.stall_providers = {}
-        self.stall_owned = set()
+        self.stall_foreign = set()
+        self.stall_generation_seen = None
 
     def stall_provider(self, provider_id: str):
         """Cached per connection: the OpenCode provider record's stall threshold, or None when unclassifiable."""
@@ -1595,14 +1623,14 @@ class ProjectWorker:
         if provider_id not in self.stall_providers:
             quoted = urllib.parse.quote(provider_id, safe="")
             record = json.loads(command([self.openc, "api", "GET", f"/api/provider/{quoted}"],
-                                        cwd=self.directory, env=self.env(), timeout=30))
+                                        cwd=self.directory, env=self.env(), timeout=15))
             self.stall_providers[provider_id] = stall_threshold(record.get("data", record) if isinstance(record, dict) else None)
         return self.stall_providers[provider_id]
 
     def stall_snapshot(self) -> dict:
         """Owned sessions and background jobs from the wrapper's read-only --stall-snapshot. Raises when malformed."""
         snapshot = json.loads(command([sys.executable, self.wrapper, "--stall-snapshot"],
-                                      cwd=self.directory, env=self.env(), timeout=90))
+                                      cwd=self.directory, env=self.env(), timeout=45))
         sessions = snapshot.get("sessions") if isinstance(snapshot, dict) else None
         jobs = snapshot.get("jobs") if isinstance(snapshot, dict) else None
         busy = snapshot.get("busy") if isinstance(snapshot, dict) else None
@@ -1635,13 +1663,18 @@ class ProjectWorker:
                 self.stall = ModelStallMonitor([self.openc, "api", "GET", "/api/event"], cwd=self.directory,
                                                env=self.env())
             self.stall.ensure()
-            root = (self.marker() or {}).get("session_id")
-            # Cheap gate first: the owned root, plus any descendant the last snapshot listed, with a stale open request.
-            if not self.stall.open_requests({root, *self.stall_owned}):
+            if self.stall.generation != self.stall_generation_seen:
+                self.stall_foreign = set()  # a new stream starts a new observation of foreign sessions
+                self.stall_generation_seen = self.stall.generation
+            # Cheap gate first (N1): any session with a stale open request. Sessions already judged foreign by an
+            # earlier snapshot do not justify another snapshot, so a foreign session costs one snapshot per connection.
+            stale = self.stall.stale_sessions()
+            if not stale or stale <= self.stall_foreign:
                 return None
             snapshot = self.stall_snapshot()
-            self.stall_owned = set(snapshot["sessions"])
             owned = set(snapshot["sessions"])
+            self.stall_foreign |= stale - owned
+            self.stall.prune(owned)
             candidate = self.stall.candidate(owned, self.stall_provider)
             if candidate is None:
                 return None
@@ -2339,7 +2372,7 @@ class ProjectWorker:
                             stop_cause="deadline"
                         if stop_cause is None:
                             stall=self.stall_check()
-                            if stall is not None:
+                            if stall is not None and not self.stop.is_set():  # a stop that arrived meanwhile wins
                                 stall_reason=stall
                                 stop_cause="stall"
                     if stop_cause is not None:
