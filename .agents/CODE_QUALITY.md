@@ -7,6 +7,8 @@
   verification of the web tests needs that venv. `management.py`, the lifecycle
   modules and the controller never import them. Scripts in Bash with
   `set -euo pipefail`; must pass `bash -n`.
+- Web GUI (`web/`): Node and npm are dev/build-only, pinned in `mise.toml` and `web/package-lock.json`; never a runtime
+  dependency. Exact dependency pins, no linters beyond `tsc`.
 - Prefer the smallest maintainable solution that meets actual requirements.
   Reuse established tools and interfaces before adding custom mechanisms;
   avoid speculative abstractions, parallel implementations and infrastructure

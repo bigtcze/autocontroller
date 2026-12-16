@@ -1,0 +1,159 @@
+import { useEffect, useState, type ReactNode } from 'react';
+import { Group, Paper, SimpleGrid, Stack, Table, Text, Title, Button, Badge } from '@mantine/core';
+import { useQueryClient } from '@tanstack/react-query';
+import { useTranslation } from 'react-i18next';
+import { POLL_MS, useEngram, useProjects, useRuntime, useStatus, queryKeys } from '../api/queries';
+import { EmptyState, ErrorState, LoadingState } from '../components/StateViews';
+import { StatusBadge } from '../components/StatusBadge';
+import type { ProjectSummary, StatusResponse } from '../api/client';
+
+/** A real status snapshot has a controller object; an error object (e.g. {error: 'status_unavailable'}) does not. */
+function isStatusResponse(value: unknown): value is StatusResponse {
+  return typeof value === 'object' && value !== null && 'controller' in value &&
+    typeof (value as { controller: unknown }).controller === 'object';
+}
+
+/** Live project state comes from the status snapshot (same lifecycle value); /projects is the fallback. */
+function projectState(status: StatusResponse | undefined, project: ProjectSummary): string {
+  return status?.projects[project.name] ?? project.state;
+}
+
+/** Real controller state from the management API. No metrics are invented; each card shows its own error. */
+export function OverviewPage() {
+  const { t } = useTranslation();
+  const queryClient = useQueryClient();
+  const [live, setLive] = useState(false);
+  // Status is pushed by the live stream when it works; otherwise it polls. Projects come from the status snapshot too.
+  const status = useStatus({ refetchInterval: live ? false : POLL_MS });
+  const projects = useProjects();
+  const engram = useEngram();
+  const runtime = useRuntime();
+  const updatedAt = status.dataUpdatedAt ? new Date(status.dataUpdatedAt) : null;
+
+  // Live refresh: the SSE stream pushes status snapshots. A snapshot is cached only if it is a status response;
+  // an error snapshot (status_unavailable) marks the stream not live and refetches, so ErrorState shows instead.
+  useEffect(() => {
+    if (typeof EventSource === 'undefined') {
+      return;
+    }
+    const source = new EventSource('/api/v1/events');
+    source.addEventListener('status', (event) => {
+      const snapshot: unknown = JSON.parse((event as MessageEvent).data);
+      if (isStatusResponse(snapshot)) {
+        queryClient.setQueryData<StatusResponse>(queryKeys.status, snapshot);
+        setLive(true);
+      } else {
+        setLive(false);
+        void queryClient.invalidateQueries({ queryKey: queryKeys.status });
+      }
+    });
+    source.onerror = () => setLive(false);
+    return () => source.close();
+  }, [queryClient]);
+
+  const refreshAll = () => {
+    void status.refetch();
+    void projects.refetch();
+    void engram.refetch();
+    void runtime.refetch();
+  };
+
+  return (
+    <Stack gap="lg">
+      <Group justify="space-between" align="center">
+        <Title order={2}>{t('overview.title')}</Title>
+        <Group gap="xs">
+          {live ? <Badge color="green" variant="light">{t('overview.live')}</Badge> : null}
+          {updatedAt ? (
+            <Text size="xs" c="dimmed">{t('overview.lastUpdated', { time: updatedAt.toLocaleTimeString() })}</Text>
+          ) : null}
+          <Button size="xs" variant="default" onClick={refreshAll}>{t('overview.refresh')}</Button>
+        </Group>
+      </Group>
+
+      {status.isPending ? <LoadingState /> : null}
+      {status.isError ? <ErrorState error={status.error} onRetry={() => void status.refetch()} /> : null}
+
+      {status.data ? (
+        <>
+          <SimpleGrid cols={{ base: 1, sm: 2, lg: 4 }} spacing="md">
+            <StatCard title={t('overview.controller')}>
+              <StatusBadge kind="unit" value={status.data.controller.unit.state} />
+            </StatCard>
+            <StatCard title={t('overview.runtime')}>
+              <StatusBadge kind="unit" value={status.data.runtime.unit.state} />
+            </StatCard>
+            <StatCard title={t('overview.web')}>
+              <StatusBadge kind="unit" value={status.data.web.unit.state} />
+            </StatCard>
+            <StatCard title={t('overview.version')}>
+              <Text size="sm" ff="monospace">{status.data.version}</Text>
+            </StatCard>
+          </SimpleGrid>
+
+          {(status.data.pending.config === true || status.data.pending.roles === true) ? (
+            <Paper withBorder p="md" radius="md">
+              <Text size="sm">{t('overview.pendingNeedsApply')}</Text>
+            </Paper>
+          ) : null}
+        </>
+      ) : null}
+
+      <SimpleGrid cols={{ base: 1, lg: 2 }} spacing="md">
+        <Paper withBorder p="md" radius="md">
+          <Title order={4} mb="sm">{t('overview.projects')}</Title>
+          {projects.isPending ? <LoadingState /> : null}
+          {projects.isError ? <ErrorState error={projects.error} onRetry={() => void projects.refetch()} /> : null}
+          {projects.data && projects.data.projects.length === 0 ? <EmptyState message={t('overview.noProjects')} /> : null}
+          {projects.data && projects.data.projects.length > 0 ? (
+            <Table.ScrollContainer minWidth={320}>
+              <Table verticalSpacing="xs" striped={false} highlightOnHover>
+                <Table.Tbody>
+                  {projects.data.projects.map((project) => (
+                    <Table.Tr key={project.name}>
+                      <Table.Td><Text size="sm" fw={500}>{project.name}</Text></Table.Td>
+                      <Table.Td><Text size="sm" ff="monospace" c="dimmed">{project.repo ?? t('overview.noRepo')}</Text></Table.Td>
+                      <Table.Td>
+                        <StatusBadge kind="project" value={projectState(status.data, project)} />
+                      </Table.Td>
+                    </Table.Tr>
+                  ))}
+                </Table.Tbody>
+              </Table>
+            </Table.ScrollContainer>
+          ) : null}
+        </Paper>
+
+        <Paper withBorder p="md" radius="md">
+          <Title order={4} mb="sm">{t('overview.engram')}</Title>
+          {engram.isPending ? <LoadingState /> : null}
+          {engram.isError ? <ErrorState error={engram.error} onRetry={() => void engram.refetch()} /> : null}
+          {engram.data ? (
+            <Stack gap="xs">
+              <Group gap="xs"><StatusBadge kind="engram" value={engram.data.state} /></Group>
+              {engram.data.problems.map((problem) => (
+                <Text key={problem} size="sm" c="red">{problem}</Text>
+              ))}
+            </Stack>
+          ) : null}
+        </Paper>
+      </SimpleGrid>
+
+      <Paper withBorder p="md" radius="md">
+        <Title order={4} mb="sm">{t('overview.runtime')}</Title>
+        {runtime.isPending ? <LoadingState /> : null}
+        {runtime.isError ? <ErrorState error={runtime.error} onRetry={() => void runtime.refetch()} /> : null}
+        {runtime.data ? <Text size="sm" ff="monospace">{runtime.data.version}</Text> : null}
+      </Paper>
+    </Stack>
+  );
+}
+
+function StatCard({ title, children }: { title: string; children: ReactNode }) {
+  return (
+    <Paper withBorder p="md" radius="md">
+      <Text size="xs" c="dimmed" tt="uppercase" fw={600}>{title}</Text>
+      <Group gap="xs" mt={4} align="center">{children}</Group>
+    </Paper>
+  );
+}

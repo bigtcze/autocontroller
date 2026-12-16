@@ -1,6 +1,8 @@
 /config.json
 /state/
 /runtime/
+/web/node_modules/
+/web/dist/
 /onboarding.lock
 /lifecycle.lock
 __pycache__/

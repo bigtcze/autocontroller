@@ -35,7 +35,8 @@ Status: stable releases are published on GitHub (see the Releases page). Develop
 - **Web management backend** (`management.py`, `web_app.py`, `autocontroller-web.service`; #119, see
   [docs/WEB.md](../docs/WEB.md)): a local HTTP API for status, project diagnostics, recovery requests, logs, settings,
   native roles, and `apply` at a session boundary. One administrator with password login. The installer enables and
-  starts the web unit (outside `--install-only`). GUI assets are a separate Issue (#120).
+  starts the web unit (outside `--install-only`). The web GUI (`web/`, #120) is implemented with Overview and account
+  screens only; the other sections are placeholders. Packaging it into releases is #127.
 - **Bootstrap policy** (`bootstrap_policy.py`, `standards/GOLDEN_STANDARD.md`):
   versioned repository contract verified at the exact merged commit.
 - **Release artifacts** (`release_artifacts.py`, `.github/workflows/release.yml`;
@@ -55,7 +56,7 @@ Status: stable releases are published on GitHub (see the Releases page). Develop
 ## Non-goals
 
 A second controller, OIDC or other external identity, multi-user accounts and RBAC (the web service is one administrator
-only; GUI assets come from #120), a database service, Docker runtime requirement, own model/provider,
+only; GUI packaging is #127), a database service, Docker runtime requirement, own model/provider,
 sandboxing agents, managing non-GitHub forges, desktop OSes or other Linux
 distributions, unrestricted automatic adding of Issues to the Project (admission
 is explicit; see `.agents/SECURITY.md`), bypassing protections.

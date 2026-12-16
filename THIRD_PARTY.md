@@ -57,6 +57,13 @@ license texts are in `licenses/`, and each installed package carries its
 
 No third-party binaries are committed to this repository.
 
+## Web GUI fonts (build-time, bundled into `web/dist`)
+
+- Inter (https://github.com/rsms/inter) via `@fontsource/inter`: SIL Open Font License 1.1.
+- JetBrains Mono (https://github.com/JetBrains/JetBrainsMono) via `@fontsource/jetbrains-mono`: SIL Open Font License 1.1.
+
+Both are self-hosted; the GUI loads no fonts from a remote origin.
+
 ## External dependencies (not bundled)
 
 GitHub CLI and

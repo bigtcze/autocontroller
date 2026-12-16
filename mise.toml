@@ -8,6 +8,9 @@ min_version = "2026.1.0"
 
 [tools]
 ruff = "0.17.7"
+# Node is dev/CI/build-only tooling for the web GUI (web/). It is never a runtime dependency of the controller or
+# the web service; the release output is static files in web/dist.
+node = "24.24.0"
 
 [tasks.syntax]
 description = "Byte-compile, shell-syntax and JSON checks"
@@ -21,6 +24,11 @@ run = "ruff check"
 description = "Full offline regression suite in an isolated HOME with blocking shims"
 run = "bash scripts/offline-tests.sh"
 
+[tasks.web]
+description = "Web GUI: npm ci (lockfile), TypeScript check, Vitest, production build (dev/CI only)"
+dir = "web"
+run = ["npm ci --no-audit --no-fund", "npm run typecheck", "npm test", "npm run build"]
+
 [tasks.ci]
 description = "Everything the required PR check runs"
-depends = ["syntax", "lint", "test"]
+depends = ["syntax", "lint", "test", "web"]

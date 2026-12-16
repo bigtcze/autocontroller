@@ -24,6 +24,9 @@ Git config, removes GitHub/provider tokens, and puts failing shims for `gh`,
   API-fault sessions (`tests/test_e2e_active_sessions.py`; live OpenCode timing
   remains a gap); Engram runtime with fake binaries and temporary
   SQLite stores and a private temporary socket.
+- **Web GUI** (#120): `web/` Vitest + Testing Library suites (`src/**/*.test.tsx`) with `fetch` mocked at the network
+  boundary (auth, 401 redirect, overview errors, navigation, theme, JSON editor), run by `mise run web` and therefore
+  `mise run ci`. Browser checks against the built app are manual (not in CI).
 - **Web service** (#119): `tests/test_management.py` (pure services with fakes:
   auth, sessions, throttle, settings, roles, apply op with patched lifecycle,
   apply launch timeout) and `tests/test_web_service.py` (HTTP against the real

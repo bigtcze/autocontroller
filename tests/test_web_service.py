@@ -299,7 +299,11 @@ class WebServiceTests(WebTestBase):
         self.assertEqual(headers.get('x-content-type-options'), 'nosniff')
         self.assertEqual(headers.get('x-frame-options'), 'DENY')
         self.assertEqual(headers.get('referrer-policy'), 'same-origin')
-        self.assertIn("default-src 'self'", headers.get('content-security-policy', ''))
+        csp = headers.get('content-security-policy', '')
+        self.assertIn("default-src 'self'", csp)
+        self.assertIn("style-src 'self' 'unsafe-inline'", csp)
+        self.assertNotIn("script-src", csp, 'scripts fall back to default-src self; no inline or eval allowed')
+        self.assertNotIn('unsafe-eval', csp)
         self.assertEqual(headers.get('cache-control'), 'no-store')
         self.assertNotIn('server', headers)
 
