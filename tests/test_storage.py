@@ -319,7 +319,13 @@ class RetryAndRuntimeTests(unittest.TestCase):
         with store.write() as tx:
             tx.set_retry("demo", "issue", 7, failures=2, until=9.0, reason="x", hold_settled=True)
         self.assertEqual(store.load_retries("demo"), {"issue:7": {"failures": 2, "until": 9.0, "reason": "x",
-                                                                 "hold_settled": True}})
+                                                                 "hold_settled": True, "deferred": False}})
+        with store.write() as tx:
+            tx.set_retry("demo", "issue", 7, failures=1, until=99.0, reason="deferred: vendor", deferred=True)
+        self.assertEqual(store.load_retries("demo")["issue:7"]["deferred"], True)
+        with store.write() as tx:
+            tx.set_retry("demo", "issue", 7, failures=2, until=9.0, reason="x")  # an ordinary retry resets it
+        self.assertEqual(store.load_retries("demo")["issue:7"]["deferred"], False)
         with store.write() as tx:
             tx.clear_retry("demo", "issue", 7)
         self.assertEqual(store.load_retries("demo"), {})
@@ -724,6 +730,7 @@ class RoleModelTests(unittest.TestCase):
         path = new_db(self)
         conn = sqlite3.connect(path)
         conn.execute("DROP TABLE role_models")
+        conn.execute("ALTER TABLE retries DROP COLUMN deferred")  # a database created before schema 3
         conn.execute("PRAGMA user_version = 1")
         conn.commit()
         conn.close()
@@ -731,7 +738,7 @@ class RoleModelTests(unittest.TestCase):
 
     def test_fresh_database_has_the_role_table_and_reads_empty(self):
         path = new_db(self)
-        self.assertEqual(storage.user_version(storage.connect(path, readonly=True)), 2)
+        self.assertEqual(storage.user_version(storage.connect(path, readonly=True)), storage.SCHEMA_VERSION)
         self.assertEqual(storage.read_role_models(path), {})
 
     def test_schema_one_database_reads_empty_and_is_not_modified_by_a_read(self):
@@ -783,10 +790,29 @@ class RoleModelTests(unittest.TestCase):
         self.assertTrue(storage.migrate_existing(path), "the upgrade reports that it ran")
         conn = sqlite3.connect(path)
         self.addCleanup(conn.close)
-        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 2)
+        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], storage.SCHEMA_VERSION)
         self.assertEqual(conn.execute("SELECT origin FROM meta").fetchone()[0], "fresh")
         self.assertEqual(storage.read_role_models(path), {})
         self.assertFalse(storage.migrate_existing(path), "a current database is not upgraded again")
+
+    def test_schema_two_database_upgrades_in_place_and_keeps_retries_as_not_deferred(self):
+        path = new_db(self)
+        store = storage.Store(path)
+        self.addCleanup(store.close)
+        with store.write() as tx:
+            tx.upsert_project({"name": "demo", "repo": REPO, "checkout": CHECKOUT})
+            tx.set_retry("demo", "issue", 7, failures=3, until=42.0, reason="old")
+        store.close()
+        conn = sqlite3.connect(path)
+        conn.execute("ALTER TABLE retries DROP COLUMN deferred")
+        conn.execute("PRAGMA user_version = 2")
+        conn.commit()
+        conn.close()
+        self.assertTrue(storage.migrate_existing(path))
+        store = storage.Store(path, readonly=True)
+        self.addCleanup(store.close)
+        self.assertEqual(store.load_retries("demo"), {"issue:7": {"failures": 3, "until": 42.0, "reason": "old",
+                                                                  "hold_settled": False, "deferred": False}})
 
     def test_migrate_existing_refuses_a_newer_schema_without_modifying_it(self):
         path = new_db(self)

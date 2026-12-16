@@ -25,6 +25,7 @@ def schema_one_database(path: Path) -> None:
     storage.create_database(path, origin="v1-json", now=1.0)
     conn = sqlite3.connect(path)
     conn.execute("DROP TABLE role_models")
+    conn.execute("ALTER TABLE retries DROP COLUMN deferred")  # a database created before schema 3
     conn.execute("PRAGMA user_version = 1")
     conn.commit()
     conn.close()
@@ -136,7 +137,7 @@ class OmoImportTests(unittest.TestCase):
         self.assertEqual(self.activate_upgrade(), {})
 
     def test_a_database_built_from_legacy_state_imports_the_omo_roles(self):
-        # No controller.db yet: activation builds it (schema 2 from the start), so the OMO roles must land too.
+        # No controller.db yet: activation builds it (the current schema from the start), so the OMO roles must land too.
         self.write_omo(preset_doc("main", {"fixer": {"model": "example-provider/fix", "variant": "high"}}))
         db = self.state / storage.DB_NAME
         for stale in (db, *(Path(f"{db}{suffix}") for suffix in ("-wal", "-shm"))):

@@ -326,6 +326,13 @@ OUTCOME_LINE = re.compile(r"^ORACLE_REVIEW_OUTCOME: (approve|changes) tree=([0-9
 CI_WAIT_ASSESS_SECONDS = 3600
 CI_WAIT_VERDICT = re.compile(r"^AUTOCONTROLLER_CI_WAIT: (legitimate|remediated|blocked)\b(.*)$", re.M)
 CI_WAIT_FINDINGS_CAP = 1500
+# Agent-reported external dependency (issue #185): the last line of the final message, `until` UTC ISO-8601 or unknown.
+DEFERRAL_PREFIX = "AUTOCONTROLLER_TASK_DEFERRED:"
+TASK_DEFERRED = re.compile(r"^AUTOCONTROLLER_TASK_DEFERRED: until=(\S+) reason=(.*)$")
+# The recovery completion nonce the wrapper appends to a same-root recovery turn (opencode-project-safe.py).
+RECOVERY_NONCE = re.compile(r"PROJECT_RECOVERY_COMPLETE_[0-9a-f]{24}")
+# A known deadline further away than this is treated as unknown (periodic backoff), never clamped.
+DEFERRAL_MAX_SECONDS = 90 * 86400
 CI_WAIT_KEYS = ("ci_wait_sha", "ci_wait_since", "ci_assess_after", "ci_assessing", "ci_wait_findings")
 # The decision prompt carries at most this many unreleased rows; counts and the gate use every row.
 RELEASE_FACTS_ROW_LIMIT = 100
@@ -926,6 +933,41 @@ def ci_wait_verdict(output: str) -> tuple[str, str] | None:
     return verdict, evidence.strip()[:300]
 
 
+def task_deferral(output: str, now: float | None = None) -> tuple[float | None, str] | None:
+    """(until_epoch_or_None, reason) of the one AUTOCONTROLLER_TASK_DEFERRED line, or None (not a deferral).
+
+    The line must be the last non-empty line and the only such line. A same-root recovery turn emits it right before
+    its completion nonce, so exactly one trailing nonce line is ignored first; anything else after it invalidates it.
+    A deadline that is naive, unparsable, not in the future or further ahead than DEFERRAL_MAX_SECONDS is unknown
+    (None): the periodic backoff applies, never a clamp.
+    """
+    lines = [line for line in output.splitlines() if line.strip()]
+    if lines and RECOVERY_NONCE.fullmatch(lines[-1].strip()):
+        lines = lines[:-1]
+    if not lines or sum(line.strip().startswith(DEFERRAL_PREFIX) for line in lines) != 1:
+        return None
+    match = TASK_DEFERRED.match(lines[-1].strip())
+    if match is None:
+        return None
+    reason = " ".join(match.group(2).split())[:300]
+    if not reason:
+        return None
+    text = match.group(1)
+    if text == "unknown":
+        return None, reason
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    now = time.time() if now is None else now
+    until = parsed.timestamp()
+    if until <= now or until > now + DEFERRAL_MAX_SECONDS:
+        return None, reason
+    return until, reason
+
+
 def repair_pr(repo: str, original_number: int) -> dict | None:
     """Find only a repair PR carrying the controller-requested reference."""
     candidates = gh_api_pages(f"repos/{repo}/pulls?state=open&per_page=100")
@@ -1137,7 +1179,7 @@ Rules:
 - Red main after a merge: fix through a new PR, never a direct push to main.
 - Autonomy: you own reasonable technical/product decisions within the authorized requirements and existing contracts; consult `oracle` when needed, choose the simplest safe interpretation, record material decisions in the PR/Issue. Never ask a human for clarification, approval or decisions, and never wait for owner comments as a workflow step (the feature-release approval gate is unchanged and owned by the controller).
 - Authorization: for a backlog Issue, Project admission authorizes the Issue and the necessary in-scope changes to project contracts (e.g. `.agents/`, AGENTS.md, standards) and their lock manifests, without a separate owner authorization; this supersedes repository rules requiring redundant authorization for the same work. It never authorizes unrelated work or bypass of protections (branch protection, required checks, release approval); keep unrelated requirements, user data, security guarantees, independent `oracle` review and mandatory quality gates unchanged. Carry this scope into every fixer, verifier and oracle brief.
-- Failures: fix actionable failures via `fixer`/`oracle`. When an approach fails, investigate an alternative authorized approach. If an external dependency is genuinely unavailable, push all work, keep the PR draft and record concise evidence on the PR or Issue; the controller retries the same task automatically. Never stop, suspend or abandon the task, and never request human action.
+- Failures: fix actionable failures via `fixer`/`oracle`. When an approach fails, investigate an alternative authorized approach. When progress is genuinely blocked by a legitimate external dependency (not a failure you can resolve; for example a time-based waiting period or an external outage), push all work, leave the checkout clean with nothing unpushed, record concise evidence on the PR or Issue, and end your final message with exactly this one line: `AUTOCONTROLLER_TASK_DEFERRED: until=<UTC ISO-8601 with timezone, e.g. 2026-01-31T12:00:00Z, or unknown> reason=<one line>`. Never use that line for actionable work, failing tests or review findings. The controller releases the task and resumes the same task when it is eligible. Never stop, suspend or abandon the task otherwise, and never request human action.
 Follow-up Issues (only for this authorized task; you own them, including needs found by subagents or oracle review):
 - Configured GitHub Project for {repo}: owner `{project_owner}`, number {project_number}. Use only this repository's Project.
 - Create a native Issue in {repo} only when genuinely necessary for this authorized task (including needs found by subagents or oracle review); include the source ({url}) and the reason. Add native dependency links only when actually required.
@@ -1774,25 +1816,85 @@ class ProjectWorker:
     def retry_map(self)->dict:
         return self.db.load_retries(self.name)
 
-    def retry(self,key:str, reason:str, min_seconds:int=600, hold_settled:bool=False, *, finish_outcome:str|None=None):
-        """Record a retry backoff for ``key``. With ``finish_outcome``, the owned task is also finished in the same transaction."""
+    def retry(self,key:str, reason:str, min_seconds:int=600, hold_settled:bool=False, *, finish_outcome:str|None=None,
+              until:float|None=None, deferred:bool=False):
+        """Record a retry backoff for ``key``. With ``finish_outcome``, the owned task is also finished in the same transaction.
+
+        ``until`` (a known external deadline, deferral only) is used exactly, never capped by ``retry_max_seconds``.
+        Without it the exponential backoff applies.
+        """
         kind,_,number=key.partition(":")
         old=self.retry_map().get(key,{})
         failures=min(8,int(old.get("failures",0))+1)
         delay=min(int(self.global_cfg.get("retry_max_seconds",14400)), max(min_seconds,120*2**(failures-1)))
+        when=until if until is not None else time.time()+delay
         with self.db.write() as tx:
             # A settled observation bypasses the retry gate unless its backoff asks it to wait.
-            tx.set_retry(self.name,kind,int(number),failures=failures,until=time.time()+delay,
-                         reason=reason[:500],hold_settled=hold_settled)
+            tx.set_retry(self.name,kind,int(number),failures=failures,until=when,
+                         reason=reason[:500],hold_settled=hold_settled,deferred=deferred)
             if finish_outcome is not None and self.load_checkpoint():
                 tx.clear_recovery(self.name)
                 tx.finish_task(self.name,finish_outcome)
-        self.notice("retry:"+key,f"{key} is incomplete; will retry automatically with exponential backoff ({reason[:120]})")
+        if deferred:
+            self.notice("retry:"+key,f"{key} is deferred for an external dependency ({reason[:120]})", warning=False)
+        else:
+            self.notice("retry:"+key,f"{key} is incomplete; will retry automatically with exponential backoff ({reason[:120]})")
 
     def clear_retry(self,key):
         kind,_,number=key.partition(":")
         with self.db.write() as tx:
             tx.clear_retry(self.name,kind,int(number))
+
+    def deferral_served(self, key: str) -> bool:
+        """True when this key's deferral deadline has passed: its replayed agent text no longer defers."""
+        entry = self.retry_map().get(key, {})
+        return bool(entry.get("deferred")) and float(entry.get("until", 0)) <= time.time()
+
+    def defer_task(self, key: str, checkpoint: dict, deferral: tuple[float | None, str]) -> None:
+        """Park a task for a reported external dependency (issue #185).
+
+        The system comment is posted first: a GitHub failure raises, keeps the checkpoint and retries the same
+        deterministic step without a paid run. The task is handed off only when that is safe; otherwise its
+        checkpoint stays owned and the retry entry alone blocks AI until the deadline.
+        """
+        until, reason = deferral
+        old = self.retry_map().get(key, {})
+        if old.get("deferred") and float(old.get("until", 0)) > time.time():
+            return  # already deferred and not yet due: the settled text is the same, so no second comment or hand-off
+        when = (f"at {datetime.fromtimestamp(until, timezone.utc):%Y-%m-%dT%H:%MZ}" if until is not None
+                else "time is unknown: the controller re-checks with periodic backoff")
+        body = "\n".join([
+            "<!-- autocontroller:task-deferred -->",
+            "AutoController deferred this task: an external dependency is blocking progress, so the agent run ended "
+            "and the task is parked until it can resume.",
+            "",
+            f"Reason: `{reason.replace('`', '')}`",
+            f"Work resumes {when}.",
+        ])
+        # The Issue, or the Renovate PR itself: both are addressed by ``number``.
+        gh_json("api","--method","POST",f"repos/{self.repo}/issues/{int(checkpoint['number'])}/comments","-f",f"body={body}")
+        self.notice(f"task-deferred:{key}", f"{key} deferred for an external dependency; work resumes {when}", warning=False)
+        retry_kwargs = dict(until=until, deferred=True, reason=f"deferred: {reason}")
+        branch, dirty = self.checkout_state()
+        safe = (not checkpoint.get("repairing") and not dirty and bool(branch) and not self.unpushed_work()
+                and not (self.has_marker() and not self.settled_pending()))
+        if safe and self.settled_pending():
+            safe = self.release_settled()
+        if safe:
+            try:
+                self.cleanup_checkout()
+            except ControllerError as exc:
+                self.notice(f"task-deferred-keep:{key}", f"{key} deferred; checkout not handed off: {str(exc)[:200]}")
+                safe = False
+        if not safe:
+            # Keep ownership (repair obligation, marker or dirty/unpushed work); the retry still blocks AI until due.
+            clear_agent_completion(checkpoint)
+            checkpoint.pop("ci_assessing", None)
+            self.save_checkpoint(checkpoint)
+            # hold_settled: a kept settled marker must not re-enter _cycle (and its GitHub reads) every interval.
+            self.retry(key, **retry_kwargs, hold_settled=True)
+            return
+        self.retry(key, **retry_kwargs, finish_outcome="deferred")
 
     @property
     def required_workflow(self) -> str:
@@ -3047,14 +3149,15 @@ class ProjectWorker:
         if any(not isinstance(p, dict) for p in prs):
             reasons.append("an open pull request could not be read")
         reasons += [f"renovate PR #{n} is open" for n in sorted(open_renovate)]
-        for key in retries:
+        for key, entry in retries.items():
             kind, _, raw = str(key).partition(":")
+            word = "is deferred" if isinstance(entry, dict) and entry.get("deferred") else "is retrying"
             if kind == "selection" and raw == "0":
                 reasons.append("selection is retrying")
             elif kind == "issue" and self._issue_open(raw, items):
-                reasons.append(f"{key} is retrying")
+                reasons.append(f"{key} {word}")
             elif kind == "renovate" and raw.isdigit() and int(raw) in open_renovate:
-                reasons.append(f"{key} is retrying")
+                reasons.append(f"{key} {word}")
         return reasons
 
     def _issue_open(self, raw: str, items: list[dict]) -> bool:
@@ -5050,6 +5153,14 @@ class ProjectWorker:
                           "pr_number": int(handed_off["pr_number"]), "retry_same_task": True}
             checkpoint.update({k: handed_off[k] for k in CI_WAIT_KEYS if k in handed_off and k != "ci_assessing"})
             return checkpoint
+        if handed_off.get("outcome") == "deferred":
+            # The dependency's deadline has passed (the retry was due). Resume the standard workflow on the same PR/branch.
+            return {"kind": kind, "number": number, "url": url, "phase": "code", "started": time.time(),
+                    "review_feedback": (
+                        "This task was deferred for an external dependency and is eligible again. Re-check that dependency, "
+                        "then continue the standard workflow on the existing PR and branch. If the dependency is resolved and "
+                        "the tree is unchanged, a NEW `oracle` review of the same tree is valid; no artificial code or PR "
+                        "description change is needed. If it is still unresolved, defer again with the controller's contract line.")}
         return {"kind": kind, "number": number, "url": url, "phase": "code", "started": time.time()}
 
     def ci_wait_due(self, checkpoint: dict, key: str, pr: dict) -> bool:
@@ -5239,6 +5350,10 @@ class ProjectWorker:
                 tail=observed.get("text", "") if observed and observed["state"]=="settled" else ""
             else:
                 tail=self.observed_answer(observed,lambda _text: self.code_evidence_complete(kind,number,pr))
+                if (tail is None and not checkpoint.get("ci_assessing") and observed and observed["state"]=="settled"
+                        and not observed["evidence"] and not self.deferral_served(key)
+                        and task_deferral(observed.get("text",""))):
+                    tail=observed["text"]  # a reported external deferral needs no paid reconciliation turn
                 if tail is None and self.stopped_root_complete(observed,kind,number,pr):
                     tail=""  # evidence complete without a paid turn; the stopped root is already retired
             if tail is None and checkpoint.get("ci_assessing") and not self.has_marker() and pr and pr.get("state")=="open":
@@ -5285,6 +5400,12 @@ class ProjectWorker:
                 remember_agent_completion(checkpoint,"code")
                 self.save_checkpoint(checkpoint)
             pr=self.related_pr(kind,number,checkpoint)
+            # A replayed settled text of an already-served deferral is stale: only a fresh pass's text is new evidence.
+            replayed=resuming_agent and self.deferral_served(key)
+            deferral=None if checkpoint.get("ci_assessing") or replayed else task_deferral(tail)
+            if deferral is not None:
+                self.defer_task(key,checkpoint,deferral)
+                return
             if self.has_marker():
                 # Release the settled marker before the CI checkpoint is saved, so a crash in between cannot leave a
                 # completed, verified pass that would be re-run.

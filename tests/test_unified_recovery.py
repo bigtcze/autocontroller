@@ -340,7 +340,8 @@ class PromptContractTests(unittest.TestCase):
         text = m.work_prompt('example-owner/alpha', 'issue', 12, URL, project_owner='example-owner', project_number=1)
         self.assertNotIn('AUTOCONTROLLER_BLOCKED', text)
         self.assertIn('investigate an alternative authorized approach', text)
-        self.assertIn('the controller retries the same task automatically', text)
+        self.assertIn('AUTOCONTROLLER_TASK_DEFERRED: until=', text)
+        self.assertIn('Never use that line for actionable work', text)
         self.assertIn('never request human action', text)
 
     def test_recovery_prompt_has_no_blocked_marker(self):

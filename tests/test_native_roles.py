@@ -271,13 +271,16 @@ class RolesSetRefusesSchemaOne(unittest.TestCase):
             return str(caught.exception)
 
     def test_schema_one_database_is_refused_and_left_unchanged(self):
+        import storage
         message = self._roles_set_on(1)
-        self.assertIn('controller.db is at schema 1, not 2', message)
+        self.assertIn(f'controller.db is at schema 1, not {storage.SCHEMA_VERSION}', message)
         self.assertIn('start autocontroller once to upgrade', message)
 
     def test_a_newer_schema_is_named_with_the_supported_range_not_an_upgrade_hint(self):
-        message = self._roles_set_on(3)
-        self.assertIn('controller.db is at schema 3; this release supports 2', message)
+        import storage
+        newer = storage.SCHEMA_VERSION + 1
+        message = self._roles_set_on(newer)
+        self.assertIn(f'controller.db is at schema {newer}; this release supports {storage.SCHEMA_VERSION}', message)
         self.assertNotIn('upgrade', message)
 
 

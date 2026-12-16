@@ -205,7 +205,9 @@ Foreground work is not visible in the SSE state after a reconnect, a first conne
 
 All controller state lives in one SQLite database, `state/controller.db` (mode 0600; `state/` is 0700). `storage.py` is the only module that runs SQL. Callers use typed operations: reads go through `Store`, and writes go through `with store.write() as tx:`, which runs one `BEGIN IMMEDIATE` transaction per call. Connections are per thread and use `foreign_keys=ON`, `synchronous=FULL`, `busy_timeout=5000` and `journal_mode=WAL`. Read-only opens (`status`, `doctor`, `remove` checks) use a `mode=ro` URI and never migrate or write. *Enforced.*
 
-Schema version 1 is recorded in `PRAGMA user_version`. Migrations are an ordered list, each applied in its own transaction together with its `user_version` bump. A database whose version is not in `SCHEMA_READ_WRITE` is refused, never recreated or cleared.
+The schema version (currently 3) is recorded in `PRAGMA user_version`. Migrations are an ordered list, each applied in its own transaction together with its `user_version` bump. A database whose version is not in `SCHEMA_READ_WRITE` is refused, never recreated or cleared.
+
+Schema 3 adds `retries.deferred`: a structured flag, not text, that marks a retry entry as an external dependency reported by the agent (issue #185). A completed agent run ends with the one line `AUTOCONTROLLER_TASK_DEFERRED: until=<UTC ISO-8601 or unknown> reason=<one line>`, the last non-empty line of its final message. The controller then posts a system comment on the Issue (or the Renovate PR), releases the settled marker and checkout, and finishes the task with outcome `deferred`. The retry blocks selection and release until `until` exactly; an unknown or out-of-range deadline uses the exponential backoff. When due, the task resumes the standard `code` workflow on the same PR and branch.
 
 | Table | Contents | Written by |
 | --- | --- | --- |

@@ -897,6 +897,107 @@ class Gates(unittest.TestCase):
         self.assertIn('BLOCKER',notice)
         self.assertIn('still behind',notice)
 
+    # A deadline 30 days ahead: inside DEFERRAL_MAX_SECONDS, and far beyond the retry_max_seconds used below.
+    DEFER_UNTIL=m.datetime.fromtimestamp(time.time()+30*86400,m.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+    DEFER_LINE=f'AUTOCONTROLLER_TASK_DEFERRED: until={DEFER_UNTIL} reason=waiting for the vendor cooldown'
+
+    def test_deferral_line_parser_accepts_only_one_valid_last_line(self):
+        now=time.time()
+        self.assertEqual(m.task_deferral(f'done\n{self.DEFER_LINE}')[1],'waiting for the vendor cooldown')
+        self.assertIsNone(m.task_deferral(f'{self.DEFER_LINE}\nmore text'))  # not the last line
+        self.assertIsNone(m.task_deferral(f'{self.DEFER_LINE}\n{self.DEFER_LINE}'))  # duplicate
+        nonce='PROJECT_RECOVERY_COMPLETE_'+'0'*24
+        self.assertEqual(m.task_deferral(f'{self.DEFER_LINE}\n{nonce}')[1],'waiting for the vendor cooldown')  # recovery turn
+        self.assertIsNone(m.task_deferral(f'{self.DEFER_LINE}\n{nonce}\ntrailing text'))  # anything after the nonce invalidates
+        self.assertIsNone(m.task_deferral(f'AUTOCONTROLLER_TASK_DEFERRED: until={self.DEFER_UNTIL}'))  # no reason
+        self.assertIsNone(m.task_deferral('AUTOCONTROLLER_TASK_DEFERRED: until=2099-01-31T12:00:00 reason=naive'))
+        self.assertIsNone(m.task_deferral('AUTOCONTROLLER_TASK_DEFERRED: until=soon reason=malformed'))
+        self.assertEqual(m.task_deferral('AUTOCONTROLLER_TASK_DEFERRED: until=unknown reason=outage'),(None,'outage'))
+        past='AUTOCONTROLLER_TASK_DEFERRED: until=2000-01-01T00:00:00Z reason=old'
+        self.assertEqual(m.task_deferral(past,now=now),(None,'old'))  # past deadline: periodic backoff, not a clamp
+        far=f'AUTOCONTROLLER_TASK_DEFERRED: until={m.datetime.fromtimestamp(now+200*86400,m.timezone.utc):%Y-%m-%dT%H:%M:%SZ} reason=far'
+        self.assertEqual(m.task_deferral(far,now=now),(None,'far'))  # beyond DEFERRAL_MAX_SECONDS: unknown
+
+    def test_deferral_hands_off_clean_task_with_deadline_beyond_retry_cap(self):
+        # The known deadline is used exactly, even when it is later than retry_max_seconds would ever allow.
+        self.stage('code',review_feedback='x')
+        self.w.global_cfg['retry_max_seconds']=60
+        self.agent_output=(0,f'Waiting on the vendor cooldown.\n{self.DEFER_LINE}')
+        self.patches()
+        with patch.object(m,'gh_json',return_value={}) as post, \
+             patch.object(self.w,'checkout_state',return_value=('main',False)), \
+             patch.object(self.w,'unpushed_work',return_value=False):
+            self.w._cycle('issue',11,URL,None)
+        self.assertEqual(post.call_args.args[:2],('api','--method'))
+        self.assertIn('repos/org/demo/issues/11/comments',post.call_args.args)
+        body=[a for a in post.call_args.args if a.startswith('body=')][0]
+        self.assertIn('<!-- autocontroller:task-deferred -->',body)
+        self.assertIn('waiting for the vendor cooldown',body)
+        self.assertFalse(bool(cdb.read_checkpoint(self.w)))
+        retry=self.w.retry_map()['issue:11']
+        self.assertTrue(retry['deferred'])
+        self.assertEqual(retry['until'],m.datetime.strptime(self.DEFER_UNTIL,'%Y-%m-%dT%H:%M:%SZ')
+                         .replace(tzinfo=m.timezone.utc).timestamp())
+        self.assertEqual(self.w.db.load_latest_finished_checkpoint(self.w.name,'issue',11)['outcome'],'deferred')
+        self.assertFalse(self.w.project_retry_due('issue:11'))  # the deferred retry gate holds until the deadline
+        self.assertEqual(len(self.agent_calls),1,'the one agent pass that reported the deferral; no further AI run')
+        self.assertEqual(post.call_count,1)
+
+    def test_settled_observed_deferral_is_honored_without_a_paid_turn(self):
+        # A settled root with empty evidence whose text carries a valid deferral: no reconciliation turn, comment posted,
+        # task deferred. The observation is injected through _cycle's own observed argument.
+        self.stage('code',review_feedback='x')
+        observed={'state':'settled','evidence':[],'text':f'Waiting on the vendor cooldown.\n{self.DEFER_LINE}'}
+        self.patches()
+        with patch.object(m,'gh_json',return_value={}) as post, \
+             patch.object(self.w,'has_marker',return_value=False), \
+             patch.object(self.w,'settled_pending',return_value=False), \
+             patch.object(self.w,'unpushed_work',return_value=False), \
+             patch.object(self.w,'project_retry_due',return_value=True):
+            self.w._cycle('issue',11,URL,None,observed=observed)
+        self.assertEqual(self.agent_calls,[],'a settled deferral needs no run_wrapper call')
+        self.assertEqual(post.call_count,1)
+        self.assertIn('issues/11/comments',' '.join(map(str,post.call_args.args)))
+        self.assertTrue(self.w.retry_map()['issue:11']['deferred'])
+        self.assertEqual(self.w.db.load_latest_finished_checkpoint(self.w.name,'issue',11)['outcome'],'deferred')
+
+    def test_unknown_deadline_defers_on_exponential_backoff_not_a_clamp(self):
+        self.stage('code',review_feedback='x')
+        self.agent_output=(0,'AUTOCONTROLLER_TASK_DEFERRED: until=unknown reason=vendor outage')
+        self.patches()
+        before=time.time()
+        with patch.object(m,'gh_json',return_value={}), \
+             patch.object(self.w,'checkout_state',return_value=('main',False)), \
+             patch.object(self.w,'unpushed_work',return_value=False):
+            self.w._cycle('issue',11,URL,None)
+        retry=self.w.retry_map()['issue:11']
+        self.assertTrue(retry['deferred'])
+        self.assertEqual(retry['failures'],1)
+        self.assertGreater(retry['until'],before+60)  # the first exponential step (120 s floor), not a deadline
+        self.assertLessEqual(retry['until'],time.time()+self.w.global_cfg.get('retry_max_seconds',14400)+1)
+
+    def test_deferral_with_repairing_checkpoint_keeps_checkpoint_and_blocks_until_deadline(self):
+        self.stage('code',repairing=True,review_feedback='Fix failing main CI')
+        self.agent_output=(0,self.DEFER_LINE)
+        self.patches()
+        with patch.object(m,'gh_json',return_value={}), \
+             patch.object(self.w,'checkout_state',return_value=('main',False)), \
+             patch.object(self.w,'unpushed_work',return_value=False):
+            self.w._cycle('issue',11,URL,None)
+        cp=cdb.read_checkpoint(self.w)
+        self.assertTrue(cp['repairing'])
+        self.assertTrue(self.w.retry_map()['issue:11']['deferred'])
+        self.assertTrue(self.w.retry_map()['issue:11']['hold_settled'])  # a kept settled marker waits, not polls
+
+    def test_resumed_deferred_task_restarts_code_with_eligibility_feedback(self):
+        self.stage('code')
+        with self.w.db.write() as tx:
+            tx.finish_task('demo','deferred')
+        cp=self.w.new_task_checkpoint('issue',11,URL)
+        self.assertEqual(cp['phase'],'code')
+        self.assertIn('eligible again',cp['review_feedback'])
+        self.assertIn('NEW `oracle` review',cp['review_feedback'])
+
 class BranchDivergenceTests(unittest.TestCase):
     def test_only_explicit_behind_or_dirty_is_divergence(self):
         self.assertEqual(m.branch_divergence({'mergeable_state':'behind'}),'behind')
