@@ -339,6 +339,18 @@ EXTERNAL_WAIT_REASON = re.compile(
 EXTERNAL_WAIT_HORIZON_SECONDS = 30 * 86400
 EXTERNAL_WAIT_REASON_CAP = 200
 EXTERNAL_WAIT_RETRY_PREFIX = "external wait: "
+# Deterministic system comments for a committed wait (issue #181 slice 2). The marker is the adoption key: a
+# viewer-authored comment carrying the same subject and digest is an earlier delivery, never a state source.
+EXTERNAL_WAIT_NOTICE_MARKER = "<!-- autocontroller:external-wait subject={subject} state={digest} -->"
+EXTERNAL_WAIT_RESUME_MARKER = "<!-- autocontroller:external-wait-resumed subject={subject} state={digest} -->"
+EXTERNAL_WAIT_NOTICE_PREFIX = "external-wait-notify:"
+EXTERNAL_WAIT_RESUME_PREFIX = "external-wait-resumed:"
+EXTERNAL_WAIT_RESUME_PENDING = "external-wait-resume-pending:"
+# The committed reason of the last deferral of a subject. It outlives the retry row (cleared when work restarts), so a
+# later resumption can still name the wait it ends.
+EXTERNAL_WAIT_LAST_PREFIX = "external-wait-last:"
+# Start of the controller-written feedback of a task that resumes from a committed wait (not agent text).
+EXTERNAL_WAIT_RESUME_FEEDBACK = "This task was deferred for an external wait"
 DRAFT_PR_FEEDBACK = (
     "The PR remains draft: continue the same task. Finish implementation and complete required local "
     "verification, then independent `oracle` review before marking it ready for merge. If an approach failed or an "
@@ -993,6 +1005,46 @@ def parse_external_wait_reason(text: str) -> dict | None:
     except ValueError:
         return None
     return {"pr": int(pr), "head": head, "until": when, "reason": reason}
+
+
+def external_wait_digest(wait: dict, token: str = "") -> str:
+    """Digest of one committed wait binding (PR, head, until, reason), as parsed from the controller's retry reason.
+
+    Pure. The same committed fields always give the same digest, so a repost happens only when one of them changes.
+    A resumption adds its own token, so an identical wait that is resumed again still gets its own notice.
+    """
+    until = "unknown" if wait["until"] is None else datetime.fromtimestamp(wait["until"], timezone.utc).strftime(
+        "%Y-%m-%dT%H:%MZ")
+    material = f"pr={wait['pr']}\nhead={wait['head']}\nuntil={until}\nreason={wait['reason']}"
+    if token:
+        material += f"\ntoken={token}"
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()[:32]
+
+
+def external_wait_notice_body(subject: str, digest: str, wait: dict, *, resumed: bool,
+                              recheck_seconds: int = 0) -> str:
+    """The deterministic AutoController system comment. Never AI prose; the reason is untrusted display text.
+
+    The reason is shown inside an inline code span, with backticks removed and whitespace collapsed. A code span is
+    literal text on GitHub: it creates no mention, link or HTML, so no further escaping is applied (escaping would only
+    print entities). The marker is the first line. A known time is shown in UTC; `unknown` shows the periodic recheck
+    interval (`recheck_seconds`).
+    """
+    marker_template = EXTERNAL_WAIT_RESUME_MARKER if resumed else EXTERNAL_WAIT_NOTICE_MARKER
+    marker = marker_template.format(subject=subject, digest=digest)
+    safe_reason = "".join(ch for ch in sanitize_wait_reason(wait["reason"]) if ch != "`")
+    if resumed:
+        return (f"{marker}\n**AutoController resumed this task.** The external wait ended and normal work, review and "
+                f"required CI continue automatically. No user action is required.")
+    if wait["until"] is not None:
+        recheck = f"next eligible attempt: {datetime.fromtimestamp(wait['until'], timezone.utc):%Y-%m-%dT%H:%MZ} UTC"
+    else:
+        recheck = f"time unknown: the controller rechecks automatically, at most every {recheck_seconds} seconds"
+    return (f"{marker}\n**AutoController deferred this task for an external wait.**\n\n"
+            f"- Reason: `{safe_reason}`\n"
+            f"- PR #{wait['pr']} at head `{wait['head']}`\n"
+            f"- {recheck}\n"
+            f"- User action: normally none. Other eligible work continues automatically.")
 
 
 def repair_pr(repo: str, original_number: int) -> dict | None:
@@ -2639,7 +2691,10 @@ class ProjectWorker:
         # simply re-applies the same idempotent selected Issue (no AI replay).
         if selected["status"].lower() not in ("in progress","review"):
             self.project.set_status(selected,"In Progress")
-        self.save_checkpoint(issue_checkpoint)
+        with self.db.write() as tx:
+            tx.save_checkpoint(self.name,{k:v for k,v in issue_checkpoint.items() if k!="revision"})
+            self.record_external_wait_resumption(tx,f"issue:{chosen}",issue_checkpoint)
+        self.notify_external_wait(f"issue:{chosen}", resumed=True)
         self.notice("triage-selected",f"orchestrator selected Issue #{chosen}: {selected.get('title','')[:110]}",warning=False)
 
     def save_selection_decision(self, checkpoint: dict, tail: str):
@@ -5153,11 +5208,14 @@ class ProjectWorker:
         if wait is None:
             return plain
         live = self.related_pr(kind, number, {"phase": "code"})
-        if not live or live.get("number") != wait["pr"] or live.get("state") != "open" or live.get("merged_at"):
-            return plain
         reason = sanitize_wait_reason(wait["reason"]) or "external prerequisite"
+        if not live or live.get("number") != wait["pr"] or live.get("state") != "open" or live.get("merged_at"):
+            # The wait ended on a superseded or closed PR: a plain restart, but still a resumption that starts work.
+            plain["review_feedback"] = (f"{EXTERNAL_WAIT_RESUME_FEEDBACK} ({reason}), which ended early because its PR "
+                                        "is no longer the live candidate. Re-read the live task and resume normal work.")
+            return plain
         plain["review_feedback"] = (
-            f"This task was deferred for an external wait: {reason}. Its eligibility is reached. Re-read the live PR, "
+            f"{EXTERNAL_WAIT_RESUME_FEEDBACK}: {reason}. Its eligibility is reached. Re-read the live PR, "
             "the task and the candidate, reuse still-valid evidence, and resume normal work, review and required CI. "
             "If the wait was time-based and its time has elapsed, a NEW independent `oracle` review of the unchanged tree "
             "is legitimate; do not manufacture commits or description edits to satisfy a review gate. Unresolved "
@@ -5196,6 +5254,110 @@ class ProjectWorker:
             if (live.get("state") != "open" or live.get("merged_at")
                     or str((live.get("head") or {}).get("sha") or "") != wait["head"]):
                 self._end_external_wait(key, entry)
+
+    def record_external_wait_resumption(self, tx, key: str, checkpoint: dict) -> None:
+        """Inside the caller's transaction: when a new task starts from a committed wait, record the resumption as
+        pending (issue #181 slice 2). It names the last committed wait, so it commits iff the task starts.
+
+        A resumed task always carries the controller-written resume feedback (`EXTERNAL_WAIT_RESUME_FEEDBACK`).
+        """
+        if not str(checkpoint.get("review_feedback") or "").startswith(EXTERNAL_WAIT_RESUME_FEEDBACK):
+            return
+        last = self.db.load_notices(self.name).get(EXTERNAL_WAIT_LAST_PREFIX + key, {}).get("message")
+        if not last:
+            return
+        # The token is the resumption's own timestamp: unique per start, so an identical wait resumed again is a new
+        # resumption with its own notice, and a crash after this commit replays the same pending value.
+        token = f"{time.time():.6f}"
+        tx.set_notice(self.name, EXTERNAL_WAIT_RESUME_PENDING + key, f"{last}\t{token}", at=time.time())
+
+    def deliver_external_wait_notices(self) -> None:
+        """Retry pending notices on an idle pass: at most one attempt per subject (issue #181 slice 2).
+
+        Pending = a committed external-wait retry row whose digest is not yet recorded as notified, or a pending
+        resumption record. Derived from controller.db only; a failure is noticed and retried on a later pass.
+        """
+        notices = self.db.load_notices(self.name)
+        for key, entry in self.retry_map().items():
+            if self.external_wait_notice_subject(key) is None or not parse_external_wait_reason(str(entry.get("reason") or "")):
+                continue
+            if self.retry_pending_notice(key, notices=notices):
+                self.notify_external_wait(key)
+        for name in notices:
+            if name.startswith(EXTERNAL_WAIT_RESUME_PENDING):
+                key = name[len(EXTERNAL_WAIT_RESUME_PENDING):]
+                if self.external_wait_notice_subject(key) is not None:
+                    self.notify_external_wait(key, resumed=True)
+
+    def retry_pending_notice(self, key: str, *, notices: dict) -> bool:
+        """True when the committed deferral's digest differs from the last notified one (pure, controller.db only)."""
+        wait = parse_external_wait_reason(str((self.retry_map().get(key) or {}).get("reason") or ""))
+        if wait is None:
+            return False
+        return notices.get(EXTERNAL_WAIT_NOTICE_PREFIX + key, {}).get("message") != external_wait_digest(wait)
+
+    def external_wait_notice_subject(self, key: str) -> tuple[str, int] | None:
+        """The GitHub object a wait is projected to: the Issue for `issue:`, the PR for `renovate:` (both by number)."""
+        kind, _, raw = key.partition(":")
+        if kind not in ("issue", "renovate") or not raw.isdigit():
+            return None
+        return kind, int(raw)
+
+    def notify_external_wait(self, key: str, *, resumed: bool = False) -> bool:
+        """Deliver the deterministic system comment for one committed wait, at most once per digest (issue #181).
+
+        One-way projection: it reads controller.db (the committed retry row or the pending resumption record), never
+        decides scheduling, and only records the digest it delivered in the `notices` table. Before a POST it adopts a
+        viewer-authored comment with the same marker, so a crash between POST and record never duplicates it.
+        Every GitHub or viewer failure is caught and noticed; the return value only says whether it is delivered.
+        """
+        subject = self.external_wait_notice_subject(key)
+        if subject is None:
+            return True
+        kind, number = subject
+        if resumed:
+            # The pending resumption record names the committed wait (`reason`) and its token, so this reads no retry row.
+            pending = self.db.load_notices(self.name).get(EXTERNAL_WAIT_RESUME_PENDING + key, {}).get("message") or ""
+            reason_text, _, token = pending.partition("\t")
+        else:
+            reason_text, token = str((self.retry_map().get(key) or {}).get("reason") or ""), ""
+        wait = parse_external_wait_reason(reason_text)
+        if wait is None:
+            return True  # no committed wait: nothing to project
+        digest = external_wait_digest(wait, token)
+        notice_key = (EXTERNAL_WAIT_RESUME_PREFIX if resumed else EXTERNAL_WAIT_NOTICE_PREFIX) + key
+        if self.db.load_notices(self.name).get(notice_key, {}).get("message") == digest:
+            return True  # already delivered for this digest
+        target = f"{'PR' if kind == 'renovate' else 'Issue'} #{number}"
+        marker_template = EXTERNAL_WAIT_RESUME_MARKER if resumed else EXTERNAL_WAIT_NOTICE_MARKER
+        marker = marker_template.format(subject=f"{kind}:{number}", digest=digest)
+        try:
+            viewer = self.viewer()
+            comments = gh_api_pages(f"repos/{self.repo}/issues/{number}/comments?per_page=100")
+            adopted = next((c for c in comments if isinstance(c, dict) and str(c.get("body") or "").startswith(marker)
+                            and isinstance(c.get("user"), dict) and c["user"].get("id") == viewer["id"]), None)
+            if adopted is None:
+                body = external_wait_notice_body(f"{kind}:{number}", digest, wait, resumed=resumed,
+                                                 recheck_seconds=int(self.global_cfg.get("retry_max_seconds", 14400)))
+                adopted = gh_json("api", "--method", "POST", f"repos/{self.repo}/issues/{number}/comments",
+                                  "-f", f"body={body}")
+            if not isinstance(adopted, dict):
+                raise ControllerError("notification comment response is not a comment")
+        except GitHubRateLimited as exc:
+            self.notice(f"external-wait-notify-failed:{key}", f"{target} wait notice not delivered (rate limited); "
+                        f"retrying later: {str(exc)[:160]}")
+            return False
+        except ControllerError as exc:
+            self.notice(f"external-wait-notify-failed:{key}", f"{target} wait notice not delivered; retrying later: "
+                        f"{str(exc)[:160]}")
+            return False
+        except Exception as exc:  # a malformed reply or subprocess fault must never leave the pass
+            self.notice(f"external-wait-notify-failed:{key}", f"{target} wait notice not delivered; retrying later: "
+                        f"{type(exc).__name__}")
+            return False
+        with self.db.write() as tx:
+            tx.set_notice(self.name, notice_key, digest, at=time.time())
+        return True
 
     def _end_external_wait(self, key: str, entry: dict) -> None:
         kind, _, number = key.partition(":")
@@ -5367,7 +5529,12 @@ class ProjectWorker:
         until = wait["until"] if wait["until"] is not None else now + int(self.global_cfg.get("retry_max_seconds", 14400))
         reason = external_wait_reason_text(wait["pr"], wait["head"], wait["until"], wait["reason"])
         self.retry(key, reason, until=until)
+        # The committed binding outlives the retry row, so a later resumption can name the wait it ends (slice 2).
+        with self.db.write() as tx:
+            tx.set_notice(self.name, EXTERNAL_WAIT_LAST_PREFIX + key, reason, at=time.time())
         self.complete_external_wait(key)
+        # Projection only, after the committed row and the hand-off: a failed or pending notice changes nothing above.
+        self.notify_external_wait(key)
 
     def repo_readable(self) -> bool:
         """One read of the repository itself: True only when GitHub answers for it. Any error reads as unreadable."""
@@ -5390,9 +5557,13 @@ class ProjectWorker:
         if not checkpoint:
             checkpoint=self.new_task_checkpoint(kind,number,url)
             # A new task never inherits another task's recovery count: the reset and the new task commit together.
+            # A resumption from a committed wait is recorded in the same transaction, so it exists iff the task starts.
             with self.db.write() as tx:
                 tx.clear_recovery(self.name)
                 tx.save_checkpoint(self.name,checkpoint)
+                self.record_external_wait_resumption(tx,key,checkpoint)
+            # The resumption is committed with the task; its notice is projection only and never blocks the task.
+            self.notify_external_wait(key, resumed=True)
         if item is not None and item["status"].lower() not in ("in progress", "review"):
             self.project.set_status(item,"In Progress")
         phase=checkpoint.get("phase","code")
@@ -6020,6 +6191,7 @@ class ProjectWorker:
         if self.bootstrap_gate(): return self.next_cycle_delay() if self.load_checkpoint() else self.interval
         # The Git checkout is neutral. Existing PRs have priority over new backlog Issues.
         self.reevaluate_external_waits()
+        self.deliver_external_wait_notices()
         retries=self.retry_map()
         parked=self.parked_keys()
         prs=renovate_prs(self.repo)

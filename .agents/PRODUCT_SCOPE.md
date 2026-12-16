@@ -83,7 +83,11 @@ is explicit; see `.agents/SECURITY.md`), bypassing protections.
   with migration and an authorized Issue. The external-wait line
   `AUTOCONTROLLER_EXTERNAL_WAIT: pr=<N> head=<40-hex sha> until=<YYYY-MM-DDTHH:MMZ|unknown> reason=<text>`
   (issue #181) is one such interface: an agent emits exactly one such line for a legitimate external wait, and a
-  change to its fields or meaning needs the same migration and authorized Issue.
+  change to its fields or meaning needs the same migration and authorized Issue. The controller's wait system
+  comments (issue #181 slice 2) carry the adoption markers `<!-- autocontroller:external-wait subject=<kind>:<n>
+  state=<digest> -->` and `<!-- autocontroller:external-wait-resumed subject=<kind>:<n> state=<digest> -->` as their
+  first line; they are read back to adopt an earlier delivery after a crash, so they are an interface too and change
+  only with the same migration and authorized Issue.
 - Recovery mailbox: `state/projects/<name>/recovery.request` (written by `recover`,
   consumed by the controller) and `state/projects/<name>/recovery.result` (written
   by the controller). Both are private, bounded JSON files; they are not a state store

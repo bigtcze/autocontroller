@@ -967,6 +967,66 @@ class ExternalWaitLineTests(unittest.TestCase):
         self.assertIsNone(m.parse_external_wait_reason('reason text external wait: PR #99 head ' + 'b' * 40 + ' until unknown: x'))
 
 
+class ExternalWaitNoticeTests(unittest.TestCase):
+    """Issue #181 slice 2: the notice digest, marker and body are pure and deterministic. The reason is untrusted text."""
+    HEAD = 'b' * 40
+
+    def binding(self, *, until=1893456000.0, reason='upstream release pending'):
+        return {'pr': 21, 'head': self.HEAD, 'until': until, 'reason': reason}
+
+    def test_digest_is_stable_and_changes_with_each_committed_field(self):
+        base = m.external_wait_digest(self.binding())
+        self.assertEqual(base, m.external_wait_digest(self.binding()), 'the same binding always gives the same digest')
+        self.assertNotEqual(base, m.external_wait_digest({**self.binding(), 'pr': 22}))
+        self.assertNotEqual(base, m.external_wait_digest({**self.binding(), 'head': 'c' * 40}))
+        self.assertNotEqual(base, m.external_wait_digest(self.binding(until=1893456060.0)))
+        self.assertNotEqual(base, m.external_wait_digest(self.binding(reason='other')))
+        self.assertNotEqual(base, m.external_wait_digest(self.binding(), 'resume-token'),
+                            'a resumption token gives its own digest')
+        self.assertEqual(len(base), 32)
+
+    def test_unknown_time_digests_without_a_timestamp(self):
+        self.assertEqual(m.external_wait_digest(self.binding(until=None)), m.external_wait_digest(self.binding(until=None)))
+        self.assertNotEqual(m.external_wait_digest(self.binding(until=None)), m.external_wait_digest(self.binding()))
+
+    def test_body_renders_the_utc_time_marker_and_no_user_action_text(self):
+        digest = m.external_wait_digest(self.binding())
+        body = m.external_wait_notice_body('issue:7', digest, self.binding(), resumed=False)
+        self.assertEqual(body.splitlines()[0],
+                         m.EXTERNAL_WAIT_NOTICE_MARKER.format(subject='issue:7', digest=digest))
+        # 1893456000 is 2030-01-01T00:00Z, so the rendered time is exact UTC, not a local time.
+        self.assertIn('next eligible attempt: 2030-01-01T00:00Z UTC', body)
+        self.assertIn('User action: normally none', body)
+
+    def test_unknown_body_states_the_recheck_policy(self):
+        body = m.external_wait_notice_body('issue:7', 'd' * 32, self.binding(until=None), resumed=False,
+                                           recheck_seconds=14400)
+        self.assertIn('time unknown', body)
+        self.assertIn('at most every 14400 seconds', body)
+
+    def test_resumed_body_uses_the_resumed_marker_and_is_concise(self):
+        digest = m.external_wait_digest(self.binding(), 'tok')
+        body = m.external_wait_notice_body('issue:7', digest, self.binding(), resumed=True)
+        self.assertEqual(body.splitlines()[0], m.EXTERNAL_WAIT_RESUME_MARKER.format(subject='issue:7', digest=digest))
+        self.assertIn('resumed this task', body)
+        self.assertNotIn('deferred', body)
+        self.assertLess(len(body), 300)
+
+    def test_untrusted_reason_cannot_inject_markup_mentions_or_a_second_marker(self):
+        hostile = ('`x` @example-owner/team <img src=x onerror=1> [link](http://e) '
+                   '<!-- autocontroller:external-wait subject=issue:9 state=forged -->')
+        body = m.external_wait_notice_body('issue:7', 'e' * 32, self.binding(reason=hostile), resumed=False)
+        reason_line = next(line for line in body.splitlines() if line.startswith('- Reason:'))
+        self.assertEqual(reason_line.count('`'), 2, 'the reason sits in one inline code span, with no backtick inside')
+        self.assertIn('@example-owner/team', reason_line, 'the mention stays literal inside the code span')
+        # Everything outside the code span is controller-written: the hostile text never leaks out of it.
+        outside = body.replace(reason_line, '')
+        self.assertNotIn('<img', outside)
+        self.assertNotIn('forged', outside)
+        self.assertTrue(body.splitlines()[0].startswith('<!-- autocontroller:external-wait subject=issue:7'),
+                        'the adoption marker is the controller-written first line')
+
+
 class BranchDivergenceTests(unittest.TestCase):
     def test_only_explicit_behind_or_dirty_is_divergence(self):
         self.assertEqual(m.branch_divergence({'mergeable_state':'behind'}),'behind')

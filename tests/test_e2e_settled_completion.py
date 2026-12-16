@@ -659,7 +659,45 @@ class AgentObstacleRetryE2ETests(SettledBase):
         self.assertNotEqual(self.gh.project_status('example-owner/1', issue), 'Done')
 
 
-class ExternalWaitTests(SettledBase):
+class ExternalWaitHelpers:
+    """Shared #181 wait helpers (a mixin: the test classes below are SettledBase subclasses)."""
+
+    @staticmethod
+    def wait_until() -> str:
+        return (datetime.now(timezone.utc).replace(second=0, microsecond=0) + timedelta(days=2)).strftime('%Y-%m-%dT%H:%MZ')
+
+    @staticmethod
+    def wait_line(pr_number: int, head: str, until: str) -> str:
+        return ('coding blocked\nAUTOCONTROLLER_EXTERNAL_WAIT: pr=%d head=%s until=%s reason=upstream pending'
+                % (pr_number, head, until))
+
+    @staticmethod
+    def wait_step(output: str) -> dict:
+        return {'root_final': {'outcome': 'succeeded', 'finish': 'stop'}, 'descendants': [], 'output': output}
+
+    def drive_settled_then_due(self) -> None:
+        """Issue #181 timing: the coding pass settles and is paced by hold_settled backoff, which is the only paid
+        turn. Once that backoff is due, the next pass reads the settled final message through the real wrapper (the
+        step output, stored as the root's final assistant message) and defers AI-free when its wait is valid."""
+        self.drive('alpha', 1)
+        self.expire_retries('alpha')
+        self.drive('alpha', 1)
+
+    def start_wait_on_pr_branch(self, title: str):
+        """Select the task, then make the PR branch and draft PR as the agent would. Returns (issue, pr, head, text)."""
+        issue = self.add_backlog(title)
+        self.world.script('alpha', [{'output': 'AUTOCONTROLLER_SELECT_ISSUE #%d' % issue}])
+        self.drive('alpha', 1)
+        head, branch = self.pushed_pr_branch('feature/' + title.lower().replace(' ', '-'))
+        pr_number = self.gh.add_pr(R, title=title, body=f'Closes #{issue}', head_sha=head,
+                                   head_ref=branch, draft=True)
+        text = self.wait_line(pr_number, head, self.wait_until())
+        self.world.script('alpha', [self.wait_step(text)])
+        self.world.script_resume('alpha', 'code', [{}])
+        return issue, pr_number, head, text
+
+
+class ExternalWaitTests(ExternalWaitHelpers, SettledBase):
     """Issue #181 slice 1: a settled draft PR with a valid external wait line defers the task, not a paid loop.
 
     Fails on the pre-#181 controller (checked against the parent commit): the draft PR was retried on the generic
@@ -729,43 +767,145 @@ class ExternalWaitTests(SettledBase):
         entry = cdb.read_retries(self.world.worker('alpha')).get(f'issue:{issue}', {})
         self.assertTrue(str(entry.get('reason', '')).startswith('external wait: '), 'the wait is still recorded')
 
+    def notices_on(self, number: int, marker: str) -> list[dict]:
+        """Comments on the subject that carry an AutoController wait marker (a fake-store read, not controller state)."""
+        rows = self.gh.read()['repos'][R]['comments'].get(str(number), [])
+        return [c for c in rows if marker in str(c.get('body') or '')]
 
-class ExternalWaitSafetyTests(SettledBase):
-    """Issue #181: a wait is handed off only from a clean, pushed checkout on the PR branch; otherwise ownership stays."""
-
-    @staticmethod
-    def wait_until() -> str:
-        return (datetime.now(timezone.utc).replace(second=0, microsecond=0) + timedelta(days=2)).strftime('%Y-%m-%dT%H:%MZ')
-
-    @staticmethod
-    def wait_line(pr_number: int, head: str, until: str) -> str:
-        return ('coding blocked\nAUTOCONTROLLER_EXTERNAL_WAIT: pr=%d head=%s until=%s reason=upstream pending'
-                % (pr_number, head, until))
-
-    @staticmethod
-    def wait_step(output: str) -> dict:
-        return {'root_final': {'outcome': 'succeeded', 'finish': 'stop'}, 'descendants': [], 'output': output}
-
-    def drive_settled_then_due(self) -> None:
-        """Issue #181 timing: the coding pass settles and is paced by hold_settled backoff, which is the only paid
-        turn. Once that backoff is due, the next pass reads the settled final message through the real wrapper (the
-        step output, stored as the root's final assistant message) and defers AI-free when its wait is valid."""
-        self.drive('alpha', 1)
-        self.expire_retries('alpha')
-        self.drive('alpha', 1)
-
-    def start_wait_on_pr_branch(self, title: str):
-        """Select the task, then make the PR branch and draft PR as the agent would. Returns (issue, pr, head, text)."""
-        issue = self.add_backlog(title)
+    def test_deferral_and_resumption_post_one_system_comment_each_and_survive_polls_and_restarts(self):
+        """Issue #181 slice 2: one deterministic deferral comment (UTC time, marker), then one concise resumption comment.
+        Further due passes, a restart (a fresh worker on the same state) and a re-run of the completion hook post nothing
+        new. No paid AI runs for the notices."""
+        issue = self.add_backlog('Feature notify once')
         self.world.script('alpha', [{'output': 'AUTOCONTROLLER_SELECT_ISSUE #%d' % issue}])
         self.drive('alpha', 1)
-        head, branch = self.pushed_pr_branch('feature/' + title.lower().replace(' ', '-'))
-        pr_number = self.gh.add_pr(R, title=title, body=f'Closes #{issue}', head_sha=head,
+        head, branch = self.pushed_pr_branch('feature/notify-once')
+        pr_number = self.gh.add_pr(R, title='Feature notify once', body=f'Closes #{issue}', head_sha=head,
                                    head_ref=branch, draft=True)
-        text = self.wait_line(pr_number, head, self.wait_until())
-        self.world.script('alpha', [self.wait_step(text)])
+        until = self.wait_until()
+        self.world.script('alpha', [self.wait_step(self.wait_line(pr_number, head, until))])
         self.world.script_resume('alpha', 'code', [{}])
-        return issue, pr_number, head, text
+        self.drive_settled_then_due()
+        deferral = self.notices_on(issue, 'autocontroller:external-wait ')
+        self.assertEqual(len(deferral), 1, 'the deferral posts exactly one system comment on the Issue')
+        body = deferral[0]['body']
+        self.assertTrue(body.startswith('<!-- autocontroller:external-wait subject=issue:%d state=' % issue),
+                        'the marker is the first line')
+        self.assertIn(f'next eligible attempt: {until} UTC', body, 'the next eligible attempt is shown in UTC')
+        self.assertIn('upstream pending', body)
+        self.assertEqual(deferral[0]['user']['id'], 8008, 'the comment is authored by the verified controller account')
+        self.assertEqual(self.gh.project_status('example-owner/1', issue), 'In Progress',
+                         'posting the notice does not change the Project item')
+        wait_entry = cdb.read_retries(self.world.worker('alpha'))[f'issue:{issue}']
+        self.drive('alpha', 2)                       # further passes are polls: nothing new
+        self.world.worker('alpha').complete_external_wait(f'issue:{issue}')  # the completion hook re-runs
+        self.assertEqual(len(self.notices_on(issue, 'autocontroller:external-wait ')), 1, 'polls and hook re-runs post nothing')
+        restarted = self.world.worker('alpha')       # a restart: a fresh controller on the same state
+        restarted.notify_external_wait(f'issue:{issue}')
+        self.assertEqual(len(self.notices_on(issue, 'autocontroller:external-wait ')), 1, 'a restart posts nothing')
+        self.assertEqual(cdb.read_retries(self.world.worker('alpha'))[f'issue:{issue}']['until'], wait_entry['until'],
+                         'the notice never moves the eligible time')
+
+        # The wait's time passes. Work restarts only when selection admits the Issue again (the orchestrator decides),
+        # so the scripted selection picks the waiting Issue; the resumption notice is recorded with that task's start.
+        self.expire_retries('alpha')
+        self.world.script('alpha', [{'output': 'AUTOCONTROLLER_SELECT_ISSUE #%d' % issue},
+                                    {'root_final': {'outcome': 'succeeded', 'finish': 'stop'},
+                                     'output': 'resumed work', 'descendants': []}])
+        self.world.script_resume('alpha', 'code', [{}])
+        self.drive('alpha', 2)
+        resumed = self.notices_on(issue, 'autocontroller:external-wait-resumed ')
+        self.assertEqual(len(resumed), 1, 'actual resumption posts exactly one concise comment')
+        self.assertIn('resumed this task', resumed[0]['body'])
+        self.assertNotIn('deferred', resumed[0]['body'])
+        self.assertEqual(self.paid_code_turns(), 2,
+                         'the resumed task runs exactly one new code turn; the notice itself adds no paid AI')
+        # The pending resumption record is never cleared, so later idle passes and a restart must not repost it.
+        self.drive('alpha', 2)
+        self.world.worker('alpha').deliver_external_wait_notices()
+        self.assertEqual(len(self.notices_on(issue, 'autocontroller:external-wait-resumed ')), 1,
+                         'later idle passes and a restart after resumption post nothing new')
+
+    def test_a_changed_wait_posts_exactly_one_new_comment(self):
+        """Issue #181 slice 2: a materially changed committed wait (new until or reason) gets one new comment."""
+        issue, pr_number, head, text = self.start_wait_on_pr_branch('Feature notify change')
+        self.drive_settled_then_due()
+        self.assertEqual(len(self.notices_on(issue, 'autocontroller:external-wait ')), 1)
+        worker = self.world.worker('alpha')
+        changed = ew.ctl.external_wait_reason_text(pr_number, head, time.time() + 3 * 86400, 'upstream pending longer')
+        cdb.seed_retry(worker, f'issue:{issue}', {**cdb.read_retries(worker)[f'issue:{issue}'], 'reason': changed})
+        worker.notify_external_wait(f'issue:{issue}')
+        worker.notify_external_wait(f'issue:{issue}')  # a second call with the same binding posts nothing
+        comments = self.notices_on(issue, 'autocontroller:external-wait ')
+        self.assertEqual(len(comments), 2, 'one new comment for the changed binding, none for the repeat')
+        self.assertIn('upstream pending longer', comments[-1]['body'])
+
+    def test_failed_notice_post_keeps_the_deferral_and_is_delivered_once_on_a_later_pass(self):
+        """Issue #181 slice 2: a POST failure changes nothing authoritative (until, hand-off, no paid AI); a later
+        idle pass delivers it exactly once."""
+        issue = self.add_backlog('Feature notify fail')
+        self.world.script('alpha', [{'output': 'AUTOCONTROLLER_SELECT_ISSUE #%d' % issue}])
+        self.drive('alpha', 1)
+        head, branch = self.pushed_pr_branch('feature/notify-fail')
+        pr_number = self.gh.add_pr(R, title='Feature notify fail', body=f'Closes #{issue}', head_sha=head,
+                                   head_ref=branch, draft=True)
+        until = self.wait_until()
+        self.world.script('alpha', [self.wait_step(self.wait_line(pr_number, head, until))])
+        self.world.script_resume('alpha', 'code', [{}])
+        self.gh.fail_next(f'issues/{issue}/comments', 1)      # the first notice POST fails transiently
+        self.drive('alpha', 1)
+        self.expire_retries('alpha')
+        self.drive('alpha', 1)                                # the deferral itself
+        worker = self.world.worker('alpha')
+        finished = worker.db.load_latest_finished_checkpoint('alpha', 'issue', issue)
+        self.assertEqual(finished.get('outcome'), 'external-wait', 'the deferral is committed despite the POST failure')
+        entry = cdb.read_retries(worker)[f'issue:{issue}']
+        self.assertTrue(str(entry['reason']).startswith('external wait: '), 'the wait row is unchanged')
+        self.assertEqual(self.notices_on(issue, 'autocontroller:external-wait '), [], 'the failed POST left no comment')
+        self.assertEqual(self.paid_code_turns(), 1, 'the failed notice triggered no paid AI')
+        self.drive('alpha', 1)                                # a later idle pass retries the undelivered notice
+        self.assertEqual(len(self.notices_on(issue, 'autocontroller:external-wait ')), 1, 'delivered once, later')
+        self.assertEqual(self.paid_code_turns(), 1)
+
+    def test_crash_after_post_before_the_record_adopts_the_comment_instead_of_reposting(self):
+        """Issue #181 slice 2: the comment exists but the delivery record was lost (crash between POST and record). The
+        next pass adopts the viewer-authored comment with the same marker and posts no duplicate."""
+        issue, pr_number, head, text = self.start_wait_on_pr_branch('Feature notify crash')
+        self.drive_settled_then_due()
+        worker = self.world.worker('alpha')
+        key = f'issue:{issue}'
+        # Simulate the lost record: the comment is there, the notice record is not.
+        with worker.db.write() as tx:
+            tx.set_notice(worker.name, ew.ctl.EXTERNAL_WAIT_NOTICE_PREFIX + key, 'stale-digest', at=time.time())
+        worker.notify_external_wait(key)
+        worker.deliver_external_wait_notices()
+        self.assertEqual(len(self.notices_on(issue, 'autocontroller:external-wait ')), 1,
+                         'the existing viewer comment is adopted, not duplicated')
+
+    def test_deleted_or_edited_notice_changes_no_scheduling_and_is_not_reposted(self):
+        """Issue #181 slice 2: comment existence, edits or deletion never influence scheduling; a deleted notice is not
+        reposted once its record says it was delivered."""
+        issue, pr_number, head, text = self.start_wait_on_pr_branch('Feature notify delete')
+        self.drive_settled_then_due()
+        worker = self.world.worker('alpha')
+        before = dict(cdb.read_retries(worker)[f'issue:{issue}'])
+        # Delete the notice comment directly in the fake store (a deletion made by a human on GitHub).
+        def mutate(d):
+            rows = d['repos'][R]['comments'][str(issue)]
+            kept = [c for c in rows if 'autocontroller:external-wait ' not in str(c.get('body') or '')]
+            d['repos'][R]['comments'][str(issue)] = kept
+        self.gh._txn(mutate)
+        self.drive('alpha', 2)
+        after = cdb.read_retries(worker)[f'issue:{issue}']
+        self.assertEqual(after['until'], before['until'], 'deleting the notice does not move the eligible time')
+        self.assertEqual(after['reason'], before['reason'])
+        self.assertEqual(self.notices_on(issue, 'autocontroller:external-wait '), [],
+                         'a deleted notice is not reposted once its record says it was delivered')
+        self.assertEqual(self.paid_code_turns(), 1, 'deleting the notice runs no paid AI')
+
+
+class ExternalWaitSafetyTests(ExternalWaitHelpers, SettledBase):
+    """Issue #181: a wait is handed off only from a clean, pushed checkout on the PR branch; otherwise ownership stays."""
 
     def test_unpushed_commit_keeps_ownership_and_is_not_reset(self):
         issue, pr_number, head, text = self.start_wait_on_pr_branch('Feature unpushed wait')
