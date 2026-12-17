@@ -3740,6 +3740,26 @@ class ProjectWorker:
             self.reset_coordinator(coord, phase="prepare")
         return True
 
+    RECOVERY_TAG_LIMIT = 10  # bounded walk over patch versions whose native release run failed (issue #193)
+
+    def recovery_tag(self, tag: str, main: str) -> str:
+        """Next free patch tag above a tag whose native release workflow failed for its own commit (issue #193).
+
+        The failed tag is never moved or deleted. A tag at `main` or an absent tag is used as chosen. Any other existing
+        tag advances only while the release workflow shows a confirmed failure for that tag at its target; otherwise
+        the caller's existing collision refusal applies. Stateless: derived from GitHub on every pass.
+        """
+        wf = str(self.release_cfg.get("workflow", "release.yml"))
+        for _ in range(self.RECOVERY_TAG_LIMIT):
+            target = tag_target(self.repo, tag)
+            if target is None or target == main:
+                return tag
+            run_id, errors = releases.release_workflow_failure(self.repo, wf, tag, target, gh_json)
+            if errors or run_id is None:
+                return tag
+            tag = releases.next_patch_tag(tag)
+        return tag
+
     def release_prepare(self, state: dict, viewer: dict, baseline: dict | None, main: str, ai_allowed: bool):
         """Choose the exact tag, check collisions, write the coordinator body, then qualify."""
         coord = state["coordinator"]
@@ -3757,6 +3777,7 @@ class ProjectWorker:
         tag = self.choose_tag(state, baseline, ai_allowed, prs)
         if tag is None:
             return
+        tag = self.recovery_tag(tag, main)
         coord["tag"] = tag
         target = tag_target(self.repo, tag)
         if target is not None and target != main:
@@ -4107,6 +4128,8 @@ class ProjectWorker:
             raise ControllerError(f"tag {tag} does not point at {sha}; inspect manually")
         published = published_release(self.repo, tag)
         if published is None:
+            if self.release_workflow_failed_for_tag(state, viewer, tag, sha, main):
+                return
             # The GitHub release may be created by the native workflow; wait for it, never create one here.
             self.notice("release-verify", f"tag {tag} pushed; waiting for the published release", warning=False)
             self.release_wait_on_ci()
@@ -4141,6 +4164,36 @@ class ProjectWorker:
         self.save_release_state({"decision": None})
         self.drop_baseline_cache()
         self.notice("release-published", f"published {tag} at {sha[:12]}", warning=False)
+
+    def release_workflow_failed_for_tag(self, state: dict, viewer: dict, tag: str, sha: str, main: str) -> bool:
+        """True when the native release workflow confirmed a failure for the pushed tag (issue #193).
+
+        Unreadable or pending CI is not a failure: it returns False and verify keeps waiting. A confirmed failure
+        admits one repair Issue. When main has not moved, verify waits for that repair. When main has moved, the
+        coordinator leaves verify for prepare, which selects the next free patch tag only after the repair is settled
+        (see release_prepare). Returns True when the pass is finished, so the caller must not wait again.
+        """
+        wf = str(self.release_cfg.get("workflow", "release.yml"))
+        run_id, errors = releases.release_workflow_failure(self.repo, wf, tag, sha, gh_json)
+        if errors:
+            self.notice("release-verify-read", "release workflow run state unreadable; verify waits: " + "; ".join(errors),
+                        warning=False)
+            return False
+        if run_id is None:
+            return False
+        self.ensure_repair_issue(viewer, sha, run_id, wf, tag=tag)
+        if main == sha:
+            self.notice(f"release-verify-failed:{tag}", f"release workflow failed for {tag} (run {run_id}); "
+                        "waiting for the repair Issue", period=86400)
+            return True
+        coord = state["coordinator"]
+        self.reset_coordinator(coord, phase="prepare", candidate=main)
+        coord["tag"], coord["version_scope"] = None, []
+        self.save_release_state(state)
+        self.notice(f"release-verify-failed:{tag}", f"release workflow failed for {tag} (run {run_id}); "
+                    "release resumes from prepare with the next free patch tag once the repair is settled",
+                    period=86400)
+        return True
 
     def close_coordinator_completed(self, number: int) -> bool:
         """Close the coordinator as completed unless it already is; True when GitHub reports it so.
@@ -4213,14 +4266,26 @@ class ProjectWorker:
         return None
 
     QUALIFICATION_MARKER = "<!-- autocontroller-release-qualification sha="
+    RELEASE_RUN_MARKER = "<!-- autocontroller-release-run"
 
-    def ensure_repair_issue(self, viewer: dict, sha: str, run_id: int, workflow: str):
-        """Exactly one admitted repair Issue per failed qualification run.
+    def ensure_repair_issue(self, viewer: dict, sha: str, run_id: int, workflow: str, tag: str | None = None):
+        """Exactly one admitted repair Issue per failed run: product qualification, or the native release workflow for `tag`.
 
         Intent (marker) is persisted before POST; discovery is by marker plus the viewer's numeric id,
         so a crash between POST and persistence cannot create a duplicate.
         """
-        marker = f"{self.QUALIFICATION_MARKER}{sha} run={run_id} -->"
+        run_url = f"https://github.com/{self.repo}/actions/runs/{run_id}"
+        if tag is None:
+            marker = f"{self.QUALIFICATION_MARKER}{sha} run={run_id} -->"
+            title = "Release qualification failed"
+            body = (f"{marker}\nThe required product qualification ({workflow}) failed for candidate "
+                    f"`{sha}` (run {run_id}, {run_url}). Release is paused until main changes and the candidate is requalified.")
+        else:
+            marker = f"{self.RELEASE_RUN_MARKER} tag={tag} sha={sha} run={run_id} -->"
+            title = f"Release workflow failed for {tag}"
+            body = (f"{marker}\nThe native release workflow ({workflow}) failed for tag `{tag}` at `{sha}` "
+                    f"(run {run_id}, {run_url}). The failed tag stays unchanged. Release resumes with the next free "
+                    f"patch version once this repair is merged and main moves.")
         rows = gh_api_pages(f"repos/{self.repo}/issues?state=all&creator={viewer['login']}&labels={urllib.parse.quote(self.blocker_label(), safe='')}&per_page=100")
         matches = [r for r in rows if isinstance(r, dict) and not r.get("pull_request")
                    and isinstance(r.get("user"), dict) and r["user"].get("id") == viewer["id"]
@@ -4230,11 +4295,9 @@ class ProjectWorker:
         if matches:
             number = int(matches[0]["number"])
         else:
-            body = (f"{marker}\nThe required product qualification ({workflow}) failed for candidate "
-                    f"`{sha}` (run {run_id}). Release is paused until main changes and the candidate is requalified.")
             self.ensure_repair_label()
             created = gh_json("api", "--method", "POST", f"repos/{self.repo}/issues",
-                              "-f", "title=Release qualification failed", "-f", f"body={body}",
+                              "-f", f"title={title}", "-f", f"body={body}",
                               "-f", f"labels[]={self.blocker_label()}")
             number = created.get("number") if isinstance(created, dict) else None
             if not isinstance(number, int) or isinstance(number, bool):

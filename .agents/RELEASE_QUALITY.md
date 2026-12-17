@@ -87,6 +87,13 @@ This file is the release contract. The implemented flow is described in
 - Controller coordination: while admitted engineering work is open, the
   coordinator holds every phase except verify. Once the tag is pushed, verify runs
   without waiting for that work and makes no AI call.
+- Failed native release run: when the release workflow fails for the pushed tag at its
+  commit, the controller opens one `release-blocker` repair Issue that links the run.
+  Pending or unreadable runs are never treated as failures. After the repair merges
+  and main moves, the release resumes at the next free patch tag with the same
+  classification and gates. The failed tag is never moved or deleted. If that tag's
+  runs can no longer be read (for example, after log retention expires), the existing
+  collision refusal applies.
 - `release-blocker` label (`release.blocker_label`): informational. The controller
   uses it for the repair Issues it opens (qualification and native-workflow
   repairs). A repair path creates the configured label when it is absent, through
