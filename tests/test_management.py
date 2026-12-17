@@ -1158,7 +1158,8 @@ class ProviderSecretGuardTests(unittest.TestCase):
                                      'settings': {'baseURL': 'https://o.example/v1'}}})
         with mock.patch.object(mgmt, 'runtime_call', side_effect=self.stub_runtime):
             view = mgmt.provider_config_read(self.root)
-            self.assertEqual(view['providers']['hand']['settings']['baseURL'], stored_url)
+            # The stored query is masked on read; the entry is still readable (no lockout).
+            self.assertEqual(view['providers']['hand']['settings']['baseURL'], 'https://a.example/v1?********')
             stored = (self.config / 'opencode.json').read_bytes()
             # Discovery re-validates the stored URL itself: a ProviderError, never a 500.
             with self.assertRaises(mgmt.ProviderError):
@@ -1179,6 +1180,58 @@ class ProviderSecretGuardTests(unittest.TestCase):
                           'settings': {'baseURL': 'https://o.example/v1'}}})
             disk = json.loads((self.config / 'opencode.json').read_text(encoding='utf-8'))
             self.assertEqual(disk['providers']['other']['name'], 'O2')
+
+    def test_a_credential_in_a_stored_base_url_never_reaches_a_read_and_the_entry_is_read_only(self):
+        """Oracle blocker: userinfo or a query in a hand-written baseURL is masked on every read, the unchanged entry
+        round-trips byte-identical, a changed one is read-only, and a form PUT with the masked value is refused."""
+        token, api_key = 's3cr3t-token', 'q-s3cr3t-value'
+        secret_url = f'https://user:{token}@llm.example/v1'
+        query_url = f'https://llm.example/v1?api-key={api_key}'
+        self.write_config({
+            'userinfo': {'name': 'U', 'package': mgmt.COMPAT_PACKAGES['openai'], 'settings': {'baseURL': secret_url}},
+            'query': {'name': 'Q', 'package': mgmt.COMPAT_PACKAGES['openai'], 'settings': {'baseURL': query_url}},
+        })
+        stored = (self.config / 'opencode.json').read_bytes()
+        # The runtime knows both providers (no stored credentials of their own); the stub answers their integration views.
+        self.catalog['userinfo'] = {'data': {'id': 'userinfo', 'connections': []}}
+        self.catalog['query'] = {'data': {'id': 'query', 'connections': []}}
+        with mock.patch.object(mgmt, 'runtime_call', side_effect=self.stub_runtime):
+            # 1. No read path returns the token or the query value.
+            listing = json.dumps(mgmt.providers_list(self.root))
+            detail = json.dumps(mgmt.provider_get(self.root, 'userinfo'))
+            config = json.dumps(mgmt.provider_config_read(self.root))
+            for shown in (listing, detail, config):
+                self.assertNotIn(token, shown)
+                self.assertNotIn(api_key, shown)
+            self.assertIn('https://********@llm.example/v1', config)
+            self.assertIn('?********', json.dumps(mgmt.provider_config_read(self.root)))
+
+            # 2. An unchanged advanced-JSON PUT, sent with the masked values, round-trips: the stored endpoint comes back
+            #    unmasked on disk. The file is first written in the writer's own format, so the next write is byte-identical.
+            view = mgmt.provider_config_read(self.root)
+            mgmt.provider_config_write(self.root, view['revision'], view['providers'])
+            normalised = (self.config / 'opencode.json').read_bytes()
+            disk = json.loads(normalised)
+            self.assertEqual(disk['providers']['userinfo']['settings']['baseURL'], secret_url)
+            self.assertEqual(disk['providers']['query']['settings']['baseURL'], query_url)
+            view = mgmt.provider_config_read(self.root)
+            mgmt.provider_config_write(self.root, view['revision'], view['providers'])
+            self.assertEqual((self.config / 'opencode.json').read_bytes(), normalised)
+            stored = normalised
+
+            # 3. A changed advanced-JSON PUT of that entry is refused as read-only; the file is unchanged.
+            changed = json.loads(json.dumps(view['providers']))
+            changed['userinfo']['name'] = 'Renamed'
+            with self.assertRaises(mgmt.SettingsError) as refusal:
+                mgmt.provider_config_write(self.root, view['revision'], changed)
+            self.assertIn('holds credentials', str(refusal.exception))
+            self.assertEqual((self.config / 'opencode.json').read_bytes(), stored)
+
+            # 4. A form PUT that sends the masked endpoint back is refused cleanly (the placeholder is not a valid URL),
+            #    and the stored credential is not sent anywhere: the file is unchanged.
+            with self.assertRaisesRegex(mgmt.ManagementError, 'no embedded credentials'):
+                mgmt.provider_put(self.root, 'userinfo', {'name': 'U', 'base_url': 'https://********@llm.example/v1'})
+            self.assertEqual((self.config / 'opencode.json').read_bytes(), stored)
 
     def test_advanced_json_leaves_a_secret_holder_read_only_and_a_secret_free_entry_editable(self):
         # The runtime is live and reports no connections for `plain`, so its entry holds no secret and stays editable.

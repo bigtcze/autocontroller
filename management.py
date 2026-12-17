@@ -865,7 +865,7 @@ def _provider_view(integration: dict, entry: dict | None) -> dict:
             'connections': connections, 'configured': entry is not None,
             'custom': _is_custom(entry),
             'compatibility': _compat_of(entry) if entry else None,
-            'base_url': base_url if isinstance(base_url, str) else None,
+            'base_url': _mask_url(base_url) if isinstance(base_url, str) else None,
             'models': sorted(models)}
 
 
@@ -1113,6 +1113,42 @@ def _base_url(value) -> str:
     return value.rstrip('/')
 
 
+def _split_endpoint(value):
+    """urlsplit of a stored endpoint, or None when it cannot be read safely. A credential-like part outside the
+    netloc (`user:pw@host`, `host?key=…` without `//`) cannot be told apart from the rest, so it is unreadable too."""
+    import urllib.parse
+    if not isinstance(value, str):
+        return None
+    try:
+        parts = urllib.parse.urlsplit(value)
+        _port = parts.port  # raises ValueError for a malformed or out-of-range port
+    except ValueError:
+        return None
+    if not parts.netloc and any(ch in value for ch in '@?#'):
+        return None
+    return parts
+
+
+def _mask_url(value) -> str:
+    """A display copy of a stored endpoint: userinfo becomes ********@, a query ?******** and a fragment #********.
+    Never raises; a value that cannot be parsed is the placeholder for the whole value."""
+    import urllib.parse
+    parts = _split_endpoint(value)
+    if parts is None:
+        return REDACTED
+    netloc = parts.netloc
+    if '@' in netloc:
+        netloc = REDACTED + '@' + netloc.rpartition('@')[2]
+    return urllib.parse.urlunsplit((parts.scheme, netloc, parts.path,
+                                    REDACTED if parts.query else '', REDACTED if parts.fragment else ''))
+
+
+def _url_carries_secret(value) -> bool:
+    """A stored endpoint with userinfo or a query may hold a credential. Unreadable counts as holding one (fail closed)."""
+    parts = _split_endpoint(value)
+    return parts is None or bool(parts.username or parts.password or parts.query)
+
+
 def _model_id(value) -> str:
     if not isinstance(value, str) or not 1 <= len(value) <= 128 or any(ch.isspace() for ch in value):
         raise ManagementError('model ids must be 1-128 characters without spaces')
@@ -1275,9 +1311,12 @@ def _holds_secret(install_root: Path, provider_id: str, entry) -> bool:
 
 
 def _has_credential_value(value, key=None, secret=False) -> bool:
-    """True when a credential-named key (inherited into objects and lists) holds any value other than an empty one."""
+    """True when a credential-named key (inherited into objects and lists) holds any value other than an empty one.
+    A settings.baseURL with userinfo or a query counts too: a hand-written endpoint can carry the token there."""
     secret = secret or (key is not None and _is_credential(key))
     if isinstance(value, dict):
+        if key == 'settings' and isinstance(value.get('baseURL'), str) and _url_carries_secret(value['baseURL']):
+            return True
         return any(_has_credential_value(v, k, secret) for k, v in value.items())
     if isinstance(value, list):
         return any(_has_credential_value(v, key, secret) for v in value)
@@ -1414,10 +1453,21 @@ def provider_models_discover(install_root: Path, provider_id: str) -> dict:
     return {'models': sorted(i for i in ids if 1 <= len(i) <= 128)}
 
 
+def _redact_providers(providers) -> dict:
+    """The providers object as the client may see it: secrets redacted by key name, and every stored settings.baseURL
+    masked for userinfo and query (a hand-written endpoint can carry a token there, which a key name never reveals)."""
+    shown = redact(providers)
+    for entry in shown.values() if isinstance(shown, dict) else ():
+        settings = entry.get('settings') if isinstance(entry, dict) else None
+        if isinstance(settings, dict) and isinstance(settings.get('baseURL'), str):
+            settings['baseURL'] = _mask_url(settings['baseURL'])
+    return shown
+
+
 def provider_config_read(install_root: Path) -> dict:
     """GET provider-config: the managed config's providers object with secrets redacted, and the file revision."""
     raw, doc = _read_managed(install_root)
-    return {'revision': config_revision(raw or b''), 'providers': redact(doc.get('providers') or {})}
+    return {'revision': config_revision(raw or b''), 'providers': _redact_providers(doc.get('providers') or {})}
 
 
 def _entry_shape(pid: str, entry, error) -> None:
@@ -1491,12 +1541,14 @@ def provider_config_write(install_root: Path, revision: str, providers) -> dict:
             raise RuntimeUnavailable('advanced provider JSON needs the running runtime to check stored credentials') from None
         current = doc.get('providers') or {}
         restored = _restore(providers, current)
-        for pid, entry in restored.items():
-            _validate_entry(install_root, pid, entry, current.get(pid))
+        # The secret check runs first, so a changed entry that holds a credential is refused as read-only, whatever else
+        # is wrong with it.
         for pid in set(current) | set(restored):
             old, new = current.get(pid), restored.get(pid)
             if old != new and _holds_secret(install_root, pid, old):
                 raise SettingsError(f'{pid} holds credentials: edit it with the provider form, or disconnect it first')
+        for pid, entry in restored.items():
+            _validate_entry(install_root, pid, entry, current.get(pid))
         for pid, old in current.items():
             if _is_custom(old):
                 if pid not in restored:
@@ -1508,7 +1560,7 @@ def provider_config_write(install_root: Path, revision: str, providers) -> dict:
         _write_managed(install_root, {**doc, 'providers': restored}, expected_raw=raw)
         reloaded = _reload(install_root)
         new_raw = managed_config_path(install_root).read_bytes()
-    return {'revision': config_revision(new_raw), 'providers': redact(restored), 'reloaded': reloaded}
+    return {'revision': config_revision(new_raw), 'providers': _redact_providers(restored), 'reloaded': reloaded}
 
 
 class ProviderRefusal(ManagementError):
@@ -1665,6 +1717,9 @@ def _restore(incoming, current, key=None, secret=False):
     if incoming == REDACTED and secret:
         if not (isinstance(current, str) and current):
             raise SettingsError(f'{key} is redacted but has no stored value; send the real value')
+        return current
+    if key == 'baseURL' and isinstance(incoming, str) and isinstance(current, str) and incoming == _mask_url(current):
+        # The masked display value came back unchanged: the stored endpoint is kept as it is.
         return current
     if isinstance(incoming, dict):
         base = current if isinstance(current, dict) else {}
