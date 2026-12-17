@@ -385,7 +385,9 @@ class OpenApiContractTests(unittest.TestCase):
 
 def _concrete(path: str) -> str:
     """Fill route parameters with safe sample values so the request reaches the auth check."""
-    return path.replace('{name}', 'example-project').replace('{file_name}', 'cycle.log').replace('{role}', 'oracle')
+    return (path.replace('{name}', 'example-project').replace('{file_name}', 'cycle.log').replace('{role}', 'oracle')
+            .replace('{provider_id}', 'example-provider').replace('{attempt}', 'attempt-1')
+            .replace('{credential}', 'cred-1'))
 
 
 class SlicePlusWebTests(WebTestBase):
@@ -396,6 +398,56 @@ class SlicePlusWebTests(WebTestBase):
         import storage
         storage.create_database(root / 'state' / storage.DB_NAME, origin='fresh', now=1.0)
         return root / 'state' / storage.DB_NAME
+
+    def test_advanced_provider_json_redacts_restores_and_refuses_a_stale_revision(self):
+        """Advanced JSON with no runtime: the key is redacted on read, a placeholder restores it, an unrelated top-level
+        key survives, and an old revision is a conflict. The managed file is read through the same path rule."""
+        import managed_runtime
+        root, server = self.fixture_install()
+        headers, csrf = self.admin(root, server)
+        write = {**headers, 'X-CSRF-Token': csrf}
+        config = managed_runtime.runtime_base(root) / 'config' / 'opencode.json'
+        config.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        stored = {'$schema': 'https://opencode.ai/config.json', 'theme': 'keep-me',
+                  'providers': {'local': {'name': 'Local', 'package': mgmt.COMPAT_PACKAGES['openai'],
+                                          'settings': {'baseURL': 'http://127.0.0.1:1/v1', 'apiKey': 'sk-stored-123'},
+                                          'models': {'m1': {'modelID': 'm1', 'name': 'm1'}}}}}
+        config.write_text(json.dumps(stored), encoding='utf-8')
+
+        status, _, raw = server.request('GET', '/api/v1/provider-config', headers=headers)
+        self.assertEqual(status, 200, raw)
+        view = json.loads(raw)
+        self.assertNotIn(b'sk-stored-123', raw)
+        self.assertEqual(view['providers']['local']['settings']['apiKey'], mgmt.REDACTED)
+        revision = view['revision']
+
+        # Offline, advanced JSON cannot check stored credentials, so a valid write is 503 and the file is unchanged.
+        renamed = json.loads(json.dumps(view['providers']))
+        renamed['local']['name'] = 'Renamed'
+        before = config.read_bytes()
+        status, _, raw = server.request('PUT', '/api/v1/provider-config',
+                                        {'revision': revision, 'providers': renamed}, headers=write)
+        self.assertEqual(status, 503, raw)
+        self.assertEqual(json.loads(raw)['error'], 'runtime_unavailable')
+        self.assertEqual(config.read_bytes(), before, 'a refused offline write must leave the file unchanged')
+
+        # A stale revision is a conflict, checked before the runtime precondition.
+        stale = server.request('PUT', '/api/v1/provider-config',
+                               {'revision': 'stale', 'providers': renamed}, headers=write)
+        self.assertEqual(stale[0], 409, stale[2])
+        self.assertEqual(json.loads(stale[2])['error'], 'conflict')
+        self.assertEqual(config.read_bytes(), before)
+
+    def test_a_rejected_provider_key_is_never_echoed_back(self):
+        """FastAPI's default 422 echoes the rejected input: a too-long submitted key must not come back in the body."""
+        root, server = self.fixture_install()
+        headers, csrf = self.admin(root, server)
+        marker = 'SECRETMARK' + 'x' * 9000
+        status, _, raw = server.request('POST', '/api/v1/providers/groq/key', {'key': marker},
+                                        headers={**headers, 'X-CSRF-Token': csrf})
+        self.assertEqual(status, 422, raw)
+        self.assertNotIn(b'SECRETMARK', raw)
+        self.assertEqual(json.loads(raw)['error'], 'invalid_request')
 
     def test_every_api_route_refuses_requests_without_a_session(self):
         root, server = self.fixture_install()

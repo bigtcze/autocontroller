@@ -51,11 +51,9 @@ uses are generated from it into `web/src/api/schema.d.ts`. Both are generated fi
   transport in `OverviewPage`, and its payload is typed with the generated `StatusOut`.
 - Response models carry extra keys on purpose (`extra='allow'`): a field a model does not name is still returned.
   Open documents (diagnostics, the apply record, the recovery result, the settings `config`) are typed `dict[str, Any]`.
-  A body-validation failure (422) keeps FastAPI's `{"detail": [...]}` shape (`HTTPValidationError`). Routes whose
-  body can also be refused with a management 422 declare 422 as `ErrorOut` or `HTTPValidationError`: settings PUT and
-  PATCH (`invalid_settings`), and setup and password (`invalid_request` for a password outside the length limits).
-  `GET settings` declares `ErrorOut`; login and role PUT keep FastAPI's `HTTPValidationError` alone, since their
-  management refusals are 401, 409 or 503.
+  Every 422 is the standard `ErrorOut`. A body or path field that fails validation answers `invalid_request` with the
+  field names only (`detail` lists them, for example `invalid request field: key`); the submitted value is never echoed,
+  so a mistyped secret cannot come back in a response. FastAPI's own `HTTPValidationError` is removed from the schema.
 - Browser baseline: the client uses `AbortSignal.any` to merge the request timeout with the caller's signal. That needs
   Chrome 116, Firefox 124 or Safari 17.4 or later. Older browsers are not supported by the web GUI.
 
@@ -187,7 +185,12 @@ public TLS terminates there.
 - Responses carry security headers. API responses are `Cache-Control: no-store` unless the route sets its own policy
   (the event stream uses `no-cache`).
 - Settings never return secrets: stored values are shown as `********` and a submitted placeholder keeps the stored
-  value. Identity fields and project add/remove are refused through settings. The top-level keys `opencode`,
+  value. A key is credential-named when the env-name rule matches, when its last word is a credential word
+  (`key`, `token`, `secret`, `password`, `auth`, `cookie`, `passphrase`, `pwd` and similar), or when it ends in `apikey`.
+  Within a credential-named object or list, every non-empty string leaf is the placeholder and other leaves stay visible.
+  This includes `settings.tls.key`, a TLS private key, which is shown as `********` and restored on save.
+  Names that match the env rule by substring, such as `max_tokens` and `secretary`, are hidden when their value is a
+  string (fail closed); the placeholder restores the stored string on save. A numeric value of such a name stays visible. Identity fields and project add/remove are refused through settings. The top-level keys `opencode`,
   `wrapper`, `state_dir` and `update_repository` (the release source `update` fetches from) are operator-only and
   refused through settings.
 - Numeric settings are checked against the controller's own rules before anything is written; an unusable value is
@@ -209,7 +212,44 @@ Base path `/api/v1`. Responses are JSON; the event stream is `text/event-stream`
 | Projects | `GET projects`, `GET projects/{name}/diagnostics`, `GET`/`POST projects/{name}/recovery`, `GET projects/{name}/logs`, `GET projects/{name}/logs/{file}` |
 | Services | `GET engram`, `GET runtime` |
 | Config | `GET`/`PUT`/`PATCH settings`, `GET roles`, `PUT`/`DELETE roles/{role}` |
+| Providers | `GET providers`, `GET`/`PUT`/`DELETE providers/{id}`, `POST providers/{id}/key`, `POST providers/{id}/oauth`, `GET`/`DELETE providers/{id}/oauth/{attempt}`, `POST providers/{id}/oauth/{attempt}/complete`, `POST providers/{id}/external`, `DELETE providers/{id}/connections/{credential}`, `POST providers/{id}/models/discover`, `GET`/`PUT provider-config` |
 | Apply | `POST apply` |
+
+### Providers
+
+The provider list comes from the pinned OpenCode runtime (`GET /api/integration`), never from a hardcoded list. Each
+provider shows its sign-in methods and its connections; the GUI never receives a credential value. Keys and OAuth
+sign-ins go to OpenCode's own credential store through its API; this service stores no credentials of its own.
+Environment connections are read-only here.
+
+- **Connect.** A key is sent once to the runtime and not echoed. OAuth starts an attempt; a pasted code or redirect
+  URL completes it (remote hosts use the paste flow). Device flows need network access to the provider.
+- **Custom providers.** `PUT providers/{id}` saves an `openai` or `anthropic` compatible provider (base URL, optional
+  model ids) into the managed `opencode.json`, then asks the running runtime to reload it. A known provider accepts only
+  an endpoint override (`base_url`). Removing a provider or model id is refused while a role or the default model still
+  uses it (409 `refused`).
+- **Model discovery.** `POST providers/{id}/models/discover` lists `<base_url>/models` for an `openai` provider. It never
+  sends a chat request, and it refuses redirects so the key is never sent to another host. The key is the bound
+  runtime credential when there is one; otherwise it is the `settings.apiKey` in the managed config, which is stored
+  in plaintext in `opencode.json`. `anthropic` providers take model ids manually.
+- **Routing changes and removal.** A routing change is any change to a provider's entry other than its `name` and
+  `models`. In the provider form it needs `keep_credentials` when the provider holds a secret (a set credential-named
+  config value, or a stored runtime credential; environment connections never carry one). Entries holding credentials
+  are read-only in advanced JSON: any change to them, including removal, is refused there, so use the provider form or
+  disconnect first. `DELETE` of a known provider's endpoint override is refused while it holds a secret; clear it with
+  `PUT` (`clear_base_url` and `keep_credentials`) or disconnect first. A stored key is sent over plain `http` when the
+  endpoint is `http`.
+- **Credential ownership and deletion.** The runtime's credential store (`GET /api/credential`) is the only source of
+  stored credentials, so a cold integration catalog never hides one. `DELETE providers/{id}` on a custom provider
+  removes its credentials after every precondition passes and before the config write. A write failure after that point
+  leaves the entry without credentials; retry the delete.
+- **Keys.** A pasted key is stripped of surrounding whitespace before it is bound. A stored key with characters that
+  cannot be sent in an HTTP header is refused for model discovery, and the message never contains the key.
+- **Advanced JSON.** `GET`/`PUT provider-config` edit the providers object directly. Secret fields are redacted on read
+  and restored on write; a stale `revision` is a conflict (409). A `PUT` needs the running runtime, because only it can
+  check stored credentials: offline it is 503 and the file is unchanged, while `GET` keeps working.
+- **Errors.** `runtime_unavailable` (503) when the runtime is not running; `provider_error` (422) when the runtime or the
+  endpoint refuses, with its message in `detail`. That `detail` is the runtime's own message, passed through as is. A runtime that is still loading its catalog answers 503 for a moment.
 
 Errors use `{"error": <code>, "detail": <text>}`. Common codes: `busy` (409, a lock is held), `conflict` (409,
 revision changed), `json_required` (415), `bad_origin` (403), `runtime_unavailable` (503). The full list per route is

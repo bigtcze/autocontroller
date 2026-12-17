@@ -474,22 +474,26 @@ def _check_config(config_dir: Path) -> None:
             doc = json.loads(_strip_jsonc(text))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise ManagedRuntimeError(f'managed config cannot be read: {candidate}: {exc}') from exc
-        if not isinstance(doc, dict):
-            _fail(f'managed config must be a JSON object: {candidate}')
-        for key in ('plugins', 'plugin'):
-            if doc.get(key):
-                _fail(f'managed runtime refuses plugins ({key} in {candidate.name}): no floating npm plugins')
-        for key in ('agent', 'agents'):
-            table = doc.get(key)
-            clash = sorted(set(table) & set(_native_agents().ROLES)) if isinstance(table, dict) else []
-            if clash:
-                _fail(f'managed runtime refuses {key} entries for native roles in {candidate.name}: '
-                      f'{", ".join(clash)} (the managed definitions are authoritative)')
-        if 'mcp' in doc and isinstance(doc['mcp'], dict) and 'task' in doc['mcp']:
-            _fail(f'managed runtime refuses an mcp "task" entry in {candidate.name}: '
-                  'the managed task server is authoritative')
-        if 'update' in doc and doc['update'] != 'disable':
-            _fail(f'managed runtime requires update "disable" in {candidate.name}')
+        check_config_doc(doc, candidate.name)
+
+
+def check_config_doc(doc, name: str) -> None:
+    """The refusals for one managed config document (shared with the web service's provider writes)."""
+    if not isinstance(doc, dict):
+        _fail(f'managed config must be a JSON object: {name}')
+    for key in ('plugins', 'plugin'):
+        if doc.get(key):
+            _fail(f'managed runtime refuses plugins ({key} in {name}): no floating npm plugins')
+    for key in ('agent', 'agents'):
+        table = doc.get(key)
+        clash = sorted(set(table) & set(_native_agents().ROLES)) if isinstance(table, dict) else []
+        if clash:
+            _fail(f'managed runtime refuses {key} entries for native roles in {name}: '
+                  f'{", ".join(clash)} (the managed definitions are authoritative)')
+    if 'mcp' in doc and isinstance(doc['mcp'], dict) and 'task' in doc['mcp']:
+        _fail(f'managed runtime refuses an mcp "task" entry in {name}: the managed task server is authoritative')
+    if 'update' in doc and doc['update'] != 'disable':
+        _fail(f'managed runtime requires update "disable" in {name}')
 
 
 def managed_env(base_env, root: Path = ROOT, *, write_tool_env: bool = False, role_rows: dict | None = None) -> dict:

@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from fastapi import Depends, FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -79,6 +80,36 @@ class RoleIn(BaseModel):
     variant: str | None = Field(default=None, max_length=32)
 
 
+class ProviderPutIn(BaseModel):
+    name: str | None = Field(default=None, max_length=mgmt.LABEL_MAX)
+    compatibility: Literal['openai', 'anthropic'] | None = None
+    base_url: str | None = Field(default=None, max_length=2048)
+    clear_base_url: bool = False
+    models: list[str] | None = Field(default=None, max_length=512)
+    keep_credentials: bool = False
+
+
+class ProviderKeyIn(BaseModel):
+    key: str = Field(min_length=1, max_length=8192)
+    label: str | None = Field(default=None, max_length=mgmt.LABEL_MAX)
+    answer: dict[str, Any] | None = None
+
+
+class ProviderMethodIn(BaseModel):
+    method: str = Field(min_length=1, max_length=128)
+    label: str | None = Field(default=None, max_length=mgmt.LABEL_MAX)
+    answer: dict[str, Any] | None = None
+
+
+class ProviderCompleteIn(BaseModel):
+    code: str = Field(min_length=1, max_length=4096)
+
+
+class ProviderConfigIn(BaseModel):
+    revision: str = Field(min_length=1, max_length=128)
+    providers: dict[str, Any]
+
+
 # ---- response contracts. Each model mirrors what management.py returns; extra keys are allowed so a field the
 # model does not name is still serialized (response_model must never strip data). Open documents use dict[str, Any].
 
@@ -90,20 +121,6 @@ class ErrorOut(BaseModel):
     """Every refusal: a stable machine code in `error` and a human-readable `detail` (may be empty)."""
     error: str
     detail: str
-
-
-class ValidationError(BaseModel):
-    """One pydantic body-validation problem, as FastAPI 0.168 reports it (documentation only; the runtime is unchanged)."""
-    loc: list[str | int]
-    msg: str
-    type: str
-    input: Any = None
-    ctx: dict[str, Any] | None = None
-
-
-class HTTPValidationError(BaseModel):
-    """FastAPI's own 422 body for request validation: `{"detail": [ValidationError, ...]}`."""
-    detail: list[ValidationError] | None = None
 
 
 class HealthOut(_Out):
@@ -229,8 +246,77 @@ class OkOut(_Out):
     status: Literal['ok']
 
 
-# Documented error responses. The codes match web_app's handlers; FastAPI body-validation 422s use its own
-# {"detail": [...]} shape and are documented separately as ValidationError (never changed here).
+class ProviderMethodOut(_Out):
+    """A sign-in method of a provider: oauth/external carry `id`; key and env carry no id. Command methods are absent."""
+    type: str
+    id: str | None = None
+    label: str | None = None
+    form: Any = None
+    names: list[str] | None = None
+
+
+class ProviderConnectionOut(_Out):
+    """A connection. Never a credential value: credential connections carry an id and label, env connections a name."""
+    type: str
+    id: str | None = None
+    label: str | None = None
+    method: str | None = None
+    name: str | None = None
+    status: Any = None
+
+
+class ProviderOut(_Out):
+    id: str
+    name: str | None = None
+    methods: list[ProviderMethodOut]
+    connections: list[ProviderConnectionOut]
+    configured: bool
+    custom: bool
+    compatibility: str | None = None
+    base_url: str | None = None
+    models: list[str]
+
+
+class ProvidersOut(_Out):
+    providers: list[ProviderOut]
+
+
+class ProviderStatusOut(_Out):
+    status: str
+
+
+class ProviderOauthOut(_Out):
+    attempt_id: str
+    url: str | None = None
+    instructions: str | None = None
+    mode: str | None = None
+    paste: bool
+    expires: Any = None
+
+
+class ProviderOauthStatusOut(_Out):
+    status: str | None = None
+    message: str | None = None
+
+
+class ProviderWriteOut(_Out):
+    configured: bool | None = None
+    removed: bool | None = None
+    credentials_removed: int | None = None
+    reloaded: bool
+
+
+class ProviderModelsOut(_Out):
+    models: list[str]
+
+
+class ProviderConfigOut(_Out):
+    revision: str
+    providers: dict[str, Any]
+
+
+# Documented error responses. The codes match web_app's handlers. Every 422 is ErrorOut: body and path validation
+# answer `invalid_request` with the field names only (see the RequestValidationError handler).
 _E = {'model': ErrorOut}
 ERR_UNAUTH = {401: {**_E, 'description': 'No valid session cookie (`unauthenticated`).'}}
 ERR_CSRF = {403: {**_E, 'description': '`csrf_failed` (missing or wrong X-CSRF-Token) or `bad_origin`.'}}
@@ -239,15 +325,17 @@ ERR_BUSY = {409: {**_E, 'description': '`conflict`, `busy` or `refused`: the man
 ERR_NOT_FOUND = {404: {**_E, 'description': '`not_found`: unknown project, role or log.'}}
 ERR_RUNTIME = {503: {**_E, 'description': '`runtime_unavailable` or `auth_unavailable`.'}}
 ERR_SETTINGS = {422: {**_E, 'description': '`invalid_settings` or `invalid_request`.'}}
-# Body routes: FastAPI's own 422 (HTTPValidationError) is still returned for a body that fails validation, and so is
-# ErrorOut for the management refusals. Both are declared; the union renders as anyOf.
-ERR_BODY = {422: {'model': ErrorOut | HTTPValidationError,
-                  'description': 'Body validation (`HTTPValidationError`) or a management refusal (`ErrorOut`: `invalid_request`/`invalid_settings`).'}}
+# Routes with a body or path parameter: a validation failure or a management refusal is ErrorOut (`invalid_request`,
+# or `invalid_settings` for settings). Declaring 422 here also stops FastAPI adding its own HTTPValidationError.
+ERR_BODY = {422: {**_E, 'description': '`invalid_request` (a body or path field failed validation; `detail` names the '
+                                       'fields only) or `invalid_settings`.'}}
 ERR_RATE = {429: {**_E, 'description': '`rate_limited`: too many failed attempts; see the Retry-After header.'}}
 ERR_SETUP = {403: {**_E, 'description': '`invalid_setup_token`.'},
              409: {**_E, 'description': '`already_configured`: an administrator already exists.'}}
 ERR_LOGIN = {401: {**_E, 'description': '`invalid_credentials`.'}}
 ERR_PASSWORD = {403: {**_E, 'description': '`invalid_current_password`.'}}
+ERR_PROVIDER = {422: {**_E, 'description': '`provider_error`: the runtime or the endpoint refused; `detail` is its message.'}}
+ERR_PROVIDER_CONFLICT = {409: {**_E, 'description': '`refused` (still referenced), `conflict` (config changed) or `busy`.'}}
 
 
 def _error(status: int, code: str, detail: str = '', headers: dict | None = None) -> JSONResponse:
@@ -331,6 +419,13 @@ def create_app(install_root: Path, web: dict) -> FastAPI:
     async def _http_error(request: Request, exc: _HttpError):
         return _error(exc.status, exc.code, exc.detail)
 
+    @app.exception_handler(RequestValidationError)
+    async def _validation_error(request: Request, exc: RequestValidationError):
+        # FastAPI's default body echoes each rejected `input`, which can be a submitted key: report the field only.
+        fields = sorted({'.'.join(str(part) for part in err.get('loc', ())[1:]) for err in exc.errors()} - {''})
+        message = ('invalid request field: ' + ', '.join(fields)) if fields else 'invalid request body'
+        return _error(422, 'invalid_request', message)
+
     @app.middleware('http')
     async def _edge(request: Request, call_next):
         """Resolves client/scheme/host once, enforces JSON + Origin on API mutations, adds security headers."""
@@ -394,7 +489,8 @@ def create_app(install_root: Path, web: dict) -> FastAPI:
         token, csrf = request.app.state.sessions.create()
         return _session_response(token, csrf, request, {'csrf_token': csrf})
 
-    @app.post(f'{API_PREFIX}/login', response_model=CsrfOut, responses={**ERR_LOGIN, **ERR_RATE, **ERR_RUNTIME})
+    @app.post(f'{API_PREFIX}/login', response_model=CsrfOut,
+              responses={**ERR_LOGIN, **ERR_RATE, **ERR_RUNTIME, **ERR_BODY})
     def login(body: LoginIn, request: Request):
         blocked = _throttle_check(request)
         if blocked:
@@ -439,7 +535,7 @@ def create_app(install_root: Path, web: dict) -> FastAPI:
 
     @app.get(f'{API_PREFIX}/openapi.json', responses={**ERR_UNAUTH})
     async def openapi(session: Annotated[dict, Depends(_require_session)]):
-        return app.openapi()
+        return _public_openapi(app)
 
     # ---- slice B: read routes (session required). Business logic lives in management.py; these only adapt HTTP.
     root = install_root
@@ -456,6 +552,10 @@ def create_app(install_root: Path, web: dict) -> FastAPI:
             raise _HttpError(409, 'busy', str(exc)) from exc
         except mgmt.RuntimeUnavailable as exc:
             raise _HttpError(503, 'runtime_unavailable', str(exc)) from exc
+        except mgmt.ProviderError as exc:
+            raise _HttpError(422, 'provider_error', str(exc)) from exc
+        except mgmt.ProviderRefusal as exc:
+            raise _HttpError(409, 'refused', str(exc)) from exc
         except mgmt.SettingsError as exc:
             raise _HttpError(422, 'invalid_settings', str(exc)) from exc
         except LifecycleRefusal as exc:
@@ -472,27 +572,27 @@ def create_app(install_root: Path, web: dict) -> FastAPI:
         return {'projects': _call(mgmt.projects, root)}
 
     @app.get(f'{API_PREFIX}/projects/{{name}}/diagnostics', dependencies=[Depends(_require_session)],
-             response_model=dict[str, Any], responses={**ERR_UNAUTH, **ERR_NOT_FOUND, **ERR_BUSY})
+             response_model=dict[str, Any], responses={**ERR_UNAUTH, **ERR_NOT_FOUND, **ERR_BUSY, **ERR_BODY})
     def diagnostics_route(name: str):
         return _call(mgmt.project_diagnostics, root, name)
 
     @app.get(f'{API_PREFIX}/projects/{{name}}/recovery', dependencies=[Depends(_require_session)],
-             response_model=RecoveryOut, responses={**ERR_UNAUTH, **ERR_NOT_FOUND})
+             response_model=RecoveryOut, responses={**ERR_UNAUTH, **ERR_NOT_FOUND, **ERR_BODY})
     def recovery_get(name: str):
         return _call(mgmt.recovery_status, root, name)
 
     @app.post(f'{API_PREFIX}/projects/{{name}}/recovery', response_model=dict[str, Any],
-              responses={**ERR_UNAUTH, **ERR_MUTATION, **ERR_NOT_FOUND, **ERR_BUSY})
+              responses={**ERR_UNAUTH, **ERR_MUTATION, **ERR_NOT_FOUND, **ERR_BUSY, **ERR_BODY})
     def recovery_post(name: str, session: Annotated[dict, Depends(_require_csrf)]):
         return _call(mgmt.recovery_submit, root, name)
 
     @app.get(f'{API_PREFIX}/projects/{{name}}/logs', dependencies=[Depends(_require_session)], response_model=LogsOut,
-             responses={**ERR_UNAUTH, **ERR_NOT_FOUND})
+             responses={**ERR_UNAUTH, **ERR_NOT_FOUND, **ERR_BODY})
     def logs_route(name: str):
         return {'logs': _call(mgmt.project_logs, root, name)}
 
     @app.get(f'{API_PREFIX}/projects/{{name}}/logs/{{file_name}}', dependencies=[Depends(_require_session)],
-             response_class=Response, responses={**ERR_UNAUTH, **ERR_NOT_FOUND})
+             response_class=Response, responses={**ERR_UNAUTH, **ERR_NOT_FOUND, **ERR_BODY})
     def log_tail_route(name: str, file_name: str):
         data = _call(mgmt.project_log_tail, root, name, file_name)
         return Response(content=data, media_type='text/plain; charset=utf-8')
@@ -535,14 +635,99 @@ def create_app(install_root: Path, web: dict) -> FastAPI:
         return _call(mgmt.apply_launch, root)
 
     @app.put(f'{API_PREFIX}/roles/{{role}}', response_model=RolesOut,
-             responses={**ERR_UNAUTH, **ERR_MUTATION, **ERR_BUSY})
+             responses={**ERR_UNAUTH, **ERR_MUTATION, **ERR_BUSY, **ERR_BODY})
     def role_put(role: str, body: RoleIn, session: Annotated[dict, Depends(_require_csrf)]):
         return _call(mgmt.roles_set, root, role, body.model, body.variant)
 
     @app.delete(f'{API_PREFIX}/roles/{{role}}', response_model=RolesOut,
-                responses={**ERR_UNAUTH, **ERR_MUTATION, **ERR_BUSY})
+                responses={**ERR_UNAUTH, **ERR_MUTATION, **ERR_BUSY, **ERR_BODY})
     def role_delete(role: str, session: Annotated[dict, Depends(_require_csrf)]):
         return _call(mgmt.roles_clear, root, role)
+
+    # ---- providers (issue #121): thin over management.py. Credentials never leave the runtime or this process.
+
+    @app.get(f'{API_PREFIX}/providers', dependencies=[Depends(_require_session)], response_model=ProvidersOut,
+             responses={**ERR_UNAUTH, **ERR_RUNTIME})
+    def providers_get():
+        return _call(mgmt.providers_list, root)
+
+    @app.get(f'{API_PREFIX}/providers/{{provider_id}}', dependencies=[Depends(_require_session)],
+             response_model=ProviderOut, responses={**ERR_UNAUTH, **ERR_RUNTIME, **ERR_NOT_FOUND, **ERR_PROVIDER})
+    def provider_get_route(provider_id: str):
+        return _call(mgmt.provider_get, root, provider_id)
+
+    @app.put(f'{API_PREFIX}/providers/{{provider_id}}', dependencies=[Depends(_require_csrf)],
+              response_model=ProviderWriteOut,
+              responses={**ERR_UNAUTH, **ERR_MUTATION, **ERR_NOT_FOUND, **ERR_PROVIDER_CONFLICT, **ERR_RUNTIME,
+                         **ERR_PROVIDER, **ERR_BODY})
+    def provider_put_route(provider_id: str, body: ProviderPutIn):
+        return _call(mgmt.provider_put, root, provider_id, body.model_dump())
+
+    @app.delete(f'{API_PREFIX}/providers/{{provider_id}}', dependencies=[Depends(_require_csrf)],
+                response_model=ProviderWriteOut,
+                responses={**ERR_UNAUTH, **ERR_MUTATION, **ERR_NOT_FOUND, **ERR_PROVIDER_CONFLICT, **ERR_RUNTIME,
+                           **ERR_PROVIDER})
+    def provider_delete_route(provider_id: str):
+        return _call(mgmt.provider_delete, root, provider_id)
+
+    @app.post(f'{API_PREFIX}/providers/{{provider_id}}/key', dependencies=[Depends(_require_csrf)],
+              response_model=ProviderStatusOut,
+              responses={**ERR_UNAUTH, **ERR_MUTATION, **ERR_RUNTIME, **ERR_PROVIDER, **ERR_BODY})
+    def provider_key_route(provider_id: str, body: ProviderKeyIn):
+        return _call(mgmt.provider_connect_key, root, provider_id, body.key, body.label, body.answer)
+
+    @app.post(f'{API_PREFIX}/providers/{{provider_id}}/oauth', dependencies=[Depends(_require_csrf)],
+              response_model=ProviderOauthOut,
+              responses={**ERR_UNAUTH, **ERR_MUTATION, **ERR_RUNTIME, **ERR_PROVIDER, **ERR_BODY})
+    def provider_oauth_route(provider_id: str, body: ProviderMethodIn):
+        return _call(mgmt.provider_oauth_start, root, provider_id, body.method, body.label, body.answer)
+
+    @app.get(f'{API_PREFIX}/providers/{{provider_id}}/oauth/{{attempt}}', dependencies=[Depends(_require_session)],
+             response_model=ProviderOauthStatusOut, responses={**ERR_UNAUTH, **ERR_RUNTIME, **ERR_PROVIDER})
+    def provider_oauth_status_route(provider_id: str, attempt: str):
+        return _call(mgmt.provider_oauth_status, root, provider_id, attempt)
+
+    @app.delete(f'{API_PREFIX}/providers/{{provider_id}}/oauth/{{attempt}}', dependencies=[Depends(_require_csrf)],
+                response_model=ProviderStatusOut, responses={**ERR_UNAUTH, **ERR_MUTATION, **ERR_RUNTIME, **ERR_PROVIDER})
+    def provider_oauth_cancel_route(provider_id: str, attempt: str):
+        return _call(mgmt.provider_oauth_cancel, root, provider_id, attempt)
+
+    @app.post(f'{API_PREFIX}/providers/{{provider_id}}/oauth/{{attempt}}/complete',
+               dependencies=[Depends(_require_csrf)], response_model=ProviderStatusOut,
+               responses={**ERR_UNAUTH, **ERR_MUTATION, **ERR_RUNTIME, **ERR_PROVIDER, **ERR_BODY})
+    def provider_oauth_complete_route(provider_id: str, attempt: str, body: ProviderCompleteIn):
+        return _call(mgmt.provider_oauth_complete, root, provider_id, attempt, body.code)
+
+    @app.post(f'{API_PREFIX}/providers/{{provider_id}}/external', dependencies=[Depends(_require_csrf)],
+              response_model=ProviderStatusOut,
+              responses={**ERR_UNAUTH, **ERR_MUTATION, **ERR_RUNTIME, **ERR_PROVIDER, **ERR_BODY})
+    def provider_external_route(provider_id: str, body: ProviderMethodIn):
+        return _call(mgmt.provider_connect_external, root, provider_id, body.method, body.label, body.answer)
+
+    @app.delete(f'{API_PREFIX}/providers/{{provider_id}}/connections/{{credential}}',
+                dependencies=[Depends(_require_csrf)], response_model=ProviderStatusOut,
+                responses={**ERR_UNAUTH, **ERR_MUTATION, **ERR_NOT_FOUND, **ERR_PROVIDER_CONFLICT, **ERR_RUNTIME,
+                           **ERR_PROVIDER})
+    def provider_disconnect_route(provider_id: str, credential: str):
+        return _call(mgmt.provider_disconnect, root, provider_id, credential)
+
+    @app.post(f'{API_PREFIX}/providers/{{provider_id}}/models/discover', dependencies=[Depends(_require_csrf)],
+              response_model=ProviderModelsOut,
+              responses={**ERR_UNAUTH, **ERR_MUTATION, **ERR_PROVIDER, **ERR_RUNTIME})
+    def provider_models_route(provider_id: str):
+        return _call(mgmt.provider_models_discover, root, provider_id)
+
+    @app.get(f'{API_PREFIX}/provider-config', dependencies=[Depends(_require_session)],
+             response_model=ProviderConfigOut, responses={**ERR_UNAUTH, **ERR_PROVIDER})
+    def provider_config_get():
+        return _call(mgmt.provider_config_read, root)
+
+    @app.put(f'{API_PREFIX}/provider-config', dependencies=[Depends(_require_csrf)],
+             response_model=ProviderConfigOut,
+             responses={**ERR_UNAUTH, **ERR_MUTATION, **ERR_BUSY, **ERR_PROVIDER_CONFLICT, **ERR_BODY, **ERR_SETTINGS,
+                        **ERR_RUNTIME})
+    def provider_config_put(body: ProviderConfigIn):
+        return _call(mgmt.provider_config_write, root, body.revision, body.providers)
 
     # ---- slice B: live events. Snapshot-based SSE: one `status` event now, then on change, plus keepalive comments.
 
@@ -601,6 +786,20 @@ def create_app(install_root: Path, web: dict) -> FastAPI:
     return app
 
 
+def _public_openapi(app) -> dict:
+    """app.openapi() without FastAPI's HTTPValidationError/ValidationError components. Every route declares its own 422
+    (ErrorOut) through ERR_BODY or the provider/settings codes, so no operation references them; the check below fails
+    loudly if one ever does."""
+    document = app.openapi()
+    schemas = document.get('components', {}).get('schemas', {})
+    for name in ('HTTPValidationError', 'ValidationError'):
+        schemas.pop(name, None)
+    text = json.dumps(document)
+    if '/components/schemas/HTTPValidationError' in text or '/components/schemas/ValidationError' in text:
+        raise RuntimeError('a route still references FastAPI validation models; declare its 422 as ErrorOut')
+    return document
+
+
 def export_openapi(out: Path | None = None) -> str:
     """The deterministic OpenAPI document as text (sorted keys, 2-space indent, trailing newline).
 
@@ -611,7 +810,7 @@ def export_openapi(out: Path | None = None) -> str:
     with tempfile.TemporaryDirectory(prefix='ac-openapi-') as scratch:
         root = Path(scratch)
         app = create_app(root, mgmt.web_defaults())
-        document = json.dumps(app.openapi(), indent=2, sort_keys=True, ensure_ascii=False) + '\n'
+        document = json.dumps(_public_openapi(app), indent=2, sort_keys=True, ensure_ascii=False) + '\n'
     if out is not None:
         out.write_text(document, encoding='utf-8')
     return document
