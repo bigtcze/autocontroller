@@ -26,7 +26,7 @@ describe('form schema helpers', () => {
     expect(activeFields(fields, { advanced: false }).map((f) => f.key)).toEqual(['advanced']);
   });
 
-  it('honours hidden: a hidden field is neither shown nor sent, and it blocks nothing', () => {
+  it('honours hidden: a hidden field is not shown as an input, and it blocks nothing', () => {
     const fields = [HIDDEN, TEXT];
     expect(activeFields(fields, { region: 'eu' }).map((f) => f.key)).toEqual(['region']);
     expect(formBlocker(fields, { region: 'eu' })).toBeNull();
@@ -40,8 +40,8 @@ describe('form schema helpers', () => {
     expect(formBlocker([{ ...NUMBER, hidden: true }], {})).toBeNull();
   });
 
-  it('builds the answer from active supported fields only, trimmed, and never sends hidden defaults', () => {
-    // S3 decision: hidden fields are included with their defaults, so the runtime receives the value it expects.
+  it('builds the answer from active supported fields, trimmed, and includes hidden fields with their defaults', () => {
+    // Hidden fields are included with their defaults, so the runtime receives the value it expects.
     const fields = [HIDDEN, TEXT, TOGGLE];
     expect(buildAnswer(fields, { region: '  eu  ', advanced: false })).toEqual({
       secret_hint: 'eu',

@@ -730,7 +730,7 @@ class SlicePlusWebTests(WebTestBase):
         self.assertEqual(status, 200, raw)
         pending = json.loads(raw)['pending']
         # No controller and no runtime running: nothing is pending, and nothing is guessed.
-        self.assertEqual(pending, {'config': False, 'roles': False})
+        self.assertEqual(pending, {'config': False, 'roles': False, 'providers': False})
 
         self.fake_controller(root)
         status, _, raw = server.request('GET', '/api/v1/status', headers=headers)

@@ -304,6 +304,8 @@ class ProviderWriteOut(_Out):
     removed: bool | None = None
     credentials_removed: int | None = None
     reloaded: bool
+    # True when the controller is running: the change is saved and takes effect at the next apply (reloaded is false).
+    pending_apply: bool | None = None
 
 
 class ProviderModelsOut(_Out):
@@ -313,6 +315,9 @@ class ProviderModelsOut(_Out):
 class ProviderConfigOut(_Out):
     revision: str
     providers: dict[str, Any]
+    # Present on a write (PUT provider-config): see ProviderWriteOut.
+    reloaded: bool | None = None
+    pending_apply: bool | None = None
 
 
 # Documented error responses. The codes match web_app's handlers. Every 422 is ErrorOut: body and path validation

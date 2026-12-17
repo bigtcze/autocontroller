@@ -10,7 +10,7 @@ const STATUS = {
   runtime: { live: true, unit: { state: 'active' } },
   web: { unit: { state: 'active' } },
   drain: { requested: false },
-  pending: { config: false, roles: false },
+  pending: { config: false, roles: false, providers: false },
   apply: { record: null, unit: { state: 'unknown' } },
   projects: {},
 };
@@ -60,6 +60,17 @@ const MY_LOCAL = provider({
   compatibility: 'openai',
   base_url: 'http://localhost:9000/v1',
   models: ['local-1'],
+  methods: [{ type: 'key', label: 'Manually enter API Key' }],
+});
+
+const FRESH_LOCAL = provider({
+  id: 'fresh-local',
+  name: 'Fresh Local',
+  custom: true,
+  configured: false,
+  compatibility: 'openai',
+  base_url: 'https://fresh.example/v1',
+  models: [],
   methods: [{ type: 'key', label: 'Manually enter API Key' }],
 });
 
@@ -195,7 +206,7 @@ describe('custom provider', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Add model' }));
     await userEvent.type(screen.getByLabelText('API key (optional)'), 'local-secret');
     await userEvent.click(screen.getByRole('button', { name: 'Save provider' }));
-    // S6: after a create, the page selects the new provider, so its connection panel is now showing.
+    // After a create, the page selects the new provider, so its connection panel is now showing.
     expect(await screen.findByRole('button', { name: /My Local/, pressed: true })).toBeTruthy();
 
     const put = calls.find((c) => c.key === 'PUT /api/v1/providers/my-local')!;
@@ -330,6 +341,65 @@ describe('custom provider outcomes', () => {
     await userEvent.click(await screen.findByRole('button', { name: /My Local/ }));
     await userEvent.click(screen.getByRole('button', { name: 'Save provider' }));
     expect(await screen.findByText('Provider saved. It takes effect when the runtime restarts or reloads.')).toBeTruthy();
+  });
+
+  it('says the change takes effect after Apply while the controller runs', async () => {
+    renderProviders({
+      'GET /api/v1/providers': () => json({ providers: [MY_LOCAL] }),
+      'PUT /api/v1/providers/my-local': () => json({ configured: true, reloaded: false, pending_apply: true }),
+    });
+    await userEvent.click(await screen.findByRole('button', { name: /My Local/ }));
+    await userEvent.click(screen.getByRole('button', { name: 'Save provider' }));
+    expect(await screen.findByText('Provider saved. It takes effect after Apply, because the controller is running.')).toBeTruthy();
+  });
+
+  it('does not bind a key for a new custom provider saved while the controller runs', async () => {
+    let saved = false;
+    const { calls } = renderProviders({
+      'GET /api/v1/providers': () => json({ providers: saved ? [FRESH_LOCAL] : [] }),
+      'PUT /api/v1/providers/fresh-local': () => {
+        saved = true;
+        return json({ configured: true, reloaded: false, pending_apply: true });
+      },
+    });
+    await userEvent.click(await screen.findByRole('button', { name: 'Custom provider' }));
+    await userEvent.type(await screen.findByLabelText(/^Name/), 'Fresh Local');
+    await userEvent.type(screen.getByLabelText('Endpoint URL'), 'https://fresh.example/v1');
+    await userEvent.type(screen.getByLabelText('API key (optional)'), 'typed-key');
+    await userEvent.click(screen.getByRole('button', { name: 'Save provider' }));
+    // After a create the page selects the new provider (the create form unmounts, as in the existing create test).
+    expect(await screen.findByRole('button', { name: /Fresh Local/, pressed: true })).toBeTruthy();
+    expect(calls.map((c) => c.key)).toContain('PUT /api/v1/providers/fresh-local');
+    expect(calls.some((c) => c.key.endsWith('/key'))).toBe(false);
+    expect(calls.map((c) => c.body).join('')).not.toContain('typed-key');
+  });
+});
+
+describe('deferred apply notices while the controller runs', () => {
+  it('says the advanced JSON save takes effect after Apply when the write is pending', async () => {
+    const { calls } = renderProviders({
+      'GET /api/v1/providers': () => json({ providers: [MY_LOCAL] }),
+      'GET /api/v1/provider-config': () => json({ revision: 'rev-1', providers: {} }),
+      'PUT /api/v1/provider-config': () => json({ revision: 'rev-2', providers: {}, reloaded: false, pending_apply: true }),
+    });
+    await userEvent.click(await screen.findByRole('button', { name: /My Local/ }));
+    await userEvent.click(await screen.findByRole('button', { name: /Advanced JSON/ }));
+    // Save stays disabled until the editor reports a valid change; a trailing space is a valid, no-op edit.
+    await userEvent.type(await screen.findByRole('textbox', { name: 'Advanced JSON' }), ' ');
+    await userEvent.click(await screen.findByRole('button', { name: 'Save JSON' }));
+    expect(await screen.findByText('Provider configuration saved. It takes effect after Apply, because the controller is running.')).toBeTruthy();
+    expect(calls.some((c) => c.key === 'PUT /api/v1/provider-config')).toBe(true);
+  });
+
+  it('says a removal leaves the runtime after Apply when the delete is pending', async () => {
+    renderProviders({
+      'GET /api/v1/providers': () => json({ providers: [MY_LOCAL] }),
+      'DELETE /api/v1/providers/my-local': () => json({ configured: false, reloaded: false, pending_apply: true }),
+    });
+    await userEvent.click(await screen.findByRole('button', { name: /My Local/ }));
+    await userEvent.click(await screen.findByRole('button', { name: 'Remove provider' }));
+    await userEvent.click(await screen.findByRole('button', { name: 'Remove' }));
+    expect(await screen.findByText('Provider removed. It leaves the runtime after Apply, because the controller is running.')).toBeTruthy();
   });
 });
 

@@ -577,12 +577,33 @@ class PendingChangesTests(unittest.TestCase):
     """pending.config / pending.roles: true, false or 'unknown'; never guessed from missing evidence."""
 
     def pending(self, **kw):
-        base = dict(current_config_sha256='c' * 64, roles_now='r' * 64, controller_marker=None, runtime_record=None)
+        base = dict(current_config_sha256='c' * 64, roles_now='r' * 64, controller_marker=None, runtime_record=None,
+                    providers_now='p' * 64, providers_loaded=None)
         base.update(kw)
         return mgmt.pending_changes(**base)
 
     def test_no_running_controller_or_runtime_means_nothing_pending(self):
-        self.assertEqual(self.pending(), {'config': False, 'roles': False})
+        self.assertEqual(self.pending(), {'config': False, 'roles': False, 'providers': False})
+
+    def test_providers_pending_compares_the_file_now_with_what_the_live_runtime_loaded(self):
+        served = {'pid': 7, 'started': 99, 'providers_sha256': 'a' * 64}
+        # The server started with the file as it is now: nothing pending.
+        self.assertIs(self.pending(runtime_record=dict(served, providers_sha256='p' * 64))['providers'], False)
+        # The file changed after the server started: pending.
+        self.assertIs(self.pending(runtime_record=served)['providers'], True)
+        # A runtime whose record has no digest cannot say what it loaded: unknown, never guessed.
+        self.assertEqual(self.pending(runtime_record={'pid': 7, 'started': 99})['providers'], 'unknown')
+        # The managed file cannot be read now: unknown.
+        self.assertEqual(self.pending(runtime_record=served, providers_now=None)['providers'], 'unknown')
+
+    def test_a_successful_reload_marker_for_the_live_server_is_the_loaded_digest(self):
+        live = {'pid': 7, 'started': 99, 'providers_sha256': 'a' * 64}
+        reloaded = {'pid': 7, 'started': 99, 'providers_sha256': 'p' * 64}
+        # The server started on the old file (a), the web service reloaded the current file (p): not pending.
+        self.assertIs(self.pending(runtime_record=live, providers_loaded=reloaded)['providers'], False)
+        # A marker for an earlier server incarnation is ignored: the restart loaded the file through serve.
+        stale = dict(reloaded, started=11)
+        self.assertIs(self.pending(runtime_record=live, providers_loaded=stale)['providers'], True)
 
     def test_roles_digest_reads_the_database_the_served_rows_come_from(self):
         # Item 7: roles_digest honours AUTOCONTROLLER_DB exactly as serve does (one rule, storage.role_db_path),
@@ -619,19 +640,22 @@ class PendingChangesTests(unittest.TestCase):
 
     def test_matching_digests_are_not_pending(self):
         self.assertEqual(self.pending(controller_marker={'config_sha256': 'c' * 64},
-                                      runtime_record={'roles_sha256': 'r' * 64}), {'config': False, 'roles': False})
+                                      runtime_record={'roles_sha256': 'r' * 64, 'providers_sha256': 'p' * 64,
+                                                      'pid': 7, 'started': 99}),
+                         {'config': False, 'roles': False, 'providers': False})
 
     def test_differing_digests_are_pending(self):
         self.assertEqual(self.pending(controller_marker={'config_sha256': 'x' * 64},
-                                      runtime_record={'roles_sha256': 'y' * 64}), {'config': True, 'roles': True})
+                                      runtime_record={'roles_sha256': 'y' * 64}),
+                         {'config': True, 'roles': True, 'providers': 'unknown'})
 
     def test_missing_evidence_is_unknown_not_guessed(self):
         self.assertEqual(self.pending(controller_marker={}, runtime_record={}),
-                         {'config': 'unknown', 'roles': 'unknown'})
+                         {'config': 'unknown', 'roles': 'unknown', 'providers': 'unknown'})
         self.assertEqual(self.pending(current_config_sha256=None, roles_now=None),
-                         {'config': 'unknown', 'roles': False})
+                         {'config': 'unknown', 'roles': False, 'providers': False})
         self.assertEqual(self.pending(runtime_record={'roles_sha256': 'r' * 64}, roles_now=None),
-                         {'config': False, 'roles': 'unknown'})
+                         {'config': False, 'roles': 'unknown', 'providers': 'unknown'})
 
 
 class ApplyOperationTests(unittest.TestCase):
@@ -971,7 +995,7 @@ class ProviderRedactionTests(unittest.TestCase):
         self.assertEqual(mgmt.redact({'headers': {'Cookie': 'a=b', 'X-Trace': 'v'}}),
                          {'headers': {'Cookie': mgmt.REDACTED, 'X-Trace': 'v'}})
         self.assertEqual(mgmt.redact({'tls': {'passphrase': 'pp-secret'}}), {'tls': {'passphrase': mgmt.REDACTED}})
-        # N-a: a TLS private key under settings.tls is hidden, and its placeholder restores on save.
+        # A TLS private key under settings.tls is hidden, and its placeholder restores on save.
         tls = {'settings': {'tls': {'key': 'PEM-SECRET', 'cert': 'public'}}}
         self.assertEqual(mgmt.redact(tls), {'settings': {'tls': {'key': mgmt.REDACTED, 'cert': 'public'}}})
         self.assertEqual(mgmt._restore(mgmt.redact(tls), tls), tls)
@@ -1006,9 +1030,21 @@ class ProviderReferenceTests(unittest.TestCase):
     def test_unreferenced_model_ids_can_be_removed(self):
         self.assertEqual(mgmt._references(self.root, {}, 'example-provider', {'unused'}), [])
 
+    def test_the_release_decision_model_in_config_json_is_a_reference(self):
+        (self.root / 'config.json').write_text(json.dumps({'release_decision_model': 'example-provider/small'}))
+        self.assertIn('the release decision model setting',
+                      mgmt._references(self.root, {}, 'example-provider', {'small'}))
+        self.assertIn('the release decision model setting', mgmt._references(self.root, {}, 'example-provider'))
+        self.assertEqual(mgmt._references(self.root, {}, 'example-provider', {'big'}), ['the oracle role'])
 
-class ProviderSecretGuardTests(unittest.TestCase):
-    """Every path that could move or orphan a stored secret is refused, with runtime_call stubbed (no network)."""
+    def test_an_unreadable_config_json_refuses_the_removal(self):
+        (self.root / 'config.json').write_text('{not json')
+        with self.assertRaises(mgmt.ProviderRefusal):
+            mgmt._references(self.root, {}, 'example-provider', {'unused'})
+
+
+class ProviderRuntimeFixture(unittest.TestCase):
+    """Provider runtime fixtures: a temp runtime state dir, a stub for runtime_call and a config writer."""
 
     def setUp(self):
         self.root = Path(tempfile.mkdtemp(prefix='ac-secret-'))
@@ -1049,6 +1085,10 @@ class ProviderSecretGuardTests(unittest.TestCase):
         path = self.config / 'opencode.json'
         path.write_text(json.dumps({'providers': providers}), encoding='utf-8')
         return path
+
+
+class ProviderSecretGuardTests(ProviderRuntimeFixture):
+    """Every path that could move or orphan a stored secret is refused, with runtime_call stubbed (no network)."""
 
     def test_put_and_advanced_json_refuse_moving_a_secret_and_list_shapes_are_clean_errors(self):
         self.credentials = [{'id': 'c1', 'integrationID': 'groq'}]
@@ -1153,7 +1193,7 @@ class ProviderSecretGuardTests(unittest.TestCase):
                     mgmt._base_url(url)
 
     def test_an_invalid_hand_written_base_url_is_readable_and_only_blocks_its_own_writes(self):
-        """Oracle note 3: one odd baseURL in the file must not lock out the page. Reads and other writes still work;
+        """One odd baseURL in the file must not lock out the page. Reads and other writes still work;
         discovery on the bad entry is a clean ProviderError; writing that entry is refused."""
         stored_url = 'https://a.example/v1?q=1'
         self.write_config({'hand': {'name': 'H', 'package': mgmt.COMPAT_PACKAGES['openai'],
@@ -1186,7 +1226,7 @@ class ProviderSecretGuardTests(unittest.TestCase):
             self.assertEqual(disk['providers']['other']['name'], 'O2')
 
     def test_a_credential_in_a_stored_base_url_never_reaches_a_read_and_the_entry_is_read_only(self):
-        """Oracle blocker: userinfo or a query in a hand-written baseURL is masked on every read, the unchanged entry
+        """Userinfo or a query in a hand-written baseURL is masked on every read, the unchanged entry
         round-trips byte-identical, a changed one is read-only, and a form PUT with the masked value is refused."""
         token, api_key = 's3cr3t-token', 'q-s3cr3t-value'
         model_token, model_key = 'MODEL-TOKEN', 'MODEL-KEY'
@@ -1199,7 +1239,7 @@ class ProviderSecretGuardTests(unittest.TestCase):
         self.write_config({
             'userinfo': {'name': 'U', 'package': mgmt.COMPAT_PACKAGES['openai'], 'settings': {'baseURL': secret_url}},
             'query': {'name': 'Q', 'package': mgmt.COMPAT_PACKAGES['openai'], 'settings': {'baseURL': query_url}},
-            # Oracle: the runtime routes with a model-level baseURL too, so it is masked and counted as a secret.
+            # The runtime routes with a model-level baseURL too, so it is masked and counted as a secret.
             'models-level': {'name': 'M', 'package': mgmt.COMPAT_PACKAGES['openai'],
                              'settings': {'baseURL': 'https://plain.example/v1'},
                              'models': {'x': {'modelID': 'x', 'name': 'x',
@@ -1309,7 +1349,7 @@ class ProviderSecretGuardTests(unittest.TestCase):
             self.assertEqual(disk['providers']['plain']['name'], 'P2')
             self.assertEqual(disk['providers']['team-key']['settings']['apiKey'], 'sk-s')
             self.assertNotIn('sk-s', json.dumps(result))
-            # S2: a secret-free model object under a placeholder-free entry survives the restore-then-check order.
+            # A secret-free model object under a placeholder-free entry survives the restore-then-check order.
             self.write_config({'team-key': {'name': 'T', 'package': mgmt.COMPAT_PACKAGES['openai'],
                                             'settings': {'baseURL': 'https://a.example/v1'},
                                             'models': {'m1': {'modelID': 'm1', 'name': 'One'}}}})
@@ -1332,7 +1372,7 @@ class ProviderSecretGuardTests(unittest.TestCase):
                          'the document check runs before any credential is destroyed')
 
     def test_a_runtime_message_that_repeats_the_submitted_key_is_scrubbed(self):
-        """S4: the key is stripped before binding, and a runtime error that repeats it is scrubbed."""
+        """The key is stripped before binding, and a runtime error that repeats it is scrubbed."""
         def echo(install_root, method, path, body=None, timeout=None):
             raise mgmt.ProviderError('runtime rejected ' + body['key'])
         with mock.patch.object(mgmt, 'runtime_call', side_effect=echo):
@@ -1341,8 +1381,19 @@ class ProviderSecretGuardTests(unittest.TestCase):
         self.assertNotIn('sk-echo-me', str(refused.exception))
         self.assertIn(mgmt.REDACTED, str(refused.exception))
 
+    def test_a_runtime_message_that_repeats_the_pasted_oauth_code_is_scrubbed(self):
+        attempt = 'att-1'
+
+        def echo(install_root, method, path, body=None, timeout=None):
+            raise mgmt.ProviderError('runtime rejected ' + body['code'])
+        with mock.patch.object(mgmt, 'runtime_call', side_effect=echo):
+            with self.assertRaises(mgmt.ProviderError) as refused:
+                mgmt.provider_oauth_complete(self.root, 'gitlab', attempt, 'pasted-code-42')
+        self.assertNotIn('pasted-code-42', str(refused.exception))
+        self.assertIn(mgmt.REDACTED, str(refused.exception))
+
     def test_numeric_and_boolean_credential_values_count_as_holding_a_secret(self):
-        """S2: a credential-named value that is a number or a boolean still makes the entry a secret holder."""
+        """A credential-named value that is a number or a boolean still makes the entry a secret holder."""
         self.assertTrue(mgmt._has_credential_value({'apiKey': 0}))
         self.assertTrue(mgmt._has_credential_value({'settings': {'token': False}}))
         self.assertFalse(mgmt._has_credential_value({'apiKey': ''}))
@@ -1350,14 +1401,14 @@ class ProviderSecretGuardTests(unittest.TestCase):
         self.assertFalse(mgmt._has_credential_value({'keyLabel': 'visible'}))
 
     def test_untrusted_runtime_shapes_are_a_clean_runtime_error(self):
-        """S1: a non-list methods or connections answer is malformed, never a crash."""
+        """A non-list methods or connections answer is malformed, never a crash."""
         with self.assertRaises(mgmt.RuntimeUnavailable):
             mgmt._provider_view({'id': 'groq', 'methods': 'oops'}, None)
         with self.assertRaises(mgmt.RuntimeUnavailable):
             mgmt._provider_view({'id': 'groq', 'connections': {'id': 'c'}}, None)
 
     def test_a_cold_integration_view_never_hides_a_stored_credential(self):
-        """B1: the per-id integration answers NotFound (cold catalog) while the credential store still holds c1."""
+        """The per-id integration answers NotFound (cold catalog) while the credential store still holds c1."""
         self.write_config({'local': {'name': 'L', 'package': mgmt.COMPAT_PACKAGES['openai'],
                                      'settings': {'baseURL': 'https://a.example/v1'}}})
         self.credentials = [{'id': 'c1', 'integrationID': 'local'}]
@@ -1409,6 +1460,90 @@ class ProviderSecretGuardTests(unittest.TestCase):
                 mgmt.provider_delete(self.root, 'local')
         deletes = [c for c in self.calls if c[0] == 'DELETE']
         self.assertEqual(deletes, [], 'a refused delete must not destroy the credential')
+
+
+class ProviderApplyDeferralTests(ProviderRuntimeFixture):
+    """A provider save while the controller runs is persisted but not hot-reloaded: apply restarts the runtime."""
+
+    def run_write(self, running, write):
+        reloads = []
+
+        def reload_spy(install_root, method, path, body=None, timeout=None):
+            if method == 'POST' and path == '/api/location/reload':
+                reloads.append(path)
+                return None
+            return self.stub_runtime(install_root, method, path, body, timeout)
+
+        with mock.patch.object(mgmt, 'runtime_call', side_effect=reload_spy), \
+                mock.patch('lifecycle.controller_running', return_value=running):
+            result = write()
+        return result, reloads
+
+    def test_a_save_while_the_controller_runs_is_pending_and_never_reloads(self):
+        self.write_config({})
+        result, reloads = self.run_write(True, lambda: mgmt.provider_put(
+            self.root, 'local', {'name': 'L', 'compatibility': 'openai', 'base_url': 'https://a.example/v1'}))
+        self.assertEqual(reloads, [], 'no hot reload under a running controller')
+        self.assertEqual(result, {'configured': True, 'reloaded': False, 'pending_apply': True})
+        self.assertIn('local', json.loads((self.config / 'opencode.json').read_text())['providers'],
+                      'the change is still saved')
+
+    def test_a_removal_and_advanced_json_while_the_controller_runs_are_pending(self):
+        self.write_config({'local': {'name': 'L', 'package': mgmt.COMPAT_PACKAGES['openai'],
+                                     'settings': {'baseURL': 'https://a.example/v1'}}})
+        result, reloads = self.run_write(True, lambda: mgmt.provider_delete(self.root, 'local'))
+        self.assertEqual(reloads, [])
+        self.assertEqual(result['pending_apply'], True)
+        self.assertIs(result['reloaded'], False)
+
+        self.write_config({'local': {'name': 'L', 'package': mgmt.COMPAT_PACKAGES['openai'],
+                                     'settings': {'baseURL': 'https://a.example/v1'}}})
+        view = mgmt.provider_config_read(self.root)
+        changed = {'local': dict(view['providers']['local'], name='Renamed')}
+        result, reloads = self.run_write(True, lambda: mgmt.provider_config_write(self.root, view['revision'], changed))
+        self.assertEqual(reloads, [])
+        self.assertEqual(result['pending_apply'], True)
+
+    def test_a_stopped_controller_still_hot_reloads_and_records_the_loaded_digest(self):
+        self.write_config({})
+        live = {'url': 'http://127.0.0.1:4096', 'pid': 7, 'started': 99, 'providers_sha256': 'a' * 64}
+        with mock.patch('managed_runtime.live_server_record', return_value=live):
+            # The new id is absent from the catalog before the save (it is a new custom id), and present once the
+            # reload has run, so the per-id poll that _reload makes succeeds.
+            reloaded = []
+
+            def after_reload(install_root, method, path, body=None, timeout=None):
+                if method == 'POST' and path == '/api/location/reload':
+                    reloaded.append(path)
+                    self.catalog['local'] = {'data': {'id': 'local', 'connections': []}}
+                    return None
+                return self.stub_runtime(install_root, method, path, body, timeout)
+
+            with mock.patch.object(mgmt, 'runtime_call', side_effect=after_reload), \
+                    mock.patch('lifecycle.controller_running', return_value=False):
+                result = mgmt.provider_put(
+                    self.root, 'local', {'name': 'L', 'compatibility': 'openai', 'base_url': 'https://a.example/v1'})
+            reloads = reloaded
+        self.assertEqual(reloads, ['/api/location/reload'])
+        self.assertEqual(result, {'configured': True, 'reloaded': True, 'pending_apply': False})
+        marker = json.loads((self.root / 'state' / mgmt.PROVIDERS_LOADED).read_text(encoding='utf-8'))
+        self.assertEqual(marker, {'pid': 7, 'started': 99,
+                                  'providers_sha256': mgmt._providers_now(self.root)},
+                         'the reloaded file is the digest the live server now serves')
+        # The live server started on the old file, but the reload loaded the current one: nothing is pending.
+        self.assertIs(mgmt.pending_changes(
+            current_config_sha256=None, roles_now=None, controller_marker=None, runtime_record=live,
+            providers_now=mgmt._providers_now(self.root), providers_loaded=marker)['providers'], False)
+
+    def test_a_new_custom_provider_is_saved_pending_so_its_key_can_wait_for_apply(self):
+        # The UI binds a key only after a save that is not pending (see ProvidersPage tests); the runtime does not
+        # know this provider until apply, so the save must report pending instead of a reload.
+        self.write_config({})
+        result, reloads = self.run_write(True, lambda: mgmt.provider_put(
+            self.root, 'fresh', {'name': 'F', 'compatibility': 'openai', 'base_url': 'https://f.example/v1'}))
+        self.assertEqual(reloads, [])
+        self.assertTrue(result['pending_apply'])
+        self.assertIs(result['reloaded'], False)
 
 
 class ProviderConfigPreservationTests(unittest.TestCase):

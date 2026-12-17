@@ -589,6 +589,14 @@ def roles_digest(rows) -> str | None:
     return hashlib.sha256(json.dumps(rows, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()
 
 
+def providers_digest(root: Path = ROOT) -> str | None:
+    """sha256 of the managed opencode.json bytes (None when unreadable or the state path is invalid). Never raises."""
+    try:
+        return hashlib.sha256((runtime_base(Path(root)) / 'config' / 'opencode.json').read_bytes()).hexdigest()
+    except (OSError, ManagedRuntimeError):
+        return None
+
+
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
@@ -682,6 +690,9 @@ def serve(root: Path = ROOT) -> int:
     # so the digest describes what this server was started with. An unreadable database fails here, as before.
     role_rows = _role_models(os.environ, root)
     env = managed_env(os.environ, root, write_tool_env=True, role_rows=role_rows)
+    # providers_sha256: the managed opencode.json as it is before the server starts. The server reads it at start and
+    # on each reload, so the web service compares this digest with the file now to report pending provider changes.
+    providers_sha256 = providers_digest(root)
     env['OPENCODE_SERVER_PASSWORD'] = password
     server_file = base / 'server.json'
     if server_file.is_symlink() or server_file.exists():
@@ -728,6 +739,7 @@ def serve(root: Path = ROOT) -> int:
                 'version': version,
                 'binary_sha256': lock['components']['opencode']['binary_sha256'],
                 'roles_sha256': roles_sha256,
+                'providers_sha256': providers_sha256,
             }, sort_keys=True) + '\n')
         returncode = child.wait()
         reader.join(timeout=5)

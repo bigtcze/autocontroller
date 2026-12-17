@@ -953,7 +953,7 @@ class WebRuntimeTests(unittest.TestCase):
         updated = {'name': 'Local fixture renamed', 'base_url': self.rt.fixture.base_url, 'models': ['fixture', 'extra']}
         status, _, raw = server.request('PUT', '/api/v1/providers/local-fixture', updated, headers=write)
         self.assertEqual(status, 200, raw)
-        # B1: the bound key must not follow a changed endpoint without confirmation. A second loopback URL (the same
+        # The bound key must not follow a changed endpoint without confirmation. A second loopback URL (the same
         # fixture on another port form) is a real change; it is refused, then accepted only with keep_credentials.
         moved_url = self.rt.fixture.base_url.replace('127.0.0.1', 'localhost', 1)
         self.assertNotEqual(moved_url, self.rt.fixture.base_url)

@@ -23,7 +23,8 @@ export function AdvancedProviderJson({ csrfToken }: { csrfToken: string | null }
   const save = useSaveProviderConfig(csrfToken);
   const queryClient = useQueryClient();
   const [draft, setDraft] = useState<unknown>(undefined);
-  const [saved, setSaved] = useState(false);
+  // 'pending' is a save that waits for apply; true is an applied save.
+  const [saved, setSaved] = useState<boolean | 'pending'>(false);
   const [error, setError] = useState<string | null>(null);
   const [conflict, setConflict] = useState(false);
 
@@ -38,13 +39,13 @@ export function AdvancedProviderJson({ csrfToken }: { csrfToken: string | null }
     setError(null);
     setConflict(false);
     save.mutate({ revision: loaded.revision, providers: draft as Record<string, unknown> }, {
-      onSuccess: () => {
-        setSaved(true);
+      onSuccess: (write) => {
+        setSaved(write.pending_apply === true ? 'pending' : true);
         setDraft(undefined);
       },
       onError: (failure) => {
         setError(errorText(failure, t));
-        // S2: a 409 means the document changed elsewhere. Reload it: the new revision remounts the editor with the
+        // A 409 means the document changed elsewhere. Reload it: the new revision remounts the editor with the
         // server's text, so the user sees the current document and saves again deliberately.
         if (failure instanceof ApiError && failure.status === 409) {
           setConflict(true);
@@ -63,7 +64,8 @@ export function AdvancedProviderJson({ csrfToken }: { csrfToken: string | null }
             <Text size="sm" c="dimmed">{t('providers.advancedIntro')}</Text>
             {config.isPending && open ? <Text size="sm">{t('providers.advancedLoading')}</Text> : null}
             {config.isError ? <Notice tone="error">{errorText(config.error, t)}</Notice> : null}
-            {saved ? <Notice tone="ok">{t('providers.advancedSaved')}</Notice> : null}
+            {saved === 'pending' ? <Notice tone="info">{t('providers.advancedPendingApply')}</Notice> : null}
+            {saved === true ? <Notice tone="ok">{t('providers.advancedSaved')}</Notice> : null}
             {error ? <Notice tone="error">{error}</Notice> : null}
             {conflict ? <Notice tone="warn">{t('providers.advancedReloaded')}</Notice> : null}
             {loaded ? (

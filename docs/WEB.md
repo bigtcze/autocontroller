@@ -275,13 +275,18 @@ Environment connections are read-only here.
   an attempt only until it is terminal, its expiry passes (`time.expires` in epoch milliseconds; values below 1e12 are
   read as seconds; no expiry means 15 minutes from the start), or a poll fails.
 - **Custom providers.** `PUT providers/{id}` saves an `openai` or `anthropic` compatible provider (base URL, optional
-  model ids) into the managed `opencode.json`, then asks the running runtime to reload it. A known provider accepts only
-  an endpoint override (`base_url`). Removing a provider or model id is refused while a role or the default model still
-  uses it (409 `refused`). Changing a stored credential's endpoint or protocol, or clearing a known provider's endpoint
+  model ids) into the managed `opencode.json`. While the controller is stopped it then asks the running runtime to
+  reload it. While the controller is running the save is only persisted: the response is `reloaded: false` with
+  `pending_apply: true`, and the change takes effect at the next apply, which restarts the runtime. The page does not
+  store a key for a new provider saved this way; enter it after apply. A known provider accepts only
+  an endpoint override (`base_url`). Removing a provider or model id is refused while a role, the default model, or the
+  controller's `release_decision_model` in `config.json` still uses it (409 `refused`). An unreadable `config.json`
+  also refuses the removal, because its references cannot be checked. Changing a stored credential's endpoint or protocol, or clearing a known provider's endpoint
   override while it holds one, is refused with 409 `credentials_would_move`: the only refusal the page can confirm with
   `keep_credentials`.
 - **Model discovery.** `POST providers/{id}/models/discover` lists `<base_url>/models` for an `openai` provider. It never
-  sends a chat request, and it refuses redirects so the key is never sent to another host. The key is the bound
+  sends a chat request, and it refuses redirects so the key is never sent to another host. It reaches any host the
+  administrator configured, including link-local and LAN addresses; no address range is blocked. The key is the bound
   runtime credential when there is one; otherwise it is the `settings.apiKey` in the managed config, which is stored
   in plaintext in `opencode.json`. `anthropic` providers take model ids manually.
 - **Routing changes and removal.** A routing change is any change to a provider's entry other than its `name` and
@@ -298,7 +303,8 @@ Environment connections are read-only here.
 - **Keys.** A pasted key is stripped of surrounding whitespace before it is bound. A stored key with characters that
   cannot be sent in an HTTP header is refused for model discovery, and the message never contains the key.
 - **Advanced JSON.** `GET`/`PUT provider-config` edit the providers object directly. Secret fields are redacted on read
-  and restored on write; a stale `revision` is a conflict (409). Every `baseURL`, at provider and model level, has its
+  and restored on write; a stale `revision` is a conflict (409). JSONC comments are not preserved: a write rewrites
+  `opencode.json` as plain JSON. `opencode.jsonc` is never edited. Every `baseURL`, at provider and model level, has its
   userinfo, query and fragment masked on every read (`providers`, `providers/{id}` and `provider-config`), a non-string
   one is masked whole, and an entry whose endpoint holds one is read-only here. Secrets in a URL path or `;params`, and
   header values under a non-credential name, cannot be detected: keep keys in the key field or a credential-named header.
@@ -344,9 +350,11 @@ launch with a fake `systemd-run` (argv, 409, 503). They do not run against syste
 
 ## Pending changes
 
-`GET status` reports `pending.config` and `pending.roles`: `true` when the running controller or runtime was started
-with a different config or role set, `false` when they match, and `"unknown"` when the marker has no digest. A
-pending change means `apply` (or a restart) is needed.
+`GET status` reports `pending.config`, `pending.roles` and `pending.providers`: `true` when the running controller or runtime
+was started with a different config, role set or managed `opencode.json`, `false` when they match, and `"unknown"` when
+the marker has no digest. A pending change means `apply` (or a restart) is needed. A provider save while the controller
+runs is pending until apply; a save while the controller is stopped reloads the live runtime at once, and a successful
+reload clears `pending.providers`.
 
 ## Limitations
 

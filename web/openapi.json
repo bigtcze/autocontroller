@@ -336,10 +336,32 @@
       "ProviderConfigOut": {
         "additionalProperties": true,
         "properties": {
+          "pending_apply": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pending Apply"
+          },
           "providers": {
             "additionalProperties": true,
             "title": "Providers",
             "type": "object"
+          },
+          "reloaded": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reloaded"
           },
           "revision": {
             "title": "Revision",
@@ -837,6 +859,17 @@
               }
             ],
             "title": "Credentials Removed"
+          },
+          "pending_apply": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pending Apply"
           },
           "reloaded": {
             "title": "Reloaded",

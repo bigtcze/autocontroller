@@ -559,13 +559,15 @@ def unit_state(unit: str) -> dict | None:
 
 
 def pending_changes(current_config_sha256: str | None, roles_now: str | None,
-                    controller_marker: dict | None, runtime_record: dict | None) -> dict:
-    """pending.config / pending.roles as true, false or 'unknown' (never guessed).
+                    controller_marker: dict | None, runtime_record: dict | None,
+                    providers_now: str | None, providers_loaded: dict | None) -> dict:
+    """pending.config / pending.roles / pending.providers as true, false or 'unknown' (never guessed).
 
     config: the running controller loaded a config whose digest differs from the file now. Unknown when the
     controller is running but its marker has no digest (an older controller), or the file cannot be read.
     roles: the runtime is live and its served roles digest differs from the database now. Unknown when the
     runtime record has no digest or the database could not be read.
+    providers: see pending_providers.
     """
     if current_config_sha256 is None:
         config = 'unknown'
@@ -579,7 +581,30 @@ def pending_changes(current_config_sha256: str | None, roles_now: str | None,
     else:
         served = runtime_record.get('roles_sha256')
         roles = 'unknown' if not isinstance(served, str) or roles_now is None else served != roles_now
-    return {'config': config, 'roles': roles}
+    return {'config': config, 'roles': roles,
+            'providers': pending_providers(providers_now, runtime_record, providers_loaded)}
+
+
+def pending_providers(providers_now: str | None, runtime_record: dict | None, providers_loaded: dict | None):
+    """pending.providers: whether the live runtime serves a different managed opencode.json than the file now.
+
+    The server loaded the digest serve recorded in server.json when it started. A successful hot reload by the web
+    service makes it load the file as it is then, so _apply_saved records that digest in providers-loaded.json,
+    bound to the server's pid and start ticks. While that marker names the live server it is the newer loaded digest;
+    a marker for an earlier server is ignored, because that server's restart already loaded the file through serve.
+    No live runtime means the file takes effect at its next start, so nothing is pending.
+    """
+    if runtime_record is None:
+        return False
+    if providers_now is None:
+        return 'unknown'
+    served = runtime_record.get('providers_sha256')
+    if isinstance(providers_loaded, dict) and providers_loaded.get('pid') == runtime_record.get('pid') \
+            and providers_loaded.get('started') == runtime_record.get('started'):
+        served = providers_loaded.get('providers_sha256')
+    if not isinstance(served, str):
+        return 'unknown'
+    return served != providers_now
 
 
 def config_digest(install_root: Path) -> str | None:
@@ -628,7 +653,8 @@ def status(install_root: Path, now: float | None = None) -> dict:
     units = {'controller': unit_state(UNIT_CONTROLLER), 'runtime': unit_state(UNIT_RUNTIME),
              'apply': unit_state(f'{APPLY_UNIT}.service')}
     pending = pending_changes(config_digest(install_root), roles_digest(install_root),
-                              controller, runtime)
+                              controller, runtime, _providers_now(install_root),
+                              _json_file(install_root / 'state' / PROVIDERS_LOADED))
     summary = {}
     for project in projects(install_root, now):
         summary[project['name']] = project['state']
@@ -869,19 +895,24 @@ def _provider_view(integration: dict, entry: dict | None) -> dict:
             'models': sorted(models)}
 
 
-def providers_list(install_root: Path) -> dict:
-    """GET providers: every runtime integration with its methods and connections (never credential values)."""
+def _catalog_items(install_root: Path) -> list:
+    """The runtime integration catalog's items. A 404 or an empty list is the cold start, never "no providers": the
+    catalog is cold for a moment after the runtime starts, so both raise RuntimeUnavailable."""
     try:
         catalog = runtime_call(install_root, 'GET', '/api/integration')
     except NotFound as exc:
-        # The catalog is cold for a moment after the runtime starts: a 404 here means "not ready", not "no provider".
         raise RuntimeUnavailable('the runtime provider catalog is not ready yet; retry') from exc
     items = catalog.get('data') if isinstance(catalog, dict) else None
     if not isinstance(items, list):
         raise RuntimeUnavailable('runtime integration list is malformed')
     if not items:
-        # The pinned catalog always has providers; an empty list is the cold start, not an answer.
         raise RuntimeUnavailable('the runtime provider catalog is not ready yet; retry')
+    return items
+
+
+def providers_list(install_root: Path) -> dict:
+    """GET providers: every runtime integration with its methods and connections (never credential values)."""
+    items = _catalog_items(install_root)
     managed = _managed_providers(install_root)
     return {'providers': [_provider_view(item, managed.get(item.get('id')))
                           for item in items if isinstance(item, dict) and isinstance(item.get('id'), str)]}
@@ -965,7 +996,11 @@ def provider_oauth_complete(install_root: Path, provider_id: str, attempt: str, 
     """Finish an authorization with the pasted code or the full redirect URL (remote VM paste flow)."""
     if not isinstance(code, str) or not 1 <= len(code) <= 4096:
         raise ManagementError('code must be the pasted code or redirect URL (at most 4096 characters)')
-    runtime_call(install_root, 'POST', _attempt_path(provider_id, attempt) + '/complete', {'code': code})
+    try:
+        runtime_call(install_root, 'POST', _attempt_path(provider_id, attempt) + '/complete', {'code': code})
+    except ManagementError as exc:
+        # A runtime message that repeats the pasted code is scrubbed, as provider_connect_key does for a key.
+        raise exc.__class__(str(exc).replace(code, REDACTED)) from None
     return {'status': 'completed'}
 
 
@@ -1054,6 +1089,39 @@ def _write_managed(install_root: Path, document: dict, *, expected_raw) -> None:
     path = managed_config_path(install_root)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     _write_private(path, json.dumps(document, ensure_ascii=False, indent=2, sort_keys=True) + '\n')
+
+
+PROVIDERS_LOADED = 'providers-loaded.json'
+
+
+def _providers_now(install_root: Path) -> str | None:
+    """sha256 of the managed opencode.json now (the file the runtime reads at start and on reload)."""
+    import managed_runtime
+    return managed_runtime.providers_digest(install_root)
+
+
+def _apply_saved(install_root: Path, provider_id: str | None = None, present: bool = True) -> dict:
+    """After a provider write: hot reload only when the controller is stopped; otherwise the change waits for apply.
+
+    The running controller drains and restarts the runtime on apply (onboarding._apply_under_lock), so a reload now
+    would change the runtime under a controller that is still working. pending_apply is true in that case, and
+    reloaded is false. A stopped controller with a live runtime is reloaded at once, and a successful reload records
+    the digest the runtime now serves in providers-loaded.json, bound to the server's pid and start ticks. That record
+    is the only evidence pending.providers uses after a reload: the server started earlier served the older file. A
+    record for a server that has since restarted is ignored, because that restart loaded the file through serve.
+    """
+    import lifecycle
+    if lifecycle.controller_running(install_root):
+        return {'reloaded': False, 'pending_apply': True}
+    reloaded = _reload(install_root, provider_id, present)
+    if reloaded:
+        runtime = _runtime_record(install_root)
+        digest = _providers_now(install_root)
+        if runtime is not None and digest is not None:
+            _write_private(install_root / 'state' / PROVIDERS_LOADED, json.dumps({
+                'pid': runtime['pid'], 'started': runtime['started'], 'providers_sha256': digest,
+            }, sort_keys=True) + '\n')
+    return {'reloaded': reloaded, 'pending_apply': False}
 
 
 def _reload(install_root: Path, provider_id: str | None = None, present: bool = True) -> bool:
@@ -1160,16 +1228,10 @@ def _model_id(value) -> str:
 
 
 def _catalog_ids(install_root: Path) -> set[str]:
-    """Every id in the warm runtime catalog. An empty or 404 list is the cold start: RuntimeUnavailable, never "no
-    providers". A per-id NotFound is never read as "not a known provider" (see _claim_new_id)."""
-    try:
-        catalog = runtime_call(install_root, 'GET', '/api/integration')
-    except NotFound as exc:
-        raise RuntimeUnavailable('the runtime provider catalog is not ready yet; retry') from exc
-    items = catalog.get('data') if isinstance(catalog, dict) else None
-    if not isinstance(items, list) or not items:
-        raise RuntimeUnavailable('the runtime provider catalog is not ready yet; retry')
-    return {item['id'] for item in items if isinstance(item, dict) and isinstance(item.get('id'), str)}
+    """Every id in the warm runtime catalog. A per-id NotFound is never read as "not a known provider" (see
+    _claim_new_id)."""
+    return {item['id'] for item in _catalog_items(install_root)
+            if isinstance(item, dict) and isinstance(item.get('id'), str)}
 
 
 def _claim_new_id(install_root: Path, provider_id: str) -> None:
@@ -1198,6 +1260,21 @@ def _references(install_root: Path, doc: dict, provider_id: str, models=None) ->
             value = f'{value.get("providerID", "")}/{value.get("modelID", "")}'
         if isinstance(value, str) and hit(value):
             found.append(f'the default {key} setting')
+    # The controller's release decision model lives in config.json. A missing file names no model; an unreadable one
+    # cannot be checked, so the removal is refused rather than allowed.
+    try:
+        controller_config = json.loads((install_root / 'config.json').read_bytes().decode('utf-8'))
+    except FileNotFoundError:
+        controller_config = {}
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        raise ProviderRefusal(f'config.json is unreadable, so references to {provider_id} cannot be checked: '
+                              f'{exc.__class__.__name__}') from exc
+    if not isinstance(controller_config, dict):
+        raise ProviderRefusal('config.json must be a JSON object, so references to '
+                              f'{provider_id} cannot be checked')
+    release = controller_config.get('release_decision_model')
+    if isinstance(release, str) and hit(release):
+        found.append('the release decision model setting')
     return found
 
 
@@ -1289,10 +1366,10 @@ def provider_put(install_root: Path, provider_id: str, body: dict) -> dict:
             providers[provider_id] = entry
         _write_managed(install_root, {**doc, 'providers': providers}, expected_raw=raw)
         if custom:
-            reloaded = _reload(install_root, provider_id, present=entry is not None)
+            applied = _apply_saved(install_root, provider_id, present=entry is not None)
         else:
-            reloaded = _reload(install_root)
-    return {'configured': entry is not None, 'reloaded': reloaded}
+            applied = _apply_saved(install_root)
+    return {'configured': entry is not None, **applied}
 
 
 def _routing(entry) -> dict:
@@ -1362,8 +1439,11 @@ def provider_delete(install_root: Path, provider_id: str) -> dict:
                 pass
         _write_managed(install_root, document, expected_raw=raw)
         # A removed custom provider must disappear from the catalog; an endpoint override leaves the known provider.
-        reloaded = _reload(install_root, provider_id, present=False) if is_custom else _reload(install_root)
-    return {'removed': True, 'credentials_removed': len(credentials), 'reloaded': reloaded}
+        if is_custom:
+            applied = _apply_saved(install_root, provider_id, present=False)
+        else:
+            applied = _apply_saved(install_root)
+    return {'removed': True, 'credentials_removed': len(credentials), **applied}
 
 
 def _stored_credentials(install_root: Path, provider_id: str) -> list[str]:
@@ -1551,9 +1631,9 @@ def provider_config_write(install_root: Path, revision: str, providers) -> dict:
                 if removed and pid in restored:
                     _refuse_if_referenced(install_root, doc, pid, removed)
         _write_managed(install_root, {**doc, 'providers': restored}, expected_raw=raw)
-        reloaded = _reload(install_root)
+        applied = _apply_saved(install_root)
         new_raw = managed_config_path(install_root).read_bytes()
-    return {'revision': config_revision(new_raw), 'providers': redact(restored), 'reloaded': reloaded}
+    return {'revision': config_revision(new_raw), 'providers': redact(restored), **applied}
 
 
 class ProviderRefusal(ManagementError):

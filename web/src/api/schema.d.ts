@@ -666,10 +666,14 @@ export interface components {
         };
         /** ProviderConfigOut */
         ProviderConfigOut: {
+            /** Pending Apply */
+            pending_apply?: boolean | null;
             /** Providers */
             providers: {
                 [key: string]: unknown;
             };
+            /** Reloaded */
+            reloaded?: boolean | null;
             /** Revision */
             revision: string;
         } & {
@@ -825,6 +829,8 @@ export interface components {
             configured?: boolean | null;
             /** Credentials Removed */
             credentials_removed?: number | null;
+            /** Pending Apply */
+            pending_apply?: boolean | null;
             /** Reloaded */
             reloaded: boolean;
             /** Removed */

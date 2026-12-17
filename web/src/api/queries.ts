@@ -299,17 +299,16 @@ export function useDisconnect(providerId: string, csrfToken: string | null) {
 }
 
 /**
- * Known and custom provider write. `keep_credentials` is sent only when the caller confirms it. The generated type
- * marks the two boolean fields with server defaults as required; the server treats an omitted field as false, so the
- * partial body is cast here, in one place, instead of sending `false` values that would look like a confirmation.
+ * Known and custom provider write. The caller builds the body; `keep_credentials` is set only when the user confirms
+ * it, so a `false` is never sent as an implicit confirmation.
  */
 export function useSaveProvider(providerId: string, csrfToken: string | null) {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (body: Partial<Schemas['ProviderPutIn']>) =>
+    mutationFn: (body: Schemas['ProviderPutIn']) =>
       unwrap<ProviderWrite>(api.PUT('/api/v1/providers/{provider_id}', {
         params: { path: { provider_id: providerId } },
-        body: body as Schemas['ProviderPutIn'],
+        body,
         headers: csrfHeaders('PUT', csrfToken),
       })),
     onSuccess: () => invalidateProviders(queryClient),

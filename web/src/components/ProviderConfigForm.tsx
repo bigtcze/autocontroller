@@ -11,12 +11,6 @@ import { ModelIdsEditor } from './ModelIdsEditor';
 /** Slug rule for a custom provider id (the same rule the server enforces). */
 export const PROVIDER_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,62}$/;
 
-/**
- * The PUT body as sent: every field is optional on the wire (the server defaults clear_base_url and keep_credentials
- * to false), so the generated required booleans are omitted rather than sent as false.
- */
-export type PutBody = Partial<Schemas['ProviderPutIn']>;
-
 /** A friendly name becomes a lowercase slug id; the user may edit it afterwards. */
 export function slugify(name: string): string {
   return name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 63);
@@ -31,7 +25,7 @@ export function customProviderBody(input: {
   compatibility: 'openai' | 'anthropic';
   baseUrl: string;
   models: string[];
-}, keepCredentials: boolean): PutBody {
+}, keepCredentials: boolean): Schemas['ProviderPutIn'] {
   return {
     name: input.name.trim(),
     compatibility: input.compatibility,
@@ -42,7 +36,7 @@ export function customProviderBody(input: {
 }
 
 /** Known-provider endpoint override body. `keep_credentials` is included only when the user confirmed it. */
-export function knownProviderBody(baseUrl: string, clear: boolean, keepCredentials: boolean): PutBody {
+export function knownProviderBody(baseUrl: string, clear: boolean, keepCredentials: boolean): Schemas['ProviderPutIn'] {
   return {
     ...(clear ? { clear_base_url: true } : { base_url: baseUrl.trim() }),
     ...(keepCredentials ? { keep_credentials: true } : {}),
@@ -51,9 +45,10 @@ export function knownProviderBody(baseUrl: string, clear: boolean, keepCredentia
 
 /**
  * Create or edit a custom provider, or override a known provider's endpoint. The config is saved first (PUT), then the
- * optional API key is stored (POST key). A key failure after a successful save is reported as a partial failure.
+ * optional API key is stored (POST key). A key failure after a successful save is reported as a partial failure. A
+ * save that waits for apply stores no key. onCreated runs after a new provider is saved, so the page can select it and
+ * leave create mode.
  */
-/** Called after a new provider is saved, so the page can select it and leave create mode (S6). */
 export function CustomProviderForm({ providerId, existing, csrfToken, onCreated }: {
   providerId: string;
   existing: Provider | null;
@@ -74,7 +69,8 @@ export function CustomProviderForm({ providerId, existing, csrfToken, onCreated 
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [needsKeepCredentials, setNeedsKeepCredentials] = useState(false);
-  const [reloadNote, setReloadNote] = useState(false);
+  // 'pending' while the controller runs (apply applies it), 'not-reloaded' when the runtime was not live, else none.
+  const [reloadNote, setReloadNote] = useState<'pending' | 'not-reloaded' | null>(null);
 
   const save = useSaveProvider(id, csrfToken);
   const storeKey = useConnectKey(id, csrfToken);
@@ -86,7 +82,7 @@ export function CustomProviderForm({ providerId, existing, csrfToken, onCreated 
     setMessage(null);
     setError(null);
     setNeedsKeepCredentials(false);
-    setReloadNote(false);
+    setReloadNote(null);
     const body = isCustom
       ? customProviderBody({ name, compatibility, baseUrl, models }, keepCredentials)
       : knownProviderBody(baseUrl, baseUrl.trim() === '', keepCredentials);
@@ -101,8 +97,13 @@ export function CustomProviderForm({ providerId, existing, csrfToken, onCreated 
     }
     save.mutate(body, {
       onSuccess: (write) => {
-        setReloadNote(!write.reloaded);
-        if (key !== '') {
+        // A save that waits for apply is not live yet, so a key for a new provider cannot be bound now: the runtime
+        // does not know the provider. The key is dropped (never stored) and the user enters it after apply.
+        setReloadNote(write.pending_apply === true ? 'pending' : write.reloaded ? null : 'not-reloaded');
+        if (write.pending_apply === true && key !== '') {
+          setKeyDropped(true);
+          setMessage(t('providers.savedKeyNotStoredPending'));
+        } else if (key !== '') {
           storeKey.mutate({ key }, {
             onSuccess: () => {
               storeKey.reset();
@@ -150,7 +151,8 @@ export function CustomProviderForm({ providerId, existing, csrfToken, onCreated 
         </Title>
         {isCustom ? <Text size="sm" c="dimmed">{t('providers.customIntro')}</Text> : null}
         {message ? <Notice tone="ok">{message}</Notice> : null}
-        {reloadNote ? <Notice tone="info">{t('providers.savedNotReloaded')}</Notice> : null}
+        {reloadNote === 'pending' ? <Notice tone="info">{t('providers.savedPendingApply')}</Notice> : null}
+        {reloadNote === 'not-reloaded' ? <Notice tone="info">{t('providers.savedNotReloaded')}</Notice> : null}
         {error ? <Notice tone="error">{error}</Notice> : null}
         {needsKeepCredentials ? (
           <Notice tone="warn">
@@ -213,7 +215,8 @@ export function CustomProviderForm({ providerId, existing, csrfToken, onCreated 
               cancelLabel={t('providers.cancel')}
               loading={remove.isPending}
               onConfirm={() => remove.mutate(undefined, {
-                onSuccess: () => setMessage(t('providers.deleted')),
+                onSuccess: (removed) => setMessage(removed.pending_apply === true
+                  ? t('providers.deletedPendingApply') : t('providers.deleted')),
                 onError: (failure) => setError(errorText(failure, t)),
               })}
             />
