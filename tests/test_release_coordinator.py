@@ -45,6 +45,7 @@ PROJECT = f'{OWNER}/7'
 OLD = 'b' * 40          # the released baseline commit
 MAIN_A = 'a' * 40       # first candidate
 MAIN_B = 'c' * 40       # later main
+MAIN_C = 'e' * 40       # main after a second repair
 RENOVATE = eg.RENOVATE_USER
 VIEWER = {'login': 'example-controller', 'id': 8008, 'type': 'User'}
 OWNER_USER = {'login': OWNER, 'type': 'User', 'id': 1001}
@@ -113,6 +114,16 @@ class CoordinatorHarness(unittest.TestCase):
     def ai_count(self) -> int:
         return len(self.ai_calls)
 
+    def _restart_configured(self):
+        """A new worker over the same GitHub world and state, with the Project configuration setUp gives it."""
+        _close_worker(self.worker)
+        self.worker = ctl.ProjectWorker(self.worker.cfg, self.worker.global_cfg, threading.Event(), threading.Lock())
+        self.addCleanup(_close_worker, self.worker)
+        self.worker.project.project_id = 'PVT_7'
+        self.worker.project.status_field_id = 'FLD_7'
+        self.worker.project.options = {'backlog': 'OPT_7_0', 'in progress': 'OPT_7_1',
+                                       'review': 'OPT_7_2', 'done': 'OPT_7_3'}
+
     def notes_calls(self) -> list[str]:
         """The prompts of the release-notes calls, in order."""
         return [prompt for prompt, title in self.ai_calls if title == 'release notes']
@@ -156,6 +167,15 @@ class CoordinatorHarness(unittest.TestCase):
             rows = [{'name': n, 'conclusion': 'success' if jobs_ok else 'failure', 'id': i}
                     for i, n in enumerate(VM_JOBS)]
             r.setdefault('run_jobs', {})[str(run_id)] = rows
+        self.store._txn(change)
+
+    def release_run(self, tag: str, sha: str, *, run_id: int, conclusion: str | None = 'failure', status: str = 'completed'):
+        """A native release workflow run of the tag's push: the shape `release_workflow_failure` reads."""
+        def change(d):
+            r = d['repos'][REPO]
+            r.setdefault('wf_runs', {}).setdefault('release.yml', []).append(
+                {'id': run_id, 'head_sha': sha, 'head_branch': tag, 'event': 'push', 'status': status,
+                 'conclusion': conclusion, 'path': '.github/workflows/release.yml'})
         self.store._txn(change)
 
     def owner_comment(self, issue: int, body: str, *, user=None, created_at=None, updated_at=None) -> int:
@@ -2950,6 +2970,178 @@ class ReleaseVerifyAndBlockerLabelScenario(CoordinatorHarness):
         self.run_release()
         self.assertEqual(self.store.project_status(PROJECT, number), 'Done')
         self.assertEqual(self.state(), {})
+
+
+class ReleaseWorkflowRecovery(CoordinatorHarness):
+    """Issue #193: a failed native release run admits one repair Issue; then the release resumes at the next free patch."""
+
+    def _repairs(self, tag: str | None = None) -> list[dict]:
+        return [i for i in self.store.read()['repos'][REPO]['issues'].values()
+                if 'autocontroller-release-run' in i['body'] and (tag is None or f'tag={tag} ' in i['body'])]
+
+    def _failed_feature_tag(self):
+        """FEATURE v1.3.0 is pushed at MAIN_A and the coordinator is in verify."""
+        ReleaseVerifyAndBlockerLabelScenario._feature_to_publish(self)
+        ReleaseVerifyAndBlockerLabelScenario._push_tag(self)
+
+    def _fail_run(self, tag: str, sha: str, run_id: int):
+        """The native release run for the pushed tag fails; verify admits one repair and keeps the coordinator."""
+        self.release_run(tag, sha, run_id=run_id)
+        self.run_release()
+
+    def _settle_repair(self, failed_tag: str, main_from: str, main_to: str, *, renovate: bool = False) -> int:
+        """The repair merges (main moves) and its Project item is Done: verify steps back to prepare, pushing nothing.
+
+        `renovate=True` moves main with a verified Renovate PR, which keeps a technical release eligible.
+        """
+        self.assertEqual(len(self._repairs(failed_tag)), 1)
+        repair = self._repairs(failed_tag)[0]
+        repair_pr = self.merged_pr(title=RENOVATE_TITLE if renovate else 'fix: release workflow', renovate=renovate)
+        self.attribute_main(main_from, main_to, [repair_pr])
+        self.green_run(main_to)
+        self.store.set_project_status(PROJECT, repair['number'], 'Done')
+        self.run_release()
+        self.assertEqual((self.coord()['phase'], self.coord()['tag']), ('prepare', failed_tag), 'the failed tag is kept')
+        return repair_pr
+
+    def _resume_and_push(self, tag: str, sha: str):
+        """From prepare: the recovered tag goes through FEATURE qualify, a fresh approval and publish, with no version call."""
+        versions_before = sum(1 for _, title in self.ai_calls if title == 'version proposal')
+        self.run_release()          # prepare: next free patch from the kept failed tag, regenerated notes
+        self.assertEqual(sum(1 for _, title in self.ai_calls if title == 'version proposal'), versions_before,
+                         'recovery takes the next free patch without asking for a version')
+        self.assertEqual((self.coord()['phase'], self.coord()['tag']), ('qualify', tag))
+        self.run_release()          # qualify: candidate CI passed, no product gate here
+        self.run_release()          # approval request for this tag and SHA
+        self.assertEqual(self.coord()['phase'], 'approval')
+        self.assertIsNone(self.store.tag(REPO, tag), 'no tag before the owner approves the recovered SHA')
+        self.approve(self.coord()['number'], tag, sha)
+        self.run_release()          # approval observed
+        self.run_release()          # publish pushes the annotated tag
+        self.assertEqual(self.coord()['phase'], 'verify')
+        self.assertEqual(self.tag_commit(tag), sha)
+
+    def test_confirmed_failure_admits_one_repair_issue_that_survives_polls_and_restart(self):
+        self._failed_feature_tag()
+        self._fail_run('v1.3.0', MAIN_A, 7001)
+        repairs = self._repairs('v1.3.0')
+        self.assertEqual(len(repairs), 1, 'one repair Issue for the failed tag')
+        self.assertIn('https://github.com/example-owner/app/actions/runs/7001', repairs[0]['body'])
+        self.assertIn('release-blocker', [x['name'] for x in repairs[0]['labels']])
+        self.assertEqual(self.store.project_status(PROJECT, repairs[0]['number']), 'Backlog', 'admitted as normal work')
+        self.assertEqual((self.coord()['phase'], self.coord()['tag']), ('verify', 'v1.3.0'))
+        self.assertEqual(self.store.issue(REPO, self.coord()['number'])['state'], 'open')
+        self.run_release()
+        self._restart_configured()
+        self.run_release()          # a fresh worker over the same state sees the same failed run
+        self.assertEqual(len(self.mutations_to('title=Release workflow failed')), 1, 'no duplicate repair POST')
+        self.assertEqual(len(self._repairs('v1.3.0')), 1)
+        self.assertEqual(self.coord()['phase'], 'verify')
+
+    def test_main_moving_before_the_repair_settles_keeps_verify_and_a_rerun_success_completes_it(self):
+        self._failed_feature_tag()
+        unrelated = self.merged_pr(title='fix: unrelated', renovate=False)
+        self.attribute_main(MAIN_A, MAIN_B, [unrelated])     # main moves, the repair is not merged or settled
+        self.green_run(MAIN_B)
+        self.release_run('v1.3.0', MAIN_A, run_id=7001)
+        self.run_release()          # failure seen: repair admitted in Backlog, main moved to MAIN_B
+        self.assertEqual(len(self._repairs('v1.3.0')), 1)
+        self.assertEqual((self.coord()['phase'], self.coord()['tag']), ('verify', 'v1.3.0'),
+                         'an unsettled repair keeps verify even though main moved')
+        self.release_run('v1.3.0', MAIN_A, run_id=7002, conclusion='success')   # owner re-runs; success
+        self.publish_release('v1.3.0', days_ago=0)
+        self.run_release()
+        self.assertEqual(self.state(), {}, 'the successful re-run completes verify normally')
+        self.assertEqual(self.tag_commit('v1.3.0'), MAIN_A)
+        self.assertEqual(self._repairs('v1.3.0')[0]['state'], 'open', 'the repair stays open until its own closure')
+
+    def test_configured_target_version_that_failed_still_recovers_to_the_next_patch(self):
+        self.worker.release_cfg['target_version'] = 'v1.3.0'     # a configured target naming the failed tag
+        self._failed_feature_tag()
+        self._fail_run('v1.3.0', MAIN_A, 7001)
+        self._settle_repair('v1.3.0', MAIN_A, MAIN_B)
+        self._resume_and_push('v1.3.1', MAIN_B)                   # the target is not re-chosen over the failed tag
+        self.assertEqual(self.tag_commit('v1.3.0'), MAIN_A, 'the configured target never moves the failed tag')
+
+    def test_pending_run_or_older_failure_superseded_by_a_newer_attempt_is_not_a_failure(self):
+        self._failed_feature_tag()
+        self.release_run('v1.3.0', MAIN_A, run_id=7001)
+        self.release_run('v1.3.0', MAIN_A, run_id=7002, conclusion=None, status='in_progress')
+        self.run_release()
+        self.run_release()
+        self.assertEqual(self._repairs(), [], 'a pending or superseded run admits no repair')
+        self.assertEqual(self.mutations_to('title=Release workflow failed'), [])
+        self.assertEqual((self.coord()['phase'], self.coord()['tag']), ('verify', 'v1.3.0'))
+        self.assertEqual(self.tag_commit('v1.3.0'), MAIN_A)
+
+    def test_unreadable_release_run_listing_is_not_a_failure_and_verify_keeps_waiting(self):
+        self._failed_feature_tag()
+        self.release_run('v1.3.0', MAIN_A, run_id=7001)     # would be a confirmed failure if it were readable
+        real = ctl.command
+
+        def unreadable(argv, **kwargs):
+            if any('actions/workflows/release.yml/runs' in a for a in argv):
+                raise ctl.ControllerError('Command rc=1: gh: Server Error (HTTP 500)')
+            return real(argv, **kwargs)
+
+        with mock.patch.object(ctl, 'command', side_effect=unreadable):
+            self.run_release()
+        self.assertEqual(self._repairs(), [], 'an unreadable listing creates no repair Issue')
+        self.assertEqual((self.coord()['phase'], self.coord()['tag']), ('verify', 'v1.3.0'))
+        self.assertEqual(self.tag_commit('v1.3.0'), MAIN_A)
+
+    def test_merged_repair_resumes_at_the_next_free_patch_with_fresh_notes_and_approval(self):
+        self._failed_feature_tag()
+        self._fail_run('v1.3.0', MAIN_A, 7001)
+        repair_pr = self._settle_repair('v1.3.0', MAIN_A, MAIN_B)
+        self._resume_and_push('v1.3.1', MAIN_B)
+        notes = self.coord()['notes']
+        self.assertIn('compare/v1.2.4...v1.3.1', notes, 'the notes compare from the last published release')
+        self.assertIn(f'#{repair_pr}', notes, 'the merged repair is in the notes scope')
+        self.assertNotIn('v1.3.0', notes, 'the failed tag is not reused in the notes')
+        self.assertEqual(len(self.notes_calls()), 2, 'notes are regenerated once for the recovered tag')
+        self.assertEqual(self.coord()['type'], 'FEATURE', 'classification is preserved')
+        self.publish_release('v1.3.1', days_ago=0)
+        self.run_release()
+        self.assertEqual(self.state(), {}, 'the recovered release completes')
+        self.assertEqual(self.tag_commit('v1.3.0'), MAIN_A, 'the failed tag is never moved')
+        self.assertEqual(len(self._repairs()), 1, 'no duplicate repair Issue')
+
+    def test_repeated_failure_of_the_recovered_tag_moves_to_the_next_patch_without_duplicates(self):
+        self._failed_feature_tag()
+        self._fail_run('v1.3.0', MAIN_A, 7001)
+        self._settle_repair('v1.3.0', MAIN_A, MAIN_B)
+        self._resume_and_push('v1.3.1', MAIN_B)
+        self._fail_run('v1.3.1', MAIN_B, 7101)
+        self.assertEqual(len(self._repairs('v1.3.1')), 1, 'the recovered tag gets its own single repair')
+        self._settle_repair('v1.3.1', MAIN_B, MAIN_C)
+        self._resume_and_push('v1.3.2', MAIN_C)
+        self.publish_release('v1.3.2', days_ago=0)
+        self.run_release()
+        self.assertEqual(self.state(), {})
+        self.assertEqual([self.tag_commit(t) for t in ('v1.3.0', 'v1.3.1', 'v1.3.2')], [MAIN_A, MAIN_B, MAIN_C],
+                         'every failed tag stays where it was; the next free patch carries the fix')
+        self.assertEqual(len(self.mutations_to('title=Release workflow failed')), 2, 'one repair Issue per failed tag')
+
+    def test_technical_failure_recovers_to_the_next_patch_at_the_moved_main_without_a_version_call(self):
+        self._technical_baseline(renovate_prs=3)
+        self._publish_patch('MAINTENANCE')                       # v1.2.5 pushed at MAIN_A
+        self.assertEqual((self.coord()['phase'], self.coord()['tag']), ('verify', 'v1.2.5'))
+        self._fail_run('v1.2.5', MAIN_A, 7001)
+        self.assertEqual(len(self._repairs('v1.2.5')), 1, 'one repair Issue for the failed technical tag')
+        self._settle_repair('v1.2.5', MAIN_A, MAIN_B, renovate=True)
+        versions_before = sum(1 for _, title in self.ai_calls if title == 'version proposal')
+        # Technical types re-decide when main moves (existing rule, refresh_technical_type): one decision reply.
+        self.ai_replies.append('MAINTENANCE')
+        self.run_release()          # prepare: the technical choice is the failed tag; recovery moves to v1.2.6
+        self.run_release()          # qualify: technical types skip product qualification
+        self.run_release()          # publish: no approval step exists for a technical release
+        self.assertEqual(sum(1 for _, title in self.ai_calls if title == 'version proposal'), versions_before,
+                         'recovery takes the next free patch without asking for a version')
+        self.assertEqual(self.tag_commit('v1.2.6'), MAIN_B, 'the next free patch is pushed at the moved main')
+        self.assertEqual(self.tag_commit('v1.2.5'), MAIN_A, 'the failed technical tag is never moved')
+        self.assertEqual(len(self._repairs('v1.2.5')), 1, 'still exactly one repair Issue for v1.2.5')
+        self.assertEqual(self.coord().get('type'), 'MAINTENANCE', 'classification is preserved')
 
 
 class ReleaseDefaultAndValidation(CoordinatorHarness):

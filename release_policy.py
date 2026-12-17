@@ -584,6 +584,27 @@ def parse_version_reply(text: str) -> str | None:
     return lines[-1] if sum(bool(SEMVER.fullmatch(line)) for line in lines) == 1 else None
 
 
+def _workflow_runs(repo: str, workflow: str, sha: str, gh_json: Callable, extra_query: str = ''):
+    """Validated rows of `workflow`'s runs on `sha`: (rows | None, errors).
+
+    Only the gh call, the validation of its envelope and the path/sha row filter are shared. Each caller keeps its own
+    sha check and messages. A throttle or stop (CommandError) propagates: it is not an unreadable listing. An unreadable,
+    truncated or malformed listing returns errors (fail closed).
+    """
+    try:
+        data = gh_json('api', f'repos/{repo}/actions/workflows/{workflow}/runs?head_sha={sha}{extra_query}&per_page=100')
+    except github_api.CommandError:
+        raise  # a throttle or a stop is not an unreadable listing: callers must not move release state
+    except Exception as exc:
+        return None, [f'cannot read {workflow} runs: {exc}']
+    rows = data.get('workflow_runs') if isinstance(data, dict) else None
+    total = data.get('total_count', len(rows or [])) if isinstance(data, dict) else None
+    if not isinstance(rows, list) or not isinstance(total, int) or isinstance(total, bool) or total > len(rows):
+        return None, [f'{workflow} run listing unavailable or truncated']
+    path = f'.github/workflows/{workflow}'
+    return [r for r in rows if isinstance(r, dict) and r.get('head_sha') == sha and r.get('path') == path], []
+
+
 def qualification_run(repo: str, workflow: str, sha: str, jobs: tuple[str, ...], gh_json: Callable):
     """Find a successful run of `workflow` on exactly `sha` whose jobs all succeeded once each.
 
@@ -592,18 +613,9 @@ def qualification_run(repo: str, workflow: str, sha: str, jobs: tuple[str, ...],
     """
     if not HEX40.fullmatch(sha or ''):
         return None, False, ['qualification sha must be 40 hex characters']
-    path = f'.github/workflows/{workflow}'
-    try:
-        data = gh_json('api', f'repos/{repo}/actions/workflows/{workflow}/runs?head_sha={sha}&per_page=100')
-    except github_api.CommandError:
-        raise  # a throttle or a stop is not an unreadable listing: callers must not move release state
-    except Exception as exc:
-        return None, False, [f'cannot read {workflow} runs: {exc}']
-    rows = data.get('workflow_runs') if isinstance(data, dict) else None
-    total = data.get('total_count', len(rows or [])) if isinstance(data, dict) else None
-    if not isinstance(rows, list) or not isinstance(total, int) or isinstance(total, bool) or total > len(rows):
-        return None, False, [f'{workflow} run listing unavailable or truncated']
-    rows = [r for r in rows if isinstance(r, dict) and r.get('head_sha') == sha and r.get('path') == path]
+    rows, errors = _workflow_runs(repo, workflow, sha, gh_json)
+    if errors:
+        return None, False, errors
     pending = any(r.get('status') != 'completed' for r in rows)
     candidates = [r for r in rows if r.get('status') == 'completed' and r.get('conclusion') == 'success'
                   and r.get('event') in ('workflow_dispatch', 'schedule', 'push')
@@ -636,23 +648,39 @@ def failed_qualification_run(repo: str, workflow: str, sha: str, gh_json: Callab
     """
     if not HEX40.fullmatch(sha or ''):
         return None, ['qualification sha must be 40 hex characters']
-    try:
-        data = gh_json('api', f'repos/{repo}/actions/workflows/{workflow}/runs?head_sha={sha}&per_page=100')
-    except github_api.CommandError:
-        raise
-    except Exception as exc:
-        return None, [f'cannot read {workflow} runs: {exc}']
-    rows = data.get('workflow_runs') if isinstance(data, dict) else None
-    total = data.get('total_count', len(rows or [])) if isinstance(data, dict) else None
-    if not isinstance(rows, list) or not isinstance(total, int) or isinstance(total, bool) or total > len(rows):
-        return None, [f'{workflow} run listing unavailable or truncated']
-    path = f'.github/workflows/{workflow}'
-    failed = [r for r in rows if isinstance(r, dict) and r.get('head_sha') == sha and r.get('path') == path
-              and r.get('status') == 'completed' and r.get('conclusion') not in (None, 'success', 'skipped')
+    rows, errors = _workflow_runs(repo, workflow, sha, gh_json)
+    if errors:
+        return None, errors
+    failed = [r for r in rows if r.get('status') == 'completed' and r.get('conclusion') not in (None, 'success', 'skipped')
               and isinstance(r.get('id'), int) and not isinstance(r.get('id'), bool)]
     if not failed:
         return None, []
     return max(failed, key=lambda r: r['id'])['id'], []
+
+
+RELEASE_RUN_FAILED = ('failure', 'timed_out', 'startup_failure', 'cancelled')
+
+
+def release_workflow_failure(repo: str, workflow: str, tag: str, sha: str, gh_json: Callable):
+    """Confirmed failure of the native release workflow for exactly (`tag`, `sha`): (run_id | None, errors).
+
+    Only the newest push run of that workflow for the tag decides (highest id). It counts as a failure only when it
+    is completed with a failing conclusion. Pending, successful, other or missing runs are not failures (None, []).
+    An unreadable or truncated listing returns errors (fail closed).
+    """
+    if not HEX40.fullmatch(sha or ''):
+        return None, ['release sha must be 40 hex characters']
+    rows, errors = _workflow_runs(repo, workflow, sha, gh_json, extra_query='&event=push')
+    if errors:
+        return None, errors
+    mine = [r for r in rows if r.get('event') == 'push' and r.get('head_branch') == tag
+            and isinstance(r.get('id'), int) and not isinstance(r.get('id'), bool)]
+    if not mine:
+        return None, []
+    newest = max(mine, key=lambda r: r['id'])  # run ids are unique and increase with each run
+    if newest.get('status') == 'completed' and newest.get('conclusion') in RELEASE_RUN_FAILED:
+        return newest['id'], []
+    return None, []
 
 
 def notes_content(text: Any) -> list[str]:

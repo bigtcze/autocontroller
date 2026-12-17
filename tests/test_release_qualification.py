@@ -1,6 +1,7 @@
 """Offline release qualification tests: pure release_policy logic with injected fakes only."""
 import unittest
 
+import github_api
 import release_policy as rp
 
 REPO = 'example-owner/alpha'
@@ -124,6 +125,58 @@ class QualificationRunTests(unittest.TestCase):
 
     def test_bad_sha_is_refused(self):
         self.assertTrue(self.check(self.runs_gh([]), sha='abc')[2])
+
+
+class ReleaseWorkflowFailureTests(unittest.TestCase):
+    """Issue #193: a confirmed failure of the native release workflow for exactly (tag, sha)."""
+    TAG = 'v1.3.0'
+
+    def failure(self, rows, total=None):
+        listing = {'workflow_runs': rows, 'total_count': len(rows) if total is None else total}
+
+        def gh(*args):
+            path = args[-1]
+            if '/actions/workflows/release.yml/runs?' in path:
+                return listing
+            raise AssertionError(path)
+        return rp.release_workflow_failure(REPO, 'release.yml', self.TAG, SHA, gh)
+
+    def release_run(self, run_id, **kw):
+        row = {'id': run_id, 'head_sha': SHA, 'head_branch': self.TAG, 'event': 'push', 'status': 'completed',
+               'conclusion': 'failure', 'path': '.github/workflows/release.yml'}
+        row.update(kw)
+        return row
+
+    def test_confirmed_failure_for_the_tag_and_sha_returns_the_run(self):
+        self.assertEqual(self.failure([self.release_run(7001)]), (7001, []))
+
+    def test_run_for_another_tag_or_sha_is_not_this_release(self):
+        self.assertEqual(self.failure([self.release_run(7001, head_branch='v1.2.9')]), (None, []))
+        self.assertEqual(self.failure([self.release_run(7001, head_sha=OTHER)]), (None, []))
+
+    def test_pending_or_successful_newest_attempt_is_not_a_failure(self):
+        self.assertEqual(self.failure([self.release_run(7001),
+                                       self.release_run(7002, status='in_progress', conclusion=None)]), (None, []))
+        self.assertEqual(self.failure([self.release_run(7001), self.release_run(7002, conclusion='success')]),
+                         (None, []))
+
+    def test_truncated_or_malformed_listing_fails_closed(self):
+        self.assertEqual(self.failure([self.release_run(7001)], total=150)[1],
+                         ['release.yml run listing unavailable or truncated'])
+        self.assertEqual(rp.release_workflow_failure(REPO, 'release.yml', self.TAG, SHA,
+                                                     lambda *a: ['not', 'a', 'dict'])[1][0],
+                         'release.yml run listing unavailable or truncated')
+
+    def test_unreadable_listing_fails_closed_but_control_errors_propagate(self):
+        def broken(*args):
+            raise ValueError('garbled')
+        self.assertIn('cannot read release.yml runs', rp.release_workflow_failure(
+            REPO, 'release.yml', self.TAG, SHA, broken)[1][0])
+
+        def stopped(*args):
+            raise github_api.CommandError('spawn failed')
+        with self.assertRaises(github_api.CommandError):
+            rp.release_workflow_failure(REPO, 'release.yml', self.TAG, SHA, stopped)
 
 
 class QualifyReleaseTests(unittest.TestCase):
