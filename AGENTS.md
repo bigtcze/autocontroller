@@ -53,7 +53,7 @@ fetch --out DIR` and `runtime install --archives DIR`). The tests run offline.
 ```sh
 mise run ci                  # syntax + Ruff lint + full offline regression suite
 mise run lint                # Ruff only (pinned in mise.toml; dev/CI only, not a runtime dependency)
-mise run web                 # web GUI in web/: npm ci, TypeScript check, Vitest, build (Node pinned in mise.toml; dev/CI only)
+mise run web                 # web GUI in web/: npm ci, npm ls (tree matches manifests), TypeScript check, Vitest, build (Node pinned in mise.toml; dev/CI only)
 # without mise: syntax and tests only; Ruff lint needs `mise run lint` or a pinned ruff.
 # The first mise tool install needs network; the offline guarantee applies to the test suite.
 bash scripts/check-syntax.sh

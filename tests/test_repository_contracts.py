@@ -511,7 +511,11 @@ class RepositoryContractTests(unittest.TestCase):
     def test_mise_pins_ruff_exactly_and_ci_runs_lint_syntax_and_test(self):
         mise = tomllib.loads((ROOT / 'mise.toml').read_text(encoding='utf-8'))
         self.assertRegex(mise['tools']['ruff'], r'^\d+\.\d+\.\d+$')
-        self.assertTrue({'lint', 'syntax', 'test'} <= set(mise['tasks']['ci']['depends']))
+        self.assertTrue({'lint', 'syntax', 'test', 'web'} <= set(mise['tasks']['ci']['depends']))
+        # npm ci alone accepts a stale nested install (Issue #190); npm ls --all must follow it so the web check fails.
+        run = mise['tasks']['web']['run']
+        self.assertIn('npm ls --all', run)
+        self.assertEqual(run.index('npm ls --all'), run.index('npm ci --no-audit --no-fund') + 1)
 
 
 class SyntaxScriptTests(unittest.TestCase):

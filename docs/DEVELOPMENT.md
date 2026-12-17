@@ -19,7 +19,7 @@ Contributors and agents also follow [AGENTS.md](../AGENTS.md) and the contracts 
 ```sh
 mise run ci                   # syntax checks + Ruff lint + full offline regression suite + web GUI checks
 mise run lint                 # Ruff only (version pinned in mise.toml; config in ruff.toml)
-mise run web                  # web GUI: npm ci, TypeScript check, Vitest, production build (Node pinned in mise.toml; dev/CI only)
+mise run web                  # web GUI: npm ci, npm ls (tree matches manifests), TypeScript check, Vitest, production build (Node pinned in mise.toml; dev/CI only)
 bash scripts/check-syntax.sh  # syntax checks without mise (no Ruff lint)
 bash scripts/offline-tests.sh # offline test suite without mise (needs python3 >= 3.11, bash, git)
 ```
