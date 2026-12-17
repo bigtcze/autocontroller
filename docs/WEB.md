@@ -39,8 +39,8 @@ uses are generated from it into `web/src/api/schema.d.ts`. Both are generated fi
   with a fresh export in `tests/test_web_service.py`, and `openapi-typescript --check` fails when `schema.d.ts` does
   not match `web/openapi.json`).
 - The generator lives in the npm workspace `web/tools/openapi`. It pins its own TypeScript 5.9.3, because
-  openapi-typescript 7.x requires TypeScript 5 at runtime, while the app itself uses TypeScript 7. The generator is a
-  dev-only dependency and is not used at runtime.
+  openapi-typescript 7.x requires TypeScript 5 at runtime, while the app itself uses TypeScript 7; `renovate.json` keeps
+  that workspace's TypeScript on 5.x. The generator is a dev-only dependency and is not used at runtime.
 - The export is deterministic: sorted keys, fixed title and version (`AutoController management API`, `1`), and no
   temporary paths, tokens or configuration values. The schema stays behind the session like every other `/api/v1` route.
 - The client (`web/src/api/client.ts`) wraps `openapi-fetch` (pinned 0.17.0). It keeps the same-origin credentials,
