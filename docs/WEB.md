@@ -277,12 +277,13 @@ Environment connections are read-only here.
 - **Custom providers.** `PUT providers/{id}` saves an `openai` or `anthropic` compatible provider (base URL, optional
   model ids) into the managed `opencode.json`. While the controller is stopped it then asks the running runtime to
   reload it. While the controller is running the save is only persisted: the response is `reloaded: false` with
-  `pending_apply: true`, and the change takes effect at the next apply, which restarts the runtime. The page does not
-  store a key for a new provider saved this way; enter it after apply. A known provider accepts only
-  an endpoint override (`base_url`). Removing a provider or model id is refused while a role, the default model, or the
-  controller's `release_decision_model` in `config.json` still uses it (409 `refused`). An unreadable `config.json`
-  also refuses the removal, because its references cannot be checked. Changing a stored credential's endpoint or protocol, or clearing a known provider's endpoint
-  override while it holds one, is refused with 409 `credentials_would_move`: the only refusal the page can confirm with
+  `pending_apply: true`, and the change takes effect at the next apply, which restarts the runtime. The page drops a
+  typed API key on any pending save, for a new provider or an edit, and asks for it again after apply. A known provider
+  accepts only an endpoint override (`base_url`). Removing a provider or model id is refused while a role, the default
+  model, or the controller's `release_decision_model` in `config.json` still uses it (409 `refused`). An unreadable or
+  symlinked `config.json` also refuses the removal, because its references cannot be checked; a missing one names no
+  reference. Changing a stored credential's endpoint or protocol, or clearing a known provider's endpoint override while
+  it holds one, is refused with 409 `credentials_would_move`: the only refusal the page can confirm with
   `keep_credentials`.
 - **Model discovery.** `POST providers/{id}/models/discover` lists `<base_url>/models` for an `openai` provider. It never
   sends a chat request, and it refuses redirects so the key is never sent to another host. It reaches any host the

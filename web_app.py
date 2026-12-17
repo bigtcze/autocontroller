@@ -315,9 +315,12 @@ class ProviderModelsOut(_Out):
 class ProviderConfigOut(_Out):
     revision: str
     providers: dict[str, Any]
-    # Present on a write (PUT provider-config): see ProviderWriteOut.
-    reloaded: bool | None = None
-    pending_apply: bool | None = None
+
+
+class ProviderConfigWriteOut(ProviderConfigOut):
+    # A write always reports the apply outcome (see ProviderWriteOut); the read has no such fields.
+    reloaded: bool
+    pending_apply: bool
 
 
 # Documented error responses. The codes match web_app's handlers. Every 422 is ErrorOut: body and path validation
@@ -732,7 +735,7 @@ def create_app(install_root: Path, web: dict) -> FastAPI:
         return _call(mgmt.provider_config_read, root)
 
     @app.put(f'{API_PREFIX}/provider-config', dependencies=[Depends(_require_csrf)],
-             response_model=ProviderConfigOut,
+             response_model=ProviderConfigWriteOut,
              responses={**ERR_UNAUTH, **ERR_MUTATION, **ERR_BUSY, **ERR_PROVIDER_CONFLICT, **ERR_BODY, **ERR_SETTINGS,
                         **ERR_RUNTIME})
     def provider_config_put(body: ProviderConfigIn):

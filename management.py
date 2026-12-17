@@ -999,9 +999,24 @@ def provider_oauth_complete(install_root: Path, provider_id: str, attempt: str, 
     try:
         runtime_call(install_root, 'POST', _attempt_path(provider_id, attempt) + '/complete', {'code': code})
     except ManagementError as exc:
-        # A runtime message that repeats the pasted code is scrubbed, as provider_connect_key does for a key.
-        raise exc.__class__(str(exc).replace(code, REDACTED)) from None
+        # A runtime message that repeats the pasted code, or a value parsed from a pasted redirect URL, is scrubbed.
+        message = str(exc).replace(code, REDACTED)
+        for secret in _pasted_values(code):
+            message = message.replace(secret, REDACTED)
+        raise exc.__class__(message) from None
     return {'status': 'completed'}
+
+
+def _pasted_values(pasted: str) -> list[str]:
+    """Each non-empty query value and the fragment of a pasted redirect URL: the parts a runtime message may echo.
+    A fragment is often a bare token (no `key=value`), so it is returned whole, not split."""
+    import urllib.parse
+    try:
+        parts = urllib.parse.urlsplit(pasted.strip())
+        values = [value for _, value in urllib.parse.parse_qsl(parts.query, keep_blank_values=False)]
+    except ValueError:
+        return []
+    return [value for value in [*values, parts.fragment] if value]
 
 
 def provider_oauth_cancel(install_root: Path, provider_id: str, attempt: str) -> dict:
@@ -1113,10 +1128,12 @@ def _apply_saved(install_root: Path, provider_id: str | None = None, present: bo
     import lifecycle
     if lifecycle.controller_running(install_root):
         return {'reloaded': False, 'pending_apply': True}
+    # The digest is read before the reload, so an edit that lands during the reload is recorded as not loaded: the
+    # result is a false "pending" (the safe direction), never a false clear.
+    digest = _providers_now(install_root)
     reloaded = _reload(install_root, provider_id, present)
     if reloaded:
         runtime = _runtime_record(install_root)
-        digest = _providers_now(install_root)
         if runtime is not None and digest is not None:
             _write_private(install_root / 'state' / PROVIDERS_LOADED, json.dumps({
                 'pid': runtime['pid'], 'started': runtime['started'], 'providers_sha256': digest,
@@ -1262,11 +1279,14 @@ def _references(install_root: Path, doc: dict, provider_id: str, models=None) ->
             found.append(f'the default {key} setting')
     # The controller's release decision model lives in config.json. A missing file names no model; an unreadable one
     # cannot be checked, so the removal is refused rather than allowed.
+    config_path = install_root / 'config.json'
+    if config_path.is_symlink():
+        raise ProviderRefusal(f'config.json is a symlink, so references to {provider_id} cannot be checked')
     try:
-        controller_config = json.loads((install_root / 'config.json').read_bytes().decode('utf-8'))
+        controller_config = json.loads(config_path.read_bytes().decode('utf-8'))
     except FileNotFoundError:
         controller_config = {}
-    except (OSError, UnicodeDecodeError, ValueError) as exc:
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
         raise ProviderRefusal(f'config.json is unreadable, so references to {provider_id} cannot be checked: '
                               f'{exc.__class__.__name__}') from exc
     if not isinstance(controller_config, dict):

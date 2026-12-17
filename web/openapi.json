@@ -336,32 +336,10 @@
       "ProviderConfigOut": {
         "additionalProperties": true,
         "properties": {
-          "pending_apply": {
-            "anyOf": [
-              {
-                "type": "boolean"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Pending Apply"
-          },
           "providers": {
             "additionalProperties": true,
             "title": "Providers",
             "type": "object"
-          },
-          "reloaded": {
-            "anyOf": [
-              {
-                "type": "boolean"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Reloaded"
           },
           "revision": {
             "title": "Revision",
@@ -373,6 +351,36 @@
           "providers"
         ],
         "title": "ProviderConfigOut",
+        "type": "object"
+      },
+      "ProviderConfigWriteOut": {
+        "additionalProperties": true,
+        "properties": {
+          "pending_apply": {
+            "title": "Pending Apply",
+            "type": "boolean"
+          },
+          "providers": {
+            "additionalProperties": true,
+            "title": "Providers",
+            "type": "object"
+          },
+          "reloaded": {
+            "title": "Reloaded",
+            "type": "boolean"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "string"
+          }
+        },
+        "required": [
+          "revision",
+          "providers",
+          "reloaded",
+          "pending_apply"
+        ],
+        "title": "ProviderConfigWriteOut",
         "type": "object"
       },
       "ProviderConnectionOut": {
@@ -2153,7 +2161,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ProviderConfigOut"
+                  "$ref": "#/components/schemas/ProviderConfigWriteOut"
                 }
               }
             },

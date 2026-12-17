@@ -666,14 +666,25 @@ export interface components {
         };
         /** ProviderConfigOut */
         ProviderConfigOut: {
+            /** Providers */
+            providers: {
+                [key: string]: unknown;
+            };
+            /** Revision */
+            revision: string;
+        } & {
+            [key: string]: unknown;
+        };
+        /** ProviderConfigWriteOut */
+        ProviderConfigWriteOut: {
             /** Pending Apply */
-            pending_apply?: boolean | null;
+            pending_apply: boolean;
             /** Providers */
             providers: {
                 [key: string]: unknown;
             };
             /** Reloaded */
-            reloaded?: boolean | null;
+            reloaded: boolean;
             /** Revision */
             revision: string;
         } & {
@@ -1771,7 +1782,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ProviderConfigOut"];
+                    "application/json": components["schemas"]["ProviderConfigWriteOut"];
                 };
             };
             /** @description No valid session cookie (`unauthenticated`). */

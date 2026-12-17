@@ -355,6 +355,7 @@ describe('custom provider outcomes', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Save provider' }));
     expect(await screen.findByText('Provider saved. The API key was not stored, because the provider takes effect after Apply. Enter the key after Apply.')).toBeTruthy();
     expect((screen.getByLabelText('API key (optional)') as HTMLInputElement).value).toBe('');
+    expect((screen.getByRole('button', { name: 'Save provider' }) as HTMLButtonElement).disabled).toBe(true);
     expect(calls.map((c) => c.key)).toContain('PUT /api/v1/providers/fresh-local');
     expect(calls.some((c) => c.key.endsWith('/key'))).toBe(false);
     expect(calls.map((c) => c.body).join('')).not.toContain('typed-key');

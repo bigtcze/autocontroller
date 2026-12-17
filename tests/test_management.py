@@ -1042,6 +1042,23 @@ class ProviderReferenceTests(unittest.TestCase):
         with self.assertRaises(mgmt.ProviderRefusal):
             mgmt._references(self.root, {}, 'example-provider', {'unused'})
 
+        # Nesting deep enough to exhaust the parser's recursion is a refusal too, never a 500.
+        (self.root / 'config.json').write_text('[' * 100000 + ']' * 100000)
+        with self.assertRaises(mgmt.ProviderRefusal):
+            mgmt._references(self.root, {}, 'example-provider', {'unused'})
+
+        # A symlinked config.json cannot be read as a regular file, so it refuses the same way.
+        (self.root / 'config.json').unlink()
+        target = self.root / 'elsewhere.json'
+        target.write_text(json.dumps({'release_decision_model': 'example-provider/unused'}))
+        (self.root / 'config.json').symlink_to(target)
+        with self.assertRaises(mgmt.ProviderRefusal):
+            mgmt._references(self.root, {}, 'example-provider', {'unused'})
+
+        # A missing file names no reference, so the removal is allowed.
+        (self.root / 'config.json').unlink()
+        self.assertEqual(mgmt._references(self.root, {}, 'example-provider', {'unused'}), [])
+
 
 class ProviderRuntimeFixture(unittest.TestCase):
     """Provider runtime fixtures: a temp runtime state dir, a stub for runtime_call and a config writer."""
@@ -1392,6 +1409,18 @@ class ProviderSecretGuardTests(ProviderRuntimeFixture):
         self.assertNotIn('pasted-code-42', str(refused.exception))
         self.assertIn(mgmt.REDACTED, str(refused.exception))
 
+        # A pasted redirect URL: the runtime echoes the parsed code, state or fragment value, never the whole URL.
+        url = 'https://example.invalid/cb?code=url-code-77&state=url-state-88#frag-token-99'
+
+        def echo_parts(install_root, method, path, body=None, timeout=None):
+            raise mgmt.ProviderError('bad code url-code-77, state url-state-88, fragment frag-token-99')
+        with mock.patch.object(mgmt, 'runtime_call', side_effect=echo_parts):
+            with self.assertRaises(mgmt.ProviderError) as refused:
+                mgmt.provider_oauth_complete(self.root, 'gitlab', attempt, url)
+        for secret in ('url-code-77', 'url-state-88', 'frag-token-99'):
+            self.assertNotIn(secret, str(refused.exception))
+        self.assertIn(mgmt.REDACTED, str(refused.exception))
+
     def test_numeric_and_boolean_credential_values_count_as_holding_a_secret(self):
         """A credential-named value that is a number or a boolean still makes the entry a secret holder."""
         self.assertTrue(mgmt._has_credential_value({'apiKey': 0}))
@@ -1480,6 +1509,7 @@ class ProviderApplyDeferralTests(ProviderRuntimeFixture):
         return result, reloads
 
     def test_a_save_while_the_controller_runs_is_pending_and_never_reloads(self):
+        # A new id: the runtime does not know it until apply, so the UI must not bind a key to it (see ProvidersPage).
         self.write_config({})
         result, reloads = self.run_write(True, lambda: mgmt.provider_put(
             self.root, 'local', {'name': 'L', 'compatibility': 'openai', 'base_url': 'https://a.example/v1'}))
@@ -1534,16 +1564,6 @@ class ProviderApplyDeferralTests(ProviderRuntimeFixture):
         self.assertIs(mgmt.pending_changes(
             current_config_sha256=None, roles_now=None, controller_marker=None, runtime_record=live,
             providers_now=mgmt._providers_now(self.root), providers_loaded=marker)['providers'], False)
-
-    def test_a_new_custom_provider_is_saved_pending_so_its_key_can_wait_for_apply(self):
-        # The UI binds a key only after a save that is not pending (see ProvidersPage tests); the runtime does not
-        # know this provider until apply, so the save must report pending instead of a reload.
-        self.write_config({})
-        result, reloads = self.run_write(True, lambda: mgmt.provider_put(
-            self.root, 'fresh', {'name': 'F', 'compatibility': 'openai', 'base_url': 'https://f.example/v1'}))
-        self.assertEqual(reloads, [])
-        self.assertTrue(result['pending_apply'])
-        self.assertIs(result['reloaded'], False)
 
 
 class ProviderConfigPreservationTests(unittest.TestCase):
