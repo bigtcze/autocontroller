@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
-import { ApiError, apiFetch, type CsrfResponse, type EngramResponse, type ProjectsResponse, type RuntimeResponse,
-  type SessionState, type SetupState, type StatusResponse } from './client';
+import { ApiError, api, csrfHeaders, unwrap, type CsrfResponse, type EngramResponse, type ProjectsResponse,
+  type RuntimeResponse, type SessionState, type SetupState, type StatusResponse } from './client';
 
 export const queryKeys = {
   setup: ['setup'] as const,
@@ -15,7 +15,7 @@ export const queryKeys = {
 export function useSetupState() {
   return useQuery({
     queryKey: queryKeys.setup,
-    queryFn: () => apiFetch<SetupState>('/setup'),
+    queryFn: ({ signal }) => unwrap<SetupState>(api.GET('/api/v1/setup', { signal })),
     retry: false,
   });
 }
@@ -27,9 +27,9 @@ export function useSetupState() {
 export function useSession() {
   return useQuery({
     queryKey: queryKeys.session,
-    queryFn: async (): Promise<SessionState | null> => {
+    queryFn: async ({ signal }): Promise<SessionState | null> => {
       try {
-        return await apiFetch<SessionState>('/session');
+        return await unwrap<SessionState>(api.GET('/api/v1/session', { signal }));
       } catch (error) {
         if (error instanceof ApiError && error.status === 401) {
           return null;
@@ -58,7 +58,7 @@ export function useLogin() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (password: string) =>
-      apiFetch<CsrfResponse>('/login', { method: 'POST', body: { password } }),
+      unwrap<CsrfResponse>(api.POST('/api/v1/login', { body: { password } })),
     onSuccess: (data) => {
       queryClient.setQueryData<SessionState>(queryKeys.session, { authenticated: true, csrf_token: data.csrf_token });
     },
@@ -69,7 +69,7 @@ export function useSetup() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (input: { token: string; password: string }) =>
-      apiFetch<CsrfResponse>('/setup', { method: 'POST', body: input }),
+      unwrap<CsrfResponse>(api.POST('/api/v1/setup', { body: input })),
     onSuccess: (data) => {
       queryClient.setQueryData<SessionState>(queryKeys.session, { authenticated: true, csrf_token: data.csrf_token });
       queryClient.setQueryData<SetupState>(queryKeys.setup, { required: false });
@@ -84,7 +84,9 @@ export function useSetup() {
 export function useLogout(csrfToken: string | null) {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: () => apiFetch<{ status: string }>('/logout', { method: 'POST', body: {}, csrfToken }),
+    // Logout has no request body. The server still requires application/json on every mutation (edge check), and
+    // openapi-fetch sets no Content-Type without a body, so csrfHeaders adds it explicitly.
+    mutationFn: () => unwrap<{ status: string }>(api.POST('/api/v1/logout', { headers: csrfHeaders('POST', csrfToken) })),
     onSuccess: () => endSignedInSession(queryClient),
     onError: (error) => {
       if (error instanceof ApiError && error.status === 401) {
@@ -97,7 +99,7 @@ export function useLogout(csrfToken: string | null) {
 export function usePasswordChange(csrfToken: string | null) {
   return useMutation({
     mutationFn: (input: { current_password: string; new_password: string }) =>
-      apiFetch<{ status: string }>('/password', { method: 'POST', body: input, csrfToken }),
+      unwrap<{ status: string }>(api.POST('/api/v1/password', { body: input, headers: csrfHeaders('POST', csrfToken) })),
   });
 }
 
@@ -106,20 +108,36 @@ export const POLL_MS = 15_000;
 
 /** Overview data: the real management API. Refetch interval is the fallback when the live event stream is off. */
 export function useStatus(options: { refetchInterval?: number | false } = {}) {
-  return useQuery({ queryKey: queryKeys.status, queryFn: () => apiFetch<StatusResponse>('/status'),
-    refetchInterval: options.refetchInterval ?? false, retry: 1 });
+  return useQuery({
+    queryKey: queryKeys.status,
+    queryFn: ({ signal }) => unwrap<StatusResponse>(api.GET('/api/v1/status', { signal })),
+    refetchInterval: options.refetchInterval ?? false,
+    retry: 1,
+  });
 }
 
 export function useProjects() {
-  return useQuery({ queryKey: queryKeys.projects, queryFn: () => apiFetch<ProjectsResponse>('/projects'), retry: 1 });
+  return useQuery({
+    queryKey: queryKeys.projects,
+    queryFn: ({ signal }) => unwrap<ProjectsResponse>(api.GET('/api/v1/projects', { signal })),
+    retry: 1,
+  });
 }
 
 /** Engram is not part of the status snapshot, so it always polls. */
 export function useEngram() {
-  return useQuery({ queryKey: queryKeys.engram, queryFn: () => apiFetch<EngramResponse>('/engram'),
-    refetchInterval: POLL_MS, retry: 1 });
+  return useQuery({
+    queryKey: queryKeys.engram,
+    queryFn: ({ signal }) => unwrap<EngramResponse>(api.GET('/api/v1/engram', { signal })),
+    refetchInterval: POLL_MS,
+    retry: 1,
+  });
 }
 
 export function useRuntime() {
-  return useQuery({ queryKey: queryKeys.runtime, queryFn: () => apiFetch<RuntimeResponse>('/runtime'), retry: 0 });
+  return useQuery({
+    queryKey: queryKeys.runtime,
+    queryFn: ({ signal }) => unwrap<RuntimeResponse>(api.GET('/api/v1/runtime', { signal })),
+    retry: 0,
+  });
 }

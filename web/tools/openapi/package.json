@@ -1,0 +1,14 @@
+{
+  "name": "autocontroller-web-openapi",
+  "private": true,
+  "type": "module",
+  "description": "Generates web/src/api/schema.d.ts from web/openapi.json (dev only; not a runtime dependency)",
+  "scripts": {
+    "api:generate": "openapi-typescript ../../openapi.json -o ../../src/api/schema.d.ts",
+    "api:check": "openapi-typescript ../../openapi.json -o ../../src/api/schema.d.ts --check"
+  },
+  "devDependencies": {
+    "openapi-typescript": "7.13.0",
+    "typescript": "5.9.3"
+  }
+}

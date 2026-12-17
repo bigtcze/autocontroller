@@ -630,7 +630,7 @@ def status(install_root: Path, now: float | None = None) -> dict:
     for project in projects(install_root, now):
         summary[project['name']] = project['state']
     return {
-        'version': lifecycle.installed_version(install_root) or 'unknown',
+        'version': _text(lifecycle.installed_version(install_root)) or 'unknown',
         'controller': {'running': lifecycle.controller_running(install_root),
                        'unit': _unit_summary(units['controller'])},
         'runtime': {'live': runtime is not None, 'unit': _unit_summary(units['runtime'])},
@@ -641,6 +641,11 @@ def status(install_root: Path, now: float | None = None) -> dict:
                   'unit': _unit_summary(units['apply'])},
         'projects': summary,
     }
+
+
+def _text(value) -> str | None:
+    """A value from an unvalidated file, kept only when it is a string (anything else reads as unknown/null)."""
+    return value if isinstance(value, str) else None
 
 
 def _unit_summary(values: dict | None) -> dict:
@@ -671,7 +676,7 @@ def projects(install_root: Path, now: float | None = None) -> list[dict]:
             state = 'unknown'
         else:
             state = lifecycle.project_state(lifecycle._project_views(store, name), now=now)
-        out.append({'name': name, 'repo': entry.get('repo'), 'enabled': not disabled, 'state': state})
+        out.append({'name': name, 'repo': _text(entry.get('repo')), 'enabled': not disabled, 'state': state})
     if store is not None:
         store.close()
     return out
@@ -715,9 +720,11 @@ def engram(install_root: Path) -> dict:
     """
     import lifecycle
     try:
-        return lifecycle.engram_diagnostics(install_root, unit=unit_state(UNIT_CONTROLLER))
+        doc = lifecycle.engram_diagnostics(install_root, unit=unit_state(UNIT_CONTROLLER))
     except (lifecycle.LifecycleError, OSError) as exc:
         raise _refusal(exc) from exc
+    # `phase` is copied from the health file, which lifecycle does not type-check: a non-string reads as unknown.
+    return {**doc, 'phase': _text(doc.get('phase'))}
 
 
 def _log_folder(install_root: Path, name: str) -> Path | None:

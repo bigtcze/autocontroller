@@ -2,6 +2,7 @@
 /state/
 /runtime/
 /web/node_modules/
+/web/tools/openapi/node_modules/
 /web/dist/
 /onboarding.lock
 /lifecycle.lock

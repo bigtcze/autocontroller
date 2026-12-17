@@ -354,6 +354,35 @@ def _app_routes(install_root: Path):
     return [tuple(item) for item in json.loads(proc.stdout)]
 
 
+OPENAPI_COMMITTED = ROOT / 'web' / 'openapi.json'
+
+
+class OpenApiContractTests(unittest.TestCase):
+    """The committed web/openapi.json is the frontend's contract: it must equal a fresh export (drift), be
+    deterministic, and carry no temp path or secret. The export needs the venv (FastAPI) and fails without it."""
+
+    def test_committed_schema_matches_a_fresh_export_and_leaks_nothing(self):
+        venv_python = mgmt.python_of(mgmt.web_venv_dir(ROOT))
+        self.assertTrue(venv_python.is_file(), f'web venv missing; run: python3 {ROOT / "management.py"} web-env install')
+        scratch = Path(tempfile.mkdtemp(prefix='ac-openapi-test-'))
+        self.addCleanup(shutil.rmtree, scratch, True)
+        runs = []
+        for name in ('first.json', 'second.json'):
+            out = scratch / name
+            proc = subprocess.run([str(venv_python), str(ROOT / 'web_app.py'), '--export-openapi', str(out)],
+                                  capture_output=True, text=True, timeout=120, check=False, cwd=str(ROOT))
+            self.assertEqual(proc.returncode, 0, proc.stderr[-600:])
+            runs.append(out.read_text(encoding='utf-8'))
+        self.assertEqual(runs[0], runs[1], 'the export must be deterministic')
+        self.assertEqual(runs[0], OPENAPI_COMMITTED.read_text(encoding='utf-8'),
+                         'web/openapi.json is stale: run `mise run api` and commit the result')
+        document = json.loads(runs[0])
+        self.assertEqual(document['openapi'].split('.')[0], '3')
+        self.assertIn('/api/v1/status', document['paths'])
+        for forbidden in (str(scratch), 'ac-openapi-', 'setup-token', 'fixture-secret', str(Path.home())):
+            self.assertNotIn(forbidden, runs[0], f'the schema must not contain {forbidden!r}')
+
+
 def _concrete(path: str) -> str:
     """Fill route parameters with safe sample values so the request reaches the auth check."""
     return path.replace('{name}', 'example-project').replace('{file_name}', 'cycle.log').replace('{role}', 'oracle')
@@ -447,6 +476,28 @@ class SlicePlusWebTests(WebTestBase):
         self.assertIn(json.loads(raw).get('state'), ('unknown', 'stopped', 'failed', 'unhealthy', 'retrying'))
         status, _, raw = server.request('GET', '/api/v1/status', headers=headers)
         self.assertEqual(status, 200, raw)
+
+    def test_corrupt_on_disk_values_read_as_unknown_not_as_a_server_error(self):
+        """A health phase and a VERSION tag of the wrong type are unreadable values: 200 with unknown/null, never 500."""
+        root, server = self.fixture_install()
+        headers, _ = self.admin(root, server)
+        memory = root / 'state' / 'memory'
+        memory.mkdir(mode=0o700, parents=True)
+        (memory / 'health.json').write_text('{"schema": 1, "phase": 7}', encoding='utf-8')
+        (root / 'VERSION').write_text('{"tag": 3}', encoding='utf-8')
+        config_path = root / 'config.json'
+        config = json.loads(config_path.read_text(encoding='utf-8'))
+        config['projects'][0]['repo'] = 3
+        config_path.write_text(json.dumps(config), encoding='utf-8')
+        status, _, raw = server.request('GET', '/api/v1/engram', headers=headers)
+        self.assertEqual(status, 200, raw)
+        self.assertIsNone(json.loads(raw)['phase'])
+        status, _, raw = server.request('GET', '/api/v1/status', headers=headers)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(json.loads(raw)['version'], 'unknown')
+        status, _, raw = server.request('GET', '/api/v1/projects', headers=headers)
+        self.assertEqual(status, 200, raw)
+        self.assertIsNone(json.loads(raw)['projects'][0]['repo'])
 
     def test_web_restart_leaves_a_fake_controller_and_its_checkpoint_untouched(self):
         root, server = self.fixture_install()

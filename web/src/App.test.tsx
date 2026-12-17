@@ -45,7 +45,7 @@ describe('authentication gate', () => {
     await userEvent.type(screen.getByLabelText(/confirm password/i), PASSWORD);
     await userEvent.click(screen.getByRole('button', { name: /create administrator/i }));
     await waitFor(() => expect(calls.some((c) => c.key === 'POST /api/v1/setup')).toBe(true));
-    const body = JSON.parse(String(calls.find((c) => c.key === 'POST /api/v1/setup')!.init?.body));
+    const body = JSON.parse(calls.find((c) => c.key === 'POST /api/v1/setup')!.body);
     expect(body).toEqual({ token: 'token-0123456789abcdef', password: PASSWORD });
   });
 
@@ -172,7 +172,9 @@ describe('overview and navigation', () => {
     await userEvent.click(await screen.findByRole('menuitem', { name: 'Sign out' }));
     expect(await screen.findByRole('button', { name: /sign in/i })).toBeTruthy();
     const logout = calls.find((c) => c.key === 'POST /api/v1/logout')!;
-    expect((logout.init?.headers as Record<string, string>)['X-CSRF-Token']).toBe('csrf-1');
+    expect(logout.headers.get('x-csrf-token')).toBe('csrf-1');
+    // The server refuses a mutation without application/json (415) even when there is no body.
+    expect(logout.headers.get('content-type')).toBe('application/json');
   });
 
   it('a failed sign-out keeps the user signed in and shows the error', async () => {
@@ -199,11 +201,12 @@ describe('overview and navigation', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Change password' }));
     expect(await screen.findByText('Password changed. Other sessions were signed out.')).toBeTruthy();
     const change = calls.find((c) => c.key === 'POST /api/v1/password')!;
-    expect(JSON.parse(String(change.init?.body))).toEqual({
+    expect(change.headers.get('content-type')).toBe('application/json');
+    expect(JSON.parse(change.body)).toEqual({
       current_password: 'correct horse battery',
       new_password: 'a brand new passphrase',
     });
-    expect((change.init?.headers as Record<string, string>)['X-CSRF-Token']).toBe('csrf-1');
+    expect(change.headers.get('x-csrf-token')).toBe('csrf-1');
   });
 
   it('theme control changes the color scheme', async () => {
