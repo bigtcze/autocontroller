@@ -2989,11 +2989,14 @@ class ReleaseWorkflowRecovery(CoordinatorHarness):
         self.release_run(tag, sha, run_id=run_id)
         self.run_release()
 
-    def _settle_repair(self, failed_tag: str, main_from: str, main_to: str) -> int:
-        """The repair merges (main moves) and its Project item is Done: verify steps back to prepare, pushing nothing."""
+    def _settle_repair(self, failed_tag: str, main_from: str, main_to: str, *, renovate: bool = False) -> int:
+        """The repair merges (main moves) and its Project item is Done: verify steps back to prepare, pushing nothing.
+
+        `renovate=True` moves main with a verified Renovate PR, which keeps a technical release eligible.
+        """
         self.assertEqual(len(self._repairs(failed_tag)), 1)
         repair = self._repairs(failed_tag)[0]
-        repair_pr = self.merged_pr(title='fix: release workflow', renovate=False)
+        repair_pr = self.merged_pr(title=RENOVATE_TITLE if renovate else 'fix: release workflow', renovate=renovate)
         self.attribute_main(main_from, main_to, [repair_pr])
         self.green_run(main_to)
         self.store.set_project_status(PROJECT, repair['number'], 'Done')
@@ -3119,6 +3122,26 @@ class ReleaseWorkflowRecovery(CoordinatorHarness):
         self.assertEqual([self.tag_commit(t) for t in ('v1.3.0', 'v1.3.1', 'v1.3.2')], [MAIN_A, MAIN_B, MAIN_C],
                          'every failed tag stays where it was; the next free patch carries the fix')
         self.assertEqual(len(self.mutations_to('title=Release workflow failed')), 2, 'one repair Issue per failed tag')
+
+    def test_technical_failure_recovers_to_the_next_patch_at_the_moved_main_without_a_version_call(self):
+        self._technical_baseline(renovate_prs=3)
+        self._publish_patch('MAINTENANCE')                       # v1.2.5 pushed at MAIN_A
+        self.assertEqual((self.coord()['phase'], self.coord()['tag']), ('verify', 'v1.2.5'))
+        self._fail_run('v1.2.5', MAIN_A, 7001)
+        self.assertEqual(len(self._repairs('v1.2.5')), 1, 'one repair Issue for the failed technical tag')
+        self._settle_repair('v1.2.5', MAIN_A, MAIN_B, renovate=True)
+        versions_before = sum(1 for _, title in self.ai_calls if title == 'version proposal')
+        # Technical types re-decide when main moves (existing rule, refresh_technical_type): one decision reply.
+        self.ai_replies.append('MAINTENANCE')
+        self.run_release()          # prepare: the technical choice is the failed tag; recovery moves to v1.2.6
+        self.run_release()          # qualify: technical types skip product qualification
+        self.run_release()          # publish: no approval step exists for a technical release
+        self.assertEqual(sum(1 for _, title in self.ai_calls if title == 'version proposal'), versions_before,
+                         'recovery takes the next free patch without asking for a version')
+        self.assertEqual(self.tag_commit('v1.2.6'), MAIN_B, 'the next free patch is pushed at the moved main')
+        self.assertEqual(self.tag_commit('v1.2.5'), MAIN_A, 'the failed technical tag is never moved')
+        self.assertEqual(len(self._repairs('v1.2.5')), 1, 'still exactly one repair Issue for v1.2.5')
+        self.assertEqual(self.coord().get('type'), 'MAINTENANCE', 'classification is preserved')
 
 
 class ReleaseDefaultAndValidation(CoordinatorHarness):
