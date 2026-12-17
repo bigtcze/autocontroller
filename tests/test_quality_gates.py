@@ -973,6 +973,34 @@ class Gates(unittest.TestCase):
         self.assertTrue(self.w.retry_map()['issue:11']['deferred'])
         self.assertEqual(self.w.db.load_latest_finished_checkpoint(self.w.name,'issue',11)['outcome'],'deferred')
 
+    def test_served_deferral_text_is_not_replayed_after_its_deadline(self):
+        # Kept-ownership state after its deadline: the old settled text must not re-defer or post a second comment.
+        # Two paths: a settled observation (reconciliation turn runs) and a resumed kept pass (agent_completed_phase).
+        observed={'state':'settled','evidence':[],'text':f'Waiting on the vendor cooldown.\n{self.DEFER_LINE}'}
+        for extra in ({}, {'agent_completed_phase':'code'}):
+            with self.subTest(**extra):
+                self.agent_calls.clear()
+                self.stage('code',review_feedback='x',**extra)
+                with self.w.db.write() as tx:
+                    tx.set_retry('demo','issue',11,failures=1,until=time.time()-1,reason='deferred: waiting',
+                                 hold_settled=True,deferred=True)
+                self.patches()
+                # No review evidence: the settled text cannot complete the task.
+                with patch.object(m,'gh_json',return_value={}) as post, \
+                     patch.object(self.w,'review_evidence',return_value=(None,'no review',None)), \
+                     patch.object(self.w,'has_marker',return_value=False), \
+                     patch.object(self.w,'settled_pending',return_value=False), \
+                     patch.object(self.w,'unpushed_work',return_value=False), \
+                     patch.object(self.w,'project_retry_due',return_value=True):
+                    self.w._cycle('issue',11,URL,None,observed=observed)
+                self.assertEqual(post.call_count,0,'the served deferral posts no second comment')
+                # A re-deferral would leave a deferred entry (retry() bumps failures) and finish the task as deferred.
+                self.assertFalse(self.w.retry_map().get('issue:11',{}).get('deferred',False),'no new deferral was recorded')
+                self.assertNotEqual(cdb.read_checkpoint(self.w).get('phase'),'code','the resumed pass moved on, not re-deferred')
+                finished=self.w.db.load_latest_finished_checkpoint(self.w.name,'issue',11)
+                self.assertFalse(finished and finished.get('outcome')=='deferred','the task is not finished as deferred')
+                self.assertEqual(len(self.agent_calls),0 if extra else 1,'settled: one reconciliation turn; resumed: no paid run')
+
     def test_unknown_deadline_defers_on_exponential_backoff_not_a_clamp(self):
         self.stage('code',review_feedback='x')
         self.agent_output=(0,'AUTOCONTROLLER_TASK_DEFERRED: until=unknown reason=vendor outage')
