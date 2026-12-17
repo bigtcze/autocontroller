@@ -7,7 +7,10 @@ import { EmptyState, ErrorState, LoadingState } from '../components/StateViews';
 import { StatusBadge } from '../components/StatusBadge';
 import type { ProjectSummary, StatusResponse } from '../api/client';
 
-/** A real status snapshot has a controller object; an error object (e.g. {error: 'status_unavailable'}) does not. */
+/**
+ * A real status snapshot has a controller object; an error object (e.g. {error: 'status_unavailable'}) does not.
+ * The SSE payload is the generated StatusOut (see api/client.ts); the check only rejects the error object.
+ */
 function isStatusResponse(value: unknown): value is StatusResponse {
   return typeof value === 'object' && value !== null && 'controller' in value &&
     typeof (value as { controller: unknown }).controller === 'object';

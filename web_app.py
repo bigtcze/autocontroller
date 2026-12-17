@@ -12,13 +12,18 @@ import json
 import sys
 import time
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any, Literal
 
 from fastapi import Depends, FastAPI, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 import management as mgmt
+
+# The OpenAPI document is the frontend's contract (web/tools/openapi generates types from it). The title and version
+# are fixed on purpose: the product version would change the committed schema on every release.
+API_TITLE = 'AutoController management API'
+API_VERSION = '1'
 
 SAFE_METHODS = frozenset({'GET', 'HEAD', 'OPTIONS'})
 API_PREFIX = '/api/v1'
@@ -72,6 +77,166 @@ class SettingsPatchIn(BaseModel):
 class RoleIn(BaseModel):
     model: str = Field(min_length=1, max_length=256)
     variant: str | None = Field(default=None, max_length=32)
+
+
+# ---- response contracts. Each model mirrors what management.py returns; extra keys are allowed so a field the
+# model does not name is still serialized (response_model must never strip data). Open documents use dict[str, Any].
+
+class _Out(BaseModel):
+    model_config = ConfigDict(extra='allow')
+
+
+class ErrorOut(BaseModel):
+    """Every refusal: a stable machine code in `error` and a human-readable `detail` (may be empty)."""
+    error: str
+    detail: str
+
+
+class HealthOut(_Out):
+    status: Literal['ok']
+
+
+class SetupStatusOut(_Out):
+    required: bool
+
+
+class CsrfOut(_Out):
+    csrf_token: str
+
+
+class SessionOut(_Out):
+    authenticated: Literal[True]
+    csrf_token: str
+
+
+class UnitSummaryOut(_Out):
+    """A systemd unit as lifecycle reports it: state is 'unknown' when the unit cannot be read."""
+    state: str
+    sub: str | None = None
+    restarts: int | None = None
+
+
+class ControllerOut(_Out):
+    running: bool
+    unit: UnitSummaryOut
+
+
+class RuntimeUnitOut(_Out):
+    live: bool
+    unit: UnitSummaryOut
+
+
+class WebUnitOut(_Out):
+    unit: UnitSummaryOut
+
+
+class StatusOut(_Out):
+    version: str
+    controller: ControllerOut
+    runtime: RuntimeUnitOut
+    web: WebUnitOut
+    drain: dict[str, bool]
+    pending: dict[str, bool | Literal['unknown']]
+    apply: dict[str, Any]
+    projects: dict[str, str]
+
+
+class ProjectOut(_Out):
+    name: str
+    repo: str | None
+    enabled: bool
+    state: str
+
+
+class ProjectsOut(_Out):
+    projects: list[ProjectOut]
+
+
+class LogFileOut(_Out):
+    name: str
+    size: int
+    mtime: int
+
+
+class LogsOut(_Out):
+    logs: list[LogFileOut]
+
+
+class EngramOut(_Out):
+    state: str
+    cause: str | None = None
+    problems: list[str]
+    notes: list[str]
+    next_step: str | None = None
+    evidence: str
+    phase: str | None = None
+
+
+class RuntimeOut(_Out):
+    version: str
+    live: bool
+
+
+class RoleValueOut(_Out):
+    model: str
+    variant: str | None = None
+
+
+class RolesOut(_Out):
+    roles: dict[str, RoleValueOut | None]
+    restart_hint: str
+
+
+class SettingsOut(_Out):
+    revision: str
+    config: dict[str, Any]
+
+
+class ApplyLaunchOut(_Out):
+    unit: str
+    started: bool
+
+
+class RecoveryPendingOut(_Out):
+    nonce: str | None = None
+    requested_at: Any = None
+    task: Any = None
+    execution: Any = None
+
+
+class RecoveryOut(_Out):
+    project: str
+    pending: RecoveryPendingOut | None
+    pending_problem: str | None
+    result: dict[str, Any] | None
+
+
+class OkOut(_Out):
+    status: Literal['ok']
+
+
+# Documented error responses. The codes match web_app's handlers; FastAPI body-validation 422s use its own
+# {"detail": [...]} shape and are documented separately as ValidationError (never changed here).
+_E = {'model': ErrorOut}
+ERR_UNAUTH = {401: {**_E, 'description': 'No valid session cookie (`unauthenticated`).'}}
+ERR_CSRF = {403: {**_E, 'description': '`csrf_failed` (missing or wrong X-CSRF-Token) or `bad_origin`.'}}
+ERR_MUTATION = {415: {**_E, 'description': '`json_required`: mutations need application/json.'}, **ERR_CSRF}
+ERR_BUSY = {409: {**_E, 'description': '`conflict`, `busy` or `refused`: the management layer refused the change.'}}
+ERR_NOT_FOUND = {404: {**_E, 'description': '`not_found`: unknown project, role or log.'}}
+ERR_RUNTIME = {503: {**_E, 'description': '`runtime_unavailable` or `auth_unavailable`.'}}
+ERR_SETTINGS = {422: {**_E, 'description': '`invalid_settings` or `invalid_request`.'}}
+ERR_RATE = {429: {**_E, 'description': '`rate_limited`: too many failed attempts; see the Retry-After header.'}}
+ERR_SETUP = {403: {**_E, 'description': '`invalid_setup_token`.'},
+             409: {**_E, 'description': '`already_configured`: an administrator already exists.'}}
+ERR_LOGIN = {401: {**_E, 'description': '`invalid_credentials`.'}}
+ERR_PASSWORD = {403: {**_E, 'description': '`invalid_current_password`.'}}
+
+
+def _responses(*maps: dict) -> dict:
+    out: dict = {}
+    for item in maps:
+        out.update(item)
+    return out
 
 
 def _error(status: int, code: str, detail: str = '', headers: dict | None = None) -> JSONResponse:
@@ -129,7 +294,8 @@ def create_app(install_root: Path, web: dict) -> FastAPI:
     trusted = [ipaddress.ip_network(item, strict=False) for item in web['trusted_proxies']]
 
     # B3: every route, before its body is parsed. Pinned fastapi 0.168 (max_body_size); the response is a 413.
-    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, max_body_size=BODY_MAX_BYTES)
+    app = FastAPI(title=API_TITLE, version=API_VERSION, docs_url=None, redoc_url=None, openapi_url=None,
+                  max_body_size=BODY_MAX_BYTES)
     app.state.sessions = mgmt.SessionStore()
     app.state.throttle = mgmt.LoginThrottle()
     app.state.setup_token_path = setup_path
@@ -188,15 +354,16 @@ def create_app(install_root: Path, web: dict) -> FastAPI:
                             path='/', max_age=mgmt.SESSION_ABSOLUTE_SECONDS)
         return response
 
-    @app.get(f'{API_PREFIX}/health')
+    @app.get(f'{API_PREFIX}/health', response_model=HealthOut)
     async def health():
         return {'status': 'ok'}
 
-    @app.get(f'{API_PREFIX}/setup')
+    @app.get(f'{API_PREFIX}/setup', response_model=SetupStatusOut)
     def setup_status():
         return {'required': mgmt.read_auth(state) is None}
 
-    @app.post(f'{API_PREFIX}/setup')
+    @app.post(f'{API_PREFIX}/setup', response_model=CsrfOut,
+              responses=_responses(ERR_CSRF, ERR_BUSY, ERR_RUNTIME, ERR_SETTINGS, ERR_RATE, ERR_SETUP))
     def setup(body: SetupIn, request: Request):
         blocked = _throttle_check(request)
         if blocked:
@@ -216,7 +383,7 @@ def create_app(install_root: Path, web: dict) -> FastAPI:
         token, csrf = request.app.state.sessions.create()
         return _session_response(token, csrf, request, {'csrf_token': csrf})
 
-    @app.post(f'{API_PREFIX}/login')
+    @app.post(f'{API_PREFIX}/login', response_model=CsrfOut, responses=_responses(ERR_LOGIN, ERR_RATE, ERR_RUNTIME))
     def login(body: LoginIn, request: Request):
         blocked = _throttle_check(request)
         if blocked:
@@ -230,7 +397,7 @@ def create_app(install_root: Path, web: dict) -> FastAPI:
         token, csrf = request.app.state.sessions.create()
         return _session_response(token, csrf, request, {'csrf_token': csrf})
 
-    @app.post(f'{API_PREFIX}/logout')
+    @app.post(f'{API_PREFIX}/logout', response_model=OkOut, responses=_responses(ERR_UNAUTH, ERR_MUTATION))
     async def logout(request: Request, session: Annotated[dict, Depends(_require_csrf)]):
         request.app.state.sessions.delete(request.cookies.get(mgmt.SESSION_COOKIE, ''))
         response = JSONResponse({'status': 'ok'})
@@ -238,11 +405,12 @@ def create_app(install_root: Path, web: dict) -> FastAPI:
                                secure=_secure(request))
         return response
 
-    @app.get(f'{API_PREFIX}/session')
+    @app.get(f'{API_PREFIX}/session', response_model=SessionOut, responses=_responses(ERR_UNAUTH))
     async def session_status(session: Annotated[dict, Depends(_require_session)]):
         return {'authenticated': True, 'csrf_token': session['csrf']}
 
-    @app.post(f'{API_PREFIX}/password')
+    @app.post(f'{API_PREFIX}/password', response_model=OkOut,
+              responses=_responses(ERR_UNAUTH, ERR_MUTATION, ERR_RATE, ERR_PASSWORD, ERR_RUNTIME))
     def password(body: PasswordIn, request: Request, session: Annotated[dict, Depends(_require_csrf)]):
         blocked = _throttle_check(request)
         if blocked:
@@ -258,7 +426,7 @@ def create_app(install_root: Path, web: dict) -> FastAPI:
         request.app.state.sessions.revoke_others(current)
         return {'status': 'ok'}
 
-    @app.get(f'{API_PREFIX}/openapi.json')
+    @app.get(f'{API_PREFIX}/openapi.json', responses=_responses(ERR_UNAUTH))
     async def openapi(session: Annotated[dict, Depends(_require_session)]):
         return app.openapi()
 
@@ -282,76 +450,93 @@ def create_app(install_root: Path, web: dict) -> FastAPI:
         except LifecycleRefusal as exc:
             raise _HttpError(409, 'refused', str(exc)) from exc
 
-    @app.get(f'{API_PREFIX}/status', dependencies=[Depends(_require_session)])
+    @app.get(f'{API_PREFIX}/status', dependencies=[Depends(_require_session)], response_model=StatusOut,
+             responses=_responses(ERR_UNAUTH, ERR_RUNTIME))
     def status_route():
         return _call(mgmt.status, root)
 
-    @app.get(f'{API_PREFIX}/projects', dependencies=[Depends(_require_session)])
+    @app.get(f'{API_PREFIX}/projects', dependencies=[Depends(_require_session)], response_model=ProjectsOut,
+             responses=_responses(ERR_UNAUTH, ERR_RUNTIME))
     def projects_route():
         return {'projects': _call(mgmt.projects, root)}
 
-    @app.get(f'{API_PREFIX}/projects/{{name}}/diagnostics', dependencies=[Depends(_require_session)])
+    @app.get(f'{API_PREFIX}/projects/{{name}}/diagnostics', dependencies=[Depends(_require_session)],
+             response_model=dict[str, Any], responses=_responses(ERR_UNAUTH, ERR_NOT_FOUND, ERR_BUSY))
     def diagnostics_route(name: str):
         return _call(mgmt.project_diagnostics, root, name)
 
-    @app.get(f'{API_PREFIX}/projects/{{name}}/recovery', dependencies=[Depends(_require_session)])
+    @app.get(f'{API_PREFIX}/projects/{{name}}/recovery', dependencies=[Depends(_require_session)],
+             response_model=RecoveryOut, responses=_responses(ERR_UNAUTH, ERR_NOT_FOUND))
     def recovery_get(name: str):
         return _call(mgmt.recovery_status, root, name)
 
-    @app.post(f'{API_PREFIX}/projects/{{name}}/recovery')
+    @app.post(f'{API_PREFIX}/projects/{{name}}/recovery', response_model=dict[str, Any],
+              responses=_responses(ERR_UNAUTH, ERR_MUTATION, ERR_NOT_FOUND, ERR_BUSY))
     def recovery_post(name: str, session: Annotated[dict, Depends(_require_csrf)]):
         return _call(mgmt.recovery_submit, root, name)
 
-    @app.get(f'{API_PREFIX}/projects/{{name}}/logs', dependencies=[Depends(_require_session)])
+    @app.get(f'{API_PREFIX}/projects/{{name}}/logs', dependencies=[Depends(_require_session)], response_model=LogsOut,
+             responses=_responses(ERR_UNAUTH, ERR_NOT_FOUND))
     def logs_route(name: str):
         return {'logs': _call(mgmt.project_logs, root, name)}
 
-    @app.get(f'{API_PREFIX}/projects/{{name}}/logs/{{file_name}}', dependencies=[Depends(_require_session)])
+    @app.get(f'{API_PREFIX}/projects/{{name}}/logs/{{file_name}}', dependencies=[Depends(_require_session)],
+             response_class=Response, responses=_responses(ERR_UNAUTH, ERR_NOT_FOUND))
     def log_tail_route(name: str, file_name: str):
         data = _call(mgmt.project_log_tail, root, name, file_name)
         return Response(content=data, media_type='text/plain; charset=utf-8')
 
-    @app.get(f'{API_PREFIX}/engram', dependencies=[Depends(_require_session)])
+    @app.get(f'{API_PREFIX}/engram', dependencies=[Depends(_require_session)], response_model=EngramOut,
+             responses=_responses(ERR_UNAUTH, ERR_BUSY))
     def engram_route():
         return _call(mgmt.engram, root)
 
-    @app.get(f'{API_PREFIX}/runtime', dependencies=[Depends(_require_session)])
+    @app.get(f'{API_PREFIX}/runtime', dependencies=[Depends(_require_session)], response_model=RuntimeOut,
+             responses=_responses(ERR_UNAUTH, ERR_RUNTIME))
     def runtime_route():
         return _call(mgmt.runtime_probe, root)
 
-    @app.get(f'{API_PREFIX}/roles', dependencies=[Depends(_require_session)])
+    @app.get(f'{API_PREFIX}/roles', dependencies=[Depends(_require_session)], response_model=RolesOut,
+             responses=_responses(ERR_UNAUTH))
     def roles_get():
         return _call(mgmt.roles_list, root)
 
-    @app.get(f'{API_PREFIX}/settings', dependencies=[Depends(_require_session)])
+    @app.get(f'{API_PREFIX}/settings', dependencies=[Depends(_require_session)], response_model=SettingsOut,
+             responses=_responses(ERR_UNAUTH, ERR_SETTINGS))
     def settings_get():
         return _call(mgmt.read_settings, root)
 
     # ---- slice B: writes (session + CSRF + the middleware's JSON/Origin checks)
 
-    @app.put(f'{API_PREFIX}/settings')
+    @app.put(f'{API_PREFIX}/settings', response_model=SettingsOut,
+             responses=_responses(ERR_UNAUTH, ERR_MUTATION, ERR_BUSY, ERR_SETTINGS))
     def settings_put(body: SettingsPutIn, session: Annotated[dict, Depends(_require_csrf)]):
         return _call(mgmt.put_settings, root, body.revision, body.config)
 
-    @app.patch(f'{API_PREFIX}/settings')
+    @app.patch(f'{API_PREFIX}/settings', response_model=SettingsOut,
+               responses=_responses(ERR_UNAUTH, ERR_MUTATION, ERR_BUSY, ERR_SETTINGS))
     def settings_patch(body: SettingsPatchIn, session: Annotated[dict, Depends(_require_csrf)]):
         return _call(mgmt.patch_settings, root, body.revision, body.changes)
 
-    @app.post(f'{API_PREFIX}/apply', status_code=202)
+    @app.post(f'{API_PREFIX}/apply', status_code=202, response_model=ApplyLaunchOut,
+              responses=_responses(ERR_UNAUTH, ERR_MUTATION, ERR_BUSY, ERR_RUNTIME))
     def apply_post(session: Annotated[dict, Depends(_require_csrf)]):
         return _call(mgmt.apply_launch, root)
 
-    @app.put(f'{API_PREFIX}/roles/{{role}}')
+    @app.put(f'{API_PREFIX}/roles/{{role}}', response_model=RolesOut,
+             responses=_responses(ERR_UNAUTH, ERR_MUTATION, ERR_BUSY, ERR_SETTINGS))
     def role_put(role: str, body: RoleIn, session: Annotated[dict, Depends(_require_csrf)]):
         return _call(mgmt.roles_set, root, role, body.model, body.variant)
 
-    @app.delete(f'{API_PREFIX}/roles/{{role}}')
+    @app.delete(f'{API_PREFIX}/roles/{{role}}', response_model=RolesOut,
+                responses=_responses(ERR_UNAUTH, ERR_MUTATION, ERR_BUSY))
     def role_delete(role: str, session: Annotated[dict, Depends(_require_csrf)]):
         return _call(mgmt.roles_clear, root, role)
 
     # ---- slice B: live events. Snapshot-based SSE: one `status` event now, then on change, plus keepalive comments.
 
-    @app.get(f'{API_PREFIX}/events', dependencies=[Depends(_require_session)])
+    @app.get(f'{API_PREFIX}/events', dependencies=[Depends(_require_session)], response_class=StreamingResponse,
+             responses={200: {'content': {'text/event-stream': {}}, 'description': 'SSE `status` events (the StatusOut document).'}, **ERR_UNAUTH})
     async def events(request: Request):
         token = request.cookies.get(mgmt.SESSION_COOKIE, '')
         return StreamingResponse(_event_stream(request, token), media_type='text/event-stream',
@@ -405,10 +590,33 @@ def create_app(install_root: Path, web: dict) -> FastAPI:
     return app
 
 
+def export_openapi(out: Path | None = None) -> str:
+    """The deterministic OpenAPI document as text (sorted keys, 2-space indent, trailing newline).
+
+    Built against a throwaway install root so no path, token or config value reaches the schema. Writes nothing
+    unless `out` is given; the temp root is removed on return.
+    """
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix='ac-openapi-') as scratch:
+        root = Path(scratch)
+        app = create_app(root, mgmt.web_defaults())
+        document = json.dumps(app.openapi(), indent=2, sort_keys=True, ensure_ascii=False) + '\n'
+    if out is not None:
+        out.write_text(document, encoding='utf-8')
+    return document
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description='AutoController web service (started by management.py serve).')
-    parser.add_argument('--install-root', type=Path, required=True)
+    parser.add_argument('--install-root', type=Path)
+    parser.add_argument('--export-openapi', type=Path, metavar='PATH',
+                        help='write the management API OpenAPI document to PATH and exit (no service started)')
     args = parser.parse_args(argv)
+    if args.export_openapi is not None:
+        export_openapi(args.export_openapi)
+        return 0
+    if args.install_root is None:
+        parser.error('--install-root is required unless --export-openapi is given')
     install_root = args.install_root.resolve()
     try:
         web = mgmt.load_web_config(install_root)

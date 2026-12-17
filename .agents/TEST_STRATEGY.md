@@ -26,7 +26,10 @@ Git config, removes GitHub/provider tokens, and puts failing shims for `gh`,
   SQLite stores and a private temporary socket.
 - **Web GUI** (#120): `web/` Vitest + Testing Library suites (`src/**/*.test.tsx`) with `fetch` mocked at the network
   boundary (auth, 401 redirect, overview errors, navigation, theme, JSON editor), run by `mise run web` and therefore
-  `mise run ci`. Browser checks against the built app are manual (not in CI).
+  `mise run ci`. Browser checks against the built app are manual (not in CI). `mise run web` also fails when the generated API types drift from the committed schema (`npm run api:check`).
+- **API contract** (#154): `tests/test_web_service.py` (`OpenApiContractTests`) runs the venv export twice and checks it
+  is byte-identical, equals the committed `web/openapi.json` (drift), and contains no temporary path or secret. It fails,
+  not skips, when the web venv is missing.
 - **Web service** (#119): `tests/test_management.py` (pure services with fakes:
   auth, sessions, throttle, settings, roles, apply op with patched lifecycle,
   apply launch timeout) and `tests/test_web_service.py` (HTTP against the real

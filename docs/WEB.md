@@ -22,9 +22,36 @@ JSON editor is a component for later settings screens.
 Build (developers and CI, not the controller at runtime):
 
 ```sh
-mise run web          # npm ci from package-lock.json, TypeScript check, Vitest, production build
+mise run web          # npm ci from package-lock.json, API type drift check, TypeScript check, Vitest, production build
 cd web && npm run build   # after an npm ci, builds web/dist only
 ```
+
+### API contract and generated types
+
+The management API's OpenAPI document is committed at `web/openapi.json`, and the TypeScript types the web client
+uses are generated from it into `web/src/api/schema.d.ts`. Both are generated files; do not edit them by hand.
+
+- The FastAPI models in `web_app.py` (`*Out` classes, `ErrorOut`) define the contract. Every route declares its
+  response model and the error statuses it can return through `responses=`.
+- `mise run api` exports the document (`scripts/export-openapi.py`, run with the web venv, no service started) and
+  regenerates `schema.d.ts`. Run it after any change to a route or response model, and commit both generated files.
+- `mise run web` runs `npm run api:check` first. It fails when the committed schema is stale (the schema is compared
+  with a fresh export in `tests/test_web_service.py`, and `openapi-typescript --check` fails when `schema.d.ts` does
+  not match `web/openapi.json`).
+- The generator lives in the npm workspace `web/tools/openapi`. It pins its own TypeScript 5.9.3, because
+  openapi-typescript 7.x requires TypeScript 5 at runtime, while the app itself uses TypeScript 7. The generator is a
+  dev-only dependency and is not used at runtime.
+- The export is deterministic: sorted keys, fixed title and version (`AutoController management API`, `1`), and no
+  temporary paths, tokens or configuration values. The schema stays behind the session like every other `/api/v1` route.
+- The client (`web/src/api/client.ts`) wraps `openapi-fetch` (pinned 0.17.0). It keeps the same-origin credentials,
+  `cache: 'no-store'`, the 15 s timeout merged with the caller's signal, the `X-CSRF-Token` header on non-safe methods,
+  `ApiError` (status, code, detail, retryAfter) and `NetworkError`. The response types are aliases of the generated
+  components, so no DTO is written by hand.
+- The live `status` SSE stream (`/api/v1/events`) is not a request/response call. It keeps its own EventSource
+  transport in `OverviewPage`, and its payload is typed with the generated `StatusOut`.
+- Response models carry extra keys on purpose (`extra='allow'`): a field a model does not name is still returned.
+  Open documents (diagnostics, the apply record, the recovery result, the settings `config`) are typed `dict[str, Any]`.
+  Pydantic body-validation failures (422) keep FastAPI's `{"detail": [...]}` shape and are not `ErrorOut`.
 
 Node is pinned in `mise.toml` for this purpose only. The release output is static files in `web/dist`; Node and npm are
 never a runtime dependency of the controller or the web service. Fonts (Inter, JetBrains Mono, both SIL OFL 1.1) are
@@ -179,7 +206,8 @@ Base path `/api/v1`. Responses are JSON; the event stream is `text/event-stream`
 | Apply | `POST apply` |
 
 Errors use `{"error": <code>, "detail": <text>}`. Common codes: `busy` (409, a lock is held), `conflict` (409,
-revision changed), `json_required` (415), `bad_origin` (403), `runtime_unavailable` (503).
+revision changed), `json_required` (415), `bad_origin` (403), `runtime_unavailable` (503). The full list per route is
+in `web/openapi.json` (the `responses` of each operation); see "API contract and generated types" above.
 
 ## Recovery
 

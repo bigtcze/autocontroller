@@ -173,6 +173,8 @@ describe('overview and navigation', () => {
     expect(await screen.findByRole('button', { name: /sign in/i })).toBeTruthy();
     const logout = calls.find((c) => c.key === 'POST /api/v1/logout')!;
     expect((logout.init?.headers as Record<string, string>)['X-CSRF-Token']).toBe('csrf-1');
+    // The server refuses a mutation without application/json (415) even when there is no body.
+    expect((logout.init?.headers as Record<string, string>)['Content-Type']).toBe('application/json');
   });
 
   it('a failed sign-out keeps the user signed in and shows the error', async () => {
@@ -199,6 +201,7 @@ describe('overview and navigation', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Change password' }));
     expect(await screen.findByText('Password changed. Other sessions were signed out.')).toBeTruthy();
     const change = calls.find((c) => c.key === 'POST /api/v1/password')!;
+    expect((change.init?.headers as Record<string, string>)['Content-Type']).toBe('application/json');
     expect(JSON.parse(String(change.init?.body))).toEqual({
       current_password: 'correct horse battery',
       new_password: 'a brand new passphrase',

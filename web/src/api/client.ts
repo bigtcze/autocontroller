@@ -1,5 +1,10 @@
-// Tiny fetch wrapper for the management API. It is not a generated client (see Issue #154): it sends JSON, keeps
-// same-origin credentials, adds the CSRF header on mutations and maps {error, detail} responses to ApiError.
+// Typed client for the management API, built on openapi-fetch. Types come from web/src/api/schema.d.ts, generated
+// from web/openapi.json (the FastAPI contract; see "API contract and generated types" in docs/WEB.md). Nothing here
+// duplicates an API DTO: response and error aliases are derived from the generated components. The SSE stream
+// (/api/v1/events) is not a request/response call and keeps its own EventSource transport in OverviewPage.
+
+import createClient, { type Middleware } from 'openapi-fetch';
+import type { components, paths } from './schema';
 
 export class ApiError extends Error {
   readonly status: number;
@@ -17,7 +22,7 @@ export class ApiError extends Error {
   }
 }
 
-/** A failure before any HTTP response (offline, DNS, connection reset). */
+/** A failure before any HTTP response (offline, DNS, connection reset, timeout). */
 export class NetworkError extends Error {
   constructor(cause: unknown) {
     super('network error');
@@ -26,94 +31,82 @@ export class NetworkError extends Error {
   }
 }
 
-const API = '/api/v1';
 const TIMEOUT_MS = 15_000;
 const SAFE = new Set(['GET', 'HEAD']);
 
-export type ApiRequest = {
-  method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
-  body?: unknown;
-  csrfToken?: string | null;
-  signal?: AbortSignal;
+/**
+ * Credentials, cache policy and the timeout apply to every request. The timeout is merged with the request's own
+ * signal (TanStack Query passes its `signal`), so either one aborts the fetch. The CSRF header is set per call
+ * (see `csrfHeaders`), so a mutation never uses a token from a different session.
+ */
+const transport: Middleware = {
+  onRequest({ request }) {
+    const signal = AbortSignal.any([request.signal, AbortSignal.timeout(TIMEOUT_MS)]);
+    const headers = new Headers(request.headers);
+    headers.set('Accept', 'application/json');
+    return new Request(request, { headers, signal, credentials: 'same-origin', cache: 'no-store' });
+  },
 };
 
-export async function apiFetch<T>(path: string, options: ApiRequest = {}): Promise<T> {
-  const method = options.method ?? 'GET';
-  const headers: Record<string, string> = { Accept: 'application/json' };
-  if (options.body !== undefined) {
-    headers['Content-Type'] = 'application/json';
+/**
+ * Headers for one mutation call. Every non-safe /api/v1 request must declare application/json (the server refuses
+ * anything else with 415), including bodyless calls, where openapi-fetch would otherwise send no Content-Type. The
+ * CSRF token is added when there is one. Safe methods get no extra headers.
+ */
+export function csrfHeaders(method: string, csrfToken: string | null | undefined): Record<string, string> {
+  if (SAFE.has(method)) {
+    return {};
   }
-  if (!SAFE.has(method) && options.csrfToken) {
-    headers['X-CSRF-Token'] = options.csrfToken;
-  }
-  const timeout = AbortSignal.timeout(TIMEOUT_MS);
-  const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+  return csrfToken
+    ? { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken }
+    : { 'Content-Type': 'application/json' };
+}
 
-  let response: Response;
+// The generated paths carry the full /api/v1 prefix. The base is the page origin: same-origin in the browser, and an
+// absolute URL for `new Request()` (which rejects relative URLs outside a browser, such as under jsdom in tests).
+// `fetch` is looked up per call: openapi-fetch would otherwise keep the fetch that existed at import time.
+export const api = createClient<paths>({
+  baseUrl: globalThis.location?.origin ?? 'http://localhost',
+  fetch: (request: Request) => globalThis.fetch(request),
+});
+api.use(transport);
+
+/** Unwraps an openapi-fetch result: returns the data, or throws ApiError/NetworkError. */
+export async function unwrap<T>(call: Promise<{ data?: T; error?: unknown; response: Response }>): Promise<T> {
+  let result: { data?: T; error?: unknown; response: Response };
   try {
-    response = await fetch(`${API}${path}`, {
-      method,
-      headers,
-      credentials: 'same-origin',
-      cache: 'no-store',
-      signal,
-      body: options.body === undefined ? undefined : JSON.stringify(options.body),
-    });
+    result = await call;
   } catch (cause) {
     throw new NetworkError(cause);
   }
-
+  const { data, error, response } = result;
   if (!response.ok) {
     const retryHeader = response.headers.get('Retry-After');
     const retryAfter = retryHeader && /^\d+$/.test(retryHeader) ? Number(retryHeader) : null;
-    const { code, detail } = await readError(response);
+    const { code, detail } = readError(error);
     throw new ApiError(response.status, code, detail, retryAfter);
   }
-  return (await response.json()) as T;
+  return data as T;
 }
 
-async function readError(response: Response): Promise<{ code: string; detail: string }> {
-  try {
-    const body = (await response.json()) as { error?: unknown; detail?: unknown };
-    return {
-      code: typeof body.error === 'string' ? body.error : 'http_error',
-      detail: typeof body.detail === 'string' ? body.detail : '',
-    };
-  } catch {
-    return { code: 'http_error', detail: '' };
-  }
+/** Maps the {error, detail} body (ErrorOut) to its code and detail; anything else is the generic code. */
+function readError(error: unknown): { code: string; detail: string } {
+  const body = (error ?? {}) as { error?: unknown; detail?: unknown };
+  return {
+    code: typeof body.error === 'string' ? body.error : 'http_error',
+    detail: typeof body.detail === 'string' ? body.detail : '',
+  };
 }
 
-// ---- response shapes (mirrors management.py / web_app.py; only the fields the GUI reads)
+// ---- aliases derived from the generated contract (no handwritten DTOs)
 
-export type SessionState = { authenticated: boolean; csrf_token: string };
-export type SetupState = { required: boolean };
-export type CsrfResponse = { csrf_token: string };
-
-export type UnitSummary = { state: string; sub?: string; restarts?: number };
-
-export type StatusResponse = {
-  version: string;
-  controller: { running: boolean; unit: UnitSummary };
-  runtime: { live: boolean; unit: UnitSummary };
-  web: { unit: UnitSummary };
-  drain: { requested: boolean };
-  pending: { config: boolean | 'unknown'; roles: boolean | 'unknown' };
-  apply: { record: unknown; unit: UnitSummary };
-  projects: Record<string, string>;
-};
-
-export type ProjectSummary = { name: string; repo: string | null; enabled: boolean; state: string };
-export type ProjectsResponse = { projects: ProjectSummary[] };
-
-export type EngramResponse = {
-  state: string;
-  cause?: string | null;
-  problems: string[];
-  notes: string[];
-  next_step?: string | null;
-  evidence: string;
-  phase?: string | null;
-};
-
-export type RuntimeResponse = { version: string; live: boolean };
+export type Schemas = components['schemas'];
+export type SessionState = Schemas['SessionOut'];
+export type SetupState = Schemas['SetupStatusOut'];
+export type CsrfResponse = Schemas['CsrfOut'];
+export type StatusResponse = Schemas['StatusOut'];
+export type ProjectSummary = Schemas['ProjectOut'];
+export type ProjectsResponse = Schemas['ProjectsOut'];
+export type EngramResponse = Schemas['EngramOut'];
+export type RuntimeResponse = Schemas['RuntimeOut'];
+export type ErrorResponse = Schemas['ErrorOut'];

@@ -354,6 +354,35 @@ def _app_routes(install_root: Path):
     return [tuple(item) for item in json.loads(proc.stdout)]
 
 
+OPENAPI_COMMITTED = ROOT / 'web' / 'openapi.json'
+
+
+class OpenApiContractTests(unittest.TestCase):
+    """The committed web/openapi.json is the frontend's contract: it must equal a fresh export (drift), be
+    deterministic, and carry no temp path or secret. The export needs the venv (FastAPI) and fails without it."""
+
+    def test_committed_schema_matches_a_fresh_export_and_leaks_nothing(self):
+        venv_python = mgmt.python_of(mgmt.web_venv_dir(ROOT))
+        self.assertTrue(venv_python.is_file(), f'web venv missing; run: python3 {ROOT / "management.py"} web-env install')
+        scratch = Path(tempfile.mkdtemp(prefix='ac-openapi-test-'))
+        self.addCleanup(shutil.rmtree, scratch, True)
+        runs = []
+        for name in ('first.json', 'second.json'):
+            out = scratch / name
+            proc = subprocess.run([str(venv_python), str(ROOT / 'web_app.py'), '--export-openapi', str(out)],
+                                  capture_output=True, text=True, timeout=120, check=False, cwd=str(ROOT))
+            self.assertEqual(proc.returncode, 0, proc.stderr[-600:])
+            runs.append(out.read_text(encoding='utf-8'))
+        self.assertEqual(runs[0], runs[1], 'the export must be deterministic')
+        self.assertEqual(runs[0], OPENAPI_COMMITTED.read_text(encoding='utf-8'),
+                         'web/openapi.json is stale: run `mise run api` and commit the result')
+        document = json.loads(runs[0])
+        self.assertEqual(document['openapi'].split('.')[0], '3')
+        self.assertIn('/api/v1/status', document['paths'])
+        for forbidden in (str(scratch), 'ac-openapi-', 'setup-token', 'fixture-secret', str(Path.home())):
+            self.assertNotIn(forbidden, runs[0], f'the schema must not contain {forbidden!r}')
+
+
 def _concrete(path: str) -> str:
     """Fill route parameters with safe sample values so the request reaches the auth check."""
     return path.replace('{name}', 'example-project').replace('{file_name}', 'cycle.log').replace('{role}', 'oracle')

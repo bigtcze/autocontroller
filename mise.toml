@@ -24,10 +24,14 @@ run = "ruff check"
 description = "Full offline regression suite in an isolated HOME with blocking shims"
 run = "bash scripts/offline-tests.sh"
 
+[tasks.api]
+description = "Export the management OpenAPI document (web/openapi.json) and regenerate web/src/api/schema.d.ts"
+run = ["python3 management.py web-env verify", "python3 scripts/export-openapi.py", "cd web && npm run api:generate"]
+
 [tasks.web]
-description = "Web GUI: npm ci (lockfile), TypeScript check, Vitest, production build (dev/CI only)"
+description = "Web GUI: npm ci (lockfile), API type drift check, TypeScript check, Vitest, production build (dev/CI only)"
 dir = "web"
-run = ["npm ci --no-audit --no-fund", "npm run typecheck", "npm test", "npm run build"]
+run = ["npm ci --no-audit --no-fund", "npm run api:check", "npm run typecheck", "npm test", "npm run build"]
 
 [tasks.ci]
 description = "Everything the required PR check runs"
