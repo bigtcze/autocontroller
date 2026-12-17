@@ -51,7 +51,11 @@ uses are generated from it into `web/src/api/schema.d.ts`. Both are generated fi
   transport in `OverviewPage`, and its payload is typed with the generated `StatusOut`.
 - Response models carry extra keys on purpose (`extra='allow'`): a field a model does not name is still returned.
   Open documents (diagnostics, the apply record, the recovery result, the settings `config`) are typed `dict[str, Any]`.
-  Pydantic body-validation failures (422) keep FastAPI's `{"detail": [...]}` shape and are not `ErrorOut`.
+  A body-validation failure (422) keeps FastAPI's `{"detail": [...]}` shape (`HTTPValidationError`). Body routes that
+  can also refuse with a management 422 (setup, password, settings PUT/PATCH, role PUT) declare 422 as `ErrorOut` or
+  `HTTPValidationError`; `GET settings` declares `ErrorOut`; the other routes keep FastAPI's `HTTPValidationError`.
+- Browser baseline: the client uses `AbortSignal.any` to merge the request timeout with the caller's signal. That needs
+  Chrome 116, Firefox 124 or Safari 17.4 or later. Older browsers are not supported by the web GUI.
 
 Node is pinned in `mise.toml` for this purpose only. The release output is static files in `web/dist`; Node and npm are
 never a runtime dependency of the controller or the web service. Fonts (Inter, JetBrains Mono, both SIL OFL 1.1) are

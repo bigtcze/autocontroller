@@ -477,6 +477,21 @@ class SlicePlusWebTests(WebTestBase):
         status, _, raw = server.request('GET', '/api/v1/status', headers=headers)
         self.assertEqual(status, 200, raw)
 
+    def test_corrupt_on_disk_values_read_as_unknown_not_as_a_server_error(self):
+        """A health phase and a VERSION tag of the wrong type are unreadable values: 200 with unknown/null, never 500."""
+        root, server = self.fixture_install()
+        headers, _ = self.admin(root, server)
+        memory = root / 'state' / 'memory'
+        memory.mkdir(mode=0o700, parents=True)
+        (memory / 'health.json').write_text('{"schema": 1, "phase": 7}', encoding='utf-8')
+        (root / 'VERSION').write_text('{"tag": 3}', encoding='utf-8')
+        status, _, raw = server.request('GET', '/api/v1/engram', headers=headers)
+        self.assertEqual(status, 200, raw)
+        self.assertIsNone(json.loads(raw)['phase'])
+        status, _, raw = server.request('GET', '/api/v1/status', headers=headers)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(json.loads(raw)['version'], 'unknown')
+
     def test_web_restart_leaves_a_fake_controller_and_its_checkpoint_untouched(self):
         root, server = self.fixture_install()
         headers, _ = self.admin(root, server)

@@ -1012,13 +1012,13 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorOut"];
                 };
             };
-            /** @description Validation Error */
+            /** @description Body validation (`HTTPValidationError`) or `invalid_settings` / `invalid_request`. */
             422: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["ErrorOut"] | components["schemas"]["HTTPValidationError"];
                 };
             };
             /** @description `rate_limited`: too many failed attempts; see the Retry-After header. */
@@ -1452,13 +1452,13 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorOut"];
                 };
             };
-            /** @description `invalid_settings` or `invalid_request`. */
+            /** @description Body validation (`HTTPValidationError`) or `invalid_settings` / `invalid_request`. */
             422: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ErrorOut"];
+                    "application/json": components["schemas"]["ErrorOut"] | components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -1693,13 +1693,13 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorOut"];
                 };
             };
-            /** @description `invalid_settings` or `invalid_request`. */
+            /** @description Body validation (`HTTPValidationError`) or `invalid_settings` / `invalid_request`. */
             422: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ErrorOut"];
+                    "application/json": components["schemas"]["ErrorOut"] | components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -1762,13 +1762,13 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorOut"];
                 };
             };
-            /** @description `invalid_settings` or `invalid_request`. */
+            /** @description Body validation (`HTTPValidationError`) or `invalid_settings` / `invalid_request`. */
             422: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ErrorOut"];
+                    "application/json": components["schemas"]["ErrorOut"] | components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -1833,13 +1833,13 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorOut"];
                 };
             };
-            /** @description `invalid_settings` or `invalid_request`. */
+            /** @description Body validation (`HTTPValidationError`) or `invalid_settings` / `invalid_request`. */
             422: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ErrorOut"];
+                    "application/json": components["schemas"]["ErrorOut"] | components["schemas"]["HTTPValidationError"];
                 };
             };
             /** @description `rate_limited`: too many failed attempts; see the Retry-After header. */

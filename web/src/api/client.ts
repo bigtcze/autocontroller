@@ -109,4 +109,3 @@ export type ProjectSummary = Schemas['ProjectOut'];
 export type ProjectsResponse = Schemas['ProjectsOut'];
 export type EngramResponse = Schemas['EngramOut'];
 export type RuntimeResponse = Schemas['RuntimeOut'];
-export type ErrorResponse = Schemas['ErrorOut'];

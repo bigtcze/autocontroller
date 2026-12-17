@@ -1132,11 +1132,19 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ErrorOut"
+                    },
+                    {
+                      "$ref": "#/components/schemas/HTTPValidationError"
+                    }
+                  ],
+                  "title": "Response 422 Password Api V1 Password Post"
                 }
               }
             },
-            "description": "Validation Error"
+            "description": "Body validation (`HTTPValidationError`) or `invalid_settings` / `invalid_request`."
           },
           "429": {
             "content": {
@@ -1723,11 +1731,19 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ErrorOut"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ErrorOut"
+                    },
+                    {
+                      "$ref": "#/components/schemas/HTTPValidationError"
+                    }
+                  ],
+                  "title": "Response 422 Role Put Api V1 Roles  Role  Put"
                 }
               }
             },
-            "description": "`invalid_settings` or `invalid_request`."
+            "description": "Body validation (`HTTPValidationError`) or `invalid_settings` / `invalid_request`."
           }
         },
         "summary": "Role Put"
@@ -1903,11 +1919,19 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ErrorOut"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ErrorOut"
+                    },
+                    {
+                      "$ref": "#/components/schemas/HTTPValidationError"
+                    }
+                  ],
+                  "title": "Response 422 Settings Patch Api V1 Settings Patch"
                 }
               }
             },
-            "description": "`invalid_settings` or `invalid_request`."
+            "description": "Body validation (`HTTPValidationError`) or `invalid_settings` / `invalid_request`."
           }
         },
         "summary": "Settings Patch"
@@ -1979,11 +2003,19 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ErrorOut"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ErrorOut"
+                    },
+                    {
+                      "$ref": "#/components/schemas/HTTPValidationError"
+                    }
+                  ],
+                  "title": "Response 422 Settings Put Api V1 Settings Put"
                 }
               }
             },
-            "description": "`invalid_settings` or `invalid_request`."
+            "description": "Body validation (`HTTPValidationError`) or `invalid_settings` / `invalid_request`."
           }
         },
         "summary": "Settings Put"
@@ -2053,11 +2085,19 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ErrorOut"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ErrorOut"
+                    },
+                    {
+                      "$ref": "#/components/schemas/HTTPValidationError"
+                    }
+                  ],
+                  "title": "Response 422 Setup Api V1 Setup Post"
                 }
               }
             },
-            "description": "`invalid_settings` or `invalid_request`."
+            "description": "Body validation (`HTTPValidationError`) or `invalid_settings` / `invalid_request`."
           },
           "429": {
             "content": {
