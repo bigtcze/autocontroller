@@ -1786,7 +1786,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorOut"];
                 };
             };
-            /** @description `refused` (still referenced), `conflict` (config changed) or `busy`. */
+            /** @description `refused` (still referenced), `credentials_would_move` (a stored credential would be sent elsewhere: confirm with keep_credentials), `conflict` (config changed) or `busy`. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -1971,7 +1971,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorOut"];
                 };
             };
-            /** @description `refused` (still referenced), `conflict` (config changed) or `busy`. */
+            /** @description `refused` (still referenced), `credentials_would_move` (a stored credential would be sent elsewhere: confirm with keep_credentials), `conflict` (config changed) or `busy`. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -2056,7 +2056,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorOut"];
                 };
             };
-            /** @description `refused` (still referenced), `conflict` (config changed) or `busy`. */
+            /** @description `refused` (still referenced), `credentials_would_move` (a stored credential would be sent elsewhere: confirm with keep_credentials), `conflict` (config changed) or `busy`. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -2142,7 +2142,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorOut"];
                 };
             };
-            /** @description `refused` (still referenced), `conflict` (config changed) or `busy`. */
+            /** @description `refused` (still referenced), `credentials_would_move` (a stored credential would be sent elsewhere: confirm with keep_credentials), `conflict` (config changed) or `busy`. */
             409: {
                 headers: {
                     [name: string]: unknown;

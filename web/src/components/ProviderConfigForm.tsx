@@ -124,8 +124,8 @@ export function CustomProviderForm({ providerId, existing, csrfToken, onCreated 
         }
       },
       onError: (failure) => {
-        // A 409 refused whose detail is about stored credentials is offered as an explicit confirmation, nothing more.
-        if (failure instanceof ApiError && failure.status === 409 && failure.code === 'refused' && !keepCredentials) {
+        // Only the credential-routing refusal is offered as an explicit confirmation; any other 409 is a plain error.
+        if (failure instanceof ApiError && failure.status === 409 && failure.code === 'credentials_would_move' && !keepCredentials) {
           setError(failure.detail);
           setNeedsKeepCredentials(true);
           // The typed key was already cleared and is not resent on confirm; record only that it was dropped.

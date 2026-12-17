@@ -73,8 +73,11 @@ static `color-scheme.js` file). `style-src 'self' 'unsafe-inline'` is the one re
 
 ### AI Providers page
 
-The page lists the providers the pinned runtime reports (`GET /api/v1/providers`). Connected providers come first; a
-search box and a "Connected only" filter narrow the list. A runtime that is down or still loading shows a retryable
+The page lists the providers the pinned runtime reports (`GET /api/v1/providers`). Connected providers come first, then
+those that need a sign-in again, then configured ones; a search box and a "Connected only" filter narrow the list. A
+provider is shown as connected only when it has a usable connection: a connection the runtime reports as `needs_auth`
+shows "Needs sign-in" with the runtime's message and a hint to sign in again with a method below (an http or https link
+from the runtime is offered; any other link is not rendered). A runtime that is down or still loading shows a retryable
 error, not an empty list.
 
 - **Connect with an API key.** The key is sent once to the runtime's credential store and the field is cleared on every
@@ -97,8 +100,10 @@ error, not an empty list.
   are entered by hand. When the runtime reports that it did not reload, the page says the change takes effect on restart
   or reload. After a new provider is saved, the page selects it, so a further save edits it rather than creating another.
 - **Known providers** accept only an endpoint override. A change that would send stored credentials to another endpoint
-  is refused until you confirm it explicitly. The confirmation resends without the typed key, and the page says the key
-  was not stored so it can be entered again.
+  is refused with `credentials_would_move` (409) until you confirm it explicitly. Only that code offers the
+  confirmation; any other refusal (for example `refused`, still referenced by a role) is shown as an error with no
+  confirmation. The confirmation resends without the typed key, and the page says the key was not stored so it can be
+  entered again.
 - **Advanced JSON** (under "Advanced JSON") edits the provider configuration directly. Stored secrets are hidden and
   kept on save. A save that conflicts with a newer configuration (409) reloads the document from the runtime and asks
   you to review it and save again; your unsaved text is replaced by the current one.
@@ -265,7 +270,9 @@ Environment connections are read-only here.
 - **Custom providers.** `PUT providers/{id}` saves an `openai` or `anthropic` compatible provider (base URL, optional
   model ids) into the managed `opencode.json`, then asks the running runtime to reload it. A known provider accepts only
   an endpoint override (`base_url`). Removing a provider or model id is refused while a role or the default model still
-  uses it (409 `refused`).
+  uses it (409 `refused`). Changing a stored credential's endpoint or protocol, or clearing a known provider's endpoint
+  override while it holds one, is refused with 409 `credentials_would_move`: the only refusal the page can confirm with
+  `keep_credentials`.
 - **Model discovery.** `POST providers/{id}/models/discover` lists `<base_url>/models` for an `openai` provider. It never
   sends a chat request, and it refuses redirects so the key is never sent to another host. The key is the bound
   runtime credential when there is one; otherwise it is the `settings.apiKey` in the managed config, which is stored
@@ -290,7 +297,9 @@ Environment connections are read-only here.
   endpoint refuses, with its message in `detail`. That `detail` is the runtime's own message, passed through as is. A runtime that is still loading its catalog answers 503 for a moment.
 
 Errors use `{"error": <code>, "detail": <text>}`. Common codes: `busy` (409, a lock is held), `conflict` (409,
-revision changed), `json_required` (415), `bad_origin` (403), `runtime_unavailable` (503). The full list per route is
+revision changed), `refused` (409, a role or the default model still uses the provider), `credentials_would_move` (409,
+a stored credential would be sent elsewhere; confirm with `keep_credentials`), `json_required` (415), `bad_origin` (403),
+`runtime_unavailable` (503). The full list per route is
 in `web/openapi.json` (the `responses` of each operation); see "API contract and generated types" above.
 
 ## Recovery

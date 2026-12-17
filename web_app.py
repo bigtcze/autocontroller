@@ -335,7 +335,9 @@ ERR_SETUP = {403: {**_E, 'description': '`invalid_setup_token`.'},
 ERR_LOGIN = {401: {**_E, 'description': '`invalid_credentials`.'}}
 ERR_PASSWORD = {403: {**_E, 'description': '`invalid_current_password`.'}}
 ERR_PROVIDER = {422: {**_E, 'description': '`provider_error`: the runtime or the endpoint refused; `detail` is its message.'}}
-ERR_PROVIDER_CONFLICT = {409: {**_E, 'description': '`refused` (still referenced), `conflict` (config changed) or `busy`.'}}
+ERR_PROVIDER_CONFLICT = {409: {**_E, 'description': '`refused` (still referenced), `credentials_would_move` (a stored credential '
+                                                       'would be sent elsewhere: confirm with keep_credentials), '
+                                                       '`conflict` (config changed) or `busy`.'}}
 
 
 def _error(status: int, code: str, detail: str = '', headers: dict | None = None) -> JSONResponse:
@@ -554,6 +556,8 @@ def create_app(install_root: Path, web: dict) -> FastAPI:
             raise _HttpError(503, 'runtime_unavailable', str(exc)) from exc
         except mgmt.ProviderError as exc:
             raise _HttpError(422, 'provider_error', str(exc)) from exc
+        except mgmt.CredentialsWouldMove as exc:
+            raise _HttpError(409, 'credentials_would_move', str(exc)) from exc
         except mgmt.ProviderRefusal as exc:
             raise _HttpError(409, 'refused', str(exc)) from exc
         except mgmt.SettingsError as exc:

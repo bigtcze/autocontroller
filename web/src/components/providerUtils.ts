@@ -1,16 +1,64 @@
-import type { Provider, ProviderMethod } from '../api/client';
+import type { Provider, ProviderConnection, ProviderMethod } from '../api/client';
 
 /** Methods the GUI can act on. Command methods never reach the client (the server omits them); unknown types are ignored. */
 export const SUPPORTED_METHOD_TYPES = ['key', 'env', 'oauth', 'external'] as const;
 
-/** A provider is connected when it has at least one connection; configured means its config entry exists. */
-export function isConnected(provider: Provider): boolean {
-  return provider.connections.length > 0;
+/**
+ * A connection's status is typed `unknown` in the generated schema. The runtime sends `{status, message?, url?}`; only a
+ * string `status` is trusted, and a `message` or `url` is kept only when it is text.
+ */
+export type ConnectionStatus = { status: string; message?: string; url?: string };
+
+export function readConnectionStatus(value: unknown): ConnectionStatus | null {
+  if (!isRecord(value) || typeof value.status !== 'string') {
+    return null;
+  }
+  return {
+    status: value.status,
+    message: typeof value.message === 'string' ? value.message : undefined,
+    url: typeof value.url === 'string' ? value.url : undefined,
+  };
 }
 
-/** Connected first, then configured, then the rest; each group sorted by name. */
+/** A connection the runtime reports as needing a sign-in again. A connection with no readable status is usable. */
+export function connectionNeedsAuth(connection: ProviderConnection): boolean {
+  return readConnectionStatus(connection.status)?.status === 'needs_auth';
+}
+
+/** A provider is connected when at least one of its connections is usable. */
+export function isConnected(provider: Provider): boolean {
+  return provider.connections.some((connection) => !connectionNeedsAuth(connection));
+}
+
+/** Has connections, but every one of them needs a sign-in again. Such a provider is never shown as connected. */
+export function needsSignIn(provider: Provider): boolean {
+  return provider.connections.length > 0 && !isConnected(provider);
+}
+
+/** Only http and https links are rendered; anything else (javascript:, data:, relative) is not a link. */
+export function safeHttpUrl(value: string | undefined): string | null {
+  if (!value) {
+    return null;
+  }
+  try {
+    const url = new URL(value);
+    return url.protocol === 'http:' || url.protocol === 'https:' ? url.href : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Connected first, then needs sign-in, then configured, then the rest; each group sorted by name. */
 export function sortProviders(providers: Provider[]): Provider[] {
-  const rank = (provider: Provider) => (isConnected(provider) ? 0 : provider.configured ? 1 : 2);
+  const rank = (provider: Provider) => {
+    if (isConnected(provider)) {
+      return 0;
+    }
+    if (needsSignIn(provider)) {
+      return 1;
+    }
+    return provider.configured ? 2 : 3;
+  };
   return [...providers].sort((a, b) => rank(a) - rank(b) || (a.name ?? a.id).localeCompare(b.name ?? b.id));
 }
 

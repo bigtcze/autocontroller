@@ -1,4 +1,4 @@
-import { Alert, Group, Stack, Text, Title } from '@mantine/core';
+import { Alert, Anchor, Group, Stack, Text, Title } from '@mantine/core';
 import { Notice } from './Notice';
 import { useTranslation } from 'react-i18next';
 import type { Provider, ProviderConnection } from '../api/client';
@@ -7,7 +7,7 @@ import { errorText } from '../api/errors';
 import { ConfirmButton } from './ConfirmButton';
 import { ConnectOauthPanel } from './ConnectOauthPanel';
 import { ProviderMethodForm } from './ProviderMethodForm';
-import { envNames, isSupportedMethod } from './providerUtils';
+import { connectionNeedsAuth, envNames, isSupportedMethod, readConnectionStatus, safeHttpUrl } from './providerUtils';
 
 /**
  * Connection state and connect actions for one provider. Credentials are never shown: a connection shows its label
@@ -63,13 +63,26 @@ function ConnectionRow({ connection, onDisconnect, disconnecting }: {
 }) {
   const { t } = useTranslation();
   const isEnv = connection.type === 'env';
+  const status = readConnectionStatus(connection.status);
+  const needsAuth = connectionNeedsAuth(connection);
+  const link = safeHttpUrl(status?.url);
   return (
-    <Group justify="space-between" wrap="nowrap" gap="sm">
+    <Group justify="space-between" wrap="nowrap" gap="sm" align="flex-start">
       <Stack gap={2}>
         <Text size="sm" fw={500}>
           {isEnv ? t('providers.envConnection') : (connection.label ?? t('providers.credentialConnection'))}
         </Text>
         {!isEnv && connection.method ? <Text size="xs" c="dimmed">{connection.method}</Text> : null}
+        {needsAuth ? (
+          <Stack gap={2}>
+            <Text size="xs" c="yellow.9" fw={500}>{t('providers.needsSignIn')}</Text>
+            {status?.message ? <Text size="xs">{status.message}</Text> : null}
+            <Text size="xs" c="dimmed">{t('providers.needsSignInHint')}</Text>
+            {link ? (
+              <Anchor href={link} target="_blank" rel="noopener noreferrer" size="xs">{t('providers.needsSignInLink')}</Anchor>
+            ) : null}
+          </Stack>
+        ) : null}
       </Stack>
       {onDisconnect ? (
         <ConfirmButton

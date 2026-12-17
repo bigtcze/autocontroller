@@ -38,6 +38,7 @@ export function errorText(error: unknown, t: TFunction): string {
       // The backend's detail is actionable runtime or policy text (it never contains a secret), so it is shown as is.
       case 'provider_error':
       case 'refused':
+      case 'credentials_would_move':
         return error.detail || t('error.requestInvalid');
     }
     if (error.status >= 500) {

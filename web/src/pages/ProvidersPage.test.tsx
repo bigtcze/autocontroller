@@ -211,14 +211,14 @@ describe('custom provider', () => {
     expect(keyAt).toBeGreaterThan(putAt);
   });
 
-  it('confirms a 409 refused change and resends with keep_credentials only after confirmation', async () => {
+  it('confirms a 409 credentials_would_move change and resends with keep_credentials only after confirmation', async () => {
     const refused = 'changing the endpoint of my-local would send its stored credentials elsewhere';
     let puts = 0;
     const { calls } = renderProviders({
       'GET /api/v1/providers': () => json({ providers: [MY_LOCAL] }),
       'PUT /api/v1/providers/my-local': () => {
         puts += 1;
-        return puts === 1 ? json({ error: 'refused', detail: refused }, 409) : json({ configured: true, reloaded: true });
+        return puts === 1 ? json({ error: 'credentials_would_move', detail: refused }, 409) : json({ configured: true, reloaded: true });
       },
     });
     await userEvent.click(await screen.findByRole('button', { name: /My Local/ }));
@@ -237,6 +237,73 @@ describe('custom provider', () => {
     expect(calls.some((c) => c.key === 'POST /api/v1/providers/my-local/key')).toBe(false);
     expect(calls.map((c) => c.body).join('\n')).not.toContain(typedKey);
     expect(document.body.innerHTML).not.toContain(typedKey);
+  });
+});
+
+describe('409 refusals that are not credential routing', () => {
+  it('shows a plain refused (still referenced) as an error with no keep-credentials confirmation', async () => {
+    const refused = 'my-local is still used by the default model; change those first';
+    const { calls } = renderProviders({
+      'GET /api/v1/providers': () => json({ providers: [MY_LOCAL] }),
+      'PUT /api/v1/providers/my-local': () => json({ error: 'refused', detail: refused }, 409),
+    });
+    await userEvent.click(await screen.findByRole('button', { name: /My Local/ }));
+    await userEvent.click(await screen.findByRole('button', { name: 'Save provider' }));
+    expect(await screen.findByText(refused)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Change anyway, keep credentials' })).toBeNull();
+    expect(screen.queryByText('Change the endpoint anyway?')).toBeNull();
+    // Only the one save was sent: no automatic retry with keep_credentials.
+    const puts = calls.filter((c) => c.key === 'PUT /api/v1/providers/my-local');
+    expect(puts).toHaveLength(1);
+    expect(puts[0]!.body).not.toMatch(/keep_credentials/);
+  });
+});
+
+describe('needs sign-in', () => {
+  const staleConnection = (status: Record<string, unknown>) => ({
+    type: 'credential',
+    id: 'cred-2',
+    label: 'Old key',
+    method: 'key',
+    status,
+  });
+  const NEEDS_AUTH = provider({
+    id: 'openai',
+    name: 'OpenAI',
+    configured: true,
+    methods: [{ type: 'key', label: 'API key' }],
+    connections: [staleConnection({ status: 'needs_auth', message: 'The stored sign-in expired.', url: 'javascript:alert(1)' })],
+  });
+
+  it('is never shown as Connected: it shows Needs sign-in and its message, and no unsafe link', async () => {
+    renderProviders({
+      'GET /api/v1/providers': () => json({ providers: [NEEDS_AUTH] }),
+    });
+    const row = await screen.findByRole('button', { name: /OpenAI/ });
+    expect(within(row).queryByText('Connected')).toBeNull();
+    expect(within(row).getByText('Needs sign-in')).toBeTruthy();
+    await userEvent.click(row);
+    expect(await screen.findByText('The stored sign-in expired.')).toBeTruthy();
+    // A javascript: url is never rendered as a link.
+    expect(document.querySelector('a[href^="javascript:"]')).toBeNull();
+  });
+
+  it('renders an http(s) status url as a safe external link', async () => {
+    const withLink = provider({
+      id: 'openai',
+      name: 'OpenAI',
+      configured: true,
+      methods: [{ type: 'key', label: 'API key' }],
+      connections: [staleConnection({ status: 'needs_auth', url: 'https://auth.example/login' })],
+    });
+    renderProviders({
+      'GET /api/v1/providers': () => json({ providers: [withLink] }),
+    });
+    await userEvent.click(await screen.findByRole('button', { name: /OpenAI/ }));
+    const link = await screen.findByRole('link', { name: 'Open the sign-in link' });
+    expect(link.getAttribute('href')).toBe('https://auth.example/login');
+    expect(link.getAttribute('target')).toBe('_blank');
+    expect(link.getAttribute('rel')).toBe('noopener noreferrer');
   });
 });
 

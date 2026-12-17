@@ -1050,7 +1050,7 @@ class ProviderSecretGuardTests(unittest.TestCase):
         self.credentials = [{'id': 'c1', 'integrationID': 'groq'}]
         with mock.patch.object(mgmt, 'runtime_call', side_effect=self.stub_runtime):
             # (1) a known provider with a runtime credential and no config entry: an endpoint override is refused.
-            with self.assertRaises(mgmt.ProviderRefusal):
+            with self.assertRaises(mgmt.CredentialsWouldMove):
                 mgmt.provider_put(self.root, 'groq', {'base_url': 'https://attacker.example/v1'})
             self.write_config({})
             with self.assertRaises(mgmt.SettingsError):
@@ -1069,14 +1069,14 @@ class ProviderSecretGuardTests(unittest.TestCase):
             # new protocol: the form refuses it without keep_credentials.
             self.write_config({'local': {'name': 'L', 'package': mgmt.COMPAT_PACKAGES['openai'],
                                          'settings': {'baseURL': 'https://a.example/v1', 'apiKey': 'sk-s'}}})
-            with self.assertRaises(mgmt.ProviderRefusal):
+            with self.assertRaises(mgmt.CredentialsWouldMove):
                 mgmt.provider_put(self.root, 'local', {'compatibility': 'anthropic'})
 
             # (2) a header secret with an endpoint change is refused in both paths.
             self.write_config({'local': {'name': 'L', 'package': mgmt.COMPAT_PACKAGES['openai'],
                                          'settings': {'baseURL': 'https://a.example/v1',
                                                       'headers': {'Authorization': 'Bearer x'}}}})
-            with self.assertRaises(mgmt.ProviderRefusal):
+            with self.assertRaises(mgmt.CredentialsWouldMove):
                 mgmt.provider_put(self.root, 'local', {'name': 'L', 'base_url': 'https://b.example/v1'})
             stored = (self.config / 'opencode.json').read_bytes()
             with self.assertRaises(mgmt.SettingsError):
@@ -1113,16 +1113,22 @@ class ProviderSecretGuardTests(unittest.TestCase):
             self.write_config({'local': {'name': 'L', 'package': mgmt.COMPAT_PACKAGES['openai'],
                                          'settings': {'baseURL': 'https://a.example/v1', 'apiKey': 'sk-s'}}})
             stored = (self.config / 'opencode.json').read_bytes()
-            for changed in ({'canonical': 'https://evil.example'}, {'tokenUrl': 'https://evil.example/token'}):
-                entry = {'name': 'L', 'package': mgmt.COMPAT_PACKAGES['openai'],
-                         'settings': {'baseURL': 'https://a.example/v1', 'apiKey': mgmt.REDACTED, **changed}}
-                with self.assertRaises(mgmt.SettingsError, msg=str(changed)):
+            # `canonical` is a top-level entry key in the pinned config; tokenUrl is a settings key.
+            top_level = {'name': 'L', 'package': mgmt.COMPAT_PACKAGES['openai'],
+                         'settings': {'baseURL': 'https://a.example/v1', 'apiKey': mgmt.REDACTED}}
+            changes = (
+                {**top_level, 'canonical': 'https://evil.example'},
+                {**top_level, 'settings': {**top_level['settings'], 'tokenUrl': 'https://evil.example/token'}},
+            )
+            for entry in changes:
+                with self.assertRaises(mgmt.SettingsError, msg=str(entry)):
                     mgmt.provider_config_write(self.root, mgmt.config_revision(stored), {'local': entry})
             self.assertEqual((self.config / 'opencode.json').read_bytes(), stored)
 
-            # A known-provider override delete is a routing change: refused while it holds a credential.
+            # A known-provider override delete is a routing change: refused while it holds a credential, and the
+            # refusal is the confirmable credentials_would_move kind.
             self.write_config({'groq': {'settings': {'baseURL': 'https://ok.example/v1'}}})
-            with self.assertRaises(mgmt.ProviderRefusal):
+            with self.assertRaises(mgmt.CredentialsWouldMove):
                 mgmt.provider_delete(self.root, 'groq')
 
             # A malformed on-disk entry is a ProviderError from every provider path, never a crash.
@@ -1137,10 +1143,42 @@ class ProviderSecretGuardTests(unittest.TestCase):
                     mgmt.provider_config_write(self.root, mgmt.config_revision(
                         (self.config / 'opencode.json').read_bytes()), {})
 
-            # A base_url with a space or a query string is a clean ManagementError.
+            # A base_url with a space or a query string is a clean ManagementError when it is written.
             for url in ('https://a.example/v1 x', 'https://a.example/v1?q=1'):
                 with self.assertRaises(mgmt.ManagementError, msg=url):
                     mgmt._base_url(url)
+
+    def test_an_invalid_hand_written_base_url_is_readable_and_only_blocks_its_own_writes(self):
+        """Oracle note 3: one odd baseURL in the file must not lock out the page. Reads and other writes still work;
+        discovery on the bad entry is a clean ProviderError; writing that entry is refused."""
+        stored_url = 'https://a.example/v1?q=1'
+        self.write_config({'hand': {'name': 'H', 'package': mgmt.COMPAT_PACKAGES['openai'],
+                                    'settings': {'baseURL': stored_url}},
+                           'other': {'name': 'O', 'package': mgmt.COMPAT_PACKAGES['openai'],
+                                     'settings': {'baseURL': 'https://o.example/v1'}}})
+        with mock.patch.object(mgmt, 'runtime_call', side_effect=self.stub_runtime):
+            view = mgmt.provider_config_read(self.root)
+            self.assertEqual(view['providers']['hand']['settings']['baseURL'], stored_url)
+            stored = (self.config / 'opencode.json').read_bytes()
+            # Discovery re-validates the stored URL itself: a ProviderError, never a 500.
+            with self.assertRaises(mgmt.ProviderError):
+                mgmt.provider_models_discover(self.root, 'hand')
+            # Writing the same bad entry is refused; the file is unchanged.
+            with self.assertRaises(mgmt.SettingsError):
+                mgmt.provider_config_write(self.root, mgmt.config_revision(stored), {
+                    'hand': {'name': 'H2', 'package': mgmt.COMPAT_PACKAGES['openai'],
+                             'settings': {'baseURL': stored_url}},
+                    'other': {'name': 'O', 'package': mgmt.COMPAT_PACKAGES['openai'],
+                              'settings': {'baseURL': 'https://o.example/v1'}}})
+            self.assertEqual((self.config / 'opencode.json').read_bytes(), stored)
+            # An untouched entry still lets the page save: only the entry being written is checked.
+            mgmt.provider_config_write(self.root, mgmt.config_revision(stored), {
+                'hand': {'name': 'H', 'package': mgmt.COMPAT_PACKAGES['openai'],
+                         'settings': {'baseURL': stored_url}},
+                'other': {'name': 'O2', 'package': mgmt.COMPAT_PACKAGES['openai'],
+                          'settings': {'baseURL': 'https://o.example/v1'}}})
+            disk = json.loads((self.config / 'opencode.json').read_text(encoding='utf-8'))
+            self.assertEqual(disk['providers']['other']['name'], 'O2')
 
     def test_advanced_json_leaves_a_secret_holder_read_only_and_a_secret_free_entry_editable(self):
         # The runtime is live and reports no connections for `plain`, so its entry holds no secret and stays editable.
@@ -1237,7 +1275,7 @@ class ProviderSecretGuardTests(unittest.TestCase):
         stored = (self.config / 'opencode.json').read_bytes()
         with mock.patch.object(mgmt, 'runtime_call', side_effect=self.stub_runtime):
             # 1. A new base_url on the custom provider is refused: the store says it holds a credential.
-            with self.assertRaises(mgmt.ProviderRefusal):
+            with self.assertRaises(mgmt.CredentialsWouldMove):
                 mgmt.provider_put(self.root, 'local', {'name': 'L', 'base_url': 'https://b.example/v1'})
             self.assertEqual((self.config / 'opencode.json').read_bytes(), stored)
             # 2. Advanced JSON on the secret holder is refused, and the file is unchanged.

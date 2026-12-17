@@ -895,6 +895,8 @@ class WebRuntimeTests(unittest.TestCase):
         set_oracle('local-fixture/fixture')
         status, _, raw = server.request('DELETE', '/api/v1/providers/local-fixture', body={}, headers=write)
         self.assertEqual(status, 409, raw)
+        # A role reference is a plain refusal: there is nothing to confirm with keep_credentials.
+        self.assertEqual(json.loads(raw)['error'], 'refused')
         self.assertIn('oracle', json.loads(raw)['detail'])
 
         # Released, the removal succeeds (this custom provider has no credentials of its own).
@@ -958,7 +960,7 @@ class WebRuntimeTests(unittest.TestCase):
         moved = {'name': 'Local fixture renamed', 'base_url': moved_url, 'models': ['fixture', 'extra']}
         status, _, raw = server.request('PUT', '/api/v1/providers/local-fixture', moved, headers=write)
         self.assertEqual(status, 409, raw)
-        self.assertEqual(json.loads(raw)['error'], 'refused')
+        self.assertEqual(json.loads(raw)['error'], 'credentials_would_move')
         status, _, raw = server.request('PUT', '/api/v1/providers/local-fixture',
                                         {**moved, 'keep_credentials': True}, headers=write)
         self.assertEqual(status, 200, raw)

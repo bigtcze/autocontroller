@@ -1239,11 +1239,13 @@ def provider_put(install_root: Path, provider_id: str, body: dict) -> dict:
             entry = _override_entry(current, body)
         if (_routing(current) != _routing(entry) and not body.get('keep_credentials')
                 and _holds_secret(install_root, provider_id, current)):
-            raise ProviderRefusal(f'changing the endpoint or compatibility of {provider_id} would send its stored '
-                                  'credentials elsewhere; confirm with keep_credentials or disconnect first')
+            raise CredentialsWouldMove(f'changing the endpoint or compatibility of {provider_id} would send its stored '
+                                       'credentials elsewhere; confirm with keep_credentials or disconnect first')
         if entry is None:
             providers.pop(provider_id, None)
         else:
+            # The entry being written is the only one whose base URL is checked here; the rest of the file is untouched.
+            _check_base_urls(provider_id, entry, ManagementError)
             providers[provider_id] = entry
         _write_managed(install_root, {**doc, 'providers': providers}, expected_raw=raw)
         if custom:
@@ -1301,8 +1303,8 @@ def provider_delete(install_root: Path, provider_id: str) -> dict:
         entry = None if is_custom else _override_entry(current, {'clear_base_url': True})
         if not is_custom and _holds_secret(install_root, provider_id, current):
             # Clearing the endpoint is a routing change. DELETE has no body to confirm it; PUT with clear_base_url does.
-            raise ProviderRefusal(f'clearing the endpoint of {provider_id} would send its stored credentials elsewhere; '
-                                  'use PUT with clear_base_url and keep_credentials, or disconnect first')
+            raise CredentialsWouldMove(f'clearing the endpoint of {provider_id} would send its stored credentials elsewhere; '
+                                       'clear the endpoint in the provider form and confirm keeping credentials, or disconnect first')
         if entry is None:
             providers.pop(provider_id)
         else:
@@ -1372,7 +1374,11 @@ def provider_models_discover(install_root: Path, provider_id: str) -> dict:
     if not isinstance(entry, dict) or _compat_of(entry) != 'openai':
         raise ProviderError('model discovery works for openai-compatible custom providers; enter model ids manually')
     settings = entry.get('settings') if isinstance(entry.get('settings'), dict) else {}
-    base = _base_url(settings.get('baseURL'))
+    # The stored base URL may be hand-written and invalid: refuse it as a ProviderError, never a 500.
+    try:
+        base = _base_url(settings.get('baseURL'))
+    except ManagementError as exc:
+        raise ProviderError(f'the stored base URL cannot be used for model discovery: {exc}') from None
     key = (_active_key(install_root, provider_id) or settings.get('apiKey') or '')
     key = key.strip() if isinstance(key, str) else ''
     headers = {'Accept': 'application/json'}
@@ -1415,7 +1421,9 @@ def provider_config_read(install_root: Path) -> dict:
 
 
 def _entry_shape(pid: str, entry, error) -> None:
-    """The one shape rule for a provider entry, used on disk (ProviderError) and for advanced JSON (SettingsError)."""
+    """The structural shape of a provider entry, used on disk (ProviderError) and for advanced JSON (SettingsError).
+    It guards against 500s and never judges a stored value's contents: a hand-written baseURL is checked by _base_url
+    only when the entry is written (see _check_base_urls), so one odd value cannot lock out the whole page."""
     if not isinstance(entry, dict):
         raise error(f'{pid} must be an object')
     if 'name' in entry and not isinstance(entry['name'], str):
@@ -1425,9 +1433,14 @@ def _entry_shape(pid: str, entry, error) -> None:
     if 'models' in entry and not (isinstance(entry['models'], dict)
                                   and all(isinstance(m, dict) for m in entry['models'].values())):
         raise error(f'{pid} models must be an object of model objects')
-    if isinstance(entry.get('settings'), dict) and 'baseURL' in entry['settings']:
+
+
+def _check_base_urls(pid: str, entry, error) -> None:
+    """A base URL that is being written must be a valid endpoint (the same rule the form applies)."""
+    settings = entry.get('settings') if isinstance(entry, dict) else None
+    if isinstance(settings, dict) and 'baseURL' in settings:
         try:
-            _base_url(entry['settings']['baseURL'])
+            _base_url(settings['baseURL'])
         except ManagementError as exc:
             raise error(f'{pid} baseURL is invalid: {exc}') from None
 
@@ -1435,6 +1448,9 @@ def _entry_shape(pid: str, entry, error) -> None:
 def _validate_entry(install_root: Path, pid: str, entry, stored) -> None:
     """Advanced-JSON checks beyond the shape: package allow-list, and no custom package on a catalog id."""
     _entry_shape(pid, entry, SettingsError)
+    if entry != stored:
+        # Only an entry being written is checked against the base URL rule; untouched entries are left as they are.
+        _check_base_urls(pid, entry, SettingsError)
     package = entry.get('package')
     if package is not None:
         if not isinstance(package, str):
@@ -1497,6 +1513,11 @@ def provider_config_write(install_root: Path, revision: str, providers) -> dict:
 
 class ProviderRefusal(ManagementError):
     """A provider write would break a role or the default model that still uses it. The adapter answers 409 refused."""
+
+
+class CredentialsWouldMove(ProviderRefusal):
+    """A change would send a stored credential to another endpoint or protocol. The adapter answers 409
+    `credentials_would_move`, the only refusal the GUI can confirm with keep_credentials."""
 
 
 RUNTIME_MAX_BYTES = 2 * 1024 * 1024

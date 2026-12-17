@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react';
 import { Badge, Checkbox, Group, Stack, Text, TextInput, UnstyledButton } from '@mantine/core';
 import { useTranslation } from 'react-i18next';
 import type { Provider } from '../api/client';
-import { isConnected, matchesQuery, sortProviders } from './providerUtils';
+import { isConnected, matchesQuery, needsSignIn, sortProviders } from './providerUtils';
 import { EmptyState } from './StateViews';
 
 /**
@@ -39,7 +39,8 @@ export function ProviderList({ providers, selectedId, onSelect }: {
               <Text size="sm" fw={500} lineClamp={1}>{provider.name ?? provider.id}</Text>
               <Group gap={4} wrap="nowrap">
                 {isConnected(provider) ? <Badge color="green" variant="light" size="sm">{t('providers.connected')}</Badge> : null}
-                {!isConnected(provider) && provider.configured ? (
+                {needsSignIn(provider) ? <Badge color="yellow" variant="light" size="sm">{t('providers.needsSignIn')}</Badge> : null}
+                {!isConnected(provider) && !needsSignIn(provider) && provider.configured ? (
                   <Badge color="blue" variant="light" size="sm">{t('providers.configured')}</Badge>
                 ) : null}
                 {provider.custom ? <Badge color="gray" variant="light" size="sm">{t('providers.custom')}</Badge> : null}
