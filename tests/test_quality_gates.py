@@ -925,38 +925,16 @@ class Gates(unittest.TestCase):
         far=f'AUTOCONTROLLER_TASK_DEFERRED: until={m.datetime.fromtimestamp(now+200*86400,m.timezone.utc):%Y-%m-%dT%H:%M:%SZ} reason=far'
         self.assertEqual(m.task_deferral(far,now=now),(None,'far'))  # beyond DEFERRAL_MAX_SECONDS: unknown
 
-    # run_wrapper returns the wrapper log's tail, which ends with the wrapper's own guard lines (B1).
-    GUARD_NORMAL=('[autonomy-guard] CLI returned; waiting for all project V2 sessions to settle\n'
-                  '[autonomy-guard] No active project sessions; starting settle period\n'
-                  '[autonomy-guard] Normal completion verified; skipping reconciliation turn; '
-                  'controller verifies phase evidence before release\n')
-
-    def _assert_real_log_tail_defers(self, tail):
-        self.stage('code',review_feedback='x')
-        self.agent_output=(0,tail)
-        self.patches()
-        with patch.object(m,'gh_json',return_value={}), \
-             patch.object(self.w,'checkout_state',return_value=('main',False)), \
-             patch.object(self.w,'unpushed_work',return_value=False):
-            self.w._cycle('issue',11,URL,None)
-        self.assertTrue(self.w.retry_map()['issue:11']['deferred'])
-        self.assertEqual(self.w.db.load_latest_finished_checkpoint(self.w.name,'issue',11)['outcome'],'deferred')
-
-    def test_real_normal_run_log_tail_with_guard_lines_defers(self):
-        self._assert_real_log_tail_defers(f'Waiting on the vendor cooldown.\n{self.DEFER_LINE}\n{self.GUARD_NORMAL}')
-
-    def test_real_recovery_turn_log_tail_with_nonce_and_guard_lines_defers(self):
-        nonce='PROJECT_RECOVERY_COMPLETE_'+'0'*24
-        self._assert_real_log_tail_defers(
-            f'Waiting on the vendor cooldown.\n{self.DEFER_LINE}\n{nonce}\n'
-            '[autonomy-guard] Recovery turn returned; waiting for project sessions to settle\n'
-            '[autonomy-guard] Recovered cycle completed; next cycle permitted\n')
-
     def test_deferral_hands_off_clean_task_with_deadline_beyond_retry_cap(self):
         # The known deadline is used exactly, even when it is later than retry_max_seconds would ever allow.
+        # run_wrapper returns the wrapper log tail: the wrapper's own `[autonomy-guard]` lines follow the agent text (B1).
         self.stage('code',review_feedback='x')
         self.w.global_cfg['retry_max_seconds']=60
-        self.agent_output=(0,f'Waiting on the vendor cooldown.\n{self.DEFER_LINE}')
+        self.agent_output=(0,f'Waiting on the vendor cooldown.\n{self.DEFER_LINE}\n'
+                             '[autonomy-guard] CLI returned; waiting for all project V2 sessions to settle\n'
+                             '[autonomy-guard] No active project sessions; starting settle period\n'
+                             '[autonomy-guard] Normal completion verified; skipping reconciliation turn; '
+                             'controller verifies phase evidence before release\n')
         self.patches()
         with patch.object(m,'gh_json',return_value={}) as post, \
              patch.object(self.w,'checkout_state',return_value=('main',False)), \

@@ -333,8 +333,6 @@ TASK_DEFERRED = re.compile(r"^AUTOCONTROLLER_TASK_DEFERRED: until=(\S+) reason=(
 RECOVERY_NONCE = re.compile(r"PROJECT_RECOVERY_COMPLETE_[0-9a-f]{24}")
 # Every wrapper status line (opencode-project-safe.py log()) starts with this prefix.
 GUARD_LOG_PREFIX = "[autonomy-guard] "
-# Opening of the review_feedback a resumed deferred task starts with (new_task_checkpoint); _cycle keys on it.
-RESUMED_FROM_DEFERRAL = "This task was deferred for an external dependency and is eligible again."
 # A known deadline further away than this is treated as unknown (periodic backoff), never clamped.
 DEFERRAL_MAX_SECONDS = 90 * 86400
 CI_WAIT_KEYS = ("ci_wait_sha", "ci_wait_since", "ci_assess_after", "ci_assessing", "ci_wait_findings")
@@ -1849,9 +1847,7 @@ class ProjectWorker:
             if finish_outcome is not None and self.load_checkpoint():
                 tx.clear_recovery(self.name)
                 tx.finish_task(self.name,finish_outcome)
-        if deferred:
-            self.notice("retry:"+key,f"{key} is deferred for an external dependency ({reason[:120]})", warning=False)
-        else:
+        if not deferred:  # a deferral has its own notice in defer_task (which names the resume time)
             self.notice("retry:"+key,f"{key} is incomplete; will retry automatically with exponential backoff ({reason[:120]})")
 
     def clear_retry(self,key):
@@ -5170,8 +5166,8 @@ class ProjectWorker:
         if handed_off.get("outcome") == "deferred":
             # The dependency's deadline has passed (the retry was due). Resume the standard workflow on the same PR/branch.
             return {"kind": kind, "number": number, "url": url, "phase": "code", "started": time.time(),
-                    "review_feedback": RESUMED_FROM_DEFERRAL + (
-                        " Re-check that dependency, "
+                    "review_feedback": (
+                        "This task was deferred for an external dependency and is eligible again. Re-check that dependency, "
                         "then continue the standard workflow on the existing PR and branch. If the dependency is resolved and "
                         "the tree is unchanged, a NEW `oracle` review of the same tree is valid; no artificial code or PR "
                         "description change is needed. If it is still unresolved, defer again with the controller's contract line.")}
@@ -5247,7 +5243,7 @@ class ProjectWorker:
             with self.db.write() as tx:
                 tx.clear_recovery(self.name)
                 tx.save_checkpoint(self.name,checkpoint)
-                if resumed.get("deferred") and checkpoint.get("review_feedback","").startswith(RESUMED_FROM_DEFERRAL):
+                if resumed.get("deferred"):
                     tx.set_retry(self.name,kind,number,failures=int(resumed.get("failures",0)),
                                  until=float(resumed.get("until",0)),reason=str(resumed.get("reason",""))[:500],
                                  hold_settled=bool(resumed.get("hold_settled")),deferred=False)
