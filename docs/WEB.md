@@ -275,8 +275,8 @@ Environment connections are read-only here.
   an attempt only until it is terminal, its expiry passes (`time.expires` in epoch milliseconds; values below 1e12 are
   read as seconds; no expiry means 15 minutes from the start), or a poll fails.
 - **Custom providers.** `PUT providers/{id}` saves an `openai` or `anthropic` compatible provider (base URL, optional
-  model ids) into the managed `opencode.json`. While the controller is stopped it then asks the running runtime to
-  reload it. While the controller is running the save is only persisted: the response is `reloaded: false` with
+  model ids) into the managed `opencode.json`. While no controller process is running it then asks the running runtime to
+  reload it. While a controller process runs, including while it starts or stops, the save is only persisted: the response is `reloaded: false` with
   `pending_apply: true`, and the change takes effect at the next apply, which restarts the runtime. The page drops a
   typed API key on any pending save, for a new provider or an edit, and asks for it again after apply. A known provider
   accepts only an endpoint override (`base_url`). Removing a provider or model id is refused while a role, the default
@@ -353,9 +353,9 @@ launch with a fake `systemd-run` (argv, 409, 503). They do not run against syste
 
 `GET status` reports `pending.config`, `pending.roles` and `pending.providers`: `true` when the running controller or runtime
 was started with a different config, role set or managed `opencode.json`, `false` when they match, and `"unknown"` when
-the marker has no digest. A pending change means `apply` (or a restart) is needed. A provider save while the controller
-runs is pending until apply; a save while the controller is stopped reloads the live runtime at once, and a successful
-reload clears `pending.providers`.
+the marker has no digest. A pending change means `apply` (or a restart) is needed. A provider save while a controller
+process runs, including while it starts or stops, is pending until apply; a save while none runs reloads the live runtime
+at once, and a successful reload clears `pending.providers`.
 
 ## Limitations
 

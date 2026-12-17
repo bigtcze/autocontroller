@@ -869,15 +869,8 @@
             "title": "Credentials Removed"
           },
           "pending_apply": {
-            "anyOf": [
-              {
-                "type": "boolean"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Pending Apply"
+            "title": "Pending Apply",
+            "type": "boolean"
           },
           "reloaded": {
             "title": "Reloaded",
@@ -896,7 +889,8 @@
           }
         },
         "required": [
-          "reloaded"
+          "reloaded",
+          "pending_apply"
         ],
         "title": "ProviderWriteOut",
         "type": "object"

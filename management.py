@@ -1118,15 +1118,17 @@ def _providers_now(install_root: Path) -> str | None:
 def _apply_saved(install_root: Path, provider_id: str | None = None, present: bool = True) -> dict:
     """After a provider write: hot reload only when the controller is stopped; otherwise the change waits for apply.
 
-    The running controller drains and restarts the runtime on apply (onboarding._apply_under_lock), so a reload now
-    would change the runtime under a controller that is still working. pending_apply is true in that case, and
-    reloaded is false. A stopped controller with a live runtime is reloaded at once, and a successful reload records
-    the digest the runtime now serves in providers-loaded.json, bound to the server's pid and start ticks. That record
-    is the only evidence pending.providers uses after a reload: the server started earlier served the older file. A
-    record for a server that has since restarted is ignored, because that restart loaded the file through serve.
+    The controller process is running whenever it holds state/controller.lock, which covers startup before ready.json
+    exists and shutdown after it is removed. Any such process may still run sessions, so a reload now would change the
+    runtime under it. Those saves persist only: pending_apply is true and reloaded is false. Apply is the only path
+    that restarts the runtime. A controller that cannot be decided (see lifecycle.controller_lock_held) also defers.
+    A stopped controller with a live runtime is reloaded at once, and a successful reload records the digest the
+    runtime now serves in providers-loaded.json, bound to the server's pid and start ticks. That record is the only
+    evidence pending.providers uses after a reload: the server started earlier served the older file. A record for a
+    server that has since restarted is ignored, because that restart loaded the file through serve.
     """
     import lifecycle
-    if lifecycle.controller_running(install_root):
+    if lifecycle.controller_running(install_root) or lifecycle.controller_lock_held(install_root):
         return {'reloaded': False, 'pending_apply': True}
     # The digest is read before the reload, so an edit that lands during the reload is recorded as not loaded: the
     # result is a false "pending" (the safe direction), never a false clear.

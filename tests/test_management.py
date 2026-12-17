@@ -574,7 +574,7 @@ class ProjectLogTests(unittest.TestCase):
 
 
 class PendingChangesTests(unittest.TestCase):
-    """pending.config / pending.roles: true, false or 'unknown'; never guessed from missing evidence."""
+    """pending.config, pending.roles and pending.providers: true, false or 'unknown'; never guessed from missing evidence."""
 
     def pending(self, **kw):
         base = dict(current_config_sha256='c' * 64, roles_now='r' * 64, controller_marker=None, runtime_record=None,
@@ -1518,6 +1518,38 @@ class ProviderApplyDeferralTests(ProviderRuntimeFixture):
         self.assertIn('local', json.loads((self.config / 'opencode.json').read_text())['providers'],
                       'the change is still saved')
 
+    def test_a_controller_that_holds_its_lock_without_ready_json_still_defers(self):
+        # Startup before every worker is ready, and shutdown after ready.json is removed: no ready marker, but the
+        # controller still holds LOCK_EX on state/controller.lock and may run sessions. The real probe must defer.
+        import fcntl
+        self.write_config({})
+        lock = self.root / 'state' / 'controller.lock'
+        lock.touch()
+        holder = open(lock, 'a+')
+        self.addCleanup(holder.close)
+        fcntl.flock(holder.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.assertFalse((self.root / 'state' / 'ready.json').exists())
+        with mock.patch.object(mgmt, 'runtime_call', side_effect=self.stub_runtime) as calls, \
+                mock.patch('lifecycle.controller_running', return_value=False):
+            result = mgmt.provider_put(
+                self.root, 'local', {'name': 'L', 'compatibility': 'openai', 'base_url': 'https://a.example/v1'})
+        self.assertEqual(result, {'configured': True, 'reloaded': False, 'pending_apply': True})
+        reloads = [c for c in calls.call_args_list if c.args[2] == '/api/location/reload']
+        self.assertEqual(reloads, [], 'no hot reload while the controller process holds its lock')
+
+        # A lock path that is a symlink cannot be probed as a regular file, so the probe cannot decide: defer.
+        holder.close()
+        lock.unlink()
+        target = self.root / 'elsewhere.lock'
+        target.touch()
+        lock.symlink_to(target)
+        with mock.patch.object(mgmt, 'runtime_call', side_effect=self.stub_runtime) as calls, \
+                mock.patch('lifecycle.controller_running', return_value=False):
+            result = mgmt.provider_put(
+                self.root, 'local', {'name': 'L', 'compatibility': 'openai', 'base_url': 'https://a.example/v1'})
+        self.assertEqual(result['pending_apply'], True, 'an undecidable lock fails closed')
+        self.assertEqual([c for c in calls.call_args_list if c.args[2] == '/api/location/reload'], [])
+
     def test_a_removal_and_advanced_json_while_the_controller_runs_are_pending(self):
         self.write_config({'local': {'name': 'L', 'package': mgmt.COMPAT_PACKAGES['openai'],
                                      'settings': {'baseURL': 'https://a.example/v1'}}})
@@ -1553,8 +1585,7 @@ class ProviderApplyDeferralTests(ProviderRuntimeFixture):
                     mock.patch('lifecycle.controller_running', return_value=False):
                 result = mgmt.provider_put(
                     self.root, 'local', {'name': 'L', 'compatibility': 'openai', 'base_url': 'https://a.example/v1'})
-            reloads = reloaded
-        self.assertEqual(reloads, ['/api/location/reload'])
+        self.assertEqual(reloaded, ['/api/location/reload'])
         self.assertEqual(result, {'configured': True, 'reloaded': True, 'pending_apply': False})
         marker = json.loads((self.root / 'state' / mgmt.PROVIDERS_LOADED).read_text(encoding='utf-8'))
         self.assertEqual(marker, {'pid': 7, 'started': 99,

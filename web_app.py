@@ -304,8 +304,8 @@ class ProviderWriteOut(_Out):
     removed: bool | None = None
     credentials_removed: int | None = None
     reloaded: bool
-    # True when the controller is running: the change is saved and takes effect at the next apply (reloaded is false).
-    pending_apply: bool | None = None
+    # True while the controller process runs: the change is saved and takes effect at the next apply (reloaded is false).
+    pending_apply: bool
 
 
 class ProviderModelsOut(_Out):

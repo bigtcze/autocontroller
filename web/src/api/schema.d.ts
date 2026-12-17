@@ -841,7 +841,7 @@ export interface components {
             /** Credentials Removed */
             credentials_removed?: number | null;
             /** Pending Apply */
-            pending_apply?: boolean | null;
+            pending_apply: boolean;
             /** Reloaded */
             reloaded: boolean;
             /** Removed */

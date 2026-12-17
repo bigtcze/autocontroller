@@ -300,6 +300,8 @@ def install_program_files(source: Path, target: Path, program: dict | None = Non
 DRAIN_REQUEST = 'drain.request'
 DRAIN_READY = 'drain.ready'
 CONTROLLER_READY = 'ready.json'
+# The controller holds LOCK_EX on this file for its whole process life, from start to the end of shutdown.
+CONTROLLER_LOCK = 'controller.lock'
 DRAIN_POLL_SECONDS = 1.0
 DEFAULT_DRAIN_TIMEOUT = 3600
 DEFAULT_READY_TIMEOUT = 180
@@ -2699,6 +2701,24 @@ def _read_json_bytes(raw: bytes):
         return json.loads(raw.decode('utf-8'))
     except (UnicodeDecodeError, ValueError, RecursionError):
         return None
+
+
+def controller_lock_held(target: Path) -> bool:
+    """True while a controller process holds state/controller.lock, or when that cannot be decided.
+
+    The lock covers the whole process life, including startup before ready.json exists and shutdown after it is
+    removed, so it answers where the ready marker cannot. A missing file means no controller has run in this state
+    dir. Any other probe failure is treated as held (fail closed).
+    """
+    lock = target / 'state' / CONTROLLER_LOCK
+    try:
+        if not os.path.lexists(lock):
+            return False
+        if lock.is_symlink() or not lock.is_file() or not os.access(lock, os.R_OK):
+            return True
+        return _lifecycle_lock_held(lock)
+    except Exception:
+        return True
 
 
 def controller_running(target: Path) -> bool:
