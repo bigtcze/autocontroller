@@ -677,7 +677,7 @@ def release_workflow_failure(repo: str, workflow: str, tag: str, sha: str, gh_js
             and isinstance(r.get('id'), int) and not isinstance(r.get('id'), bool)]
     if not mine:
         return None, []
-    newest = max(mine, key=lambda r: (r['id'], r.get('run_attempt') if isinstance(r.get('run_attempt'), int) else 0))
+    newest = max(mine, key=lambda r: r['id'])  # run ids are unique and increase with each run
     if newest.get('status') == 'completed' and newest.get('conclusion') in RELEASE_RUN_FAILED:
         return newest['id'], []
     return None, []

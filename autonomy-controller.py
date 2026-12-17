@@ -3742,23 +3742,29 @@ class ProjectWorker:
 
     RECOVERY_TAG_LIMIT = 10  # bounded walk over patch versions whose native release run failed (issue #193)
 
-    def recovery_tag(self, tag: str, main: str) -> str:
+    def recovery_tag(self, tag: str, main: str) -> tuple[str, str | None]:
         """Next free patch tag above a tag whose native release workflow failed for its own commit (issue #193).
 
-        The failed tag is never moved or deleted. A tag at `main` or an absent tag is used as chosen. Any other existing
-        tag advances only while the release workflow shows a confirmed failure for that tag at its target; otherwise
-        the caller's existing collision refusal applies. Stateless: derived from GitHub on every pass.
+        Returns (tag, target): the tag to use and the commit it already points at (None when absent). The failed tag is
+        never moved or deleted. A tag at `main` or an absent tag is used as chosen. Any other existing tag advances only
+        while the release workflow shows a confirmed failure for that tag at its target; otherwise the caller's existing
+        collision refusal applies. Stateless: derived from GitHub on every pass.
         """
         wf = str(self.release_cfg.get("workflow", "release.yml"))
         for _ in range(self.RECOVERY_TAG_LIMIT):
             target = tag_target(self.repo, tag)
             if target is None or target == main:
-                return tag
+                return tag, target
             run_id, errors = releases.release_workflow_failure(self.repo, wf, tag, target, gh_json)
             if errors or run_id is None:
-                return tag
+                return tag, target
             tag = releases.next_patch_tag(tag)
-        return tag
+        # Bound reached while every tag so far had a failed run: the next tag is unread, so its target is read here.
+        return tag, tag_target(self.repo, tag)
+
+    def release_version_scope(self, prs: list[dict]) -> list[int]:
+        """Sorted numbers of the unreleased non-Renovate PRs: the FEATURE version scope, shared with choose_tag."""
+        return sorted(int(p["number"]) for p in prs if not releases.renovate_pr(p, self.repo))
 
     def release_prepare(self, state: dict, viewer: dict, baseline: dict | None, main: str, ai_allowed: bool):
         """Choose the exact tag, check collisions, write the coordinator body, then qualify."""
@@ -3773,13 +3779,20 @@ class ProjectWorker:
                         "the release notes", warning=False, period=7 * 24 * 3600)
             self.save_release_state(state)
             return
-        # choose_tag reuses the persisted tag only while the version scope is unchanged.
-        tag = self.choose_tag(state, baseline, ai_allowed, prs)
-        if tag is None:
-            return
-        tag = self.recovery_tag(tag, main)
+        # A FEATURE kept on its failed tag (issue #193) recovers the next free patch directly: no version call, the same
+        # scope rule as choose_tag. Otherwise choose_tag reuses a persisted tag for the same scope or proposes one.
+        failed = coord.get("tag")
+        recovered = self.recovery_tag(failed, main) if failed and coord["type"] == "FEATURE" else None
+        if recovered is not None and recovered[0] != failed:
+            # The kept FEATURE tag has a confirmed failed run: take the next free patch without a version call.
+            tag, target = recovered
+            coord["version_scope"] = self.release_version_scope(prs)
+        else:
+            tag = self.choose_tag(state, baseline, ai_allowed, prs)
+            if tag is None:
+                return
+            tag, target = self.recovery_tag(tag, main)
         coord["tag"] = tag
-        target = tag_target(self.repo, tag)
         if target is not None and target != main:
             self.notice("release-tag-collision", f"tag {tag} already exists at {target[:12]}, not {main[:12]}; refusing")
             coord["tag"] = None
@@ -4169,9 +4182,11 @@ class ProjectWorker:
         """True when the native release workflow confirmed a failure for the pushed tag (issue #193).
 
         Unreadable or pending CI is not a failure: it returns False and verify keeps waiting. A confirmed failure
-        admits one repair Issue. When main has not moved, verify waits for that repair. When main has moved, the
-        coordinator leaves verify for prepare, which selects the next free patch tag only after the repair is settled
-        (see release_prepare). Returns True when the pass is finished, so the caller must not wait again.
+        admits one repair Issue. The coordinator leaves verify only when main has moved AND that repair's Project item
+        is terminal (settled, as `open_work` reads it). Until then it stays in verify, so unrelated main movement
+        cannot drop verification. A later successful run of the same tag is then verified by `published_release`
+        before this check runs. The tag stays the failed tag: release_prepare recovers the next free patch from it.
+        Returns True when the pass is finished, so the caller must not wait again.
         """
         wf = str(self.release_cfg.get("workflow", "release.yml"))
         run_id, errors = releases.release_workflow_failure(self.repo, wf, tag, sha, gh_json)
@@ -4181,18 +4196,18 @@ class ProjectWorker:
             return False
         if run_id is None:
             return False
-        self.ensure_repair_issue(viewer, sha, run_id, wf, tag=tag)
-        if main == sha:
+        repair = self.ensure_repair_issue(viewer, sha, run_id, wf, tag=tag)
+        settled = repair["status"].lower() in TERMINAL_PROJECT_STATUSES
+        if main == sha or not settled:
             self.notice(f"release-verify-failed:{tag}", f"release workflow failed for {tag} (run {run_id}); "
-                        "waiting for the repair Issue", period=86400)
+                        "waiting for the repair Issue to be merged and settled", period=86400)
             return True
         coord = state["coordinator"]
         self.reset_coordinator(coord, phase="prepare", candidate=main)
-        coord["tag"], coord["version_scope"] = None, []
+        coord["version_scope"] = []
         self.save_release_state(state)
         self.notice(f"release-verify-failed:{tag}", f"release workflow failed for {tag} (run {run_id}); "
-                    "release resumes from prepare with the next free patch tag once the repair is settled",
-                    period=86400)
+                    "release resumes from prepare with the next free patch tag", period=86400)
         return True
 
     def close_coordinator_completed(self, number: int) -> bool:
@@ -4268,7 +4283,7 @@ class ProjectWorker:
     QUALIFICATION_MARKER = "<!-- autocontroller-release-qualification sha="
     RELEASE_RUN_MARKER = "<!-- autocontroller-release-run"
 
-    def ensure_repair_issue(self, viewer: dict, sha: str, run_id: int, workflow: str, tag: str | None = None):
+    def ensure_repair_issue(self, viewer: dict, sha: str, run_id: int, workflow: str, tag: str | None = None) -> dict:
         """Exactly one admitted repair Issue per failed run: product qualification, or the native release workflow for `tag`.
 
         Intent (marker) is persisted before POST; discovery is by marker plus the viewer's numeric id,
@@ -4302,14 +4317,22 @@ class ProjectWorker:
             number = created.get("number") if isinstance(created, dict) else None
             if not isinstance(number, int) or isinstance(number, bool):
                 raise ControllerError("GitHub did not return the repair Issue number")
-        self.admit_repair_issue(number)
+        return self.admit_repair_issue(number)
 
-    def admit_repair_issue(self, number: int):
-        """Repair Issues are normal engineering work: admit to the Project as Backlog if not present."""
+    def admit_repair_issue(self, number: int) -> dict:
+        """Repair Issues are normal engineering work: admit to the Project as Backlog if not present.
+
+        Returns the item, re-read after an add, and fails closed if it is still not visible.
+        """
         url = f"https://github.com/{self.repo}/issues/{number}"
-        if self.project.item(number) is None:
+        item = self.project.item(number)
+        if item is None:
             gh_json("project", "item-add", str(self.project.number), "--owner", self.project.owner,
                     "--url", url, "--format", "json")
+            item = self.project.item(number)
+        if item is None:
+            raise ControllerError(f"repair Issue #{number} is not visible in the Project after admission")
+        return item
 
     def release_prs_for_notes(self, baseline: dict | None) -> list[dict]:
         """Unreleased merged PRs for the notes and the FEATURE scope. Same slim, fork-tolerant read as the facts:
@@ -4332,7 +4355,7 @@ class ProjectWorker:
             return str(target)
         if prs is None:
             prs = self.release_prs_for_notes(baseline)
-        scope = sorted(int(p["number"]) for p in prs if not releases.renovate_pr(p, self.repo))
+        scope = self.release_version_scope(prs)
         if coord.get("tag") and coord.get("version_scope") == scope:
             return coord["tag"]
         if not ai_allowed or self.quota_blocked() \
