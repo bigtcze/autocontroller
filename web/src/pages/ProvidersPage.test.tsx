@@ -63,17 +63,6 @@ const MY_LOCAL = provider({
   methods: [{ type: 'key', label: 'Manually enter API Key' }],
 });
 
-const FRESH_LOCAL = provider({
-  id: 'fresh-local',
-  name: 'Fresh Local',
-  custom: true,
-  configured: false,
-  compatibility: 'openai',
-  base_url: 'https://fresh.example/v1',
-  models: [],
-  methods: [{ type: 'key', label: 'Manually enter API Key' }],
-});
-
 /** Mocks the signed-in shell plus the given provider routes, then opens the AI Providers page. */
 function renderProviders(routes: Parameters<typeof mockApi>[0]) {
   const mock = mockApi({ ...SIGNED_IN, ...routes });
@@ -353,22 +342,19 @@ describe('custom provider outcomes', () => {
     expect(await screen.findByText('Provider saved. It takes effect after Apply, because the controller is running.')).toBeTruthy();
   });
 
-  it('does not bind a key for a new custom provider saved while the controller runs', async () => {
-    let saved = false;
+  it('keeps the deferred create visible with its key-not-stored notice, clears the key, and sends no key request', async () => {
+    // The runtime catalog does not list the provider until Apply, so the list stays empty after the save.
     const { calls } = renderProviders({
-      'GET /api/v1/providers': () => json({ providers: saved ? [FRESH_LOCAL] : [] }),
-      'PUT /api/v1/providers/fresh-local': () => {
-        saved = true;
-        return json({ configured: true, reloaded: false, pending_apply: true });
-      },
+      'GET /api/v1/providers': () => json({ providers: [] }),
+      'PUT /api/v1/providers/fresh-local': () => json({ configured: true, reloaded: false, pending_apply: true }),
     });
     await userEvent.click(await screen.findByRole('button', { name: 'Custom provider' }));
     await userEvent.type(await screen.findByLabelText(/^Name/), 'Fresh Local');
     await userEvent.type(screen.getByLabelText('Endpoint URL'), 'https://fresh.example/v1');
     await userEvent.type(screen.getByLabelText('API key (optional)'), 'typed-key');
     await userEvent.click(screen.getByRole('button', { name: 'Save provider' }));
-    // After a create the page selects the new provider (the create form unmounts, as in the existing create test).
-    expect(await screen.findByRole('button', { name: /Fresh Local/, pressed: true })).toBeTruthy();
+    expect(await screen.findByText('Provider saved. The API key was not stored, because the provider takes effect after Apply. Enter the key after Apply.')).toBeTruthy();
+    expect((screen.getByLabelText('API key (optional)') as HTMLInputElement).value).toBe('');
     expect(calls.map((c) => c.key)).toContain('PUT /api/v1/providers/fresh-local');
     expect(calls.some((c) => c.key.endsWith('/key'))).toBe(false);
     expect(calls.map((c) => c.body).join('')).not.toContain('typed-key');

@@ -71,6 +71,9 @@ export function CustomProviderForm({ providerId, existing, csrfToken, onCreated 
   const [needsKeepCredentials, setNeedsKeepCredentials] = useState(false);
   // 'pending' while the controller runs (apply applies it), 'not-reloaded' when the runtime was not live, else none.
   const [reloadNote, setReloadNote] = useState<'pending' | 'not-reloaded' | null>(null);
+  // A new provider saved while the controller runs is stored but not in the runtime catalog until Apply. The form
+  // stays on it, and submit is disabled so a second create cannot silently change an entry the user cannot see.
+  const [deferredCreate, setDeferredCreate] = useState(false);
 
   const save = useSaveProvider(id, csrfToken);
   const storeKey = useConnectKey(id, csrfToken);
@@ -120,7 +123,10 @@ export function CustomProviderForm({ providerId, existing, csrfToken, onCreated 
         } else {
           setMessage(t('providers.saved'));
         }
-        if (existing === null) {
+        if (existing === null && write.pending_apply === true) {
+          // Keep the form mounted so the notice above stays visible; the page does not select the provider yet.
+          setDeferredCreate(true);
+        } else if (existing === null) {
           onCreated?.(id);
         }
       },
@@ -203,7 +209,7 @@ export function CustomProviderForm({ providerId, existing, csrfToken, onCreated 
 
         <Group justify="space-between">
           <Button type="submit" loading={save.isPending || storeKey.isPending}
-            disabled={isCustom && (!idValid || name.trim() === '')}>
+            disabled={deferredCreate || (isCustom && (!idValid || name.trim() === ''))}>
             {t('providers.saveProvider')}
           </Button>
           {existing ? (
