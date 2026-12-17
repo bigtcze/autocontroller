@@ -21,6 +21,11 @@
       "matchDepNames": ["debian", "ubuntu"],
       "matchUpdateTypes": ["major", "minor"],
       "enabled": false
+    },
+    {
+      "matchFileNames": ["web/tools/openapi/package.json"],
+      "matchPackageNames": ["typescript"],
+      "allowedVersions": "<6"
     }
   ]
 }
