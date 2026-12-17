@@ -25,6 +25,7 @@ def schema_one_database(path: Path) -> None:
     storage.create_database(path, origin="v1-json", now=1.0)
     conn = sqlite3.connect(path)
     conn.execute("DROP TABLE role_models")
+    conn.execute("ALTER TABLE retries DROP COLUMN deferred")  # a database created before schema 3
     conn.execute("PRAGMA user_version = 1")
     conn.commit()
     conn.close()
@@ -97,6 +98,26 @@ class OmoImportTests(unittest.TestCase):
             "fixer": {"model": "example-provider/fix-model", "variant": None},
         })
 
+    def test_schema_two_upgrade_keeps_operator_role_choices_and_queues_no_restart(self):
+        # B3: only the schema 1 -> 2 upgrade imports OMO roles; a 2 -> 3 upgrade must not overwrite `roles set` choices.
+        self.write_omo(preset_doc("main", {"fixer": {"model": "example-provider/omo-fixer"}}))
+        db = self.state / storage.DB_NAME
+        storage.create_database(db, origin="fresh", now=1.0)
+        conn = sqlite3.connect(db)
+        conn.execute("ALTER TABLE retries DROP COLUMN deferred")  # a schema 2 database has no deferred column
+        conn.execute("PRAGMA user_version = 2")
+        conn.commit()
+        conn.close()
+        store = storage.Store(db)
+        with store.write() as tx:
+            tx.set_role_model("fixer", "example-provider/operator-fixer", None)
+        store.close()
+        with mock.patch.object(ctl, "restart_managed_runtime") as restart:
+            store = ctl.activate_in_process(self.state, {"projects": []}, self.lock)
+        store.close()
+        self.assertEqual(storage.read_role_models(db), {"fixer": {"model": "example-provider/operator-fixer", "variant": None}})
+        restart.assert_not_called()
+
     def test_top_level_agent_override_wins_over_the_preset_per_field(self):
         self.write_omo(preset_doc("main", {"oracle": {"model": "example-provider/preset", "variant": "low"}},
                                   top={"oracle": {"model": "example-provider/override"}}))
@@ -136,7 +157,7 @@ class OmoImportTests(unittest.TestCase):
         self.assertEqual(self.activate_upgrade(), {})
 
     def test_a_database_built_from_legacy_state_imports_the_omo_roles(self):
-        # No controller.db yet: activation builds it (schema 2 from the start), so the OMO roles must land too.
+        # No controller.db yet: activation builds it (the current schema from the start), so the OMO roles must land too.
         self.write_omo(preset_doc("main", {"fixer": {"model": "example-provider/fix", "variant": "high"}}))
         db = self.state / storage.DB_NAME
         for stale in (db, *(Path(f"{db}{suffix}") for suffix in ("-wal", "-shm"))):

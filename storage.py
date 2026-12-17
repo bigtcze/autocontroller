@@ -46,9 +46,9 @@ def role_db_path(environ, root):
     if not os.path.isabs(override):
         raise ValueError(f"{DB_ENV} must be an absolute path")
     return Path(override)
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 # Read by lifecycle with ``ast`` from a target tree (never imported): keep a plain literal tuple.
-SCHEMA_READ_WRITE = (1, 2)
+SCHEMA_READ_WRITE = (1, 2, 3)
 BUSY_TIMEOUT_MS = 5000
 
 PHASES_TASK = ("selection", "code", "repair", "ci", "merge", "postmerge")
@@ -462,8 +462,13 @@ CREATE TABLE role_models (
 );
 """
 
+# Schema 3: a retry entry may be a deferred external dependency (agent-reported, with a known or unknown deadline).
+_SCHEMA_V3 = """
+ALTER TABLE retries ADD COLUMN deferred INTEGER NOT NULL DEFAULT 0 CHECK (deferred IN (0, 1));
+"""
+
 # Ordered migrations. Each entry runs in one transaction with its user_version bump.
-MIGRATIONS = [(1, _SCHEMA_V1), (2, _SCHEMA_V2)]
+MIGRATIONS = [(1, _SCHEMA_V1), (2, _SCHEMA_V2), (3, _SCHEMA_V3)]
 
 
 def _statements(sql: str):
@@ -650,12 +655,12 @@ class Store:
 
     def load_retries(self, project: str) -> dict:
         """Retry entries keyed the way the controller keys them: ``kind:number``."""
-        rows = self._conn().execute("SELECT r.kind, r.number, r.failures, r.until, r.reason, r.hold_settled "
+        rows = self._conn().execute("SELECT r.kind, r.number, r.failures, r.until, r.reason, r.hold_settled, r.deferred "
                                     "FROM retries r JOIN projects p ON p.id = r.project_id WHERE p.name = ? AND p.removed_at IS NULL",
                                     (project,)).fetchall()
         return {f"{kind}:{number}": {"failures": failures, "until": until, "reason": reason,
-                                     "hold_settled": bool(hold)}
-                for kind, number, failures, until, reason, hold in rows}
+                                     "hold_settled": bool(hold), "deferred": bool(deferred)}
+                for kind, number, failures, until, reason, hold, deferred in rows}
 
     def load_release(self, project: str) -> dict | None:
         """The unfinished release for ``project`` in the controller's coordinator shape, or None."""
@@ -1084,14 +1089,14 @@ class Tx:
             raise StorageError(f"no owned unfinished task for {project!r}")
 
     def set_retry(self, project: str, kind: str, number: int, *, failures: int, until: float,
-                  reason: str = "", hold_settled: bool = False) -> None:
+                  reason: str = "", hold_settled: bool = False, deferred: bool = False) -> None:
         pid = self._project_id(project)
         self.conn.execute(
-            "INSERT INTO retries (project_id, kind, number, failures, until, reason, hold_settled) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(project_id, kind, number) DO UPDATE SET "
+            "INSERT INTO retries (project_id, kind, number, failures, until, reason, hold_settled, deferred) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(project_id, kind, number) DO UPDATE SET "
             "failures = excluded.failures, until = excluded.until, reason = excluded.reason, "
-            "hold_settled = excluded.hold_settled",
-            (pid, kind, number, failures, until, reason[:500], 1 if hold_settled else 0))
+            "hold_settled = excluded.hold_settled, deferred = excluded.deferred",
+            (pid, kind, number, failures, until, reason[:500], 1 if hold_settled else 0, 1 if deferred else 0))
 
     def clear_retry(self, project: str, kind: str, number: int) -> None:
         pid = self._project_id(project)
@@ -2235,17 +2240,18 @@ def _import_marker(project: str, pdir: Path, checkpoint: dict | None, tx: "Tx", 
     summary["markers"] = summary.get("markers", 0) + 1
 
 
-def migrate_existing(path) -> bool:
+def migrate_existing(path) -> int:
     """Apply pending migrations to an existing writable database (the controller's activation path only).
 
-    Returns True when this call upgraded the schema, False when it was already current.
-    Refuses a missing file, a newer schema, or one this release cannot read. Other data is left untouched.
+    Returns the schema version the database had before this call (equal to SCHEMA_VERSION when it was already current),
+    so the caller can tell which upgrade ran. Refuses a missing file, a newer schema, or one this release cannot read.
+    Other data is left untouched.
     """
     conn = connect(path)  # version gate first: an unreadable or newer database is refused, never modified
     try:
         before = user_version(conn)
         migrate(conn)
-        return user_version(conn) != before
+        return before
     finally:
         conn.close()
 

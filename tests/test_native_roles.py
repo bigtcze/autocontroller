@@ -74,6 +74,14 @@ class ReviewWorkflowContract(unittest.TestCase):
     def prompt(self, kind='issue', **kwargs):
         return ' '.join(mod.work_prompt('org/project', kind, 42, 'url', **PROJECT, **kwargs).split())
 
+    def test_deferral_contract_is_code_phase_only_and_absent_from_repair_prompts(self):
+        # N1: the repair phase has no deferral handling, so its prompt must not advertise the contract line.
+        code = self.prompt()
+        self.assertIn('AUTOCONTROLLER_TASK_DEFERRED: until=', code)
+        repair = ' '.join(mod.work_prompt('org/project', 'issue', 42, 'url', repair_for=21, **PROJECT).split())
+        self.assertNotIn('AUTOCONTROLLER_TASK_DEFERRED', repair)
+        self.assertIn('never request human action', repair)
+
     def test_first_oracle_review_is_ordered_after_complete_local_verification(self):
         p = self.prompt()
         self.assertNotIn('Full required local verification after review fixes', p)
@@ -271,13 +279,16 @@ class RolesSetRefusesSchemaOne(unittest.TestCase):
             return str(caught.exception)
 
     def test_schema_one_database_is_refused_and_left_unchanged(self):
+        import storage
         message = self._roles_set_on(1)
-        self.assertIn('controller.db is at schema 1, not 2', message)
+        self.assertIn(f'controller.db is at schema 1, not {storage.SCHEMA_VERSION}', message)
         self.assertIn('start autocontroller once to upgrade', message)
 
     def test_a_newer_schema_is_named_with_the_supported_range_not_an_upgrade_hint(self):
-        message = self._roles_set_on(3)
-        self.assertIn('controller.db is at schema 3; this release supports 2', message)
+        import storage
+        newer = storage.SCHEMA_VERSION + 1
+        message = self._roles_set_on(newer)
+        self.assertIn(f'controller.db is at schema {newer}; this release supports {storage.SCHEMA_VERSION}', message)
         self.assertNotIn('upgrade', message)
 
 
