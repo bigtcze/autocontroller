@@ -1144,7 +1144,7 @@
                 }
               }
             },
-            "description": "Body validation (`HTTPValidationError`) or `invalid_settings` / `invalid_request`."
+            "description": "Body validation (`HTTPValidationError`) or a management refusal (`ErrorOut`: `invalid_request`/`invalid_settings`)."
           },
           "429": {
             "content": {
@@ -1731,19 +1731,11 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "anyOf": [
-                    {
-                      "$ref": "#/components/schemas/ErrorOut"
-                    },
-                    {
-                      "$ref": "#/components/schemas/HTTPValidationError"
-                    }
-                  ],
-                  "title": "Response 422 Role Put Api V1 Roles  Role  Put"
+                  "$ref": "#/components/schemas/HTTPValidationError"
                 }
               }
             },
-            "description": "Body validation (`HTTPValidationError`) or `invalid_settings` / `invalid_request`."
+            "description": "Validation Error"
           }
         },
         "summary": "Role Put"
@@ -1931,7 +1923,7 @@
                 }
               }
             },
-            "description": "Body validation (`HTTPValidationError`) or `invalid_settings` / `invalid_request`."
+            "description": "Body validation (`HTTPValidationError`) or a management refusal (`ErrorOut`: `invalid_request`/`invalid_settings`)."
           }
         },
         "summary": "Settings Patch"
@@ -2015,7 +2007,7 @@
                 }
               }
             },
-            "description": "Body validation (`HTTPValidationError`) or `invalid_settings` / `invalid_request`."
+            "description": "Body validation (`HTTPValidationError`) or a management refusal (`ErrorOut`: `invalid_request`/`invalid_settings`)."
           }
         },
         "summary": "Settings Put"
@@ -2097,7 +2089,7 @@
                 }
               }
             },
-            "description": "Body validation (`HTTPValidationError`) or `invalid_settings` / `invalid_request`."
+            "description": "Body validation (`HTTPValidationError`) or a management refusal (`ErrorOut`: `invalid_request`/`invalid_settings`)."
           },
           "429": {
             "content": {

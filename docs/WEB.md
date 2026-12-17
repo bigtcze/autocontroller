@@ -51,9 +51,11 @@ uses are generated from it into `web/src/api/schema.d.ts`. Both are generated fi
   transport in `OverviewPage`, and its payload is typed with the generated `StatusOut`.
 - Response models carry extra keys on purpose (`extra='allow'`): a field a model does not name is still returned.
   Open documents (diagnostics, the apply record, the recovery result, the settings `config`) are typed `dict[str, Any]`.
-  A body-validation failure (422) keeps FastAPI's `{"detail": [...]}` shape (`HTTPValidationError`). Body routes that
-  can also refuse with a management 422 (setup, password, settings PUT/PATCH, role PUT) declare 422 as `ErrorOut` or
-  `HTTPValidationError`; `GET settings` declares `ErrorOut`; the other routes keep FastAPI's `HTTPValidationError`.
+  A body-validation failure (422) keeps FastAPI's `{"detail": [...]}` shape (`HTTPValidationError`). Routes whose
+  body can also be refused with a management 422 declare 422 as `ErrorOut` or `HTTPValidationError`: settings PUT and
+  PATCH (`invalid_settings`), and setup and password (`invalid_request` for a password outside the length limits).
+  `GET settings` declares `ErrorOut`; login and role PUT keep FastAPI's `HTTPValidationError` alone, since their
+  management refusals are 401, 409 or 503.
 - Browser baseline: the client uses `AbortSignal.any` to merge the request timeout with the caller's signal. That needs
   Chrome 116, Firefox 124 or Safari 17.4 or later. Older browsers are not supported by the web GUI.
 

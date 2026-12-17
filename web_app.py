@@ -242,7 +242,7 @@ ERR_SETTINGS = {422: {**_E, 'description': '`invalid_settings` or `invalid_reque
 # Body routes: FastAPI's own 422 (HTTPValidationError) is still returned for a body that fails validation, and so is
 # ErrorOut for the management refusals. Both are declared; the union renders as anyOf.
 ERR_BODY = {422: {'model': ErrorOut | HTTPValidationError,
-                  'description': 'Body validation (`HTTPValidationError`) or `invalid_settings` / `invalid_request`.'}}
+                  'description': 'Body validation (`HTTPValidationError`) or a management refusal (`ErrorOut`: `invalid_request`/`invalid_settings`).'}}
 ERR_RATE = {429: {**_E, 'description': '`rate_limited`: too many failed attempts; see the Retry-After header.'}}
 ERR_SETUP = {403: {**_E, 'description': '`invalid_setup_token`.'},
              409: {**_E, 'description': '`already_configured`: an administrator already exists.'}}
@@ -535,7 +535,7 @@ def create_app(install_root: Path, web: dict) -> FastAPI:
         return _call(mgmt.apply_launch, root)
 
     @app.put(f'{API_PREFIX}/roles/{{role}}', response_model=RolesOut,
-             responses={**ERR_UNAUTH, **ERR_MUTATION, **ERR_BUSY, **ERR_BODY})
+             responses={**ERR_UNAUTH, **ERR_MUTATION, **ERR_BUSY})
     def role_put(role: str, body: RoleIn, session: Annotated[dict, Depends(_require_csrf)]):
         return _call(mgmt.roles_set, root, role, body.model, body.variant)
 

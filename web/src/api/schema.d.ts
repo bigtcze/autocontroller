@@ -1012,7 +1012,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorOut"];
                 };
             };
-            /** @description Body validation (`HTTPValidationError`) or `invalid_settings` / `invalid_request`. */
+            /** @description Body validation (`HTTPValidationError`) or a management refusal (`ErrorOut`: `invalid_request`/`invalid_settings`). */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -1452,13 +1452,13 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorOut"];
                 };
             };
-            /** @description Body validation (`HTTPValidationError`) or `invalid_settings` / `invalid_request`. */
+            /** @description Validation Error */
             422: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ErrorOut"] | components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -1693,7 +1693,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorOut"];
                 };
             };
-            /** @description Body validation (`HTTPValidationError`) or `invalid_settings` / `invalid_request`. */
+            /** @description Body validation (`HTTPValidationError`) or a management refusal (`ErrorOut`: `invalid_request`/`invalid_settings`). */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -1762,7 +1762,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorOut"];
                 };
             };
-            /** @description Body validation (`HTTPValidationError`) or `invalid_settings` / `invalid_request`. */
+            /** @description Body validation (`HTTPValidationError`) or a management refusal (`ErrorOut`: `invalid_request`/`invalid_settings`). */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -1833,7 +1833,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorOut"];
                 };
             };
-            /** @description Body validation (`HTTPValidationError`) or `invalid_settings` / `invalid_request`. */
+            /** @description Body validation (`HTTPValidationError`) or a management refusal (`ErrorOut`: `invalid_request`/`invalid_settings`). */
             422: {
                 headers: {
                     [name: string]: unknown;

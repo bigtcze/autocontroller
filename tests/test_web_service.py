@@ -485,12 +485,19 @@ class SlicePlusWebTests(WebTestBase):
         memory.mkdir(mode=0o700, parents=True)
         (memory / 'health.json').write_text('{"schema": 1, "phase": 7}', encoding='utf-8')
         (root / 'VERSION').write_text('{"tag": 3}', encoding='utf-8')
+        config_path = root / 'config.json'
+        config = json.loads(config_path.read_text(encoding='utf-8'))
+        config['projects'][0]['repo'] = 3
+        config_path.write_text(json.dumps(config), encoding='utf-8')
         status, _, raw = server.request('GET', '/api/v1/engram', headers=headers)
         self.assertEqual(status, 200, raw)
         self.assertIsNone(json.loads(raw)['phase'])
         status, _, raw = server.request('GET', '/api/v1/status', headers=headers)
         self.assertEqual(status, 200, raw)
         self.assertEqual(json.loads(raw)['version'], 'unknown')
+        status, _, raw = server.request('GET', '/api/v1/projects', headers=headers)
+        self.assertEqual(status, 200, raw)
+        self.assertIsNone(json.loads(raw)['projects'][0]['repo'])
 
     def test_web_restart_leaves_a_fake_controller_and_its_checkpoint_untouched(self):
         root, server = self.fixture_install()
