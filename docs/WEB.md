@@ -109,9 +109,11 @@ error, not an empty list.
   you to review it and save again; your unsaved text is replaced by the current one. The editor is for the signed-in
   administrator only (the console has one administrator, so any signed-in session). Its values can hold `{env:NAME}`
   and `{file:PATH}` references, which the runtime resolves on the host, so a reference can read a host environment
-  variable or file. A stored endpoint with credentials (`user:password@` or a query such as `?api-key=`) is masked on
-  every read (`********@`, `?********`), and such an entry is read-only in advanced JSON: change it with the provider
-  form, which asks for confirmation when it would move the credential.
+  variable or file. Every `baseURL`, at provider and model level, has its userinfo, query and fragment masked on every
+  read (`********@`, `?********`, `#********`), and an entry whose endpoint holds one is read-only in advanced JSON.
+  Secrets in a URL path or `;params`, and header values under a name that is not credential-like, cannot be detected:
+  put a key in the key field or under a credential-named header instead. To change such an entry, re-point it with a new
+  endpoint in the provider form and confirm `keep_credentials`, or edit the file directly.
 
 Not yet in the GUI: the setup wizard (Issue #126) and command sign-ins.
 
@@ -296,9 +298,12 @@ Environment connections are read-only here.
 - **Keys.** A pasted key is stripped of surrounding whitespace before it is bound. A stored key with characters that
   cannot be sent in an HTTP header is refused for model discovery, and the message never contains the key.
 - **Advanced JSON.** `GET`/`PUT provider-config` edit the providers object directly. Secret fields are redacted on read
-  and restored on write; a stale `revision` is a conflict (409). A stored `settings.baseURL` with userinfo or a query is
-  masked on every read (`providers`, `providers/{id}` and `provider-config`), and an entry holding one is read-only
-  here. The advanced JSON can hold `{env:NAME}` and `{file:PATH}` references, which the runtime resolves on the host;
+  and restored on write; a stale `revision` is a conflict (409). Every `baseURL`, at provider and model level, has its
+  userinfo, query and fragment masked on every read (`providers`, `providers/{id}` and `provider-config`), a non-string
+  one is masked whole, and an entry whose endpoint holds one is read-only here. Secrets in a URL path or `;params`, and
+  header values under a non-credential name, cannot be detected: keep keys in the key field or a credential-named header.
+  A hand-written endpoint with a secret in it is re-pointed in the provider form with `keep_credentials`, or edited in
+  the file. The advanced JSON can hold `{env:NAME}` and `{file:PATH}` references, which the runtime resolves on the host;
   the editor is for the signed-in administrator only. A `PUT` needs the running runtime, because only it can
   check stored credentials: offline it is 503 and the file is unchanged, while `GET` keeps working.
 - **Errors.** `runtime_unavailable` (503) when the runtime is not running; `provider_error` (422) when the runtime or the

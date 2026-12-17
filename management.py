@@ -1107,8 +1107,9 @@ def _base_url(value) -> str:
         port = parts.port  # raises ValueError for a malformed or out-of-range port
     except ValueError:
         raise ManagementError('base_url is not a valid URL') from None
-    if (parts.scheme not in ('http', 'https') or not parts.hostname or parts.username or parts.password
-            or (port is not None and not 0 < port < 65536)):
+    # Any '@' in the netloc is userinfo, empty or not (`https://@h/v1` included): refused with the credentials message.
+    if (parts.scheme not in ('http', 'https') or not parts.hostname or '@' in parts.netloc or parts.username
+            or parts.password or (port is not None and not 0 < port < 65536)):
         raise ManagementError('base_url must be an http(s) URL with a host and no embedded credentials')
     return value.rstrip('/')
 
@@ -1144,9 +1145,12 @@ def _mask_url(value) -> str:
 
 
 def _url_carries_secret(value) -> bool:
-    """A stored endpoint with userinfo or a query may hold a credential. Unreadable counts as holding one (fail closed)."""
+    """A stored endpoint with userinfo or a query may hold a credential. Unreadable counts as holding one (fail closed),
+    and so does any non-string value: a list or an object under baseURL is never judged safe."""
+    if not isinstance(value, str):
+        return value not in (None, '', {}, [])
     parts = _split_endpoint(value)
-    return parts is None or bool(parts.username or parts.password or parts.query)
+    return parts is None or bool(parts.username or parts.password or parts.query or parts.fragment or '@' in parts.netloc)
 
 
 def _model_id(value) -> str:
@@ -1313,10 +1317,10 @@ def _holds_secret(install_root: Path, provider_id: str, entry) -> bool:
 def _has_credential_value(value, key=None, secret=False) -> bool:
     """True when a credential-named key (inherited into objects and lists) holds any value other than an empty one.
     A settings.baseURL with userinfo or a query counts too: a hand-written endpoint can carry the token there."""
+    if key == 'baseURL' and _url_carries_secret(value):
+        return True  # at any depth: provider, model or settings level
     secret = secret or (key is not None and _is_credential(key))
     if isinstance(value, dict):
-        if key == 'settings' and isinstance(value.get('baseURL'), str) and _url_carries_secret(value['baseURL']):
-            return True
         return any(_has_credential_value(v, k, secret) for k, v in value.items())
     if isinstance(value, list):
         return any(_has_credential_value(v, key, secret) for v in value)
@@ -1453,21 +1457,10 @@ def provider_models_discover(install_root: Path, provider_id: str) -> dict:
     return {'models': sorted(i for i in ids if 1 <= len(i) <= 128)}
 
 
-def _redact_providers(providers) -> dict:
-    """The providers object as the client may see it: secrets redacted by key name, and every stored settings.baseURL
-    masked for userinfo and query (a hand-written endpoint can carry a token there, which a key name never reveals)."""
-    shown = redact(providers)
-    for entry in shown.values() if isinstance(shown, dict) else ():
-        settings = entry.get('settings') if isinstance(entry, dict) else None
-        if isinstance(settings, dict) and isinstance(settings.get('baseURL'), str):
-            settings['baseURL'] = _mask_url(settings['baseURL'])
-    return shown
-
-
 def provider_config_read(install_root: Path) -> dict:
     """GET provider-config: the managed config's providers object with secrets redacted, and the file revision."""
     raw, doc = _read_managed(install_root)
-    return {'revision': config_revision(raw or b''), 'providers': _redact_providers(doc.get('providers') or {})}
+    return {'revision': config_revision(raw or b''), 'providers': redact(doc.get('providers') or {})}
 
 
 def _entry_shape(pid: str, entry, error) -> None:
@@ -1560,7 +1553,7 @@ def provider_config_write(install_root: Path, revision: str, providers) -> dict:
         _write_managed(install_root, {**doc, 'providers': restored}, expected_raw=raw)
         reloaded = _reload(install_root)
         new_raw = managed_config_path(install_root).read_bytes()
-    return {'revision': config_revision(new_raw), 'providers': _redact_providers(restored), 'reloaded': reloaded}
+    return {'revision': config_revision(new_raw), 'providers': redact(restored), 'reloaded': reloaded}
 
 
 class ProviderRefusal(ManagementError):
@@ -1697,8 +1690,13 @@ def _is_custom(entry) -> bool:
 
 def redact(value, key=None, secret=False):
     """A copy where every non-empty string under a credential-named key is the placeholder, never the value.
-    Objects and lists under such a key are walked with the flag inherited, so their non-string leaves stay visible."""
+    Objects and lists under such a key are walked with the flag inherited, so their non-string leaves stay visible.
+
+    Every `baseURL` key, at any depth (provider, model or settings), is masked as well: its userinfo, query and fragment
+    become placeholders (_mask_url). A non-string value there is a placeholder too, because it can carry a credential."""
     secret = secret or (key is not None and _is_credential(key))
+    if key == 'baseURL' and value not in (None, '', {}, []):
+        return _mask_url(value) if isinstance(value, str) else REDACTED
     if isinstance(value, dict):
         return {k: redact(v, k, secret) for k, v in value.items()}
     if isinstance(value, list):
@@ -1718,8 +1716,9 @@ def _restore(incoming, current, key=None, secret=False):
         if not (isinstance(current, str) and current):
             raise SettingsError(f'{key} is redacted but has no stored value; send the real value')
         return current
-    if key == 'baseURL' and isinstance(incoming, str) and isinstance(current, str) and incoming == _mask_url(current):
-        # The masked display value came back unchanged: the stored endpoint is kept as it is.
+    if key == 'baseURL' and current not in (None, '', {}, []) and incoming == redact({'baseURL': current})['baseURL']:
+        # The masked display value came back unchanged (at any depth, and for a non-string stored value too): keep the
+        # stored endpoint as it is.
         return current
     if isinstance(incoming, dict):
         base = current if isinstance(current, dict) else {}

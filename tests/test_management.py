@@ -957,9 +957,13 @@ class ProviderRedactionTests(unittest.TestCase):
         for name in ['max_tokens', 'maxTokens', 'secretary']:
             self.assertEqual(mgmt.redact({name: 'value'}), {name: mgmt.REDACTED}, name)
             self.assertEqual(mgmt.redact({name: 4096}), {name: 4096}, name)
-        visible = ['keyboard', 'author', 'baseURL', 'name']
+        visible = ['keyboard', 'author', 'name']
         for name in visible:
             self.assertEqual(mgmt.redact({name: 'value'}), {name: 'value'}, name)
+        # A baseURL is masked for userinfo, query and fragment at any depth; a plain one stays readable.
+        self.assertEqual(mgmt.redact({'baseURL': 'https://h.example/v1'}), {'baseURL': 'https://h.example/v1'})
+        self.assertEqual(mgmt.redact({'baseURL': 'https://u:p@h/v1?k=v#f'}), {'baseURL': 'https://********@h/v1?********#********'})
+        self.assertEqual(mgmt.redact({'baseURL': ['https://u:p@h/v1']}), {'baseURL': '********'})
         # Credential objects keep their shape: every string leaf beneath a credential key is the placeholder.
         self.assertEqual(mgmt.redact({'apiKey': {'value': 'sk-nested', 'n': 3}}),
                          {'apiKey': {'value': mgmt.REDACTED, 'n': 3}})
@@ -1185,26 +1189,45 @@ class ProviderSecretGuardTests(unittest.TestCase):
         """Oracle blocker: userinfo or a query in a hand-written baseURL is masked on every read, the unchanged entry
         round-trips byte-identical, a changed one is read-only, and a form PUT with the masked value is refused."""
         token, api_key = 's3cr3t-token', 'q-s3cr3t-value'
+        model_token, model_key = 'MODEL-TOKEN', 'MODEL-KEY'
+        frag = 'frag-s3cr3t'
         secret_url = f'https://user:{token}@llm.example/v1'
         query_url = f'https://llm.example/v1?api-key={api_key}'
+        model_url = f'https://u:{model_token}@h.example/v1?api-key={model_key}'
+        list_value = ['https://list-user:LIST-TOKEN@l.example/v1']
+        fragment_url = f'https://llm.example/v1#{frag}'
         self.write_config({
             'userinfo': {'name': 'U', 'package': mgmt.COMPAT_PACKAGES['openai'], 'settings': {'baseURL': secret_url}},
             'query': {'name': 'Q', 'package': mgmt.COMPAT_PACKAGES['openai'], 'settings': {'baseURL': query_url}},
+            # Oracle: the runtime routes with a model-level baseURL too, so it is masked and counted as a secret.
+            'models-level': {'name': 'M', 'package': mgmt.COMPAT_PACKAGES['openai'],
+                             'settings': {'baseURL': 'https://plain.example/v1'},
+                             'models': {'x': {'modelID': 'x', 'name': 'x',
+                                              'settings': {'baseURL': model_url}}}},
+            'list-value': {'name': 'L', 'package': mgmt.COMPAT_PACKAGES['openai'],
+                           'settings': {'baseURL': list_value}},
+            'fragment': {'name': 'F', 'package': mgmt.COMPAT_PACKAGES['openai'],
+                         'settings': {'baseURL': fragment_url}},
         })
         stored = (self.config / 'opencode.json').read_bytes()
-        # The runtime knows both providers (no stored credentials of their own); the stub answers their integration views.
-        self.catalog['userinfo'] = {'data': {'id': 'userinfo', 'connections': []}}
-        self.catalog['query'] = {'data': {'id': 'query', 'connections': []}}
+        # The runtime knows every provider (no stored credentials of their own); the stub answers their integration views.
+        for pid in ('userinfo', 'query', 'models-level', 'list-value', 'fragment'):
+            self.catalog[pid] = {'data': {'id': pid, 'connections': []}}
         with mock.patch.object(mgmt, 'runtime_call', side_effect=self.stub_runtime):
-            # 1. No read path returns the token or the query value.
+            # 1. No read path returns a token, a query value, a fragment or a model-level or list-valued secret.
             listing = json.dumps(mgmt.providers_list(self.root))
             detail = json.dumps(mgmt.provider_get(self.root, 'userinfo'))
             config = json.dumps(mgmt.provider_config_read(self.root))
             for shown in (listing, detail, config):
-                self.assertNotIn(token, shown)
-                self.assertNotIn(api_key, shown)
+                for secret in (token, api_key, model_token, model_key, 'LIST-TOKEN', frag):
+                    self.assertNotIn(secret, shown)
             self.assertIn('https://********@llm.example/v1', config)
-            self.assertIn('?********', json.dumps(mgmt.provider_config_read(self.root)))
+            self.assertIn('?********', config)
+            self.assertIn('https://********@h.example/v1?********', config)
+            self.assertIn('#********', config)
+            # The model-level value is masked in the config view too, not just the provider level.
+            self.assertEqual(mgmt.provider_config_read(self.root)['providers']['models-level']['models']['x']
+                             ['settings']['baseURL'], 'https://********@h.example/v1?********')
 
             # 2. An unchanged advanced-JSON PUT, sent with the masked values, round-trips: the stored endpoint comes back
             #    unmasked on disk. The file is first written in the writer's own format, so the next write is byte-identical.
@@ -1214,17 +1237,30 @@ class ProviderSecretGuardTests(unittest.TestCase):
             disk = json.loads(normalised)
             self.assertEqual(disk['providers']['userinfo']['settings']['baseURL'], secret_url)
             self.assertEqual(disk['providers']['query']['settings']['baseURL'], query_url)
+            self.assertEqual(disk['providers']['models-level']['models']['x']['settings']['baseURL'], model_url)
+            self.assertEqual(disk['providers']['list-value']['settings']['baseURL'], list_value)
+            self.assertEqual(disk['providers']['fragment']['settings']['baseURL'], fragment_url)
             view = mgmt.provider_config_read(self.root)
-            mgmt.provider_config_write(self.root, view['revision'], view['providers'])
+            # The unchanged write's response carries the masked view: no token or key leaves in it either.
+            answer = mgmt.provider_config_write(self.root, view['revision'], view['providers'])
+            for secret in (token, api_key, model_token, model_key, 'LIST-TOKEN', frag):
+                self.assertNotIn(secret, json.dumps(answer))
             self.assertEqual((self.config / 'opencode.json').read_bytes(), normalised)
             stored = normalised
 
-            # 3. A changed advanced-JSON PUT of that entry is refused as read-only; the file is unchanged.
-            changed = json.loads(json.dumps(view['providers']))
-            changed['userinfo']['name'] = 'Renamed'
-            with self.assertRaises(mgmt.SettingsError) as refusal:
-                mgmt.provider_config_write(self.root, view['revision'], changed)
-            self.assertIn('holds credentials', str(refusal.exception))
+            # 3. A changed advanced-JSON PUT of an entry that holds a secret is refused as read-only (the model-level
+            #    one, the list-valued one and the fragment one each), and the file is unchanged.
+            for pid in ('userinfo', 'models-level', 'list-value', 'fragment'):
+                changed = json.loads(json.dumps(view['providers']))
+                changed[pid]['name'] = 'Renamed'
+                with self.assertRaises(mgmt.SettingsError, msg=pid) as refusal:
+                    mgmt.provider_config_write(self.root, view['revision'], changed)
+                self.assertIn('holds credentials', str(refusal.exception))
+                self.assertEqual((self.config / 'opencode.json').read_bytes(), stored)
+
+            # 3b. The empty userinfo form is refused by provider_put before anything is written.
+            with self.assertRaisesRegex(mgmt.ManagementError, 'no embedded credentials'):
+                mgmt.provider_put(self.root, 'userinfo', {'name': 'U', 'base_url': 'https://@h.example/v1'})
             self.assertEqual((self.config / 'opencode.json').read_bytes(), stored)
 
             # 4. A form PUT that sends the masked endpoint back is refused cleanly (the placeholder is not a valid URL),
