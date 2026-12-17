@@ -22,7 +22,7 @@ JSON editor is a component for later settings screens.
 Build (developers and CI, not the controller at runtime):
 
 ```sh
-mise run web          # npm ci from package-lock.json, API type drift check, TypeScript check, Vitest, production build
+mise run web          # npm ci from package-lock.json, npm ls --all (installed tree matches manifests), API type drift check, TypeScript check, Vitest, production build
 cd web && npm run build   # after an npm ci, builds web/dist only
 ```
 
