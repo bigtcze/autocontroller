@@ -1,0 +1,305 @@
+import { describe, expect, it } from 'vitest';
+import { screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { App } from '../App';
+import { apiError, json, lastQueryClient, mockApi, renderApp } from '../test/render';
+
+const STATUS = {
+  version: '1.2.3',
+  controller: { running: true, unit: { state: 'active' } },
+  runtime: { live: true, unit: { state: 'active' } },
+  web: { unit: { state: 'active' } },
+  drain: { requested: false },
+  pending: { config: false, roles: false },
+  apply: { record: null, unit: { state: 'unknown' } },
+  projects: {},
+};
+
+/** A signed-in session whose Overview endpoints answer, so the app shell renders around the providers page. */
+const SIGNED_IN = {
+  'GET /api/v1/setup': () => json({ required: false }),
+  'GET /api/v1/session': () => json({ authenticated: true, csrf_token: 'csrf-1' }),
+  'GET /api/v1/status': () => json(STATUS),
+  'GET /api/v1/projects': () => json({ projects: [] }),
+  'GET /api/v1/engram': () => json({ state: 'healthy', problems: [], notes: [], evidence: 'current' }),
+  'GET /api/v1/runtime': () => json({ version: '2.5.1', live: true }),
+};
+
+function provider(overrides: Record<string, unknown>) {
+  return {
+    custom: false,
+    configured: false,
+    compatibility: null,
+    base_url: null,
+    models: [],
+    methods: [],
+    connections: [],
+    ...overrides,
+  };
+}
+
+const GROQ = provider({ id: 'groq', name: 'Groq', methods: [{ type: 'key', label: 'API key' }] });
+const ANTHROPIC = provider({
+  id: 'anthropic',
+  name: 'Anthropic',
+  configured: true,
+  models: ['claude-sonnet'],
+  methods: [{ type: 'key', label: 'API key' }, { type: 'env', names: ['ANTHROPIC_API_KEY'] }],
+  connections: [{ type: 'credential', id: 'cred-1', label: 'Work key', method: 'key' }],
+});
+const GITLAB = provider({
+  id: 'gitlab',
+  name: 'GitLab',
+  methods: [{ type: 'oauth', id: 'pkce', label: 'Browser sign-in' }],
+});
+const MY_LOCAL = provider({
+  id: 'my-local',
+  name: 'My Local',
+  custom: true,
+  configured: true,
+  compatibility: 'openai',
+  base_url: 'http://localhost:9000/v1',
+  models: ['local-1'],
+  methods: [{ type: 'key', label: 'Manually enter API Key' }],
+});
+
+/** Mocks the signed-in shell plus the given provider routes, then opens the AI Providers page. */
+function renderProviders(routes: Parameters<typeof mockApi>[0]) {
+  const mock = mockApi({ ...SIGNED_IN, ...routes });
+  renderApp(<App />, '/ai-providers');
+  return mock;
+}
+
+describe('AI providers list', () => {
+  it('lists connected providers first and shows connection state as text', async () => {
+    renderProviders({ 'GET /api/v1/providers': () => json({ providers: [GROQ, ANTHROPIC] }) });
+    const list = await screen.findByRole('group', { name: 'Providers' });
+    const rows = within(list).getAllByRole('button');
+    expect(rows[0]!.textContent).toContain('Anthropic');
+    expect(within(rows[0]!).getByText('Connected')).toBeTruthy();
+  });
+
+  it('shows a retryable error on 503 runtime_unavailable, never an empty list', async () => {
+    let online = false;
+    renderProviders({
+      'GET /api/v1/providers': () => (online ? json({ providers: [GROQ] }) : apiError(503, 'runtime_unavailable')),
+    });
+    expect(await screen.findByText(/AI runtime is not reachable/)).toBeTruthy();
+    expect(screen.queryByRole('group', { name: 'Providers' })).toBeNull();
+    online = true;
+    await userEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(await screen.findByRole('group', { name: 'Providers' })).toBeTruthy();
+  });
+});
+
+describe('connecting and disconnecting', () => {
+  it('posts the key once, clears the field, and the key never stays in the DOM', async () => {
+    const secret = 'sk-test-0123456789abcdef';
+    const { calls } = renderProviders({
+      'GET /api/v1/providers': () => json({ providers: [GROQ] }),
+      'POST /api/v1/providers/groq/key': () => json({ status: 'ok' }),
+    });
+    await userEvent.click(await screen.findByRole('button', { name: /Groq/ }));
+    await userEvent.type(await screen.findByLabelText(/^API key/), secret);
+    await userEvent.click(screen.getByRole('button', { name: 'Save API key' }));
+    expect(await screen.findByText('API key saved.')).toBeTruthy();
+
+    const post = calls.find((c) => c.key === 'POST /api/v1/providers/groq/key')!;
+    expect(JSON.parse(post.body)).toMatchObject({ key: secret });
+    expect(post.headers.get('x-csrf-token')).toBe('csrf-1');
+    expect((screen.getByLabelText(/^API key/) as HTMLInputElement).value).toBe('');
+    expect(document.body.innerHTML).not.toContain(secret);
+  });
+
+  it('asks for confirmation before disconnecting, and deletes only after it', async () => {
+    const { calls } = renderProviders({
+      'GET /api/v1/providers': () => json({ providers: [ANTHROPIC] }),
+      'DELETE /api/v1/providers/anthropic/connections/cred-1': () => json({ status: 'ok' }),
+    });
+    await userEvent.click(await screen.findByRole('button', { name: /Anthropic/ }));
+    await userEvent.click(screen.getByRole('button', { name: 'Disconnect' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Disconnect this credential?' });
+    expect(calls.some((c) => c.key.startsWith('DELETE'))).toBe(false);
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Disconnect' }));
+    await waitFor(() => expect(calls.some((c) => c.key.startsWith('DELETE'))).toBe(true));
+  });
+});
+
+describe('secrets in the query cache', () => {
+  it('after a key is saved, no mutation in the MutationCache still holds the key', async () => {
+    const secret = 'sk-cache-check-0123456789';
+    renderProviders({
+      'GET /api/v1/providers': () => json({ providers: [GROQ] }),
+      'POST /api/v1/providers/groq/key': () => json({ status: 'ok' }),
+    });
+    await userEvent.click(await screen.findByRole('button', { name: /Groq/ }));
+    await userEvent.type(await screen.findByLabelText(/^API key/), secret);
+    await userEvent.click(screen.getByRole('button', { name: 'Save API key' }));
+    expect(await screen.findByText('API key saved.')).toBeTruthy();
+    // gcTime 0 drops the settled mutation; the cache must not retain its variables (the key).
+    await waitFor(() => expect(JSON.stringify(lastQueryClient()?.getMutationCache().getAll().map((m) => m.state.variables) ?? [])).not.toContain(secret));
+  });
+});
+
+describe('OAuth sign-in', () => {
+  it('shows a safe link, pastes the code and completes; a 422 shows the runtime detail', async () => {
+    let completes = 0;
+    const { calls } = renderProviders({
+      'GET /api/v1/providers': () => json({ providers: [GITLAB] }),
+      'POST /api/v1/providers/gitlab/oauth': () => json({
+        attempt_id: 'att-1',
+        url: 'https://gitlab.example/oauth',
+        instructions: 'Approve the request in the browser.',
+        mode: 'code',
+        paste: true,
+        expires: null,
+      }),
+      'GET /api/v1/providers/gitlab/oauth/att-1': () => json({ status: 'pending' }),
+      'POST /api/v1/providers/gitlab/oauth/att-1/complete': () => {
+        completes += 1;
+        return completes === 1
+          ? json({ error: 'provider_error', detail: 'The sign-in code was rejected.' }, 422)
+          : json({ status: 'ok' });
+      },
+    });
+    await userEvent.click(await screen.findByRole('button', { name: /GitLab/ }));
+    await userEvent.click(screen.getByRole('button', { name: 'Start sign-in' }));
+
+    const link = await screen.findByRole('link', { name: 'Open the sign-in page' });
+    expect(link.getAttribute('href')).toBe('https://gitlab.example/oauth');
+    expect(link.getAttribute('target')).toBe('_blank');
+    expect(link.getAttribute('rel')).toBe('noopener noreferrer');
+
+    await userEvent.type(screen.getByLabelText(/^Paste the code/), 'bad-code');
+    await userEvent.click(screen.getByRole('button', { name: 'Finish sign-in' }));
+    expect(await screen.findByText('The sign-in code was rejected.')).toBeTruthy();
+    expect(calls.some((c) => c.key === 'POST /api/v1/providers/gitlab/oauth/att-1/complete')).toBe(true);
+  });
+});
+
+describe('custom provider', () => {
+  it('sends the PUT body without package or npm fields, then stores the key', async () => {
+    let created = false;
+    const { calls } = renderProviders({
+      'GET /api/v1/providers': () => json({ providers: created ? [MY_LOCAL] : [] }),
+      'PUT /api/v1/providers/my-local': () => {
+        created = true;
+        return json({ configured: true, reloaded: true });
+      },
+      'POST /api/v1/providers/my-local/key': () => json({ status: 'ok' }),
+    });
+    await userEvent.click(await screen.findByRole('button', { name: 'Custom provider' }));
+    await userEvent.type(await screen.findByLabelText(/^Name/), 'My Local');
+    await userEvent.type(screen.getByLabelText('Endpoint URL'), 'http://localhost:9000/v1');
+    await userEvent.type(screen.getByPlaceholderText('Model ID, for example gpt-4o'), 'local-1');
+    await userEvent.click(screen.getByRole('button', { name: 'Add model' }));
+    await userEvent.type(screen.getByLabelText('API key (optional)'), 'local-secret');
+    await userEvent.click(screen.getByRole('button', { name: 'Save provider' }));
+    // S6: after a create, the page selects the new provider, so its connection panel is now showing.
+    expect(await screen.findByRole('button', { name: /My Local/, pressed: true })).toBeTruthy();
+
+    const put = calls.find((c) => c.key === 'PUT /api/v1/providers/my-local')!;
+    expect(JSON.parse(put.body)).toEqual({
+      name: 'My Local',
+      compatibility: 'openai',
+      base_url: 'http://localhost:9000/v1',
+      models: ['local-1'],
+    });
+    expect(put.body).not.toMatch(/package|npm|sdk/i);
+    const putAt = calls.indexOf(put);
+    const keyAt = calls.findIndex((c) => c.key === 'POST /api/v1/providers/my-local/key');
+    expect(keyAt).toBeGreaterThan(putAt);
+  });
+
+  it('confirms a 409 refused change and resends with keep_credentials only after confirmation', async () => {
+    const refused = 'changing the endpoint of my-local would send its stored credentials elsewhere';
+    let puts = 0;
+    const { calls } = renderProviders({
+      'GET /api/v1/providers': () => json({ providers: [MY_LOCAL] }),
+      'PUT /api/v1/providers/my-local': () => {
+        puts += 1;
+        return puts === 1 ? json({ error: 'refused', detail: refused }, 409) : json({ configured: true, reloaded: true });
+      },
+    });
+    await userEvent.click(await screen.findByRole('button', { name: /My Local/ }));
+    // A key typed with the refused save: it must not be resent on confirm, and the page must say it was not stored.
+    const typedKey = 'local-typed-secret';
+    await userEvent.type(screen.getByLabelText('API key (optional)'), typedKey);
+    await userEvent.click(await screen.findByRole('button', { name: 'Save provider' }));
+    expect(await screen.findByText(refused)).toBeTruthy();
+    await userEvent.click(screen.getByRole('button', { name: 'Change anyway, keep credentials' }));
+    await waitFor(() => expect(puts).toBe(2));
+    expect(await screen.findByText('Provider saved. The API key was not stored, so enter it again in the connections section.')).toBeTruthy();
+
+    const puts2 = calls.filter((c) => c.key === 'PUT /api/v1/providers/my-local');
+    expect(JSON.parse(puts2[0]!.body)).not.toHaveProperty('keep_credentials');
+    expect(JSON.parse(puts2[1]!.body)).toMatchObject({ keep_credentials: true });
+    expect(calls.some((c) => c.key === 'POST /api/v1/providers/my-local/key')).toBe(false);
+    expect(calls.map((c) => c.body).join('\n')).not.toContain(typedKey);
+    expect(document.body.innerHTML).not.toContain(typedKey);
+  });
+});
+
+describe('custom provider outcomes', () => {
+  it('reports a partial failure when the key is rejected after the provider was saved', async () => {
+    const { calls } = renderProviders({
+      'GET /api/v1/providers': () => json({ providers: [MY_LOCAL] }),
+      'PUT /api/v1/providers/my-local': () => json({ configured: true, reloaded: true }),
+      'POST /api/v1/providers/my-local/key': () => json({ error: 'provider_error', detail: 'Key rejected by the runtime.' }, 422),
+    });
+    await userEvent.click(await screen.findByRole('button', { name: /My Local/ }));
+    await userEvent.type(screen.getByLabelText('API key (optional)'), 'bad-key');
+    await userEvent.click(screen.getByRole('button', { name: 'Save provider' }));
+    expect(await screen.findByText(/The provider was saved, but the API key was not stored: Key rejected by the runtime/)).toBeTruthy();
+    expect(screen.queryByText('Provider saved.')).toBeNull();
+    expect(calls.some((c) => c.key === 'POST /api/v1/providers/my-local/key')).toBe(true);
+  });
+
+  it('says the change takes effect on restart or reload when the runtime did not reload', async () => {
+    renderProviders({
+      'GET /api/v1/providers': () => json({ providers: [MY_LOCAL] }),
+      'PUT /api/v1/providers/my-local': () => json({ configured: true, reloaded: false }),
+    });
+    await userEvent.click(await screen.findByRole('button', { name: /My Local/ }));
+    await userEvent.click(screen.getByRole('button', { name: 'Save provider' }));
+    expect(await screen.findByText('Provider saved. It takes effect when the runtime restarts or reloads.')).toBeTruthy();
+  });
+});
+
+describe('OAuth poll failure and expiry', () => {
+  it('shows the status error with retry and cancel, and stops saying it is waiting', async () => {
+    let polls = 0;
+    renderProviders({
+      'GET /api/v1/providers': () => json({ providers: [GITLAB] }),
+      'POST /api/v1/providers/gitlab/oauth': () => json({
+        attempt_id: 'att-2', url: 'https://gitlab.example/oauth', instructions: null, mode: 'auto', paste: false, expires: null,
+      }),
+      'GET /api/v1/providers/gitlab/oauth/att-2': () => {
+        polls += 1;
+        return apiError(503, 'runtime_unavailable');
+      },
+      'DELETE /api/v1/providers/gitlab/oauth/att-2': () => json({ status: 'ok' }),
+    });
+    await userEvent.click(await screen.findByRole('button', { name: /GitLab/ }));
+    await userEvent.click(screen.getByRole('button', { name: 'Start sign-in' }));
+    expect(await screen.findByText(/AI runtime is not reachable/)).toBeTruthy();
+    expect(screen.queryByText('Waiting for the sign-in to finish…')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Cancel sign-in' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Retry' })).toBeTruthy();
+    expect(polls).toBeGreaterThan(0);
+  });
+
+  it('shows the expired state once the attempt expiry has passed, without a server status', async () => {
+    const past = Math.floor((Date.now() - 1_000) / 1000);
+    renderProviders({
+      'GET /api/v1/providers': () => json({ providers: [GITLAB] }),
+      'POST /api/v1/providers/gitlab/oauth': () => json({
+        attempt_id: 'att-3', url: 'https://gitlab.example/oauth', instructions: null, mode: 'auto', paste: false, expires: past,
+      }),
+      'GET /api/v1/providers/gitlab/oauth/att-3': () => json({ status: 'pending' }),
+    });
+    await userEvent.click(await screen.findByRole('button', { name: /GitLab/ }));
+    await userEvent.click(screen.getByRole('button', { name: 'Start sign-in' }));
+    expect(await screen.findByText('The sign-in expired. Start again.')).toBeTruthy();
+  });
+});

@@ -11,11 +11,13 @@ thin client over it.
 
 The GUI is a React + TypeScript single-page app in `web/` (Mantine, TanStack Query, React Router, i18next). It has a
 login and first-run setup screen, a password change, and an authenticated shell with ten sections in a collapsible,
-keyboard-accessible sidebar. Light, dark and system colour schemes are available. Only **Overview** is implemented: it
-shows real controller, runtime, web and project state from the management API. Controller, runtime, web and project
+keyboard-accessible sidebar. Light, dark and system colour schemes are available. **Overview** shows real controller,
+runtime, web and project state from the management API. **AI Providers** lists the runtime's providers (connected
+first, searchable, with a connected-only filter) and connects them with an API key or a sign-in, adds custom providers,
+and offers advanced JSON; see "AI Providers" below. Controller, runtime, web and project
 states come from the status snapshot: they update from the live event stream when it is delivering, and every 15 seconds
 otherwise. Engram state polls every 15 seconds. The project list (names and repositories) and the runtime version load
-once per page view; use Refresh to reload them. The other nine sections are honest "not available yet" placeholders;
+once per page view; use Refresh to reload them. The other eight sections are honest "not available yet" placeholders;
 no data is invented. Ordinary users never see raw JSON, package names or CLI syntax. The reusable schema-validated
 JSON editor is a component for later settings screens.
 
@@ -68,6 +70,40 @@ Content Security Policy: `default-src 'self'; style-src 'self' 'unsafe-inline'; 
 Scripts are limited to same-origin files (no inline scripts, no `eval`, which is why the colour scheme is applied by the
 static `color-scheme.js` file). `style-src 'self' 'unsafe-inline'` is the one relaxation, needed because Mantine injects
 `<style>` elements and `style` attributes at runtime. Nothing is loaded from a remote origin, so the GUI works offline.
+
+### AI Providers page
+
+The page lists the providers the pinned runtime reports (`GET /api/v1/providers`). Connected providers come first; a
+search box and a "Connected only" filter narrow the list. A runtime that is down or still loading shows a retryable
+error, not an empty list.
+
+- **Connect with an API key.** The key is sent once to the runtime's credential store and the field is cleared on every
+  outcome. The page never shows a stored key. Form fields the provider asks for (text, select, yes/no) are shown; a
+  field of another type blocks submission with a note.
+- **Sign in (OAuth) and external sign-ins.** The page shows the sign-in link (opened in a new tab) and the runtime's
+  instructions, and checks the attempt about every 2 seconds. The checks stop when the attempt finishes, when the
+  expiry the runtime gives passes (or 15 minutes after the start when it gives none), or when a check fails; a failed
+  check shows the error with Retry and Cancel. An expired attempt shows an expired message and starts again from the
+  sign-in button. When the runtime asks for it, paste the code or the full redirect URL to finish; the code stays in the
+  field until the runtime answers, so a rejected code can be corrected. A device flow's code is part of the
+  instructions. Success is shown only once the runtime reports it.
+- **Environment variables** are shown as information only ("set NAME in the runtime environment"); this console cannot
+  change them, and command sign-ins are not offered.
+- **Disconnect** asks for confirmation. Environment connections cannot be removed here.
+- **Custom providers.** An OpenAI- or Anthropic-compatible endpoint with a name, an editable slug id, an endpoint URL,
+  model ids and an optional API key. The configuration is saved first; the key is stored after it, and a failed key
+  step is reported as a partial failure, and the typed key is not kept. Model discovery is offered only for saved
+  OpenAI-compatible providers (not for a provider still being created, and not for Anthropic ones); Anthropic model ids
+  are entered by hand. When the runtime reports that it did not reload, the page says the change takes effect on restart
+  or reload. After a new provider is saved, the page selects it, so a further save edits it rather than creating another.
+- **Known providers** accept only an endpoint override. A change that would send stored credentials to another endpoint
+  is refused until you confirm it explicitly. The confirmation resends without the typed key, and the page says the key
+  was not stored so it can be entered again.
+- **Advanced JSON** (under "Advanced JSON") edits the provider configuration directly. Stored secrets are hidden and
+  kept on save. A save that conflicts with a newer configuration (409) reloads the document from the runtime and asks
+  you to review it and save again; your unsaved text is replaced by the current one.
+
+Not yet in the GUI: the setup wizard (Issue #126) and command sign-ins.
 
 Scope limits: one administrator, password login, no OIDC, no multi-user or RBAC, and no second controller.
 
@@ -223,7 +259,9 @@ sign-ins go to OpenCode's own credential store through its API; this service sto
 Environment connections are read-only here.
 
 - **Connect.** A key is sent once to the runtime and not echoed. OAuth starts an attempt; a pasted code or redirect
-  URL completes it (remote hosts use the paste flow). Device flows need network access to the provider.
+  URL completes it (remote hosts use the paste flow). Device flows need network access to the provider. The GUI polls
+  an attempt only until it is terminal, its expiry passes (`time.expires` in epoch milliseconds; values below 1e12 are
+  read as seconds; no expiry means 15 minutes from the start), or a poll fails.
 - **Custom providers.** `PUT providers/{id}` saves an `openai` or `anthropic` compatible provider (base URL, optional
   model ids) into the managed `opencode.json`, then asks the running runtime to reload it. A known provider accepts only
   an endpoint override (`base_url`). Removing a provider or model id is refused while a role or the default model still
@@ -298,7 +336,7 @@ pending change means `apply` (or a restart) is needed.
 - The default `bind` is `0.0.0.0` (all interfaces). For a reverse proxy on the same host, bind loopback
   (`127.0.0.1`); for one on another host, bind the private interface and list only that proxy in `trusted_proxies`
   (see Reverse proxy). Otherwise firewall the port.
-- The GUI covers only Overview and the account screens in this release; the other sections are placeholders. `web/dist`
+- The GUI covers Overview, AI Providers and the account screens in this release; the other sections are placeholders. `web/dist`
   is served same-origin only when present, and the not-installed page is shown otherwise (packaging is Issue #127).
   No OIDC, multi-user accounts, RBAC or second controller.
 - Not verified against live systemd: the web unit, `systemd-run` launch of the apply unit, the `apply` restart path

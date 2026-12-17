@@ -799,14 +799,14 @@ export interface components {
              * Clear Base Url
              * @default false
              */
-            clear_base_url: boolean;
+            clear_base_url?: boolean;
             /** Compatibility */
             compatibility?: ("openai" | "anthropic") | null;
             /**
              * Keep Credentials
              * @default false
              */
-            keep_credentials: boolean;
+            keep_credentials?: boolean;
             /** Models */
             models?: string[] | null;
             /** Name */

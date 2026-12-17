@@ -4,8 +4,8 @@
   "type": "module",
   "description": "Generates web/src/api/schema.d.ts from web/openapi.json (dev only; not a runtime dependency)",
   "scripts": {
-    "api:generate": "openapi-typescript ../../openapi.json -o ../../src/api/schema.d.ts",
-    "api:check": "openapi-typescript ../../openapi.json -o ../../src/api/schema.d.ts --check"
+    "api:generate": "openapi-typescript ../../openapi.json -o ../../src/api/schema.d.ts --default-non-nullable false",
+    "api:check": "openapi-typescript ../../openapi.json -o ../../src/api/schema.d.ts --check --default-non-nullable false"
   },
   "devDependencies": {
     "openapi-typescript": "7.13.0",

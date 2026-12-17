@@ -36,11 +36,13 @@ function problemText(problem: FieldError, t: TFunction): string {
  * Reusable advanced JSON editor: edits raw JSON text, validates it against a schema on every change and shows
  * field-level errors. It does not save anything itself; `onValidChange` receives only a valid parsed value.
  */
-export function JsonEditor({ label, initialText, schema, onValidChange }: {
+export function JsonEditor({ label, initialText, schema, onValidChange, onInvalid }: {
   label: string;
   initialText: string;
   schema: JsonSchema;
   onValidChange?: (value: unknown) => void;
+  /** Called when an edit leaves the text invalid, so a caller never keeps an earlier valid value as current. */
+  onInvalid?: () => void;
 }) {
   const { t } = useTranslation();
   const [text, setText] = useState(initialText);
@@ -52,6 +54,8 @@ export function JsonEditor({ label, initialText, schema, onValidChange }: {
     const parsed = parseJson(next);
     if (parsed.ok && validateAgainstSchema(parsed.value, schema).length === 0) {
       onValidChange?.(parsed.value);
+    } else {
+      onInvalid?.();
     }
   };
 
