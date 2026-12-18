@@ -7,6 +7,7 @@ import ipaddress
 import json
 import os
 import shutil
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -1780,6 +1781,26 @@ class ModelCatalogTests(ProviderRuntimeFixture):
         self.assertIn(('local', 'keep'), rows, 'a model still in the managed config keeps its row')
         self.assertNotIn(('local', 'drop'), rows, 'a model removed from a kept provider loses its row')
         self.assertEqual(rows[('local', 'keep')]['alias_of'], 'groq/llama')
+
+    def test_provider_put_model_removal_purges_rows_and_alias_records(self):
+        # B1: the AI Providers form (provider_put with a models list) removes a model id the same way advanced JSON does:
+        # its catalog row and alias record go, and a later role on the removed id is refused as not in the catalog.
+        self.refresh()
+        self.write_config({'local': {'name': 'L', 'package': mgmt.COMPAT_PACKAGES['openai'],
+                                     'settings': {'baseURL': 'https://a.example/v1'}}})
+        with mock.patch.object(mgmt, 'runtime_call', side_effect=self.stub_models):
+            mgmt.provider_model_put(self.root, 'local', 'x', {'alias_of': 'groq/llama'})
+            self.assertEqual(storage.read_model_catalog(self.db)[('local', 'x')]['alias_of'], 'groq/llama')
+            mgmt.provider_put(self.root, 'local', {'models': []})
+            self.assertNotIn(('local', 'x'), storage.read_model_catalog(self.db))
+            with self.assertRaises(mgmt.ProviderRefusal):
+                mgmt.roles_set(self.root, 'oracle', 'local/x')
+            # Re-adding the id as a plain model must not bring the old alias back: the alias record is gone.
+            mgmt.provider_put(self.root, 'local', {'models': ['x']})
+        conn = sqlite3.connect(self.db)
+        self.addCleanup(conn.close)
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM model_aliases WHERE provider = 'local' AND model = 'x'")
+                         .fetchone()[0], 0, 'the alias record went with the removed id')
 
     def test_non_finite_runtime_numbers_are_not_stored(self):
         nan = float('nan')

@@ -81,7 +81,9 @@ def write_role(target: Path, role: str, model, variant=None, check=None) -> None
 
     Refuses a missing database, a schema other than the release's (never upgrades here: only the controller's locked
     activation upgrades it and imports the OMO roles, issue #118), an unknown role, or a malformed model/variant.
-    check(tx), when given, runs inside the same write transaction before the row is set; it raises ValueError to refuse.
+    check(tx), when given, runs inside the same write transaction before the row is set. A ValueError it raises refuses
+    the write as LifecycleError; any other exception it raises (e.g. a ProviderRefusal) also rolls the transaction back
+    and propagates unchanged to the caller.
     Raises LifecycleError with the user-facing message. Callers own the agent-session refusal (refuse_agent).
     """
     import native_agents

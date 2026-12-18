@@ -339,9 +339,13 @@ Environment connections are read-only here.
   which copies the catalog model's limit, capabilities and prices but not its variants. An alias is refused when its
   source lacks the modalities or the tools/temperature flags, and a cost is copied only when the source knows both
   base prices. A custom model's stored `variants` are only what was written; the runtime may add defaults, which appear
-  after the next refresh (the UI refreshes the catalog after saving). Known providers take no model writes. `DELETE` of
-  a model is refused (409 `refused`) while a role or the default model uses it. Removing a custom provider also removes
-  its catalog rows and alias records.
+  after the next refresh. A save or delete refetches the catalog and the provider list in the UI. A custom-mode save
+  replaces the whole model entry, so hand-written per-model keys added via advanced JSON (e.g. `options`) are dropped.
+  Known providers take no model writes. `DELETE` of a model is refused (409 `refused`) while a role or the default
+  model uses it. Removing a custom provider, or a model id from it (by this form, by `PUT providers/{id}` or by advanced
+  JSON), also removes that model's catalog row and alias record. A single model PUT or DELETE writes the managed config
+  first; if the catalog write then fails, the old row or alias link stays until the next refresh rebuilds the rows, and
+  an alias link may need to be saved again.
 - **Model discovery.** `POST providers/{id}/models/discover` lists `<base_url>/models` for an `openai` provider. It never
   sends a chat request, and it refuses redirects so the key is never sent to another host. It reaches any host the
   administrator configured, including link-local and LAN addresses; no address range is blocked. The key is the bound

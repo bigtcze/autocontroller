@@ -1386,7 +1386,20 @@ def provider_put(install_root: Path, provider_id: str, body: dict) -> dict:
             # The entry being written is the only one whose base URL is checked here; the rest of the file is untouched.
             _check_base_urls(provider_id, entry, ManagementError)
             providers[provider_id] = entry
-        _write_managed(install_root, {**doc, 'providers': providers}, expected_raw=raw)
+        # Model ids the save removes lose their catalog rows and alias records. The gate opens before the file write
+        # (a refused database changes nothing); removing the whole entry is provider_delete's purge, not this one.
+        import storage
+        removed = _removed_model_ids(current, entry) if custom and entry is not None else []
+        store = _catalog_store(install_root) if removed and (install_root / 'state' / storage.DB_NAME).exists() \
+            else None
+        try:
+            _write_managed(install_root, {**doc, 'providers': providers}, expected_raw=raw)
+            if store is not None:
+                with store.write() as tx:
+                    _delete_removed_models(tx, {provider_id: removed})
+        finally:
+            if store is not None:
+                store.close()
         if custom:
             applied = _apply_saved(install_root, provider_id, present=entry is not None)
         else:
@@ -1661,6 +1674,22 @@ def _catalog_store(install_root: Path):
         raise _refusal(exc) from exc
 
 
+def _removed_model_ids(old, new) -> list[str]:
+    """Model ids that a custom provider entry loses when it changes from `old` to `new` (both may be None)."""
+    if not _is_custom(old):
+        return []
+    kept = set(((new or {}).get('models') or {}).keys()) if isinstance(new, dict) else set()
+    return sorted(set((old.get('models') or {}).keys()) - kept)
+
+
+def _delete_removed_models(tx, removed_models: dict) -> None:
+    """Inside an open catalog write: drop the rows and alias records of {provider: [model ids]} a custom provider no
+    longer declares. Callers open the gate before the managed-config write and run this in the same unit of work."""
+    for pid, ids in removed_models.items():
+        for model_id in ids:
+            tx.delete_model(pid, model_id)
+
+
 def _catalog_row(provider_id: str, model_id: str, entry_model: dict) -> dict:
     """The catalog row of one managed custom model: the managed entry read as a runtime row and normalized by the same
     function as a refresh, so both produce one shape. Variants are exactly what was written; the runtime may add
@@ -1890,9 +1919,10 @@ def provider_config_write(install_root: Path, revision: str, providers) -> dict:
         # file write, so a refused database changes nothing. No database means no rows to purge.
         import storage
         removed = sorted(pid for pid, old in current.items() if _is_custom(old) and pid not in restored)
-        # A kept custom provider may lose model ids: those models' catalog rows and alias records go too.
-        removed_models = {pid: sorted(set((old.get('models') or {})) - set((restored.get(pid) or {}).get('models') or {}))
-                          for pid, old in current.items() if _is_custom(old) and pid in restored}
+        # A kept custom provider may lose model ids: those models' rows and alias records go in the same transaction
+        # (the shared _delete_removed_models), after the file is written, like the removed providers above.
+        removed_models = {pid: _removed_model_ids(old, restored.get(pid)) for pid, old in current.items()
+                          if _is_custom(old) and pid in restored}
         removed_models = {pid: ids for pid, ids in removed_models.items() if ids}
         touched = removed or removed_models
         store = _catalog_store(install_root) if touched and (install_root / 'state' / storage.DB_NAME).exists() \
@@ -1903,9 +1933,7 @@ def provider_config_write(install_root: Path, revision: str, providers) -> dict:
                 with store.write() as tx:
                     for pid in removed:
                         tx.delete_provider_models(pid)
-                    for pid, ids in removed_models.items():
-                        for model_id in ids:
-                            tx.delete_model(pid, model_id)
+                    _delete_removed_models(tx, removed_models)
         finally:
             if store is not None:
                 store.close()
@@ -2346,32 +2374,35 @@ def models_refresh(install_root: Path) -> dict:
         raise RuntimeUnavailable('runtime model list is malformed')
     if not items:
         raise RuntimeUnavailable('the runtime model catalog is not ready yet; retry')
-    _, doc = _read_managed(install_root)
-    managed = doc.get('providers') or {}
-    rows = {}
-    for item in items:
-        normalized = _normalize_model(item) if isinstance(item, dict) else None
-        if normalized is not None:
-            rows[(normalized['provider'], normalized['id'])] = normalized
-    # The managed config is authoritative for the declared models of a custom provider: each gets its row from its
-    # managed entry (status 'custom', declared metadata), whether or not the runtime lists it. Only the variants come
-    # from the runtime, when it lists the model; otherwise the declared variants stand.
-    for pid, entry in managed.items():
-        if not _is_custom(entry):
-            continue
-        for model_id, declared in (entry.get('models') or {}).items():
-            row = _catalog_row(pid, model_id, declared)
-            listed = rows.get((pid, model_id))
-            if listed is not None:
-                row['variants'] = listed['variants']
-                row['capabilities']['reasoning'] = bool(listed['variants'])
-            rows[(pid, model_id)] = row
-    store = _catalog_store(install_root)
-    try:
-        with store.write() as tx:
-            tx.replace_model_catalog(rows)
-    finally:
-        store.close()
+    # The managed config is read and the catalog replaced under the provider write lock, so a provider write cannot
+    # change the declared models between the read and the replace. The runtime GET above stays outside the lock.
+    with _provider_write_lock():
+        _, doc = _read_managed(install_root)
+        managed = doc.get('providers') or {}
+        rows = {}
+        for item in items:
+            normalized = _normalize_model(item) if isinstance(item, dict) else None
+            if normalized is not None:
+                rows[(normalized['provider'], normalized['id'])] = normalized
+        # The managed config is authoritative for the declared models of a custom provider: each gets its row from its
+        # managed entry (status 'custom', declared metadata), whether or not the runtime lists it. Only the variants
+        # come from the runtime, when it lists the model; otherwise the declared variants stand.
+        for pid, entry in managed.items():
+            if not _is_custom(entry):
+                continue
+            for model_id, declared in (entry.get('models') or {}).items():
+                row = _catalog_row(pid, model_id, declared)
+                listed = rows.get((pid, model_id))
+                if listed is not None:
+                    row['variants'] = listed['variants']
+                    row['capabilities']['reasoning'] = bool(listed['variants'])
+                rows[(pid, model_id)] = row
+        store = _catalog_store(install_root)
+        try:
+            with store.write() as tx:
+                tx.replace_model_catalog(rows)
+        finally:
+            store.close()
     return {'refreshed': len(rows), 'source': 'runtime'}
 
 

@@ -724,14 +724,15 @@ def create_app(install_root: Path, web: dict) -> FastAPI:
     def models_refresh_route():
         return _call(mgmt.models_refresh, root)
 
-    @app.put(f'{API_PREFIX}/providers/{{provider_id}}/models/{{model_id}}', dependencies=[Depends(_require_csrf)],
+    # model_id is a path parameter so ids with a slash (e.g. Qwen/Qwen2.5-7B, which _model_id allows) reach the handler.
+    @app.put(f'{API_PREFIX}/providers/{{provider_id}}/models/{{model_id:path}}', dependencies=[Depends(_require_csrf)],
               response_model=ProviderWriteOut,
               responses={**ERR_UNAUTH, **ERR_MUTATION, **ERR_NOT_FOUND, **ERR_PROVIDER_CONFLICT, **ERR_RUNTIME,
                          **ERR_PROVIDER, **ERR_BODY, **ERR_SETTINGS})
     def provider_model_put_route(provider_id: str, model_id: str, body: ProviderModelIn):
         return _call(mgmt.provider_model_put, root, provider_id, model_id, body.model_dump(exclude_none=True))
 
-    @app.delete(f'{API_PREFIX}/providers/{{provider_id}}/models/{{model_id}}', dependencies=[Depends(_require_csrf)],
+    @app.delete(f'{API_PREFIX}/providers/{{provider_id}}/models/{{model_id:path}}', dependencies=[Depends(_require_csrf)],
                 response_model=ProviderWriteOut,
                 responses={**ERR_UNAUTH, **ERR_MUTATION, **ERR_NOT_FOUND, **ERR_PROVIDER_CONFLICT, **ERR_RUNTIME,
                            **ERR_BODY})

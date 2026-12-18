@@ -646,6 +646,27 @@ class SlicePlusWebTests(WebTestBase):
         status, _, raw = server.request('PUT', '/api/v1/providers/example-provider/models/m',
                                         {'name': 'M'}, headers=headers)
         self.assertEqual(status, 403, 'a custom model write needs CSRF too')
+        # Model ids may contain a slash (_model_id allows it): the path converter routes it to the handler, not a 404.
+        import managed_runtime
+        import management as mgmt
+        config = managed_runtime.runtime_base(root) / 'config' / 'opencode.json'
+        config.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        config.write_text(json.dumps({'providers': {'example-provider': {
+            'name': 'E', 'package': mgmt.COMPAT_PACKAGES['openai'], 'settings': {'baseURL': 'https://a.example/v1'}}}}),
+            encoding='utf-8')
+        mutate = {**headers, 'X-CSRF-Token': csrf}
+        slash = {'name': 'Qwen', 'limit': {'context': 1000, 'output': 100},
+                 'capabilities': {'tools': True, 'temperature': True, 'input': ['text'], 'output': ['text']}}
+        status, _, raw = server.request('PUT', '/api/v1/providers/example-provider/models/Qwen/Qwen2.5-7B', slash,
+                                        headers=mutate)
+        self.assertEqual(status, 200, raw)
+        self.assertIn('Qwen/Qwen2.5-7B', json.loads(config.read_text(encoding='utf-8'))['providers']
+                      ['example-provider']['models'])
+        status, _, raw = server.request('DELETE', '/api/v1/providers/example-provider/models/Qwen/Qwen2.5-7B',
+                                        headers={**mutate, 'Content-Type': 'application/json'})
+        self.assertEqual(status, 200, raw)
+        self.assertNotIn('Qwen/Qwen2.5-7B', json.loads(config.read_text(encoding='utf-8'))['providers']
+                         ['example-provider'].get('models', {}))
 
     def test_roles_write_is_refused_for_a_schema_one_database_and_nothing_changes(self):
         root, server = self.fixture_install()

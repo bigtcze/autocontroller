@@ -1069,10 +1069,6 @@ class WebRuntimeTests(unittest.TestCase):
         self.assertEqual(status, 200, raw)
         self.assertEqual(json.loads(raw)['roles']['orchestrator'], {'model': 'fixture/fixture-alt', 'variant': 'high'})
 
-        # The selected role takes effect in the deterministic provider request (the runtime reads the rows at start,
-        # so the runtime restarts with the role the web service just wrote).
-        self.rt.stop()
-        self.rt.start()
         # All five roles are set through the web API with distinct model/variant combos from the fixture's catalog.
         # Each role then runs directly (`run --agent <role>`, which a subagent role supports), and its own deterministic
         # request must carry that role's model and reasoning_effort (the explorer has no variant: none is sent).
