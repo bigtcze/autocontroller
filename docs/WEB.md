@@ -328,8 +328,11 @@ Environment connections are read-only here.
   models: each one gets its row from its managed entry (`status: custom`, its metadata and the undeclared-cache rule
   below) whether or not the runtime lists it, and only its `variants` (and the `reasoning` flag derived from them) come
   from the runtime when it lists the model, otherwise from the declared variants. A known provider that the runtime no
-  longer lists is purged, even if it has an endpoint override. Alias records are independent of refresh: a refresh
-  never removes them. Each `GET models` row carries `alias_of` (`'provider/model'` or null). The catalog stores only
+  longer lists is purged, even if it has an endpoint override. Any other runtime row of a managed custom provider (a
+  model the config no longer declares) is dropped, so a stale listing cannot bring a removed model back. While provider
+  changes are pending apply (`pending.providers` is true or unknown), a refresh is refused `409 refused` ("apply them
+  first, then refresh the catalog") and writes nothing. Alias records are independent of refresh: a refresh never
+  removes them. Each `GET models` row carries `alias_of` (`'provider/model'` or null). The catalog stores only
   metadata: name, family, limits, capability flags, reasoning variant ids and input/output prices, with unknown values
   `null`. It never stores settings, headers or secrets. A cold runtime (empty or 404 answer) is `503 runtime_unavailable`
   and leaves the catalog untouched. `GET models` reads the cache. `PUT roles/{role}` accepts only a model in the catalog
@@ -343,9 +346,10 @@ Environment connections are read-only here.
   replaces the whole model entry, so hand-written per-model keys added via advanced JSON (e.g. `options`) are dropped.
   Known providers take no model writes. `DELETE` of a model is refused (409 `refused`) while a role or the default
   model uses it. Removing a custom provider, or a model id from it (by this form, by `PUT providers/{id}` or by advanced
-  JSON), also removes that model's catalog row and alias record. A single model PUT or DELETE writes the managed config
-  first; if the catalog write then fails, the old row or alias link stays until the next refresh rebuilds the rows, and
-  an alias link may need to be saved again.
+  JSON), also removes that model's catalog row and alias record. A single model PUT or DELETE, and a provider save or
+  delete that removes models, writes the managed config first; if the catalog write then fails (a database error after
+  the file write), the old row or alias link stays until the next refresh rebuilds the rows, and an alias link may need
+  to be saved again. The provider write itself reports the error (a bare 500 for an unexpected database failure).
 - **Model discovery.** `POST providers/{id}/models/discover` lists `<base_url>/models` for an `openai` provider. It never
   sends a chat request, and it refuses redirects so the key is never sent to another host. It reaches any host the
   administrator configured, including link-local and LAN addresses; no address range is blocked. The key is the bound

@@ -1704,7 +1704,8 @@ class ModelCatalogTests(ProviderRuntimeFixture):
         # A hand-written declared model with wrong-typed fields (advanced JSON checks only the top level) must not fail
         # the refresh: each wrong field comes out as unknown.
         stored = json.loads((self.config / 'opencode.json').read_text(encoding='utf-8'))
-        stored['providers']['local']['models']['odd'] = {'modelID': 5, 'name': 7, 'variants': 5, 'limit': 'x',
+        stored['providers']['local']['models']['odd'] = {'modelID': 5, 'name': 7, 'variants': 5,
+                                                         'limit': {'context': 1000.5, 'output': True},
                                                          'capabilities': {'input': 5, 'output': 'text'}, 'cost': 'free'}
         (self.config / 'opencode.json').write_text(json.dumps(stored), encoding='utf-8')
         self.catalog_rows = [dict(RUNTIME_MODEL, providerID='other', id='x')]
@@ -1715,6 +1716,8 @@ class ModelCatalogTests(ProviderRuntimeFixture):
         odd = storage.read_model_catalog(self.db)[('local', 'odd')]
         self.assertEqual((odd['status'], odd['name'], odd['variants'], odd['capabilities']['input'], odd['cost']),
                          ('custom', 'odd', [], [], None), 'a wrong-typed declared field is unknown, not an error')
+        self.assertEqual(set(odd['limit'].values()), {None}, 'a fractional or boolean limit is unknown (GET models types '
+                         'limits as integers)')
         # The runtime now lists the managed custom model with its own cache 0; its managed cost declares no cache, so the
         # catalog keeps the cache prices unknown (null) rather than the runtime's invented zero. The alias is listed too.
         self.catalog_rows = [dict(RUNTIME_MODEL, providerID='local', id='mine'),
@@ -1752,6 +1755,50 @@ class ModelCatalogTests(ProviderRuntimeFixture):
         self.assertIn(('local', 'mine'), storage.read_model_catalog(self.db))
         self.assertNotIn(('groq', 'llama'), storage.read_model_catalog(self.db),
                          'a known provider the runtime does not list is purged even with an endpoint override')
+
+    def test_refresh_while_a_provider_write_holds_the_lock_is_refused_busy(self):
+        # A refresh reads the managed config under the provider lock, so a concurrent write makes it busy, not queued.
+        self.assertTrue(mgmt.PROVIDER_LOCK.acquire(blocking=False))
+        try:
+            with self.assertRaises(mgmt.SettingsBusy):
+                self.refresh()
+        finally:
+            mgmt.PROVIDER_LOCK.release()
+        self.assertEqual(self.refresh(), {'refreshed': 1, 'source': 'runtime'}, 'the lock is released after the write')
+
+    def test_a_stale_runtime_listing_never_brings_removed_models_back(self):
+        # B1: the runtime still lists a model and a provider that were just removed (the save waits for apply). While
+        # changes are pending a refresh is refused, so the removed model is not stored; once applied, the stale row of an
+        # undeclared model is dropped and roles cannot select it.
+        self.write_config({'local': {'name': 'L', 'package': mgmt.COMPAT_PACKAGES['openai'],
+                                     'settings': {'baseURL': 'https://a.example/v1'},
+                                     'models': {'x': {'modelID': 'x', 'name': 'X'}}}})
+        with mock.patch.object(mgmt, 'runtime_call', side_effect=self.stub_models):
+            mgmt.provider_model_put(self.root, 'local', 'x', {'name': 'X', 'limit': {'context': 1000, 'output': 100},
+                                                               'capabilities': {'tools': True, 'temperature': True,
+                                                                                'input': ['text'], 'output': ['text']}})
+        self.catalog_rows = [dict(RUNTIME_MODEL, providerID='local', id='x'), RUNTIME_MODEL]
+        pending_live = {'pid': 7, 'started': 99, 'providers_sha256': 'a' * 64}
+        with mock.patch.object(mgmt, '_runtime_record', return_value=pending_live), \
+                mock.patch.object(mgmt, '_providers_now', return_value='p' * 64):
+            with self.assertRaises(mgmt.ProviderRefusal):
+                self.refresh()
+        self.assertIn(('local', 'x'), storage.read_model_catalog(self.db), 'a refused refresh writes nothing')
+        # The model is removed through the real delete path (a stopped controller applies it at once), and the runtime
+        # still lists it in the stale listing; the live runtime then serves the file as it now is.
+        with mock.patch.object(mgmt, 'runtime_call', side_effect=self.stub_models), \
+                mock.patch('lifecycle.controller_running', return_value=False):
+            mgmt.provider_model_delete(self.root, 'local', 'x')
+        applied_live = dict(pending_live, providers_sha256='p' * 64)
+        with mock.patch.object(mgmt, '_runtime_record', return_value=applied_live), \
+                mock.patch.object(mgmt, '_providers_now', return_value='p' * 64):
+            self.refresh()
+        rows = storage.read_model_catalog(self.db)
+        self.assertNotIn(('local', 'x'), rows, 'an undeclared model of a managed custom provider is not stored')
+        self.assertIn(('groq', 'llama'), rows)
+        with mock.patch.object(mgmt, 'runtime_call', side_effect=self.stub_models):
+            with self.assertRaises(mgmt.ProviderRefusal):
+                mgmt.roles_set(self.root, 'oracle', 'local/x')
 
     def test_advanced_json_removal_purges_only_the_removed_custom_provider(self):
         self.refresh()

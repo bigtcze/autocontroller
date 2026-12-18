@@ -1388,10 +1388,8 @@ def provider_put(install_root: Path, provider_id: str, body: dict) -> dict:
             providers[provider_id] = entry
         # Model ids the save removes lose their catalog rows and alias records. The gate opens before the file write
         # (a refused database changes nothing); removing the whole entry is provider_delete's purge, not this one.
-        import storage
         removed = _removed_model_ids(current, entry) if custom and entry is not None else []
-        store = _catalog_store(install_root) if removed and (install_root / 'state' / storage.DB_NAME).exists() \
-            else None
+        store = _purge_store(install_root, bool(removed))
         try:
             _write_managed(install_root, {**doc, 'providers': providers}, expected_raw=raw)
             if store is not None:
@@ -1470,9 +1468,7 @@ def provider_delete(install_root: Path, provider_id: str) -> dict:
         # A removed custom provider's catalog rows and alias records go too; the schema gate runs before any change.
         # The gate opens before any credential is destroyed, so a database refusal leaves credentials and config alone.
         # With no controller.db there are no catalog rows to purge (every catalog write needs the database).
-        import storage
-        has_db = (install_root / 'state' / storage.DB_NAME).exists()
-        store = _catalog_store(install_root) if is_custom and has_db else None
+        store = _purge_store(install_root, is_custom)
         try:
             for credential in credentials:
                 try:
@@ -1680,6 +1676,15 @@ def _removed_model_ids(old, new) -> list[str]:
         return []
     kept = set(((new or {}).get('models') or {}).keys()) if isinstance(new, dict) else set()
     return sorted(set((old.get('models') or {}).keys()) - kept)
+
+
+def _purge_store(install_root: Path, wanted: bool):
+    """The catalog store for a purge that is needed (`wanted`), or None. Without a controller.db there are no catalog
+    rows or alias records to purge, so no gate runs (every catalog write needs the database)."""
+    import storage
+    if not wanted or not (install_root / 'state' / storage.DB_NAME).exists():
+        return None
+    return _catalog_store(install_root)
 
 
 def _delete_removed_models(tx, removed_models: dict) -> None:
@@ -1917,7 +1922,6 @@ def provider_config_write(install_root: Path, revision: str, providers) -> dict:
                     _refuse_if_referenced(install_root, doc, pid, removed)
         # Providers the advanced JSON removes lose their catalog rows and alias records; the schema gate runs before the
         # file write, so a refused database changes nothing. No database means no rows to purge.
-        import storage
         removed = sorted(pid for pid, old in current.items() if _is_custom(old) and pid not in restored)
         # A kept custom provider may lose model ids: those models' rows and alias records go in the same transaction
         # (the shared _delete_removed_models), after the file is written, like the removed providers above.
@@ -1925,8 +1929,7 @@ def provider_config_write(install_root: Path, revision: str, providers) -> dict:
                           if _is_custom(old) and pid in restored}
         removed_models = {pid: ids for pid, ids in removed_models.items() if ids}
         touched = removed or removed_models
-        store = _catalog_store(install_root) if touched and (install_root / 'state' / storage.DB_NAME).exists() \
-            else None
+        store = _purge_store(install_root, bool(touched))
         try:
             _write_managed(install_root, {**doc, 'providers': restored}, expected_raw=raw)
             if store is not None:
@@ -2301,6 +2304,14 @@ def _number_or_none(value):
     return value
 
 
+def _int_or_none(value):
+    """A whole-number limit, or None. The web model types limits as integers, so a fractional or boolean value is
+    unknown rather than a value that would make GET models fail."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
 def _dict_or_empty(value) -> dict:
     """A JSON object, or {} for any other type (a wrong-typed value is unknown, not an error)."""
     return value if isinstance(value, dict) else {}
@@ -2332,8 +2343,8 @@ def _normalize_model(row: dict) -> dict | None:
         'model_id': model_name if isinstance(model_name, str) and model_name else model_id,
         'name': row.get('name') if isinstance(row.get('name'), str) else model_id,
         'family': row.get('family') if isinstance(row.get('family'), str) else None,
-        'limit': {'context': _number_or_none(limit.get('context')), 'input': _number_or_none(limit.get('input')),
-                  'output': _number_or_none(limit.get('output'))},
+        'limit': {'context': _int_or_none(limit.get('context')), 'input': _int_or_none(limit.get('input')),
+                  'output': _int_or_none(limit.get('output'))},
         'capabilities': {
             'tools': caps['tools'] if isinstance(caps.get('tools'), bool) else None,
             'temperature': caps['temperature'] if isinstance(caps.get('temperature'), bool) else None,
@@ -2379,11 +2390,26 @@ def models_refresh(install_root: Path) -> dict:
     with _provider_write_lock():
         _, doc = _read_managed(install_root)
         managed = doc.get('providers') or {}
+        # A saved provider change the live runtime does not serve yet (pending apply) leaves the runtime listing stale:
+        # it still has the models and providers that were just removed. Storing that listing would bring them back as
+        # selectable models, so the refresh waits for apply (the same pending notion GET status reports). A pending
+        # state that cannot be decided is refused too (fail closed).
+        pending = pending_providers(_providers_now(install_root), _runtime_record(install_root),
+                                    _json_file(install_root / 'state' / PROVIDERS_LOADED))
+        if pending is not False:
+            raise ProviderRefusal('provider changes are pending apply: apply them first, then refresh the catalog')
         rows = {}
         for item in items:
             normalized = _normalize_model(item) if isinstance(item, dict) else None
-            if normalized is not None:
-                rows[(normalized['provider'], normalized['id'])] = normalized
+            if normalized is None:
+                continue
+            # A declared model of a managed custom provider is stored from its managed entry below, never from the
+            # runtime row; an undeclared model of a managed custom provider is not a catalog model (the config is
+            # authoritative), so a stale runtime row of a removed model is dropped here.
+            entry = managed.get(normalized['provider'])
+            if _is_custom(entry) and normalized['id'] not in (entry.get('models') or {}):
+                continue
+            rows[(normalized['provider'], normalized['id'])] = normalized
         # The managed config is authoritative for the declared models of a custom provider: each gets its row from its
         # managed entry (status 'custom', declared metadata), whether or not the runtime lists it. Only the variants
         # come from the runtime, when it lists the model; otherwise the declared variants stand.

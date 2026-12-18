@@ -643,6 +643,7 @@ class SlicePlusWebTests(WebTestBase):
                                         headers={**headers, 'X-CSRF-Token': csrf})
         self.assertEqual(status, 503, 'no live runtime: refresh reports runtime_unavailable, never a stale success')
         self.assertEqual(json.loads(raw)['error'], 'runtime_unavailable')
+
         status, _, raw = server.request('PUT', '/api/v1/providers/example-provider/models/m',
                                         {'name': 'M'}, headers=headers)
         self.assertEqual(status, 403, 'a custom model write needs CSRF too')
