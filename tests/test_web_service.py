@@ -610,7 +610,7 @@ class SlicePlusWebTests(WebTestBase):
                 tx.replace_model_catalog({(provider, model): {
                     'provider': provider, 'id': model, 'model_id': model, 'name': model, 'family': None,
                     'limit': {'context': 1000, 'input': None, 'output': 100}, 'capabilities': {},
-                    'variants': list(variants), 'cost': None, 'status': 'active'}}, {provider})
+                    'variants': list(variants), 'cost': None, 'status': 'active'}}, set())
         finally:
             store.close()
 
@@ -661,6 +661,21 @@ class SlicePlusWebTests(WebTestBase):
                                         headers={**headers, 'X-CSRF-Token': csrf})
         self.assertEqual(status, 409, raw)
         self.assertIn('schema', json.loads(raw)['detail'])
+        self.assertEqual(db.read_bytes(), before)
+        # A catalog write over the same mismatched database is a 409 refusal too, never an unhandled 500 (B6). The custom
+        # provider must exist in the managed config, so the request reaches the schema gate (not a 404 before it).
+        import managed_runtime
+        import management as mgmt
+        config = managed_runtime.runtime_base(root) / 'config' / 'opencode.json'
+        config.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        config.write_text(json.dumps({'providers': {'example-provider': {
+            'name': 'E', 'package': mgmt.COMPAT_PACKAGES['openai'], 'settings': {'baseURL': 'https://a.example/v1'}}}}),
+            encoding='utf-8')
+        valid = {'name': 'M', 'limit': {'context': 1000, 'output': 100},
+                 'capabilities': {'tools': True, 'temperature': True, 'input': ['text'], 'output': ['text']}}
+        status, _, raw = server.request('PUT', '/api/v1/providers/example-provider/models/m', valid,
+                                        headers={**headers, 'X-CSRF-Token': csrf})
+        self.assertEqual(status, 409, raw)
         self.assertEqual(db.read_bytes(), before)
 
     def test_recovery_without_owned_work_is_409_and_nothing_is_written_while_the_controller_is_stopped(self):

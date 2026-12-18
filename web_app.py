@@ -354,6 +354,7 @@ class CatalogModelOut(_Out):
     variants: list[str]
     cost: dict[str, float | None] | None = None
     status: str | None = None
+    alias_of: str | None = None
     refreshed_at: float | None = None
 
 

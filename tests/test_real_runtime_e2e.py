@@ -1073,13 +1073,32 @@ class WebRuntimeTests(unittest.TestCase):
         # so the runtime restarts with the role the web service just wrote).
         self.rt.stop()
         self.rt.start()
-        self.rt.fixture.script({'text': 'CATALOG-OK'})
-        result = self.rt.launcher('run', '--format', 'json', '--agent', 'orchestrator', '--title', 'catalog', 'hello')
-        self.assertEqual(result.returncode, 0, result.stderr)
-        req = self.rt.fixture.agent_requests('You are Orchestrator')
-        self.assertEqual(len(req), 1)
-        self.assertEqual(req[0]['body']['model'], 'fixture-alt')
-        self.assertEqual(req[0]['body']['reasoning_effort'], 'high')
+        # All five roles are set through the web API with distinct model/variant combos from the fixture's catalog.
+        # Each role then runs directly (`run --agent <role>`, which a subagent role supports), and its own deterministic
+        # request must carry that role's model and reasoning_effort (the explorer has no variant: none is sent).
+        selected = {'orchestrator': ('fixture/fixture-alt', 'high'), 'fixer': ('fixture/fixture', 'low'),
+                    'oracle': ('fixture/fixture-alt', 'low'), 'designer': ('fixture/fixture', 'high'),
+                    'explorer': ('fixture/fixture', None)}
+        for role, (model, variant) in selected.items():
+            body = {'model': model} if variant is None else {'model': model, 'variant': variant}
+            status, _, raw = server.request('PUT', f'/api/v1/roles/{role}', body, headers=write)
+            self.assertEqual(status, 200, raw)
+        # The runtime reads the rows at start, so it restarts with the roles the web service just wrote.
+        self.rt.stop()
+        self.rt.start()
+        markers = {'orchestrator': 'You are Orchestrator', 'fixer': 'You are Fixer', 'oracle': 'You are Oracle',
+                   'designer': 'You are Designer', 'explorer': 'You are Explorer'}
+        for role, (model, variant) in selected.items():
+            self.rt.fixture.script({'text': f'{role.upper()}-OK'})
+            result = self.rt.launcher('run', '--format', 'json', '--agent', role, '--title', f'catalog-{role}', 'hello')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            req = self.rt.fixture.agent_requests(markers[role])
+            self.assertEqual(len(req), 1, f'{role} sends one agent request')
+            self.assertEqual(req[0]['body']['model'], model.split('/', 1)[1], f'{role} runs its selected model')
+            if variant is None:
+                self.assertNotIn('reasoning_effort', req[0]['body'], f'{role} sends no reasoning without a variant')
+            else:
+                self.assertEqual(req[0]['body']['reasoning_effort'], variant, f'{role} sends its selected reasoning')
         self.rt.assert_fixture_paths_only(self)
 
     def _admin(self, root, server):

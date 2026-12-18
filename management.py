@@ -1508,8 +1508,9 @@ def _positive_int(value, field: str) -> int:
 def _non_negative(value, field: str):
     if value is None:
         return None
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
-        raise ManagementError(f'{field} must be a number of zero or more')
+    # NaN and Infinity compare as numbers but are not prices; json would serialize them as non-JSON tokens.
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+        raise ManagementError(f'{field} must be a finite number of zero or more')
     return value
 
 
@@ -1651,28 +1652,25 @@ def _alias_model_entry(install_root: Path, provider_id: str, model_id: str, alia
 
 
 def _catalog_store(install_root: Path):
-    """The controller.db store for a catalog write; the schema gate runs here, before any file is written."""
+    """The controller.db store for a catalog write; the schema gate runs here, before any file is written. A missing or
+    mismatched database is a refusal (409), like every other lifecycle refusal the adapter maps."""
     import lifecycle
-    return lifecycle.open_current_store(install_root, what='the model catalog')
+    try:
+        return lifecycle.open_current_store(install_root, what='the model catalog')
+    except lifecycle.LifecycleError as exc:
+        raise _refusal(exc) from exc
 
 
 def _catalog_row(provider_id: str, model_id: str, entry_model: dict) -> dict:
-    """The normalized catalog metadata of one managed custom model (same shape the runtime refresh stores)."""
-    caps = entry_model['capabilities']
-    cost = (entry_model.get('cost') or [None])[0]
-    # Variants are exactly what was written; the runtime may add defaults, which appear after the next refresh.
-    return {'provider': provider_id, 'id': model_id, 'model_id': entry_model['modelID'], 'name': entry_model['name'],
-            'family': None,
-            'limit': {'context': entry_model['limit'].get('context'), 'input': entry_model['limit'].get('input'),
-                      'output': entry_model['limit'].get('output')},
-            'capabilities': {'tools': caps.get('tools'), 'temperature': caps.get('temperature'),
-                             'input': caps.get('input') or [], 'output': caps.get('output') or [],
-                             'structured_output': None, 'reasoning': bool(entry_model.get('variants'))},
-            'variants': [v['id'] for v in entry_model.get('variants') or []],
-            'cost': ({'input': cost['input'], 'output': cost['output'],
-                      'cache_read': (cost.get('cache') or {}).get('read'),
-                      'cache_write': (cost.get('cache') or {}).get('write')} if cost else None),
-            'status': 'custom'}
+    """The catalog row of one managed custom model: the managed entry read as a runtime row and normalized by the same
+    function as a refresh, so both produce one shape. Variants are exactly what was written; the runtime may add
+    defaults, which appear after the next refresh. A cost with no `cache` keeps its cache prices null (see
+    _normalize_model: the runtime's own zero is not used for a model the user declared)."""
+    as_runtime = {'providerID': provider_id, 'id': model_id, 'modelID': entry_model['modelID'],
+                  'name': entry_model['name'], 'limit': entry_model['limit'],
+                  'capabilities': entry_model['capabilities'], 'variants': entry_model.get('variants') or [],
+                  'cost': entry_model.get('cost') or []}
+    return {**_normalize_model(as_runtime), 'status': 'custom'}
 
 
 def provider_model_delete(install_root: Path, provider_id: str, model_id: str) -> dict:
@@ -1886,7 +1884,21 @@ def provider_config_write(install_root: Path, revision: str, providers) -> dict:
                 removed = set(old.get('models') or {}) - set(kept)
                 if removed and pid in restored:
                     _refuse_if_referenced(install_root, doc, pid, removed)
-        _write_managed(install_root, {**doc, 'providers': restored}, expected_raw=raw)
+        # Providers the advanced JSON removes lose their catalog rows and alias records; the schema gate runs before the
+        # file write, so a refused database changes nothing. No database means no rows to purge.
+        import storage
+        removed = sorted(pid for pid, old in current.items() if _is_custom(old) and pid not in restored)
+        store = _catalog_store(install_root) if removed and (install_root / 'state' / storage.DB_NAME).exists() \
+            else None
+        try:
+            _write_managed(install_root, {**doc, 'providers': restored}, expected_raw=raw)
+            if store is not None:
+                with store.write() as tx:
+                    for pid in removed:
+                        tx.delete_provider_models(pid)
+        finally:
+            if store is not None:
+                store.close()
         applied = _apply_saved(install_root)
         new_raw = managed_config_path(install_root).read_bytes()
     return {'revision': config_revision(new_raw), 'providers': redact(restored), **applied}
@@ -2245,7 +2257,10 @@ _CAPABILITY_MODALITIES = ('text', 'audio', 'image', 'video', 'pdf')
 
 
 def _number_or_none(value):
-    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+    """A finite runtime number, or None (NaN and Infinity are not values the catalog keeps)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return None
+    return value
 
 
 def _normalize_model(row: dict) -> dict | None:
@@ -2296,7 +2311,6 @@ def models_refresh(install_root: Path) -> dict:
 
     A cold runtime (no answer, a 404 or an empty list) is RuntimeUnavailable and leaves the catalog untouched. Only
     model_catalog is written; the managed config and the roles are not changed."""
-    import lifecycle
     try:
         doc = runtime_call(install_root, 'GET', MODEL_LIST_PATH)
     except NotFound as exc:
@@ -2306,19 +2320,39 @@ def models_refresh(install_root: Path) -> dict:
         raise RuntimeUnavailable('runtime model list is malformed')
     if not items:
         raise RuntimeUnavailable('the runtime model catalog is not ready yet; retry')
+    _, doc = _read_managed(install_root)
+    managed = doc.get('providers') or {}
     rows = {}
     for item in items:
         normalized = _normalize_model(item) if isinstance(item, dict) else None
-        if normalized is not None:
-            rows[(normalized['provider'], normalized['id'])] = normalized
+        if normalized is None:
+            continue
+        entry = managed.get(normalized['provider'])
+        if entry is not None and _is_custom(entry):
+            _declared_cache(normalized, (entry.get('models') or {}).get(normalized['id']))
+        rows[(normalized['provider'], normalized['id'])] = normalized
+    # Managed providers the runtime did not list keep their rows (a cold or partial answer must not purge a configured
+    # provider). Every other row goes, so a disconnected or removed provider is purged.
     listed = {provider for provider, _ in rows}
-    store = lifecycle.open_current_store(install_root, what='the model catalog')
+    store = _catalog_store(install_root)
     try:
         with store.write() as tx:
-            tx.replace_model_catalog(rows, listed)
+            tx.replace_model_catalog(rows, set(managed) - listed)
     finally:
         store.close()
     return {'refreshed': len(rows), 'source': 'runtime'}
+
+
+def _declared_cache(normalized: dict, managed_model) -> None:
+    """A custom model's managed cost declares its prices. The runtime fills an absent cache price with 0; the user did
+    not declare one, so the catalog keeps it unknown (null). A managed cost that does carry cache keeps the runtime
+    value (which is the same value). Only this rule overrides the runtime, and only for custom providers."""
+    if not isinstance(managed_model, dict):
+        return
+    cost = (managed_model.get('cost') or [None])[0]
+    if isinstance(cost, dict) and 'cache' not in cost and normalized.get('cost'):
+        normalized['cost']['cache_read'] = None
+        normalized['cost']['cache_write'] = None
 
 
 def roles_clear(install_root: Path, role: str) -> dict:

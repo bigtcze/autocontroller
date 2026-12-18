@@ -1691,10 +1691,51 @@ class ModelCatalogTests(ProviderRuntimeFixture):
                 mgmt.models_refresh(self.root)
         self.assertEqual([m['id'] for m in mgmt.models_list(self.root)['models']], ['llama'],
                          'a cold empty answer never clears the cache')
+        # A managed custom provider the runtime does not list keeps its rows; a known provider that is no longer listed
+        # is purged, and so is a runtime row the new listing dropped.
+        self.write_config({'local': {'name': 'L', 'package': mgmt.COMPAT_PACKAGES['openai'],
+                                     'settings': {'baseURL': 'https://a.example/v1'}}})
+        with mock.patch.object(mgmt, 'runtime_call', side_effect=self.stub_models):
+            mgmt.provider_model_put(self.root, 'local', 'mine', {
+                'name': 'Mine', 'limit': {'context': 1000, 'output': 100}, 'cost': {'input': 1.0, 'output': 2.0},
+                'capabilities': {'tools': True, 'temperature': True, 'input': ['text'], 'output': ['text']}})
+        self.catalog_rows = [dict(RUNTIME_MODEL, providerID='other', id='x')]
+        self.refresh()
+        self.assertEqual(sorted(k for k in storage.read_model_catalog(self.db)),
+                         [('local', 'mine'), ('other', 'x')],
+                         'the managed provider keeps its rows; the unlisted groq rows are purged')
+        # The runtime now lists the managed custom model with its own cache 0; its managed cost declares no cache, so the
+        # catalog keeps the cache prices unknown (null) rather than the runtime's invented zero.
+        self.catalog_rows = [dict(RUNTIME_MODEL, providerID='local', id='mine')]
+        self.refresh()
+        self.assertIsNone(storage.read_model_catalog(self.db)[('local', 'mine')]['cost']['cache_read'])
+        self.assertEqual(storage.read_model_catalog(self.db)[('local', 'mine')]['cost']['input'], 0.5)
+
+    def test_advanced_json_removal_purges_only_the_removed_custom_provider(self):
+        self.refresh()
+        self.write_config({'local': {'name': 'L', 'package': mgmt.COMPAT_PACKAGES['openai'],
+                                     'settings': {'baseURL': 'https://a.example/v1'}}})
+        with mock.patch.object(mgmt, 'runtime_call', side_effect=self.stub_models):
+            mgmt.provider_model_put(self.root, 'local', 'alias-x', {'alias_of': 'groq/llama'})
+            stored = (self.config / 'opencode.json').read_bytes()
+            mgmt.provider_config_write(self.root, mgmt.config_revision(stored), {})
+        rows = storage.read_model_catalog(self.db)
+        self.assertNotIn(('local', 'alias-x'), rows)
+        self.assertEqual(set(rows), {('groq', 'llama')},
+                         'the removed custom provider is purged; the known provider rows stay')
+
+    def test_non_finite_runtime_numbers_are_not_stored(self):
+        nan = float('nan')
+        out = mgmt._normalize_model(dict(RUNTIME_MODEL, limit={'context': float('inf'), 'output': 2048},
+                                         cost=[{'input': nan, 'output': 1.5}]))
+        self.assertIsNone(out['limit']['context'])
+        self.assertIsNone(out['cost']['input'], 'NaN is not a price the catalog keeps')
+        self.assertEqual(out['cost']['output'], 1.5)
+        with self.assertRaises(mgmt.ManagementError):
+            mgmt._non_negative(float('inf'), 'cost.input')
 
     def test_refresh_refuses_a_database_below_schema_four_without_changing_it(self):
         import sqlite3
-        from lifecycle import LifecycleError
         conn = sqlite3.connect(self.db)
         conn.execute('DROP TABLE model_catalog')
         conn.execute('DROP TABLE model_aliases')
@@ -1702,8 +1743,10 @@ class ModelCatalogTests(ProviderRuntimeFixture):
         conn.commit()
         conn.close()
         before = self.db.read_bytes()
-        with self.assertRaises(LifecycleError) as caught:
+        # The management layer maps the lifecycle gate's refusal once (B6): the adapter answers it 409, never 500.
+        with self.assertRaises(mgmt.LifecycleRefusal) as caught:
             self.refresh()
+        self.assertIsInstance(caught.exception, mgmt.ManagementError)
         self.assertIn('controller.db is at schema 3, not 4', str(caught.exception))
         self.assertEqual(self.db.read_bytes(), before)
 

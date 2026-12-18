@@ -23,6 +23,17 @@
       "CatalogModelOut": {
         "additionalProperties": true,
         "properties": {
+          "alias_of": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Alias Of"
+          },
           "capabilities": {
             "additionalProperties": true,
             "title": "Capabilities",

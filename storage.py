@@ -1428,14 +1428,19 @@ class Tx:
                                 (provider, model)).fetchone()
         return None if row is None else json.loads(row[0])
 
-    def replace_model_catalog(self, rows: dict, runtime_providers) -> None:
-        """Replace the runtime-listed rows with one listing; custom providers' rows are kept as they are.
+    def replace_model_catalog(self, rows: dict, keep_providers) -> None:
+        """Replace the whole catalog with one runtime listing. Rows of keep_providers survive untouched: the providers
+        that have a managed-config entry but that the runtime did not list (a cold or partial answer must not purge a
+        configured provider). Every other row goes, so a disconnected or removed provider is purged. model_aliases is
+        never touched here: an alias record is dropped only by its own model's delete or replacement, or its provider's
+        removal.
 
-        rows: {(provider, model): normalized metadata} for the runtime's providers. runtime_providers: the set of provider
-        ids the runtime lists (rows of those providers are replaced, every other provider's rows are kept)."""
-        runtime_providers = set(runtime_providers)
+        rows: {(provider, model): normalized metadata} from the runtime listing."""
+        keep = set(keep_providers)
+        if any(provider in keep for provider, _ in rows):
+            raise ValueError("a provider kept as it is cannot also be listed in the new rows")
         for provider, model in self.conn.execute("SELECT provider, model FROM model_catalog").fetchall():
-            if provider in runtime_providers:
+            if provider not in keep:
                 self.conn.execute("DELETE FROM model_catalog WHERE provider = ? AND model = ?", (provider, model))
         now = time.time()
         for (provider, model), data in rows.items():
@@ -1463,7 +1468,7 @@ class Tx:
         self.conn.execute("DELETE FROM model_aliases WHERE provider = ? AND model = ?", (provider, model))
 
     def delete_provider_models(self, provider: str) -> None:
-        """Forget every catalog row and alias record of one removed custom provider."""
+        """Forget every catalog row and alias record of one removed provider."""
         self.conn.execute("DELETE FROM model_catalog WHERE provider = ?", (provider,))
         self.conn.execute("DELETE FROM model_aliases WHERE provider = ?", (provider,))
 
@@ -2386,15 +2391,19 @@ def read_model_catalog(path) -> dict:
         present = conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'model_catalog'").fetchone()
         if present is None:
             return {}
-        rows = conn.execute("SELECT provider, model, data, refreshed_at FROM model_catalog").fetchall()
+        rows = conn.execute(
+            "SELECT c.provider, c.model, c.data, c.refreshed_at, a.source_provider, a.source_model "
+            "FROM model_catalog c LEFT JOIN model_aliases a ON a.provider = c.provider AND a.model = c.model"
+        ).fetchall()
     except sqlite3.Error:
         return {}
     finally:
         conn.close()
     out = {}
-    for provider, model, data, refreshed_at in rows:
+    for provider, model, data, refreshed_at, src_provider, src_model in rows:
         try:
-            out[(provider, model)] = {**json.loads(data), "refreshed_at": refreshed_at}
+            alias_of = f"{src_provider}/{src_model}" if src_provider is not None else None
+            out[(provider, model)] = {**json.loads(data), "alias_of": alias_of, "refreshed_at": refreshed_at}
         except ValueError:
             continue
     return out

@@ -590,6 +590,8 @@ export interface components {
         };
         /** CatalogModelOut */
         CatalogModelOut: {
+            /** Alias Of */
+            alias_of?: string | null;
             /** Capabilities */
             capabilities: {
                 [key: string]: unknown;

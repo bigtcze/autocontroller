@@ -131,7 +131,8 @@ they come from the runtime. Two modes:
 
 - **Custom model**: an identifier, a name, the context and output limits (and an optional input limit), tool and
   temperature support, input and output modalities, optional prices, and reasoning efforts (OpenAI-compatible providers
-  only). Values are checked in the browser before saving, using the same rules as the server.
+  only). The browser checks values before saving as a convenience; the server validates every write again and is the
+  authority, so a value the browser accepts can still be refused (422 or 409) with the server's message.
 - **Alias of a catalog model**: an identifier and a catalog model to copy metadata from. The source is always chosen
   explicitly; it is never inferred from the identifier.
 
@@ -322,7 +323,11 @@ Environment connections are read-only here.
   it holds one, is refused with 409 `credentials_would_move`: the only refusal the page can confirm with
   `keep_credentials`.
 - **Model catalog (issue #122, backend).** `POST models/refresh` reads the live runtime's `GET /api/model` and replaces
-  the persisted catalog rows of the providers it lists (custom-provider rows are kept). The catalog stores only
+  the whole persisted catalog with that listing. The one exception is a managed provider the runtime did not list (for
+  example a custom provider while the runtime is partly up): its rows are kept, so a cold or partial answer cannot
+  purge a configured provider. A known provider that is no longer listed is purged. Alias records are independent of
+  refresh: a refresh never removes them. Each `GET models` row carries `alias_of` (`'provider/model'` or null). The
+  catalog stores only
   metadata: name, family, limits, capability flags, reasoning variant ids and input/output prices, with unknown values
   `null`. It never stores settings, headers or secrets. A cold runtime (empty or 404 answer) is `503 runtime_unavailable`
   and leaves the catalog untouched. `GET models` reads the cache. `PUT roles/{role}` accepts only a model in the catalog
