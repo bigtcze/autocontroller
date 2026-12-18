@@ -100,7 +100,9 @@ describe('models list', () => {
     expect(within(table).queryByText('anthropic/claude-sonnet')).toBeNull();
   });
 
-  it('a refresh that finds the runtime down says the cached catalog is still in use', async () => {
+  it('a refresh that finds the runtime cold (providers answer, model list not ready) says the cached catalog is still in use', async () => {
+    // The providers list and the model list are separate runtime calls: a runtime that is up but still loading its
+    // model list answers providers 200 and the refresh 503 (cold). With the runtime stopped, providers is 503 too.
     renderModels({
       'GET /api/v1/providers': () => json({ providers: [OPENAI] }),
       'GET /api/v1/models': () => json({ models: [GPT], source: 'cache' }),

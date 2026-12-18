@@ -117,15 +117,17 @@ error, not an empty list.
 
 ### Models page
 
-The page lists the persisted model catalog (`GET /api/v1/models`) for the providers that are offered (configured in the
-managed config, or connected with a usable connection such as an API key), so it shows
-without the runtime. Each row shows the context and input/output limits, tool and temperature support, input and output
-modalities, reasoning variants, prices per 1M tokens and structured output. A value the runtime did not report is shown
-as **Unknown**; no value is guessed or defaulted. A search box (over the model id and name) and a provider filter narrow
-the list. The last refresh time is shown.
+The page lists the persisted model catalog (`GET /api/v1/models`, stored in the database and served without the runtime)
+for the providers that are offered (configured in the managed config, or connected with a usable connection such as an
+API key). The offered-provider list (`GET /api/v1/providers`) needs the running runtime, so with the runtime stopped the
+page shows the providers error and no table. Each row shows the context and input/output limits, tool and temperature
+support, input and output modalities, reasoning variants, prices per 1M tokens and structured output. A value the runtime
+did not report is shown as **Unknown**; no value is guessed or defaulted. A search box (over the model id and name) and a
+provider filter narrow the list. The last refresh time is shown.
 
-**Refresh catalog** asks the runtime for the current models. When the runtime is not running, the page says so and that
-the cached catalog is still in use. An empty catalog explains that and offers the refresh.
+**Refresh catalog** asks the runtime for the current models. A refresh that finds the runtime stopped or not ready (no
+answer, a 5xx, a 404, or an empty or malformed model list) returns `runtime_unavailable` (503), the page says so, and
+the stored catalog is left unchanged. An empty catalog explains that and offers the refresh.
 
 **Custom models** of custom providers can be added, edited and removed. Catalog (known-provider) models are read-only;
 they come from the runtime. Two modes:

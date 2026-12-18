@@ -213,7 +213,7 @@ export const en = {
     catalogEmpty: 'The model catalog is empty. Refresh it after the AI runtime has started.',
     refresh: 'Refresh catalog',
     refreshed: 'Catalog refreshed.',
-    refreshUnavailable: 'The AI runtime is not running, so the catalog could not be refreshed. The cached catalog is still in use.',
+    refreshUnavailable: 'The AI runtime is not running or not ready yet, so the catalog could not be refreshed. The cached catalog is still in use.',
     lastRefreshed: 'Last refreshed {{time}}',
     neverRefreshed: 'Never refreshed',
     unknown: 'Unknown',

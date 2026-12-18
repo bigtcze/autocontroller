@@ -9,15 +9,17 @@ import { Notice } from '../components/Notice';
 import { displayValue, formatFlag, formatModalities, lastRefreshedAt, matchesModel, scopedModels } from '../components/modelUtils';
 import { ModelEditor } from '../components/ModelEditor';
 
-/** A refresh that found the runtime down or cold (503). The cached catalog stays in use. */
+/** A refresh that found the runtime down or not ready (503). The stored catalog is unchanged. */
 function runtimeDown(error: unknown): boolean {
   return error instanceof ApiError && error.code === 'runtime_unavailable';
 }
 
 /**
  * Models: the persisted catalog for the configured providers, searchable and filterable, with a refresh action. The
- * catalog is read from the cache, so it shows without the runtime; a refresh that finds the runtime down says so and
- * keeps the cache. Custom models of custom providers can be added, edited and removed from here.
+ * catalog is stored in the database and GET /api/v1/models serves it without the runtime, but the page also needs
+ * GET /api/v1/providers (the offered providers), which needs the running runtime: with the runtime stopped the page
+ * shows the providers error and no table. A refresh that finds the runtime down or not ready says so and keeps the
+ * stored catalog. Custom models of custom providers can be added, edited and removed from here.
  */
 export function ModelsPage() {
   const { t } = useTranslation();
