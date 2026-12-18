@@ -722,9 +722,11 @@ def apply_action(*, yes=False, environ=None, ask=input, clock=time.time, sleep=t
     """`apply`: make reload-requiring config and role changes take effect at a session boundary.
 
     Refuses inside an agent session, confirms (--yes skips), then runs under lifecycle.operation (lifecycle.lock waits,
-    onboarding.lock fails fast). Controller running: the existing drain + stop, then the existing verified start of
-    runtime and controller. Controller not running: only the runtime is restarted (when active, so roles reload) and
-    the config applies at the next start. Every outcome is recorded in state/apply.json (applying -> applied|failed).
+    onboarding.lock fails fast). Controller running (a live ready.json, or state/controller.lock held, including while it
+    starts or stops; undecidable lock state counts as running): the existing drain + stop, then the existing verified
+    start of runtime and controller. Controller not running: only the runtime is restarted (when active, so roles
+    reload) and the config applies at the next start. Every outcome is recorded in state/apply.json
+    (applying -> applied|failed).
     """
     lifecycle.refuse_agent(os.environ if environ is None else environ, 'apply')
     lifecycle.confirm('apply: drain the running controller at a session boundary, restart it and reload the runtime',
@@ -753,7 +755,7 @@ def apply_action(*, yes=False, environ=None, ask=input, clock=time.time, sleep=t
 
 
 def _apply_under_lock(*, drain_timeout, health_seconds, sleep, clock) -> str:
-    running = lifecycle.controller_running(ROOT)
+    running = lifecycle.controller_running(ROOT) or lifecycle.controller_lock_held(ROOT)
     if not running:
         runtime = lifecycle.unit_state(lifecycle.RUNTIME_UNIT)
         if runtime['ActiveState'] == 'active':
