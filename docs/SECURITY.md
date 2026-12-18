@@ -20,7 +20,8 @@ Therefore:
   and each project's runtime). Anyone who can sign in to the web service can therefore run any command as the
   controller's account, and so read its GitHub credentials, checkouts and secrets. Treat the admin password and
   the network reach of the service as shell access to the controller account. The MCP pages are for the signed-in
-  administrator only, as an owner-authorized scope of Issue #123.
+  administrator only, as an owner-authorized scope of Issue #123. MCP tools follow the agents' native permissions
+  (`'*': 'allow'`), so an administrator should add only servers whose tools are acceptable to every role.
 - Do not expose production credentials, cloud keys or deployment secrets to agents or the controller user.
 - Review the GitHub CLI account's organization policies. GitHub CLI's OAuth credentials are persistent, so use an appropriately restricted account.
 

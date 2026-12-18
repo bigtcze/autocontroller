@@ -2428,6 +2428,112 @@ class McpServerTests(unittest.TestCase):
         self.assertEqual(stored['mcp']['servers']['remote-id']['identity'], 'corp-id')
         self.assertEqual(stored['mcp']['servers']['remote-oauth']['oauth']['callback_port'], 8765)
 
+    def test_a_non_object_entry_never_shows_its_text_or_breaks_the_list(self):
+        # B1 and N2: a legacy flat string under a credential name and a non-object native server. Neither shows its
+        # text, the list keeps every other server, and the advanced JSON write refuses them (no corrupted value).
+        path = self.write_config({'mcp': {'servers': {'exa': {'type': 'remote', 'url': 'https://mcp.exa.ai/mcp'},
+                                                      'odd': 'ODD-TEXT-SECRET'},
+                                          'my-token': 'LEGACY-STRING-SECRET'}})
+        before = path.read_bytes()
+        self.rows = [{'name': 'exa', 'status': {'status': 'connected'}}]
+        with mock.patch.object(mgmt, 'runtime_call', side_effect=self.stub):
+            listed = mgmt.mcp_list(self.root)
+            read = mgmt.mcp_config_read(self.root)
+            self.assertNotIn('ODD-TEXT-SECRET', json.dumps(listed) + json.dumps(read))
+            self.assertNotIn('LEGACY-STRING-SECRET', json.dumps(listed) + json.dumps(read))
+            by_name = {s['name']: s for s in listed['servers']}
+            self.assertEqual(set(by_name), {'exa', 'odd', 'my-token'})
+            self.assertEqual(by_name['exa']['status'], {'status': 'connected'})
+            self.assertIsNone(by_name['odd']['entry'])
+            with self.assertRaises(mgmt.SettingsError):
+                mgmt.mcp_config_write(self.root, read['revision'], read['mcp'])
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_oauth_metadata_url_query_is_masked_and_restores_like_a_url(self):
+        # B2: the auth_server_metadata_url query is a secret in the display, the list and the PUT answer.
+        secret_url = 'https://auth.example.test/.well-known?token=oauth-url-secret'
+        path = self.write_config({'mcp': {'servers': {'exa': {
+            'type': 'remote', 'url': 'https://mcp.exa.ai/mcp',
+            'oauth': {'client_id': 'cid', 'auth_server_metadata_url': secret_url}}}}})
+        self.rows = [{'name': 'exa', 'status': {'status': 'connected'}}]
+        with mock.patch.object(mgmt, 'runtime_call', side_effect=self.stub):
+            read = mgmt.mcp_config_read(self.root)
+            listed = mgmt.mcp_list(self.root)
+            shown = read['mcp']['servers']['exa']
+            self.assertEqual(shown['oauth']['auth_server_metadata_url'],
+                             'https://auth.example.test/.well-known?' + mgmt.REDACTED)
+            self.assertNotIn('oauth-url-secret', json.dumps(read) + json.dumps(listed))
+            out = mgmt.mcp_put(self.root, 'exa', shown)
+            self.assertNotIn('oauth-url-secret', json.dumps(out))
+            # The masked value that is not the masked stored value is refused, never stored.
+            with self.assertRaisesRegex(mgmt.SettingsError, 're-enter'):
+                mgmt.mcp_put(self.root, 'exa', {**shown, 'oauth': {
+                    'client_id': 'cid', 'auth_server_metadata_url': 'https://auth.example.test/.well-known?t=' + mgmt.REDACTED}})
+        stored = json.loads(path.read_text(encoding='utf-8'))
+        self.assertEqual(stored['mcp']['servers']['exa']['oauth']['auth_server_metadata_url'], secret_url)
+
+    def test_a_held_lifecycle_lock_refuses_an_mcp_write(self):
+        import fcntl
+        path = self.write_config({'mcp': {'servers': {}}})
+        before = path.read_bytes()
+        held = open(self.root / 'lifecycle.lock', 'a')
+        self.addCleanup(held.close)
+        fcntl.flock(held, fcntl.LOCK_EX)
+        with mock.patch.object(mgmt, 'runtime_call', side_effect=self.stub):
+            with self.assertRaises(mgmt.SettingsBusy):
+                mgmt.mcp_put(self.root, 'local-tool', {'type': 'local', 'command': ['echo', 'x']})
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_a_test_call_connects_within_the_runtime_timeout_not_the_default_fifteen_seconds(self):
+        # N7: the web client aborts at 15 s, so the connect and each status read must use the short timeout.
+        self.write_config({'mcp': {'servers': {'exa': {'type': 'remote', 'url': 'https://mcp.exa.ai/mcp'}}}})
+        seen = []
+
+        def runtime(install_root, method, path, body=None, timeout=None, query=''):
+            seen.append((path, timeout))
+            if path == '/api/mcp':
+                return {'data': [{'name': 'exa', 'status': {'status': 'connected'}}]}
+            return None
+        with mock.patch.object(mgmt, 'runtime_call', side_effect=runtime):
+            self.assertEqual(mgmt.mcp_test(self.root, 'exa')['status'], {'status': 'connected'})
+        self.assertEqual(seen[0], ('/api/experimental/mcp/exa/connect', mgmt.RUNTIME_TIMEOUT))
+        self.assertTrue(all(timeout == mgmt.RUNTIME_TIMEOUT for _, timeout in seen))
+
+    def test_runtime_errors_from_connect_and_tools_never_echo_a_stored_secret(self):
+        # N6: a refusal from the runtime may echo a header or URL secret; both paths scrub it before it reaches the client.
+        self.write_config({'mcp': {'servers': {'exa': {
+            'type': 'remote', 'url': 'https://mcp.example.test/mcp?key=url-secret-n6',
+            'headers': {'x-api-key': 'hdr-secret-n6'}}}}})
+        echoed = 'refused for https://mcp.example.test/mcp?key=url-secret-n6 with hdr-secret-n6'
+        self.rows = [{'name': 'exa', 'status': {'status': 'connected'}}]
+
+        def refuse(install_root, method, path, body=None, timeout=None, query=''):
+            if path.endswith('/connect') or (path == '/api/session' and method == 'POST'):
+                raise mgmt.ProviderError(echoed)
+            return self.stub(install_root, method, path, body, timeout, query)
+        with mock.patch.object(mgmt, 'runtime_call', side_effect=refuse):
+            for call in (lambda: mgmt.mcp_test(self.root, 'exa'), lambda: mgmt.mcp_tools(self.root, 'exa')):
+                with self.subTest(call=call), self.assertRaises(mgmt.ProviderError) as raised:
+                    call()
+                text = str(raised.exception)
+                self.assertNotIn('url-secret-n6', text)
+                self.assertNotIn('hdr-secret-n6', text)
+                self.assertIn(mgmt.REDACTED, text)
+
+    def test_the_tools_session_is_deleted_when_listing_fails(self):
+        # N9: a failed tool read still removes the throwaway session.
+        self.write_config({'mcp': {'servers': {'exa': {'type': 'remote', 'url': 'https://mcp.exa.ai/mcp'}}}})
+        self.rows = [{'name': 'exa', 'status': {'status': 'connected'}}]
+
+        def usage_down(install_root, method, path, body=None, timeout=None, query=''):
+            if path.endswith('/context/usage'):
+                raise mgmt.RuntimeUnavailable('runtime did not answer')
+            return self.stub(install_root, method, path, body, timeout, query)
+        with mock.patch.object(mgmt, 'runtime_call', side_effect=usage_down):
+            with self.assertRaises(mgmt.RuntimeUnavailable):
+                mgmt.mcp_tools(self.root, 'exa')
+        self.assertEqual(len(self.session_deleted), 1)
+
     def test_providers_list_excludes_mcp_integrations(self):
         catalog = {'data': [{'id': 'groq', 'name': 'Groq'},
                             {'id': 'mcp_0123456789abcdef', 'name': 'Exa', 'metadata': {'source': 'mcp'}}]}

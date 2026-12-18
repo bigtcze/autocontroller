@@ -154,8 +154,8 @@ A fresh install has two remote defaults, **Exa** (`exa`) and **Context7** (`cont
   (`state/web/mcp`), and the runtime connects every enabled server in that location. Each enabled local server
   therefore gets one extra process there, even if no project uses it. Disabled servers start nothing.
 - **A local server runs a command as the controller's account.** The command runs on save, and again at every runtime
-  start or reconnect, in every live runtime location. Web admin access is arbitrary command execution as the account
-  that runs the controller. Add a local server only if you would run that command yourself.
+  start or reconnect, in every live runtime location (see [SECURITY.md](SECURITY.md) for the web admin access
+  boundary). Add a local server only if you would run that command yourself.
 
 Not in this page: the setup wizard (Issue #126).
 
@@ -317,8 +317,7 @@ public TLS terminates there.
 - Responses carry security headers. API responses are `Cache-Control: no-store` unless the route sets its own policy
   (the event stream uses `no-cache`).
 - **Web admin access is command execution.** The MCP pages can save a local server whose `command` runs as the
-  controller's account, in every live runtime location. Anyone who can sign in to the web service can run arbitrary
-  commands as that account, so sign-in is as sensitive as shell access. The default `bind` is `0.0.0.0` (every
+  controller's account; see [SECURITY.md](SECURITY.md). The default `bind` is `0.0.0.0` (every
   interface), so the service is reachable from the network unless you change it. Bind it to `127.0.0.1` (loopback)
   behind a reverse proxy on the same host, or to a private interface with a firewall that allows only the proxy or
   your own addresses. Keep the admin password strong.
@@ -372,7 +371,8 @@ any native server, and see each server's real status from the runtime.
   no userinfo and may set `identity` (the text id of an `identities` entry). An `oauth` object takes `client_id`,
   `client_secret`, `scope`, `redirect_uri`, `callback_port` (an integer from 1 to 65535) and
   `auth_server_metadata_url` (an http(s) URL); `oauth: false` turns automatic detection off, and an absent key keeps
-  it on. Every other key and every legacy entry is kept. Redacted placeholders restore the stored values by key. A
+  it on. An unknown per-server key is refused (`unsupported keys`); the top-level keys of the managed document, `mcp.timeout`
+  and legacy entries are kept. Redacted placeholders restore the stored values by key. A
   `url` that still holds the placeholder `********` (other than the masked stored URL exactly as displayed) is
   refused with a message asking for the full URL, so asterisks are never stored.
 - `timeout` is the runtime's setting, not a server: `mcp.timeout` is a positive number of milliseconds, or an object
@@ -392,8 +392,12 @@ any native server, and see each server's real status from the runtime.
 
 A write never reloads the runtime: it watches the file and reconnects a changed server. MCP edits do not change the
 providers digest, so they never mark providers as pending. Remote servers register integrations `mcp_<16 hex>`; they are
-excluded from `GET providers`. A local server runs its command as the operator's account, so the MCP API is for the
-signed-in administrator only.
+excluded from `GET providers`. Display masks every header and environment value, and the userinfo, query and fragment of `url` and
+`oauth.auth_server_metadata_url`. A local server's `command` arguments are shown unmasked, so put secrets in
+`environment`, not argv. MCP tools follow the agents' native permissions (`'*': 'allow'` in `native_agents.py`).
+Read-only roles (oracle, explorer) can already run shell, so MCP servers do not widen them, but an administrator
+should add only servers whose tools are acceptable to every role. A local server runs its command as the
+operator's account, so the MCP API is for the signed-in administrator only (see [SECURITY.md](SECURITY.md)).
 
 ### Providers
 

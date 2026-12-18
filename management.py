@@ -2285,7 +2285,10 @@ MCP_VALUE_SECTIONS = ('headers', 'environment')
 # Bounded waits for the runtime's MCP status (a cold location, or a connect that has not settled yet).
 MCP_STATUS_POLL_SECONDS = 0.5
 MCP_STATUS_DEADLINE_SECONDS = 10.0
-MCP_TEST_DEADLINE_SECONDS = 15.0
+# The web client aborts a request after 15 s (web/src/api/client.ts). The deadline is counted from the start of a test
+# (connect included), and each runtime call takes at most RUNTIME_TIMEOUT, so a test ends within
+# max(deadline, connect) + RUNTIME_TIMEOUT, about 10 s.
+MCP_TEST_DEADLINE_SECONDS = 4.0
 
 
 class McpError(SettingsError):
@@ -2418,12 +2421,16 @@ def _mcp_display(entry: dict) -> dict:
             shown[section] = redact(entry[section], section, True)
     if isinstance(entry.get('url'), str):
         shown['url'] = _mask_url(entry['url'])
+    oauth = entry.get('oauth')
+    if isinstance(oauth, dict) and isinstance(oauth.get('auth_server_metadata_url'), str):
+        shown['oauth'] = {**shown['oauth'], 'auth_server_metadata_url': _mask_url(oauth['auth_server_metadata_url'])}
     return shown
 
 
 def _mcp_view(name: str, entry: dict, status) -> dict:
     """One server as the GUI sees it: the redacted entry, its runtime status (or None), and the integration id."""
-    view = {'name': name, 'source': 'native', 'entry': _mcp_display(entry), 'status': status}
+    view = {'name': name, 'source': 'native', 'entry': _mcp_display(entry) if isinstance(entry, dict) else None,
+            'status': status}
     integration = _mcp_integration_id(name, entry)
     if integration is not None:
         view['integration_id'] = integration
@@ -2436,13 +2443,13 @@ def _mcp_legacy_view(name: str, entry, status) -> dict:
             'status': status}
 
 
-def _mcp_runtime_rows(install_root: Path) -> dict:
-    """GET /api/mcp for the management location, polled while cold (an empty answer). Keyed by server name.
+def _mcp_runtime_rows(install_root: Path, deadline: float) -> dict:
+    """GET /api/mcp for the management location, polled while cold (an empty answer) until `deadline` (a
+    time.monotonic() value). Keyed by server name.
 
     The runtime's rows carry `status` objects. A runtime that is down is RuntimeUnavailable (the caller keeps the
     config view with status None); a cold location that never fills is RuntimeUnavailable too, so the caller says so."""
     query = _mcp_query(install_root)
-    deadline = time.monotonic() + MCP_STATUS_DEADLINE_SECONDS
     while True:
         doc = runtime_call(install_root, 'GET', '/api/mcp', query=query, timeout=RUNTIME_TIMEOUT)
         rows = doc.get('data') if isinstance(doc, dict) else None
@@ -2469,6 +2476,17 @@ def _mcp_status_of(row, entry=None):
     return None
 
 
+def _url_secrets(url: str) -> list:
+    """The userinfo, query and fragment of one stored URL (raw and percent-decoded), and the whole URL."""
+    parts = _split_endpoint(url)
+    if parts is None:
+        return []
+    values = [p for p in (parts.password, parts.username, parts.query, parts.fragment) if p]
+    values.extend(urllib.parse.unquote(p) for p in (parts.query, parts.fragment) if p)
+    values.append(url)
+    return values
+
+
 def _mcp_secret_values(entry) -> list:
     """Every stored value that must not show in a runtime message: header, environment and OAuth values, and the URL's
     userinfo, query and fragment parts. Values shorter than 4 characters are skipped (too generic to be a secret)."""
@@ -2478,11 +2496,10 @@ def _mcp_secret_values(entry) -> list:
             if isinstance(entry.get(section), dict):
                 values.extend(v for v in entry[section].values() if isinstance(v, str))
         if isinstance(entry.get('url'), str):
-            parts = _split_endpoint(entry['url'])
-            if parts is not None:
-                values.extend(p for p in (parts.password, parts.username, parts.query, parts.fragment) if p)
-                values.extend(urllib.parse.unquote(p) for p in (parts.query, parts.fragment) if p)
-                values.append(entry['url'])
+            values.extend(_url_secrets(entry['url']))
+        oauth = entry.get('oauth')
+        if isinstance(oauth, dict) and isinstance(oauth.get('auth_server_metadata_url'), str):
+            values.extend(_url_secrets(oauth['auth_server_metadata_url']))
     return [v for v in values if len(v) >= 4]
 
 
@@ -2492,6 +2509,11 @@ def _scrub_secrets(text: str, secrets_list=()) -> str:
         text = text.replace(value, REDACTED)
     text = re.sub(r'(?i)(bearer|basic)\s+[A-Za-z0-9._~+/=-]+', r'\1 ' + REDACTED, text)
     return text[:500]
+
+
+def _scrubbed_runtime_error(exc: ProviderError, entry) -> ProviderError:
+    """A runtime refusal with the stored secret values removed: a failed connect can echo a header or URL in its text."""
+    return ProviderError(_scrub_secrets(str(exc), _mcp_secret_values(entry)))
 
 
 def mcp_list(install_root: Path) -> dict:
@@ -2504,7 +2526,7 @@ def mcp_list(install_root: Path) -> dict:
     legacy = {k: mcp[k] for k in _mcp_legacy_names(mcp)}
     runtime_error = None
     try:
-        rows = _mcp_runtime_rows(install_root)
+        rows = _mcp_runtime_rows(install_root, time.monotonic() + MCP_STATUS_DEADLINE_SECONDS)
     except RuntimeUnavailable as exc:
         rows, runtime_error = {}, str(exc)
     servers = []
@@ -2529,14 +2551,27 @@ def _mcp_restore_entry(name: str, body, current):
         if isinstance(body.get(section), dict):
             base = stored_entry.get(section) if isinstance(stored_entry.get(section), dict) else {}
             restored[section] = {k: _restore(v, base.get(k), k, True) for k, v in body[section].items()}
-    stored = stored_entry.get('url')
-    url = body.get('url')
-    if isinstance(url, str):
-        if isinstance(stored, str) and url == _mask_url(stored):
-            restored['url'] = stored
-        elif REDACTED in url:
-            raise McpError(f'{name}: url still shows the placeholder {REDACTED}; re-enter the full URL')
+    if 'url' in body:
+        restored['url'] = _restore_url(name, body['url'], stored_entry.get('url'))
+    oauth = body.get('oauth')
+    if isinstance(oauth, dict) and 'auth_server_metadata_url' in oauth:
+        stored_oauth = stored_entry.get('oauth') if isinstance(stored_entry.get('oauth'), dict) else {}
+        restored['oauth']['auth_server_metadata_url'] = _restore_url(
+            name, oauth['auth_server_metadata_url'], stored_oauth.get('auth_server_metadata_url'),
+            'oauth auth_server_metadata_url')
     return restored
+
+
+def _restore_url(name: str, value, stored, field: str = 'url'):
+    """A URL that came back as its masked display is the stored URL. One that still holds the placeholder otherwise is
+    refused: it would store asterisks."""
+    if not isinstance(value, str):
+        return value
+    if isinstance(stored, str) and value == _mask_url(stored):
+        return stored
+    if REDACTED in value:
+        raise McpError(f'{name}: {field} still shows the placeholder {REDACTED}; re-enter the full URL')
+    return value
 
 
 def _mcp_display_config(mcp: dict) -> dict:
@@ -2547,10 +2582,11 @@ def _mcp_display_config(mcp: dict) -> dict:
         if key == 'timeout':
             shown[key] = value
         elif key == 'servers':
-            shown[key] = ({k: (_mcp_display(v) if isinstance(v, dict) else redact(v)) for k, v in value.items()}
-                          if isinstance(value, dict) else redact(value))
+            # A non-object entry is refused on write, so it shows as a placeholder whatever its key name.
+            shown[key] = ({k: (_mcp_display(v) if isinstance(v, dict) else redact(v, k, True)) for k, v in value.items()}
+                          if isinstance(value, dict) else redact(value, key, True))
         else:
-            shown[key] = _mcp_display(value) if isinstance(value, dict) else redact(value)
+            shown[key] = _mcp_display(value) if isinstance(value, dict) else redact(value, key, True)
     return shown
 
 
@@ -2703,7 +2739,8 @@ def mcp_tools(install_root: Path, name: str) -> dict:
     if name not in _mcp_known_names(doc):
         raise NotFound(f'no MCP server named {name}')
     entry = _mcp_entry_of(doc, name)
-    status = _mcp_status_of(_mcp_runtime_rows(install_root).get(name), entry)
+    status = _mcp_status_of(_mcp_runtime_rows(install_root, time.monotonic() + MCP_STATUS_DEADLINE_SECONDS).get(name),
+                            entry)
     if not status or status.get('status') != 'connected':
         return {'name': name, 'status': status, 'tools': []}
     location = _mcp_dir(install_root)
@@ -2714,6 +2751,8 @@ def mcp_tools(install_root: Path, name: str) -> dict:
     try:
         runtime_call(install_root, 'POST', '/api/session', body, query=query)
         labels = _mcp_tool_labels(install_root, session_id, query)
+    except ProviderError as exc:
+        raise _scrubbed_runtime_error(exc, entry) from None
     finally:
         try:
             runtime_call(install_root, 'DELETE', f'/api/session/{session_id}', query=query)
@@ -2735,10 +2774,14 @@ def mcp_test(install_root: Path, name: str) -> dict:
         raise NotFound(f'no MCP server named {name}')
     if servers[name].get('disabled') is True:
         raise McpError(f'{name} is disabled: enable it before testing')
-    runtime_call(install_root, 'POST', f'/api/experimental/mcp/{name}/connect', {}, query=_mcp_query(install_root))
     deadline = time.monotonic() + MCP_TEST_DEADLINE_SECONDS
+    try:
+        runtime_call(install_root, 'POST', f'/api/experimental/mcp/{name}/connect', {}, timeout=RUNTIME_TIMEOUT,
+                     query=_mcp_query(install_root))
+    except ProviderError as exc:
+        raise _scrubbed_runtime_error(exc, servers[name]) from None
     while True:
-        status = _mcp_status_of(_mcp_runtime_rows(install_root).get(name), servers[name])
+        status = _mcp_status_of(_mcp_runtime_rows(install_root, deadline).get(name), servers[name])
         settled = status is not None and status.get('status') not in (None, 'pending')
         if settled or time.monotonic() >= deadline:
             return {'name': name, 'status': status or {'status': 'pending'}}
