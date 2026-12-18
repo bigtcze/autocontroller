@@ -43,6 +43,12 @@ refuses to start, and the web service refuses the settings write with `422 inval
 
 No new keys were added for GitHub API budgeting. The idle poll spreads each project by a fixed offset of under a tenth of `poll_seconds`, derived from its name; it is not configurable.
 
+## Models and roles (not `config.json`)
+
+Role models and the model catalog live in `state/controller.db` (schema 4), not in `config.json`. Custom models are
+written to the managed `state/runtime/config/opencode.json` through the web API. See [RUNTIME.md](RUNTIME.md) and
+[WEB.md](WEB.md) for the refresh, custom model and alias rules.
+
 ## Web service keys (`web`)
 
 Read only by the optional web service. Unknown keys are refused. An absent key uses its default. Changes take effect

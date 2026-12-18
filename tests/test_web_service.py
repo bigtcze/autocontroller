@@ -580,6 +580,7 @@ class SlicePlusWebTests(WebTestBase):
         root, server = self.fixture_install()
         headers, csrf = self.admin(root, server)
         db = self.with_database(root)
+        self.seed_catalog(db, 'example-provider', 'big-model', variants=['high'])
         mutate = {**headers, 'X-CSRF-Token': csrf}
         status, _, raw = server.request('PUT', '/api/v1/roles/oracle', {'model': 'example-provider/big-model',
                                                                        'variant': 'high'}, headers=mutate)
@@ -600,6 +601,74 @@ class SlicePlusWebTests(WebTestBase):
         self.assertEqual(status, 409, raw)
         self.assertEqual(db.read_bytes(), before, 'a refused role write must not modify controller.db')
 
+    def seed_catalog(self, db, provider, model, variants=()):
+        """A catalog row as a refresh would store it (the role check reads only this table)."""
+        import storage
+        store = storage.Store(db)
+        try:
+            with store.write() as tx:
+                tx.replace_model_catalog({(provider, model): {
+                    'provider': provider, 'id': model, 'model_id': model, 'name': model, 'family': None,
+                    'limit': {'context': 1000, 'input': None, 'output': 100}, 'capabilities': {},
+                    'variants': list(variants), 'cost': None, 'status': 'active'}})
+        finally:
+            store.close()
+
+    def test_roles_put_refuses_a_variant_the_model_does_not_list_over_http(self):
+        root, server = self.fixture_install()
+        headers, csrf = self.admin(root, server)
+        db = self.with_database(root)
+        self.seed_catalog(db, 'example-provider', 'big-model', variants=['high'])
+        mutate = {**headers, 'X-CSRF-Token': csrf}
+        before = db.read_bytes()
+        status, _, raw = server.request('PUT', '/api/v1/roles/oracle',
+                                        {'model': 'example-provider/big-model', 'variant': 'turbo'}, headers=mutate)
+        self.assertEqual(status, 422, raw)
+        self.assertEqual(json.loads(raw)['error'], 'invalid_settings')
+        self.assertIn('supported: high', json.loads(raw)['detail'])
+        self.assertEqual(db.read_bytes(), before, 'a refused variant writes nothing')
+
+    def test_model_catalog_routes_require_a_session_and_csrf_and_refresh_needs_a_runtime(self):
+        root, server = self.fixture_install()
+        headers, csrf = self.admin(root, server)
+        self.with_database(root)
+        status, _, raw = server.request('GET', '/api/v1/models')
+        self.assertEqual(status, 401, raw)
+        status, _, raw = server.request('GET', '/api/v1/models', headers=headers)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(json.loads(raw)['models'], [])
+        status, _, raw = server.request('POST', '/api/v1/models/refresh', {}, headers=headers)
+        self.assertEqual(status, 403, 'refresh is a mutation: the session alone is not enough')
+        status, _, raw = server.request('POST', '/api/v1/models/refresh', {},
+                                        headers={**headers, 'X-CSRF-Token': csrf})
+        self.assertEqual(status, 503, 'no live runtime: refresh reports runtime_unavailable, never a stale success')
+        self.assertEqual(json.loads(raw)['error'], 'runtime_unavailable')
+
+        status, _, raw = server.request('PUT', '/api/v1/providers/example-provider/models/m',
+                                        {'name': 'M'}, headers=headers)
+        self.assertEqual(status, 403, 'a custom model write needs CSRF too')
+        # Model ids may contain a slash (_model_id allows it): the path converter routes it to the handler, not a 404.
+        import managed_runtime
+        import management as mgmt
+        config = managed_runtime.runtime_base(root) / 'config' / 'opencode.json'
+        config.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        config.write_text(json.dumps({'providers': {'example-provider': {
+            'name': 'E', 'package': mgmt.COMPAT_PACKAGES['openai'], 'settings': {'baseURL': 'https://a.example/v1'}}}}),
+            encoding='utf-8')
+        mutate = {**headers, 'X-CSRF-Token': csrf}
+        slash = {'name': 'Qwen', 'limit': {'context': 1000, 'output': 100},
+                 'capabilities': {'tools': True, 'temperature': True, 'input': ['text'], 'output': ['text']}}
+        status, _, raw = server.request('PUT', '/api/v1/providers/example-provider/models/Qwen/Qwen2.5-7B', slash,
+                                        headers=mutate)
+        self.assertEqual(status, 200, raw)
+        self.assertIn('Qwen/Qwen2.5-7B', json.loads(config.read_text(encoding='utf-8'))['providers']
+                      ['example-provider']['models'])
+        status, _, raw = server.request('DELETE', '/api/v1/providers/example-provider/models/Qwen/Qwen2.5-7B',
+                                        headers={**mutate, 'Content-Type': 'application/json'})
+        self.assertEqual(status, 200, raw)
+        self.assertNotIn('Qwen/Qwen2.5-7B', json.loads(config.read_text(encoding='utf-8'))['providers']
+                         ['example-provider'].get('models', {}))
+
     def test_roles_write_is_refused_for_a_schema_one_database_and_nothing_changes(self):
         root, server = self.fixture_install()
         headers, csrf = self.admin(root, server)
@@ -614,6 +683,21 @@ class SlicePlusWebTests(WebTestBase):
                                         headers={**headers, 'X-CSRF-Token': csrf})
         self.assertEqual(status, 409, raw)
         self.assertIn('schema', json.loads(raw)['detail'])
+        self.assertEqual(db.read_bytes(), before)
+        # A catalog write over the same mismatched database is a 409 refusal too, never an unhandled 500 (B6). The custom
+        # provider must exist in the managed config, so the request reaches the schema gate (not a 404 before it).
+        import managed_runtime
+        import management as mgmt
+        config = managed_runtime.runtime_base(root) / 'config' / 'opencode.json'
+        config.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        config.write_text(json.dumps({'providers': {'example-provider': {
+            'name': 'E', 'package': mgmt.COMPAT_PACKAGES['openai'], 'settings': {'baseURL': 'https://a.example/v1'}}}}),
+            encoding='utf-8')
+        valid = {'name': 'M', 'limit': {'context': 1000, 'output': 100},
+                 'capabilities': {'tools': True, 'temperature': True, 'input': ['text'], 'output': ['text']}}
+        status, _, raw = server.request('PUT', '/api/v1/providers/example-provider/models/m', valid,
+                                        headers={**headers, 'X-CSRF-Token': csrf})
+        self.assertEqual(status, 409, raw)
         self.assertEqual(db.read_bytes(), before)
 
     def test_recovery_without_owned_work_is_409_and_nothing_is_written_while_the_controller_is_stopped(self):

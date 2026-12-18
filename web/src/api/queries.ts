@@ -1,8 +1,8 @@
 import { useMutation, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { ApiError, api, csrfHeaders, unwrap, type CsrfResponse, type EngramResponse, type ProjectsResponse,
   type ProviderConfigResponse, type ProviderOauthStart, type ProviderOauthState, type ProviderWrite,
-  type ProvidersResponse, type RuntimeResponse, type Schemas, type SessionState, type SetupState,
-  type StatusResponse } from './client';
+  type ModelsResponse, type ProvidersResponse, type RolesResponse, type RuntimeResponse, type Schemas,
+  type SessionState, type SetupState, type StatusResponse } from './client';
 
 export const queryKeys = {
   setup: ['setup'] as const,
@@ -13,6 +13,8 @@ export const queryKeys = {
   runtime: ['runtime'] as const,
   providers: ['providers'] as const,
   providerConfig: ['provider-config'] as const,
+  models: ['models'] as const,
+  roles: ['roles'] as const,
 };
 
 /** The first-run state. Setup is needed before login; it never requires a session. */
@@ -332,6 +334,99 @@ export function useDiscoverModels(providerId: string, csrfToken: string | null) 
       params: { path: { provider_id: providerId } },
       headers: csrfHeaders('POST', csrfToken),
     })),
+  });
+}
+
+// ---- model catalog and native roles (issue #122). The catalog is read from the persisted cache; refresh asks the
+// runtime. A catalog write also changes the provider list (model ids), so it refetches both.
+
+export function useModels() {
+  return useQuery({
+    queryKey: queryKeys.models,
+    queryFn: ({ signal }) => unwrap<ModelsResponse>(api.GET('/api/v1/models', { signal })),
+    retry: false,
+  });
+}
+
+export function useRefreshModels(csrfToken: string | null) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: () => unwrap<Schemas['ModelsRefreshOut']>(api.POST('/api/v1/models/refresh', {
+      headers: csrfHeaders('POST', csrfToken),
+    })),
+    onSuccess: () => void queryClient.invalidateQueries({ queryKey: queryKeys.models }),
+  });
+}
+
+/** Saves one custom or alias model of a custom provider (PUT). Refetches the catalog and the provider list. */
+export function useSaveProviderModel(providerId: string, csrfToken: string | null) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ modelId, body }: { modelId: string; body: Schemas['ProviderModelIn'] }) =>
+      unwrap<ProviderWrite>(api.PUT('/api/v1/providers/{provider_id}/models/{model_id}', {
+        params: { path: { provider_id: providerId, model_id: modelId } },
+        body,
+        headers: csrfHeaders('PUT', csrfToken),
+      })),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.models });
+      invalidateProviders(queryClient);
+    },
+  });
+}
+
+/** Removes one custom model (DELETE). A 409 refused means a role or the default model still uses it. */
+export function useDeleteProviderModel(providerId: string, csrfToken: string | null) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (modelId: string) => unwrap<ProviderWrite>(api.DELETE('/api/v1/providers/{provider_id}/models/{model_id}', {
+      params: { path: { provider_id: providerId, model_id: modelId } },
+      headers: csrfHeaders('DELETE', csrfToken),
+    })),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.models });
+      invalidateProviders(queryClient);
+    },
+  });
+}
+
+export function useRoles() {
+  return useQuery({
+    queryKey: queryKeys.roles,
+    queryFn: ({ signal }) => unwrap<RolesResponse>(api.GET('/api/v1/roles', { signal })),
+    retry: false,
+  });
+}
+
+/** Saves one role (PUT {model, variant}). The server checks the model against the catalog and the variant against it. */
+export function useSaveRole(csrfToken: string | null) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ role, body }: { role: string; body: Schemas['RoleIn'] }) =>
+      unwrap<RolesResponse>(api.PUT('/api/v1/roles/{role}', {
+        params: { path: { role } },
+        body,
+        headers: csrfHeaders('PUT', csrfToken),
+      })),
+    onSuccess: (data) => {
+      queryClient.setQueryData<RolesResponse>(queryKeys.roles, data);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.status });
+    },
+  });
+}
+
+/** Returns one role to the runtime default (DELETE). */
+export function useClearRole(csrfToken: string | null) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (role: string) => unwrap<RolesResponse>(api.DELETE('/api/v1/roles/{role}', {
+      params: { path: { role } },
+      headers: csrfHeaders('DELETE', csrfToken),
+    })),
+    onSuccess: (data) => {
+      queryClient.setQueryData<RolesResponse>(queryKeys.roles, data);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.status });
+    },
   });
 }
 

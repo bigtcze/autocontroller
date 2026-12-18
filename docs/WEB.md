@@ -17,8 +17,8 @@ first, searchable, with a connected-only filter) and connects them with an API k
 and offers advanced JSON; see "AI Providers" below. Controller, runtime, web and project
 states come from the status snapshot: they update from the live event stream when it is delivering, and every 15 seconds
 otherwise. Engram state polls every 15 seconds. The project list (names and repositories) and the runtime version load
-once per page view; use Refresh to reload them. The other eight sections are honest "not available yet" placeholders;
-no data is invented. Ordinary users never see raw JSON, package names or CLI syntax. The reusable schema-validated
+once per page view; use Refresh to reload them. **Models** and **AI Agents** are described below. The other six sections
+are honest "not available yet" placeholders; no data is invented. Ordinary users never see raw JSON, package names or CLI syntax. The reusable schema-validated
 JSON editor is a component for later settings screens.
 
 Build (developers and CI, not the controller at runtime):
@@ -114,6 +114,46 @@ error, not an empty list.
   Secrets in a URL path or `;params`, and header values under a name that is not credential-like, cannot be detected:
   put a key in the key field or under a credential-named header instead. To change such an entry, re-point it with a new
   endpoint in the provider form and confirm `keep_credentials`, or edit the file directly.
+
+### Models page
+
+The page lists the persisted model catalog (`GET /api/v1/models`, stored in the database and served without the runtime)
+for the providers that are offered (configured in the managed config, or connected with a usable connection such as an
+API key). The offered-provider list (`GET /api/v1/providers`) needs the running runtime, so with the runtime stopped the
+page shows the providers error and no table. Each row shows the context and input/output limits, tool and temperature
+support, input and output modalities, reasoning variants, prices per 1M tokens and structured output. A value the runtime
+did not report is shown as **Unknown**; no value is guessed or defaulted. A search box (over the model id and name) and a
+provider filter narrow the list. The last refresh time is shown.
+
+**Refresh catalog** asks the runtime for the current models. A refresh that finds the runtime stopped or not ready (no
+answer, a 5xx, a 404, an oversized answer, or an empty or malformed model list) returns `runtime_unavailable` (503), the page says so, and
+the stored catalog is left unchanged. An empty catalog explains that and offers the refresh.
+
+**Custom models** of custom providers can be added, edited and removed. Catalog (known-provider) models are read-only;
+they come from the runtime. Two modes:
+
+- **Custom model**: an identifier, a name, the context and output limits (and an optional input limit), tool and
+  temperature support, input and output modalities, optional prices, and reasoning efforts (OpenAI-compatible providers
+  only). The browser checks values before saving as a convenience; the server validates every write again and is the
+  authority, so a value the browser accepts can still be refused (422 or 409) with the server's message.
+- **Alias of a catalog model**: an identifier and a catalog model to copy metadata from. The source is always chosen
+  explicitly; it is never inferred from the identifier.
+
+**Advanced JSON** edits the same model body directly, through the same endpoint and validation. Removing a model asks
+for confirmation. A model that a role or the default still uses is refused (409) and the page names the refusal.
+Discovery of the model ids an OpenAI-compatible endpoint offers stays on the AI Providers page; it is not repeated here.
+
+### AI Agents page
+
+The page sets the model and reasoning effort for each of the five native roles: orchestrator, oracle, fixer, designer and
+explorer. Each role is chosen and saved on its own (`PUT /api/v1/roles/{role}`). The model list offers only the models
+of offered providers (the same rule as the Models page), grouped by provider and searchable. Reasoning effort offers only the variants of the chosen model; "Default" stores no effort. A model
+without variants offers only Default and says so. Like the Models page, it needs the offered-provider list, so with the
+runtime stopped it shows the providers error instead of the roles.
+
+A stored model that is no longer in the catalog is shown with a warning and kept as it is; nothing changes until you
+choose another model. **Use runtime default** removes the role's setting (`DELETE /api/v1/roles/{role}`). Changes take
+effect after Apply, the same as other pending changes. The page sets no default model.
 
 Not yet in the GUI: the setup wizard (Issue #126) and command sign-ins.
 
@@ -260,6 +300,7 @@ Base path `/api/v1`. Responses are JSON; the event stream is `text/event-stream`
 | Projects | `GET projects`, `GET projects/{name}/diagnostics`, `GET`/`POST projects/{name}/recovery`, `GET projects/{name}/logs`, `GET projects/{name}/logs/{file}` |
 | Services | `GET engram`, `GET runtime` |
 | Config | `GET`/`PUT`/`PATCH settings`, `GET roles`, `PUT`/`DELETE roles/{role}` |
+| Models | `GET models` (persisted catalog, no runtime needed), `POST models/refresh` (reads the live runtime), `PUT`/`DELETE providers/{id}/models/{model_id}` (custom providers) |
 | Providers | `GET providers`, `GET`/`PUT`/`DELETE providers/{id}`, `POST providers/{id}/key`, `POST providers/{id}/oauth`, `GET`/`DELETE providers/{id}/oauth/{attempt}`, `POST providers/{id}/oauth/{attempt}/complete`, `POST providers/{id}/external`, `DELETE providers/{id}/connections/{credential}`, `POST providers/{id}/models/discover`, `GET`/`PUT provider-config` |
 | Apply | `POST apply` |
 
@@ -285,6 +326,33 @@ Environment connections are read-only here.
   reference. Changing a stored credential's endpoint or protocol, or clearing a known provider's endpoint override while
   it holds one, is refused with 409 `credentials_would_move`: the only refusal the page can confirm with
   `keep_credentials`.
+- **Model catalog (issue #122, backend).** `POST models/refresh` reads the live runtime's `GET /api/model` and replaces
+  the whole persisted catalog with that listing. The managed config is authoritative for a custom provider's declared
+  models: each one gets its row from its managed entry (`status: custom`, its metadata and the undeclared-cache rule
+  below) whether or not the runtime lists it, and only its `variants` (and the `reasoning` flag derived from them) come
+  from the runtime when it lists the model, otherwise from the declared variants. A known provider that the runtime no
+  longer lists is purged, even if it has an endpoint override. Any other runtime row of a managed custom provider (a
+  model the config no longer declares) is dropped, so a stale listing cannot bring a removed model back. While provider
+  changes are pending apply (`pending.providers` is true or unknown), a refresh is refused `409 refused` ("apply them
+  first, then refresh the catalog") and writes nothing. Alias records are independent of refresh: a refresh never
+  removes them. Each `GET models` row carries `alias_of` (`'provider/model'` or null). The catalog stores only
+  metadata: name, family, limits, capability flags, reasoning variant ids and input/output prices, with unknown values
+  `null`. It never stores settings, headers or secrets. A cold runtime (empty or 404 answer) is `503 runtime_unavailable`
+  and leaves the catalog untouched. `GET models` reads the cache. `PUT roles/{role}` accepts only a model in the catalog
+  (else 409 `refused`) and a variant that the model lists (else 422 `invalid_settings` naming the supported ids).
+  `PUT providers/{id}/models/{model_id}` adds or changes one model of a custom provider: either full metadata (`name`,
+  `limit`, `capabilities`, optional `cost` and `reasoning_efforts`, openai-compatible only) or `alias_of: 'provider/model'`,
+  which copies the catalog model's limit, capabilities and prices but not its variants. An alias is refused when its
+  source lacks the modalities or the tools/temperature flags, and a cost is copied only when the source knows both
+  base prices. A custom model's stored `variants` are only what was written; the runtime may add defaults, which appear
+  after the next refresh. A save or delete refetches the catalog and the provider list in the UI. A custom-mode save
+  replaces the whole model entry, so hand-written per-model keys added via advanced JSON (e.g. `options`) are dropped.
+  Known providers take no model writes. `DELETE` of a model is refused (409 `refused`) while a role or the default
+  model uses it. Removing a custom provider, or a model id from it (by this form, by `PUT providers/{id}` or by advanced
+  JSON), also removes that model's catalog row and alias record. A single model PUT or DELETE, and a provider save or
+  delete that removes models, writes the managed config first; if the catalog write then fails (a database error after
+  the file write), the old row or alias link stays until the next refresh rebuilds the rows, and an alias link may need
+  to be saved again. The provider write itself reports the error (a bare 500 for an unexpected database failure).
 - **Model discovery.** `POST providers/{id}/models/discover` lists `<base_url>/models` for an `openai` provider. It never
   sends a chat request, and it refuses redirects so the key is never sent to another host. It reaches any host the
   administrator configured, including link-local and LAN addresses; no address range is blocked. The key is the bound
@@ -369,7 +437,7 @@ at once, and a successful reload clears `pending.providers`.
 - The default `bind` is `0.0.0.0` (all interfaces). For a reverse proxy on the same host, bind loopback
   (`127.0.0.1`); for one on another host, bind the private interface and list only that proxy in `trusted_proxies`
   (see Reverse proxy). Otherwise firewall the port.
-- The GUI covers Overview, AI Providers and the account screens in this release; the other sections are placeholders. `web/dist`
+- The GUI covers Overview, AI Providers, Models, AI Agents and the account screens in this release; the other six sections are placeholders. `web/dist`
   is served same-origin only when present, and the not-installed page is shown otherwise (packaging is Issue #127).
   No OIDC, multi-user accounts, RBAC or second controller.
 - Not verified against live systemd: the web unit, `systemd-run` launch of the apply unit, the `apply` restart path

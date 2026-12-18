@@ -46,9 +46,9 @@ def role_db_path(environ, root):
     if not os.path.isabs(override):
         raise ValueError(f"{DB_ENV} must be an absolute path")
     return Path(override)
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 # Read by lifecycle with ``ast`` from a target tree (never imported): keep a plain literal tuple.
-SCHEMA_READ_WRITE = (1, 2, 3)
+SCHEMA_READ_WRITE = (1, 2, 3, 4)
 BUSY_TIMEOUT_MS = 5000
 
 PHASES_TASK = ("selection", "code", "repair", "ci", "merge", "postmerge")
@@ -467,8 +467,28 @@ _SCHEMA_V3 = """
 ALTER TABLE retries ADD COLUMN deferred INTEGER NOT NULL DEFAULT 0 CHECK (deferred IN (0, 1));
 """
 
+# Schema 4 (issue #122): the persisted model catalog (normalized, non-secret metadata of every model the runtime
+# lists, plus custom models) and the alias rows that record which model a custom alias copied its metadata from.
+_SCHEMA_V4 = """
+CREATE TABLE model_catalog (
+  provider TEXT NOT NULL,
+  model TEXT NOT NULL,
+  data TEXT NOT NULL,
+  refreshed_at REAL NOT NULL,
+  PRIMARY KEY (provider, model)
+);
+CREATE TABLE model_aliases (
+  provider TEXT NOT NULL,
+  model TEXT NOT NULL,
+  source_provider TEXT NOT NULL,
+  source_model TEXT NOT NULL,
+  updated_at REAL NOT NULL,
+  PRIMARY KEY (provider, model)
+);
+"""
+
 # Ordered migrations. Each entry runs in one transaction with its user_version bump.
-MIGRATIONS = [(1, _SCHEMA_V1), (2, _SCHEMA_V2), (3, _SCHEMA_V3)]
+MIGRATIONS = [(1, _SCHEMA_V1), (2, _SCHEMA_V2), (3, _SCHEMA_V3), (4, _SCHEMA_V4)]
 
 
 def _statements(sql: str):
@@ -1402,6 +1422,49 @@ class Tx:
                           "ON CONFLICT(role) DO UPDATE SET model = excluded.model, variant = excluded.variant, "
                           "updated_at = excluded.updated_at", (role, model, variant, time.time()))
 
+    def model_entry(self, provider: str, model: str) -> dict | None:
+        """The persisted normalized metadata of one catalog model (None when the catalog has no such row)."""
+        row = self.conn.execute("SELECT data FROM model_catalog WHERE provider = ? AND model = ?",
+                                (provider, model)).fetchone()
+        return None if row is None else json.loads(row[0])
+
+    def replace_model_catalog(self, rows: dict) -> None:
+        """Replace the whole catalog with the rows of one refresh (the managed custom models and the runtime listing,
+        built by the caller). model_aliases is never touched here: an alias record is dropped only by its own model's
+        delete or replacement, or its provider's removal.
+
+        rows: {(provider, model): normalized metadata}."""
+        self.conn.execute("DELETE FROM model_catalog")
+        now = time.time()
+        for (provider, model), data in rows.items():
+            self.conn.execute("INSERT INTO model_catalog(provider, model, data, refreshed_at) VALUES (?, ?, ?, ?)",
+                              (provider, model, json.dumps(data, sort_keys=True), now))
+
+    def put_model(self, provider: str, model: str, data: dict, alias_of=None) -> None:
+        """Store one custom model's normalized metadata. alias_of=(source_provider, source_model) records the copy."""
+        self.conn.execute("INSERT INTO model_catalog(provider, model, data, refreshed_at) VALUES (?, ?, ?, ?) "
+                          "ON CONFLICT(provider, model) DO UPDATE SET data = excluded.data, "
+                          "refreshed_at = excluded.refreshed_at",
+                          (provider, model, json.dumps(data, sort_keys=True), time.time()))
+        if alias_of is None:
+            self.conn.execute("DELETE FROM model_aliases WHERE provider = ? AND model = ?", (provider, model))
+            return
+        self.conn.execute("INSERT INTO model_aliases(provider, model, source_provider, source_model, updated_at) "
+                          "VALUES (?, ?, ?, ?, ?) ON CONFLICT(provider, model) DO UPDATE SET "
+                          "source_provider = excluded.source_provider, source_model = excluded.source_model, "
+                          "updated_at = excluded.updated_at",
+                          (provider, model, alias_of[0], alias_of[1], time.time()))
+
+    def delete_model(self, provider: str, model: str) -> None:
+        """Forget one model's catalog row and its alias record (the managed config entry is removed by the caller)."""
+        self.conn.execute("DELETE FROM model_catalog WHERE provider = ? AND model = ?", (provider, model))
+        self.conn.execute("DELETE FROM model_aliases WHERE provider = ? AND model = ?", (provider, model))
+
+    def delete_provider_models(self, provider: str) -> None:
+        """Forget every catalog row and alias record of one removed provider."""
+        self.conn.execute("DELETE FROM model_catalog WHERE provider = ?", (provider,))
+        self.conn.execute("DELETE FROM model_aliases WHERE provider = ?", (provider,))
+
     def save_quota(self, state: dict) -> None:
         """Replace the quota state. Refuses shapes the typed tables cannot hold exactly (ValueError)."""
         if not isinstance(state, dict) or state.get("schema") != 1:
@@ -2305,6 +2368,38 @@ def read_role_models(path) -> dict:
     finally:
         conn.close()
     return {role: {"model": model, "variant": variant} for role, model, variant in rows}
+
+
+def read_model_catalog(path) -> dict:
+    """{(provider, model): normalized metadata + "refreshed_at"} from a read-only open. {} when the database is missing,
+    below schema 4 (no table) or unreadable: the catalog is empty until the runtime has been refreshed."""
+    path = Path(path)
+    if not path.is_file():
+        return {}
+    try:
+        conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=BUSY_TIMEOUT_MS / 1000)
+    except sqlite3.Error:
+        return {}
+    try:
+        present = conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'model_catalog'").fetchone()
+        if present is None:
+            return {}
+        rows = conn.execute(
+            "SELECT c.provider, c.model, c.data, c.refreshed_at, a.source_provider, a.source_model "
+            "FROM model_catalog c LEFT JOIN model_aliases a ON a.provider = c.provider AND a.model = c.model"
+        ).fetchall()
+    except sqlite3.Error:
+        return {}
+    finally:
+        conn.close()
+    out = {}
+    for provider, model, data, refreshed_at, src_provider, src_model in rows:
+        try:
+            alias_of = f"{src_provider}/{src_model}" if src_provider is not None else None
+            out[(provider, model)] = {**json.loads(data), "alias_of": alias_of, "refreshed_at": refreshed_at}
+        except ValueError:
+            continue
+    return out
 
 
 # --- transition gate (D6 items 1, 9) -----------------------------------------------------------------

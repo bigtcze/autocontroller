@@ -39,6 +39,7 @@ export function errorText(error: unknown, t: TFunction): string {
       case 'provider_error':
       case 'refused':
       case 'credentials_would_move':
+      case 'invalid_settings':
         return error.detail || t('error.requestInvalid');
     }
     if (error.status >= 500) {

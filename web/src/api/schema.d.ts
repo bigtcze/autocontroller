@@ -106,6 +106,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/models": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Models Get */
+        get: operations["models_get_api_v1_models_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/models/refresh": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Models Refresh Route */
+        post: operations["models_refresh_route_api_v1_models_refresh_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/openapi.json": {
         parameters: {
             query?: never;
@@ -348,6 +382,24 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/providers/{provider_id}/models/{model_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Provider Model Put Route */
+        put: operations["provider_model_put_route_api_v1_providers__provider_id__models__model_id__put"];
+        post?: never;
+        /** Provider Model Delete Route */
+        delete: operations["provider_model_delete_route_api_v1_providers__provider_id__models__model_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/providers/{provider_id}/oauth": {
         parameters: {
             query?: never;
@@ -536,6 +588,41 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
+        /** CatalogModelOut */
+        CatalogModelOut: {
+            /** Alias Of */
+            alias_of?: string | null;
+            /** Capabilities */
+            capabilities: {
+                [key: string]: unknown;
+            };
+            /** Cost */
+            cost?: {
+                [key: string]: number | null;
+            } | null;
+            /** Family */
+            family?: string | null;
+            /** Id */
+            id: string;
+            /** Limit */
+            limit: {
+                [key: string]: number | null;
+            };
+            /** Model Id */
+            model_id: string;
+            /** Name */
+            name: string;
+            /** Provider */
+            provider: string;
+            /** Refreshed At */
+            refreshed_at?: number | null;
+            /** Status */
+            status?: string | null;
+            /** Variants */
+            variants: string[];
+        } & {
+            [key: string]: unknown;
+        };
         /** ControllerOut */
         ControllerOut: {
             /** Running */
@@ -610,6 +697,61 @@ export interface components {
         LogsOut: {
             /** Logs */
             logs: components["schemas"]["LogFileOut"][];
+        } & {
+            [key: string]: unknown;
+        };
+        /** ModelCapabilitiesIn */
+        ModelCapabilitiesIn: {
+            /** Input */
+            input?: string[] | null;
+            /** Output */
+            output?: string[] | null;
+            /** Temperature */
+            temperature?: boolean | null;
+            /** Tools */
+            tools?: boolean | null;
+        };
+        /** ModelCostIn */
+        ModelCostIn: {
+            /** Cache Read */
+            cache_read?: number | null;
+            /** Cache Write */
+            cache_write?: number | null;
+            /** Input */
+            input?: number | null;
+            /** Output */
+            output?: number | null;
+        };
+        /** ModelLimitIn */
+        ModelLimitIn: {
+            /** Context */
+            context?: number | null;
+            /** Input */
+            input?: number | null;
+            /** Output */
+            output?: number | null;
+        };
+        /** ModelsOut */
+        ModelsOut: {
+            /** Models */
+            models: components["schemas"]["CatalogModelOut"][];
+            /**
+             * Source
+             * @constant
+             */
+            source: "cache";
+        } & {
+            [key: string]: unknown;
+        };
+        /** ModelsRefreshOut */
+        ModelsRefreshOut: {
+            /** Refreshed */
+            refreshed: number;
+            /**
+             * Source
+             * @constant
+             */
+            source: "runtime";
         } & {
             [key: string]: unknown;
         };
@@ -749,6 +891,22 @@ export interface components {
             type: string;
         } & {
             [key: string]: unknown;
+        };
+        /**
+         * ProviderModelIn
+         * @description A custom model: either the full metadata (name, limit, capabilities, optional cost and reasoning_efforts), or
+         *     alias_of 'provider/model' to copy a catalog model's limit, capabilities and cost under this id.
+         */
+        ProviderModelIn: {
+            /** Alias Of */
+            alias_of?: string | null;
+            capabilities?: components["schemas"]["ModelCapabilitiesIn"] | null;
+            cost?: components["schemas"]["ModelCostIn"] | null;
+            limit?: components["schemas"]["ModelLimitIn"] | null;
+            /** Name */
+            name?: string | null;
+            /** Reasoning Efforts */
+            reasoning_efforts?: string[] | null;
         };
         /** ProviderModelsOut */
         ProviderModelsOut: {
@@ -1287,6 +1445,109 @@ export interface operations {
             };
             /** @description `json_required`: mutations need application/json. */
             415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+        };
+    };
+    models_get_api_v1_models_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ModelsOut"];
+                };
+            };
+            /** @description No valid session cookie (`unauthenticated`). */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+        };
+    };
+    models_refresh_route_api_v1_models_refresh_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ModelsRefreshOut"];
+                };
+            };
+            /** @description No valid session cookie (`unauthenticated`). */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `csrf_failed` (missing or wrong X-CSRF-Token) or `bad_origin`. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `conflict`, `busy` or `refused`: the management layer refused the change. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `json_required`: mutations need application/json. */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `invalid_settings` or `invalid_request`. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `runtime_unavailable` or `auth_unavailable`. */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -2387,6 +2648,182 @@ export interface operations {
                 };
             };
             /** @description `provider_error`: the runtime or the endpoint refused; `detail` is its message. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `runtime_unavailable` or `auth_unavailable`. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+        };
+    };
+    provider_model_put_route_api_v1_providers__provider_id__models__model_id__put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                provider_id: string;
+                model_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProviderModelIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProviderWriteOut"];
+                };
+            };
+            /** @description No valid session cookie (`unauthenticated`). */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `csrf_failed` (missing or wrong X-CSRF-Token) or `bad_origin`. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `not_found`: unknown project, role or log. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `refused` (still referenced), `credentials_would_move` (a stored credential would be sent elsewhere: confirm with keep_credentials), `conflict` (config changed) or `busy`. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `json_required`: mutations need application/json. */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `invalid_settings` or `invalid_request`. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `runtime_unavailable` or `auth_unavailable`. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+        };
+    };
+    provider_model_delete_route_api_v1_providers__provider_id__models__model_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                provider_id: string;
+                model_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProviderWriteOut"];
+                };
+            };
+            /** @description No valid session cookie (`unauthenticated`). */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `csrf_failed` (missing or wrong X-CSRF-Token) or `bad_origin`. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `not_found`: unknown project, role or log. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `refused` (still referenced), `credentials_would_move` (a stored credential would be sent elsewhere: confirm with keep_credentials), `conflict` (config changed) or `busy`. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `json_required`: mutations need application/json. */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `invalid_request` (a body or path field failed validation; `detail` names the fields only) or `invalid_settings`. */
             422: {
                 headers: {
                     [name: string]: unknown;

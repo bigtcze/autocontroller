@@ -1386,7 +1386,18 @@ def provider_put(install_root: Path, provider_id: str, body: dict) -> dict:
             # The entry being written is the only one whose base URL is checked here; the rest of the file is untouched.
             _check_base_urls(provider_id, entry, ManagementError)
             providers[provider_id] = entry
-        _write_managed(install_root, {**doc, 'providers': providers}, expected_raw=raw)
+        # Model ids the save removes lose their catalog rows and alias records. The gate opens before the file write
+        # (a refused database changes nothing); removing the whole entry is provider_delete's purge, not this one.
+        removed = _removed_model_ids(current, entry) if custom and entry is not None else []
+        store = _purge_store(install_root, bool(removed))
+        try:
+            _write_managed(install_root, {**doc, 'providers': providers}, expected_raw=raw)
+            if store is not None:
+                with store.write() as tx:
+                    _delete_removed_models(tx, {provider_id: removed})
+        finally:
+            if store is not None:
+                store.close()
         if custom:
             applied = _apply_saved(install_root, provider_id, present=entry is not None)
         else:
@@ -1454,18 +1465,275 @@ def provider_delete(install_root: Path, provider_id: str) -> dict:
         # Every precondition, including the serve-time document rules, passes before a credential is destroyed.
         document = {**doc, 'providers': providers}
         _check_writable(install_root, raw, document)
-        for credential in credentials:
-            try:
-                runtime_call(install_root, 'DELETE', f'/api/credential/{credential}')
-            except NotFound:
-                pass
-        _write_managed(install_root, document, expected_raw=raw)
+        # A removed custom provider's catalog rows and alias records go too; the schema gate runs before any change.
+        # The gate opens before any credential is destroyed, so a database refusal leaves credentials and config alone.
+        # With no controller.db there are no catalog rows to purge (every catalog write needs the database).
+        store = _purge_store(install_root, is_custom)
+        try:
+            for credential in credentials:
+                try:
+                    runtime_call(install_root, 'DELETE', f'/api/credential/{credential}')
+                except NotFound:
+                    pass
+            _write_managed(install_root, document, expected_raw=raw)
+            if store is not None:
+                with store.write() as tx:
+                    tx.delete_provider_models(provider_id)
+        finally:
+            if store is not None:
+                store.close()
         # A removed custom provider must disappear from the catalog; an endpoint override leaves the known provider.
         if is_custom:
             applied = _apply_saved(install_root, provider_id, present=False)
         else:
             applied = _apply_saved(install_root)
     return {'removed': True, 'credentials_removed': len(credentials), **applied}
+
+
+# ---------------------------------------------------------------- custom models (issue #122)
+
+_MODEL_NAME_MAX = 128
+_TEXT_MODALITIES = ('text', 'image', 'pdf', 'audio', 'video')
+_EFFORT_RE = re.compile(r'[a-z][a-z0-9_-]{0,31}')
+
+
+def _custom_provider_entry(install_root: Path, provider_id: str, doc: dict) -> dict:
+    """The managed entry of a custom provider. Known providers have no package and take no model writes (their models
+    come from the runtime catalog); a missing entry is NotFound."""
+    entry = (doc.get('providers') or {}).get(provider_id)
+    if entry is None:
+        raise NotFound(f'no managed configuration for {provider_id}')
+    if not _is_custom(entry):
+        raise ProviderRefusal(f'{provider_id} is a known provider: its models come from the runtime catalog')
+    return entry
+
+
+def _positive_int(value, field: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ManagementError(f'{field} must be a positive whole number')
+    return value
+
+
+def _non_negative(value, field: str):
+    if value is None:
+        return None
+    # NaN and Infinity compare as numbers but are not prices; json would serialize them as non-JSON tokens.
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+        raise ManagementError(f'{field} must be a finite number of zero or more')
+    return value
+
+
+def _capabilities_body(body: dict) -> dict:
+    """The capabilities a custom model declares. Only the four keys the runtime reads; an unknown modality is refused."""
+    caps = body.get('capabilities')
+    if not isinstance(caps, dict):
+        raise ManagementError('capabilities must be an object with tools, temperature, input and output')
+    for key in caps:
+        if key not in ('tools', 'temperature', 'input', 'output'):
+            raise ManagementError(f'unknown capability {key!r}')
+    for key in ('tools', 'temperature'):
+        if not isinstance(caps.get(key), bool):
+            raise ManagementError(f'capabilities.{key} must be true or false')
+    for key in ('input', 'output'):
+        mods = caps.get(key)
+        if not isinstance(mods, list) or not mods or any(m not in _TEXT_MODALITIES for m in mods):
+            raise ManagementError(f'capabilities.{key} must list one or more of {", ".join(_TEXT_MODALITIES)}')
+    return {k: caps[k] for k in ('tools', 'temperature', 'input', 'output')}
+
+
+def _custom_model_entry(entry: dict, model_id: str, body: dict) -> dict:
+    """The managed model entry for a custom model (shape verified against the pinned runtime: modelID, name, limit,
+    cost as a list, capabilities and a variants ARRAY). Reasoning efforts are written only for openai-compatible
+    providers; an object map or a capabilities.reasoning key makes the runtime drop the whole provider."""
+    name = body.get('name') or model_id
+    if not isinstance(name, str) or not 1 <= len(name) <= _MODEL_NAME_MAX:
+        raise ManagementError(f'name must be 1-{_MODEL_NAME_MAX} characters')
+    limit = body.get('limit')
+    if not isinstance(limit, dict):
+        raise ManagementError('limit must be an object with context and output')
+    if set(limit) - {'context', 'input', 'output'}:
+        raise ManagementError('limit accepts context, input and output only')
+    if limit.get('input') is not None:
+        _positive_int(limit['input'], 'limit.input')
+    out_limit = {'context': _positive_int(limit.get('context'), 'limit.context'),
+                 'output': _positive_int(limit.get('output'), 'limit.output')}
+    if limit.get('input') is not None:
+        out_limit['input'] = limit['input']
+    entry_model = {'modelID': model_id, 'name': name, 'limit': out_limit,
+                   'capabilities': _capabilities_body(body)}
+    cost = body.get('cost')
+    if cost is not None:
+        if not isinstance(cost, dict) or set(cost) - {'input', 'output', 'cache_read', 'cache_write'}:
+            raise ManagementError('cost accepts input, output, cache_read and cache_write')
+        price = {'input': _non_negative(cost.get('input'), 'cost.input'),
+                 'output': _non_negative(cost.get('output'), 'cost.output')}
+        if price['input'] is None or price['output'] is None:
+            raise ManagementError('cost needs input and output prices')
+        # Verified on the pinned runtime: a cost entry without `cache` is accepted and the runtime fills the cache
+        # prices with 0. Only the cache prices the user gave are written; none is invented here.
+        read = _non_negative(cost.get('cache_read'), 'cost.cache_read')
+        write = _non_negative(cost.get('cache_write'), 'cost.cache_write')
+        if (read is None) != (write is None):
+            raise ManagementError('cache_read and cache_write are given together or not at all')
+        if read is not None:
+            price['cache'] = {'read': read, 'write': write}
+        entry_model['cost'] = [price]
+    efforts = body.get('reasoning_efforts')
+    if efforts:
+        if _compat_of(entry) != 'openai':
+            raise ManagementError('reasoning efforts are written only for openai-compatible providers')
+        if not isinstance(efforts, list) or len(efforts) > 16:
+            raise ManagementError('reasoning_efforts must be a list of up to 16 effort names')
+        ids = []
+        for effort in efforts:
+            if not isinstance(effort, str) or not _EFFORT_RE.fullmatch(effort):
+                raise ManagementError('reasoning efforts are lowercase names such as low, medium or high')
+            ids.append(effort)
+        if len(set(ids)) != len(ids):
+            raise ManagementError('reasoning efforts must be unique')
+        entry_model['variants'] = [{'id': e, 'settings': {'reasoningEffort': e}} for e in ids]
+    return entry_model
+
+
+def provider_model_put(install_root: Path, provider_id: str, model_id: str, body: dict) -> dict:
+    """PUT providers/{id}/models/{model_id}: add or change one model of a custom provider, or copy a catalog model's
+    metadata with `alias_of` ('provider/model', which must already be in the persisted catalog). The variants of an
+    alias are not copied. Writes the managed config, then applies it like any provider write."""
+    provider_id = _provider_id(provider_id)
+    model_id = _model_id(model_id)
+    with _provider_write_lock():
+        raw, doc = _read_managed(install_root)
+        entry = _custom_provider_entry(install_root, provider_id, doc)
+        models = dict(entry.get('models') or {})
+        alias_of = body.get('alias_of')
+        if alias_of is not None:
+            entry_model, source = _alias_model_entry(install_root, provider_id, model_id, alias_of, body)
+        else:
+            entry_model, source = _custom_model_entry(entry, model_id, body), None
+        models[model_id] = entry_model
+        entry = {**entry, 'models': models}
+        document = {**doc, 'providers': {**doc.get('providers', {}), provider_id: entry}}
+        _check_base_urls(provider_id, entry, ManagementError)
+        # The catalog gate runs before the file write, so a database that cannot take the row leaves nothing changed.
+        store = _catalog_store(install_root)
+        try:
+            _write_managed(install_root, document, expected_raw=raw)
+            with store.write() as tx:
+                tx.put_model(provider_id, model_id, _catalog_row(provider_id, model_id, entry_model), alias_of=source)
+        finally:
+            store.close()
+        applied = _apply_saved(install_root, provider_id, present=True)
+    return {'configured': True, **applied}
+
+
+def _alias_model_entry(install_root: Path, provider_id: str, model_id: str, alias_of, body: dict):
+    """The alias's managed entry: the source model's limit, capabilities and cost under the alias's own modelID."""
+    import storage
+    if not isinstance(alias_of, str) or '/' not in alias_of:
+        raise ManagementError("alias_of must be 'provider/model'")
+    source_provider, _, source_model = alias_of.partition('/')
+    source = storage.read_model_catalog(install_root / 'state' / storage.DB_NAME).get((source_provider, source_model))
+    if source is None:
+        raise ProviderRefusal(f'{alias_of} is not in the model catalog: refresh the catalog first')
+    limit = source.get('limit') or {}
+    caps = source.get('capabilities') or {}
+    if not isinstance(caps.get('tools'), bool) or not isinstance(caps.get('temperature'), bool):
+        # The managed config needs real booleans; an unknown value is refused, never written as false.
+        raise ProviderRefusal(f'{alias_of} does not report tools and temperature support: add the model by hand')
+    if not isinstance(limit.get('context'), int) or not isinstance(limit.get('output'), int):
+        raise ProviderRefusal(f'{alias_of} does not report its context and output limits: add the model by hand')
+    # The modalities are copied exactly; a source that does not report them is refused, never given a guessed ['text'].
+    inputs, outputs = caps.get('input'), caps.get('output')
+    if not isinstance(inputs, list) or not inputs or not isinstance(outputs, list) or not outputs:
+        raise ProviderRefusal(f'{alias_of} does not report its input and output modalities: add the model by hand')
+    entry_model = {'modelID': model_id, 'name': body.get('name') or source.get('name') or model_id,
+                   'limit': {k: limit[k] for k in ('context', 'input', 'output') if isinstance(limit.get(k), int)},
+                   'capabilities': {'tools': caps['tools'], 'temperature': caps['temperature'],
+                                    'input': list(inputs), 'output': list(outputs)}}
+    src_cost = source.get('cost') or {}
+    # A cost entry is copied only when the catalog knows both base prices; cache prices the catalog knows are copied too.
+    if isinstance(src_cost.get('input'), (int, float)) and isinstance(src_cost.get('output'), (int, float)):
+        price = {'input': src_cost['input'], 'output': src_cost['output']}
+        if isinstance(src_cost.get('cache_read'), (int, float)) and isinstance(src_cost.get('cache_write'), (int, float)):
+            price['cache'] = {'read': src_cost['cache_read'], 'write': src_cost['cache_write']}
+        entry_model['cost'] = [price]
+    return entry_model, (source_provider, source_model)
+
+
+def _catalog_store(install_root: Path):
+    """The controller.db store for a catalog write; the schema gate runs here, before any file is written. A missing or
+    mismatched database is a refusal (409), like every other lifecycle refusal the adapter maps."""
+    import lifecycle
+    try:
+        return lifecycle.open_current_store(install_root, what='the model catalog')
+    except lifecycle.LifecycleError as exc:
+        raise _refusal(exc) from exc
+
+
+def _removed_model_ids(old, new) -> list[str]:
+    """Model ids that a custom provider entry loses when it changes from `old` to `new` (both may be None)."""
+    if not _is_custom(old):
+        return []
+    kept = set(((new or {}).get('models') or {}).keys()) if isinstance(new, dict) else set()
+    return sorted(set((old.get('models') or {}).keys()) - kept)
+
+
+def _purge_store(install_root: Path, wanted: bool):
+    """The catalog store for a purge that is needed (`wanted`), or None. Without a controller.db there are no catalog
+    rows or alias records to purge, so no gate runs (every catalog write needs the database)."""
+    import storage
+    if not wanted or not (install_root / 'state' / storage.DB_NAME).exists():
+        return None
+    return _catalog_store(install_root)
+
+
+def _delete_removed_models(tx, removed_models: dict) -> None:
+    """Inside an open catalog write: drop the rows and alias records of {provider: [model ids]} a custom provider no
+    longer declares. Callers open the gate before the managed-config write and run this in the same unit of work."""
+    for pid, ids in removed_models.items():
+        for model_id in ids:
+            tx.delete_model(pid, model_id)
+
+
+def _catalog_row(provider_id: str, model_id: str, entry_model: dict) -> dict:
+    """The catalog row of one managed custom model: the managed entry read as a runtime row and normalized by the same
+    function as a refresh, so both produce one shape. Variants are exactly what was written; the runtime may add
+    defaults, which appear after the next refresh. A cost with no `cache` keeps its cache prices null (see
+    _normalize_model: the runtime's own zero is not used for a model the user declared)."""
+    # Advanced JSON is shape-checked only for its top level, so a hand-written model may lack these keys: read them
+    # with .get (the normalizer already treats a missing or odd value as unknown) rather than fail the refresh.
+    as_runtime = {'providerID': provider_id, 'id': model_id, 'modelID': entry_model.get('modelID'),
+                  'name': entry_model.get('name'), 'limit': entry_model.get('limit'),
+                  'capabilities': entry_model.get('capabilities'), 'variants': entry_model.get('variants') or [],
+                  'cost': entry_model.get('cost') or []}
+    return {**_normalize_model(as_runtime), 'status': 'custom'}
+
+
+def provider_model_delete(install_root: Path, provider_id: str, model_id: str) -> dict:
+    """DELETE providers/{id}/models/{model_id}: remove one model of a custom provider. Refused while a role or the
+    default model still uses it; its catalog row and alias record go with it."""
+    provider_id = _provider_id(provider_id)
+    model_id = _model_id(model_id)
+    with _provider_write_lock():
+        raw, doc = _read_managed(install_root)
+        entry = _custom_provider_entry(install_root, provider_id, doc)
+        models = dict(entry.get('models') or {})
+        if model_id not in models:
+            raise NotFound(f'no model {model_id} under {provider_id}')
+        _refuse_if_referenced(install_root, doc, provider_id, {model_id})
+        del models[model_id]
+        entry = {**entry, 'models': models}
+        document = {**doc, 'providers': {**doc.get('providers', {}), provider_id: entry}}
+        _check_base_urls(provider_id, entry, ManagementError)
+        store = _catalog_store(install_root)
+        try:
+            _write_managed(install_root, document, expected_raw=raw)
+            with store.write() as tx:
+                tx.delete_model(provider_id, model_id)
+        finally:
+            store.close()
+        applied = _apply_saved(install_root, provider_id, present=True)
+    return {'removed': True, **applied}
 
 
 def _stored_credentials(install_root: Path, provider_id: str) -> list[str]:
@@ -1652,7 +1920,26 @@ def provider_config_write(install_root: Path, revision: str, providers) -> dict:
                 removed = set(old.get('models') or {}) - set(kept)
                 if removed and pid in restored:
                     _refuse_if_referenced(install_root, doc, pid, removed)
-        _write_managed(install_root, {**doc, 'providers': restored}, expected_raw=raw)
+        # Providers the advanced JSON removes lose their catalog rows and alias records; the schema gate runs before the
+        # file write, so a refused database changes nothing. No database means no rows to purge.
+        removed = sorted(pid for pid, old in current.items() if _is_custom(old) and pid not in restored)
+        # A kept custom provider may lose model ids: those models' rows and alias records go in the same transaction
+        # (the shared _delete_removed_models), after the file is written, like the removed providers above.
+        removed_models = {pid: _removed_model_ids(old, restored.get(pid)) for pid, old in current.items()
+                          if _is_custom(old) and pid in restored}
+        removed_models = {pid: ids for pid, ids in removed_models.items() if ids}
+        touched = removed or removed_models
+        store = _purge_store(install_root, bool(touched))
+        try:
+            _write_managed(install_root, {**doc, 'providers': restored}, expected_raw=raw)
+            if store is not None:
+                with store.write() as tx:
+                    for pid in removed:
+                        tx.delete_provider_models(pid)
+                    _delete_removed_models(tx, removed_models)
+        finally:
+            if store is not None:
+                store.close()
         applied = _apply_saved(install_root)
         new_raw = managed_config_path(install_root).read_bytes()
     return {'revision': config_revision(new_raw), 'providers': redact(restored), **applied}
@@ -1974,13 +2261,175 @@ def roles_list(install_root: Path) -> dict:
 
 
 def roles_set(install_root: Path, role: str, model: str, variant=None) -> dict:
-    """PUT roles/{role}. Same gate as `autocontroller roles set`. Refusals map to 409 in the adapter (LifecycleError)."""
+    """PUT roles/{role}. Same gate as `autocontroller roles set`, plus the model must be in the persisted catalog and a
+    variant must be one of that model's catalog variants. Refusals map to 409 in the adapter (LifecycleError)."""
     import lifecycle
+    check = None
+    if model is not None:
+        def check(tx):
+            _check_catalog_model(tx, model, variant)
     try:
-        lifecycle.write_role(install_root, role, model, variant)
+        lifecycle.write_role(install_root, role, model, variant, check=check)
     except lifecycle.LifecycleError as exc:
         raise _refusal(exc) from exc
     return roles_list(install_root)
+
+
+def _check_catalog_model(tx, model: str, variant) -> None:
+    """A role may name only a model in the persisted catalog (refresh first), and a variant only one it lists. Runs in
+    the role write's transaction, so the schema gate has already passed. Raises ProviderRefusal (409)."""
+    provider, _, model_id = model.partition('/')
+    entry = tx.model_entry(provider, model_id)
+    if entry is None:
+        raise ProviderRefusal(f'{model} is not in the model catalog: refresh the catalog or pick a known model')
+    if variant is None:
+        return
+    supported = entry.get('variants') or []
+    if variant not in supported:
+        listed = ', '.join(supported) if supported else 'none'
+        # A bad value in the request (422 invalid_settings), not a state conflict: the message names the supported ids.
+        raise SettingsError(f'{model} has no reasoning variant {variant!r}; supported: {listed}')
+
+
+# ---------------------------------------------------------------- model catalog (issue #122)
+
+MODEL_LIST_PATH = '/api/model'
+_CAPABILITY_MODALITIES = ('text', 'audio', 'image', 'video', 'pdf')
+
+
+def _number_or_none(value):
+    """A finite runtime number, or None (NaN and Infinity are not values the catalog keeps)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return None
+    return value
+
+
+def _int_or_none(value):
+    """A whole-number limit, or None. The web model types limits as integers, so a fractional or boolean value is
+    unknown rather than a value that would make GET models fail."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
+def _dict_or_empty(value) -> dict:
+    """A JSON object, or {} for any other type (a wrong-typed value is unknown, not an error)."""
+    return value if isinstance(value, dict) else {}
+
+
+def _list_or_empty(value) -> list:
+    """A JSON array, or [] for any other type (a wrong-typed value is unknown, not an error)."""
+    return value if isinstance(value, list) else []
+
+
+def _normalize_model(row: dict) -> dict | None:
+    """One runtime /api/model row as the non-secret metadata the catalog keeps. Settings, headers and request bodies
+    are never copied. Unknown fields stay null rather than guessed. None for a row without a provider and model id."""
+    provider, model_id = row.get('providerID'), row.get('id')
+    if not isinstance(provider, str) or not isinstance(model_id, str):
+        return None
+    # Every field is read with its type checked: a wrong-typed value (from the runtime, or a hand-written advanced-JSON
+    # model) is unknown, never an error, so one odd entry cannot fail a whole refresh.
+    caps = _dict_or_empty(row.get('capabilities'))
+    limit = _dict_or_empty(row.get('limit'))
+    variants = [v['id'] for v in _list_or_empty(row.get('variants'))
+                if isinstance(v, dict) and isinstance(v.get('id'), str)]
+    costs = _list_or_empty(row.get('cost'))
+    base_cost = next((c for c in costs if isinstance(c, dict) and 'tier' not in c), None)
+    cache = _dict_or_empty((base_cost or {}).get('cache'))
+    model_name = row.get('modelID')
+    return {
+        'provider': provider, 'id': model_id,
+        'model_id': model_name if isinstance(model_name, str) and model_name else model_id,
+        'name': row.get('name') if isinstance(row.get('name'), str) else model_id,
+        'family': row.get('family') if isinstance(row.get('family'), str) else None,
+        'limit': {'context': _int_or_none(limit.get('context')), 'input': _int_or_none(limit.get('input')),
+                  'output': _int_or_none(limit.get('output'))},
+        'capabilities': {
+            'tools': caps['tools'] if isinstance(caps.get('tools'), bool) else None,
+            'temperature': caps['temperature'] if isinstance(caps.get('temperature'), bool) else None,
+            'input': [m for m in _list_or_empty(caps.get('input')) if m in _CAPABILITY_MODALITIES],
+            'output': [m for m in _list_or_empty(caps.get('output')) if m in _CAPABILITY_MODALITIES],
+            # The runtime does not report structured output; null is "unknown", never a guessed false.
+            'structured_output': None,
+            'reasoning': bool(variants),
+        },
+        'variants': variants,
+        'cost': {'input': _number_or_none((base_cost or {}).get('input')),
+                 'output': _number_or_none((base_cost or {}).get('output')),
+                 'cache_read': _number_or_none(cache.get('read')),
+                 'cache_write': _number_or_none(cache.get('write'))}
+        if base_cost else None,
+        'status': row.get('status') if isinstance(row.get('status'), str) else None,
+    }
+
+
+def models_list(install_root: Path) -> dict:
+    """GET models: the persisted catalog, read-only, with each row's refresh time. Works with the runtime stopped."""
+    import storage
+    rows = storage.read_model_catalog(install_root / 'state' / storage.DB_NAME)
+    return {'models': [rows[key] for key in sorted(rows)], 'source': 'cache'}
+
+
+def models_refresh(install_root: Path) -> dict:
+    """POST models/refresh: read the live runtime's model list and replace the persisted catalog atomically.
+
+    A cold runtime (no answer, a 404 or an empty list) is RuntimeUnavailable and leaves the catalog untouched. Only
+    model_catalog is written; the managed config and the roles are not changed."""
+    try:
+        doc = runtime_call(install_root, 'GET', MODEL_LIST_PATH)
+    except NotFound as exc:
+        raise RuntimeUnavailable('the runtime model catalog is not ready yet; retry') from exc
+    items = doc.get('data') if isinstance(doc, dict) else None
+    if not isinstance(items, list):
+        raise RuntimeUnavailable('runtime model list is malformed')
+    if not items:
+        raise RuntimeUnavailable('the runtime model catalog is not ready yet; retry')
+    # The managed config is read and the catalog replaced under the provider write lock, so a provider write cannot
+    # change the declared models between the read and the replace. The runtime GET above stays outside the lock.
+    with _provider_write_lock():
+        _, doc = _read_managed(install_root)
+        managed = doc.get('providers') or {}
+        # A saved provider change the live runtime does not serve yet (pending apply) leaves the runtime listing stale:
+        # it still has the models and providers that were just removed. Storing that listing would bring them back as
+        # selectable models, so the refresh waits for apply (the same pending notion GET status reports). A pending
+        # state that cannot be decided is refused too (fail closed).
+        pending = pending_providers(_providers_now(install_root), _runtime_record(install_root),
+                                    _json_file(install_root / 'state' / PROVIDERS_LOADED))
+        if pending is not False:
+            raise ProviderRefusal('provider changes are pending apply: apply them first, then refresh the catalog')
+        rows = {}
+        for item in items:
+            normalized = _normalize_model(item) if isinstance(item, dict) else None
+            if normalized is None:
+                continue
+            # A declared model of a managed custom provider is stored from its managed entry below, never from the
+            # runtime row; an undeclared model of a managed custom provider is not a catalog model (the config is
+            # authoritative), so a stale runtime row of a removed model is dropped here.
+            entry = managed.get(normalized['provider'])
+            if _is_custom(entry) and normalized['id'] not in (entry.get('models') or {}):
+                continue
+            rows[(normalized['provider'], normalized['id'])] = normalized
+        # The managed config is authoritative for the declared models of a custom provider: each gets its row from its
+        # managed entry (status 'custom', declared metadata), whether or not the runtime lists it. Only the variants
+        # come from the runtime, when it lists the model; otherwise the declared variants stand.
+        for pid, entry in managed.items():
+            if not _is_custom(entry):
+                continue
+            for model_id, declared in (entry.get('models') or {}).items():
+                row = _catalog_row(pid, model_id, declared)
+                listed = rows.get((pid, model_id))
+                if listed is not None:
+                    row['variants'] = listed['variants']
+                    row['capabilities']['reasoning'] = bool(listed['variants'])
+                rows[(pid, model_id)] = row
+        store = _catalog_store(install_root)
+        try:
+            with store.write() as tx:
+                tx.replace_model_catalog(rows)
+        finally:
+            store.close()
+    return {'refreshed': len(rows), 'source': 'runtime'}
 
 
 def roles_clear(install_root: Path, role: str) -> dict:

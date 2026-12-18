@@ -729,6 +729,8 @@ class RoleModelTests(unittest.TestCase):
     def _schema_one_db(self) -> Path:
         path = new_db(self)
         conn = sqlite3.connect(path)
+        conn.execute("DROP TABLE model_catalog")  # schema 4 tables: a database created before schema 2
+        conn.execute("DROP TABLE model_aliases")
         conn.execute("DROP TABLE role_models")
         conn.execute("ALTER TABLE retries DROP COLUMN deferred")  # a database created before schema 3
         conn.execute("PRAGMA user_version = 1")
@@ -804,6 +806,8 @@ class RoleModelTests(unittest.TestCase):
             tx.set_retry("demo", "issue", 7, failures=3, until=42.0, reason="old")
         store.close()
         conn = sqlite3.connect(path)
+        conn.execute("DROP TABLE model_catalog")
+        conn.execute("DROP TABLE model_aliases")
         conn.execute("ALTER TABLE retries DROP COLUMN deferred")
         conn.execute("PRAGMA user_version = 2")
         conn.commit()
@@ -813,6 +817,56 @@ class RoleModelTests(unittest.TestCase):
         self.addCleanup(store.close)
         self.assertEqual(store.load_retries("demo"), {"issue:7": {"failures": 3, "until": 42.0, "reason": "old",
                                                                   "hold_settled": False, "deferred": False}})
+
+    def test_schema_three_database_upgrades_to_the_catalog_and_keeps_role_rows(self):
+        # Issue #122: schema 4 adds the model catalog and alias tables; an existing role row survives the upgrade.
+        path = new_db(self)
+        store = storage.Store(path)
+        self.addCleanup(store.close)
+        with store.write() as tx:
+            tx.set_role_model("oracle", "openai/gpt-5", "high")
+        store.close()
+        conn = sqlite3.connect(path)
+        conn.execute("DROP TABLE model_catalog")
+        conn.execute("DROP TABLE model_aliases")
+        conn.execute("PRAGMA user_version = 3")
+        conn.commit()
+        conn.close()
+        self.assertEqual(storage.migrate_existing(path), 3)
+        self.assertEqual(storage.read_role_models(path), {"oracle": {"model": "openai/gpt-5", "variant": "high"}})
+        self.assertEqual(storage.read_model_catalog(path), {})
+        conn = sqlite3.connect(path)
+        self.addCleanup(conn.close)
+        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 4)
+
+    def test_model_catalog_replace_keeps_custom_rows_and_put_delete_track_aliases(self):
+        path = new_db(self)
+        store = storage.Store(path)
+        self.addCleanup(store.close)
+        runtime = {("openai", "gpt-5"): {"name": "GPT-5", "variants": ["high"]}}
+        custom = {"name": "Local", "variants": []}
+        with store.write() as tx:
+            tx.replace_model_catalog(runtime)
+            tx.put_model("local", "fast", custom)
+            tx.put_model("local", "fast-alias", {"name": "Alias"}, alias_of=("openai", "gpt-5"))
+        rows = storage.read_model_catalog(path)
+        self.assertEqual(set(rows), {("openai", "gpt-5"), ("local", "fast"), ("local", "fast-alias")})
+        self.assertIsNotNone(rows[("openai", "gpt-5")]["refreshed_at"])
+        self.assertEqual(rows[("local", "fast-alias")]["alias_of"], "openai/gpt-5")
+        self.assertIsNone(rows[("local", "fast")]["alias_of"])
+        # A refresh replaces every catalog row with its listing and never touches model_aliases: the alias record
+        # survives, so the alias still shows its source once its own row is in the listing.
+        with store.write() as tx:
+            tx.replace_model_catalog({("openai", "gpt-4"): {"name": "GPT-4", "variants": []},
+                                      ("local", "fast-alias"): {"name": "Alias"}})
+        rows = storage.read_model_catalog(path)
+        self.assertEqual(set(rows), {("openai", "gpt-4"), ("local", "fast-alias")})
+        self.assertEqual(rows[("local", "fast-alias")]["alias_of"], "openai/gpt-5")
+        with store.write() as tx:
+            tx.delete_model("local", "fast-alias")
+        conn = sqlite3.connect(path)
+        self.addCleanup(conn.close)
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM model_aliases").fetchone()[0], 0)
 
     def test_migrate_existing_refuses_a_newer_schema_without_modifying_it(self):
         path = new_db(self)
