@@ -339,10 +339,12 @@ Some changes only take effect after a restart. `apply` makes them take effect at
   `autocontroller-apply.service`, with `systemd-run --user --unit=autocontroller-apply --collect --quiet`, using
   `/usr/bin/python3` (the same interpreter as the unit files) and a 30 s launch timeout. The unit runs past a web
   restart. A loaded apply unit returns 409; a missing or failing `systemd-run` returns 503.
-- **Controller running:** the controller is drained at a session boundary and stopped, then the runtime and controller
-  are started and verified with the same health check as `update`. A failed check stops the services and records `failed`.
-- **Controller not running:** if the runtime is active it is restarted to reload roles; the controller is not started,
-  and config applies at its next start.
+- **Controller running:** a controller process holds `state/controller.lock`, including while it starts or stops. The
+  controller is drained at a session boundary and stopped, then the runtime and controller are started and verified
+  with the same health check as `update`. A failed check stops the services and records `failed`. If the lock state
+  cannot be decided, the controller counts as running.
+- **Controller not running:** no process holds `state/controller.lock`. If the runtime is active it is restarted to
+  reload roles; the controller is not started, and config applies at its next start.
 - **Record:** `state/apply.json` (`schema`, `status` = `applying` | `applied` | `failed`, `message`, `at`), 0600, written
   atomically. `GET status` returns it.
 

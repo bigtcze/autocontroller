@@ -727,6 +727,22 @@ class ApplyOperationTests(unittest.TestCase):
         self.assertFalse([c for c in self.calls if c[0] in ('stop_after_drain', 'verified')],
                          'no drain, stop or controller start when the controller is not running')
 
+    def test_a_controller_holding_its_lock_without_ready_json_is_drained_not_restarted(self):
+        # Startup before ready.json exists or shutdown after it is removed: the controller process still holds
+        # state/controller.lock. Apply must take the drain path, never restart the runtime directly.
+        import fcntl
+        lock = self.root / 'state' / 'controller.lock'
+        lock.touch()
+        holder = open(lock, 'a+')
+        self.addCleanup(holder.close)
+        fcntl.flock(holder.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.assertFalse((self.root / 'state' / 'ready.json').exists())
+        self.run_apply(running=False, runtime_active=True)
+        self.assertIn(('verified', True), self.calls)
+        self.assertTrue([c for c in self.calls if c[0] == 'stop_after_drain'])
+        self.assertFalse([c for c in self.calls if c[0] == 'systemctl'],
+                         'no direct runtime restart while the controller process holds its lock')
+
     def test_stopped_controller_with_an_inactive_runtime_changes_nothing(self):
         message = self.run_apply(running=False, runtime_active=False)
         self.assertIn('the runtime is inactive', message)
