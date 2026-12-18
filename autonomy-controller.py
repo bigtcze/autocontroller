@@ -52,6 +52,8 @@ PR_URL = re.compile(r"^https://github\.com/([^/]+)/([^/]+)/pull/(\d+)(?:$|[?#])"
 # Returned by the release-decision evidence reader for a present but malformed native variant.
 _MALFORMED_RELEASE_VARIANT = object()
 QUOTA_POLL_SECONDS = 60
+CONTROLLER_LOCK_ATTEMPTS = 10  # issue #202: a momentary shared probe of controller.lock must not stop startup
+CONTROLLER_LOCK_RETRY_SECONDS = 0.1
 # Checkpoint phases that never start an agent session. While the shared quota is blocked an existing
 # checkpoint in these phases still reconciles (respecting its retry gate). code, repair and selection never do.
 QUOTA_RECONCILED_PHASES = ("ci", "merge", "postmerge")
@@ -6405,6 +6407,21 @@ def load_config(config_path: Path):
     return config, hashlib.sha256(config_bytes).hexdigest()
 
 
+def acquire_controller_lock(lockfile) -> None:
+    """Take state/controller.lock exclusively, or fail closed after about one second (issue #202).
+
+    lifecycle.controller_lock_held probes with a brief LOCK_SH; a single non-blocking attempt would mistake that
+    probe for a second controller. A genuinely held lock still refuses startup once the retries are exhausted.
+    """
+    for _ in range(CONTROLLER_LOCK_ATTEMPTS):
+        try:
+            fcntl.flock(lockfile.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            time.sleep(CONTROLLER_LOCK_RETRY_SECONDS)
+    raise ControllerError("Another autonomous-dev controller is already running")
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config",default=str(INSTALL_ROOT/"config.json"))
@@ -6441,8 +6458,8 @@ def main():
     # temporary GitHub outage must not kill the whole process or other repos.
     lock=state_dir/"controller.lock"
     lockfile=lock.open("a+")
-    try: fcntl.flock(lockfile.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
-    except BlockingIOError: raise ControllerError("Another autonomous-dev controller is already running") from None
+    try: acquire_controller_lock(lockfile)
+    except ControllerError: lockfile.close(); raise
     stop=threading.Event(); quota_lock=threading.Lock()
     # A marker from a previous process is never valid for this one: remove it before any startup work.
     (state_dir/CONTROLLER_READY).unlink(missing_ok=True)

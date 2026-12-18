@@ -8,6 +8,7 @@ state directory. Only the self-pid parse test reads the real /proc.
 """
 from __future__ import annotations
 
+import fcntl
 import importlib.util
 import json
 import os
@@ -435,6 +436,33 @@ class MainReadinessTest(unittest.TestCase):
             self.assertEqual(ctl.main(), 2)
         self.assertEqual(MainReadinessTest.Harness.recorded, [('failed', storage_error)],
                          'exit 2 leaves a failed record with the cause, and no clean stop')
+
+    def hold_controller_lock(self, mode):
+        """Another process's hold on state/controller.lock: a separate open file description, so flock conflicts."""
+        holder = (MainReadinessTest.state / 'controller.lock').open('a+')
+        self.addCleanup(holder.close)
+        fcntl.flock(holder.fileno(), mode | fcntl.LOCK_NB)
+        return holder
+
+    def test_momentary_shared_probe_of_the_controller_lock_does_not_stop_startup(self):
+        """Issue #202: a brief LOCK_SH (lifecycle.controller_lock_held) is released during the first retry; startup proceeds."""
+        holder = self.hold_controller_lock(fcntl.LOCK_SH)
+        sleeps = []
+
+        def release_on_first_retry(seconds):
+            sleeps.append(seconds)
+            holder.close()
+        with mock.patch.object(ctl.time, 'sleep', side_effect=release_on_first_retry):
+            self.assertEqual(ctl.main(), 0)
+        self.assertEqual(sleeps, [ctl.CONTROLLER_LOCK_RETRY_SECONDS], 'one retry, then the lock was free')
+
+    def test_a_genuinely_held_controller_lock_still_refuses_startup_after_bounded_retries(self):
+        self.hold_controller_lock(fcntl.LOCK_EX)
+        sleeps = []
+        with mock.patch.object(ctl.time, 'sleep', side_effect=sleeps.append):
+            with self.assertRaisesRegex(ctl.ControllerError, 'already running'):
+                ctl.main()
+        self.assertEqual(len(sleeps), ctl.CONTROLLER_LOCK_ATTEMPTS, 'retries are bounded, then startup fails closed')
 
 
 class ProbeRequirementTest(unittest.TestCase):
