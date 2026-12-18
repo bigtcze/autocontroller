@@ -88,7 +88,7 @@ Steps run in order. The first failure skips later steps. `j` always runs.
 | b no opencode stand-in | No stand-in is installed at `~/.opencode/bin/opencode` (the personal-OpenCode location, which the controller never reads). The step asserts that path is absent |
 | c clean install | Full APT install of git/gh/mise, linger enabled, unit linked, `GH_TOKEN` refused with exit 1 before any GitHub contact |
 | d stand-in project | Harness-written `config.json` (no `bootstrap_issue`) and stand-in project, gh installed |
-| d first-install failure | After a normal repeated install, the pinned Engram bundle is made unusable (`runtime/` replaced by a plain file) and `active.json` is removed; the service exits 70 and fails closed, the failure marker exists, and no controller-origin gh calls happen during the window |
+| d first-install failure | After a normal repeated install, the pinned Engram bundle is made unusable (`runtime/` replaced by a plain file) and `active.json` is moved aside if present; the service exits 70 and fails closed, the failure marker exists, and no controller-origin gh calls happen during the window |
 | d recovery | After the bundle and `active.json` are restored, Engram is healthy, the controller runs as `tester` with `NoNewPrivileges`, and controller-origin gh calls (including `project view`) appear. `autocontroller-runtime.service` is active. No model session ran: the controller journal has no `starting … #` line (a paid run logs one) and the managed runtime's `GET /api/session` list is empty |
 | d marker cleared | `startup()` removes the failure marker after successful startup |
 | e logout | Terminates every `Class=user` login session of `tester` (a harness-held login is used); linger is kept, the controller PID is unchanged, and `autocontroller-runtime.service` is still active |
@@ -123,8 +123,9 @@ controller activity.
 - `runtime/` under the installed controller replaced by a plain file, with the real package
   moved aside and restored afterwards, to make the pinned Engram bundle unusable (steps d and g).
   No `/etc/hosts` entry is changed; the guest's network is not blocked.
-- `active.json` removed for the first-install failure (step d), and the original file restored
-  afterwards from a copy.
+- `active.json` moved aside with `mv` for the first-install failure (step d) if it exists (it is
+  absent when the first install has not written it yet, and nothing is moved then). It is moved
+  back afterwards with its original owner and mode preserved; no copy is made.
 - Killing the Engram process with `SIGKILL` (step h).
 - A real `systemctl reboot` (step f).
 - `loginctl terminate-session` on `tester` login sessions (step e).
