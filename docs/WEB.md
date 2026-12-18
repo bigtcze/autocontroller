@@ -126,7 +126,7 @@ did not report is shown as **Unknown**; no value is guessed or defaulted. A sear
 provider filter narrow the list. The last refresh time is shown.
 
 **Refresh catalog** asks the runtime for the current models. A refresh that finds the runtime stopped or not ready (no
-answer, a 5xx, a 404, or an empty or malformed model list) returns `runtime_unavailable` (503), the page says so, and
+answer, a 5xx, a 404, an oversized answer, or an empty or malformed model list) returns `runtime_unavailable` (503), the page says so, and
 the stored catalog is left unchanged. An empty catalog explains that and offers the refresh.
 
 **Custom models** of custom providers can be added, edited and removed. Catalog (known-provider) models are read-only;
@@ -148,7 +148,8 @@ Discovery of the model ids an OpenAI-compatible endpoint offers stays on the AI 
 The page sets the model and reasoning effort for each of the five native roles: orchestrator, oracle, fixer, designer and
 explorer. Each role is chosen and saved on its own (`PUT /api/v1/roles/{role}`). The model list offers only the models
 of offered providers (the same rule as the Models page), grouped by provider and searchable. Reasoning effort offers only the variants of the chosen model; "Default" stores no effort. A model
-without variants offers only Default and says so.
+without variants offers only Default and says so. Like the Models page, it needs the offered-provider list, so with the
+runtime stopped it shows the providers error instead of the roles.
 
 A stored model that is no longer in the catalog is shown with a warning and kept as it is; nothing changes until you
 choose another model. **Use runtime default** removes the role's setting (`DELETE /api/v1/roles/{role}`). Changes take
