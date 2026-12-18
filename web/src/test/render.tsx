@@ -1,6 +1,7 @@
 import type { ReactElement } from 'react';
 import { vi } from 'vitest';
-import { render } from '@testing-library/react';
+import { render, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { MantineProvider } from '@mantine/core';
 import { QueryClientProvider, type QueryClient } from '@tanstack/react-query';
 import { MemoryRouter } from 'react-router';
@@ -52,6 +53,31 @@ export function mockApi(routes: Record<string, () => Response | Promise<Response
   });
   vi.stubGlobal('fetch', fetchMock);
   return { calls, fetchMock };
+}
+
+/**
+ * Opens a Mantine Select and returns its own listbox. Options are read from that listbox, not from the whole page:
+ * a page can hold several open-capable selects (one per agent role), and Mantine keeps the popover hidden in jsdom,
+ * so a global role query misses them.
+ */
+export async function openSelect(combobox: HTMLElement): Promise<HTMLElement> {
+  await userEvent.click(combobox);
+  const listId = combobox.getAttribute('aria-controls');
+  const list = listId ? document.getElementById(listId) : null;
+  if (!list) {
+    throw new Error('the select dropdown did not open');
+  }
+  return list;
+}
+
+/**
+ * Opens a Mantine Select and clicks the option whose label is this text. The lookup is by text inside the select's own
+ * listbox: Mantine keeps the dropdown `display: none` in jsdom, so an option's role is not reachable by name, but its
+ * label is, and a click on the label reaches the option's handler.
+ */
+export async function pickOption(combobox: HTMLElement, option: string) {
+  const list = await openSelect(combobox);
+  await userEvent.click(within(list).getByText(option));
 }
 
 export function json(body: unknown, status = 200, headers: Record<string, string> = {}): Response {

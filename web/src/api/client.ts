@@ -117,3 +117,6 @@ export type ProviderWrite = Schemas['ProviderWriteOut'];
 export type ProviderOauthStart = Schemas['ProviderOauthOut'];
 export type ProviderOauthState = Schemas['ProviderOauthStatusOut'];
 export type ProviderConfigResponse = Schemas['ProviderConfigOut'];
+export type ModelsResponse = Schemas['ModelsOut'];
+export type CatalogModel = Schemas['CatalogModelOut'];
+export type RolesResponse = Schemas['RolesOut'];

@@ -1,0 +1,126 @@
+import { describe, expect, it } from 'vitest';
+import { screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { App } from '../App';
+import { json, mockApi, openSelect, pickOption, renderApp } from '../test/render';
+
+const STATUS = {
+  version: '1.2.3',
+  controller: { running: true, unit: { state: 'active' } },
+  runtime: { live: true, unit: { state: 'active' } },
+  web: { unit: { state: 'active' } },
+  drain: { requested: false },
+  pending: { config: false, roles: false, providers: false },
+  apply: { record: null, unit: { state: 'unknown' } },
+  projects: {},
+};
+
+const SIGNED_IN = {
+  'GET /api/v1/setup': () => json({ required: false }),
+  'GET /api/v1/session': () => json({ authenticated: true, csrf_token: 'csrf-1' }),
+  'GET /api/v1/status': () => json(STATUS),
+  'GET /api/v1/projects': () => json({ projects: [] }),
+  'GET /api/v1/engram': () => json({ state: 'healthy', problems: [], notes: [], evidence: 'current' }),
+  'GET /api/v1/runtime': () => json({ version: '2.5.1', live: true }),
+};
+
+const SONNET = {
+  provider: 'anthropic', id: 'claude-sonnet', model_id: 'claude-sonnet', name: 'Claude Sonnet', family: null,
+  limit: { context: 200000, input: null, output: 64000 },
+  capabilities: { tools: true, temperature: true, input: ['text'], output: ['text'], structured_output: null, reasoning: true },
+  variants: ['low', 'high'], cost: null, status: 'active', refreshed_at: 1_800_000_000,
+};
+const GPT = {
+  provider: 'openai', id: 'gpt-4o', model_id: 'gpt-4o', name: 'GPT-4o', family: null,
+  limit: { context: 128000, input: null, output: 16384 },
+  capabilities: { tools: true, temperature: null, input: ['text'], output: ['text'], structured_output: null, reasoning: false },
+  variants: [], cost: null, status: 'active', refreshed_at: 1_800_000_000,
+};
+
+/** The stored roles: orchestrator is set to a model that is no longer in the catalog, the rest use the default. */
+const ROLES = {
+  roles: {
+    orchestrator: { model: 'retired/old-model', variant: null },
+    oracle: null,
+    fixer: null,
+    designer: null,
+    explorer: null,
+  },
+  restart_hint: 'systemctl --user restart autocontroller-runtime.service',
+};
+
+function renderAgents(routes: Parameters<typeof mockApi>[0]) {
+  const mock = mockApi({ ...SIGNED_IN, ...routes });
+  renderApp(<App />, '/ai-agents');
+  return mock;
+}
+
+describe('AI Agents roles', () => {
+  it('shows the five roles, and warns about a stored model that is no longer in the catalog without changing it', async () => {
+    renderAgents({
+      'GET /api/v1/roles': () => json(ROLES),
+      'GET /api/v1/models': () => json({ models: [GPT, SONNET], source: 'cache' }),
+    });
+    for (const name of ['Orchestrator', 'Oracle', 'Fixer', 'Designer', 'Explorer']) {
+      expect(await screen.findByRole('region', { name })).toBeTruthy();
+    }
+    expect(screen.getByText(/no longer in the model catalog/)).toBeTruthy();
+    expect(screen.getByText('Current: retired/old-model')).toBeTruthy();
+  });
+
+  it('limits the effort options to the selected model variants and sends {model, variant} on save', async () => {
+    const { calls } = renderAgents({
+      'GET /api/v1/roles': () => json(ROLES),
+      'GET /api/v1/models': () => json({ models: [GPT, SONNET], source: 'cache' }),
+      'PUT /api/v1/roles/oracle': () => json({
+        ...ROLES,
+        roles: { ...ROLES.roles, oracle: { model: 'anthropic/claude-sonnet', variant: 'high' } },
+      }),
+    });
+    const oracle = await screen.findByRole('region', { name: 'Oracle' });
+    const modelBox = within(oracle).getByRole('combobox', { name: 'Model' });
+    await pickOption(modelBox, 'Claude Sonnet');
+
+    // GPT-4o has no variants, Claude Sonnet has low and high; the Default option is always first.
+    const effort = within(oracle).getByRole('combobox', { name: 'Reasoning effort' });
+    const list = await openSelect(effort);
+    // Exactly the default plus this model's two variants: no variant of another model leaks in.
+    expect(within(list).getAllByRole('option', { hidden: true }).map((o) => o.textContent)).toEqual(['Default', 'low', 'high']);
+    await userEvent.click(within(list).getByText('high'));
+
+    await userEvent.click(within(oracle).getByRole('button', { name: 'Save role' }));
+    await waitFor(() => expect(calls.some((c) => c.key === 'PUT /api/v1/roles/oracle')).toBe(true));
+    const put = calls.find((c) => c.key === 'PUT /api/v1/roles/oracle')!;
+    expect(JSON.parse(put.body)).toEqual({ model: 'anthropic/claude-sonnet', variant: 'high' });
+    expect(put.headers.get('x-csrf-token')).toBe('csrf-1');
+  });
+
+  it('shows the runtime detail for a 422 invalid_settings refusal', async () => {
+    const detail = 'anthropic/claude-sonnet has no reasoning variant \'max\'; supported: low, high';
+    renderAgents({
+      'GET /api/v1/roles': () => json(ROLES),
+      'GET /api/v1/models': () => json({ models: [GPT, SONNET], source: 'cache' }),
+      'PUT /api/v1/roles/fixer': () => json({ error: 'invalid_settings', detail }, 422),
+    });
+    const fixer = await screen.findByRole('region', { name: 'Fixer' });
+    await pickOption(within(fixer).getByRole('combobox', { name: 'Model' }), 'Claude Sonnet');
+    await userEvent.click(within(fixer).getByRole('button', { name: 'Save role' }));
+    expect(await screen.findByText(detail)).toBeTruthy();
+  });
+
+  it('"Use runtime default" sends DELETE for that role only', async () => {
+    const { calls } = renderAgents({
+      'GET /api/v1/roles': () => json(ROLES),
+      'GET /api/v1/models': () => json({ models: [GPT, SONNET], source: 'cache' }),
+      'DELETE /api/v1/roles/orchestrator': () => json({
+        ...ROLES,
+        roles: { ...ROLES.roles, orchestrator: null },
+      }),
+    });
+    const orchestrator = await screen.findByRole('region', { name: 'Orchestrator' });
+    await userEvent.click(within(orchestrator).getByRole('button', { name: 'Use runtime default' }));
+    await waitFor(() => expect(calls.some((c) => c.key === 'DELETE /api/v1/roles/orchestrator')).toBe(true));
+    expect(calls.filter((c) => c.key.startsWith('DELETE'))).toHaveLength(1);
+    expect(calls.some((c) => c.key === 'PUT /api/v1/roles/orchestrator')).toBe(false);
+  });
+});

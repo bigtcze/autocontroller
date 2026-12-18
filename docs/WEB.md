@@ -17,8 +17,8 @@ first, searchable, with a connected-only filter) and connects them with an API k
 and offers advanced JSON; see "AI Providers" below. Controller, runtime, web and project
 states come from the status snapshot: they update from the live event stream when it is delivering, and every 15 seconds
 otherwise. Engram state polls every 15 seconds. The project list (names and repositories) and the runtime version load
-once per page view; use Refresh to reload them. The other eight sections are honest "not available yet" placeholders;
-no data is invented. Ordinary users never see raw JSON, package names or CLI syntax. The reusable schema-validated
+once per page view; use Refresh to reload them. **Models** and **AI Agents** are described below. The other six sections
+are honest "not available yet" placeholders; no data is invented. Ordinary users never see raw JSON, package names or CLI syntax. The reusable schema-validated
 JSON editor is a component for later settings screens.
 
 Build (developers and CI, not the controller at runtime):
@@ -114,6 +114,41 @@ error, not an empty list.
   Secrets in a URL path or `;params`, and header values under a name that is not credential-like, cannot be detected:
   put a key in the key field or under a credential-named header instead. To change such an entry, re-point it with a new
   endpoint in the provider form and confirm `keep_credentials`, or edit the file directly.
+
+### Models page
+
+The page lists the persisted model catalog (`GET /api/v1/models`) for the providers that are configured, so it shows
+without the runtime. Each row shows the context and input/output limits, tool and temperature support, input and output
+modalities, reasoning variants, prices per 1M tokens and structured output. A value the runtime did not report is shown
+as **Unknown**; no value is guessed or defaulted. A search box (over the model id and name) and a provider filter narrow
+the list. The last refresh time is shown.
+
+**Refresh catalog** asks the runtime for the current models. When the runtime is not running, the page says so and that
+the cached catalog is still in use. An empty catalog explains that and offers the refresh.
+
+**Custom models** of custom providers can be added, edited and removed. Catalog (known-provider) models are read-only;
+they come from the runtime. Two modes:
+
+- **Custom model**: an identifier, a name, the context and output limits (and an optional input limit), tool and
+  temperature support, input and output modalities, optional prices, and reasoning efforts (OpenAI-compatible providers
+  only). Values are checked in the browser before saving, using the same rules as the server.
+- **Alias of a catalog model**: an identifier and a catalog model to copy metadata from. The source is always chosen
+  explicitly; it is never inferred from the identifier.
+
+**Advanced JSON** edits the same model body directly, through the same endpoint and validation. Removing a model asks
+for confirmation. A model that a role or the default still uses is refused (409) and the page names the refusal.
+Discovery of the model ids an OpenAI-compatible endpoint offers stays on the AI Providers page; it is not repeated here.
+
+### AI Agents page
+
+The page sets the model and reasoning effort for each of the five native roles: orchestrator, oracle, fixer, designer and
+explorer. Each role is chosen and saved on its own (`PUT /api/v1/roles/{role}`). The model list is grouped by provider
+and searchable. Reasoning effort offers only the variants of the chosen model; "Default" stores no effort. A model
+without variants offers only Default and says so.
+
+A stored model that is no longer in the catalog is shown with a warning and kept as it is; nothing changes until you
+choose another model. **Use runtime default** removes the role's setting (`DELETE /api/v1/roles/{role}`). Changes take
+effect after Apply, the same as other pending changes. The page sets no default model.
 
 Not yet in the GUI: the setup wizard (Issue #126) and command sign-ins.
 
@@ -384,7 +419,7 @@ at once, and a successful reload clears `pending.providers`.
 - The default `bind` is `0.0.0.0` (all interfaces). For a reverse proxy on the same host, bind loopback
   (`127.0.0.1`); for one on another host, bind the private interface and list only that proxy in `trusted_proxies`
   (see Reverse proxy). Otherwise firewall the port.
-- The GUI covers Overview, AI Providers and the account screens in this release; the other sections are placeholders. `web/dist`
+- The GUI covers Overview, AI Providers, Models, AI Agents and the account screens in this release; the other six sections are placeholders. `web/dist`
   is served same-origin only when present, and the not-installed page is shown otherwise (packaging is Issue #127).
   No OIDC, multi-user accounts, RBAC or second controller.
 - Not verified against live systemd: the web unit, `systemd-run` launch of the apply unit, the `apply` restart path

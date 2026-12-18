@@ -25,6 +25,9 @@ class ResizeObserverStub {
 }
 vi.stubGlobal('ResizeObserver', ResizeObserverStub);
 
+// jsdom has no layout, so it has no scrollIntoView; Mantine's Combobox calls it to keep the active option visible.
+Element.prototype.scrollIntoView = function scrollIntoView() {};
+
 /**
  * Controllable EventSource: tests push named events with `EventSourceStub.emit`, the way the server would.
  * Only the `status` event is used by the app; other names are ignored.
