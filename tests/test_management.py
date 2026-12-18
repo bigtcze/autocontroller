@@ -1632,5 +1632,233 @@ class ProviderConfigPreservationTests(unittest.TestCase):
         self.assertEqual(entry['models']['m2'], {'modelID': 'm2', 'name': 'm2'})
 
 
+RUNTIME_MODEL = {'providerID': 'groq', 'id': 'llama', 'modelID': 'llama-3', 'name': 'Llama 3', 'family': 'llama',
+                 'limit': {'context': 8192, 'output': 2048}, 'status': 'active',
+                 'capabilities': {'tools': True, 'temperature': True, 'input': ['text'], 'output': ['text']},
+                 'variants': [{'id': 'high', 'settings': {'reasoningEffort': 'high'}}],
+                 'cost': [{'input': 0.5, 'output': 1.5, 'cache': {'read': 0, 'write': 0}}],
+                 'settings': {'apiKey': 'SECRET-VALUE', 'baseURL': 'https://example.invalid/v1'}}
+
+
+class ModelCatalogTests(ProviderRuntimeFixture):
+    """Issue #122: the persisted model catalog, custom models, alias copies and the role catalog check. The runtime is
+    stubbed (no network); the controller database is a real current-schema file."""
+
+    def setUp(self):
+        super().setUp()
+        self.db = self.root / 'state' / storage.DB_NAME
+        storage.create_database(self.db, origin='fresh', now=1.0)
+        self.catalog_rows = [RUNTIME_MODEL]
+        self.env_patch = mock.patch('lifecycle.controller_running', return_value=False)
+        self.env_patch.start()
+        self.addCleanup(self.env_patch.stop)
+
+    def stub_models(self, install_root, method, path, body=None, timeout=None):
+        if method == 'GET' and path == '/api/model':
+            return {'data': list(self.catalog_rows)}
+        return self.stub_runtime(install_root, method, path, body, timeout)
+
+    def refresh(self):
+        with mock.patch.object(mgmt, 'runtime_call', side_effect=self.stub_models):
+            return mgmt.models_refresh(self.root)
+
+    def test_normalize_keeps_only_non_secret_metadata_and_nulls_what_the_runtime_does_not_say(self):
+        out = mgmt._normalize_model(RUNTIME_MODEL)
+        self.assertNotIn('SECRET-VALUE', json.dumps(out))
+        self.assertNotIn('settings', out)
+        self.assertEqual(out['variants'], ['high'])
+        self.assertTrue(out['capabilities']['reasoning'])
+        self.assertIsNone(out['capabilities']['structured_output'], 'the runtime reports no structured output')
+        self.assertEqual(out['cost'], {'input': 0.5, 'output': 1.5, 'cache_read': 0, 'cache_write': 0},
+                         'the runtime reported these cache prices, so they are kept')
+        no_cache = dict(RUNTIME_MODEL, cost=[{'input': 0.5, 'output': 1.5}])
+        self.assertEqual(mgmt._normalize_model(no_cache)['cost'],
+                         {'input': 0.5, 'output': 1.5, 'cache_read': None, 'cache_write': None},
+                         'a cost the runtime sent without cache prices keeps them unknown (null)')
+        sparse = mgmt._normalize_model({'providerID': 'p', 'id': 'm', 'capabilities': {}, 'variants': [],
+                                        'limit': {'output': 5}, 'cost': []})
+        self.assertIsNone(sparse['limit']['context'])
+        self.assertIsNone(sparse['capabilities']['tools'])
+        self.assertIsNone(sparse['cost'])
+        self.assertFalse(sparse['capabilities']['reasoning'])
+
+    def test_refresh_replaces_the_catalog_and_a_cold_runtime_leaves_it_untouched(self):
+        self.assertEqual(self.refresh(), {'refreshed': 1, 'source': 'runtime'})
+        self.assertEqual([m['id'] for m in mgmt.models_list(self.root)['models']], ['llama'])
+        self.catalog_rows = []
+        with mock.patch.object(mgmt, 'runtime_call', side_effect=self.stub_models):
+            with self.assertRaises(mgmt.RuntimeUnavailable):
+                mgmt.models_refresh(self.root)
+        self.assertEqual([m['id'] for m in mgmt.models_list(self.root)['models']], ['llama'],
+                         'a cold empty answer never clears the cache')
+
+    def test_refresh_refuses_a_database_below_schema_four_without_changing_it(self):
+        import sqlite3
+        from lifecycle import LifecycleError
+        conn = sqlite3.connect(self.db)
+        conn.execute('DROP TABLE model_catalog')
+        conn.execute('DROP TABLE model_aliases')
+        conn.execute('PRAGMA user_version = 3')
+        conn.commit()
+        conn.close()
+        before = self.db.read_bytes()
+        with self.assertRaises(LifecycleError) as caught:
+            self.refresh()
+        self.assertIn('controller.db is at schema 3, not 4', str(caught.exception))
+        self.assertEqual(self.db.read_bytes(), before)
+
+    def test_custom_model_writes_the_verified_shape_and_the_provider_stays_configured(self):
+        self.write_config({'local': {'name': 'L', 'package': mgmt.COMPAT_PACKAGES['openai'],
+                                     'settings': {'baseURL': 'https://a.example/v1'}}})
+        with mock.patch.object(mgmt, 'runtime_call', side_effect=self.stub_models):
+            result = mgmt.provider_model_put(self.root, 'local', 'fast', {
+                'name': 'Fast', 'limit': {'context': 32000, 'output': 4000},
+                'cost': {'input': 1.0, 'output': 2.0, 'cache_read': 0.1, 'cache_write': 0.2},
+                'capabilities': {'tools': True, 'temperature': True, 'input': ['text'], 'output': ['text']},
+                'reasoning_efforts': ['low', 'high']})
+        self.assertTrue(result['configured'])
+        entry = json.loads((self.config / 'opencode.json').read_text())['providers']['local']['models']['fast']
+        self.assertEqual(entry['modelID'], 'fast')
+        self.assertEqual(entry['limit'], {'context': 32000, 'output': 4000})
+        self.assertEqual(entry['cost'], [{'input': 1.0, 'output': 2.0, 'cache': {'read': 0.1, 'write': 0.2}}])
+        # Without cache prices given, none is written (the runtime fills its own zero); nothing is invented.
+        mgmt.provider_model_put(self.root, 'local', 'plain', {
+            'name': 'Plain', 'limit': {'context': 1000, 'output': 100}, 'cost': {'input': 1.0, 'output': 2.0},
+            'capabilities': {'tools': True, 'temperature': True, 'input': ['text'], 'output': ['text']}})
+        plain = json.loads((self.config / 'opencode.json').read_text())['providers']['local']['models']['plain']
+        self.assertEqual(plain['cost'], [{'input': 1.0, 'output': 2.0}])
+        self.assertIsNone(storage.read_model_catalog(self.db)[('local', 'plain')]['cost']['cache_read'])
+        with self.assertRaises(mgmt.ManagementError):
+            mgmt.provider_model_put(self.root, 'local', 'half', {
+                'name': 'H', 'limit': {'context': 1000, 'output': 100}, 'cost': {'input': 1.0, 'output': 2.0,
+                                                                                 'cache_read': 0.1},
+                'capabilities': {'tools': True, 'temperature': True, 'input': ['text'], 'output': ['text']}})
+        self.assertEqual(entry['variants'], [{'id': 'low', 'settings': {'reasoningEffort': 'low'}},
+                                             {'id': 'high', 'settings': {'reasoningEffort': 'high'}}])
+        row = storage.read_model_catalog(self.db)[('local', 'fast')]
+        self.assertEqual(row['variants'], ['low', 'high'])
+
+    def test_reasoning_efforts_are_refused_for_an_anthropic_compatible_provider(self):
+        self.write_config({'ant': {'name': 'A', 'package': mgmt.COMPAT_PACKAGES['anthropic'],
+                                   'settings': {'baseURL': 'https://a.example/v1'}}})
+        with self.assertRaises(mgmt.ManagementError):
+            mgmt.provider_model_put(self.root, 'ant', 'm', {
+                'name': 'M', 'limit': {'context': 1, 'output': 1},
+                'capabilities': {'tools': True, 'temperature': True, 'input': ['text'], 'output': ['text']},
+                'reasoning_efforts': ['high']})
+
+    def test_known_provider_takes_no_model_writes(self):
+        self.write_config({})
+        with self.assertRaises(mgmt.NotFound):
+            mgmt.provider_model_put(self.root, 'groq', 'm', {'name': 'M'})
+
+    def test_unknown_capability_or_bad_limit_is_refused_before_any_write(self):
+        self.write_config({'local': {'name': 'L', 'package': mgmt.COMPAT_PACKAGES['openai'],
+                                     'settings': {'baseURL': 'https://a.example/v1'}}})
+        before = (self.config / 'opencode.json').read_bytes()
+        good_caps = {'tools': True, 'temperature': True, 'input': ['text'], 'output': ['text']}
+        bad = (
+            {'limit': {'context': 0, 'output': 1}, 'capabilities': good_caps},
+            {'limit': {'context': 1, 'output': 1}, 'capabilities': {**good_caps, 'reasoning': True}},
+            {'limit': {'context': 1, 'output': 1}, 'capabilities': {**good_caps, 'input': ['hologram']}},
+        )
+        for body in bad:
+            with self.subTest(body=body):
+                with self.assertRaises(mgmt.ManagementError):
+                    mgmt.provider_model_put(self.root, 'local', 'm', body)
+        self.assertEqual((self.config / 'opencode.json').read_bytes(), before)
+
+    def test_alias_copies_metadata_but_not_variants_and_is_recorded(self):
+        self.refresh()
+        self.write_config({'local': {'name': 'L', 'package': mgmt.COMPAT_PACKAGES['openai'],
+                                     'settings': {'baseURL': 'https://a.example/v1'}}})
+        with mock.patch.object(mgmt, 'runtime_call', side_effect=self.stub_models):
+            mgmt.provider_model_put(self.root, 'local', 'alias-x', {'alias_of': 'groq/llama'})
+        entry = json.loads((self.config / 'opencode.json').read_text())['providers']['local']['models']['alias-x']
+        self.assertEqual(entry['modelID'], 'alias-x', 'the alias id is the API identifier the managed entry sends')
+        # The source reports cache prices 0/0, so the alias copies those real values; nothing is invented.
+        self.assertEqual(entry['cost'], [{'input': 0.5, 'output': 1.5, 'cache': {'read': 0, 'write': 0}}])
+        no_cache = dict(RUNTIME_MODEL, id='nocache', cost=[{'input': 2.0, 'output': 3.0}])
+        self.catalog_rows = [no_cache]
+        self.refresh()
+        with mock.patch.object(mgmt, 'runtime_call', side_effect=self.stub_models):
+            mgmt.provider_model_put(self.root, 'local', 'alias-nc', {'alias_of': 'groq/nocache'})
+        nc = json.loads((self.config / 'opencode.json').read_text())['providers']['local']['models']['alias-nc']
+        self.assertEqual(nc['cost'], [{'input': 2.0, 'output': 3.0}], 'no cache prices known: none written')
+        self.assertEqual(entry['limit'], {'context': 8192, 'output': 2048})
+        self.assertNotIn('variants', entry)
+        self.assertEqual(entry['capabilities']['tools'], True)
+        row = storage.read_model_catalog(self.db)[('local', 'alias-x')]
+        self.assertEqual(row['variants'], [])
+        conn = __import__('sqlite3').connect(self.db)
+        self.assertEqual(conn.execute("SELECT source_provider, source_model FROM model_aliases WHERE model = 'alias-x'")
+                         .fetchall(), [('groq', 'llama')])
+        conn.close()
+
+    def test_deleting_a_custom_provider_purges_its_catalog_rows_and_alias_records(self):
+        self.refresh()
+        self.write_config({'local': {'name': 'L', 'package': mgmt.COMPAT_PACKAGES['openai'],
+                                     'settings': {'baseURL': 'https://a.example/v1'}}})
+        with mock.patch.object(mgmt, 'runtime_call', side_effect=self.stub_models):
+            mgmt.provider_model_put(self.root, 'local', 'alias-x', {'alias_of': 'groq/llama'})
+        self.assertIn(('local', 'alias-x'), storage.read_model_catalog(self.db))
+        with mock.patch.object(mgmt, 'runtime_call', side_effect=self.stub_models), \
+                mock.patch.object(mgmt, '_reload', return_value=True):
+            mgmt.provider_delete(self.root, 'local')
+        rows = storage.read_model_catalog(self.db)
+        self.assertFalse([key for key in rows if key[0] == 'local'], 'a removed provider leaves no catalog rows')
+        self.assertIn(('groq', 'llama'), rows, 'the runtime-listed rows of other providers stay')
+        conn = __import__('sqlite3').connect(self.db)
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM model_aliases WHERE provider = 'local'").fetchone()[0], 0)
+        conn.close()
+
+    def test_alias_of_a_model_the_catalog_lacks_or_without_real_flags_is_refused(self):
+        self.write_config({'local': {'name': 'L', 'package': mgmt.COMPAT_PACKAGES['openai'],
+                                     'settings': {'baseURL': 'https://a.example/v1'}}})
+        with self.assertRaises(mgmt.ProviderRefusal):
+            mgmt.provider_model_put(self.root, 'local', 'x', {'alias_of': 'groq/missing'})
+        sparse = dict(RUNTIME_MODEL, id='sparse', capabilities={'input': ['text'], 'output': ['text']})
+        self.catalog_rows = [sparse]
+        self.refresh()
+        with self.assertRaises(mgmt.ProviderRefusal):
+            mgmt.provider_model_put(self.root, 'local', 'x', {'alias_of': 'groq/sparse'})
+        # A source that reports the flags but no modalities is refused too: nothing defaults to ['text'].
+        no_modes = dict(RUNTIME_MODEL, id='nomodes', capabilities={'tools': True, 'temperature': True})
+        self.catalog_rows = [no_modes]
+        self.refresh()
+        with self.assertRaises(mgmt.ProviderRefusal):
+            mgmt.provider_model_put(self.root, 'local', 'x', {'alias_of': 'groq/nomodes'})
+
+    def test_delete_removes_the_model_and_its_alias_record_and_refuses_while_a_role_uses_it(self):
+        self.refresh()
+        self.write_config({'local': {'name': 'L', 'package': mgmt.COMPAT_PACKAGES['openai'],
+                                     'settings': {'baseURL': 'https://a.example/v1'},
+                                     'models': {'m': {'modelID': 'm', 'name': 'm'}}}})
+        store = storage.Store(self.db)
+        self.addCleanup(store.close)
+        with store.write() as tx:
+            tx.put_model('local', 'm', {'name': 'm', 'variants': []})
+            tx.set_role_model('fixer', 'local/m')
+        with mock.patch.object(mgmt, 'runtime_call', side_effect=self.stub_models):
+            with self.assertRaises(mgmt.ProviderRefusal):
+                mgmt.provider_model_delete(self.root, 'local', 'm')
+            with store.write() as tx:
+                tx.set_role_model('fixer', None)
+            mgmt.provider_model_delete(self.root, 'local', 'm')
+        self.assertNotIn(('local', 'm'), storage.read_model_catalog(self.db))
+
+    def test_roles_set_accepts_only_catalog_models_and_catalog_variants(self):
+        self.refresh()
+        with mock.patch.object(mgmt, 'runtime_call', side_effect=self.stub_models):
+            with self.assertRaises(mgmt.ProviderRefusal):
+                mgmt.roles_set(self.root, 'oracle', 'groq/unknown')
+            with self.assertRaises(mgmt.SettingsError) as caught:
+                mgmt.roles_set(self.root, 'oracle', 'groq/llama', 'turbo')
+            self.assertIn('supported: high', str(caught.exception))
+            self.assertEqual(mgmt.roles_list(self.root)['roles']['oracle'], None, 'a refused role writes nothing')
+            mgmt.roles_set(self.root, 'oracle', 'groq/llama', 'high')
+        self.assertEqual(mgmt.roles_list(self.root)['roles']['oracle'], {'model': 'groq/llama', 'variant': 'high'})
+
+
 if __name__ == '__main__':
     unittest.main()

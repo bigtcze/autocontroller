@@ -260,6 +260,7 @@ Base path `/api/v1`. Responses are JSON; the event stream is `text/event-stream`
 | Projects | `GET projects`, `GET projects/{name}/diagnostics`, `GET`/`POST projects/{name}/recovery`, `GET projects/{name}/logs`, `GET projects/{name}/logs/{file}` |
 | Services | `GET engram`, `GET runtime` |
 | Config | `GET`/`PUT`/`PATCH settings`, `GET roles`, `PUT`/`DELETE roles/{role}` |
+| Models | `GET models` (persisted catalog, no runtime needed), `POST models/refresh` (reads the live runtime), `PUT`/`DELETE providers/{id}/models/{model_id}` (custom providers) |
 | Providers | `GET providers`, `GET`/`PUT`/`DELETE providers/{id}`, `POST providers/{id}/key`, `POST providers/{id}/oauth`, `GET`/`DELETE providers/{id}/oauth/{attempt}`, `POST providers/{id}/oauth/{attempt}/complete`, `POST providers/{id}/external`, `DELETE providers/{id}/connections/{credential}`, `POST providers/{id}/models/discover`, `GET`/`PUT provider-config` |
 | Apply | `POST apply` |
 
@@ -285,6 +286,20 @@ Environment connections are read-only here.
   reference. Changing a stored credential's endpoint or protocol, or clearing a known provider's endpoint override while
   it holds one, is refused with 409 `credentials_would_move`: the only refusal the page can confirm with
   `keep_credentials`.
+- **Model catalog (issue #122, backend).** `POST models/refresh` reads the live runtime's `GET /api/model` and replaces
+  the persisted catalog rows of the providers it lists (custom-provider rows are kept). The catalog stores only
+  metadata: name, family, limits, capability flags, reasoning variant ids and input/output prices, with unknown values
+  `null`. It never stores settings, headers or secrets. A cold runtime (empty or 404 answer) is `503 runtime_unavailable`
+  and leaves the catalog untouched. `GET models` reads the cache. `PUT roles/{role}` accepts only a model in the catalog
+  (else 409 `refused`) and a variant that the model lists (else 422 `invalid_settings` naming the supported ids).
+  `PUT providers/{id}/models/{model_id}` adds or changes one model of a custom provider: either full metadata (`name`,
+  `limit`, `capabilities`, optional `cost` and `reasoning_efforts`, openai-compatible only) or `alias_of: 'provider/model'`,
+  which copies the catalog model's limit, capabilities and prices but not its variants. An alias is refused when its
+  source lacks the modalities or the tools/temperature flags, and a cost is copied only when the source knows both
+  base prices. A custom model's stored `variants` are only what was written; the runtime may add defaults, which appear
+  after the next refresh (the UI refreshes the catalog after saving). Known providers take no model writes. `DELETE` of
+  a model is refused (409 `refused`) while a role or the default model uses it. Removing a custom provider also removes
+  its catalog rows and alias records.
 - **Model discovery.** `POST providers/{id}/models/discover` lists `<base_url>/models` for an `openai` provider. It never
   sends a chat request, and it refuses redirects so the key is never sent to another host. It reaches any host the
   administrator configured, including link-local and LAN addresses; no address range is blocked. The key is the bound

@@ -110,6 +110,37 @@ class ProviderConfigIn(BaseModel):
     providers: dict[str, Any]
 
 
+class ModelCapabilitiesIn(BaseModel):
+    tools: bool | None = None
+    temperature: bool | None = None
+    input: list[str] | None = Field(default=None, max_length=8)
+    output: list[str] | None = Field(default=None, max_length=8)
+
+
+class ModelLimitIn(BaseModel):
+    context: int | None = None
+    input: int | None = None
+    output: int | None = None
+
+
+class ModelCostIn(BaseModel):
+    input: float | None = None
+    output: float | None = None
+    cache_read: float | None = None
+    cache_write: float | None = None
+
+
+class ProviderModelIn(BaseModel):
+    """A custom model: either the full metadata (name, limit, capabilities, optional cost and reasoning_efforts), or
+    alias_of 'provider/model' to copy a catalog model's limit, capabilities and cost under this id."""
+    name: str | None = Field(default=None, max_length=128)
+    limit: ModelLimitIn | None = None
+    capabilities: ModelCapabilitiesIn | None = None
+    cost: ModelCostIn | None = None
+    reasoning_efforts: list[str] | None = Field(default=None, max_length=16)
+    alias_of: str | None = Field(default=None, max_length=256)
+
+
 # ---- response contracts. Each model mirrors what management.py returns; extra keys are allowed so a field the
 # model does not name is still serialized (response_model must never strip data). Open documents use dict[str, Any].
 
@@ -310,6 +341,30 @@ class ProviderWriteOut(_Out):
 
 class ProviderModelsOut(_Out):
     models: list[str]
+
+
+class CatalogModelOut(_Out):
+    provider: str
+    id: str
+    model_id: str
+    name: str
+    family: str | None = None
+    limit: dict[str, int | None]
+    capabilities: dict[str, Any]
+    variants: list[str]
+    cost: dict[str, float | None] | None = None
+    status: str | None = None
+    refreshed_at: float | None = None
+
+
+class ModelsOut(_Out):
+    models: list[CatalogModelOut]
+    source: Literal['cache']
+
+
+class ModelsRefreshOut(_Out):
+    refreshed: int
+    source: Literal['runtime']
 
 
 class ProviderConfigOut(_Out):
@@ -655,6 +710,32 @@ def create_app(install_root: Path, web: dict) -> FastAPI:
                 responses={**ERR_UNAUTH, **ERR_MUTATION, **ERR_BUSY, **ERR_BODY})
     def role_delete(role: str, session: Annotated[dict, Depends(_require_csrf)]):
         return _call(mgmt.roles_clear, root, role)
+
+    # ---- model catalog (issue #122): the persisted catalog is read without the runtime; refresh asks the live runtime.
+
+    @app.get(f'{API_PREFIX}/models', dependencies=[Depends(_require_session)], response_model=ModelsOut,
+             responses={**ERR_UNAUTH})
+    def models_get():
+        return _call(mgmt.models_list, root)
+
+    @app.post(f'{API_PREFIX}/models/refresh', dependencies=[Depends(_require_csrf)], response_model=ModelsRefreshOut,
+              responses={**ERR_UNAUTH, **ERR_MUTATION, **ERR_BUSY, **ERR_RUNTIME, **ERR_SETTINGS})
+    def models_refresh_route():
+        return _call(mgmt.models_refresh, root)
+
+    @app.put(f'{API_PREFIX}/providers/{{provider_id}}/models/{{model_id}}', dependencies=[Depends(_require_csrf)],
+              response_model=ProviderWriteOut,
+              responses={**ERR_UNAUTH, **ERR_MUTATION, **ERR_NOT_FOUND, **ERR_PROVIDER_CONFLICT, **ERR_RUNTIME,
+                         **ERR_PROVIDER, **ERR_BODY, **ERR_SETTINGS})
+    def provider_model_put_route(provider_id: str, model_id: str, body: ProviderModelIn):
+        return _call(mgmt.provider_model_put, root, provider_id, model_id, body.model_dump(exclude_none=True))
+
+    @app.delete(f'{API_PREFIX}/providers/{{provider_id}}/models/{{model_id}}', dependencies=[Depends(_require_csrf)],
+                response_model=ProviderWriteOut,
+                responses={**ERR_UNAUTH, **ERR_MUTATION, **ERR_NOT_FOUND, **ERR_PROVIDER_CONFLICT, **ERR_RUNTIME,
+                           **ERR_BODY})
+    def provider_model_delete_route(provider_id: str, model_id: str):
+        return _call(mgmt.provider_model_delete, root, provider_id, model_id)
 
     # ---- providers (issue #121): thin over management.py. Credentials never leave the runtime or this process.
 

@@ -4,6 +4,9 @@ Status: stable releases are published on GitHub (see the Releases page). Develop
 
 ## Implemented and authorized
 
+- **Model catalog** (issue #122, backend slice A): the runtime's models are cached in `controller.db` (schema 4) and
+  roles are validated against it. Custom models are added to the managed provider config. The web UI for this is
+  slice B. No OMO configuration, no curated model database, no invented capabilities or prices.
 - **Installer** (`install.sh`): Debian 12/13, Ubuntu 24.04/26.04 with systemd;
   installs Git, Python, GitHub CLI, mise from distribution/vendor APT sources;
   installs the user service; `--install-only` updates program files only.

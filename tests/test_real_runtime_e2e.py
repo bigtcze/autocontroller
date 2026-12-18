@@ -1016,6 +1016,72 @@ class WebRuntimeTests(unittest.TestCase):
             status, _, raw = server.request('GET', path, headers=headers)
             self.assertNotIn(key.encode(), raw, f'{path} must not expose the custom key')
 
+    def test_model_catalog_refresh_refuses_an_unsupported_variant_and_a_selected_one_reaches_the_request(self):
+        """Issue #122 over the real pinned runtime, offline. The catalog is refreshed through the web API from the live
+        /api/model; a role with a variant the model does not list is refused (422) and writes nothing; a catalog
+        variant is then selected through the role API, and the deterministic fixture request carries its model and
+        reasoning_effort. Only the fixture's /v1/models is read: no chat request is sent outside the orchestrator run."""
+        import storage
+        import test_web_service as tws
+        # The default layout (setUp uses default_state=True): the web catalog and role writes and the runtime's
+        # role read both use <install_root>/state/controller.db, so no AUTOCONTROLLER_DB override is needed.
+        root = self.rt.install_root
+        db = root / 'state' / storage.DB_NAME
+        storage.create_database(db, origin='fresh')
+        self.rt.start()
+        server = tws.WebServer(root, tws.free_port())
+        server.__enter__()
+        self.addCleanup(server.close)
+        headers, csrf = self._admin(root, server)
+        write = {**headers, 'X-CSRF-Token': csrf}
+
+        # The model list is cold after start: refresh answers 503 while it is empty, and a early non-empty answer can
+        # still omit the configured fixture provider (observed: only the built-in providers). Poll until it is there.
+        deadline = time.monotonic() + 30
+        by_id = {}
+        while True:
+            status, _, raw = server.request('POST', '/api/v1/models/refresh', {}, headers=write)
+            if status == 200:
+                self.assertGreater(json.loads(raw)['refreshed'], 0)
+                status, _, raw = server.request('GET', '/api/v1/models', headers=headers)
+                self.assertEqual(status, 200, raw)
+                by_id = {(m['provider'], m['id']): m for m in json.loads(raw)['models']}
+                if ('fixture', 'fixture-alt') in by_id or time.monotonic() >= deadline:
+                    break
+            elif time.monotonic() >= deadline:
+                break
+            time.sleep(0.2)
+        self.assertIn(('fixture', 'fixture-alt'), by_id, 'the refresh stores the runtime models, not a copy of our config')
+        alt = by_id[('fixture', 'fixture-alt')]
+        self.assertEqual(sorted(alt['variants']), ['high', 'low'])
+        self.assertNotIn('apiKey', json.dumps(alt), 'the catalog never stores a provider secret')
+
+        before = db.read_bytes()
+        status, _, raw = server.request('PUT', '/api/v1/roles/orchestrator',
+                                        {'model': 'fixture/fixture-alt', 'variant': 'turbo'}, headers=write)
+        self.assertEqual(status, 422, raw)
+        self.assertEqual(json.loads(raw)['error'], 'invalid_settings')
+        self.assertIn('supported: high, low', json.loads(raw)['detail'])
+        self.assertEqual(db.read_bytes(), before, 'a refused variant writes nothing to controller.db')
+
+        status, _, raw = server.request('PUT', '/api/v1/roles/orchestrator',
+                                        {'model': 'fixture/fixture-alt', 'variant': 'high'}, headers=write)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(json.loads(raw)['roles']['orchestrator'], {'model': 'fixture/fixture-alt', 'variant': 'high'})
+
+        # The selected role takes effect in the deterministic provider request (the runtime reads the rows at start,
+        # so the runtime restarts with the role the web service just wrote).
+        self.rt.stop()
+        self.rt.start()
+        self.rt.fixture.script({'text': 'CATALOG-OK'})
+        result = self.rt.launcher('run', '--format', 'json', '--agent', 'orchestrator', '--title', 'catalog', 'hello')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        req = self.rt.fixture.agent_requests('You are Orchestrator')
+        self.assertEqual(len(req), 1)
+        self.assertEqual(req[0]['body']['model'], 'fixture-alt')
+        self.assertEqual(req[0]['body']['reasoning_effort'], 'high')
+        self.rt.assert_fixture_paths_only(self)
+
     def _admin(self, root, server):
         import test_web_service as tws
         import management as mgmt

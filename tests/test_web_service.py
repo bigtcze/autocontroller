@@ -580,6 +580,7 @@ class SlicePlusWebTests(WebTestBase):
         root, server = self.fixture_install()
         headers, csrf = self.admin(root, server)
         db = self.with_database(root)
+        self.seed_catalog(db, 'example-provider', 'big-model', variants=['high'])
         mutate = {**headers, 'X-CSRF-Token': csrf}
         status, _, raw = server.request('PUT', '/api/v1/roles/oracle', {'model': 'example-provider/big-model',
                                                                        'variant': 'high'}, headers=mutate)
@@ -599,6 +600,52 @@ class SlicePlusWebTests(WebTestBase):
                                         headers=mutate)
         self.assertEqual(status, 409, raw)
         self.assertEqual(db.read_bytes(), before, 'a refused role write must not modify controller.db')
+
+    def seed_catalog(self, db, provider, model, variants=()):
+        """A catalog row as a refresh would store it (the role check reads only this table)."""
+        import storage
+        store = storage.Store(db)
+        try:
+            with store.write() as tx:
+                tx.replace_model_catalog({(provider, model): {
+                    'provider': provider, 'id': model, 'model_id': model, 'name': model, 'family': None,
+                    'limit': {'context': 1000, 'input': None, 'output': 100}, 'capabilities': {},
+                    'variants': list(variants), 'cost': None, 'status': 'active'}}, {provider})
+        finally:
+            store.close()
+
+    def test_roles_put_refuses_a_variant_the_model_does_not_list_over_http(self):
+        root, server = self.fixture_install()
+        headers, csrf = self.admin(root, server)
+        db = self.with_database(root)
+        self.seed_catalog(db, 'example-provider', 'big-model', variants=['high'])
+        mutate = {**headers, 'X-CSRF-Token': csrf}
+        before = db.read_bytes()
+        status, _, raw = server.request('PUT', '/api/v1/roles/oracle',
+                                        {'model': 'example-provider/big-model', 'variant': 'turbo'}, headers=mutate)
+        self.assertEqual(status, 422, raw)
+        self.assertEqual(json.loads(raw)['error'], 'invalid_settings')
+        self.assertIn('supported: high', json.loads(raw)['detail'])
+        self.assertEqual(db.read_bytes(), before, 'a refused variant writes nothing')
+
+    def test_model_catalog_routes_require_a_session_and_csrf_and_refresh_needs_a_runtime(self):
+        root, server = self.fixture_install()
+        headers, csrf = self.admin(root, server)
+        self.with_database(root)
+        status, _, raw = server.request('GET', '/api/v1/models')
+        self.assertEqual(status, 401, raw)
+        status, _, raw = server.request('GET', '/api/v1/models', headers=headers)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(json.loads(raw)['models'], [])
+        status, _, raw = server.request('POST', '/api/v1/models/refresh', {}, headers=headers)
+        self.assertEqual(status, 403, 'refresh is a mutation: the session alone is not enough')
+        status, _, raw = server.request('POST', '/api/v1/models/refresh', {},
+                                        headers={**headers, 'X-CSRF-Token': csrf})
+        self.assertEqual(status, 503, 'no live runtime: refresh reports runtime_unavailable, never a stale success')
+        self.assertEqual(json.loads(raw)['error'], 'runtime_unavailable')
+        status, _, raw = server.request('PUT', '/api/v1/providers/example-provider/models/m',
+                                        {'name': 'M'}, headers=headers)
+        self.assertEqual(status, 403, 'a custom model write needs CSRF too')
 
     def test_roles_write_is_refused_for_a_schema_one_database_and_nothing_changes(self):
         root, server = self.fixture_install()
