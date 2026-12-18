@@ -1,0 +1,88 @@
+import { useState } from 'react';
+import { Button, Divider, Drawer, Grid, Group, Stack, Text, Title, useMantineTheme } from '@mantine/core';
+import { useMediaQuery } from '@mantine/hooks';
+import { useTranslation } from 'react-i18next';
+import { useSession, useProviders } from '../api/queries';
+import { ErrorState, LoadingState } from '../components/StateViews';
+import { ProviderList } from '../components/ProviderList';
+import { ProviderConnectionPanel } from '../components/ProviderConnectionPanel';
+import { CustomProviderForm } from '../components/ProviderConfigForm';
+import { AdvancedProviderJson } from '../components/AdvancedProviderJson';
+
+/**
+ * AI Providers: the runtime's provider catalog with connection state, connect actions and the custom provider form.
+ * A 503 (runtime down or still loading) shows a retryable error, never an empty list.
+ */
+export function ProvidersPage() {
+  const { t } = useTranslation();
+  const session = useSession();
+  const csrfToken = session.data?.csrf_token ?? null;
+  const providers = useProviders();
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [adding, setAdding] = useState(false);
+  const theme = useMantineTheme();
+  const narrow = useMediaQuery(`(max-width: ${theme.breakpoints.sm})`);
+  const [drawerOpen, setDrawerOpen] = useState(false);
+
+  if (providers.isPending) {
+    return <LoadingState />;
+  }
+  if (providers.isError) {
+    return <ErrorState error={providers.error} onRetry={() => void providers.refetch()} />;
+  }
+
+  const list = providers.data.providers;
+  const selected = list.find((p) => p.id === selectedId) ?? null;
+
+  // The form stays mounted after a save, so its success or partial-failure message is not lost to a page switch.
+  const detail = adding ? (
+    // After a create, the page selects the new provider and leaves create mode, so a second save edits it instead of
+    // creating an orphan with another id.
+    <CustomProviderForm key="new" providerId="" existing={null} csrfToken={csrfToken}
+      onCreated={(id) => { setSelectedId(id); setAdding(false); }} />
+  ) : selected ? (
+    <Stack gap="xl">
+      <ProviderConnectionPanel key={selected.id} provider={selected} csrfToken={csrfToken} />
+      <CustomProviderForm key={`edit-${selected.id}`} providerId={selected.id} existing={selected} csrfToken={csrfToken} />
+      <AdvancedProviderJson csrfToken={csrfToken} />
+    </Stack>
+  ) : (
+    <Text c="dimmed" size="sm">{t('providers.intro')}</Text>
+  );
+
+  const listPane = (
+    <Stack gap="md">
+      <Group justify="space-between">
+        <Title order={2}>{t('providers.title')}</Title>
+        <Button size="xs" variant="default" onClick={() => { setAdding(true); setSelectedId(null); setDrawerOpen(false); }}>
+          {t('providers.customTitle')}
+        </Button>
+      </Group>
+      <ProviderList providers={list} selectedId={selectedId} onSelect={(id) => {
+        setSelectedId(id);
+        setAdding(false);
+        setDrawerOpen(false);
+      }} />
+    </Stack>
+  );
+
+  if (narrow) {
+    return (
+      <Stack gap="md">
+        {listPane}
+        <Drawer opened={drawerOpen} onClose={() => setDrawerOpen(false)} position="right" size="100%">
+          {detail}
+        </Drawer>
+        <Divider />
+        {selected || adding ? <Button onClick={() => setDrawerOpen(true)}>{t('providers.connections')}</Button> : null}
+      </Stack>
+    );
+  }
+
+  return (
+    <Grid gap="xl">
+      <Grid.Col span={{ base: 12, md: 4 }}>{listPane}</Grid.Col>
+      <Grid.Col span={{ base: 12, md: 8 }}>{detail}</Grid.Col>
+    </Grid>
+  );
+}

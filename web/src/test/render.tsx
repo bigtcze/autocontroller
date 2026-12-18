@@ -2,15 +2,23 @@ import type { ReactElement } from 'react';
 import { vi } from 'vitest';
 import { render } from '@testing-library/react';
 import { MantineProvider } from '@mantine/core';
-import { QueryClientProvider } from '@tanstack/react-query';
+import { QueryClientProvider, type QueryClient } from '@tanstack/react-query';
 import { MemoryRouter } from 'react-router';
 import { createQueryClient } from '../api/queryClient';
 import { theme } from '../theme/theme';
 import { colorSchemeManager } from '../theme/colorScheme';
 
+let latestQueryClient: QueryClient | undefined;
+
+/** The QueryClient of the most recent renderApp, so a test can inspect the mutation cache. */
+export function lastQueryClient(): QueryClient | undefined {
+  return latestQueryClient;
+}
+
 /** Renders with the real providers (Mantine, a fresh QueryClient, a memory router). Only fetch is mocked. */
 export function renderApp(ui: ReactElement, path = '/', options: { persistColorScheme?: boolean } = {}) {
   const queryClient = createQueryClient();
+  latestQueryClient = queryClient;
   // Forced light unless the test exercises the real color-scheme manager (persistence).
   const colorProps = options.persistColorScheme
     ? { colorSchemeManager, defaultColorScheme: 'light' as const }

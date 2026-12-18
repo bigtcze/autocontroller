@@ -11,11 +11,13 @@ thin client over it.
 
 The GUI is a React + TypeScript single-page app in `web/` (Mantine, TanStack Query, React Router, i18next). It has a
 login and first-run setup screen, a password change, and an authenticated shell with ten sections in a collapsible,
-keyboard-accessible sidebar. Light, dark and system colour schemes are available. Only **Overview** is implemented: it
-shows real controller, runtime, web and project state from the management API. Controller, runtime, web and project
+keyboard-accessible sidebar. Light, dark and system colour schemes are available. **Overview** shows real controller,
+runtime, web and project state from the management API. **AI Providers** lists the runtime's providers (connected
+first, searchable, with a connected-only filter) and connects them with an API key or a sign-in, adds custom providers,
+and offers advanced JSON; see "AI Providers" below. Controller, runtime, web and project
 states come from the status snapshot: they update from the live event stream when it is delivering, and every 15 seconds
 otherwise. Engram state polls every 15 seconds. The project list (names and repositories) and the runtime version load
-once per page view; use Refresh to reload them. The other nine sections are honest "not available yet" placeholders;
+once per page view; use Refresh to reload them. The other eight sections are honest "not available yet" placeholders;
 no data is invented. Ordinary users never see raw JSON, package names or CLI syntax. The reusable schema-validated
 JSON editor is a component for later settings screens.
 
@@ -51,11 +53,9 @@ uses are generated from it into `web/src/api/schema.d.ts`. Both are generated fi
   transport in `OverviewPage`, and its payload is typed with the generated `StatusOut`.
 - Response models carry extra keys on purpose (`extra='allow'`): a field a model does not name is still returned.
   Open documents (diagnostics, the apply record, the recovery result, the settings `config`) are typed `dict[str, Any]`.
-  A body-validation failure (422) keeps FastAPI's `{"detail": [...]}` shape (`HTTPValidationError`). Routes whose
-  body can also be refused with a management 422 declare 422 as `ErrorOut` or `HTTPValidationError`: settings PUT and
-  PATCH (`invalid_settings`), and setup and password (`invalid_request` for a password outside the length limits).
-  `GET settings` declares `ErrorOut`; login and role PUT keep FastAPI's `HTTPValidationError` alone, since their
-  management refusals are 401, 409 or 503.
+  Every 422 is the standard `ErrorOut`. A body or path field that fails validation answers `invalid_request` with the
+  field names only (`detail` lists them, for example `invalid request field: key`); the submitted value is never echoed,
+  so a mistyped secret cannot come back in a response. FastAPI's own `HTTPValidationError` is removed from the schema.
 - Browser baseline: the client uses `AbortSignal.any` to merge the request timeout with the caller's signal. That needs
   Chrome 116, Firefox 124 or Safari 17.4 or later. Older browsers are not supported by the web GUI.
 
@@ -70,6 +70,52 @@ Content Security Policy: `default-src 'self'; style-src 'self' 'unsafe-inline'; 
 Scripts are limited to same-origin files (no inline scripts, no `eval`, which is why the colour scheme is applied by the
 static `color-scheme.js` file). `style-src 'self' 'unsafe-inline'` is the one relaxation, needed because Mantine injects
 `<style>` elements and `style` attributes at runtime. Nothing is loaded from a remote origin, so the GUI works offline.
+
+### AI Providers page
+
+The page lists the providers the pinned runtime reports (`GET /api/v1/providers`). Connected providers come first, then
+those that need a sign-in again, then configured ones; a search box and a "Connected only" filter narrow the list. A
+provider is shown as connected only when it has a usable connection: a connection the runtime reports as `needs_auth`
+shows "Needs sign-in" with the runtime's message and a hint to sign in again with a method below (an http or https link
+from the runtime is offered; any other link is not rendered). A runtime that is down or still loading shows a retryable
+error, not an empty list.
+
+- **Connect with an API key.** The key is sent once to the runtime's credential store and the field is cleared on every
+  outcome. The page never shows a stored key. Form fields the provider asks for (text, select, yes/no) are shown; a
+  field of another type blocks submission with a note.
+- **Sign in (OAuth) and external sign-ins.** The page shows the sign-in link (opened in a new tab) and the runtime's
+  instructions, and checks the attempt about every 2 seconds. The checks stop when the attempt finishes, when the
+  expiry the runtime gives passes (or 15 minutes after the start when it gives none), or when a check fails; a failed
+  check shows the error with Retry and Cancel. An expired attempt shows an expired message and starts again from the
+  sign-in button. When the runtime asks for it, paste the code or the full redirect URL to finish; the code stays in the
+  field until the runtime answers, so a rejected code can be corrected. A device flow's code is part of the
+  instructions. Success is shown only once the runtime reports it.
+- **Environment variables** are shown as information only ("set NAME in the runtime environment"); this console cannot
+  change them, and command sign-ins are not offered.
+- **Disconnect** asks for confirmation. Environment connections cannot be removed here.
+- **Custom providers.** An OpenAI- or Anthropic-compatible endpoint with a name, an editable slug id, an endpoint URL,
+  model ids and an optional API key. The configuration is saved first; the key is stored after it, and a failed key
+  step is reported as a partial failure, and the typed key is not kept. Model discovery is offered only for saved
+  OpenAI-compatible providers (not for a provider still being created, and not for Anthropic ones); Anthropic model ids
+  are entered by hand. When the runtime reports that it did not reload, the page says the change takes effect on restart
+  or reload. After a new provider is saved, the page selects it, so a further save edits it rather than creating another.
+- **Known providers** accept only an endpoint override. A change that would send stored credentials to another endpoint
+  is refused with `credentials_would_move` (409) until you confirm it explicitly. Only that code offers the
+  confirmation; any other refusal (for example `refused`, still referenced by a role) is shown as an error with no
+  confirmation. The confirmation resends without the typed key, and the page says the key was not stored so it can be
+  entered again.
+- **Advanced JSON** (under "Advanced JSON") edits the provider configuration directly. Stored secrets are hidden and
+  kept on save. A save that conflicts with a newer configuration (409) reloads the document from the runtime and asks
+  you to review it and save again; your unsaved text is replaced by the current one. The editor is for the signed-in
+  administrator only (the console has one administrator, so any signed-in session). Its values can hold `{env:NAME}`
+  and `{file:PATH}` references, which the runtime resolves on the host, so a reference can read a host environment
+  variable or file. Every `baseURL`, at provider and model level, has its userinfo, query and fragment masked on every
+  read (`********@`, `?********`, `#********`), and an entry whose endpoint holds one is read-only in advanced JSON.
+  Secrets in a URL path or `;params`, and header values under a name that is not credential-like, cannot be detected:
+  put a key in the key field or under a credential-named header instead. To change such an entry, re-point it with a new
+  endpoint in the provider form and confirm `keep_credentials`, or edit the file directly.
+
+Not yet in the GUI: the setup wizard (Issue #126) and command sign-ins.
 
 Scope limits: one administrator, password login, no OIDC, no multi-user or RBAC, and no second controller.
 
@@ -187,7 +233,12 @@ public TLS terminates there.
 - Responses carry security headers. API responses are `Cache-Control: no-store` unless the route sets its own policy
   (the event stream uses `no-cache`).
 - Settings never return secrets: stored values are shown as `********` and a submitted placeholder keeps the stored
-  value. Identity fields and project add/remove are refused through settings. The top-level keys `opencode`,
+  value. A key is credential-named when the env-name rule matches, when its last word is a credential word
+  (`key`, `token`, `secret`, `password`, `auth`, `cookie`, `passphrase`, `pwd` and similar), or when it ends in `apikey`.
+  Within a credential-named object or list, every non-empty string leaf is the placeholder and other leaves stay visible.
+  This includes `settings.tls.key`, a TLS private key, which is shown as `********` and restored on save.
+  Names that match the env rule by substring, such as `max_tokens` and `secretary`, are hidden when their value is a
+  string (fail closed); the placeholder restores the stored string on save. A numeric value of such a name stays visible. Identity fields and project add/remove are refused through settings. The top-level keys `opencode`,
   `wrapper`, `state_dir` and `update_repository` (the release source `update` fetches from) are operator-only and
   refused through settings.
 - Numeric settings are checked against the controller's own rules before anything is written; an unusable value is
@@ -209,10 +260,66 @@ Base path `/api/v1`. Responses are JSON; the event stream is `text/event-stream`
 | Projects | `GET projects`, `GET projects/{name}/diagnostics`, `GET`/`POST projects/{name}/recovery`, `GET projects/{name}/logs`, `GET projects/{name}/logs/{file}` |
 | Services | `GET engram`, `GET runtime` |
 | Config | `GET`/`PUT`/`PATCH settings`, `GET roles`, `PUT`/`DELETE roles/{role}` |
+| Providers | `GET providers`, `GET`/`PUT`/`DELETE providers/{id}`, `POST providers/{id}/key`, `POST providers/{id}/oauth`, `GET`/`DELETE providers/{id}/oauth/{attempt}`, `POST providers/{id}/oauth/{attempt}/complete`, `POST providers/{id}/external`, `DELETE providers/{id}/connections/{credential}`, `POST providers/{id}/models/discover`, `GET`/`PUT provider-config` |
 | Apply | `POST apply` |
 
+### Providers
+
+The provider list comes from the pinned OpenCode runtime (`GET /api/integration`), never from a hardcoded list. Each
+provider shows its sign-in methods and its connections; the GUI never receives a credential value. Keys and OAuth
+sign-ins go to OpenCode's own credential store through its API; this service stores no credentials of its own.
+Environment connections are read-only here.
+
+- **Connect.** A key is sent once to the runtime and not echoed. OAuth starts an attempt; a pasted code or redirect
+  URL completes it (remote hosts use the paste flow). Device flows need network access to the provider. The GUI polls
+  an attempt only until it is terminal, its expiry passes (`time.expires` in epoch milliseconds; values below 1e12 are
+  read as seconds; no expiry means 15 minutes from the start), or a poll fails.
+- **Custom providers.** `PUT providers/{id}` saves an `openai` or `anthropic` compatible provider (base URL, optional
+  model ids) into the managed `opencode.json`. While no controller process is running it then asks the running runtime to
+  reload it. While a controller process runs, including while it starts or stops, the save is only persisted: the response is `reloaded: false` with
+  `pending_apply: true`, and the change takes effect at the next apply, which restarts the runtime. The page drops a
+  typed API key on any pending save, for a new provider or an edit, and asks for it again after apply. A known provider
+  accepts only an endpoint override (`base_url`). Removing a provider or model id is refused while a role, the default
+  model, or the controller's `release_decision_model` in `config.json` still uses it (409 `refused`). An unreadable or
+  symlinked `config.json` also refuses the removal, because its references cannot be checked; a missing one names no
+  reference. Changing a stored credential's endpoint or protocol, or clearing a known provider's endpoint override while
+  it holds one, is refused with 409 `credentials_would_move`: the only refusal the page can confirm with
+  `keep_credentials`.
+- **Model discovery.** `POST providers/{id}/models/discover` lists `<base_url>/models` for an `openai` provider. It never
+  sends a chat request, and it refuses redirects so the key is never sent to another host. It reaches any host the
+  administrator configured, including link-local and LAN addresses; no address range is blocked. The key is the bound
+  runtime credential when there is one; otherwise it is the `settings.apiKey` in the managed config, which is stored
+  in plaintext in `opencode.json`. `anthropic` providers take model ids manually.
+- **Routing changes and removal.** A routing change is any change to a provider's entry other than its `name` and
+  `models`. In the provider form it needs `keep_credentials` when the provider holds a secret (a set credential-named
+  config value, or a stored runtime credential; environment connections never carry one). Entries holding credentials
+  are read-only in advanced JSON: any change to them, including removal, is refused there, so use the provider form or
+  disconnect first. `DELETE` of a known provider's endpoint override is refused while it holds a secret; clear it with
+  `PUT` (`clear_base_url` and `keep_credentials`) or disconnect first. A stored key is sent over plain `http` when the
+  endpoint is `http`.
+- **Credential ownership and deletion.** The runtime's credential store (`GET /api/credential`) is the only source of
+  stored credentials, so a cold integration catalog never hides one. `DELETE providers/{id}` on a custom provider
+  removes its credentials after every precondition passes and before the config write. A write failure after that point
+  leaves the entry without credentials; retry the delete.
+- **Keys.** A pasted key is stripped of surrounding whitespace before it is bound. A stored key with characters that
+  cannot be sent in an HTTP header is refused for model discovery, and the message never contains the key.
+- **Advanced JSON.** `GET`/`PUT provider-config` edit the providers object directly. Secret fields are redacted on read
+  and restored on write; a stale `revision` is a conflict (409). JSONC comments are not preserved: a write rewrites
+  `opencode.json` as plain JSON. `opencode.jsonc` is never edited. Every `baseURL`, at provider and model level, has its
+  userinfo, query and fragment masked on every read (`providers`, `providers/{id}` and `provider-config`), a non-string
+  one is masked whole, and an entry whose endpoint holds one is read-only here. Secrets in a URL path or `;params`, and
+  header values under a non-credential name, cannot be detected: keep keys in the key field or a credential-named header.
+  A hand-written endpoint with a secret in it is re-pointed in the provider form with `keep_credentials`, or edited in
+  the file. The advanced JSON can hold `{env:NAME}` and `{file:PATH}` references, which the runtime resolves on the host;
+  the editor is for the signed-in administrator only. A `PUT` needs the running runtime, because only it can
+  check stored credentials: offline it is 503 and the file is unchanged, while `GET` keeps working.
+- **Errors.** `runtime_unavailable` (503) when the runtime is not running; `provider_error` (422) when the runtime or the
+  endpoint refuses, with its message in `detail`. That `detail` is the runtime's own message, passed through as is. A runtime that is still loading its catalog answers 503 for a moment.
+
 Errors use `{"error": <code>, "detail": <text>}`. Common codes: `busy` (409, a lock is held), `conflict` (409,
-revision changed), `json_required` (415), `bad_origin` (403), `runtime_unavailable` (503). The full list per route is
+revision changed), `refused` (409, a role or the default model still uses the provider), `credentials_would_move` (409,
+a stored credential would be sent elsewhere; confirm with `keep_credentials`), `json_required` (415), `bad_origin` (403),
+`runtime_unavailable` (503). The full list per route is
 in `web/openapi.json` (the `responses` of each operation); see "API contract and generated types" above.
 
 ## Recovery
@@ -244,9 +351,11 @@ launch with a fake `systemd-run` (argv, 409, 503). They do not run against syste
 
 ## Pending changes
 
-`GET status` reports `pending.config` and `pending.roles`: `true` when the running controller or runtime was started
-with a different config or role set, `false` when they match, and `"unknown"` when the marker has no digest. A
-pending change means `apply` (or a restart) is needed.
+`GET status` reports `pending.config`, `pending.roles` and `pending.providers`: `true` when the running controller or runtime
+was started with a different config, role set or managed `opencode.json`, `false` when they match, and `"unknown"` when
+the marker has no digest. A pending change means `apply` (or a restart) is needed. A provider save while a controller
+process runs, including while it starts or stops, is pending until apply; a save while none runs reloads the live runtime
+at once, and a successful reload clears `pending.providers`.
 
 ## Limitations
 
@@ -258,7 +367,7 @@ pending change means `apply` (or a restart) is needed.
 - The default `bind` is `0.0.0.0` (all interfaces). For a reverse proxy on the same host, bind loopback
   (`127.0.0.1`); for one on another host, bind the private interface and list only that proxy in `trusted_proxies`
   (see Reverse proxy). Otherwise firewall the port.
-- The GUI covers only Overview and the account screens in this release; the other sections are placeholders. `web/dist`
+- The GUI covers Overview, AI Providers and the account screens in this release; the other sections are placeholders. `web/dist`
   is served same-origin only when present, and the not-installed page is shown otherwise (packaging is Issue #127).
   No OIDC, multi-user accounts, RBAC or second controller.
 - Not verified against live systemd: the web unit, `systemd-run` launch of the apply unit, the `apply` restart path

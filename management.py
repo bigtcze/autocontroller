@@ -5,8 +5,10 @@ The web service runs FastAPI inside a private, hash-pinned venv (runtime/web-<sh
 lives here, stdlib only, so the system python3 and the tests can import it. web_app.py is a thin adapter.
 """
 import argparse
+import contextlib
 import hashlib
 import hmac
+import http.client
 import ipaddress
 import json
 import math
@@ -20,6 +22,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.request
 from pathlib import Path
 
 PROGRAM_ROOT = Path(__file__).resolve().parent
@@ -556,13 +559,15 @@ def unit_state(unit: str) -> dict | None:
 
 
 def pending_changes(current_config_sha256: str | None, roles_now: str | None,
-                    controller_marker: dict | None, runtime_record: dict | None) -> dict:
-    """pending.config / pending.roles as true, false or 'unknown' (never guessed).
+                    controller_marker: dict | None, runtime_record: dict | None,
+                    providers_now: str | None, providers_loaded: dict | None) -> dict:
+    """pending.config / pending.roles / pending.providers as true, false or 'unknown' (never guessed).
 
     config: the running controller loaded a config whose digest differs from the file now. Unknown when the
     controller is running but its marker has no digest (an older controller), or the file cannot be read.
     roles: the runtime is live and its served roles digest differs from the database now. Unknown when the
     runtime record has no digest or the database could not be read.
+    providers: see pending_providers.
     """
     if current_config_sha256 is None:
         config = 'unknown'
@@ -576,7 +581,30 @@ def pending_changes(current_config_sha256: str | None, roles_now: str | None,
     else:
         served = runtime_record.get('roles_sha256')
         roles = 'unknown' if not isinstance(served, str) or roles_now is None else served != roles_now
-    return {'config': config, 'roles': roles}
+    return {'config': config, 'roles': roles,
+            'providers': pending_providers(providers_now, runtime_record, providers_loaded)}
+
+
+def pending_providers(providers_now: str | None, runtime_record: dict | None, providers_loaded: dict | None):
+    """pending.providers: whether the live runtime serves a different managed opencode.json than the file now.
+
+    The server loaded the digest serve recorded in server.json when it started. A successful hot reload by the web
+    service makes it load the file as it is then, so _apply_saved records that digest in providers-loaded.json,
+    bound to the server's pid and start ticks. While that marker names the live server it is the newer loaded digest;
+    a marker for an earlier server is ignored, because that server's restart already loaded the file through serve.
+    No live runtime means the file takes effect at its next start, so nothing is pending.
+    """
+    if runtime_record is None:
+        return False
+    if providers_now is None:
+        return 'unknown'
+    served = runtime_record.get('providers_sha256')
+    if isinstance(providers_loaded, dict) and providers_loaded.get('pid') == runtime_record.get('pid') \
+            and providers_loaded.get('started') == runtime_record.get('started'):
+        served = providers_loaded.get('providers_sha256')
+    if not isinstance(served, str):
+        return 'unknown'
+    return served != providers_now
 
 
 def config_digest(install_root: Path) -> str | None:
@@ -625,7 +653,8 @@ def status(install_root: Path, now: float | None = None) -> dict:
     units = {'controller': unit_state(UNIT_CONTROLLER), 'runtime': unit_state(UNIT_RUNTIME),
              'apply': unit_state(f'{APPLY_UNIT}.service')}
     pending = pending_changes(config_digest(install_root), roles_digest(install_root),
-                              controller, runtime)
+                              controller, runtime, _providers_now(install_root),
+                              _json_file(install_root / 'state' / PROVIDERS_LOADED))
     summary = {}
     for project in projects(install_root, now):
         summary[project['name']] = project['state']
@@ -778,34 +807,12 @@ def project_log_tail(install_root: Path, name: str, file_name: str) -> bytes:
 
 
 def runtime_probe(install_root: Path) -> dict:
-    """GET runtime: the live OpenCode server's /api/info version, over loopback with a 5 s timeout.
-
-    server.json and the secret come from managed_runtime's public helper. Any failure is `runtime_unavailable`
-    (the adapter answers 503). There is deliberately no passthrough of arbitrary OpenCode routes.
-    """
-    import managed_runtime
+    """GET runtime: the live OpenCode server's /api/info version (the same loopback helper as the providers)."""
     try:
-        url, password = managed_runtime.live_endpoint(install_root)
-    except managed_runtime.ManagedRuntimeError as exc:
+        doc = runtime_call(install_root, 'GET', '/api/info', timeout=RUNTIME_TIMEOUT)
+    except ManagementError as exc:
+        # The status route's contract: any failure of the live server, including a runtime 4xx or 404, is 503.
         raise RuntimeUnavailable(str(exc)) from exc
-    except Exception as exc:
-        raise RuntimeUnavailable(f'runtime record unreadable: {exc.__class__.__name__}') from exc
-    import base64
-    import urllib.error
-    import urllib.request
-    request = urllib.request.Request(url + '/api/info', headers={
-        'Authorization': 'Basic ' + base64.b64encode(f'opencode:{password}'.encode('utf-8')).decode('ascii')})
-    # An empty ProxyHandler: loopback must never be routed through an HTTP proxy from the environment.
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    try:
-        with opener.open(request, timeout=RUNTIME_TIMEOUT) as response:
-            raw = response.read(64 * 1024)
-    except (urllib.error.URLError, OSError, TimeoutError) as exc:
-        raise RuntimeUnavailable(f'runtime did not answer: {exc.__class__.__name__}') from exc
-    try:
-        doc = json.loads(raw.decode('utf-8'))
-    except (UnicodeDecodeError, ValueError):
-        raise RuntimeUnavailable('runtime answered with invalid JSON') from None
     version = doc.get('version') if isinstance(doc, dict) else None
     if not isinstance(version, str) or not version:
         raise RuntimeUnavailable('runtime answered without a version')
@@ -814,6 +821,914 @@ def runtime_probe(install_root: Path) -> dict:
 
 class RuntimeUnavailable(ManagementError):
     """The OpenCode runtime cannot be reached: the adapter answers 503 runtime_unavailable."""
+
+
+class ProviderError(ManagementError):
+    """A provider request was refused (runtime 4xx or model discovery failed). The adapter answers 422 provider_error."""
+
+
+# Ids that address an existing integration: the pinned catalog has a dotted id (wafer.ai), so dots are allowed.
+PROVIDER_ID = re.compile(r'[a-z0-9][a-z0-9._-]{0,62}')
+# A new custom provider id is a strict slug: it is also a config key and a runtime integration id.
+NEW_PROVIDER_ID = re.compile(r'[a-z0-9][a-z0-9-]{0,62}')
+OPAQUE_ID = re.compile(r'[A-Za-z0-9_-]{1,128}')
+COMPAT_PACKAGES = {'openai': '@opencode/ai/providers/openai-compatible',
+                   'anthropic': '@opencode/ai/providers/anthropic-compatible'}
+LEGACY_PACKAGES = {'aisdk:@ai-sdk/openai-compatible': 'openai'}
+
+
+def _provider_id(value: str, pattern=PROVIDER_ID) -> str:
+    """Path parameters reach runtime URLs only after this check (no traversal, query or encoded characters)."""
+    if not isinstance(value, str) or '..' in value or not pattern.fullmatch(value):
+        if pattern is NEW_PROVIDER_ID:
+            raise ManagementError('a new provider id must be 1-63 characters of a-z, 0-9 and hyphens')
+        raise ManagementError('provider id must be 1-63 characters of a-z, 0-9, dots, underscores and hyphens')
+    return value
+
+
+def managed_config_path(install_root: Path) -> Path:
+    import managed_runtime
+    return managed_runtime.runtime_base(install_root) / 'config' / 'opencode.json'
+
+
+def _managed_providers(install_root: Path) -> dict:
+    """The managed config's `providers` object ({} when absent). Unreadable or malformed config => ProviderError."""
+    return _read_managed(install_root)[1].get('providers') or {}
+
+
+def _compat_of(entry: dict) -> str | None:
+    package = entry.get('package')
+    if not isinstance(package, str):
+        return None
+    if package in LEGACY_PACKAGES:
+        return LEGACY_PACKAGES[package]
+    return next((name for name, value in COMPAT_PACKAGES.items() if value == package), None)
+
+
+def _provider_view(integration: dict, entry: dict | None) -> dict:
+    """One provider as the GUI sees it: nonsecret description, connections without values, managed-config summary."""
+    methods = []
+    raw_methods = integration.get('methods') or []
+    raw_connections = integration.get('connections') or []
+    if not isinstance(raw_methods, list) or not isinstance(raw_connections, list):
+        raise RuntimeUnavailable('runtime integration methods or connections are malformed')
+    for method in raw_methods:
+        if not isinstance(method, dict) or method.get('type') == 'command':
+            continue  # command methods are not in the pinned catalog and are not supported by the GUI
+        methods.append({k: method[k] for k in ('id', 'type', 'label', 'form', 'names') if k in method})
+    connections = []
+    for conn in raw_connections:
+        if not isinstance(conn, dict):
+            continue
+        view = {'type': conn.get('type'), 'id': conn.get('id'), 'label': conn.get('label'),
+                'method': conn.get('method'), 'name': conn.get('name'), 'status': conn.get('status')}
+        connections.append({k: v for k, v in view.items() if v is not None})
+    # entry is a validated on-disk entry (see _read_managed) or None: its shape is already known.
+    settings = entry.get('settings', {}) if entry else {}
+    base_url = settings.get('baseURL')
+    models = (entry.get('models') or {}) if entry else {}
+    return {'id': integration.get('id'), 'name': integration.get('name'), 'methods': methods,
+            'connections': connections, 'configured': entry is not None,
+            'custom': _is_custom(entry),
+            'compatibility': _compat_of(entry) if entry else None,
+            'base_url': _mask_url(base_url) if isinstance(base_url, str) else None,
+            'models': sorted(models)}
+
+
+def _catalog_items(install_root: Path) -> list:
+    """The runtime integration catalog's items. A 404 or an empty list is the cold start, never "no providers": the
+    catalog is cold for a moment after the runtime starts, so both raise RuntimeUnavailable."""
+    try:
+        catalog = runtime_call(install_root, 'GET', '/api/integration')
+    except NotFound as exc:
+        raise RuntimeUnavailable('the runtime provider catalog is not ready yet; retry') from exc
+    items = catalog.get('data') if isinstance(catalog, dict) else None
+    if not isinstance(items, list):
+        raise RuntimeUnavailable('runtime integration list is malformed')
+    if not items:
+        raise RuntimeUnavailable('the runtime provider catalog is not ready yet; retry')
+    return items
+
+
+def providers_list(install_root: Path) -> dict:
+    """GET providers: every runtime integration with its methods and connections (never credential values)."""
+    items = _catalog_items(install_root)
+    managed = _managed_providers(install_root)
+    return {'providers': [_provider_view(item, managed.get(item.get('id')))
+                          for item in items if isinstance(item, dict) and isinstance(item.get('id'), str)]}
+
+
+def provider_get(install_root: Path, provider_id: str) -> dict:
+    provider_id = _provider_id(provider_id)
+    doc = runtime_call(install_root, 'GET', f'/api/integration/{provider_id}')
+    item = doc.get('data') if isinstance(doc, dict) else None
+    if not isinstance(item, dict):
+        raise RuntimeUnavailable('runtime integration answer is malformed')
+    return _provider_view(item, _managed_providers(install_root).get(provider_id))
+
+
+LABEL_MAX = 128
+
+
+def _label(value):
+    if value is None:
+        return None
+    if not isinstance(value, str) or len(value) > LABEL_MAX:
+        raise ManagementError(f'label must be text of at most {LABEL_MAX} characters')
+    return value
+
+
+def _answer(value):
+    """Form answers (field key -> value) pass through unchanged; the runtime validates each field."""
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ManagementError('answer must be an object of form field values')
+    return value
+
+
+def provider_connect_key(install_root: Path, provider_id: str, key: str, label=None, answer=None) -> dict:
+    """Bind an API key natively. Surrounding whitespace (a pasted trailing newline) is stripped first. The key goes only
+    into the runtime request body: never echoed, logged or stored here, and any runtime message that repeats it is
+    scrubbed before it is raised."""
+    provider_id = _provider_id(provider_id)
+    if not isinstance(key, str) or not 1 <= len(key) <= 8192:
+        raise ManagementError('key must be 1-8192 characters')
+    key = key.strip()
+    if not key:
+        raise ManagementError('key must be 1-8192 characters')
+    body = {'key': key, 'label': _label(label), 'answer': _answer(answer)}
+    try:
+        runtime_call(install_root, 'POST', f'/api/integration/{provider_id}/connect/key',
+                     {k: v for k, v in body.items() if v is not None})
+    except ManagementError as exc:
+        message = str(exc).replace(key, REDACTED)
+        raise exc.__class__(message) from None
+    return {'status': 'connected'}
+
+
+def provider_oauth_start(install_root: Path, provider_id: str, method: str, label=None, answer=None) -> dict:
+    doc = _connect_request(install_root, provider_id, method, label, answer, 'oauth')
+    data = doc.get('data') if isinstance(doc, dict) else None
+    if not isinstance(data, dict) or not isinstance(data.get('attemptID'), str):
+        raise RuntimeUnavailable('runtime authorization answer is malformed')
+    return {'attempt_id': data['attemptID'], 'url': data.get('url'), 'instructions': data.get('instructions'),
+            'mode': data.get('mode'), 'paste': bool(data.get('paste')),
+            'expires': data['time'].get('expires') if isinstance(data.get('time'), dict) else None}
+
+
+def _attempt_path(provider_id: str, attempt: str) -> str:
+    if not isinstance(attempt, str) or not OPAQUE_ID.fullmatch(attempt):
+        raise ManagementError('attempt id is malformed')
+    return f'/api/integration/{_provider_id(provider_id)}/connect/oauth/{attempt}'
+
+
+def provider_oauth_status(install_root: Path, provider_id: str, attempt: str) -> dict:
+    doc = runtime_call(install_root, 'GET', _attempt_path(provider_id, attempt))
+    data = doc.get('data') if isinstance(doc, dict) else None
+    if not isinstance(data, dict):
+        raise RuntimeUnavailable('runtime authorization status is malformed')
+    failure = data.get('message') if data.get('status') == 'failed' else None
+    return {'status': data.get('status'), 'message': failure if isinstance(failure, str) else None}
+
+
+def provider_oauth_complete(install_root: Path, provider_id: str, attempt: str, code: str) -> dict:
+    """Finish an authorization with the pasted code or the full redirect URL (remote VM paste flow)."""
+    if not isinstance(code, str) or not 1 <= len(code) <= 4096:
+        raise ManagementError('code must be the pasted code or redirect URL (at most 4096 characters)')
+    try:
+        runtime_call(install_root, 'POST', _attempt_path(provider_id, attempt) + '/complete', {'code': code})
+    except ManagementError as exc:
+        # A runtime message that repeats the pasted code, or a value parsed from a pasted redirect URL, is scrubbed.
+        message = str(exc).replace(code, REDACTED)
+        for secret in _pasted_values(code):
+            message = message.replace(secret, REDACTED)
+        raise exc.__class__(message) from None
+    return {'status': 'completed'}
+
+
+def _pasted_values(pasted: str) -> list[str]:
+    """Each non-empty query value and the fragment of a pasted redirect URL: the parts a runtime message may echo.
+    A fragment is often a bare token (no `key=value`), so it is returned whole, not split."""
+    import urllib.parse
+    try:
+        parts = urllib.parse.urlsplit(pasted.strip())
+        values = [value for _, value in urllib.parse.parse_qsl(parts.query, keep_blank_values=False)]
+    except ValueError:
+        return []
+    return [value for value in [*values, parts.fragment] if value]
+
+
+def provider_oauth_cancel(install_root: Path, provider_id: str, attempt: str) -> dict:
+    runtime_call(install_root, 'DELETE', _attempt_path(provider_id, attempt))
+    return {'status': 'cancelled'}
+
+
+def _connect_request(install_root: Path, provider_id: str, method: str, label, answer, route: str):
+    """The shared body of an oauth or external connect: the method id, label and form answers, sent to the runtime."""
+    provider_id = _provider_id(provider_id)
+    if not isinstance(method, str) or not 1 <= len(method) <= 128:
+        raise ManagementError('method must be a method id of this provider')
+    body = {'methodID': method, 'label': _label(label), 'answer': _answer(answer)}
+    return runtime_call(install_root, 'POST', f'/api/integration/{provider_id}/connect/{route}',
+                        {k: v for k, v in body.items() if v is not None})
+
+
+def provider_connect_external(install_root: Path, provider_id: str, method: str, label=None, answer=None) -> dict:
+    _connect_request(install_root, provider_id, method, label, answer, 'external')
+    return {'status': 'connected'}
+
+
+def provider_disconnect(install_root: Path, provider_id: str, credential: str) -> dict:
+    """Delete one credential, only when it belongs to this provider's connections (unknown => NotFound)."""
+    provider_id = _provider_id(provider_id)
+    if not isinstance(credential, str) or not OPAQUE_ID.fullmatch(credential):
+        raise NotFound('no such connection')
+    # Ownership comes from the credential store. An environment connection id is not in it, so it is a NotFound.
+    if credential not in _stored_credentials(install_root, provider_id):
+        raise NotFound('no such connection for this provider')
+    runtime_call(install_root, 'DELETE', f'/api/credential/{credential}')
+    return {'status': 'disconnected'}
+
+
+PROVIDER_LOCK = threading.Lock()
+RELOAD_WAIT_SECONDS = 5
+RELOAD_POLL_SECONDS = 0.25
+
+
+def _read_managed(install_root: Path):
+    """(raw bytes or None, document). The document is the managed config object; a missing file is an empty object."""
+    path = managed_config_path(install_root)
+    if not path.exists():
+        return None, {'$schema': 'https://opencode.ai/config.json'}
+    if path.is_symlink() or not path.is_file():
+        raise ProviderError('managed config is not a regular file')
+    import managed_runtime
+    try:
+        raw = path.read_bytes()
+        doc = json.loads(managed_runtime._strip_jsonc(raw.decode('utf-8')))
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError, managed_runtime.ManagedRuntimeError) as exc:
+        raise ProviderError(f'managed config cannot be read: {exc.__class__.__name__}') from exc
+    if not isinstance(doc, dict):
+        raise ProviderError('managed config must be a JSON object')
+    providers = doc.get('providers', {})
+    if not isinstance(providers, dict):
+        raise ProviderError('managed config providers must be a JSON object')
+    for pid, entry in providers.items():
+        _entry_shape(pid, entry, lambda message: ProviderError(f'{message}; fix opencode.json by hand'))
+    return raw, doc
+
+
+def _check_writable(install_root: Path, expected_raw, document=None) -> None:
+    """The preconditions of any managed write: lifecycle.lock free, the file unchanged since it was read, and (when
+    given) the prospective document passes the serve-time rules. Callers run it before any side effect."""
+    import lifecycle
+    import managed_runtime
+    if lifecycle._lifecycle_lock_held(install_root / lifecycle.LIFECYCLE_LOCK):
+        raise SettingsBusy('an update, rollback or uninstall holds lifecycle.lock; retry later')
+    path = managed_config_path(install_root)
+    current = path.read_bytes() if path.exists() else None
+    if current != expected_raw:
+        raise SettingsConflict('the managed OpenCode config changed since it was read; reload and retry')
+    if document is not None:
+        try:
+            managed_runtime.check_config_doc(document, path.name)
+        except managed_runtime.ManagedRuntimeError as exc:
+            raise ProviderError(str(exc)) from exc
+
+
+def _write_managed(install_root: Path, document: dict, *, expected_raw) -> None:
+    """Atomic 0600 write, after the same refusals managed_runtime applies at serve time, and only if the file is
+    unchanged since it was read (a concurrent edit is a refusal, never a lost update)."""
+    _check_writable(install_root, expected_raw, document)
+    path = managed_config_path(install_root)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _write_private(path, json.dumps(document, ensure_ascii=False, indent=2, sort_keys=True) + '\n')
+
+
+PROVIDERS_LOADED = 'providers-loaded.json'
+
+
+def _providers_now(install_root: Path) -> str | None:
+    """sha256 of the managed opencode.json now (the file the runtime reads at start and on reload)."""
+    import managed_runtime
+    return managed_runtime.providers_digest(install_root)
+
+
+def _apply_saved(install_root: Path, provider_id: str | None = None, present: bool = True) -> dict:
+    """After a provider write: hot reload only when the controller is stopped; otherwise the change waits for apply.
+
+    The controller process is running whenever it holds state/controller.lock, which covers startup before ready.json
+    exists and shutdown after it is removed. Any such process may still run sessions, so a reload now would change the
+    runtime under it. Those saves persist only: pending_apply is true and reloaded is false. Apply is the only path
+    that restarts the runtime. A controller that cannot be decided (see lifecycle.controller_lock_held) also defers.
+    A stopped controller with a live runtime is reloaded at once, and a successful reload records the digest the
+    runtime now serves in providers-loaded.json, bound to the server's pid and start ticks. That record is the only
+    evidence pending.providers uses after a reload: the server started earlier served the older file. A record for a
+    server that has since restarted is ignored, because that restart loaded the file through serve.
+    """
+    import lifecycle
+    if lifecycle.controller_running(install_root) or lifecycle.controller_lock_held(install_root):
+        return {'reloaded': False, 'pending_apply': True}
+    # The digest is read before the reload, so an edit that lands during the reload is recorded as not loaded: the
+    # result is a false "pending" (the safe direction), never a false clear.
+    digest = _providers_now(install_root)
+    reloaded = _reload(install_root, provider_id, present)
+    if reloaded:
+        runtime = _runtime_record(install_root)
+        if runtime is not None and digest is not None:
+            _write_private(install_root / 'state' / PROVIDERS_LOADED, json.dumps({
+                'pid': runtime['pid'], 'started': runtime['started'], 'providers_sha256': digest,
+            }, sort_keys=True) + '\n')
+    return {'reloaded': reloaded, 'pending_apply': False}
+
+
+def _reload(install_root: Path, provider_id: str | None = None, present: bool = True) -> bool:
+    """POST location/reload when the runtime is live; with provider_id, poll (bounded) until it appears or vanishes.
+
+    False (not an error) when the runtime is not live: the file takes effect at the next start. A timeout is False,
+    never success."""
+    try:
+        runtime_call(install_root, 'POST', '/api/location/reload')
+    except RuntimeUnavailable:
+        return False
+    if provider_id is None:
+        return True
+    deadline = time.monotonic() + RELOAD_WAIT_SECONDS
+    while True:
+        try:
+            runtime_call(install_root, 'GET', f'/api/integration/{provider_id}')
+            seen = True
+        except NotFound:
+            seen = False
+        except RuntimeUnavailable:
+            return False
+        if seen == present:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(RELOAD_POLL_SECONDS)
+
+
+@contextlib.contextmanager
+def _provider_write_lock():
+    """One provider write at a time; a concurrent write is refused busy, never queued (the file CAS is the backstop)."""
+    if not PROVIDER_LOCK.acquire(blocking=False):
+        raise SettingsBusy('another provider change is in progress; retry later')
+    try:
+        yield
+    finally:
+        PROVIDER_LOCK.release()
+
+
+def _base_url(value) -> str:
+    """http or https with a host; no spaces, control characters, query or fragment, and no embedded credentials.
+    Plain http stays allowed for LAN and local model servers, so a stored key may travel unencrypted. Never echoed."""
+    import urllib.parse
+    if (not isinstance(value, str) or len(value) > 2048 or not value.isascii()
+            or re.search(r'[\s\x00-\x1f\x7f?#]', value)):
+        raise ManagementError('base_url must be an http(s) URL of at most 2048 characters, with no spaces, '
+                              'query or fragment')
+    try:
+        parts = urllib.parse.urlsplit(value)
+        port = parts.port  # raises ValueError for a malformed or out-of-range port
+    except ValueError:
+        raise ManagementError('base_url is not a valid URL') from None
+    # Any '@' in the netloc is userinfo, empty or not (`https://@h/v1` included): refused with the credentials message.
+    if (parts.scheme not in ('http', 'https') or not parts.hostname or '@' in parts.netloc or parts.username
+            or parts.password or (port is not None and not 0 < port < 65536)):
+        raise ManagementError('base_url must be an http(s) URL with a host and no embedded credentials')
+    return value.rstrip('/')
+
+
+def _split_endpoint(value):
+    """urlsplit of a stored endpoint, or None when it cannot be read safely. A credential-like part outside the
+    netloc (`user:pw@host`, `host?key=…` without `//`) cannot be told apart from the rest, so it is unreadable too."""
+    import urllib.parse
+    if not isinstance(value, str):
+        return None
+    try:
+        parts = urllib.parse.urlsplit(value)
+        _port = parts.port  # raises ValueError for a malformed or out-of-range port
+    except ValueError:
+        return None
+    if not parts.netloc and any(ch in value for ch in '@?#'):
+        return None
+    return parts
+
+
+def _mask_url(value) -> str:
+    """A display copy of a stored endpoint: userinfo becomes ********@, a query ?******** and a fragment #********.
+    Never raises; a value that cannot be parsed is the placeholder for the whole value."""
+    import urllib.parse
+    parts = _split_endpoint(value)
+    if parts is None:
+        return REDACTED
+    netloc = parts.netloc
+    if '@' in netloc:
+        netloc = REDACTED + '@' + netloc.rpartition('@')[2]
+    return urllib.parse.urlunsplit((parts.scheme, netloc, parts.path,
+                                    REDACTED if parts.query else '', REDACTED if parts.fragment else ''))
+
+
+def _url_carries_secret(value) -> bool:
+    """A stored endpoint with userinfo or a query may hold a credential. Unreadable counts as holding one (fail closed),
+    and so does any non-string value: a list or an object under baseURL is never judged safe."""
+    if not isinstance(value, str):
+        return value not in (None, '', {}, [])
+    parts = _split_endpoint(value)
+    return parts is None or bool(parts.username or parts.password or parts.query or parts.fragment or '@' in parts.netloc)
+
+
+def _model_id(value) -> str:
+    if not isinstance(value, str) or not 1 <= len(value) <= 128 or any(ch.isspace() for ch in value):
+        raise ManagementError('model ids must be 1-128 characters without spaces')
+    return value
+
+
+def _catalog_ids(install_root: Path) -> set[str]:
+    """Every id in the warm runtime catalog. A per-id NotFound is never read as "not a known provider" (see
+    _claim_new_id)."""
+    return {item['id'] for item in _catalog_items(install_root)
+            if isinstance(item, dict) and isinstance(item.get('id'), str)}
+
+
+def _claim_new_id(install_root: Path, provider_id: str) -> None:
+    """A custom entry under an id with no stored entry: the id must be a new, valid custom id, not a catalog one."""
+    _provider_id(provider_id, NEW_PROVIDER_ID)
+    if provider_id in _catalog_ids(install_root):
+        raise ProviderRefusal(f'{provider_id} is a known provider: only its endpoint can be overridden here')
+
+
+def _references(install_root: Path, doc: dict, provider_id: str, models=None) -> list[str]:
+    """Where a provider (or some of its model ids) is still used: role rows and the managed top-level model keys."""
+    import storage
+    found = []
+
+    def hit(model_ref):
+        provider, _, model = model_ref.partition('/')
+        return provider == provider_id and (models is None or model in models)
+
+    # The same database rule as serve and roles_digest (AUTOCONTROLLER_DB when set, else state/controller.db).
+    for role, row in storage.read_role_models(storage.role_db_path(os.environ, install_root)).items():
+        if isinstance(row, dict) and isinstance(row.get('model'), str) and hit(row['model']):
+            found.append(f'the {role} role')
+    for key in ('model', 'small_model'):
+        value = doc.get(key)
+        if isinstance(value, dict):
+            value = f'{value.get("providerID", "")}/{value.get("modelID", "")}'
+        if isinstance(value, str) and hit(value):
+            found.append(f'the default {key} setting')
+    # The controller's release decision model lives in config.json. A missing file names no model; an unreadable one
+    # cannot be checked, so the removal is refused rather than allowed.
+    config_path = install_root / 'config.json'
+    if config_path.is_symlink():
+        raise ProviderRefusal(f'config.json is a symlink, so references to {provider_id} cannot be checked')
+    try:
+        controller_config = json.loads(config_path.read_bytes().decode('utf-8'))
+    except FileNotFoundError:
+        controller_config = {}
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
+        raise ProviderRefusal(f'config.json is unreadable, so references to {provider_id} cannot be checked: '
+                              f'{exc.__class__.__name__}') from exc
+    if not isinstance(controller_config, dict):
+        raise ProviderRefusal('config.json must be a JSON object, so references to '
+                              f'{provider_id} cannot be checked')
+    release = controller_config.get('release_decision_model')
+    if isinstance(release, str) and hit(release):
+        found.append('the release decision model setting')
+    return found
+
+
+def _refuse_if_referenced(install_root: Path, doc: dict, provider_id: str, models=None) -> None:
+    found = _references(install_root, doc, provider_id, models)
+    if found:
+        what = f'model ids of {provider_id}' if models is not None else provider_id
+        raise ProviderRefusal(f'{what} is still used by {", ".join(sorted(found))}; change those first')
+
+
+def _custom_entry(install_root: Path, doc: dict, provider_id: str, current, body: dict) -> dict:
+    entry = dict(current or {})
+    if current is not None and not _is_custom(current):
+        raise ProviderRefusal(f'{provider_id} is a known provider: only its endpoint can be overridden here')
+    name = body.get('name') or entry.get('name')
+    if not isinstance(name, str) or not 1 <= len(name) <= LABEL_MAX:
+        raise ManagementError(f'name is required (at most {LABEL_MAX} characters)')
+    entry['name'] = name
+    compat = body.get('compatibility')
+    if compat is not None and compat not in COMPAT_PACKAGES:
+        raise ManagementError('compatibility must be openai or anthropic')
+    if compat is not None and _compat_of(entry) != compat:
+        entry['package'] = COMPAT_PACKAGES[compat]
+    settings = dict(entry.get('settings') or {})
+    if body.get('base_url') is not None:
+        settings['baseURL'] = _base_url(body['base_url'])
+    if 'baseURL' not in settings:
+        raise ManagementError('base_url is required for a custom provider')
+    entry['settings'] = settings
+    if body.get('models') is not None:
+        if not isinstance(body['models'], list):
+            raise ManagementError('models must be a list of model ids')
+        ids = [_model_id(m) for m in body['models']]
+        if len(set(ids)) != len(ids):
+            raise ManagementError('model ids must be unique')
+        old = entry.get('models') or {}
+        removed = set(old) - set(ids)
+        if removed:
+            _refuse_if_referenced(install_root, doc, provider_id, removed)
+        entry['models'] = {m: old[m] if m in old else {'modelID': m, 'name': m} for m in ids}
+    return entry
+
+
+def _override_entry(current, body: dict):
+    """A known provider accepts only settings.baseURL (never a package, name or models). None means no entry left."""
+    if any(body.get(k) is not None for k in ('name', 'compatibility', 'models')):
+        raise ProviderRefusal('a known provider accepts only an endpoint override (base_url)')
+    entry = dict(current or {})
+    settings = dict(entry.get('settings') or {})
+    if body.get('clear_base_url'):
+        settings.pop('baseURL', None)
+    elif body.get('base_url') is not None:
+        settings['baseURL'] = _base_url(body['base_url'])
+    if settings:
+        entry['settings'] = settings
+    else:
+        entry.pop('settings', None)
+    return entry or None
+
+
+def provider_put(install_root: Path, provider_id: str, body: dict) -> dict:
+    """PUT providers/{id}: create or update a custom provider or a known provider's endpoint override.
+
+    Config only. Credentials are bound afterwards through POST providers/{id}/key, so the config is always saved
+    first (a key is never bound to a provider the runtime does not know yet)."""
+    provider_id = _provider_id(provider_id)
+    with _provider_write_lock():
+        raw, doc = _read_managed(install_root)
+        providers = dict(doc.get('providers') or {})
+        current = providers.get(provider_id)
+        custom = body.get('compatibility') is not None or _is_custom(current)
+        if custom:
+            if current is None:
+                _claim_new_id(install_root, provider_id)
+            entry = _custom_entry(install_root, doc, provider_id, current, body)
+        else:
+            if current is None and provider_id not in _catalog_ids(install_root):
+                raise NotFound(f'no provider named {provider_id}; choose a compatibility type to create a custom one')
+            entry = _override_entry(current, body)
+        if (_routing(current) != _routing(entry) and not body.get('keep_credentials')
+                and _holds_secret(install_root, provider_id, current)):
+            raise CredentialsWouldMove(f'changing the endpoint or compatibility of {provider_id} would send its stored '
+                                       'credentials elsewhere; confirm with keep_credentials or disconnect first')
+        if entry is None:
+            providers.pop(provider_id, None)
+        else:
+            # The entry being written is the only one whose base URL is checked here; the rest of the file is untouched.
+            _check_base_urls(provider_id, entry, ManagementError)
+            providers[provider_id] = entry
+        _write_managed(install_root, {**doc, 'providers': providers}, expected_raw=raw)
+        if custom:
+            applied = _apply_saved(install_root, provider_id, present=entry is not None)
+        else:
+            applied = _apply_saved(install_root)
+    return {'configured': entry is not None, **applied}
+
+
+def _routing(entry) -> dict:
+    """Everything that can decide where a stored credential is sent: the real entry minus its name and model list.
+    Compared on real values in memory only; a missing entry is {}."""
+    return {k: v for k, v in (entry or {}).items() if k not in ('name', 'models')}
+
+
+def _holds_secret(install_root: Path, provider_id: str, entry) -> bool:
+    """The one rule for "this provider holds a secret": a credential-named config value that is set (numbers and
+    booleans count too), or a stored runtime credential. Environment connections are not checked: the server env is an
+    allow-list (managed_runtime.SERVER_ENV_ALLOW) and drops every credential-named variable, so an env connection
+    never carries a stored key. Fail closed: no live runtime or a malformed answer counts as holding."""
+    if _has_credential_value(entry):
+        return True
+    try:
+        return bool(_stored_credentials(install_root, provider_id))
+    except RuntimeUnavailable:
+        return True
+
+
+def _has_credential_value(value, key=None, secret=False) -> bool:
+    """True when a credential-named key (inherited into objects and lists) holds any value other than an empty one.
+    A settings.baseURL with userinfo or a query counts too: a hand-written endpoint can carry the token there."""
+    if key == 'baseURL' and _url_carries_secret(value):
+        return True  # at any depth: provider, model or settings level
+    secret = secret or (key is not None and _is_credential(key))
+    if isinstance(value, dict):
+        return any(_has_credential_value(v, k, secret) for k, v in value.items())
+    if isinstance(value, list):
+        return any(_has_credential_value(v, key, secret) for v in value)
+    return secret and value not in (None, '', {}, [])
+
+
+def provider_delete(install_root: Path, provider_id: str) -> dict:
+    """DELETE providers/{id}: a custom provider (refused while referenced) also loses its credentials; an endpoint
+    override only loses settings.baseURL."""
+    provider_id = _provider_id(provider_id)
+    with _provider_write_lock():
+        raw, doc = _read_managed(install_root)
+        providers = dict(doc.get('providers') or {})
+        current = providers.get(provider_id)
+        if current is None:
+            raise NotFound(f'no managed configuration for {provider_id}')
+        is_custom = _is_custom(current)
+        credentials = []
+        if is_custom:
+            _refuse_if_referenced(install_root, doc, provider_id)
+            # Without a live runtime the credentials cannot be listed, so the removal is refused (RuntimeUnavailable).
+            credentials = _stored_credentials(install_root, provider_id)
+        entry = None if is_custom else _override_entry(current, {'clear_base_url': True})
+        if not is_custom and _holds_secret(install_root, provider_id, current):
+            # Clearing the endpoint is a routing change. DELETE has no body to confirm it; PUT with clear_base_url does.
+            raise CredentialsWouldMove(f'clearing the endpoint of {provider_id} would send its stored credentials elsewhere; '
+                                       'clear the endpoint in the provider form and confirm keeping credentials, or disconnect first')
+        if entry is None:
+            providers.pop(provider_id)
+        else:
+            providers[provider_id] = entry
+        # Every precondition, including the serve-time document rules, passes before a credential is destroyed.
+        document = {**doc, 'providers': providers}
+        _check_writable(install_root, raw, document)
+        for credential in credentials:
+            try:
+                runtime_call(install_root, 'DELETE', f'/api/credential/{credential}')
+            except NotFound:
+                pass
+        _write_managed(install_root, document, expected_raw=raw)
+        # A removed custom provider must disappear from the catalog; an endpoint override leaves the known provider.
+        if is_custom:
+            applied = _apply_saved(install_root, provider_id, present=False)
+        else:
+            applied = _apply_saved(install_root)
+    return {'removed': True, 'credentials_removed': len(credentials), **applied}
+
+
+def _stored_credentials(install_root: Path, provider_id: str) -> list[str]:
+    """The ids of the runtime's stored credentials for one provider: the authoritative store, so it does not depend on
+    the integration catalog being warm. Only ids leave this function; values are read server-side and dropped.
+    A down runtime or a malformed answer raises RuntimeUnavailable (fail closed for callers)."""
+    doc = runtime_call(install_root, 'GET', '/api/credential')
+    items = doc.get('data') if isinstance(doc, dict) else None
+    if not isinstance(items, list):
+        raise RuntimeUnavailable('runtime credential list is malformed')
+    return [item['id'] for item in items
+            if isinstance(item, dict) and item.get('integrationID') == provider_id and isinstance(item.get('id'), str)]
+
+
+def _active_key(install_root: Path, provider_id: str):
+    """The active stored key for a provider, read server-side only. Never returned or logged."""
+    try:
+        doc = runtime_call(install_root, 'GET', '/api/credential')
+    except RuntimeUnavailable:
+        return None  # discovery then falls back to the endpoint key in the managed config, if any
+    items = doc.get('data') if isinstance(doc, dict) else None
+    for item in items or []:
+        if isinstance(item, dict) and item.get('integrationID') == provider_id and item.get('active') is True:
+            value = item.get('value')
+            if isinstance(value, dict) and value.get('type') == 'key' and isinstance(value.get('key'), str):
+                return value['key']
+    return None
+
+
+DISCOVER_TIMEOUT = 10
+DISCOVER_MAX_BYTES = 2 * 1024 * 1024
+
+
+class _Redirected(Exception):
+    """Internal: the endpoint tried to redirect the model list request."""
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse every redirect: the Authorization header must never follow the request to another host."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise _Redirected(newurl)
+
+
+def provider_models_discover(install_root: Path, provider_id: str) -> dict:
+    """GET <base_url>/models for an openai-compatible custom provider. Non-billable: no chat request is ever sent."""
+    import urllib.error
+    provider_id = _provider_id(provider_id)
+    _raw, doc = _read_managed(install_root)
+    entry = (doc.get('providers') or {}).get(provider_id)
+    if not isinstance(entry, dict) or _compat_of(entry) != 'openai':
+        raise ProviderError('model discovery works for openai-compatible custom providers; enter model ids manually')
+    settings = entry.get('settings') if isinstance(entry.get('settings'), dict) else {}
+    # The stored base URL may be hand-written and invalid: refuse it as a ProviderError, never a 500.
+    try:
+        base = _base_url(settings.get('baseURL'))
+    except ManagementError as exc:
+        raise ProviderError(f'the stored base URL cannot be used for model discovery: {exc}') from None
+    key = (_active_key(install_root, provider_id) or settings.get('apiKey') or '')
+    key = key.strip() if isinstance(key, str) else ''
+    headers = {'Accept': 'application/json'}
+    if key:
+        if not (key.isascii() and key.isprintable()):
+            # The message never contains the key.
+            raise ProviderError('the stored key contains characters that cannot be sent in an HTTP header; re-enter it')
+        headers['Authorization'] = 'Bearer ' + key
+    try:
+        request = urllib.request.Request(base + '/models', headers=headers)
+    except ValueError:
+        raise ProviderError('the base URL cannot be used for a model list request') from None
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+    try:
+        with opener.open(request, timeout=DISCOVER_TIMEOUT) as response:
+            raw = response.read(DISCOVER_MAX_BYTES + 1)
+    except _Redirected:
+        raise ProviderError('the endpoint redirected the model list request; use the final URL as base_url') from None
+    except urllib.error.HTTPError as exc:
+        raise ProviderError(f'the endpoint answered HTTP {exc.code} to the model list request') from None
+    except (urllib.error.URLError, http.client.HTTPException, OSError, TimeoutError, ValueError) as exc:
+        raise ProviderError(f'the endpoint did not answer the model list request: {exc.__class__.__name__}') from None
+    if len(raw) > DISCOVER_MAX_BYTES:
+        raise ProviderError('the model list is too large')
+    try:
+        listing = json.loads(raw.decode('utf-8'))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        raise ProviderError('the endpoint model list is not JSON') from None
+    items = listing.get('data') if isinstance(listing, dict) else None
+    if not isinstance(items, list):
+        raise ProviderError('the endpoint model list has no data array')
+    ids = {item['id'] for item in items if isinstance(item, dict) and isinstance(item.get('id'), str)}
+    return {'models': sorted(i for i in ids if 1 <= len(i) <= 128)}
+
+
+def provider_config_read(install_root: Path) -> dict:
+    """GET provider-config: the managed config's providers object with secrets redacted, and the file revision."""
+    raw, doc = _read_managed(install_root)
+    return {'revision': config_revision(raw or b''), 'providers': redact(doc.get('providers') or {})}
+
+
+def _entry_shape(pid: str, entry, error) -> None:
+    """The structural shape of a provider entry, used on disk (ProviderError) and for advanced JSON (SettingsError).
+    It guards against 500s and never judges a stored value's contents: a hand-written baseURL is checked by _base_url
+    only when the entry is written (see _check_base_urls), so one odd value cannot lock out the whole page."""
+    if not isinstance(entry, dict):
+        raise error(f'{pid} must be an object')
+    if 'name' in entry and not isinstance(entry['name'], str):
+        raise error(f'{pid} name must be text')
+    if 'settings' in entry and not isinstance(entry['settings'], dict):
+        raise error(f'{pid} settings must be an object')
+    if 'models' in entry and not (isinstance(entry['models'], dict)
+                                  and all(isinstance(m, dict) for m in entry['models'].values())):
+        raise error(f'{pid} models must be an object of model objects')
+
+
+def _check_base_urls(pid: str, entry, error) -> None:
+    """A base URL that is being written must be a valid endpoint (the same rule the form applies)."""
+    settings = entry.get('settings') if isinstance(entry, dict) else None
+    if isinstance(settings, dict) and 'baseURL' in settings:
+        try:
+            _base_url(settings['baseURL'])
+        except ManagementError as exc:
+            raise error(f'{pid} baseURL is invalid: {exc}') from None
+
+
+def _validate_entry(install_root: Path, pid: str, entry, stored) -> None:
+    """Advanced-JSON checks beyond the shape: package allow-list, and no custom package on a catalog id."""
+    _entry_shape(pid, entry, SettingsError)
+    if entry != stored:
+        # Only an entry being written is checked against the base URL rule; untouched entries are left as they are.
+        _check_base_urls(pid, entry, SettingsError)
+    package = entry.get('package')
+    if package is not None:
+        if not isinstance(package, str):
+            raise SettingsError(f'{pid} package must be text')
+        if package != (stored or {}).get('package') and not (
+                package in COMPAT_PACKAGES.values() or package in LEGACY_PACKAGES):
+            raise SettingsError(f'{pid} package is not an allowed compatibility package')
+        if not _is_custom(stored) and package != (stored or {}).get('package'):
+            # Gaining a package turns an entry custom: only a new, non-catalog id may do that.
+            try:
+                _claim_new_id(install_root, pid)
+            except ProviderRefusal as exc:
+                raise SettingsError(str(exc)) from None
+            except RuntimeUnavailable:
+                raise SettingsError(f'{pid}: cannot verify the catalog while the runtime is down') from None
+
+
+def provider_config_write(install_root: Path, revision: str, providers) -> dict:
+    """PUT provider-config: only the providers key is replaced; other top-level keys survive. CAS on the file.
+
+    Removing an entry, or changing its routing (package or any setting, see _routing), is refused while it holds a
+    secret. The form's keep_credentials confirmation does not exist here, so the provider form or DELETE is the way
+    to do that."""
+    if not isinstance(revision, str) or not revision:
+        raise SettingsError('revision is required')
+    if not isinstance(providers, dict) or not all(isinstance(v, dict) for v in providers.values()):
+        raise SettingsError('providers must be an object of provider objects keyed by provider id')
+    for pid in providers:
+        _provider_id(pid)
+    with _provider_write_lock():
+        raw, doc = _read_managed(install_root)
+        if config_revision(raw or b'') != revision:
+            raise SettingsConflict('the managed OpenCode config changed since it was read; reload and retry')
+        # Stored credentials are known only to the running runtime, so an advanced-JSON write needs it live.
+        try:
+            runtime_probe(install_root)
+        except RuntimeUnavailable:
+            raise RuntimeUnavailable('advanced provider JSON needs the running runtime to check stored credentials') from None
+        current = doc.get('providers') or {}
+        restored = _restore(providers, current)
+        # The secret check runs first, so a changed entry that holds a credential is refused as read-only, whatever else
+        # is wrong with it.
+        for pid in set(current) | set(restored):
+            old, new = current.get(pid), restored.get(pid)
+            if old != new and _holds_secret(install_root, pid, old):
+                raise SettingsError(f'{pid} holds credentials: edit it with the provider form, or disconnect it first')
+        for pid, entry in restored.items():
+            _validate_entry(install_root, pid, entry, current.get(pid))
+        for pid, old in current.items():
+            if _is_custom(old):
+                if pid not in restored:
+                    _refuse_if_referenced(install_root, doc, pid)
+                kept = (restored.get(pid) or {}).get('models') or {}
+                removed = set(old.get('models') or {}) - set(kept)
+                if removed and pid in restored:
+                    _refuse_if_referenced(install_root, doc, pid, removed)
+        _write_managed(install_root, {**doc, 'providers': restored}, expected_raw=raw)
+        applied = _apply_saved(install_root)
+        new_raw = managed_config_path(install_root).read_bytes()
+    return {'revision': config_revision(new_raw), 'providers': redact(restored), **applied}
+
+
+class ProviderRefusal(ManagementError):
+    """A provider write would break a role or the default model that still uses it. The adapter answers 409 refused."""
+
+
+class CredentialsWouldMove(ProviderRefusal):
+    """A change would send a stored credential to another endpoint or protocol. The adapter answers 409
+    `credentials_would_move`, the only refusal the GUI can confirm with keep_credentials."""
+
+
+RUNTIME_MAX_BYTES = 2 * 1024 * 1024
+RUNTIME_REQUEST_TIMEOUT = 15
+_RUNTIME_PATH = re.compile(r'/api/[A-Za-z0-9/_.{}-]{1,200}')
+
+
+def runtime_call(install_root: Path, method: str, path: str, body=None, timeout: float = RUNTIME_REQUEST_TIMEOUT):
+    """One request to the live loopback OpenCode server. Never logs or echoes the request body or the secret.
+
+    Errors: no live server, connection failure or 5xx => RuntimeUnavailable (503); 404 => NotFound; any other 4xx
+    => ProviderError carrying the runtime's own `message`. Empty success bodies return None.
+    """
+    import base64
+    import urllib.error
+    import urllib.request
+    import managed_runtime
+    if not _RUNTIME_PATH.fullmatch(path) or '..' in path:
+        raise ManagementError('invalid runtime path')
+    try:
+        url, password = managed_runtime.live_endpoint(install_root)
+    except managed_runtime.ManagedRuntimeError as exc:
+        raise RuntimeUnavailable(str(exc)) from exc
+    except Exception as exc:
+        raise RuntimeUnavailable(f'runtime record unreadable: {exc.__class__.__name__}') from exc
+    headers = {'Authorization': 'Basic ' + base64.b64encode(f'opencode:{password}'.encode('utf-8')).decode('ascii')}
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode('utf-8')
+        headers['Content-Type'] = 'application/json'
+    request = urllib.request.Request(url + path, data=data, method=method, headers=headers)
+    # An empty ProxyHandler: loopback must never be routed through an HTTP proxy from the environment.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            raw = response.read(RUNTIME_MAX_BYTES + 1)
+    except urllib.error.HTTPError as exc:
+        raise _runtime_http_error(exc) from None
+    except (urllib.error.URLError, OSError, TimeoutError) as exc:
+        raise RuntimeUnavailable(f'runtime did not answer: {exc.__class__.__name__}') from None
+    if len(raw) > RUNTIME_MAX_BYTES:
+        raise RuntimeUnavailable('runtime answer is too large')
+    if not raw:
+        return None
+    try:
+        return json.loads(raw.decode('utf-8'))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        raise RuntimeUnavailable('runtime answered with invalid JSON') from None
+
+
+def _runtime_http_error(exc):
+    """Map one runtime HTTP error to the management refusal. The body is read bounded and only its message is kept."""
+    if exc.code >= 500:
+        return RuntimeUnavailable(f'runtime failed with HTTP {exc.code}')
+    if exc.code == 404:
+        return NotFound('the runtime has no such provider, connection or attempt')
+    message = ''
+    try:
+        doc = json.loads(exc.read(64 * 1024).decode('utf-8'))
+        if isinstance(doc, dict) and isinstance(doc.get('message'), str):
+            message = doc['message'][:500]
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
+        pass
+    return ProviderError(message or f'runtime refused the request (HTTP {exc.code})')
 
 
 # ---------------------------------------------------------------- settings (slice B)
@@ -854,34 +1769,65 @@ def _controller_module():
     return module
 
 
+CREDENTIAL_WORDS = frozenset({'KEY', 'APIKEY', 'AUTH', 'AUTHORIZATION', 'BEARER', 'COOKIE', 'PASSPHRASE', 'PWD',
+                              'SECRET', 'TOKEN', 'PASSWORD'})
+
+
 def _is_credential(key) -> bool:
+    """Credential-named keys in camelCase, snake_case or header form (apiKey, api_key, x-api-key, Authorization, Set-Cookie).
+
+    The managed runtime's env rule (substring: `credentials`, `privateKey`, `X_API_KEY`), or the LAST word of the name
+    in CREDENTIAL_WORDS (`passphrase`, `Set-Cookie`), or a name ending in APIKEY. Narrow on purpose: `keyLabel`,
+    `authMode`, `cookie_dir`, `private_repos` and `keyboard` stay visible."""
     import managed_runtime
-    return managed_runtime.is_credential_env(str(key).upper())
+    name = re.sub(r'[^A-Za-z0-9]+', '_', re.sub(r'([a-z0-9])([A-Z])', r'\1_\2', str(key))).strip('_').upper()
+    return (managed_runtime.is_credential_env(name) or name.rsplit('_', 1)[-1] in CREDENTIAL_WORDS
+            or name.endswith('APIKEY'))
 
 
-def redact(value, key=None):
-    """A copy with every non-empty credential-named string replaced by the placeholder (never the value)."""
+def _is_custom(entry) -> bool:
+    """A custom provider: a managed entry with its own npm/compatibility package. Known providers have no package."""
+    return isinstance(entry, dict) and isinstance(entry.get('package'), str)
+
+
+def redact(value, key=None, secret=False):
+    """A copy where every non-empty string under a credential-named key is the placeholder, never the value.
+    Objects and lists under such a key are walked with the flag inherited, so their non-string leaves stay visible.
+
+    Every `baseURL` key, at any depth (provider, model or settings), is masked as well: its userinfo, query and fragment
+    become placeholders (_mask_url). A non-string value there is a placeholder too, because it can carry a credential."""
+    secret = secret or (key is not None and _is_credential(key))
+    if key == 'baseURL' and value not in (None, '', {}, []):
+        return _mask_url(value) if isinstance(value, str) else REDACTED
     if isinstance(value, dict):
-        return {k: redact(v, k) for k, v in value.items()}
+        return {k: redact(v, k, secret) for k, v in value.items()}
     if isinstance(value, list):
-        return [redact(v, key) for v in value]
-    if key is not None and isinstance(value, str) and value and _is_credential(key):
+        return [redact(v, key, secret) for v in value]
+    if secret and isinstance(value, str) and value:
         return REDACTED
     return value
 
 
-def _restore(incoming, current, key=None):
-    """Put back the stored value wherever the client sent the placeholder. A placeholder with nothing stored is refused."""
-    if isinstance(incoming, dict):
-        base = current if isinstance(current, dict) else {}
-        return {k: _restore(v, base.get(k), k) for k, v in incoming.items()}
-    if isinstance(incoming, list):
-        base = current if isinstance(current, list) else []
-        return [_restore(v, base[i] if i < len(base) else None, key) for i, v in enumerate(incoming)]
-    if incoming == REDACTED and key is not None and _is_credential(key):
-        if not isinstance(current, str) or not current:
+def _restore(incoming, current, key=None, secret=False):
+    """Put back the stored leaf wherever the client sent the placeholder (the same inherited flag as redact). A
+    placeholder with no stored string is refused.
+
+    List placeholders restore by position: element i takes the stored element i."""
+    secret = secret or (key is not None and _is_credential(key))
+    if incoming == REDACTED and secret:
+        if not (isinstance(current, str) and current):
             raise SettingsError(f'{key} is redacted but has no stored value; send the real value')
         return current
+    if key == 'baseURL' and current not in (None, '', {}, []) and incoming == redact({'baseURL': current})['baseURL']:
+        # The masked display value came back unchanged (at any depth, and for a non-string stored value too): keep the
+        # stored endpoint as it is.
+        return current
+    if isinstance(incoming, dict):
+        base = current if isinstance(current, dict) else {}
+        return {k: _restore(v, base.get(k), k, secret) for k, v in incoming.items()}
+    if isinstance(incoming, list):
+        base = current if isinstance(current, list) else []
+        return [_restore(v, base[i] if i < len(base) else None, key, secret) for i, v in enumerate(incoming)]
     return incoming
 
 

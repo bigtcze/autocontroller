@@ -31,6 +31,15 @@ export function errorText(error: unknown, t: TFunction): string {
         return t('error.requestInvalid');
       case 'not_found':
         return t('error.notFound');
+      case 'conflict':
+        return t('error.conflict');
+      case 'busy':
+        return t('error.busy');
+      // The backend's detail is actionable runtime or policy text (it never contains a secret), so it is shown as is.
+      case 'provider_error':
+      case 'refused':
+      case 'credentials_would_move':
+        return error.detail || t('error.requestInvalid');
     }
     if (error.status >= 500) {
       return t('error.server');

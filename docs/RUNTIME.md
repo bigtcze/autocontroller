@@ -40,7 +40,7 @@ Only Linux amd64 is pinned, which matches the supported platforms. No fork and n
 | --- | --- | --- |
 | Packages (binaries, licenses) | `<install>/runtime/` | Release; replaced only by update |
 | Runtime state root | `<install>/state/runtime/` (or `AUTOCONTROLLER_RUNTIME_STATE`) | Managed runtime |
-| OpenCode config: providers, models, permissions | `state/runtime/config/opencode.json` | Operator |
+| OpenCode config: providers, models, permissions | `state/runtime/config/opencode.json` | Operator (also edited by the web service's provider API, which keeps other keys and refuses unsafe entries; see `docs/WEB.md` "Providers") |
 | OpenCode data, state, cache | `state/runtime/{data,state,cache}/` | Managed runtime |
 | Isolated HOME for OpenCode | `state/runtime/home/` | Managed runtime |
 | Server password, `server.json` | `state/runtime/secret`, `state/runtime/server.json` | Managed runtime |

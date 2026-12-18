@@ -7,6 +7,7 @@ import { AuthPage } from './pages/AuthPage';
 import { OverviewPage } from './pages/OverviewPage';
 import { PlaceholderPage } from './pages/PlaceholderPage';
 import { PasswordPage } from './pages/PasswordPage';
+import { ProvidersPage } from './pages/ProvidersPage';
 
 /**
  * Gate: first run shows setup, a signed-out user sees login, and only a live session reaches the console.
@@ -42,7 +43,8 @@ export function App() {
       <Route element={<AppLayout />}>
         <Route index element={<OverviewPage />} />
         <Route path="account/password" element={<PasswordPage />} />
-        {NAV_ITEMS.filter((item) => item.path !== '/').map((item) => (
+        <Route path="ai-providers" element={<ProvidersPage />} />
+        {NAV_ITEMS.filter((item) => item.path !== '/' && item.path !== '/ai-providers').map((item) => (
           <Route key={item.path} path={item.path.slice(1)} element={<PlaceholderPage labelKey={item.labelKey} />} />
         ))}
         <Route path="*" element={<Navigate to="/" replace />} />

@@ -839,6 +839,191 @@ class WebRuntimeTests(unittest.TestCase):
                 status, _, _ = server.request('GET', path, headers=session)
                 self.assertNotEqual(status, 200, f'{path} must not reach the managed server')
 
+    def test_providers_connect_custom_discover_and_refuse_removal_while_referenced(self):
+        """Issue #121 over the real pinned runtime. Offline: the only endpoint is the LLMFixture, whose /models is a
+        non-billable list; no /chat/completions request may arrive. The key value never appears in any response."""
+        import storage
+        import test_web_service as tws
+        # One controller database, named to both the runtime and the web service (each is a separate process).
+        self.rt.set_roles({})
+        db = self.rt.base / 'controller.db'
+        self.rt.start()
+        root = self.rt.install_root
+        web_port = tws.free_port()
+        server = tws.WebServer(root, web_port, env_extra={'AUTOCONTROLLER_DB': str(db)})
+        server.__enter__()
+        self.addCleanup(server.close)
+        headers, csrf = self._admin(root, server)
+        write = {**headers, 'X-CSRF-Token': csrf}
+        secret = 'gsk-e2e-never-returned-000000'
+
+        # The provider catalog is cold for a moment after start (503 runtime_unavailable until it is loaded).
+        deadline = time.monotonic() + 30
+        while True:
+            status, _, raw = server.request('GET', '/api/v1/providers', headers=headers)
+            if status == 200 or time.monotonic() >= deadline:
+                break
+            time.sleep(0.2)
+        self.assertEqual(status, 200, raw)
+        groq = next(p for p in json.loads(raw)['providers'] if p['id'] == 'groq')
+        self.assertIn('key', {m['type'] for m in groq['methods']})
+
+        status, _, raw = server.request('POST', '/api/v1/providers/groq/key', {'key': secret}, headers=write)
+        self.assertEqual(status, 200, raw)
+        status, _, raw = server.request('GET', '/api/v1/providers/groq', headers=headers)
+        connection = json.loads(raw)['connections'][0]
+        self.assertEqual(connection['type'], 'credential')
+
+        custom = {'name': 'Local fixture', 'compatibility': 'openai', 'base_url': self.rt.fixture.base_url,
+                  'models': ['fixture']}
+        status, _, raw = server.request('PUT', '/api/v1/providers/local-fixture', custom, headers=write)
+        self.assertEqual(status, 200, raw)
+        self.assertTrue(json.loads(raw)['reloaded'], 'a live runtime must pick the new provider up')
+        status, _, raw = server.request('POST', '/api/v1/providers/local-fixture/models/discover', {}, headers=write)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(json.loads(raw)['models'], ['fixture'])
+
+        # A role that names the provider blocks its removal (the web service reads role rows per request).
+        def set_oracle(model):
+            store = storage.Store(db)
+            try:
+                with store.write() as tx:
+                    tx.set_role_model('oracle', model, None)
+            finally:
+                store.close()
+
+        set_oracle('local-fixture/fixture')
+        status, _, raw = server.request('DELETE', '/api/v1/providers/local-fixture', body={}, headers=write)
+        self.assertEqual(status, 409, raw)
+        # A role reference is a plain refusal: there is nothing to confirm with keep_credentials.
+        self.assertEqual(json.loads(raw)['error'], 'refused')
+        self.assertIn('oracle', json.loads(raw)['detail'])
+
+        # Released, the removal succeeds (this custom provider has no credentials of its own).
+        set_oracle(None)
+        status, _, raw = server.request('DELETE', '/api/v1/providers/local-fixture', body={}, headers=write)
+        self.assertEqual(status, 200, raw)
+        status, _, raw = server.request('DELETE', '/api/v1/providers/groq/connections/' + connection['id'],
+                                        body={}, headers=write)
+        self.assertEqual(status, 200, raw)
+
+        # No billable request reached the fixture, and no response contains the stored key.
+        self.assertTrue({r['path'] for r in self.rt.fixture.requests} <= {'/v1/models'})
+        for path in ('/api/v1/providers', '/api/v1/providers/groq', '/api/v1/provider-config'):
+            status, _, raw = server.request('GET', path, headers=headers)
+            self.assertNotIn(secret.encode(), raw, f'{path} must not expose the key')
+
+    def test_custom_key_survives_an_update_and_oauth_states_are_honest_offline(self):
+        """Issue #121 over the real pinned runtime, offline. A custom provider's own key survives an update of its
+        models and name; removal then deletes that credential too. OAuth start/status/complete/cancel and the device
+        flow's missing-answer refusal are checked with no network. The fixture gets only /v1/models, never a chat."""
+        import test_web_service as tws
+        self.rt.set_roles({})
+        db = self.rt.base / 'controller.db'
+        self.rt.start()
+        root = self.rt.install_root
+        server = tws.WebServer(root, tws.free_port(), env_extra={'AUTOCONTROLLER_DB': str(db)})
+        server.__enter__()
+        self.addCleanup(server.close)
+        headers, csrf = self._admin(root, server)
+        write = {**headers, 'X-CSRF-Token': csrf}
+        key = 'sk-custom-survives-000000'
+
+        def wait_ready():
+            deadline = time.monotonic() + 30
+            while True:
+                status, _, raw = server.request('GET', '/api/v1/providers', headers=headers)
+                if status == 200 or time.monotonic() >= deadline:
+                    return status, raw
+                time.sleep(0.2)
+
+        status, raw = wait_ready()
+        self.assertEqual(status, 200, raw)
+
+        custom = {'name': 'Local fixture', 'compatibility': 'openai', 'base_url': self.rt.fixture.base_url,
+                  'models': ['fixture']}
+        status, _, raw = server.request('PUT', '/api/v1/providers/local-fixture', custom, headers=write)
+        self.assertEqual(status, 200, raw)
+        status, _, raw = server.request('POST', '/api/v1/providers/local-fixture/key', {'key': key}, headers=write)
+        self.assertEqual(status, 200, raw)
+        status, _, raw = server.request('GET', '/api/v1/providers/local-fixture', headers=headers)
+        self.assertEqual(len(json.loads(raw)['connections']), 1)
+
+        # An update adds a model and renames the provider; the same base URL keeps the bound key working.
+        updated = {'name': 'Local fixture renamed', 'base_url': self.rt.fixture.base_url, 'models': ['fixture', 'extra']}
+        status, _, raw = server.request('PUT', '/api/v1/providers/local-fixture', updated, headers=write)
+        self.assertEqual(status, 200, raw)
+        # The bound key must not follow a changed endpoint without confirmation. A second loopback URL (the same
+        # fixture on another port form) is a real change; it is refused, then accepted only with keep_credentials.
+        moved_url = self.rt.fixture.base_url.replace('127.0.0.1', 'localhost', 1)
+        self.assertNotEqual(moved_url, self.rt.fixture.base_url)
+        moved = {'name': 'Local fixture renamed', 'base_url': moved_url, 'models': ['fixture', 'extra']}
+        status, _, raw = server.request('PUT', '/api/v1/providers/local-fixture', moved, headers=write)
+        self.assertEqual(status, 409, raw)
+        self.assertEqual(json.loads(raw)['error'], 'credentials_would_move')
+        status, _, raw = server.request('PUT', '/api/v1/providers/local-fixture',
+                                        {**moved, 'keep_credentials': True}, headers=write)
+        self.assertEqual(status, 200, raw)
+        # Back to the fixture URL: also an endpoint change, so it needs the same confirmation.
+        status, _, raw = server.request('PUT', '/api/v1/providers/local-fixture',
+                                        {**updated, 'keep_credentials': True}, headers=write)
+        self.assertEqual(status, 200, raw)
+
+        status, _, raw = server.request('GET', '/api/v1/provider-config', headers=headers)
+        config = json.loads(raw)['providers']['local-fixture']
+        self.assertEqual(config['name'], 'Local fixture renamed')
+        self.assertEqual(sorted(config['models']), ['extra', 'fixture'])
+        self.assertEqual(config['settings']['baseURL'], self.rt.fixture.base_url)
+        status, _, raw = server.request('GET', '/api/v1/providers/local-fixture', headers=headers)
+        self.assertEqual(len(json.loads(raw)['connections']), 1, 'the update must not drop the bound key')
+        status, _, raw = server.request('POST', '/api/v1/providers/local-fixture/models/discover', {}, headers=write)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(json.loads(raw)['models'], ['fixture'])
+
+        # OAuth on a real provider: start is a URL in paste mode; status is pending; a wrong redirect is refused.
+        status, _, raw = server.request('POST', '/api/v1/providers/gitlab/oauth', {'method': 'pkce'}, headers=write)
+        self.assertEqual(status, 200, raw)
+        start = json.loads(raw)
+        self.assertTrue(start['paste'])
+        self.assertTrue(start['url'].startswith('https://gitlab.com/'))
+        attempt = start['attempt_id']
+        status, _, raw = server.request('GET', f'/api/v1/providers/gitlab/oauth/{attempt}', headers=headers)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(json.loads(raw)['status'], 'pending')
+        status, _, raw = server.request('POST', f'/api/v1/providers/gitlab/oauth/{attempt}/complete',
+                                        {'code': 'http://127.0.0.1:8080/callback?code=x&state=wrong'}, headers=write)
+        self.assertEqual(status, 422, raw)
+        self.assertEqual(json.loads(raw)['error'], 'provider_error')
+        status, _, raw = server.request('DELETE', f'/api/v1/providers/gitlab/oauth/{attempt}', body={}, headers=write)
+        self.assertEqual(status, 200, raw)
+
+        # The device flow without its deploymentType answer is refused by the runtime's own message.
+        status, _, raw = server.request('POST', '/api/v1/providers/github-copilot/oauth', {'method': 'device'},
+                                        headers=write)
+        self.assertEqual(status, 422, raw)
+        self.assertEqual(json.loads(raw)['error'], 'provider_error')
+        self.assertIn('deploymentType', json.loads(raw)['detail'])
+
+        # Removal: the custom provider's own credential goes with it, and the integration disappears.
+        status, _, raw = server.request('DELETE', '/api/v1/providers/local-fixture', body={}, headers=write)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(json.loads(raw)['credentials_removed'], 1)
+        status, _, raw = server.request('GET', '/api/v1/providers/local-fixture', headers=headers)
+        self.assertEqual(status, 404, raw)
+
+        self.assertTrue({r['path'] for r in self.rt.fixture.requests} <= {'/v1/models'})
+        for path in ('/api/v1/providers/local-fixture', '/api/v1/provider-config', '/api/v1/providers/gitlab'):
+            status, _, raw = server.request('GET', path, headers=headers)
+            self.assertNotIn(key.encode(), raw, f'{path} must not expose the custom key')
+
+    def _admin(self, root, server):
+        import test_web_service as tws
+        import management as mgmt
+        token = (root / 'state' / 'web' / 'setup-token').read_text(encoding='utf-8').strip()
+        status, headers, raw = server.request('POST', '/api/v1/setup', {'token': token, 'password': tws.PASSWORD})
+        self.assertEqual(status, 200, raw)
+        return {'Cookie': f'{mgmt.SESSION_COOKIE}={tws.cookie_of(headers)}'}, json.loads(raw)['csrf_token']
+
 
 if __name__ == '__main__':
     unittest.main()
