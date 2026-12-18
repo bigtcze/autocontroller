@@ -394,10 +394,8 @@ A write never reloads the runtime: it watches the file and reconnects a changed 
 providers digest, so they never mark providers as pending. Remote servers register integrations `mcp_<16 hex>`; they are
 excluded from `GET providers`. Display masks every header and environment value, and the userinfo, query and fragment of `url` and
 `oauth.auth_server_metadata_url`. A local server's `command` arguments are shown unmasked, so put secrets in
-`environment`, not argv. MCP tools follow the agents' native permissions (`'*': 'allow'` in `native_agents.py`).
-Read-only roles (oracle, explorer) can already run shell, so MCP servers do not widen them, but an administrator
-should add only servers whose tools are acceptable to every role. A local server runs its command as the
-operator's account, so the MCP API is for the signed-in administrator only (see [SECURITY.md](SECURITY.md)).
+`environment`, not argv. MCP tools follow the agents' native permissions; see [SECURITY.md](SECURITY.md). A local server
+runs its command as the operator's account, so the MCP API is for the signed-in administrator only.
 
 ### Providers
 

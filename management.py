@@ -2705,9 +2705,12 @@ def _mcp_legacy_names(mcp: dict) -> set:
 
 
 def _mcp_entry_of(doc: dict, name: str):
-    """The stored entry for a server name: a native server first, then a legacy flat entry (None when absent)."""
+    """The stored entry for a server name: a native server first, then a legacy flat entry (None when absent).
+    A native entry that is not an object is refused (McpError): it cannot be read, tested or listed as a server."""
     native = _mcp_servers(doc)
     if name in native:
+        if not isinstance(native[name], dict):
+            raise McpError(f'{name} must be an object: fix it in advanced JSON')
         return native[name]
     mcp = doc.get('mcp') if isinstance(doc.get('mcp'), dict) else {}
     return mcp.get(name) if name in _mcp_legacy_names(mcp) else None
@@ -2772,16 +2775,17 @@ def mcp_test(install_root: Path, name: str) -> dict:
     servers = _mcp_servers(doc)
     if name not in servers or name == MCP_RESERVED:
         raise NotFound(f'no MCP server named {name}')
-    if servers[name].get('disabled') is True:
+    entry = _mcp_entry_of(doc, name)
+    if entry.get('disabled') is True:
         raise McpError(f'{name} is disabled: enable it before testing')
     deadline = time.monotonic() + MCP_TEST_DEADLINE_SECONDS
     try:
         runtime_call(install_root, 'POST', f'/api/experimental/mcp/{name}/connect', {}, timeout=RUNTIME_TIMEOUT,
                      query=_mcp_query(install_root))
     except ProviderError as exc:
-        raise _scrubbed_runtime_error(exc, servers[name]) from None
+        raise _scrubbed_runtime_error(exc, entry) from None
     while True:
-        status = _mcp_status_of(_mcp_runtime_rows(install_root, deadline).get(name), servers[name])
+        status = _mcp_status_of(_mcp_runtime_rows(install_root, deadline).get(name), entry)
         settled = status is not None and status.get('status') not in (None, 'pending')
         if settled or time.monotonic() >= deadline:
             return {'name': name, 'status': status or {'status': 'pending'}}

@@ -2447,6 +2447,10 @@ class McpServerTests(unittest.TestCase):
             self.assertIsNone(by_name['odd']['entry'])
             with self.assertRaises(mgmt.SettingsError):
                 mgmt.mcp_config_write(self.root, read['revision'], read['mcp'])
+            # The per-server routes refuse the non-object entry with a clear McpError (422), never a 500.
+            for call in (lambda: mgmt.mcp_test(self.root, 'odd'), lambda: mgmt.mcp_tools(self.root, 'odd')):
+                with self.assertRaisesRegex(mgmt.McpError, 'must be an object'):
+                    call()
         self.assertEqual(path.read_bytes(), before)
 
     def test_oauth_metadata_url_query_is_masked_and_restores_like_a_url(self):
