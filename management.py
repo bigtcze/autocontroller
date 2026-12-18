@@ -2273,19 +2273,35 @@ def _number_or_none(value):
     return value
 
 
+def _dict_or_empty(value) -> dict:
+    """A JSON object, or {} for any other type (a wrong-typed value is unknown, not an error)."""
+    return value if isinstance(value, dict) else {}
+
+
+def _list_or_empty(value) -> list:
+    """A JSON array, or [] for any other type (a wrong-typed value is unknown, not an error)."""
+    return value if isinstance(value, list) else []
+
+
 def _normalize_model(row: dict) -> dict | None:
     """One runtime /api/model row as the non-secret metadata the catalog keeps. Settings, headers and request bodies
     are never copied. Unknown fields stay null rather than guessed. None for a row without a provider and model id."""
     provider, model_id = row.get('providerID'), row.get('id')
     if not isinstance(provider, str) or not isinstance(model_id, str):
         return None
-    caps = row.get('capabilities') if isinstance(row.get('capabilities'), dict) else {}
-    limit = row.get('limit') if isinstance(row.get('limit'), dict) else {}
-    variants = [v['id'] for v in row.get('variants') or [] if isinstance(v, dict) and isinstance(v.get('id'), str)]
-    costs = row.get('cost') if isinstance(row.get('cost'), list) else []
+    # Every field is read with its type checked: a wrong-typed value (from the runtime, or a hand-written advanced-JSON
+    # model) is unknown, never an error, so one odd entry cannot fail a whole refresh.
+    caps = _dict_or_empty(row.get('capabilities'))
+    limit = _dict_or_empty(row.get('limit'))
+    variants = [v['id'] for v in _list_or_empty(row.get('variants'))
+                if isinstance(v, dict) and isinstance(v.get('id'), str)]
+    costs = _list_or_empty(row.get('cost'))
     base_cost = next((c for c in costs if isinstance(c, dict) and 'tier' not in c), None)
+    cache = _dict_or_empty((base_cost or {}).get('cache'))
+    model_name = row.get('modelID')
     return {
-        'provider': provider, 'id': model_id, 'model_id': row.get('modelID') or model_id,
+        'provider': provider, 'id': model_id,
+        'model_id': model_name if isinstance(model_name, str) and model_name else model_id,
         'name': row.get('name') if isinstance(row.get('name'), str) else model_id,
         'family': row.get('family') if isinstance(row.get('family'), str) else None,
         'limit': {'context': _number_or_none(limit.get('context')), 'input': _number_or_none(limit.get('input')),
@@ -2293,8 +2309,8 @@ def _normalize_model(row: dict) -> dict | None:
         'capabilities': {
             'tools': caps['tools'] if isinstance(caps.get('tools'), bool) else None,
             'temperature': caps['temperature'] if isinstance(caps.get('temperature'), bool) else None,
-            'input': [m for m in caps.get('input') or [] if m in _CAPABILITY_MODALITIES],
-            'output': [m for m in caps.get('output') or [] if m in _CAPABILITY_MODALITIES],
+            'input': [m for m in _list_or_empty(caps.get('input')) if m in _CAPABILITY_MODALITIES],
+            'output': [m for m in _list_or_empty(caps.get('output')) if m in _CAPABILITY_MODALITIES],
             # The runtime does not report structured output; null is "unknown", never a guessed false.
             'structured_output': None,
             'reasoning': bool(variants),
@@ -2302,8 +2318,8 @@ def _normalize_model(row: dict) -> dict | None:
         'variants': variants,
         'cost': {'input': _number_or_none((base_cost or {}).get('input')),
                  'output': _number_or_none((base_cost or {}).get('output')),
-                 'cache_read': _number_or_none(((base_cost or {}).get('cache') or {}).get('read')),
-                 'cache_write': _number_or_none(((base_cost or {}).get('cache') or {}).get('write'))}
+                 'cache_read': _number_or_none(cache.get('read')),
+                 'cache_write': _number_or_none(cache.get('write'))}
         if base_cost else None,
         'status': row.get('status') if isinstance(row.get('status'), str) else None,
     }
@@ -2335,26 +2351,25 @@ def models_refresh(install_root: Path) -> dict:
     rows = {}
     for item in items:
         normalized = _normalize_model(item) if isinstance(item, dict) else None
-        if normalized is None:
+        if normalized is not None:
+            rows[(normalized['provider'], normalized['id'])] = normalized
+    # The managed config is authoritative for the declared models of a custom provider: each gets its row from its
+    # managed entry (status 'custom', declared metadata), whether or not the runtime lists it. Only the variants come
+    # from the runtime, when it lists the model; otherwise the declared variants stand.
+    for pid, entry in managed.items():
+        if not _is_custom(entry):
             continue
-        key = (normalized['provider'], normalized['id'])
-        entry = managed.get(normalized['provider'])
-        if _is_custom(entry) and normalized['id'] in (entry.get('models') or {}):
-            # A declared custom model keeps its managed metadata (status 'custom', its limits, prices and capabilities);
-            # only the variants the runtime lists are taken from the runtime, since they are what it actually accepts.
-            declared = _catalog_row(key[0], key[1], entry['models'][key[1]])
-            declared['variants'] = normalized['variants']
-            declared['capabilities']['reasoning'] = bool(normalized['variants'])
-            normalized = declared
-        rows[key] = normalized
-    # Custom providers the runtime did not list keep their rows (a cold or partial answer must not purge a configured
-    # custom provider). Known providers keep nothing here: a known provider the runtime no longer lists is purged.
-    listed = {provider for provider, _ in rows}
-    custom = {pid for pid, entry in managed.items() if _is_custom(entry)}
+        for model_id, declared in (entry.get('models') or {}).items():
+            row = _catalog_row(pid, model_id, declared)
+            listed = rows.get((pid, model_id))
+            if listed is not None:
+                row['variants'] = listed['variants']
+                row['capabilities']['reasoning'] = bool(listed['variants'])
+            rows[(pid, model_id)] = row
     store = _catalog_store(install_root)
     try:
         with store.write() as tx:
-            tx.replace_model_catalog(rows, custom - listed)
+            tx.replace_model_catalog(rows)
     finally:
         store.close()
     return {'refreshed': len(rows), 'source': 'runtime'}

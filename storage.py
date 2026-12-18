@@ -1428,20 +1428,13 @@ class Tx:
                                 (provider, model)).fetchone()
         return None if row is None else json.loads(row[0])
 
-    def replace_model_catalog(self, rows: dict, keep_providers) -> None:
-        """Replace the whole catalog with one runtime listing. Rows of keep_providers survive untouched: the providers
-        that have a managed-config entry but that the runtime did not list (a cold or partial answer must not purge a
-        configured provider). Every other row goes, so a disconnected or removed provider is purged. model_aliases is
-        never touched here: an alias record is dropped only by its own model's delete or replacement, or its provider's
-        removal.
+    def replace_model_catalog(self, rows: dict) -> None:
+        """Replace the whole catalog with the rows of one refresh (the managed custom models and the runtime listing,
+        built by the caller). model_aliases is never touched here: an alias record is dropped only by its own model's
+        delete or replacement, or its provider's removal.
 
-        rows: {(provider, model): normalized metadata} from the runtime listing."""
-        keep = set(keep_providers)
-        if any(provider in keep for provider, _ in rows):
-            raise ValueError("a provider kept as it is cannot also be listed in the new rows")
-        for provider, model in self.conn.execute("SELECT provider, model FROM model_catalog").fetchall():
-            if provider not in keep:
-                self.conn.execute("DELETE FROM model_catalog WHERE provider = ? AND model = ?", (provider, model))
+        rows: {(provider, model): normalized metadata}."""
+        self.conn.execute("DELETE FROM model_catalog")
         now = time.time()
         for (provider, model), data in rows.items():
             self.conn.execute("INSERT INTO model_catalog(provider, model, data, refreshed_at) VALUES (?, ?, ?, ?)",

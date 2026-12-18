@@ -610,7 +610,7 @@ class SlicePlusWebTests(WebTestBase):
                 tx.replace_model_catalog({(provider, model): {
                     'provider': provider, 'id': model, 'model_id': model, 'name': model, 'family': None,
                     'limit': {'context': 1000, 'input': None, 'output': 100}, 'capabilities': {},
-                    'variants': list(variants), 'cost': None, 'status': 'active'}}, set())
+                    'variants': list(variants), 'cost': None, 'status': 'active'}})
         finally:
             store.close()
 

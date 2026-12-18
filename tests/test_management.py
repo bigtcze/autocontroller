@@ -1691,37 +1691,61 @@ class ModelCatalogTests(ProviderRuntimeFixture):
                 mgmt.models_refresh(self.root)
         self.assertEqual([m['id'] for m in mgmt.models_list(self.root)['models']], ['llama'],
                          'a cold empty answer never clears the cache')
-        # A managed custom provider the runtime does not list keeps its rows; a known provider that is no longer listed
-        # is purged, and so is a runtime row the new listing dropped.
+        # The declared models of a managed custom provider are kept even when the runtime does not list them (the managed
+        # config is authoritative); a known provider that is no longer listed is purged.
         self.write_config({'local': {'name': 'L', 'package': mgmt.COMPAT_PACKAGES['openai'],
                                      'settings': {'baseURL': 'https://a.example/v1'}}})
         with mock.patch.object(mgmt, 'runtime_call', side_effect=self.stub_models):
             mgmt.provider_model_put(self.root, 'local', 'mine', {
                 'name': 'Mine', 'limit': {'context': 1000, 'output': 100}, 'cost': {'input': 1.0, 'output': 2.0},
                 'capabilities': {'tools': True, 'temperature': True, 'input': ['text'], 'output': ['text']}})
+            mgmt.provider_model_put(self.root, 'local', 'mine-alias', {'alias_of': 'groq/llama'})
+        # A hand-written declared model with wrong-typed fields (advanced JSON checks only the top level) must not fail
+        # the refresh: each wrong field comes out as unknown.
+        stored = json.loads((self.config / 'opencode.json').read_text(encoding='utf-8'))
+        stored['providers']['local']['models']['odd'] = {'modelID': 5, 'name': 7, 'variants': 5, 'limit': 'x',
+                                                         'capabilities': {'input': 5, 'output': 'text'}, 'cost': 'free'}
+        (self.config / 'opencode.json').write_text(json.dumps(stored), encoding='utf-8')
         self.catalog_rows = [dict(RUNTIME_MODEL, providerID='other', id='x')]
         self.refresh()
         self.assertEqual(sorted(k for k in storage.read_model_catalog(self.db)),
-                         [('local', 'mine'), ('other', 'x')],
-                         'the managed provider keeps its rows; the unlisted groq rows are purged')
+                         [('local', 'mine'), ('local', 'mine-alias'), ('local', 'odd'), ('other', 'x')],
+                         'declared custom models stay even when unlisted; the unlisted groq rows are purged')
+        odd = storage.read_model_catalog(self.db)[('local', 'odd')]
+        self.assertEqual((odd['status'], odd['name'], odd['variants'], odd['capabilities']['input'], odd['cost']),
+                         ('custom', 'odd', [], [], None), 'a wrong-typed declared field is unknown, not an error')
         # The runtime now lists the managed custom model with its own cache 0; its managed cost declares no cache, so the
-        # catalog keeps the cache prices unknown (null) rather than the runtime's invented zero.
-        self.catalog_rows = [dict(RUNTIME_MODEL, providerID='local', id='mine')]
+        # catalog keeps the cache prices unknown (null) rather than the runtime's invented zero. The alias is listed too.
+        self.catalog_rows = [dict(RUNTIME_MODEL, providerID='local', id='mine'),
+                             dict(RUNTIME_MODEL, providerID='local', id='mine-alias')]
         self.refresh()
         mine = storage.read_model_catalog(self.db)[('local', 'mine')]
         self.assertIsNone(mine['cost']['cache_read'])
         self.assertEqual(mine['cost']['input'], 1.0, 'the declared price is authoritative, not the runtime\'s 0.5')
         # B4: a listed custom model keeps its managed identity after a refresh: status 'custom' (the UI's Edit and Custom
-        # badge), its declared name and limits, and its alias record. Only its variants come from the runtime row.
+        # badge), its declared name and limits. Only its variants come from the runtime row.
         self.assertEqual(mine['status'], 'custom', 'a refresh must not turn a declared model into a runtime model')
         self.assertEqual(mine['name'], 'Mine')
         self.assertEqual(mine['limit']['context'], 1000)
         self.assertEqual(mine['variants'], ['high'], 'the variants are the runtime\'s (the managed entry wrote none)')
         self.assertTrue(mine['capabilities']['reasoning'])
-        # N1: a known provider with only an endpoint override, which the runtime no longer lists, is purged.
-        self.write_config({'local': {'name': 'L', 'package': mgmt.COMPAT_PACKAGES['openai'],
-                                     'settings': {'baseURL': 'https://a.example/v1'}},
-                           'groq': {'settings': {'baseURL': 'https://override.example/v1'}}})
+        # N-new-4: the alias record survives the refresh, and the listing still says what it copies.
+        listed = {(m['provider'], m['id']): m for m in mgmt.models_list(self.root)['models']}
+        self.assertEqual(listed[('local', 'mine-alias')]['alias_of'], 'groq/llama')
+        # N-new-1: the runtime lists the provider but not the declared model 'mine': the row is still kept as declared
+        # (status 'custom'), and with no runtime variants its variants are the declared ones (none), never invented.
+        self.catalog_rows = [dict(RUNTIME_MODEL, providerID='local', id='mine-alias')]
+        self.refresh()
+        kept = storage.read_model_catalog(self.db)[('local', 'mine')]
+        self.assertEqual((kept['status'], kept['variants'], kept['capabilities']['reasoning']),
+                         ('custom', [], False), 'a declared model the runtime does not list keeps its declared row')
+        self.assertEqual({m['id']: m['alias_of'] for m in mgmt.models_list(self.root)['models']
+                          if m['provider'] == 'local'}['mine-alias'], 'groq/llama')
+        # N1: a known provider with only an endpoint override, which the runtime no longer lists, is purged. The managed
+        # custom provider and its declared models are kept (the edit adds only the override).
+        stored = json.loads((self.config / 'opencode.json').read_text(encoding='utf-8'))
+        stored['providers']['groq'] = {'settings': {'baseURL': 'https://override.example/v1'}}
+        (self.config / 'opencode.json').write_text(json.dumps(stored), encoding='utf-8')
         self.catalog_rows = [dict(RUNTIME_MODEL, providerID='local', id='mine')]
         self.refresh()
         self.assertIn(('local', 'mine'), storage.read_model_catalog(self.db))

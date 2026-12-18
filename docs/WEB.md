@@ -324,13 +324,12 @@ Environment connections are read-only here.
   it holds one, is refused with 409 `credentials_would_move`: the only refusal the page can confirm with
   `keep_credentials`.
 - **Model catalog (issue #122, backend).** `POST models/refresh` reads the live runtime's `GET /api/model` and replaces
-  the whole persisted catalog with that listing. The one exception is a custom provider the runtime does not list (for
-  example while the runtime is partly up): its rows are kept, so a cold or partial answer cannot purge a configured
-  custom provider. A known provider that the runtime no longer lists is purged, even if it has an endpoint override.
-  A listed model of a custom provider keeps its managed metadata (`status: custom`, its limits, prices and
-  capabilities, and the undeclared-cache rule below); only its `variants`, and the `reasoning` flag derived from them,
-  come from the runtime. Alias records are independent of refresh: a refresh never removes them. Each `GET models` row
-  carries `alias_of` (`'provider/model'` or null). The catalog stores only
+  the whole persisted catalog with that listing. The managed config is authoritative for a custom provider's declared
+  models: each one gets its row from its managed entry (`status: custom`, its metadata and the undeclared-cache rule
+  below) whether or not the runtime lists it, and only its `variants` (and the `reasoning` flag derived from them) come
+  from the runtime when it lists the model, otherwise from the declared variants. A known provider that the runtime no
+  longer lists is purged, even if it has an endpoint override. Alias records are independent of refresh: a refresh
+  never removes them. Each `GET models` row carries `alias_of` (`'provider/model'` or null). The catalog stores only
   metadata: name, family, limits, capability flags, reasoning variant ids and input/output prices, with unknown values
   `null`. It never stores settings, headers or secrets. A cold runtime (empty or 404 answer) is `503 runtime_unavailable`
   and leaves the catalog untouched. `GET models` reads the cache. `PUT roles/{role}` accepts only a model in the catalog

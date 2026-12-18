@@ -846,7 +846,7 @@ class RoleModelTests(unittest.TestCase):
         runtime = {("openai", "gpt-5"): {"name": "GPT-5", "variants": ["high"]}}
         custom = {"name": "Local", "variants": []}
         with store.write() as tx:
-            tx.replace_model_catalog(runtime, set())
+            tx.replace_model_catalog(runtime)
             tx.put_model("local", "fast", custom)
             tx.put_model("local", "fast-alias", {"name": "Alias"}, alias_of=("openai", "gpt-5"))
         rows = storage.read_model_catalog(path)
@@ -854,17 +854,14 @@ class RoleModelTests(unittest.TestCase):
         self.assertIsNotNone(rows[("openai", "gpt-5")]["refreshed_at"])
         self.assertEqual(rows[("local", "fast-alias")]["alias_of"], "openai/gpt-5")
         self.assertIsNone(rows[("local", "fast")]["alias_of"])
-        # A refresh that lists only openai/gpt-4 drops the unlisted openai/gpt-5 and keeps the kept provider's rows.
-        # The alias record survives the refresh: only its own model's delete or replacement removes it.
+        # A refresh replaces every catalog row with its listing and never touches model_aliases: the alias record
+        # survives, so the alias still shows its source once its own row is in the listing.
         with store.write() as tx:
-            tx.replace_model_catalog({("openai", "gpt-4"): {"name": "GPT-4", "variants": []}}, {"local"})
+            tx.replace_model_catalog({("openai", "gpt-4"): {"name": "GPT-4", "variants": []},
+                                      ("local", "fast-alias"): {"name": "Alias"}})
         rows = storage.read_model_catalog(path)
-        self.assertEqual(set(rows), {("openai", "gpt-4"), ("local", "fast"), ("local", "fast-alias")})
+        self.assertEqual(set(rows), {("openai", "gpt-4"), ("local", "fast-alias")})
         self.assertEqual(rows[("local", "fast-alias")]["alias_of"], "openai/gpt-5")
-        # A kept provider may not also be listed by the new rows (that would collide on the primary key).
-        with self.assertRaises(ValueError):
-            with store.write() as tx:
-                tx.replace_model_catalog({("local", "x"): {"name": "X"}}, {"local"})
         with store.write() as tx:
             tx.delete_model("local", "fast-alias")
         conn = sqlite3.connect(path)
