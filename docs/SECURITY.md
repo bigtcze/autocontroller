@@ -12,8 +12,16 @@ Therefore:
 - Use **trusted repositories only**.
 - Do not grant unrestricted passwordless sudo to the controller user.
 - The optional web service (see [WEB.md](WEB.md)) is a single-administrator panel with password login, server-side
-  sessions, CSRF and proxy-header trust limited to `web.trusted_proxies`. Its default bind is `0.0.0.0`; bind to
-  loopback or firewall the port unless you have a reverse proxy in front.
+  sessions, CSRF and proxy-header trust limited to `web.trusted_proxies`. Its default bind is `0.0.0.0` (every
+  interface). Bind it to loopback (`127.0.0.1`) or a private interface behind a firewall that admits only your proxy
+  or your own addresses (see [WEB.md](WEB.md)).
+- **Web admin access equals arbitrary command execution as the controller user.** A local MCP server (`mcp.servers`
+  with `type` local) saves a `command` that runs as that user, in every live runtime location (the management location
+  and each project's runtime). Anyone who can sign in to the web service can therefore run any command as the
+  controller's account, and so read its GitHub credentials, checkouts and secrets. Treat the admin password and
+  the network reach of the service as shell access to the controller account. The MCP pages are for the signed-in
+  administrator only, as an owner-authorized scope of Issue #123. MCP tools follow the agents' native permissions
+  (`'*': 'allow'`), so an administrator should add only servers whose tools are acceptable to every role.
 - Do not expose production credentials, cloud keys or deployment secrets to agents or the controller user.
 - Review the GitHub CLI account's organization policies. GitHub CLI's OAuth credentials are persistent, so use an appropriately restricted account.
 

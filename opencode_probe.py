@@ -455,10 +455,12 @@ class ProbeAdapter:
         ids = {plugin["id"] for plugin in plugins}
         if not required <= ids or any(not name.startswith("opencode.") for name in ids):
             raise RuntimeError("Probe plugin inventory does not match the allowlist")
-        # The managed task server is the only MCP server allowed; anything else (or a missing task server) refuses.
+        # The managed task server must be present. Other MCP servers are operator choices (issue #123: Exa and Context7
+        # by default, custom servers from the management API) and cannot reach the probe agent, whose permissions deny
+        # every tool; a missing task server still refuses.
         mcp = self._rows(self._ready(lambda: self._location_data("/api/mcp"), cold=lambda v: not v))
-        if [row.get("name") for row in mcp] != ["task"]:
-            raise RuntimeError("Probe MCP inventory is not exactly the managed task server")
+        if "task" not in {row.get("name") for row in mcp}:
+            raise RuntimeError("Probe MCP inventory lacks the managed task server")
         agents = self._rows(self._ready(
             lambda: self._location_data("/api/agent"),
             cold=lambda v: not isinstance(v, list) or not any(

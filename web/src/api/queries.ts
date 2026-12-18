@@ -1,7 +1,8 @@
 import { useMutation, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { ApiError, api, csrfHeaders, unwrap, type CsrfResponse, type EngramResponse, type ProjectsResponse,
   type ProviderConfigResponse, type ProviderOauthStart, type ProviderOauthState, type ProviderWrite,
-  type ModelsResponse, type ProvidersResponse, type RolesResponse, type RuntimeResponse, type Schemas,
+  type ModelsResponse, type McpConfigResponse, type McpListResponse, type McpTestResponse, type McpToolsResponse,
+  type McpWriteResponse, type Provider, type ProvidersResponse, type RolesResponse, type RuntimeResponse, type Schemas,
   type SessionState, type SetupState, type StatusResponse } from './client';
 
 export const queryKeys = {
@@ -15,6 +16,8 @@ export const queryKeys = {
   providerConfig: ['provider-config'] as const,
   models: ['models'] as const,
   roles: ['roles'] as const,
+  mcp: ['mcp'] as const,
+  mcpConfig: ['mcp-config'] as const,
 };
 
 /** The first-run state. Setup is needed before login; it never requires a session. */
@@ -157,6 +160,22 @@ export function useProviders() {
   return useQuery({
     queryKey: queryKeys.providers,
     queryFn: ({ signal }) => unwrap<ProvidersResponse>(api.GET('/api/v1/providers', { signal })),
+    retry: false,
+  });
+}
+
+/**
+ * One integration by id (GET providers/{id}). The provider list hides MCP integrations, but this route does not, so an
+ * MCP server's `integration_id` can reuse the provider OAuth flow. Loaded only when the caller asks (enabled).
+ */
+export function useProviderDetail(providerId: string, enabled: boolean) {
+  return useQuery({
+    queryKey: ['provider-detail', providerId],
+    queryFn: ({ signal }) => unwrap<Provider>(api.GET('/api/v1/providers/{provider_id}', {
+      params: { path: { provider_id: providerId } },
+      signal,
+    })),
+    enabled,
     retry: false,
   });
 }
@@ -436,5 +455,93 @@ export function useSaveProviderConfig(csrfToken: string | null) {
     mutationFn: (body: Schemas['ProviderConfigIn']) =>
       unwrap<ProviderConfigResponse>(api.PUT('/api/v1/provider-config', { body, headers: csrfHeaders('PUT', csrfToken) })),
     onSuccess: () => invalidateProviders(queryClient),
+  });
+}
+
+// ---- MCP servers (issue #123). Every write refetches the list: the runtime picks a changed server up within a few
+// seconds, so the first refetch may still show the old status. Writes never change the provider list.
+
+/** MCP list: the managed servers with runtime status. A runtime that is down still lists the config (runtime_error). */
+export function useMcp() {
+  return useQuery({
+    queryKey: queryKeys.mcp,
+    queryFn: ({ signal }) => unwrap<McpListResponse>(api.GET('/api/v1/mcp', { signal })),
+    retry: false,
+  });
+}
+
+function invalidateMcp(queryClient: QueryClient) {
+  void queryClient.invalidateQueries({ queryKey: queryKeys.mcp });
+  void queryClient.invalidateQueries({ queryKey: queryKeys.mcpConfig });
+}
+
+/**
+ * Creates or replaces one native server (PUT). The body is the whole entry; placeholders restore stored values. An
+ * Exa / Context7 key travels in the body, so the settled mutation is dropped from the cache at once (as for keys).
+ */
+export function useSaveMcp(csrfToken: string | null) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    ...SECRET_MUTATION,
+    mutationFn: ({ name, entry }: { name: string; entry: Schemas['McpIn'] }) =>
+      unwrap<McpWriteResponse>(api.PUT('/api/v1/mcp/{name}', {
+        params: { path: { name } },
+        body: entry,
+        headers: csrfHeaders('PUT', csrfToken),
+      })),
+    onSuccess: () => invalidateMcp(queryClient),
+  });
+}
+
+/** Deletes one native server (DELETE). */
+export function useDeleteMcp(csrfToken: string | null) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (name: string) => unwrap<Schemas['McpDeletedOut']>(api.DELETE('/api/v1/mcp/{name}', {
+      params: { path: { name } },
+      headers: csrfHeaders('DELETE', csrfToken),
+    })),
+    onSuccess: () => invalidateMcp(queryClient),
+  });
+}
+
+/** Tools one server exposes (GET). Loaded on demand only, never on the list. */
+export function useMcpTools(name: string) {
+  return useMutation({
+    mutationFn: () => unwrap<McpToolsResponse>(api.GET('/api/v1/mcp/{name}/tools', {
+      params: { path: { name } },
+    })),
+  });
+}
+
+/** Connects one enabled server now and reports its status (POST). */
+export function useTestMcp(name: string, csrfToken: string | null) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: () => unwrap<McpTestResponse>(api.POST('/api/v1/mcp/{name}/test', {
+      params: { path: { name } },
+      headers: csrfHeaders('POST', csrfToken),
+    })),
+    onSuccess: () => void queryClient.invalidateQueries({ queryKey: queryKeys.mcp }),
+  });
+}
+
+/** The advanced JSON document (mcp object) with its revision. Loaded only when the disclosure opens. */
+export function useMcpConfig(enabled: boolean) {
+  return useQuery({
+    queryKey: queryKeys.mcpConfig,
+    queryFn: ({ signal }) => unwrap<McpConfigResponse>(api.GET('/api/v1/mcp-config', { signal })),
+    enabled,
+    retry: false,
+  });
+}
+
+/** Replaces the whole mcp object with revision CAS (PUT). A stale revision is 409 conflict. */
+export function useSaveMcpConfig(csrfToken: string | null) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (body: Schemas['McpConfigIn']) =>
+      unwrap<McpConfigResponse>(api.PUT('/api/v1/mcp-config', { body, headers: csrfHeaders('PUT', csrfToken) })),
+    onSuccess: () => invalidateMcp(queryClient),
   });
 }

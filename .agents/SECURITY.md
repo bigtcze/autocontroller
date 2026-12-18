@@ -52,7 +52,9 @@ repositories. Relevant threats:
 - Web service (#119, [docs/WEB.md](../docs/WEB.md)): sessions are server-side and in memory; login is throttled
   per client and globally; mutations require JSON, a matching Origin and CSRF; forwarded headers are trusted only
   from `web.trusted_proxies`; settings never return secrets and refuse identity changes. The default bind is
-  `0.0.0.0`. The web service's venv is hash-pinned and private to `runtime/web-<sha12>/`.
+  `0.0.0.0`. The web service's venv is hash-pinned and private to `runtime/web-<sha12>/`. Web admin access equals
+  arbitrary command execution as the controller user (the full statement is in `docs/SECURITY.md`); the admin password
+  and the bind address are the controls (loopback or a firewall, see `docs/WEB.md`).
 
 ## Known limitations
 

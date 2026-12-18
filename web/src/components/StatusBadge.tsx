@@ -40,7 +40,16 @@ const ENGRAM: Record<string, StatusEntry> = {
   unknown: { tone: 'gray', key: 'status.unknown' },
 };
 
-const TABLES = { unit: UNIT, project: PROJECT, engram: ENGRAM } as const;
+// The runtime's MCP server statuses (`GET mcp` status.status). `pending` and `needs_auth` are not failures.
+const MCP: Record<string, StatusEntry> = {
+  connected: { tone: 'green', key: 'status.mcpConnected' },
+  pending: { tone: 'yellow', key: 'status.mcpPending' },
+  disabled: { tone: 'gray', key: 'status.mcpDisabled' },
+  failed: { tone: 'red', key: 'status.mcpFailed' },
+  needs_auth: { tone: 'yellow', key: 'status.mcpNeedsAuth' },
+};
+
+const TABLES = { unit: UNIT, project: PROJECT, engram: ENGRAM, mcp: MCP } as const;
 
 export type StatusKind = keyof typeof TABLES;
 

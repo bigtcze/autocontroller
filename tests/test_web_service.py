@@ -628,6 +628,24 @@ class SlicePlusWebTests(WebTestBase):
         self.assertIn('supported: high', json.loads(raw)['detail'])
         self.assertEqual(db.read_bytes(), before, 'a refused variant writes nothing')
 
+    def test_mcp_routes_need_a_session_and_csrf_for_mutations_and_refuse_a_reserved_name(self):
+        root, server = self.fixture_install()
+        headers, csrf = self.admin(root, server)
+        status, _, raw = server.request('GET', '/api/v1/mcp')
+        self.assertEqual(status, 401, raw)
+        status, _, raw = server.request('PUT', '/api/v1/mcp/exa', {'type': 'local', 'command': ['x']}, headers=headers)
+        self.assertEqual(status, 403, 'an MCP write is a mutation: the session alone is not enough')
+        status, _, raw = server.request('DELETE', '/api/v1/mcp/exa',
+                                        headers={**headers, 'Content-Type': 'application/json'})
+        self.assertEqual(status, 403, raw)
+        status, _, raw = server.request('PUT', '/api/v1/mcp-config', {'revision': 'x', 'mcp': {}}, headers=headers)
+        self.assertEqual(status, 403, raw)
+        # With CSRF the reserved name is refused as invalid settings (422), before anything is written.
+        status, _, raw = server.request('PUT', '/api/v1/mcp/task', {'type': 'local', 'command': ['x']},
+                                        headers={**headers, 'X-CSRF-Token': csrf})
+        self.assertEqual(status, 422, raw)
+        self.assertEqual(json.loads(raw)['error'], 'invalid_settings')
+
     def test_model_catalog_routes_require_a_session_and_csrf_and_refresh_needs_a_runtime(self):
         root, server = self.fixture_install()
         headers, csrf = self.admin(root, server)
