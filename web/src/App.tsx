@@ -10,9 +10,10 @@ import { PasswordPage } from './pages/PasswordPage';
 import { ProvidersPage } from './pages/ProvidersPage';
 import { ModelsPage } from './pages/ModelsPage';
 import { AgentsPage } from './pages/AgentsPage';
+import { McpServersPage } from './pages/McpServersPage';
 
 /** Nav paths that have their own route above; every other nav path is a placeholder. */
-const IMPLEMENTED = new Set(['/', '/ai-providers', '/ai-agents', '/models']);
+const IMPLEMENTED = new Set(['/', '/ai-providers', '/ai-agents', '/models', '/mcp-servers']);
 
 /**
  * Gate: first run shows setup, a signed-out user sees login, and only a live session reaches the console.
@@ -51,6 +52,7 @@ export function App() {
         <Route path="ai-providers" element={<ProvidersPage />} />
         <Route path="ai-agents" element={<AgentsPage />} />
         <Route path="models" element={<ModelsPage />} />
+        <Route path="mcp-servers" element={<McpServersPage />} />
         {NAV_ITEMS.filter((item) => !IMPLEMENTED.has(item.path)).map((item) => (
           <Route key={item.path} path={item.path.slice(1)} element={<PlaceholderPage labelKey={item.labelKey} />} />
         ))}

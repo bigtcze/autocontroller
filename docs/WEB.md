@@ -17,7 +17,7 @@ first, searchable, with a connected-only filter) and connects them with an API k
 and offers advanced JSON; see "AI Providers" below. Controller, runtime, web and project
 states come from the status snapshot: they update from the live event stream when it is delivering, and every 15 seconds
 otherwise. Engram state polls every 15 seconds. The project list (names and repositories) and the runtime version load
-once per page view; use Refresh to reload them. **Models** and **AI Agents** are described below. The other six sections
+once per page view; use Refresh to reload them. **Models**, **AI Agents** and **MCP Servers** are described below. The other five sections
 are honest "not available yet" placeholders; no data is invented. Ordinary users never see raw JSON, package names or CLI syntax. The reusable schema-validated
 JSON editor is a component for later settings screens.
 
@@ -114,6 +114,44 @@ error, not an empty list.
   Secrets in a URL path or `;params`, and header values under a name that is not credential-like, cannot be detected:
   put a key in the key field or under a credential-named header instead. To change such an entry, re-point it with a new
   endpoint in the provider form and confirm `keep_credentials`, or edit the file directly.
+
+### MCP Servers page
+
+The page lists the MCP servers in the managed config (`GET /api/v1/mcp`) with the runtime's own status, and edits them.
+A fresh install has two remote defaults, **Exa** (`exa`) and **Context7** (`context7`), marked **Default**.
+
+- **List.** Each server shows its type (local or remote), its status (Connected, Pending, Disabled, Failed, Needs sign-in,
+  or Unknown when the runtime reports none) and the runtime's error text for a failed server. A runtime that is down
+  shows a warning and still lists the configuration. Legacy flat `mcp.<name>` entries are marked **Legacy**, are read
+  only, and are edited in advanced JSON. Refresh reloads the list.
+- **Enable switch.** Each native server has a switch. It writes the server's displayed entry with `disabled` flipped, so
+  masked values come back as placeholders and the server restores the stored values.
+- **Add and edit.** A new name is 1 to 63 characters of a-z, 0-9 and hyphens; `task` is reserved. A local server takes
+  its command one argument per line (no shell: a line is never split on spaces or quotes) and environment variables as
+  key/value rows. A remote server takes its URL and header rows, a "use OAuth sign-in" switch (off writes `oauth: false`),
+  and a timeout in milliseconds (optional). Code mode is on by default. Keys the form does not show (for example
+  `protocol`, `pool`, or an OAuth object set in advanced JSON) are kept on save. Stored header and environment values
+  show only as the placeholder, never as the real value.
+- **Exa and Context7 key (optional).** Both servers work without a key, with rate limits. For `exa` the key is sent in
+  the `x-api-key` header; for `context7` it is sent as `Authorization: Bearer <key>`. The key is stored in the private
+  managed config. The page never shows it again: it says a key is stored and leaves the field empty. Typing a new key
+  replaces it; **Remove key** deletes the header when you save.
+- **Delete** removes a native server after confirmation. Legacy entries cannot be deleted here.
+- **Tools and test.** **Show tools** lists the tools one connected server exposes, with the `<server>_` prefix removed
+  from each name (the full name is the tooltip). A server that is not connected lists none. **Test** connects an enabled
+  server now and shows the resulting status and error; it is disabled for a disabled server.
+- **Sign-in (remote servers that need one).** A server whose status is "Needs sign-in" and that has an integration
+  opens the same sign-in panel as AI Providers. The provider detail route accepts the MCP integration id, which the
+  provider list hides. Whether the runtime offers an OAuth method for each MCP integration is not verified offline; if it
+  does not, the page says sign-in is not available here and points to the advanced JSON.
+- **Advanced JSON** edits the whole `mcp` object, including legacy entries, through `GET`/`PUT mcp-config`. It uses the
+  same revision check as AI Providers: a save from an outdated view (409) reloads the document and asks you to review it.
+- **Changes take effect on their own.** The runtime watches the managed config and reconnects a changed server within a
+  few seconds, so no Apply is needed and the status may show Pending first. The list refetches after every write.
+- A local server runs its command as the account that runs the controller. The MCP pages are for the signed-in
+  administrator only.
+
+Not in this page: the setup wizard (Issue #126).
 
 ### Models page
 
@@ -305,7 +343,7 @@ Base path `/api/v1`. Responses are JSON; the event stream is `text/event-stream`
 | MCP servers | `GET mcp`, `PUT`/`DELETE mcp/{name}`, `GET mcp/{name}/tools`, `POST mcp/{name}/test`, `GET`/`PUT mcp-config` |
 | Apply | `POST apply` |
 
-### MCP servers (API only; the GUI follows)
+### MCP servers (API and the MCP Servers page)
 
 `mcp.servers` in the managed `opencode.json` holds the MCP servers the runtime connects. A fresh install has two remote
 defaults, Exa (`exa`) and Context7 (`context7`); an operator can add a local command or a remote URL here, edit or delete
@@ -466,7 +504,7 @@ at once, and a successful reload clears `pending.providers`.
 - The default `bind` is `0.0.0.0` (all interfaces). For a reverse proxy on the same host, bind loopback
   (`127.0.0.1`); for one on another host, bind the private interface and list only that proxy in `trusted_proxies`
   (see Reverse proxy). Otherwise firewall the port.
-- The GUI covers Overview, AI Providers, Models, AI Agents and the account screens in this release; the other six sections are placeholders. `web/dist`
+- The GUI covers Overview, AI Providers, Models, AI Agents, MCP Servers and the account screens in this release; the other five sections are placeholders. `web/dist`
   is served same-origin only when present, and the not-installed page is shown otherwise (packaging is Issue #127).
   No OIDC, multi-user accounts, RBAC or second controller.
 - Not verified against live systemd: the web unit, `systemd-run` launch of the apply unit, the `apply` restart path
