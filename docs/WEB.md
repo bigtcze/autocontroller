@@ -383,7 +383,7 @@ any native server, and see each server's real status from the runtime.
   best-effort after the read (a failed delete is ignored; the session holds no state the operator uses). The session
   denies `execute`, so no tool runs. A server that is not connected returns no tools.
 - `POST mcp/{name}/test` asks the runtime to connect one enabled server now and reports its status after a bounded wait.
-  The wait is about 4 s, and a server still connecting shows Pending.
+  The wait is at most about 10 s; a server still connecting shows Pending.
   A disabled server is refused (`invalid_settings`).
 - `GET`/`PUT mcp-config` edit the whole `mcp` object (advanced JSON). A stale `revision` is a conflict (409), and `task`
   is refused. Legacy flat entries are validated only as objects; a masked URL or placeholder in them restores the

@@ -2286,8 +2286,8 @@ MCP_VALUE_SECTIONS = ('headers', 'environment')
 MCP_STATUS_POLL_SECONDS = 0.5
 MCP_STATUS_DEADLINE_SECONDS = 10.0
 # The web client aborts a request after 15 s (web/src/api/client.ts). The deadline is counted from the start of a test
-# (connect included), and each runtime call takes at most RUNTIME_TIMEOUT, so a test ends within
-# max(deadline, connect) + RUNTIME_TIMEOUT, about 10 s.
+# (connect included). A blocked connect takes up to RUNTIME_TIMEOUT, and the status GET that follows it up to another
+# RUNTIME_TIMEOUT, so a test ends within about 2 * RUNTIME_TIMEOUT (10 s); the deadline only stops further polls.
 MCP_TEST_DEADLINE_SECONDS = 4.0
 
 
@@ -2772,11 +2772,8 @@ def mcp_test(install_root: Path, name: str) -> dict:
     connected, pending, disabled, failed and needs_auth). A poll that never settles returns the last real status, or
     `{'status': 'pending'}` when the runtime has reported none: a pending answer is never success.
 
-    The runtime's connect call blocks until the server's handshake settles (measured on the pinned runtime, OpenCode
-    2.5.1, with an 8 s stdio handshake: the connect call timed out at RUNTIME_TIMEOUT while the handshake completed in the
-    background and the status read showed connected). A connect that times out
-    is therefore not a refusal: the status poll below decides. A runtime that is really down still fails that poll
-    (RuntimeUnavailable, a 503)."""
+    Any RuntimeUnavailable from the connect call (a connect that blocks past RUNTIME_TIMEOUT, a 5xx or a refused
+    connection) is left to the status poll below. A runtime that is down still fails the poll with a 503."""
     raw, doc = _read_managed(install_root)
     servers = _mcp_servers(doc)
     if name not in servers or name == MCP_RESERVED:

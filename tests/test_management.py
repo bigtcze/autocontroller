@@ -2260,9 +2260,9 @@ class McpServerTests(unittest.TestCase):
         self.assertEqual(out, {'name': 'exa', 'status': {'status': 'failed', 'error': 'connect refused'}, 'tools': []})
         self.assertEqual([c for c in self.calls if c[1] == '/api/session'], [])
 
-    def test_a_connect_that_outlasts_the_runtime_timeout_is_pending_not_a_refusal(self):
-        # A slow handshake blocks the connect call past RUNTIME_TIMEOUT. The server is still connecting: the answer is
-        # its status when the poll sees one (pending here), never a 503. A runtime that is down fails the poll: still 503.
+    def test_a_connect_that_outlasts_the_runtime_timeout_is_polled_not_a_refusal(self):
+        # A connect that blocks past RUNTIME_TIMEOUT is left to the status poll: the poll sees pending, then connected,
+        # and the answer is that status, never a 503. A runtime that is down fails the poll: still a 503.
         self.write_config({'mcp': {'servers': {'exa': {'type': 'remote', 'url': 'https://mcp.exa.ai/mcp'}}}})
         rows = [[{'name': 'exa', 'status': {'status': 'pending'}}], [{'name': 'exa', 'status': {'status': 'connected'}}]]
 
