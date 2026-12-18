@@ -37,6 +37,27 @@ const GPT = {
   variants: [], cost: null, status: 'active', refreshed_at: 1_800_000_000,
 };
 
+/**
+ * Providers for the offer rule. Anthropic has no managed entry but a usable API-key connection (offered); OpenAI is
+ * configured (offered); Mistral is neither, so its models must not be offered.
+ */
+const PROVIDERS = {
+  providers: [
+    { id: 'anthropic', name: 'Anthropic', custom: false, configured: false, compatibility: 'anthropic', base_url: null,
+      models: [], methods: [], connections: [{ id: 'key-1', method: 'key', status: { status: 'connected' } }] },
+    { id: 'openai', name: 'OpenAI', custom: false, configured: true, compatibility: 'openai', base_url: null,
+      models: [], methods: [], connections: [] },
+    { id: 'mistral', name: 'Mistral', custom: false, configured: false, compatibility: 'openai', base_url: null,
+      models: [], methods: [], connections: [] },
+  ],
+};
+const MISTRAL = {
+  provider: 'mistral', id: 'large', model_id: 'large', name: 'Mistral Large', family: null,
+  limit: { context: 128000, input: null, output: 8192 },
+  capabilities: { tools: true, temperature: true, input: ['text'], output: ['text'], structured_output: null, reasoning: false },
+  variants: [], cost: null, status: 'active', refreshed_at: 1_800_000_000,
+};
+
 /** The stored roles: orchestrator is set to a model that is no longer in the catalog, the rest use the default. */
 const ROLES = {
   roles: {
@@ -59,7 +80,8 @@ describe('AI Agents roles', () => {
   it('shows the five roles, and warns about a stored model that is no longer in the catalog without changing it', async () => {
     renderAgents({
       'GET /api/v1/roles': () => json(ROLES),
-      'GET /api/v1/models': () => json({ models: [GPT, SONNET], source: 'cache' }),
+      'GET /api/v1/models': () => json({ models: [GPT, SONNET, MISTRAL], source: 'cache' }),
+      'GET /api/v1/providers': () => json(PROVIDERS),
     });
     for (const name of ['Orchestrator', 'Oracle', 'Fixer', 'Designer', 'Explorer']) {
       expect(await screen.findByRole('region', { name })).toBeTruthy();
@@ -68,10 +90,25 @@ describe('AI Agents roles', () => {
     expect(screen.getByText('Current: retired/old-model')).toBeTruthy();
   });
 
+  it('offers only models of configured or connected providers', async () => {
+    renderAgents({
+      'GET /api/v1/roles': () => json(ROLES),
+      'GET /api/v1/models': () => json({ models: [GPT, SONNET, MISTRAL], source: 'cache' }),
+      'GET /api/v1/providers': () => json(PROVIDERS),
+    });
+    const oracle = await screen.findByRole('region', { name: 'Oracle' });
+    await openSelect(within(oracle).getByRole('combobox', { name: 'Model' }));
+    // The key-connected Anthropic model and the configured OpenAI model are offered; the unconfigured Mistral one is not.
+    const offered = screen.getAllByRole('option', { hidden: true }).map((o) => o.textContent);
+    expect(offered).toEqual(expect.arrayContaining(['Claude Sonnet', 'GPT-4o']));
+    expect(offered).not.toContain('Mistral Large');
+  });
+
   it('limits the effort options to the selected model variants and sends {model, variant} on save', async () => {
     const { calls } = renderAgents({
       'GET /api/v1/roles': () => json(ROLES),
-      'GET /api/v1/models': () => json({ models: [GPT, SONNET], source: 'cache' }),
+      'GET /api/v1/models': () => json({ models: [GPT, SONNET, MISTRAL], source: 'cache' }),
+      'GET /api/v1/providers': () => json(PROVIDERS),
       'PUT /api/v1/roles/oracle': () => json({
         ...ROLES,
         roles: { ...ROLES.roles, oracle: { model: 'anthropic/claude-sonnet', variant: 'high' } },
@@ -99,7 +136,8 @@ describe('AI Agents roles', () => {
     const detail = 'anthropic/claude-sonnet has no reasoning variant \'max\'; supported: low, high';
     renderAgents({
       'GET /api/v1/roles': () => json(ROLES),
-      'GET /api/v1/models': () => json({ models: [GPT, SONNET], source: 'cache' }),
+      'GET /api/v1/models': () => json({ models: [GPT, SONNET, MISTRAL], source: 'cache' }),
+      'GET /api/v1/providers': () => json(PROVIDERS),
       'PUT /api/v1/roles/fixer': () => json({ error: 'invalid_settings', detail }, 422),
     });
     const fixer = await screen.findByRole('region', { name: 'Fixer' });
@@ -111,7 +149,8 @@ describe('AI Agents roles', () => {
   it('"Use runtime default" sends DELETE for that role only', async () => {
     const { calls } = renderAgents({
       'GET /api/v1/roles': () => json(ROLES),
-      'GET /api/v1/models': () => json({ models: [GPT, SONNET], source: 'cache' }),
+      'GET /api/v1/models': () => json({ models: [GPT, SONNET, MISTRAL], source: 'cache' }),
+      'GET /api/v1/providers': () => json(PROVIDERS),
       'DELETE /api/v1/roles/orchestrator': () => json({
         ...ROLES,
         roles: { ...ROLES.roles, orchestrator: null },

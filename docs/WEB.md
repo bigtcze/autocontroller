@@ -117,7 +117,8 @@ error, not an empty list.
 
 ### Models page
 
-The page lists the persisted model catalog (`GET /api/v1/models`) for the providers that are configured, so it shows
+The page lists the persisted model catalog (`GET /api/v1/models`) for the providers that are offered (configured in the
+managed config, or connected with a usable connection such as an API key), so it shows
 without the runtime. Each row shows the context and input/output limits, tool and temperature support, input and output
 modalities, reasoning variants, prices per 1M tokens and structured output. A value the runtime did not report is shown
 as **Unknown**; no value is guessed or defaulted. A search box (over the model id and name) and a provider filter narrow
@@ -143,8 +144,8 @@ Discovery of the model ids an OpenAI-compatible endpoint offers stays on the AI 
 ### AI Agents page
 
 The page sets the model and reasoning effort for each of the five native roles: orchestrator, oracle, fixer, designer and
-explorer. Each role is chosen and saved on its own (`PUT /api/v1/roles/{role}`). The model list is grouped by provider
-and searchable. Reasoning effort offers only the variants of the chosen model; "Default" stores no effort. A model
+explorer. Each role is chosen and saved on its own (`PUT /api/v1/roles/{role}`). The model list offers only the models
+of offered providers (the same rule as the Models page), grouped by provider and searchable. Reasoning effort offers only the variants of the chosen model; "Default" stores no effort. A model
 without variants offers only Default and says so.
 
 A stored model that is no longer in the catalog is shown with a warning and kept as it is; nothing changes until you

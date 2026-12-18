@@ -1,4 +1,20 @@
-import type { CatalogModel } from '../api/client';
+import type { CatalogModel, Provider } from '../api/client';
+import { isConnected } from './providerUtils';
+
+/**
+ * The providers whose models are offered: configured in the managed config, or connected (a usable connection such as
+ * an API key stored for a known provider, which has no managed entry). The one rule used by the Models page and by the
+ * AI Agents model choice.
+ */
+export function isOfferedProvider(provider: Provider): boolean {
+  return provider.configured || isConnected(provider);
+}
+
+/** The catalog rows of offered providers only. A row of any other provider is never offered for selection. */
+export function scopedModels(models: CatalogModel[], providers: Provider[]): CatalogModel[] {
+  const offered = new Set(providers.filter(isOfferedProvider).map((p) => p.id));
+  return models.filter((model) => offered.has(model.provider));
+}
 
 /** The catalog reference a role stores: 'provider/model'. Both parts come from the catalog row. */
 export function catalogRef(model: CatalogModel): string {

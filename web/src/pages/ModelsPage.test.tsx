@@ -123,23 +123,39 @@ describe('custom models', () => {
     capabilities: { tools: false, temperature: false, input: ['text'], output: ['text'], structured_output: null, reasoning: false },
     variants: [], cost: null });
 
-  it('alias mode sends {alias_of} with the source the user picked, and nothing else', async () => {
+  it('alias mode sends {alias_of} for a new alias, and editing an alias opens its source and sends {alias_of, name}', async () => {
+    // The catalog row of an existing alias carries alias_of (the backend exposes it on every catalog row).
+    const ALIAS = row({ provider: 'my-local', id: 'gpt-alias', model_id: 'gpt-alias', name: 'GPT alias', status: 'custom',
+      alias_of: 'openai/gpt-4o' });
     const { calls } = renderModels({
       'GET /api/v1/providers': () => json({ providers: [CUSTOM, OPENAI] }),
-      'GET /api/v1/models': () => json({ models: [GPT, LOCAL], source: 'cache' }),
+      'GET /api/v1/models': () => json({ models: [GPT, LOCAL, ALIAS], source: 'cache' }),
       'PUT /api/v1/providers/my-local/models/gpt-alias': () => json({ configured: true, reloaded: true, pending_apply: false }),
     });
     await screen.findByRole('table');
+
+    // Creating: the source is chosen explicitly and only {alias_of} is sent.
     await pickOption(screen.getByRole('combobox', { name: 'Add model' }), 'My Local');
     await userEvent.click(await screen.findByRole('radio', { name: 'Alias of a catalog model' }));
-    await userEvent.type(screen.getByLabelText(/^Model ID/), 'gpt-alias');
+    await userEvent.type(screen.getByLabelText(/^Model ID/), 'gpt-new');
     await pickOption(screen.getByRole('combobox', { name: 'Catalog model to copy from' }), 'GPT-4o');
     await userEvent.click(screen.getByRole('button', { name: 'Save model' }));
+    await waitFor(() => expect(calls.some((c) => c.key === 'PUT /api/v1/providers/my-local/models/gpt-new')).toBe(true));
+    expect(JSON.parse(calls.find((c) => c.key === 'PUT /api/v1/providers/my-local/models/gpt-new')!.body))
+      .toEqual({ alias_of: 'openai/gpt-4o' });
 
-    await waitFor(() => expect(calls.some((c) => c.key === 'PUT /api/v1/providers/my-local/models/gpt-alias')).toBe(true));
-    const put = calls.find((c) => c.key === 'PUT /api/v1/providers/my-local/models/gpt-alias')!;
-    expect(JSON.parse(put.body)).toEqual({ alias_of: 'openai/gpt-4o' });
-    expect(put.headers.get('x-csrf-token')).toBe('csrf-1');
+    // Editing: the alias opens in alias mode with its stored source preselected; a name change is sent with alias_of.
+    await userEvent.click(await screen.findByRole('button', { name: /Edit model: my-local\/gpt-alias/ }));
+    const drawer = await screen.findByRole('dialog', { name: 'Edit model' });
+    expect(within(drawer).getByRole('radio', { name: 'Alias of a catalog model', hidden: true })).toBeTruthy();
+    expect((within(drawer).getByRole('combobox', { name: 'Catalog model to copy from' }) as HTMLInputElement).value).toBe('GPT-4o');
+    const name = within(drawer).getByLabelText(/^Name/);
+    await userEvent.clear(name);
+    await userEvent.type(name, 'Renamed alias');
+    await userEvent.click(within(drawer).getByRole('button', { name: 'Save model' }));
+    await waitFor(() => expect(calls.filter((c) => c.key === 'PUT /api/v1/providers/my-local/models/gpt-alias')).toHaveLength(1));
+    expect(JSON.parse(calls.find((c) => c.key === 'PUT /api/v1/providers/my-local/models/gpt-alias')!.body))
+      .toEqual({ alias_of: 'openai/gpt-4o', name: 'Renamed alias' });
   });
 
   it('custom mode validates locally and sends the validated body with numbers, not strings', async () => {

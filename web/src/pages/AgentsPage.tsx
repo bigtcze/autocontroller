@@ -1,9 +1,10 @@
 import { Paper, Stack, Text, Title } from '@mantine/core';
 import { useTranslation } from 'react-i18next';
-import { useModels, useRoles, useSession, useStatus } from '../api/queries';
+import { useModels, useProviders, useRoles, useSession, useStatus } from '../api/queries';
 import { ErrorState, EmptyState, LoadingState } from '../components/StateViews';
 import { RoleSelector, type RoleName } from '../components/RoleSelector';
 import { Notice } from '../components/Notice';
+import { scopedModels } from '../components/modelUtils';
 
 /** The five native agent roles, in the order the controller lists them. */
 const ROLES: RoleName[] = ['orchestrator', 'oracle', 'fixer', 'designer', 'explorer'];
@@ -18,9 +19,10 @@ export function AgentsPage() {
   const csrfToken = session.data?.csrf_token ?? null;
   const roles = useRoles();
   const models = useModels();
+  const providers = useProviders();
   const status = useStatus();
 
-  if (roles.isPending || models.isPending) {
+  if (roles.isPending || models.isPending || providers.isPending) {
     return <LoadingState />;
   }
   if (roles.isError) {
@@ -29,8 +31,12 @@ export function AgentsPage() {
   if (models.isError) {
     return <ErrorState error={models.error} onRetry={() => void models.refetch()} />;
   }
+  if (providers.isError) {
+    return <ErrorState error={providers.error} onRetry={() => void providers.refetch()} />;
+  }
 
-  const catalog = models.data.models;
+  // Only models of offered providers can be chosen; a stored value outside this list gets the warning in RoleSelector.
+  const catalog = scopedModels(models.data.models, providers.data.providers);
   const rolePending = status.data?.pending.roles === true;
 
   return (

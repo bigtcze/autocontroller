@@ -6,7 +6,7 @@ import { useModels, useProviders, useRefreshModels, useSession } from '../api/qu
 import { ApiError, type CatalogModel } from '../api/client';
 import { ErrorState, EmptyState, LoadingState } from '../components/StateViews';
 import { Notice } from '../components/Notice';
-import { displayValue, formatFlag, formatModalities, lastRefreshedAt, matchesModel } from '../components/modelUtils';
+import { displayValue, formatFlag, formatModalities, lastRefreshedAt, matchesModel, scopedModels } from '../components/modelUtils';
 import { ModelEditor } from '../components/ModelEditor';
 
 /** A refresh that found the runtime down or cold (503). The cached catalog stays in use. */
@@ -31,21 +31,17 @@ export function ModelsPage() {
   // The open editor: a custom provider, and the model being edited (null when adding a new one).
   const [editing, setEditing] = useState<{ provider: string; model: CatalogModel | null } | null>(null);
 
-  const configuredIds = useMemo(
-    () => new Set((providers.data?.providers ?? []).filter((p) => p.configured).map((p) => p.id)),
-    [providers.data],
-  );
   const scoped = useMemo(
-    () => (models.data?.models ?? []).filter((m) => configuredIds.has(m.provider)),
-    [models.data, configuredIds],
+    () => scopedModels(models.data?.models ?? [], providers.data?.providers ?? []),
+    [models.data, providers.data],
   );
   const visible = useMemo(
     () => scoped.filter((m) => (providerFilter === null || m.provider === providerFilter) && matchesModel(m, query)),
     [scoped, providerFilter, query],
   );
   const providerOptions = useMemo(
-    () => [...configuredIds].sort().map((id) => ({ value: id, label: id })),
-    [configuredIds],
+    () => [...new Set(scoped.map((m) => m.provider))].sort().map((id) => ({ value: id, label: id })),
+    [scoped],
   );
   const refreshed = lastRefreshedAt(models.data?.models ?? []);
   const unknown = t('models.unknown');

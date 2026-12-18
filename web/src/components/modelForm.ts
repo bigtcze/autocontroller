@@ -42,10 +42,14 @@ export function emptyDraft(): ModelDraft {
 }
 
 /**
- * The form state of a stored custom model. Its variants are the reasoning efforts it was written with. A value the
+ * The form state of a stored model. An alias (a row with `alias_of`) opens in alias mode with its source preselected;
+ * only its name is editable there. A custom model's variants are the reasoning efforts it was written with. A value the
  * catalog does not report is left blank, so saving the form never invents one.
  */
 export function draftFromModel(model: CatalogModel): ModelDraft {
+  if (model.alias_of) {
+    return { ...emptyDraft(), mode: 'alias', modelId: model.id, name: model.name, aliasOf: model.alias_of };
+  }
   const text = (value: number | null | undefined) => (typeof value === 'number' ? String(value) : '');
   const modalities = (value: unknown) => (Array.isArray(value) ? value.filter((m): m is string => typeof m === 'string') : []);
   return {
@@ -68,23 +72,30 @@ export function draftFromModel(model: CatalogModel): ModelDraft {
   };
 }
 
-/** A whole number of at least 1 (the server's _positive_int). Blank is "not given" and returns null. */
+/**
+ * A whole number of at least 1 (the server's _positive_int). Blank is "not given" and returns null. Only plain digits
+ * are accepted, and the value must be a safe integer: exponent forms, hex, and values beyond 2^53 are refused.
+ */
 export function parsePositiveInt(text: string): number | null | 'invalid' {
   const trimmed = text.trim();
   if (trimmed === '') {
     return null;
   }
-  return /^\d+$/.test(trimmed) && Number(trimmed) >= 1 ? Number(trimmed) : 'invalid';
+  const value = Number(trimmed);
+  return /^\d+$/.test(trimmed) && Number.isSafeInteger(value) && value >= 1 ? value : 'invalid';
 }
 
-/** A price of zero or more (the server's _non_negative). Blank is "not given". */
+/**
+ * A price of zero or more (the server's _non_negative). Blank is "not given". Only plain decimal text is accepted
+ * (digits with an optional fraction), so exponent and hex forms are refused; the value must be finite.
+ */
 export function parsePrice(text: string): number | null | 'invalid' {
   const trimmed = text.trim();
   if (trimmed === '') {
     return null;
   }
   const value = Number(trimmed);
-  return Number.isFinite(value) && value >= 0 ? value : 'invalid';
+  return /^\d+(\.\d+)?$/.test(trimmed) && Number.isFinite(value) ? value : 'invalid';
 }
 
 export type DraftProblem = 'modelId' | 'name' | 'aliasOf' | 'context' | 'input' | 'output' | 'modalities' | 'efforts'

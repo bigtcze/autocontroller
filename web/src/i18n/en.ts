@@ -292,7 +292,7 @@ export const en = {
     effortDefault: 'Default',
     noVariants: 'This model has no reasoning variants, so only the default applies.',
     storedMissing: 'The stored model is no longer in the model catalog. It is kept as it is; choose another model or refresh the catalog.',
-    catalogEmpty: 'The model catalog is empty. Refresh it on the Models page before choosing a model.',
+    catalogEmpty: 'No model is offered yet. Connect or configure a provider on AI Providers, then refresh the catalog on the Models page.',
     save: 'Save role',
     useDefault: 'Use runtime default',
     saved: 'Saved. It takes effect after Apply, or when the runtime restarts.',
