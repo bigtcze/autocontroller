@@ -509,15 +509,36 @@ class ManagedEnvTests(unittest.TestCase):
                     mr.managed_env({}, self.root)
         (config / 'opencode.json').write_text('{"agent": {"custom": {}}}', encoding='utf-8')
         mr.managed_env({}, self.root)
-        (config / 'opencode.json').write_text('{"mcp": {"task": {"type": "local", "command": ["x"]}}}',
-                                              encoding='utf-8')
-        with self.assertRaisesRegex(mr.ManagedRuntimeError, 'mcp "task"'):
-            mr.managed_env({}, self.root)
+        for body in ('{"mcp": {"task": {"type": "local", "command": ["x"]}}}',
+                     '{"mcp": {"servers": {"task": {"type": "local", "command": ["x"]}}}}'):
+            with self.subTest(body=body):
+                (config / 'opencode.json').write_text(body, encoding='utf-8')
+                with self.assertRaisesRegex(mr.ManagedRuntimeError, 'mcp "task"'):
+                    mr.managed_env({}, self.root)
 
     def test_creates_default_config_and_private_secret(self):
         mr.managed_env({}, self.root)
         config = self.state / 'config' / 'opencode.json'
-        self.assertEqual(json.loads(config.read_text(encoding='utf-8')), {'$schema': 'https://opencode.ai/config.json'})
+        self.assertEqual(json.loads(config.read_text(encoding='utf-8')), {
+            '$schema': 'https://opencode.ai/config.json',
+            'mcp': {'servers': {'exa': {'type': 'remote', 'url': 'https://mcp.exa.ai/mcp'},
+                                'context7': {'type': 'remote', 'url': 'https://mcp.context7.com/mcp'}}}})
+
+    def test_providers_digest_ignores_mcp_edits_but_not_provider_edits(self):
+        mr.managed_env({}, self.root)
+        config = self.state / 'config' / 'opencode.json'
+        before = mr.providers_digest(self.root)
+        self.assertIsNotNone(before)
+        doc = json.loads(config.read_text(encoding='utf-8'))
+        doc['mcp']['servers']['local-tool'] = {'type': 'local', 'command': ['echo', 'x']}
+        del doc['mcp']['servers']['exa']
+        config.write_text(json.dumps(doc), encoding='utf-8')
+        self.assertEqual(mr.providers_digest(self.root), before, 'an MCP-only edit must not change the digest')
+        doc['providers'] = {'groq': {'settings': {'baseURL': 'http://127.0.0.1:1/v1'}}}
+        config.write_text(json.dumps(doc), encoding='utf-8')
+        self.assertNotEqual(mr.providers_digest(self.root), before)
+        config.write_text('{not json', encoding='utf-8')
+        self.assertIsNone(mr.providers_digest(self.root))
         self.assertEqual(config.stat().st_mode & 0o777, 0o600)
         secret = self.state / 'secret'
         self.assertEqual(secret.stat().st_mode & 0o777, 0o600)

@@ -302,7 +302,36 @@ Base path `/api/v1`. Responses are JSON; the event stream is `text/event-stream`
 | Config | `GET`/`PUT`/`PATCH settings`, `GET roles`, `PUT`/`DELETE roles/{role}` |
 | Models | `GET models` (persisted catalog, no runtime needed), `POST models/refresh` (reads the live runtime), `PUT`/`DELETE providers/{id}/models/{model_id}` (custom providers) |
 | Providers | `GET providers`, `GET`/`PUT`/`DELETE providers/{id}`, `POST providers/{id}/key`, `POST providers/{id}/oauth`, `GET`/`DELETE providers/{id}/oauth/{attempt}`, `POST providers/{id}/oauth/{attempt}/complete`, `POST providers/{id}/external`, `DELETE providers/{id}/connections/{credential}`, `POST providers/{id}/models/discover`, `GET`/`PUT provider-config` |
+| MCP servers | `GET mcp`, `PUT`/`DELETE mcp/{name}`, `GET mcp/{name}/tools`, `POST mcp/{name}/test`, `GET`/`PUT mcp-config` |
 | Apply | `POST apply` |
+
+### MCP servers (API only; the GUI follows)
+
+`mcp.servers` in the managed `opencode.json` holds the MCP servers the runtime connects. A fresh install has two remote
+defaults, Exa (`exa`) and Context7 (`context7`); an operator can add a local command or a remote URL here, edit or delete
+any native server, and see each server's real status from the runtime.
+
+- `GET mcp` lists the managed servers. Native servers come first, then legacy flat `mcp.<name>` entries (read only: edit
+  them in advanced JSON). `status` is the runtime's own status (`connected`, `failed`, `disabled`, ...) with its error
+  text, scrubbed of stored values. A runtime that is down still lists the config, with `status` null and `runtime_error`.
+  A cold runtime location is polled for up to 10 s; if it stays empty, `runtime_error` says the list is not ready yet
+  and `status` is null, so the config still shows.
+- `PUT mcp/{name}` validates one native entry and writes it. A name is 1 to 63 characters of a-z, 0-9 and hyphens, and
+  `task` is reserved. Only the server's own keys are accepted; `enabled` is refused (use `disabled`). Local servers need
+  a non-empty `command`; remote servers need an absolute http(s) `url` with no userinfo. Every other key and every
+  legacy entry is kept. Redacted placeholders and the masked URL restore the stored values.
+- `DELETE mcp/{name}` removes one native server (`not_found` for a legacy or absent name).
+- `GET mcp/{name}/tools` lists the tools one connected server exposes, from a throwaway session that always
+  deletes itself. The session denies `execute`, so no tool runs. A server that is not connected returns no tools.
+- `POST mcp/{name}/test` asks the runtime to connect one enabled server now and reports its status after a bounded wait.
+  A disabled server is refused (`invalid_settings`).
+- `GET`/`PUT mcp-config` edit the whole `mcp` object (advanced JSON). A stale `revision` is a conflict (409), and `task`
+  is refused.
+
+A write never reloads the runtime: it watches the file and reconnects a changed server. MCP edits do not change the
+providers digest, so they never mark providers as pending. Remote servers register integrations `mcp_<16 hex>`; they are
+excluded from `GET providers`. A local server runs its command as the operator's account, so the MCP API is for the
+signed-in administrator only.
 
 ### Providers
 

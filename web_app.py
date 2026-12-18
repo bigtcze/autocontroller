@@ -373,6 +373,57 @@ class ProviderConfigOut(_Out):
     providers: dict[str, Any]
 
 
+class McpIn(BaseModel):
+    """One native MCP server: the entry as OpenCode reads it (`type` local or remote, `disabled`, ...). Validated by
+    management.py; extra keys are refused there, so no secret is accepted under an unknown name."""
+    model_config = ConfigDict(extra='allow')
+
+
+class McpConfigIn(BaseModel):
+    revision: str = Field(min_length=1, max_length=128)
+    mcp: dict[str, Any]
+
+
+class McpServerOut(_Out):
+    name: str
+    source: str
+    entry: dict[str, Any] | None = None
+    status: dict[str, Any] | None = None
+    integration_id: str | None = None
+
+
+class McpListOut(_Out):
+    revision: str
+    servers: list[McpServerOut]
+    runtime_error: str | None = None
+
+
+class McpWriteOut(_Out):
+    name: str
+    entry: dict[str, Any]
+    integration_id: str | None = None
+
+
+class McpToolsOut(_Out):
+    name: str
+    status: dict[str, Any] | None = None
+    tools: list[str]
+
+
+class McpDeletedOut(_Out):
+    deleted: bool
+
+
+class McpServerTestOut(_Out):
+    name: str
+    status: dict[str, Any]
+
+
+class McpConfigOut(_Out):
+    revision: str
+    mcp: dict[str, Any]
+
+
 class ProviderConfigWriteOut(ProviderConfigOut):
     # A write always reports the apply outcome (see ProviderWriteOut); the read has no such fields.
     reloaded: bool
@@ -823,6 +874,45 @@ def create_app(install_root: Path, web: dict) -> FastAPI:
                         **ERR_RUNTIME})
     def provider_config_put(body: ProviderConfigIn):
         return _call(mgmt.provider_config_write, root, body.revision, body.providers)
+
+    # ---- MCP servers (issue #123): thin over management.py. Stored secrets are never returned; the runtime's status
+    # and errors are shown as the runtime reports them (scrubbed of stored values).
+
+    @app.get(f'{API_PREFIX}/mcp', dependencies=[Depends(_require_session)], response_model=McpListOut,
+             responses={**ERR_UNAUTH, **ERR_RUNTIME})
+    def mcp_list_route():
+        return _call(mgmt.mcp_list, root)
+
+    @app.put(f'{API_PREFIX}/mcp/{{name}}', dependencies=[Depends(_require_csrf)], response_model=McpWriteOut,
+             responses={**ERR_UNAUTH, **ERR_MUTATION, **ERR_PROVIDER_CONFLICT, **ERR_BODY, **ERR_SETTINGS})
+    def mcp_put_route(name: str, body: McpIn):
+        return _call(mgmt.mcp_put, root, name, body.model_dump())
+
+    @app.delete(f'{API_PREFIX}/mcp/{{name}}', dependencies=[Depends(_require_csrf)], response_model=McpDeletedOut,
+                responses={**ERR_UNAUTH, **ERR_MUTATION, **ERR_NOT_FOUND, **ERR_BUSY, **ERR_BODY})
+    def mcp_delete_route(name: str):
+        return _call(mgmt.mcp_delete, root, name)
+
+    @app.get(f'{API_PREFIX}/mcp/{{name}}/tools', dependencies=[Depends(_require_session)],
+             response_model=McpToolsOut, responses={**ERR_UNAUTH, **ERR_NOT_FOUND, **ERR_RUNTIME, **ERR_BODY})
+    def mcp_tools_route(name: str):
+        return _call(mgmt.mcp_tools, root, name)
+
+    @app.post(f'{API_PREFIX}/mcp/{{name}}/test', dependencies=[Depends(_require_csrf)],
+              response_model=McpServerTestOut, responses={**ERR_UNAUTH, **ERR_MUTATION, **ERR_NOT_FOUND,
+                                                          **ERR_SETTINGS, **ERR_RUNTIME, **ERR_BODY})
+    def mcp_test_route(name: str):
+        return _call(mgmt.mcp_test, root, name)
+
+    @app.get(f'{API_PREFIX}/mcp-config', dependencies=[Depends(_require_session)], response_model=McpConfigOut,
+             responses={**ERR_UNAUTH})
+    def mcp_config_get():
+        return _call(mgmt.mcp_config_read, root)
+
+    @app.put(f'{API_PREFIX}/mcp-config', dependencies=[Depends(_require_csrf)], response_model=McpConfigOut,
+             responses={**ERR_UNAUTH, **ERR_MUTATION, **ERR_BUSY, **ERR_PROVIDER_CONFLICT, **ERR_BODY, **ERR_SETTINGS})
+    def mcp_config_put(body: McpConfigIn):
+        return _call(mgmt.mcp_config_write, root, body.revision, body.mcp)
 
     # ---- slice B: live events. Snapshot-based SSE: one `status` event now, then on change, plus keepalive comments.
 

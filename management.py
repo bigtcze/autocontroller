@@ -22,6 +22,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -914,8 +915,15 @@ def providers_list(install_root: Path) -> dict:
     """GET providers: every runtime integration with its methods and connections (never credential values)."""
     items = _catalog_items(install_root)
     managed = _managed_providers(install_root)
+    # Remote MCP servers register as integrations too (metadata.source == 'mcp'): they belong to the MCP API.
     return {'providers': [_provider_view(item, managed.get(item.get('id')))
-                          for item in items if isinstance(item, dict) and isinstance(item.get('id'), str)]}
+                          for item in items if isinstance(item, dict) and isinstance(item.get('id'), str)
+                          and not _is_mcp_integration(item)]}
+
+
+def _is_mcp_integration(item: dict) -> bool:
+    metadata = item.get('metadata')
+    return isinstance(metadata, dict) and metadata.get('source') == 'mcp'
 
 
 def provider_get(install_root: Path, provider_id: str) -> dict:
@@ -1957,10 +1965,15 @@ class CredentialsWouldMove(ProviderRefusal):
 RUNTIME_MAX_BYTES = 2 * 1024 * 1024
 RUNTIME_REQUEST_TIMEOUT = 15
 _RUNTIME_PATH = re.compile(r'/api/[A-Za-z0-9/_.{}-]{1,200}')
+# An encoded query (urlencode output, e.g. location[directory]=...): no raw spaces, quotes or fragment characters.
+_RUNTIME_QUERY = re.compile(r'[A-Za-z0-9_.%=&+~-]{0,1024}')
 
 
-def runtime_call(install_root: Path, method: str, path: str, body=None, timeout: float = RUNTIME_REQUEST_TIMEOUT):
+def runtime_call(install_root: Path, method: str, path: str, body=None, timeout: float = RUNTIME_REQUEST_TIMEOUT,
+                 query: str = ''):
     """One request to the live loopback OpenCode server. Never logs or echoes the request body or the secret.
+
+    `query` is an already encoded query string (without the `?`), e.g. urllib.parse.urlencode output.
 
     Errors: no live server, connection failure or 5xx => RuntimeUnavailable (503); 404 => NotFound; any other 4xx
     => ProviderError carrying the runtime's own `message`. Empty success bodies return None.
@@ -1971,6 +1984,8 @@ def runtime_call(install_root: Path, method: str, path: str, body=None, timeout:
     import managed_runtime
     if not _RUNTIME_PATH.fullmatch(path) or '..' in path:
         raise ManagementError('invalid runtime path')
+    if not _RUNTIME_QUERY.fullmatch(query):
+        raise ManagementError('invalid runtime query')
     try:
         url, password = managed_runtime.live_endpoint(install_root)
     except managed_runtime.ManagedRuntimeError as exc:
@@ -1982,7 +1997,8 @@ def runtime_call(install_root: Path, method: str, path: str, body=None, timeout:
     if body is not None:
         data = json.dumps(body).encode('utf-8')
         headers['Content-Type'] = 'application/json'
-    request = urllib.request.Request(url + path, data=data, method=method, headers=headers)
+    target = url + path + ('?' + query if query else '')
+    request = urllib.request.Request(target, data=data, method=method, headers=headers)
     # An empty ProxyHandler: loopback must never be routed through an HTTP proxy from the environment.
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
@@ -2247,6 +2263,439 @@ def patch_settings(install_root: Path, revision: str, changes) -> dict:
 
 
 # ---------------------------------------------------------------- roles and recovery (slice B)
+
+# ---------------------------------------------------------------- MCP servers (issue #123)
+# Native `mcp.servers.<name>` entries of the managed config. The runtime watches the file and reconnects a changed
+# server without a restart, so MCP writes never call /api/location/reload and never change providers_digest.
+
+MCP_NAME = re.compile(r'[a-z0-9][a-z0-9-]{0,62}')
+MCP_RESERVED = 'task'
+MCP_KEYS = frozenset({'type', 'command', 'environment', 'url', 'headers', 'oauth', 'timeout', 'disabled', 'codemode',
+                      'pool', 'protocol'})
+MCP_OAUTH_KEYS = frozenset({'client_id', 'client_secret', 'scope', 'redirect_uri'})
+MCP_PROTOCOLS = frozenset({'legacy', 'auto', '2026-07-28'})
+# Bounded waits for the runtime's MCP status (a cold location, or a connect that has not settled yet).
+MCP_STATUS_POLL_SECONDS = 0.5
+MCP_STATUS_DEADLINE_SECONDS = 10.0
+MCP_TEST_DEADLINE_SECONDS = 15.0
+
+
+class McpError(SettingsError):
+    """A refused MCP server entry (invalid shape, name or secret placement). The adapter answers 422 invalid_settings."""
+
+
+def _mcp_string_map(value, field: str) -> None:
+    if not isinstance(value, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in value.items()):
+        raise McpError(f'{field} must be an object of text values')
+
+
+def _mcp_url(value) -> None:
+    parts = _split_endpoint(value) if isinstance(value, str) and value.isascii() and len(value) <= 2048 else None
+    if parts is None or parts.scheme not in ('http', 'https') or not parts.hostname:
+        raise McpError('url must be an absolute http or https URL')
+    if any(ch.isspace() for ch in value):
+        raise McpError('url must not contain spaces')
+    if parts.username or parts.password:
+        raise McpError('url must not carry credentials: send them in headers')
+
+
+def _mcp_timeout(value) -> None:
+    def positive(number) -> bool:
+        return isinstance(number, (int, float)) and not isinstance(number, bool) and number > 0
+    if positive(value):
+        return
+    if not (isinstance(value, dict) and value and all(positive(v) for v in value.values())):
+        raise McpError('timeout must be a positive number or an object of positive numbers')
+
+
+def _mcp_oauth(value) -> None:
+    if value is False:
+        return
+    if not (isinstance(value, dict) and set(value) <= MCP_OAUTH_KEYS and all(
+            isinstance(v, str) and 0 < len(v) <= 512 for v in value.values())):
+        raise McpError('oauth must be false or an object of text values with keys client_id, client_secret, scope, '
+                       'redirect_uri')
+
+
+def _mcp_entry(name: str, entry) -> dict:
+    """Validate one native MCP entry. Shared by the single-server write and the advanced JSON write."""
+    if not isinstance(entry, dict):
+        raise McpError(f'{name} must be an object')
+    if 'enabled' in entry:
+        raise McpError(f'{name}: use "disabled" (true or false); OpenCode ignores the native "enabled" key')
+    unknown = set(entry) - MCP_KEYS
+    if unknown:
+        raise McpError(f'{name} has unsupported keys: {", ".join(sorted(unknown))}')
+    kind = entry.get('type')
+    if kind == 'local':
+        command = entry.get('command')
+        if (not isinstance(command, list) or not command or len(command) > 64
+                or not all(isinstance(part, str) and part for part in command)):
+            raise McpError(f'{name}: a local server needs a command: a non-empty list of non-empty text values')
+        if {'url', 'headers', 'oauth'} & set(entry):
+            raise McpError(f'{name}: url, headers and oauth belong to remote servers only')
+        if 'environment' in entry:
+            _mcp_string_map(entry['environment'], f'{name} environment')
+    elif kind == 'remote':
+        if 'url' not in entry:
+            raise McpError(f'{name}: a remote server needs a url')
+        _mcp_url(entry['url'])
+        if {'command', 'environment'} & set(entry):
+            raise McpError(f'{name}: command and environment belong to local servers only')
+        if 'headers' in entry:
+            _mcp_string_map(entry['headers'], f'{name} headers')
+        if 'oauth' in entry:
+            _mcp_oauth(entry['oauth'])
+    else:
+        raise McpError(f'{name}: type must be "local" or "remote"')
+    if 'timeout' in entry:
+        _mcp_timeout(entry['timeout'])
+    for flag in ('disabled', 'codemode', 'pool'):
+        if flag in entry and not isinstance(entry[flag], bool):
+            raise McpError(f'{name}: {flag} must be true or false')
+    if 'protocol' in entry and entry['protocol'] not in MCP_PROTOCOLS:
+        raise McpError(f'{name}: protocol must be one of legacy, auto or 2026-07-28')
+    return entry
+
+
+def _mcp_name(value) -> str:
+    if value == MCP_RESERVED:
+        raise McpError('the name "task" is reserved for the managed task server')
+    if not isinstance(value, str) or not MCP_NAME.fullmatch(value):
+        raise McpError('a server name is 1-63 characters of a-z, 0-9 and hyphens')
+    return value
+
+
+def _mcp_servers(doc: dict) -> dict:
+    """The native `mcp.servers` object of a managed document. A malformed mcp block is a ProviderError (on disk)."""
+    mcp = doc.get('mcp')
+    if mcp is None:
+        return {}
+    if not isinstance(mcp, dict):
+        raise ProviderError('managed config mcp must be a JSON object')
+    servers = mcp.get('servers', {})
+    if not isinstance(servers, dict):
+        raise ProviderError('managed config mcp.servers must be a JSON object')
+    return servers
+
+
+def _mcp_integration_id(name: str, entry: dict) -> str | None:
+    """The runtime's id for a remote server: `mcp_` + the first 16 hex of sha1(name, NUL, url). None for a local one."""
+    if not isinstance(entry, dict) or entry.get('type') != 'remote' or not isinstance(entry.get('url'), str):
+        return None
+    digest = hashlib.sha1((name + '\x00' + entry['url']).encode('utf-8')).hexdigest()
+    return 'mcp_' + digest[:16]
+
+
+def _mcp_display(entry: dict) -> dict:
+    """The display copy of one entry: credential values and URL userinfo, query and fragment become placeholders."""
+    shown = redact(entry)
+    if isinstance(entry.get('url'), str):
+        shown['url'] = _mask_url(entry['url'])
+    return shown
+
+
+def _mcp_view(name: str, entry: dict, status) -> dict:
+    """One server as the GUI sees it: the redacted entry, its runtime status (or None), and the integration id."""
+    view = {'name': name, 'source': 'native', 'entry': _mcp_display(entry), 'status': status}
+    integration = _mcp_integration_id(name, entry)
+    if integration is not None:
+        view['integration_id'] = integration
+    return view
+
+
+def _mcp_legacy_view(name: str, entry, status) -> dict:
+    """A legacy flat `mcp.<name>` entry, read only: it stays in the file and is edited in advanced JSON."""
+    return {'name': name, 'source': 'legacy', 'entry': _mcp_display(entry) if isinstance(entry, dict) else None,
+            'status': status}
+
+
+def _mcp_runtime_rows(install_root: Path) -> dict:
+    """GET /api/mcp for the management location, polled while cold (an empty answer). Keyed by server name.
+
+    The runtime's rows carry `status` objects. A runtime that is down is RuntimeUnavailable (the caller keeps the
+    config view with status None); a cold location that never fills is RuntimeUnavailable too, so the caller says so."""
+    query = _mcp_query(install_root)
+    deadline = time.monotonic() + MCP_STATUS_DEADLINE_SECONDS
+    while True:
+        doc = runtime_call(install_root, 'GET', '/api/mcp', query=query, timeout=RUNTIME_TIMEOUT)
+        rows = doc.get('data') if isinstance(doc, dict) else None
+        if not isinstance(rows, list):
+            raise RuntimeUnavailable('runtime MCP list is malformed')
+        if rows:
+            return {row['name']: row for row in rows if isinstance(row, dict) and isinstance(row.get('name'), str)}
+        if time.monotonic() >= deadline:
+            raise RuntimeUnavailable('the runtime MCP list is not ready yet; retry')
+        time.sleep(MCP_STATUS_POLL_SECONDS)
+
+
+def _mcp_status_of(row, entry=None):
+    """The runtime's status object for one server row, or None when no row is known. `entry` is the stored server:
+    its secret values are removed from the runtime's error text, which a failed connect can echo."""
+    if not isinstance(row, dict):
+        return None
+    status = row.get('status')
+    if isinstance(status, dict):
+        status = {k: status[k] for k in ('status', 'error') if k in status}
+        if isinstance(status.get('error'), str):
+            status['error'] = _scrub_secrets(status['error'], _mcp_secret_values(entry))
+        return status
+    return None
+
+
+def _mcp_secret_values(entry) -> list:
+    """Every stored value that must not show in a runtime message: header, environment and OAuth values, and the URL's
+    userinfo, query and fragment parts. Values shorter than 4 characters are skipped (too generic to be a secret)."""
+    values = []
+    if isinstance(entry, dict):
+        for section in ('headers', 'environment', 'oauth'):
+            if isinstance(entry.get(section), dict):
+                values.extend(v for v in entry[section].values() if isinstance(v, str))
+        if isinstance(entry.get('url'), str):
+            parts = _split_endpoint(entry['url'])
+            if parts is not None:
+                values.extend(p for p in (parts.password, parts.username, parts.query, parts.fragment) if p)
+                values.extend(urllib.parse.unquote(p) for p in (parts.query, parts.fragment) if p)
+                values.append(entry['url'])
+    return [v for v in values if len(v) >= 4]
+
+
+def _scrub_secrets(text: str, secrets_list=()) -> str:
+    """Runtime error text with stored secret values and bearer/basic credentials removed, cut to 500 characters."""
+    for value in sorted(secrets_list, key=len, reverse=True):
+        text = text.replace(value, REDACTED)
+    text = re.sub(r'(?i)(bearer|basic)\s+[A-Za-z0-9._~+/=-]+', r'\1 ' + REDACTED, text)
+    return text[:500]
+
+
+def mcp_list(install_root: Path) -> dict:
+    """GET mcp: the managed servers (native first, then legacy), with runtime status when the runtime is live.
+
+    The config is always listed. A runtime that is down gives status None and `runtime_error` (never a guess)."""
+    raw, doc = _read_managed(install_root)
+    native = _mcp_servers(doc)
+    mcp = doc.get('mcp') if isinstance(doc.get('mcp'), dict) else {}
+    legacy = {k: v for k, v in mcp.items() if k not in ('servers', MCP_RESERVED)}
+    runtime_error = None
+    try:
+        rows = _mcp_runtime_rows(install_root)
+    except RuntimeUnavailable as exc:
+        rows, runtime_error = {}, str(exc)
+    servers = []
+    for name in sorted(native):
+        if name == MCP_RESERVED:
+            continue
+        servers.append(_mcp_view(name, native[name], _mcp_status_of(rows.get(name), native[name])))
+    for name in sorted(legacy):
+        servers.append(_mcp_legacy_view(name, legacy[name], _mcp_status_of(rows.get(name), legacy[name])))
+    return {'revision': config_revision(raw or b''), 'servers': servers, 'runtime_error': runtime_error}
+
+
+def _mcp_restore_entry(name: str, body, current):
+    """The entry a write stores: placeholders restored from the stored entry. A url that came back as its masked
+    display is the stored url, never the masked text."""
+    if not isinstance(body, dict):
+        raise McpError(f'{name} must be an object')
+    restored = _restore(body, current)
+    stored = current.get('url') if isinstance(current, dict) else None
+    if isinstance(stored, str) and isinstance(body.get('url'), str) and body['url'] == _mask_url(stored):
+        restored['url'] = stored
+    return restored
+
+
+def _mcp_display_config(mcp: dict) -> dict:
+    """The `mcp` object for display: every native and legacy entry through _mcp_display (secrets and URL parts masked)."""
+    shown = {k: v for k, v in mcp.items() if k != 'servers'}
+    shown = {k: (_mcp_display(v) if isinstance(v, dict) else redact(v)) for k, v in shown.items()}
+    servers = mcp.get('servers')
+    if servers is not None:
+        shown['servers'] = {k: (_mcp_display(v) if isinstance(v, dict) else redact(v)) for k, v in servers.items()} \
+            if isinstance(servers, dict) else redact(servers)
+    return shown
+
+
+def mcp_put(install_root: Path, name: str, body) -> dict:
+    """PUT mcp/{name}: create or replace one native server. Every other key and every legacy entry survives."""
+    if name == MCP_RESERVED:
+        raise McpError('the name "task" is reserved for the managed task server')
+    with _provider_write_lock():
+        raw, doc = _read_managed(install_root)
+        servers = dict(_mcp_servers(doc))
+        current = servers.get(name)
+        if current is None:
+            _mcp_name(name)
+            if name in (doc.get('mcp') or {}) and name != 'servers':
+                raise McpError(f'{name} is a legacy entry: edit it in advanced JSON')
+        entry = _mcp_entry(name, _mcp_restore_entry(name, body, current))
+        servers[name] = entry
+        _write_managed(install_root, {**doc, 'mcp': {**(doc.get('mcp') or {}), 'servers': servers}}, expected_raw=raw)
+    return {'name': name, 'entry': _mcp_display(entry), 'integration_id': _mcp_integration_id(name, entry)}
+
+
+def mcp_delete(install_root: Path, name: str) -> dict:
+    """DELETE mcp/{name}: remove one native server. A legacy, reserved or absent name is NotFound."""
+    with _provider_write_lock():
+        raw, doc = _read_managed(install_root)
+        servers = dict(_mcp_servers(doc))
+        if name == MCP_RESERVED or name not in servers:
+            raise NotFound(f'no MCP server named {name}')
+        del servers[name]
+        _write_managed(install_root, {**doc, 'mcp': {**(doc.get('mcp') or {}), 'servers': servers}}, expected_raw=raw)
+    return {'deleted': True}
+
+
+def mcp_config_read(install_root: Path) -> dict:
+    """GET mcp-config: the managed `mcp` object for the advanced JSON, secrets and URL parts masked, plus the revision."""
+    raw, doc = _read_managed(install_root)
+    mcp = doc.get('mcp')
+    if mcp is None:
+        mcp = _default_mcp_block()
+    return {'revision': config_revision(raw or b''), 'mcp': _mcp_display_config(mcp) if isinstance(mcp, dict) else {}}
+
+
+def _default_mcp_block() -> dict:
+    import managed_runtime
+    return managed_runtime.default_config_doc()['mcp']
+
+
+def mcp_config_write(install_root: Path, revision: str, mcp) -> dict:
+    """PUT mcp-config: replace the whole `mcp` object (advanced JSON). CAS on the file; other top-level keys survive."""
+    if not isinstance(revision, str) or not revision:
+        raise SettingsError('revision is required')
+    if not isinstance(mcp, dict):
+        raise SettingsError('mcp must be a JSON object')
+    with _provider_write_lock():
+        raw, doc = _read_managed(install_root)
+        if config_revision(raw or b'') != revision:
+            raise SettingsConflict('the managed OpenCode config changed since it was read; reload and retry')
+        current = doc.get('mcp') if isinstance(doc.get('mcp'), dict) else {}
+        restored = {k: (v if k == 'servers' else _restore(v, current.get(k))) for k, v in mcp.items()}
+        servers = restored.get('servers', {})
+        if not isinstance(servers, dict):
+            raise SettingsError('mcp.servers must be a JSON object')
+        if MCP_RESERVED in servers or MCP_RESERVED in restored:
+            raise SettingsError('mcp "task" is reserved for the managed task server')
+        current_servers = current.get('servers') if isinstance(current.get('servers'), dict) else {}
+        restored_servers = {}
+        for name, entry in servers.items():
+            if name not in current_servers:
+                _mcp_name(name)
+            restored_servers[name] = _mcp_entry(name, _mcp_restore_entry(name, entry, current_servers.get(name)))
+        for name, entry in restored.items():
+            if name != 'servers' and not isinstance(entry, dict):
+                raise SettingsError(f'legacy mcp entry {name} must be an object')
+        restored['servers'] = restored_servers
+        _write_managed(install_root, {**doc, 'mcp': restored}, expected_raw=raw)
+        new_raw = managed_config_path(install_root).read_bytes()
+    return {'revision': config_revision(new_raw), 'mcp': _mcp_display_config(restored)}
+
+
+MCP_TOOL_PREFIX = re.compile(r'[^a-zA-Z0-9_-]')
+MCP_SESSION_DENY = [{'action': 'execute', 'resource': '*', 'effect': 'deny'}]
+
+
+def _mcp_dir(install_root: Path) -> Path:
+    """The management location for MCP reads and connects: a private directory under the web state, never a project."""
+    location = web_state_dir(install_root) / 'mcp'
+    location.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return location
+
+
+def _mcp_query(install_root: Path) -> str:
+    """The encoded `location[directory]` query every MCP runtime call carries (the same location for all of them)."""
+    return urllib.parse.urlencode({'location[directory]': str(_mcp_dir(install_root))})
+
+
+def _mcp_owner(label: str, names) -> str | None:
+    """The server a tool label belongs to: the longest server name whose runtime prefix the label starts with.
+
+    The runtime prefixes a tool with its server name after replacing every character outside a-z, A-Z, 0-9, _ and -
+    with an underscore. Labels with no known prefix belong to no server."""
+    best = None
+    for name in names:
+        prefix = MCP_TOOL_PREFIX.sub('_', name) + '_'
+        if label.startswith(prefix) and (best is None or len(name) > len(best)):
+            best = name
+    return best
+
+
+def _mcp_entry_of(doc: dict, name: str):
+    """The stored entry for a server name: a native server first, then a legacy flat entry (None when absent)."""
+    native = _mcp_servers(doc)
+    if name in native:
+        return native[name]
+    mcp = doc.get('mcp') if isinstance(doc.get('mcp'), dict) else {}
+    return mcp.get(name) if name != 'servers' else None
+
+
+def _mcp_known_names(doc: dict) -> set:
+    """Every configured server name: native servers and legacy entries (the reserved task server is excluded)."""
+    native = set(_mcp_servers(doc))
+    legacy = {k for k in (doc.get('mcp') or {}) if k != 'servers'} if isinstance(doc.get('mcp'), dict) else set()
+    return (native | legacy) - {MCP_RESERVED}
+
+
+def _mcp_tool_labels(install_root: Path, session_id: str, location_query: str) -> list:
+    usage = runtime_call(install_root, 'GET', f'/api/experimental/session/{session_id}/context/usage',
+                         query=location_query)
+    data = usage.get('data') if isinstance(usage, dict) else None
+    prompt = data.get('prompt') if isinstance(data, dict) else None
+    listed = prompt.get('tools') if isinstance(prompt, dict) else None
+    if not isinstance(listed, list):
+        raise RuntimeUnavailable('runtime tool list is malformed')
+    return [item['label'] for item in listed if isinstance(item, dict) and isinstance(item.get('label'), str)]
+
+
+def mcp_tools(install_root: Path, name: str) -> dict:
+    """GET mcp/{name}/tools: the tools one server exposes, read from a throwaway session that is always deleted.
+
+    The session uses the read-only explorer agent with `execute` denied, so no tool runs. A server that is not
+    connected has no tools: the answer is an empty list with its status."""
+    raw, doc = _read_managed(install_root)
+    if name not in _mcp_known_names(doc):
+        raise NotFound(f'no MCP server named {name}')
+    entry = _mcp_entry_of(doc, name)
+    status = _mcp_status_of(_mcp_runtime_rows(install_root).get(name), entry)
+    if not status or status.get('status') != 'connected':
+        return {'name': name, 'status': status, 'tools': []}
+    location = _mcp_dir(install_root)
+    query = _mcp_query(install_root)
+    session_id = 'ses_' + secrets.token_hex(16)
+    body = {'id': session_id, 'title': 'mcp tools', 'location': {'directory': str(location)},
+            'agent': 'explorer', 'permissions': MCP_SESSION_DENY}
+    try:
+        runtime_call(install_root, 'POST', '/api/session', body, query=query)
+        labels = _mcp_tool_labels(install_root, session_id, query)
+    finally:
+        try:
+            runtime_call(install_root, 'DELETE', f'/api/session/{session_id}', query=query)
+        except (RuntimeUnavailable, NotFound, ProviderError):
+            pass  # the throwaway session is best-effort removed; a leftover holds no state the operator uses
+    known = _mcp_known_names(doc)
+    tools = sorted({label for label in labels if _mcp_owner(label, known) == name})
+    return {'name': name, 'status': status, 'tools': tools}
+
+
+def mcp_test(install_root: Path, name: str) -> dict:
+    """POST mcp/{name}/test: ask the runtime to connect one enabled server now and report its status after a bounded
+    poll. A disabled server is refused. The runtime reports `pending` while a connect is in flight (the statuses are
+    connected, pending, disabled, failed and needs_auth). A poll that never settles returns the last real status, or
+    `{'status': 'pending'}` when the runtime has reported none: a pending answer is never success."""
+    raw, doc = _read_managed(install_root)
+    servers = _mcp_servers(doc)
+    if name not in servers or name == MCP_RESERVED:
+        raise NotFound(f'no MCP server named {name}')
+    if servers[name].get('disabled') is True:
+        raise McpError(f'{name} is disabled: enable it before testing')
+    runtime_call(install_root, 'POST', f'/api/experimental/mcp/{name}/connect', {}, query=_mcp_query(install_root))
+    deadline = time.monotonic() + MCP_TEST_DEADLINE_SECONDS
+    while True:
+        status = _mcp_status_of(_mcp_runtime_rows(install_root).get(name), servers[name])
+        settled = status is not None and status.get('status') not in (None, 'pending')
+        if settled or time.monotonic() >= deadline:
+            return {'name': name, 'status': status or {'status': 'pending'}}
+        time.sleep(MCP_STATUS_POLL_SECONDS)
+
 
 def roles_list(install_root: Path) -> dict:
     """Every native role with its stored model/variant, or None for the runtime default. Read-only."""

@@ -46,6 +46,12 @@ ENV_STATE = 'AUTOCONTROLLER_RUNTIME_STATE'
 ENV_PORT = 'AUTOCONTROLLER_RUNTIME_PORT'
 ENV_DB = 'AUTOCONTROLLER_DB'
 TASK_TOOLS_NAME = 'task_tools.py'
+# Remote MCP servers written into a new managed config (issue #123). Remote servers run no local process. Existing
+# managed configs are never rewritten, so an administrator's edits and removals persist.
+DEFAULT_MCP_SERVERS = {
+    'exa': {'type': 'remote', 'url': 'https://mcp.exa.ai/mcp'},
+    'context7': {'type': 'remote', 'url': 'https://mcp.context7.com/mcp'},
+}
 SHELL_NAME = 'managed-runtime-shell'
 PASSTHROUGH_REFUSED = frozenset({'serve', 'web', 'service', 'upgrade', 'uninstall'})
 EXIT_UNAVAILABLE = 69
@@ -458,11 +464,16 @@ def _strip_jsonc(text: str) -> str:
     return ''.join(out)
 
 
+def default_config_doc() -> dict:
+    """The managed config a fresh install starts with (also what the management API reads when the file is absent)."""
+    return {'$schema': 'https://opencode.ai/config.json', 'mcp': {'servers': json.loads(json.dumps(DEFAULT_MCP_SERVERS))}}
+
+
 def _check_config(config_dir: Path) -> None:
     """Ensure config/opencode.json exists and refuse floating plugins or auto-update in the managed config."""
     path = config_dir / 'opencode.json'
     if not path.exists() and not path.is_symlink():
-        _write_private(path, '{"$schema": "https://opencode.ai/config.json"}\n')
+        _write_private(path, json.dumps(default_config_doc(), indent=2, sort_keys=True) + '\n')
     for name in ('opencode.json', 'opencode.jsonc'):
         candidate = config_dir / name
         if not candidate.exists():
@@ -490,7 +501,8 @@ def check_config_doc(doc, name: str) -> None:
         if clash:
             _fail(f'managed runtime refuses {key} entries for native roles in {name}: '
                   f'{", ".join(clash)} (the managed definitions are authoritative)')
-    if 'mcp' in doc and isinstance(doc['mcp'], dict) and 'task' in doc['mcp']:
+    mcp = doc.get('mcp')
+    if isinstance(mcp, dict) and ('task' in mcp or (isinstance(mcp.get('servers'), dict) and 'task' in mcp['servers'])):
         _fail(f'managed runtime refuses an mcp "task" entry in {name}: the managed task server is authoritative')
     if 'update' in doc and doc['update'] != 'disable':
         _fail(f'managed runtime requires update "disable" in {name}')
@@ -590,11 +602,20 @@ def roles_digest(rows) -> str | None:
 
 
 def providers_digest(root: Path = ROOT) -> str | None:
-    """sha256 of the managed opencode.json bytes (None when unreadable or the state path is invalid). Never raises."""
+    """sha256 of the canonical managed opencode.json without its `mcp` key (None when unreadable or invalid).
+
+    `mcp` is excluded: the runtime watches MCP servers and reconnects them without a restart, so an MCP edit must not
+    mark the providers as pending. Never raises.
+    """
     try:
-        return hashlib.sha256((runtime_base(Path(root)) / 'config' / 'opencode.json').read_bytes()).hexdigest()
-    except (OSError, ManagedRuntimeError):
+        text = (runtime_base(Path(root)) / 'config' / 'opencode.json').read_text(encoding='utf-8')
+        doc = json.loads(_strip_jsonc(text))
+    except (OSError, UnicodeDecodeError, ValueError, ManagedRuntimeError):
         return None
+    if not isinstance(doc, dict):
+        return None
+    doc.pop('mcp', None)
+    return hashlib.sha256(json.dumps(doc, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()
 
 
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))

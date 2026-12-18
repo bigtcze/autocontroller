@@ -1106,5 +1106,67 @@ class WebRuntimeTests(unittest.TestCase):
         return {'Cookie': f'{mgmt.SESSION_COOKIE}={tws.cookie_of(headers)}'}, json.loads(raw)['csrf_token']
 
 
+class McpServerTests(_Base):
+    """Issue #123 against the real pinned OpenCode, offline: a connected stdio server, a failed remote and a failed
+    local server, and a disabled server beside the managed task server. An unavailable optional MCP server must not
+    halt the runtime. The remote is an unreachable loopback port (9, the discard port), so no network is used."""
+
+    def setUp(self):
+        super().setUp()
+        self.fixture_path = rr.TESTS / 'mcp_stdio_fixture.py'
+        config = self.rt.state / 'config' / 'opencode.json'
+        doc = json.loads(config.read_text(encoding='utf-8'))
+        doc['mcp'] = {'servers': {
+            'stdio-fixture': {'type': 'local', 'command': [sys.executable, str(self.fixture_path)]},
+            'unreachable-remote': {'type': 'remote', 'url': 'http://127.0.0.1:9/mcp'},
+            'missing-command': {'type': 'local', 'command': [str(self.rt.base / 'no-such-mcp-binary')]},
+            'turned-off': {'type': 'local', 'command': [sys.executable, str(self.fixture_path)], 'disabled': True},
+        }}
+        config.write_text(json.dumps(doc), encoding='utf-8')
+        # The management functions read the state path from this process's environment: point them at this run.
+        patch = mock.patch.dict(os.environ, {'AUTOCONTROLLER_RUNTIME_STATE': str(self.rt.state)})
+        patch.start()
+        self.addCleanup(patch.stop)
+        # The management location lives under the install root: use this run's temp root, never the checkout
+        # (the non-default layout's install_root is the checkout itself).
+        self.mgmt_root = self.rt.base / 'mgmt-install'
+        self.mgmt_root.mkdir(mode=0o700)
+
+    def _wait_for(self, predicate, seconds=60):
+        import management as mgmt
+        deadline = time.monotonic() + seconds
+        out = None
+        while time.monotonic() < deadline:
+            out = mgmt.mcp_list(self.mgmt_root)
+            if predicate({s['name']: s['status'] for s in out['servers']}):
+                return out
+            time.sleep(0.5)
+        return out
+
+    def test_connected_failed_and_disabled_servers_report_their_real_state(self):
+        import management as mgmt
+        self.rt.start()
+        out = self._wait_for(lambda st: (st.get('stdio-fixture') or {}).get('status') == 'connected'
+                             and (st.get('unreachable-remote') or {}).get('status') == 'failed')
+        statuses = {s['name']: s['status'] for s in out['servers']}
+        self.assertEqual((statuses.get('stdio-fixture') or {}).get('status'), 'connected', out)
+        self.assertEqual((statuses.get('unreachable-remote') or {}).get('status'), 'failed', out)
+        self.assertEqual((statuses.get('missing-command') or {}).get('status'), 'failed', out)
+        self.assertEqual((statuses.get('turned-off') or {}).get('status'), 'disabled', out)
+        self.assertTrue((statuses.get('unreachable-remote') or {}).get('error'), out)
+        tools = mgmt.mcp_tools(self.mgmt_root, 'stdio-fixture')
+        self.assertEqual(tools['tools'], ['stdio-fixture_echo_fixture'], tools)
+        self.assertNotIn('fixture-not-a-secret', json.dumps(out))
+
+    def test_an_unavailable_optional_server_does_not_halt_the_runtime(self):
+        import management as mgmt
+        self.rt.start()
+        info = self.rt.api_json('GET', '/api/info')
+        self.assertTrue(info.get('version'), info)
+        # Read through the management location (the same list the product shows), not the bare checkout directory.
+        rows = mgmt._mcp_runtime_rows(self.mgmt_root)
+        self.assertIn('task', rows, 'the managed task server stays present beside the optional servers')
+
+
 if __name__ == '__main__':
     unittest.main()

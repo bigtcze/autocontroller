@@ -150,7 +150,7 @@ Delegate non-trivial work to specialists; act directly when you already hold the
 **Tool selection**:
 - Text and regex patterns: grep. Structural patterns and file names: glob.
 - Official library documentation: the context7 tools, when available.
-- Web research: websearch and webfetch, when available.
+- Web research: websearch and webfetch, when available. An Exa MCP server may also provide web search tools (web_search_exa, web_fetch_exa) when it is configured.
 
 **Behavior**:
 - Be fast and thorough; run several searches in parallel.

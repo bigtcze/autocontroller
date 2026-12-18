@@ -13,7 +13,8 @@ Therefore:
 - Do not grant unrestricted passwordless sudo to the controller user.
 - The optional web service (see [WEB.md](WEB.md)) is a single-administrator panel with password login, server-side
   sessions, CSRF and proxy-header trust limited to `web.trusted_proxies`. Its default bind is `0.0.0.0`; bind to
-  loopback or firewall the port unless you have a reverse proxy in front.
+  loopback or firewall the port unless you have a reverse proxy in front. A local MCP server (`mcp.servers` with
+  `type` local) runs its command as the operator's account, so only the administrator may add one (see [WEB.md](WEB.md)).
 - Do not expose production credentials, cloud keys or deployment secrets to agents or the controller user.
 - Review the GitHub CLI account's organization policies. GitHub CLI's OAuth credentials are persistent, so use an appropriately restricted account.
 

@@ -268,9 +268,17 @@ class ProbeAdapterTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.ensure()
         self.plugin_override = None
-        self.mcp = [{'id': 'external'}]
-        with self.assertRaises(RuntimeError):
+        # The managed task server must still be present: an operator's servers alone do not satisfy the probe.
+        self.mcp = [{'name': 'exa', 'status': {'status': 'connected'}}]
+        with self.assertRaisesRegex(RuntimeError, 'lacks the managed task server'):
             self.ensure()
+
+    def test_operator_mcp_servers_beside_the_managed_task_server_are_allowed(self):
+        # Issue #123: Exa and Context7 (and custom servers) may be configured; the probe still runs.
+        self.mcp = [{'name': 'task', 'status': {'status': 'connected'}},
+                    {'name': 'exa', 'status': {'status': 'failed'}},
+                    {'name': 'context7', 'status': {'status': 'connected'}}]
+        self.ensure()
 
     def _omo_slim_global(self):
         # Example OMO Slim global overlay: inherited plugin, agents, MCP, policies and permissions.
