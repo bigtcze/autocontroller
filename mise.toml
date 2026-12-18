@@ -7,7 +7,7 @@
 min_version = "2026.1.0"
 
 [tools]
-ruff = "0.17.7"
+ruff = "0.17.8"
 # Node is dev/CI/build-only tooling for the web GUI (web/). It is never a runtime dependency of the controller or
 # the web service; the release output is static files in web/dist.
 node = "26.15.0"
