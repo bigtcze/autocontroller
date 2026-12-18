@@ -1708,8 +1708,25 @@ class ModelCatalogTests(ProviderRuntimeFixture):
         # catalog keeps the cache prices unknown (null) rather than the runtime's invented zero.
         self.catalog_rows = [dict(RUNTIME_MODEL, providerID='local', id='mine')]
         self.refresh()
-        self.assertIsNone(storage.read_model_catalog(self.db)[('local', 'mine')]['cost']['cache_read'])
-        self.assertEqual(storage.read_model_catalog(self.db)[('local', 'mine')]['cost']['input'], 0.5)
+        mine = storage.read_model_catalog(self.db)[('local', 'mine')]
+        self.assertIsNone(mine['cost']['cache_read'])
+        self.assertEqual(mine['cost']['input'], 1.0, 'the declared price is authoritative, not the runtime\'s 0.5')
+        # B4: a listed custom model keeps its managed identity after a refresh: status 'custom' (the UI's Edit and Custom
+        # badge), its declared name and limits, and its alias record. Only its variants come from the runtime row.
+        self.assertEqual(mine['status'], 'custom', 'a refresh must not turn a declared model into a runtime model')
+        self.assertEqual(mine['name'], 'Mine')
+        self.assertEqual(mine['limit']['context'], 1000)
+        self.assertEqual(mine['variants'], ['high'], 'the variants are the runtime\'s (the managed entry wrote none)')
+        self.assertTrue(mine['capabilities']['reasoning'])
+        # N1: a known provider with only an endpoint override, which the runtime no longer lists, is purged.
+        self.write_config({'local': {'name': 'L', 'package': mgmt.COMPAT_PACKAGES['openai'],
+                                     'settings': {'baseURL': 'https://a.example/v1'}},
+                           'groq': {'settings': {'baseURL': 'https://override.example/v1'}}})
+        self.catalog_rows = [dict(RUNTIME_MODEL, providerID='local', id='mine')]
+        self.refresh()
+        self.assertIn(('local', 'mine'), storage.read_model_catalog(self.db))
+        self.assertNotIn(('groq', 'llama'), storage.read_model_catalog(self.db),
+                         'a known provider the runtime does not list is purged even with an endpoint override')
 
     def test_advanced_json_removal_purges_only_the_removed_custom_provider(self):
         self.refresh()
@@ -1723,6 +1740,22 @@ class ModelCatalogTests(ProviderRuntimeFixture):
         self.assertNotIn(('local', 'alias-x'), rows)
         self.assertEqual(set(rows), {('groq', 'llama')},
                          'the removed custom provider is purged; the known provider rows stay')
+        # N3: removing a model id from a kept custom provider (advanced JSON) drops that model's rows and alias record.
+        self.write_config({'local': {'name': 'L', 'package': mgmt.COMPAT_PACKAGES['openai'],
+                                     'settings': {'baseURL': 'https://a.example/v1'},
+                                     'models': {'keep': {'modelID': 'k', 'name': 'K'},
+                                                'drop': {'modelID': 'd', 'name': 'D'}}}})
+        with mock.patch.object(mgmt, 'runtime_call', side_effect=self.stub_models):
+            mgmt.provider_model_put(self.root, 'local', 'keep', {'alias_of': 'groq/llama'})
+            mgmt.provider_model_put(self.root, 'local', 'drop', {'alias_of': 'groq/llama'})
+            stored = (self.config / 'opencode.json').read_bytes()
+            kept = json.loads(stored)['providers']['local']
+            kept['models'] = {'keep': kept['models']['keep']}
+            mgmt.provider_config_write(self.root, mgmt.config_revision(stored), {'local': kept})
+        rows = storage.read_model_catalog(self.db)
+        self.assertIn(('local', 'keep'), rows, 'a model still in the managed config keeps its row')
+        self.assertNotIn(('local', 'drop'), rows, 'a model removed from a kept provider loses its row')
+        self.assertEqual(rows[('local', 'keep')]['alias_of'], 'groq/llama')
 
     def test_non_finite_runtime_numbers_are_not_stored(self):
         nan = float('nan')

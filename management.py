@@ -1666,9 +1666,11 @@ def _catalog_row(provider_id: str, model_id: str, entry_model: dict) -> dict:
     function as a refresh, so both produce one shape. Variants are exactly what was written; the runtime may add
     defaults, which appear after the next refresh. A cost with no `cache` keeps its cache prices null (see
     _normalize_model: the runtime's own zero is not used for a model the user declared)."""
-    as_runtime = {'providerID': provider_id, 'id': model_id, 'modelID': entry_model['modelID'],
-                  'name': entry_model['name'], 'limit': entry_model['limit'],
-                  'capabilities': entry_model['capabilities'], 'variants': entry_model.get('variants') or [],
+    # Advanced JSON is shape-checked only for its top level, so a hand-written model may lack these keys: read them
+    # with .get (the normalizer already treats a missing or odd value as unknown) rather than fail the refresh.
+    as_runtime = {'providerID': provider_id, 'id': model_id, 'modelID': entry_model.get('modelID'),
+                  'name': entry_model.get('name'), 'limit': entry_model.get('limit'),
+                  'capabilities': entry_model.get('capabilities'), 'variants': entry_model.get('variants') or [],
                   'cost': entry_model.get('cost') or []}
     return {**_normalize_model(as_runtime), 'status': 'custom'}
 
@@ -1888,7 +1890,12 @@ def provider_config_write(install_root: Path, revision: str, providers) -> dict:
         # file write, so a refused database changes nothing. No database means no rows to purge.
         import storage
         removed = sorted(pid for pid, old in current.items() if _is_custom(old) and pid not in restored)
-        store = _catalog_store(install_root) if removed and (install_root / 'state' / storage.DB_NAME).exists() \
+        # A kept custom provider may lose model ids: those models' catalog rows and alias records go too.
+        removed_models = {pid: sorted(set((old.get('models') or {})) - set((restored.get(pid) or {}).get('models') or {}))
+                          for pid, old in current.items() if _is_custom(old) and pid in restored}
+        removed_models = {pid: ids for pid, ids in removed_models.items() if ids}
+        touched = removed or removed_models
+        store = _catalog_store(install_root) if touched and (install_root / 'state' / storage.DB_NAME).exists() \
             else None
         try:
             _write_managed(install_root, {**doc, 'providers': restored}, expected_raw=raw)
@@ -1896,6 +1903,9 @@ def provider_config_write(install_root: Path, revision: str, providers) -> dict:
                 with store.write() as tx:
                     for pid in removed:
                         tx.delete_provider_models(pid)
+                    for pid, ids in removed_models.items():
+                        for model_id in ids:
+                            tx.delete_model(pid, model_id)
         finally:
             if store is not None:
                 store.close()
@@ -2327,32 +2337,27 @@ def models_refresh(install_root: Path) -> dict:
         normalized = _normalize_model(item) if isinstance(item, dict) else None
         if normalized is None:
             continue
+        key = (normalized['provider'], normalized['id'])
         entry = managed.get(normalized['provider'])
-        if entry is not None and _is_custom(entry):
-            _declared_cache(normalized, (entry.get('models') or {}).get(normalized['id']))
-        rows[(normalized['provider'], normalized['id'])] = normalized
-    # Managed providers the runtime did not list keep their rows (a cold or partial answer must not purge a configured
-    # provider). Every other row goes, so a disconnected or removed provider is purged.
+        if _is_custom(entry) and normalized['id'] in (entry.get('models') or {}):
+            # A declared custom model keeps its managed metadata (status 'custom', its limits, prices and capabilities);
+            # only the variants the runtime lists are taken from the runtime, since they are what it actually accepts.
+            declared = _catalog_row(key[0], key[1], entry['models'][key[1]])
+            declared['variants'] = normalized['variants']
+            declared['capabilities']['reasoning'] = bool(normalized['variants'])
+            normalized = declared
+        rows[key] = normalized
+    # Custom providers the runtime did not list keep their rows (a cold or partial answer must not purge a configured
+    # custom provider). Known providers keep nothing here: a known provider the runtime no longer lists is purged.
     listed = {provider for provider, _ in rows}
+    custom = {pid for pid, entry in managed.items() if _is_custom(entry)}
     store = _catalog_store(install_root)
     try:
         with store.write() as tx:
-            tx.replace_model_catalog(rows, set(managed) - listed)
+            tx.replace_model_catalog(rows, custom - listed)
     finally:
         store.close()
     return {'refreshed': len(rows), 'source': 'runtime'}
-
-
-def _declared_cache(normalized: dict, managed_model) -> None:
-    """A custom model's managed cost declares its prices. The runtime fills an absent cache price with 0; the user did
-    not declare one, so the catalog keeps it unknown (null). A managed cost that does carry cache keeps the runtime
-    value (which is the same value). Only this rule overrides the runtime, and only for custom providers."""
-    if not isinstance(managed_model, dict):
-        return
-    cost = (managed_model.get('cost') or [None])[0]
-    if isinstance(cost, dict) and 'cache' not in cost and normalized.get('cost'):
-        normalized['cost']['cache_read'] = None
-        normalized['cost']['cache_write'] = None
 
 
 def roles_clear(install_root: Path, role: str) -> dict:
