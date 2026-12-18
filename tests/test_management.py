@@ -2283,6 +2283,151 @@ class McpServerTests(unittest.TestCase):
             self.assertNotIn(secret, status['error'])
         self.assertIn(mgmt.REDACTED, status['error'])
 
+    def test_advanced_json_round_trip_keeps_legacy_urls_secrets_and_the_runtime_timeout(self):
+        # B1 and B2: read the advanced JSON and write it back unchanged. Masked legacy URLs and placeholders restore,
+        # and the runtime's `timeout` setting is not a server, so the stored bytes stay semantically equal.
+        original = {'servers': {'exa': {'type': 'remote', 'url': 'https://mcp.exa.ai/mcp',
+                                        'headers': {'X-Custom-Pat': 'pat-value-1'}}},
+                    'timeout': {'startup': 1000, 'catalog': 2000, 'execution': 3000},
+                    'legacy-remote': {'type': 'remote', 'url': 'https://mcp.legacy.test/mcp?key=legacy-url-secret',
+                                      'headers': {'Authorization': 'legacy-auth-2'}}}
+        path = self.write_config({'$schema': 'https://opencode.ai/config.json', 'mcp': original})
+        with mock.patch.object(mgmt, 'runtime_call', side_effect=self.stub):
+            read = mgmt.mcp_config_read(self.root)
+            shown = json.dumps(read)
+            for secret in ('legacy-url-secret', 'pat-value-1', 'legacy-auth-2'):
+                self.assertNotIn(secret, shown)
+            mgmt.mcp_config_write(self.root, read['revision'], read['mcp'])
+        self.assertEqual(json.loads(path.read_text(encoding='utf-8'))['mcp'], original)
+
+    def test_runtime_timeout_is_a_setting_not_a_server_and_both_forms_are_checked(self):
+        # B2: mcp.timeout (a number or an object of startup, catalog and execution) is never listed as a server.
+        self.write_config({'mcp': {'timeout': 5000,
+                                   'servers': {'exa': {'type': 'remote', 'url': 'https://mcp.exa.ai/mcp'}}}})
+        with mock.patch.object(mgmt, 'runtime_call', side_effect=self.stub):
+            self.assertEqual([s['name'] for s in mgmt.mcp_list(self.root)['servers']], ['exa'])
+            self.assertEqual(mgmt.mcp_config_read(self.root)['mcp']['timeout'], 5000)
+            for call in (lambda: mgmt.mcp_tools(self.root, 'timeout'), lambda: mgmt.mcp_test(self.root, 'timeout')):
+                with self.assertRaises(mgmt.NotFound):
+                    call()
+            # The object form is accepted at the top level and passes through display unchanged.
+            obj = {'startup': 1000, 'catalog': 2000, 'execution': 3000}
+            state = mgmt.mcp_config_read(self.root)
+            out = mgmt.mcp_config_write(self.root, state['revision'], {**state['mcp'], 'timeout': obj})
+            self.assertEqual(out['mcp']['timeout'], obj)
+            # Refused at the top level: a non-positive or non-numeric value, an unknown key, an empty object.
+            for bad in (0, -5, True, {'startup': 1000, 'bogus': 5}, {'startup': 0}, {}):
+                with self.subTest(top_level=bad):
+                    state = mgmt.mcp_config_read(self.root)
+                    with self.assertRaisesRegex(mgmt.SettingsError, 'timeout'):
+                        mgmt.mcp_config_write(self.root, state['revision'], {**state['mcp'], 'timeout': bad})
+            # Entry-level timeouts follow the same rule: the object keys are the three runtime keys only.
+            with self.assertRaisesRegex(mgmt.SettingsError, 'timeout'):
+                mgmt.mcp_put(self.root, 'exa', {'type': 'remote', 'url': 'https://mcp.exa.ai/mcp',
+                                                'timeout': {'startup': 1, 'bogus': 2}})
+            mgmt.mcp_put(self.root, 'exa', {'type': 'remote', 'url': 'https://mcp.exa.ai/mcp', 'timeout': 3000})
+            mgmt.mcp_put(self.root, 'exa', {'type': 'remote', 'url': 'https://mcp.exa.ai/mcp', 'timeout': obj})
+        stored = json.loads((self.config / 'opencode.json').read_text(encoding='utf-8'))
+        self.assertEqual(stored['mcp']['timeout'], obj)
+        self.assertEqual(stored['mcp']['servers']['exa']['timeout'], obj)
+
+    def test_every_header_and_environment_value_is_hidden_whatever_its_name(self):
+        # B3: a header or environment value is a secret whatever its key (X-Custom-Pat, GITHUB_PAT).
+        secret_header, secret_env = 'hdr-value-XYZ', 'env-value-QRS'
+        path = self.write_config({'mcp': {'servers': {
+            'remote-one': {'type': 'remote', 'url': 'https://mcp.example.test/mcp',
+                           'headers': {'X-Custom-Pat': secret_header, 'Accept': 'text/plain'}},
+            'local-one': {'type': 'local', 'command': ['echo', 'x'], 'environment': {'GITHUB_PAT': secret_env}}}}})
+        with mock.patch.object(mgmt, 'runtime_call', side_effect=self.stub):
+            shown = mgmt.mcp_config_read(self.root)
+            text = json.dumps(shown) + json.dumps(mgmt.mcp_list(self.root))
+            self.assertNotIn(secret_header, text)
+            self.assertNotIn(secret_env, text)
+            self.assertEqual(shown['mcp']['servers']['remote-one']['headers']['X-Custom-Pat'], mgmt.REDACTED)
+            self.assertEqual(shown['mcp']['servers']['local-one']['environment']['GITHUB_PAT'], mgmt.REDACTED)
+            # The displayed entries PUT back unchanged keep the stored values, by key.
+            mgmt.mcp_put(self.root, 'remote-one', shown['mcp']['servers']['remote-one'])
+            mgmt.mcp_put(self.root, 'local-one', shown['mcp']['servers']['local-one'])
+            stored = json.loads(path.read_text(encoding='utf-8'))
+            self.assertEqual(stored['mcp']['servers']['remote-one']['headers'],
+                             {'X-Custom-Pat': secret_header, 'Accept': 'text/plain'})
+            self.assertEqual(stored['mcp']['servers']['local-one']['environment'], {'GITHUB_PAT': secret_env})
+            # A real new value replaces the stored one; a placeholder for a key with no stored value is refused.
+            mgmt.mcp_put(self.root, 'local-one', {'type': 'local', 'command': ['echo', 'x'],
+                                                  'environment': {'GITHUB_PAT': 'new-env-value'}})
+            with self.assertRaisesRegex(mgmt.SettingsError, 'no stored value'):
+                mgmt.mcp_put(self.root, 'local-one', {'type': 'local', 'command': ['echo', 'x'],
+                                                      'environment': {'NEW_NAME': mgmt.REDACTED}})
+        stored = json.loads(path.read_text(encoding='utf-8'))
+        self.assertEqual(stored['mcp']['servers']['local-one']['environment'], {'GITHUB_PAT': 'new-env-value'})
+
+    def test_a_url_holding_the_placeholder_that_is_not_the_masked_stored_url_is_refused(self):
+        # N1: a url with the asterisks must never be stored; the operator re-enters the full URL.
+        path = self.write_config({'mcp': {'servers': {'exa': {'type': 'remote',
+                                                              'url': 'https://mcp.example.test/mcp?key=n1-secret'}}}})
+        before = path.read_bytes()
+        with mock.patch.object(mgmt, 'runtime_call', side_effect=self.stub):
+            for url in ('https://mcp.example.test/mcp?key=********', 'https://mcp.example.test/mcp?a=1&key=********',
+                        'https://other.example.test/mcp?********'):
+                with self.subTest(url=url), self.assertRaisesRegex(mgmt.SettingsError, 're-enter'):
+                    mgmt.mcp_put(self.root, 'exa', {'type': 'remote', 'url': url})
+            with self.assertRaisesRegex(mgmt.SettingsError, 're-enter'):
+                mgmt.mcp_put(self.root, 'fresh', {'type': 'remote', 'url': 'https://x.example.test/mcp?********'})
+            self.assertEqual(path.read_bytes(), before)
+            # The masked URL exactly as displayed still restores the stored URL (the existing rule).
+            shown = mgmt.mcp_config_read(self.root)['mcp']['servers']['exa']
+            mgmt.mcp_put(self.root, 'exa', {'type': 'remote', 'url': shown['url']})
+        stored = json.loads(path.read_text(encoding='utf-8'))
+        self.assertEqual(stored['mcp']['servers']['exa']['url'], 'https://mcp.example.test/mcp?key=n1-secret')
+
+    def test_with_no_file_the_defaults_show_and_the_first_write_keeps_them(self):
+        # N4: no managed file is a fresh install (the launcher creates the defaults at first start): the defaults show
+        # before that, and a write before the first start keeps exa and context7.
+        path = self.config / 'opencode.json'
+        self.assertFalse(path.exists())
+        with mock.patch.object(mgmt, 'runtime_call', side_effect=mgmt.RuntimeUnavailable('down')):
+            listed = mgmt.mcp_list(self.root)
+            self.assertEqual([s['name'] for s in listed['servers']], ['context7', 'exa'])
+            self.assertIsNotNone(listed['runtime_error'])
+            mgmt.mcp_put(self.root, 'local-tool', {'type': 'local', 'command': ['echo', 'x']})
+        stored = json.loads(path.read_text(encoding='utf-8'))
+        self.assertEqual(stored['mcp']['servers'], {
+            'exa': {'type': 'remote', 'url': 'https://mcp.exa.ai/mcp'},
+            'context7': {'type': 'remote', 'url': 'https://mcp.context7.com/mcp'},
+            'local-tool': {'type': 'local', 'command': ['echo', 'x']}})
+
+    def test_accepts_the_runtime_keys_cwd_identity_and_oauth_extras_and_types_them(self):
+        # N5: cwd (local), identity (remote) and the oauth callback_port and auth_server_metadata_url are accepted.
+        self.write_config({})
+        remote_oauth = {'type': 'remote', 'url': 'https://mcp.example.test/mcp',
+                        'oauth': {'client_id': 'cid', 'callback_port': 8765,
+                                  'auth_server_metadata_url': 'https://auth.example.test/.well-known'}}
+        with mock.patch.object(mgmt, 'runtime_call', side_effect=self.stub):
+            mgmt.mcp_put(self.root, 'local-cwd', {'type': 'local', 'command': ['echo'], 'cwd': 'tools/dir'})
+            mgmt.mcp_put(self.root, 'remote-id', {'type': 'remote', 'url': 'https://mcp.example.test/mcp',
+                                                  'identity': 'corp-id'})
+            mgmt.mcp_put(self.root, 'remote-oauth', remote_oauth)
+            base = {'type': 'remote', 'url': 'https://mcp.example.test/mcp'}
+            bad = [
+                ('local-cwd2', {'type': 'local', 'command': ['x'], 'cwd': 5}, 'cwd'),
+                ('local-cwd3', {'type': 'local', 'command': ['x'], 'cwd': ''}, 'cwd'),
+                ('remote-id2', {**base, 'identity': 7}, 'identity'),
+                ('local-id', {'type': 'local', 'command': ['x'], 'identity': 'corp-id'}, 'remote servers only'),
+                ('port-zero', {**base, 'oauth': {'callback_port': 0}}, 'callback_port'),
+                ('port-bool', {**base, 'oauth': {'callback_port': True}}, 'callback_port'),
+                ('port-high', {**base, 'oauth': {'callback_port': 70000}}, 'callback_port'),
+                ('auth-ftp', {**base, 'oauth': {'auth_server_metadata_url': 'ftp://auth.example.test'}},
+                 'auth_server_metadata_url'),
+                ('oauth-unknown', {**base, 'oauth': {'token': 'x'}}, 'oauth'),
+            ]
+            for name, body, message in bad:
+                with self.subTest(name=name), self.assertRaisesRegex(mgmt.SettingsError, message):
+                    mgmt.mcp_put(self.root, name, body)
+        stored = json.loads((self.config / 'opencode.json').read_text(encoding='utf-8'))
+        self.assertEqual(stored['mcp']['servers']['local-cwd']['cwd'], 'tools/dir')
+        self.assertEqual(stored['mcp']['servers']['remote-id']['identity'], 'corp-id')
+        self.assertEqual(stored['mcp']['servers']['remote-oauth']['oauth']['callback_port'], 8765)
+
     def test_providers_list_excludes_mcp_integrations(self):
         catalog = {'data': [{'id': 'groq', 'name': 'Groq'},
                             {'id': 'mcp_0123456789abcdef', 'name': 'Exa', 'metadata': {'source': 'mcp'}}]}

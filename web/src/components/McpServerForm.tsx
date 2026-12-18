@@ -6,7 +6,7 @@ import { errorText } from '../api/errors';
 import { useDeleteMcp, useSaveMcp } from '../api/queries';
 import { ConfirmButton } from './ConfirmButton';
 import { Notice } from './Notice';
-import { entryFromDraft, hasStoredKey, draftProblems, keyHeaderFor, MCP_RESERVED, REDACTED, visibleHeaders,
+import { draftFromEntry, entryFromDraft, hasStoredKey, draftProblems, isMaskedUrl, keyHeaderFor, MCP_RESERVED, REDACTED,
   type KeyAction, type KeyValue, type McpDraft, type McpProblem } from './mcpForm';
 
 type Props = {
@@ -17,27 +17,6 @@ type Props = {
   onDeleted?: () => void;
 };
 
-/** The form's entry for a stored server (or an empty new one). Stored placeholders come back as they were shown. */
-function draftFrom(existing: McpServer | null): McpDraft {
-  const entry = (existing?.entry ?? {}) as Record<string, unknown>;
-  const env = (entry.environment ?? {}) as Record<string, unknown>;
-  return {
-    name: existing?.name ?? '',
-    type: entry.type === 'remote' ? 'remote' : 'local',
-    commandText: Array.isArray(entry.command) ? entry.command.map(String).join('\n') : '',
-    environment: Object.entries(env).map(([key, value]) => ({ key, value: String(value) })),
-    url: typeof entry.url === 'string' ? entry.url : '',
-    headers: visibleHeaders(existing?.name ?? '', (entry.headers ?? {}) as Record<string, unknown>),
-    useOauth: entry.oauth !== undefined && entry.oauth !== false,
-    timeoutText: typeof entry.timeout === 'number' ? String(entry.timeout) : '',
-    codemode: entry.codemode !== false,
-    disabled: entry.disabled === true,
-    keyAction: 'keep' as KeyAction,
-    // The stored key is never shown: the field stays empty and the note says a key is stored.
-    apiKey: '',
-  };
-}
-
 /**
  * Add or edit one native MCP server. The form sends the whole entry: keys the form does not own (protocol, pool, the
  * OAuth object) come from the stored entry, and stored secrets go back as the placeholder, which the server restores.
@@ -46,7 +25,7 @@ function draftFrom(existing: McpServer | null): McpDraft {
 export function McpServerForm({ existing, csrfToken, onSaved, onDeleted }: Props) {
   const { t } = useTranslation();
   const isNew = existing === null;
-  const [draft, setDraft] = useState<McpDraft>(() => draftFrom(existing));
+  const [draft, setDraft] = useState<McpDraft>(() => draftFromEntry(existing?.name ?? '', (existing?.entry ?? null) as Record<string, unknown> | null));
   const [problems, setProblems] = useState<McpProblem[]>([]);
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -122,6 +101,7 @@ export function McpServerForm({ existing, csrfToken, onSaved, onDeleted }: Props
         ) : (
           <>
             <TextInput label={t('mcp.url')} value={draft.url} type="url" required autoComplete="off"
+              description={isMaskedUrl(draft.url) ? t('mcp.urlMaskedHint') : undefined}
               error={problems.includes('url') ? problemText.url : undefined}
               onChange={(event) => set('url', event.currentTarget.value)} />
             {keyHeader ? (

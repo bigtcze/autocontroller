@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { entryFromDraft, toggledEntry, stripToolPrefix, type McpDraft } from './mcpForm';
+import { draftFromEntry, entryFromDraft, toggledEntry, stripToolPrefix, type McpDraft } from './mcpForm';
 
 const REMOTE: McpDraft = {
   name: 'context7', type: 'remote', commandText: '', environment: [], url: 'https://mcp.context7.com/mcp',
@@ -26,6 +26,29 @@ describe('entry from the form', () => {
     const stored = { type: 'remote', url: REMOTE.url, pool: true, oauth: { client_id: 'id' }, codemode: true };
     const entry = entryFromDraft('context7', { ...REMOTE, codemode: false, useOauth: true }, stored);
     expect(entry).toMatchObject({ pool: true, oauth: { client_id: 'id' }, codemode: false });
+  });
+});
+
+describe('OAuth switch', () => {
+  const stored = { type: 'remote', url: 'https://example.test/mcp' };
+
+  it('starts on for a stored remote entry with no oauth key, and off only for oauth false', () => {
+    expect(draftFromEntry('docs', stored).useOauth).toBe(true);
+    expect(draftFromEntry('docs', { ...stored, oauth: false }).useOauth).toBe(false);
+    expect(draftFromEntry('docs', { ...stored, oauth: { client_id: 'id' } }).useOauth).toBe(true);
+    expect(draftFromEntry('docs', null).useOauth).toBe(true);
+  });
+
+  it('writes no oauth key when on and the stored entry has none, or stored false (runtime auto-detects)', () => {
+    expect(entryFromDraft('docs', { ...REMOTE, useOauth: true }, stored)).not.toHaveProperty('oauth');
+    expect(entryFromDraft('docs', { ...REMOTE, useOauth: true }, { ...stored, oauth: false })).not.toHaveProperty('oauth');
+  });
+
+  it('keeps a stored OAuth object when on, and writes false when off', () => {
+    const object = { client_id: 'id' };
+    expect(entryFromDraft('docs', { ...REMOTE, useOauth: true }, { ...stored, oauth: object }).oauth).toEqual(object);
+    expect(entryFromDraft('docs', { ...REMOTE, useOauth: false }, { ...stored, oauth: object }).oauth).toBe(false);
+    expect(entryFromDraft('docs', { ...REMOTE, useOauth: false }, stored).oauth).toBe(false);
   });
 });
 

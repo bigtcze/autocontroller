@@ -1167,6 +1167,20 @@ class McpServerTests(_Base):
         rows = mgmt._mcp_runtime_rows(self.mgmt_root)
         self.assertIn('task', rows, 'the managed task server stays present beside the optional servers')
 
+    def test_a_server_added_while_running_connects_by_the_config_watch_without_a_reload(self):
+        import management as mgmt
+        self.rt.start()
+        self._wait_for(lambda st: (st.get('stdio-fixture') or {}).get('status') == 'connected')
+        real_runtime_call = mgmt.runtime_call
+        with mock.patch.object(mgmt, 'runtime_call', wraps=real_runtime_call) as spy:
+            # A new server (a different name) is written to the file while the runtime runs. No reload is requested.
+            mgmt.mcp_put(self.mgmt_root, 'watched-fixture',
+                         {'type': 'local', 'command': [sys.executable, str(self.fixture_path)]})
+            out = self._wait_for(lambda st: (st.get('watched-fixture') or {}).get('status') == 'connected', seconds=60)
+        self.assertEqual((next(s for s in out['servers'] if s['name'] == 'watched-fixture')['status'] or {})
+                         .get('status'), 'connected', out)
+        self.assertEqual([c for c in spy.call_args_list if c.args[2] == '/api/location/reload'], [])
+
 
 if __name__ == '__main__':
     unittest.main()

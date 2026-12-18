@@ -163,6 +163,50 @@ describe('MCP tools and test', () => {
   });
 });
 
+describe('MCP OAuth switch and URL hint', () => {
+  const PLAIN_REMOTE = {
+    name: 'docs-remote', source: 'native', entry: { type: 'remote', url: 'https://example.test/mcp' }, status: null,
+  };
+  const MASKED_REMOTE = {
+    name: 'masked-remote', source: 'native', entry: { type: 'remote', url: 'https://********@example.test/mcp' }, status: null,
+  };
+
+  it('leaves oauth absent when editing a remote entry that has no oauth key', async () => {
+    const { calls } = renderMcp({
+      'GET /api/v1/mcp': () => json({ revision: 'rev-1', servers: [PLAIN_REMOTE], runtime_error: null }),
+      'PUT /api/v1/mcp/docs-remote': () => json({ name: 'docs-remote', entry: PLAIN_REMOTE.entry }),
+    });
+    await userEvent.click(await screen.findByRole('button', { name: /^docs-remote/ }));
+    // No oauth key means the runtime auto-detects OAuth, so the switch is on.
+    expect((await screen.findByRole('switch', { name: /OAuth sign-in/ }) as HTMLInputElement).checked).toBe(true);
+    await userEvent.click(screen.getByRole('button', { name: 'Save server' }));
+    await waitFor(() => expect(calls.some((c) => c.key === 'PUT /api/v1/mcp/docs-remote')).toBe(true));
+    const body = JSON.parse(calls.find((c) => c.key === 'PUT /api/v1/mcp/docs-remote')!.body);
+    expect(body).not.toHaveProperty('oauth');
+  });
+
+  it('sends oauth false when the OAuth switch is turned off', async () => {
+    const { calls } = renderMcp({
+      'GET /api/v1/mcp': () => json({ revision: 'rev-1', servers: [PLAIN_REMOTE], runtime_error: null }),
+      'PUT /api/v1/mcp/docs-remote': () => json({ name: 'docs-remote', entry: PLAIN_REMOTE.entry }),
+    });
+    await userEvent.click(await screen.findByRole('button', { name: /^docs-remote/ }));
+    await userEvent.click(await screen.findByRole('switch', { name: /OAuth sign-in/ }));
+    await userEvent.click(screen.getByRole('button', { name: 'Save server' }));
+    await waitFor(() => expect(calls.some((c) => c.key === 'PUT /api/v1/mcp/docs-remote')).toBe(true));
+    const body = JSON.parse(calls.find((c) => c.key === 'PUT /api/v1/mcp/docs-remote')!.body);
+    expect(body.oauth).toBe(false);
+  });
+
+  it('explains that a masked URL must be re-entered to change it', async () => {
+    renderMcp({
+      'GET /api/v1/mcp': () => json({ revision: 'rev-1', servers: [MASKED_REMOTE], runtime_error: null }),
+    });
+    await userEvent.click(await screen.findByRole('button', { name: /^masked-remote/ }));
+    expect(await screen.findByText(/Re-enter the full URL to change it/)).toBeTruthy();
+  });
+});
+
 describe('MCP advanced JSON', () => {
   it('reloads the document on a 409 conflict and tells the user to review it', async () => {
     let reads = 0;

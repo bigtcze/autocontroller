@@ -81,10 +81,12 @@ instance.
   Data flow: `runtime.lock.json` → `runtime fetch`/`install` (SHA256 and size
   checked) → `<install>/runtime/` → `runtime serve` → `state/runtime/`.
 - **Web service** (#119): listens on `web.bind` (default `0.0.0.0`) and trusts `X-Forwarded-*` only from peers in
-  `web.trusted_proxies`. Every API route except health, setup, login and schema pages needs a session; mutations
-  need JSON, a matching Origin and CSRF. Sessions are in memory and dropped on web restart. Writes go through the
-  same lifecycle gates as the CLI (`lifecycle.lock`, `onboarding.lock`). `apply` runs as the transient unit
-  `autocontroller-apply` via `systemd-run`, using `/usr/bin/python3`. See `docs/WEB.md`.
+  `web.trusted_proxies`. Web admin access equals arbitrary command execution as the controller user: the MCP pages
+  save local `command` entries (owner-authorized scope of Issue #123) that run as that user in every live runtime
+  location, so the administrator is trusted with the controller's account. Every API route except health, setup,
+  login and schema pages needs a session; mutations need JSON, a matching Origin and CSRF. Sessions are in memory
+  and dropped on web restart. Writes go through the same lifecycle gates as the CLI (`lifecycle.lock`,
+  `onboarding.lock`). `apply` runs as the transient unit `autocontroller-apply` via `systemd-run`, using `/usr/bin/python3`. See `docs/WEB.md`.
 - **CI**: `required.yml` runs untrusted PR code only under `pull_request` with
   read-only `contents` permission and no secrets.
 

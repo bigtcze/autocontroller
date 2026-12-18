@@ -75,6 +75,30 @@ export function visibleHeaders(name: string, stored: Record<string, unknown> | u
     .map(([key, value]) => ({ key, value: String(value) }));
 }
 
+/**
+ * The draft for a stored server (or an empty new one). Stored placeholders come back as they were shown. A missing
+ * `oauth` key means the runtime auto-detects OAuth, so the switch starts on; only `oauth: false` starts it off.
+ */
+export function draftFromEntry(name: string, stored: Record<string, unknown> | null): McpDraft {
+  const entry = stored ?? {};
+  const env = (entry.environment ?? {}) as Record<string, unknown>;
+  return {
+    name,
+    type: entry.type === 'remote' ? 'remote' : 'local',
+    commandText: Array.isArray(entry.command) ? entry.command.map(String).join('\n') : '',
+    environment: Object.entries(env).map(([key, value]) => ({ key, value: String(value) })),
+    url: typeof entry.url === 'string' ? entry.url : '',
+    headers: visibleHeaders(name, (entry.headers ?? {}) as Record<string, unknown>),
+    useOauth: entry.oauth !== false,
+    timeoutText: typeof entry.timeout === 'number' ? String(entry.timeout) : '',
+    codemode: entry.codemode !== false,
+    disabled: entry.disabled === true,
+    keyAction: 'keep',
+    // The stored key is never shown: the field stays empty and the note says a key is stored.
+    apiKey: '',
+  };
+}
+
 /** Whether a stored entry holds the key header (its value is then the placeholder). */
 export function hasStoredKey(name: string, stored: Record<string, unknown> | undefined): boolean {
   const owned = keyHeaderFor(name)?.header.toLowerCase();

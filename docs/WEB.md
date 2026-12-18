@@ -128,10 +128,12 @@ A fresh install has two remote defaults, **Exa** (`exa`) and **Context7** (`cont
   masked values come back as placeholders and the server restores the stored values.
 - **Add and edit.** A new name is 1 to 63 characters of a-z, 0-9 and hyphens; `task` is reserved. A local server takes
   its command one argument per line (no shell: a line is never split on spaces or quotes) and environment variables as
-  key/value rows. A remote server takes its URL and header rows, a "use OAuth sign-in" switch (off writes `oauth: false`),
-  and a timeout in milliseconds (optional). Code mode is on by default. Keys the form does not show (for example
-  `protocol`, `pool`, or an OAuth object set in advanced JSON) are kept on save. Stored header and environment values
-  show only as the placeholder, never as the real value.
+  key/value rows. A remote server takes its URL and header rows, a timeout in milliseconds (optional), and a "use OAuth
+  sign-in" switch. OAuth is automatic unless turned off: a server with no `oauth` key keeps it absent, and the runtime
+  then detects OAuth on its own. Only `oauth: false` turns it off, so the switch writes that value when it is off.
+  Code mode is on by default. Keys the form does not show (for example `protocol`, `pool`, `cwd`, `identity`, or an
+  OAuth object set in advanced JSON) are kept on save. Every header and environment value shows only as the
+  placeholder, whatever its name (`X-Custom-Pat` and `GITHUB_PAT` included), never as the real value.
 - **Exa and Context7 key (optional).** Both servers work without a key, with rate limits. For `exa` the key is sent in
   the `x-api-key` header; for `context7` it is sent as `Authorization: Bearer <key>`. The key is stored in the private
   managed config. The page never shows it again: it says a key is stored and leaves the field empty. Typing a new key
@@ -148,8 +150,12 @@ A fresh install has two remote defaults, **Exa** (`exa`) and **Context7** (`cont
   same revision check as AI Providers: a save from an outdated view (409) reloads the document and asks you to review it.
 - **Changes take effect on their own.** The runtime watches the managed config and reconnects a changed server within a
   few seconds, so no Apply is needed and the status may show Pending first. The list refetches after every write.
-- A local server runs its command as the account that runs the controller. The MCP pages are for the signed-in
-  administrator only.
+- **Opening the page connects servers.** The list and the status reads use the private management location
+  (`state/web/mcp`), and the runtime connects every enabled server in that location. Each enabled local server
+  therefore gets one extra process there, even if no project uses it. Disabled servers start nothing.
+- **A local server runs a command as the controller's account.** The command runs on save, and again at every runtime
+  start or reconnect, in every live runtime location. Web admin access is arbitrary command execution as the account
+  that runs the controller. Add a local server only if you would run that command yourself.
 
 Not in this page: the setup wizard (Issue #126).
 
@@ -310,6 +316,12 @@ public TLS terminates there.
   bound to the session.
 - Responses carry security headers. API responses are `Cache-Control: no-store` unless the route sets its own policy
   (the event stream uses `no-cache`).
+- **Web admin access is command execution.** The MCP pages can save a local server whose `command` runs as the
+  controller's account, in every live runtime location. Anyone who can sign in to the web service can run arbitrary
+  commands as that account, so sign-in is as sensitive as shell access. The default `bind` is `0.0.0.0` (every
+  interface), so the service is reachable from the network unless you change it. Bind it to `127.0.0.1` (loopback)
+  behind a reverse proxy on the same host, or to a private interface with a firewall that allows only the proxy or
+  your own addresses. Keep the admin password strong.
 - Settings never return secrets: stored values are shown as `********` and a submitted placeholder keeps the stored
   value. A key is credential-named when the env-name rule matches, when its last word is a credential word
   (`key`, `token`, `secret`, `password`, `auth`, `cookie`, `passphrase`, `pwd` and similar), or when it ends in `apikey`.
@@ -356,15 +368,27 @@ any native server, and see each server's real status from the runtime.
   and `status` is null, so the config still shows.
 - `PUT mcp/{name}` validates one native entry and writes it. A name is 1 to 63 characters of a-z, 0-9 and hyphens, and
   `task` is reserved. Only the server's own keys are accepted; `enabled` is refused (use `disabled`). Local servers need
-  a non-empty `command`; remote servers need an absolute http(s) `url` with no userinfo. Every other key and every
-  legacy entry is kept. Redacted placeholders and the masked URL restore the stored values.
+  a non-empty `command` and may set `cwd` (text) and `environment`; remote servers need an absolute http(s) `url` with
+  no userinfo and may set `identity` (the text id of an `identities` entry). An `oauth` object takes `client_id`,
+  `client_secret`, `scope`, `redirect_uri`, `callback_port` (an integer from 1 to 65535) and
+  `auth_server_metadata_url` (an http(s) URL); `oauth: false` turns automatic detection off, and an absent key keeps
+  it on. Every other key and every legacy entry is kept. Redacted placeholders restore the stored values by key. A
+  `url` that still holds the placeholder `********` (other than the masked stored URL exactly as displayed) is
+  refused with a message asking for the full URL, so asterisks are never stored.
+- `timeout` is the runtime's setting, not a server: `mcp.timeout` is a positive number of milliseconds, or an object
+  with `startup`, `catalog` and `execution` (each positive). The same rule applies to an entry's `timeout`. It is
+  never listed as a server, and it passes through display unchanged.
 - `DELETE mcp/{name}` removes one native server (`not_found` for a legacy or absent name).
-- `GET mcp/{name}/tools` lists the tools one connected server exposes, from a throwaway session that always
-  deletes itself. The session denies `execute`, so no tool runs. A server that is not connected returns no tools.
+- `GET mcp/{name}/tools` lists the tools one connected server exposes, from a throwaway session that the server deletes
+  best-effort after the read (a failed delete is ignored; the session holds no state the operator uses). The session
+  denies `execute`, so no tool runs. A server that is not connected returns no tools.
 - `POST mcp/{name}/test` asks the runtime to connect one enabled server now and reports its status after a bounded wait.
   A disabled server is refused (`invalid_settings`).
 - `GET`/`PUT mcp-config` edit the whole `mcp` object (advanced JSON). A stale `revision` is a conflict (409), and `task`
-  is refused.
+  is refused. Legacy flat entries are validated only as objects; a masked URL or placeholder in them restores the
+  stored value, as for native entries. An unchanged read-then-write keeps the stored bytes semantically equal.
+- With no managed file yet (a fresh install before its first start), the API shows and writes on the defaults, so
+  `exa` and `context7` are kept.
 
 A write never reloads the runtime: it watches the file and reconnects a changed server. MCP edits do not change the
 providers digest, so they never mark providers as pending. Remote servers register integrations `mcp_<16 hex>`; they are
