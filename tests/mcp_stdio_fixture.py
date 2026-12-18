@@ -6,6 +6,7 @@ opens a network connection.
 """
 import json
 import sys
+import time
 
 TOOL = {'name': 'echo_fixture', 'description': 'Returns its text argument (test fixture).',
         'inputSchema': {'type': 'object', 'properties': {'text': {'type': 'string'}}, 'required': ['text']}}
@@ -27,6 +28,8 @@ def reply(request):
 
 
 def main():
+    # An optional argument `--initialize-delay SECONDS` makes the handshake slow, deterministically (connect timing).
+    delay = float(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[1] == '--initialize-delay' else 0.0
     for line in sys.stdin:
         line = line.strip()
         if not line:
@@ -37,6 +40,8 @@ def main():
             continue
         if 'id' not in request:  # notifications (e.g. notifications/initialized) get no reply
             continue
+        if request.get('method') == 'initialize' and delay:
+            time.sleep(delay)
         sys.stdout.write(json.dumps(reply(request)) + '\n')
         sys.stdout.flush()
 

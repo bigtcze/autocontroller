@@ -2770,7 +2770,13 @@ def mcp_test(install_root: Path, name: str) -> dict:
     """POST mcp/{name}/test: ask the runtime to connect one enabled server now and report its status after a bounded
     poll. A disabled server is refused. The runtime reports `pending` while a connect is in flight (the statuses are
     connected, pending, disabled, failed and needs_auth). A poll that never settles returns the last real status, or
-    `{'status': 'pending'}` when the runtime has reported none: a pending answer is never success."""
+    `{'status': 'pending'}` when the runtime has reported none: a pending answer is never success.
+
+    The runtime's connect call blocks until the server's handshake settles (measured on the pinned runtime, OpenCode
+    2.5.1, with an 8 s stdio handshake: the connect call timed out at RUNTIME_TIMEOUT while the handshake completed in the
+    background and the status read showed connected). A connect that times out
+    is therefore not a refusal: the status poll below decides. A runtime that is really down still fails that poll
+    (RuntimeUnavailable, a 503)."""
     raw, doc = _read_managed(install_root)
     servers = _mcp_servers(doc)
     if name not in servers or name == MCP_RESERVED:
@@ -2784,6 +2790,8 @@ def mcp_test(install_root: Path, name: str) -> dict:
                      query=_mcp_query(install_root))
     except ProviderError as exc:
         raise _scrubbed_runtime_error(exc, entry) from None
+    except RuntimeUnavailable:
+        pass  # a connect still in flight past RUNTIME_TIMEOUT: the status poll below reports it (or fails if down)
     while True:
         status = _mcp_status_of(_mcp_runtime_rows(install_root, deadline).get(name), entry)
         settled = status is not None and status.get('status') not in (None, 'pending')

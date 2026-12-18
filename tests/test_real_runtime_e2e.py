@@ -1164,8 +1164,20 @@ class McpServerTests(_Base):
         info = self.rt.api_json('GET', '/api/info')
         self.assertTrue(info.get('version'), info)
         # Read through the management location (the same list the product shows), not the bare checkout directory.
-        rows = mgmt._mcp_runtime_rows(self.mgmt_root)
+        rows = mgmt._mcp_runtime_rows(self.mgmt_root, time.monotonic() + mgmt.MCP_STATUS_DEADLINE_SECONDS)
         self.assertIn('task', rows, 'the managed task server stays present beside the optional servers')
+
+    def test_a_slow_handshake_is_pending_or_connected_never_a_refusal(self):
+        # The pinned runtime's connect call blocks past RUNTIME_TIMEOUT on an 8 s handshake: mcp_test must answer with the
+        # server's status (pending, or connected once the poll sees it), never a 503.
+        import management as mgmt
+        self.rt.start()
+        self._wait_for(lambda st: (st.get('stdio-fixture') or {}).get('status') == 'connected')
+        mgmt.mcp_put(self.mgmt_root, 'slow-fixture',
+                     {'type': 'local', 'command': [sys.executable, str(self.fixture_path), '--initialize-delay', '8']})
+        self._wait_for(lambda st: st.get('slow-fixture') is not None, seconds=60)
+        out = mgmt.mcp_test(self.mgmt_root, 'slow-fixture')
+        self.assertIn(out['status']['status'], ('pending', 'connected'), out)
 
     def test_a_server_added_while_running_connects_by_the_config_watch_without_a_reload(self):
         import management as mgmt

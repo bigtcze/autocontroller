@@ -2260,6 +2260,28 @@ class McpServerTests(unittest.TestCase):
         self.assertEqual(out, {'name': 'exa', 'status': {'status': 'failed', 'error': 'connect refused'}, 'tools': []})
         self.assertEqual([c for c in self.calls if c[1] == '/api/session'], [])
 
+    def test_a_connect_that_outlasts_the_runtime_timeout_is_pending_not_a_refusal(self):
+        # A slow handshake blocks the connect call past RUNTIME_TIMEOUT. The server is still connecting: the answer is
+        # its status when the poll sees one (pending here), never a 503. A runtime that is down fails the poll: still 503.
+        self.write_config({'mcp': {'servers': {'exa': {'type': 'remote', 'url': 'https://mcp.exa.ai/mcp'}}}})
+        rows = [[{'name': 'exa', 'status': {'status': 'pending'}}], [{'name': 'exa', 'status': {'status': 'connected'}}]]
+
+        def slow_connect(install_root, method, path, body=None, timeout=None, query=''):
+            if path == '/api/experimental/mcp/exa/connect':
+                raise mgmt.RuntimeUnavailable('runtime did not answer: TimeoutError')
+            if path == '/api/mcp':
+                return {'data': rows.pop(0) if len(rows) > 1 else rows[0]}
+            raise mgmt.RuntimeUnavailable('unexpected ' + path)
+        with mock.patch.object(mgmt, 'runtime_call', side_effect=slow_connect), \
+                mock.patch.object(mgmt, 'MCP_STATUS_POLL_SECONDS', 0.0):
+            self.assertEqual(mgmt.mcp_test(self.root, 'exa')['status'], {'status': 'connected'})
+
+        def down(install_root, method, path, body=None, timeout=None, query=''):
+            raise mgmt.RuntimeUnavailable('runtime did not answer: ConnectionRefusedError')
+        with mock.patch.object(mgmt, 'runtime_call', side_effect=down), \
+                self.assertRaises(mgmt.RuntimeUnavailable):
+            mgmt.mcp_test(self.root, 'exa')
+
     def test_test_refuses_a_disabled_server_without_calling_the_runtime(self):
         self.write_config({'mcp': {'servers': {'exa': {'type': 'remote', 'url': 'https://mcp.exa.ai/mcp',
                                                        'disabled': True}}}})
