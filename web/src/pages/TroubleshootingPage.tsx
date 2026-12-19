@@ -330,6 +330,7 @@ function LogsSection({ section, t }: { section: unknown; t: TFunction }) {
         ) : null}
         {available === true && items.length === 0 ? <Text size="sm" c="dimmed">{t('troubleshooting.logsEmpty')}</Text> : null}
         {available === true ? <Text size="sm" c="dimmed">{t('troubleshooting.logsAvailable')}</Text> : null}
+        {available === true && logs?.truncated === true ? <Text size="sm" c="dimmed">{t('troubleshooting.logsMore')}</Text> : null}
         {items.slice(0, 20).map((entry, index) => {
           const row = asDict(entry) ?? {};
           return (

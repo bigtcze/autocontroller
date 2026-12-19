@@ -1915,7 +1915,12 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
-        /** UnifiedLogsOut */
+        /**
+         * UnifiedLogsOut
+         * @description One log page, always newest first. `older` is the OLDEST row the walk examined and `newest` the NEWEST row it
+         *     examined (examined, not only shown: a page of non-matching rows still moves both cursors). Pass `older` to page
+         *     back and `newest` as `after` to follow live. `truncated` means a further page may exist within the bounds.
+         */
         UnifiedLogsOut: {
             /** Available */
             available: boolean;
@@ -2534,8 +2539,8 @@ export interface operations {
                 sources?: string | null;
                 project?: string | null;
                 severity?: string | null;
-                since?: string | null;
-                until?: string | null;
+                since?: number | null;
+                until?: number | null;
                 after?: string | null;
                 older?: string | null;
                 limit?: number;

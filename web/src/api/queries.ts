@@ -848,8 +848,9 @@ export type LogQuery = {
   sources?: string;
   project?: string;
   severity?: string;
-  since?: string;
-  until?: string;
+  /** Epoch seconds (the page converts the typed time). */
+  since?: number;
+  until?: number;
   older?: string;
   after?: string;
 };

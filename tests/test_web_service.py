@@ -103,6 +103,11 @@ for arg in sys.argv[1:]:
     if not arg.startswith(known + MATCH) and arg not in ('json', '--user', '+'):
         print(f'fake journalctl: unexpected argument {arg!r}', file=sys.stderr)
         sys.exit(2)
+# journalctl 'Please specify only one of --since=, --cursor=, --cursor-file=, and --after-cursor=' (exit 1): the real CLI
+# refuses --since together with a cursor, so the shim does too.
+if any(a.startswith('--since=') for a in sys.argv[1:]) and any(a.startswith(('--cursor=', '--after-cursor=')) for a in sys.argv[1:]):
+    print('Please specify only one of --since=, --cursor=, --cursor-file=, and --after-cursor=', file=sys.stderr)
+    sys.exit(1)
 # Journal match semantics: matches on one field are ORed; different fields in a group are ANDed; `+` ORs the groups.
 GROUPS = [[]]
 for arg in sys.argv[1:]:
@@ -138,6 +143,14 @@ if path and os.path.exists(path):
                 lines = lines[start:] if arg.startswith('--cursor=') else lines[start + 1:]
     # Like journalctl matches (applied before --lines): the unit attribution fields, as described above.
     lines = [line for line in lines if keep(json.loads(line))]
+    # Like journalctl --since=@N / --until=@N (epoch seconds, inclusive): bounds against __REALTIME_TIMESTAMP (µs).
+    for arg in sys.argv[1:]:
+        if arg.startswith('--since=@'):
+            bound = int(arg.split('@', 1)[1]) * 1_000_000
+            lines = [line for line in lines if int(json.loads(line)['__REALTIME_TIMESTAMP']) >= bound]
+        elif arg.startswith('--until=@'):
+            bound = int(arg.split('@', 1)[1]) * 1_000_000
+            lines = [line for line in lines if int(json.loads(line)['__REALTIME_TIMESTAMP']) <= bound]
     # Like journalctl --lines=N: at most N entries after the cursor/reverse handling.
     for arg in sys.argv[1:]:
         if arg.startswith('--lines='):
@@ -1364,6 +1377,20 @@ class SessionStreamSlotTests(unittest.TestCase):
         "except OSError:\n"
         "    pass\n"
         "print('send-failed', streams['open'])\n"
+        "# N2: a worker still in flight keeps the slot past the response's end; its completion frees exactly one place.\n"
+        "streams['open'] = 1\n"
+        "slot = web_app._SessionSlot(streams)\n"
+        "slot.defer_release()\n"
+        "async def ok_send(message):\n"
+        "    return None\n"
+        "async def body_stream():\n"
+        "    yield b''\n"
+        "resp = web_app._SessionStreamResponse(body_stream(), slot, media_type='text/event-stream')\n"
+        "asyncio.run(resp({'type': 'http', 'method': 'GET', 'headers': []}, receive, ok_send))\n"
+        "print('deferred-open', streams['open'])\n"
+        "slot.release()\n"
+        "slot.release()\n"
+        "print('released', streams['open'])\n"
     )
 
     def test_the_fifth_stream_is_refused_and_a_released_slot_frees_exactly_one(self):
@@ -1372,11 +1399,13 @@ class SessionStreamSlotTests(unittest.TestCase):
         proc = subprocess.run([str(venv_python), '-c', self.SCRIPT], capture_output=True, text=True, timeout=120,
                               check=False, cwd=str(ROOT))
         self.assertEqual(proc.returncode, 0, proc.stderr[-600:])
-        first, second = proc.stdout.strip().splitlines()[:2]
+        first, second, deferred, released = proc.stdout.strip().splitlines()[:4]
         refused, open_after, cap = first.split()
         self.assertEqual(refused, 'True', 'the route refuses a stream once the cap is reached (429)')
         self.assertEqual(int(open_after), int(cap) - 1, 'a released slot frees one place; a second release frees none')
         self.assertEqual(second, 'send-failed 0', 'a send that raises before the body starts still releases the slot')
+        self.assertEqual(deferred, 'deferred-open 1', 'a deferred slot survives the response end while its worker runs (N2)')
+        self.assertEqual(released, 'released 0', 'the worker completion frees the slot exactly once')
 
 
 class SessionLogRouteTests(WebTestBase):
@@ -1543,12 +1572,67 @@ class SessionLogRouteTests(WebTestBase):
         self.assertEqual(seen, [f's=1;i={i}' for i in (25, 20, 15, 10, 5)],
                          'every matching entry exactly once, newest first: no skip, no repeat')
 
+    # K1 fixture: 450 controller entries (more than one 200-row batch, so backward walks cross batches). Entry i sits at
+    # realtime i*10 s; every 5th is an ERROR. `since=4000` keeps i >= 400 (the bound is inside the walk, not at its start).
+    SINCE_ENTRIES = [{'MESSAGE': f'controller {"ERROR" if i % 5 == 0 else "INFO"} line {i}', 'PRIORITY': '6',
+                      '_SYSTEMD_USER_UNIT': 'autocontroller.service', '__CURSOR': f's=1;i={i}',
+                      '__REALTIME_TIMESTAMP': str(i * 10_000_000)} for i in range(1, 451)]
+
+    def test_since_with_severity_walks_batches_without_a_cursor_clash(self):
+        """K1: `since` is a bound, not a cursor, so it is never sent with a cursor batch. A severity walk that crosses
+        batches with `since` returns the matches at or after the bound and stops there (before the fix, the cursor
+        batch carried --since and journalctl refused the pair: available:false)."""
+        root, server, _ = self._server_with_journal(self.SINCE_ENTRIES)
+        headers, _csrf = self.admin(root, server)
+        status, _, raw = server.request('GET', '/api/v1/logs?severity=err&limit=200&since=4000', headers=headers)
+        self.assertEqual(status, 200, raw)
+        doc = json.loads(raw)
+        self.assertTrue(doc['available'], 'since with a cursor batch must not make journalctl refuse (available:false)')
+        expected = [f's=1;i={i}' for i in range(450, 399, -1) if i % 5 == 0]
+        self.assertEqual([i['cursor'] for i in doc['items']], expected,
+                         'the ERRORs at or after the bound, newest first, across the batches')
+        self.assertFalse(doc['truncated'], 'the bound ends the walk: no older page exists')
+
+    def test_since_with_older_paging_stops_at_the_bound_with_no_skip_or_repeat(self):
+        """K1: following `older` with `since` ends at the bound. Every entry at or after it comes back exactly once."""
+        root, server, _ = self._server_with_journal(self.SINCE_ENTRIES)
+        headers, _csrf = self.admin(root, server)
+        seen, pages, older = [], 0, None
+        while True:
+            query = 'limit=150&since=4000' + ('' if older is None else f"&older={urllib.parse.quote(older, safe='')}")
+            status, _, raw = server.request('GET', f'/api/v1/logs?{query}', headers=headers)
+            self.assertEqual(status, 200, raw)
+            doc = json.loads(raw)
+            self.assertTrue(doc['available'], raw)
+            pages += 1
+            self.assertLessEqual(pages, 12, 'the walk advances and stops at the bound')
+            seen.extend(i['cursor'] for i in doc['items'])
+            if not doc['truncated']:
+                break
+            older = doc['older']
+        self.assertEqual(seen, [f's=1;i={i}' for i in range(450, 399, -1)],
+                         'every entry at or after the bound exactly once, newest first: no repeat, no skip')
+
+    def test_since_with_after_is_a_forward_tail_that_never_sends_since(self):
+        """K1: `after` is bounded by its cursor, so `since` is not sent with it (journalctl refuses the pair). The
+        response is the forward tail, and the call is available."""
+        root, server, _ = self._server_with_journal(self.SINCE_ENTRIES)
+        headers, _csrf = self.admin(root, server)
+        status, _, raw = server.request('GET', '/api/v1/logs?after=s%3D1%3Bi%3D448&since=4000&limit=10', headers=headers)
+        self.assertEqual(status, 200, raw)
+        doc = json.loads(raw)
+        self.assertTrue(doc['available'], 'since with after must not make journalctl refuse')
+        self.assertEqual([i['cursor'] for i in doc['items']], ['s=1;i=450', 's=1;i=449'],
+                         'the entries newer than the cursor, newest first')
+
     def test_logs_refuse_bad_parameters_and_option_injection(self):
         root, server, _ = self._server_with_journal()
         headers, _csrf = self.admin(root, server)
         argv_log = root / 'journalctl-argv.log'
+        # since/until are epoch-second integers: FastAPI refuses a non-integer as invalid_request (422) before the walk.
         refused = {'severity=bogus': 'invalid severity', 'sources=controller,nope': 'invalid sources',
-                   'since=--output%3Dcat': 'invalid since', 'until=x%20y': 'invalid until',
+                   'since=--output%3Dcat': 'invalid_request', 'until=x%20y': 'invalid_request',
+                   'since=2026-12-19': 'invalid_request', 'since=-5': 'invalid since',
                    'older=--output%3Dcat': 'invalid older cursor', 'after=%3Brm': 'invalid after cursor',
                    'limit=0': 'invalid_request', 'limit=501': 'invalid_request',
                    'older=s%3D1%3Bi%3D1&after=s%3D1%3Bi%3D2': 'older and after cannot be combined'}

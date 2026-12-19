@@ -2426,9 +2426,10 @@ def session_events(install_root: Path, still_open, max_seconds: float):
     """Live notifications for in-scope sessions over one connection to the runtime's /api/event. Nothing is stored.
 
     Yields {'type': 'connected'} first, then {'type': <runtime event type>, 'sessionID': <id>} for in-scope sessions
-    only, and {'type': 'unavailable'} before the generator ends when the runtime cannot be reached, its stream ends,
-    or no line arrives within SESSION_EVENT_IDLE_SECONDS (a timed-out response is never read again). Heartbeat lines
-    are read, not yielded, so `still_open()` and `max_seconds` are re-checked about every 15 s on an idle stream.
+    only, and None for each heartbeat comment (web_app forwards it as `: keepalive`, so an idle browser stream stays
+    open). {'type': 'unavailable'} comes before the generator ends when the runtime cannot be reached, its stream ends,
+    or no line arrives within SESSION_EVENT_IDLE_SECONDS (a timed-out response is never read again). Heartbeats also
+    re-check `still_open()` and `max_seconds` about every 15 s on an idle stream.
     Ends when `still_open()` turns False or after `max_seconds`.
     """
     import base64
@@ -2460,6 +2461,9 @@ def session_events(install_root: Path, still_open, max_seconds: float):
             if not line:
                 yield {'type': 'unavailable'}
                 return
+            if line.startswith(b':'):
+                yield None  # a heartbeat comment: web_app forwards it as `: keepalive`, so the browser sees the stream alive
+                continue
             if not line.startswith(b'data:'):
                 continue
             try:
@@ -2521,10 +2525,13 @@ LOG_LIMIT_MAX = 500
 LOG_MESSAGE_BYTES = 2000
 LOG_STDOUT_BYTES = 4 * 1024 * 1024
 LOG_TIMEOUT = 10  # per journalctl call
+LOG_WALK_SECONDS = 12  # one deadline for the whole multi-batch walk (capped by the caller's remaining budget)
 LOG_BATCHES = 5  # severity/project filtering reads at most this many journalctl batches per response
+LOG_BATCH_MIN_ROWS = 200  # rows per batch: sparse filters walk fewer batches (max(limit, 200) + the probe row)
 LOG_SEVERITY = {'emerg': 0, 'alert': 1, 'crit': 2, 'err': 3, 'error': 3, 'warning': 4, 'warn': 4,
                 'notice': 5, 'info': 6, 'debug': 7}
-LOG_TIME = re.compile(r'[0-9][0-9A-Za-z :.,+-]{0,63}')
+LOG_EPOCH_MIN = 0  # 1970-01-01; since/until are integer epoch seconds (see logs_read)
+LOG_EPOCH_MAX = 4_102_444_800  # 2100-01-01
 LOG_CURSOR = re.compile(r's=[0-9a-f]{1,64};[ -~]{0,512}')
 _LOG_WORD = re.compile(r'\b(EMERG|ALERT|CRITICAL|CRIT|ERROR|ERR|WARNING|WARN|NOTICE|INFO|DEBUG)\b')
 
@@ -2608,10 +2615,12 @@ def _journal_argv(units: list[str], *, since: str | None, until: str | None, aft
     # --after-cursor. Paging back (`older`, or no cursor) reads newest first.
     if after is None:
         argv.append('--reverse')
-    if since is not None:
-        argv.append(f'--since={since}')
+    # journalctl refuses --since together with any cursor (exit 1), so --since is sent only on a batch with no cursor.
+    # The caller stops a walk at the `since` bound itself (every batch), so the cursor batches never need it.
+    if since is not None and older is None and after is None:
+        argv.append(f'--since=@{since}')
     if until is not None:
-        argv.append(f'--until={until}')
+        argv.append(f'--until=@{until}')
     if older is not None:
         argv.append(f'--cursor={older}')
     if after is not None:
@@ -2695,8 +2704,11 @@ def logs_read(install_root: Path, *, sources=None, project=None, severity=None, 
     wanted = set(LOG_SOURCES if sources is None else sources)
     if not wanted <= LOG_SOURCES or not wanted:
         raise ManagementError('invalid sources')
+    # since/until are absolute epoch seconds (the GUI converts its time inputs). Digits only, a sane range: they reach
+    # journalctl as `--since=@<n>`, and the walk compares them with __REALTIME_TIMESTAMP (microseconds).
     for name, value in (('since', since), ('until', until)):
-        if value is not None and (not isinstance(value, str) or not LOG_TIME.fullmatch(value)):
+        if value is not None and not (isinstance(value, int) and not isinstance(value, bool)
+                                      and LOG_EPOCH_MIN <= value <= LOG_EPOCH_MAX):
             raise ManagementError(f'invalid {name}')
     for name, value in (('older', older), ('after', after)):
         if value is not None and (not isinstance(value, str) or not LOG_CURSOR.fullmatch(value)):
@@ -2716,20 +2728,37 @@ def logs_read(install_root: Path, *, sources=None, project=None, severity=None, 
     # examined twice and no match is skipped. At most LOG_BATCHES batches run.
     forward = after is not None
     cursor = after if forward else older
+    # Batch size: at least 200 rows (N4), so a sparse filter walks fewer batches; the probe row is one more.
+    per_batch = max(limit, LOG_BATCH_MIN_ROWS)
+    # `since` is a bound, not a cursor: a backward walk stops at the first row older than it (every batch, not only
+    # the first), so a cursor batch never needs --since (journalctl refuses the pair).
+    since_us = None if since is None or forward else since * 1_000_000
+    walk_deadline = time.monotonic() + (LOG_WALK_SECONDS if budget is None else min(LOG_WALK_SECONDS, budget))
     found, examined, truncated = [], [], True
+    succeeded = False
     for _ in range(LOG_BATCHES):
-        read = limit + (2 if cursor is not None and not forward else 1)
+        read = per_batch + (2 if cursor is not None and not forward else 1)
+        left = walk_deadline - time.monotonic()
+        if left <= 0 and succeeded:
+            break  # the walk's time is up after a good batch: return what there is, honestly truncated
         raw, problem = _run_journal(_journal_argv(units, since=since, until=until, after=cursor if forward else None,
                                                   older=None if forward else cursor, limit=read),
-                                    timeout=LOG_TIMEOUT if budget is None else min(LOG_TIMEOUT, budget))
+                                    timeout=min(LOG_TIMEOUT, max(left, 0.01)))
         if raw is None:
-            return {'available': False, 'reason': problem, 'items': [], 'older': None, 'newest': None, 'truncated': False}
+            if not succeeded:
+                return {'available': False, 'reason': problem, 'items': [], 'older': None, 'newest': None,
+                        'truncated': False}
+            break  # a later batch failed or timed out: keep the earlier batches, truncated
+        succeeded = True
         exhausted = len(raw) < read  # a short batch: the journal has no further rows in this direction
         rows = raw
         if not forward and cursor is not None and rows and rows[0].get('__CURSOR') == cursor:
             rows = rows[1:]  # the boundary row was examined by the previous batch
         done = False
         for index, row in enumerate(rows):
+            if since_us is not None and _realtime_us(row) is not None and _realtime_us(row) < since_us:
+                exhausted, rows, done = True, rows[:index], False  # older than the bound: the walk is over
+                break
             if isinstance(row.get('__CURSOR'), str):
                 examined.append(row['__CURSOR'])
             source = _log_source(row, wanted)
@@ -2757,6 +2786,14 @@ def logs_read(install_root: Path, *, sources=None, project=None, severity=None, 
             'truncated': truncated}
 
 
+def _realtime_us(row: dict) -> int | None:
+    """The journal's realtime stamp in microseconds, or None when absent or unreadable."""
+    try:
+        return int(row.get('__REALTIME_TIMESTAMP'))
+    except (TypeError, ValueError):
+        return None
+
+
 def _log_source(entry: dict, wanted: set) -> str | None:
     """The source of one entry: the controller unit's Engram lines are source `engram`; other units keep their name.
     A user-manager failure (`_SYSTEMD_USER_UNIT=init.scope`) is attributed by USER_UNIT."""
@@ -2781,7 +2818,9 @@ def troubleshooting(install_root: Path, now: float | None = None, *, clock=time.
     """GET troubleshooting: fault-isolated sections. Each piece is its own try; a failure is unknown, never a 500.
 
     The whole document has TROUBLESHOOTING_BUDGET seconds. A section that cannot start before the deadline is reported
-    as skipped; timeout-taking helpers get the time left (min of their own timeout and the remainder).
+    as skipped; timeout-taking helpers get the time left (min of their own timeout and the remainder). The budget bounds
+    section starts and the journal/runtime calls that take a timeout; a unit-state read inside a section is not bounded
+    by it separately.
 
     Passive: reads status, Engram diagnostics, the lock and per-project diagnostics. Never writes, tests or starts.
     """
@@ -2836,7 +2875,9 @@ def troubleshooting(install_root: Path, now: float | None = None, *, clock=time.
 
     def latest_errors():
         logs = logs_read(install_root, severity='err', limit=20, budget=_budget_left(deadline, clock))
-        return {'available': logs['available'], 'reason': logs['reason'], 'items': logs['items']}
+        # `truncated`: more errors may exist beyond the bounded walk (the batch cap or the walk deadline stopped it).
+        return {'available': logs['available'], 'reason': logs['reason'], 'items': logs['items'],
+                'truncated': logs['truncated']}
 
     section('logs', latest_errors)
     # The boundary: every text field of the document passes the one shared scrubber (credential-named keys masked).

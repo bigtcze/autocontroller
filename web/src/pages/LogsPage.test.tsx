@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { BUFFER_MAX, LogsPage, buildQuery, mergeEntries, type Entry } from './LogsPage';
+import { BUFFER_MAX, LogsPage, buildQuery, mergeEntries, parseLogTime, type Entry } from './LogsPage';
 import { apiError, json, mockApi, openSelect, pickOption, renderApp } from '../test/render';
 
 const SESSION = { authenticated: true, csrf_token: 'csrf-1' };
@@ -46,9 +46,24 @@ describe('buildQuery', () => {
     expect(buildQuery({ ...ALL, sources: ['controller', 'web'] })).toEqual({ sources: 'controller,web' });
   });
 
-  it('sends project, severity and trimmed since/until, and omits empty values', () => {
+  it('sends project, severity and since as epoch seconds (local time), and omits empty values', () => {
+    const since = Math.floor(new Date('2026-12-19T08:00').getTime() / 1000);
     expect(buildQuery({ ...ALL, project: 'example-project', severity: 'err', since: ' 2026-12-19 08:00 ', until: '' }))
-      .toEqual({ project: 'example-project', severity: 'err', since: '2026-12-19 08:00' });
+      .toEqual({ project: 'example-project', severity: 'err', since });
+  });
+
+  it('refuses a time that is not in the accepted form, so Apply shows the hint instead of sending it', () => {
+    expect(buildQuery({ ...ALL, since: '2 hours ago' })).toBeNull();
+    expect(buildQuery({ ...ALL, until: '2026-13-40 99:99' })).toBeNull();
+  });
+});
+
+describe('parseLogTime', () => {
+  it('reads the accepted form as local epoch seconds and rejects everything else', () => {
+    expect(parseLogTime('2026-12-19 08:00')).toBe(Math.floor(new Date('2026-12-19T08:00').getTime() / 1000));
+    expect(parseLogTime('2026-12-19T08:00:30')).toBe(Math.floor(new Date('2026-12-19T08:00:30').getTime() / 1000));
+    expect(parseLogTime('2 hours ago')).toBeNull();
+    expect(parseLogTime('--output=cat')).toBeNull();
   });
 });
 
@@ -98,6 +113,27 @@ describe('Logs page', () => {
     expect(screen.getAllByText('second line')).toHaveLength(1);
   });
 
+  it('follow moves its cursor to the response newest even when a poll returns no items (K2)', async () => {
+    // The walk examined rows that matched nothing: items are empty, but `newest` moved. The next poll must use it;
+    // before the fix the cursor stayed on the newest shown item, so the same window was re-read forever.
+    let served = 0;
+    const { calls } = mockApi({
+      ...logsRoutes({ available: true, reason: null, items: [entry('c2', 'shown line')], older: 'c2', newest: 'c2', truncated: false }),
+      'GET /api/v1/logs': () => {
+        served += 1;
+        if (served === 1) {
+          return json({ available: true, reason: null, items: [entry('c2', 'shown line')], older: 'c2', newest: 'c2', truncated: false });
+        }
+        return json({ available: true, reason: null, items: [], older: 'c3', newest: 'c9', truncated: served === 2 });
+      },
+    });
+    renderApp(<LogsPage />, '/logs');
+    await screen.findByText('shown line');
+    await userEvent.click(screen.getByRole('checkbox', { name: 'Follow live' }));
+    await waitFor(() => expect(lastLogsQuery(calls).get('after')).toBe('c9'));
+    expect(screen.getAllByText('shown line')).toHaveLength(1);
+  });
+
   it('shows the display-limit notice when the list reaches the buffer cap', async () => {
     const many = Array.from({ length: BUFFER_MAX }, (_, i) => entry(`c${i}`, `line ${i}`));
     mockApi(logsRoutes({ available: true, reason: null, items: many, older: 'c0', newest: 'c1999', truncated: true }));
@@ -136,7 +172,7 @@ describe('Logs page', () => {
     await waitFor(() => expect(lastLogsQuery(calls).get('project')).toBe('example-project'));
     const params = lastLogsQuery(calls);
     expect(params.get('severity')).toBe('err');
-    expect(params.get('since')).toBe('2026-12-19 08:00');
+    expect(params.get('since')).toBe(String(Math.floor(new Date('2026-12-19T08:00').getTime() / 1000)));
     expect(params.has('older')).toBe(false);
     expect(params.has('after')).toBe(false);
   });

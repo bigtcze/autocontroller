@@ -11,9 +11,25 @@ export const FOLLOW_MS = 4_000;
 /** Client-side bound on the entries shown (newer entries and loaded older pages together). The newest are kept. */
 export const BUFFER_MAX = 2_000;
 
+/** A follow poll that reported `truncated` runs again after this delay, not after the full FOLLOW_MS (bounded, not a loop). */
+export const FOLLOW_CATCHUP_MS = 250;
+
 const SOURCES = ['controller', 'runtime', 'web', 'engram'] as const;
-/** Mirrors the backend's LOG_TIME: a value that starts with a digit, then time-like characters. */
-const TIME_TEXT = /^[0-9][0-9A-Za-z :.,+-]{0,63}$/;
+/** The accepted time form: `YYYY-MM-DD HH:MM` (local time), with an optional `:SS`. Parsed by Date, sent as epoch seconds. */
+const TIME_TEXT = /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(:\d{2})?$/;
+
+/**
+ * Epoch seconds for a time typed in the filter, or null when it is not in the accepted form. The API takes absolute
+ * epoch seconds (journalctl refuses a time with a cursor, so the server sends the bound itself).
+ */
+export function parseLogTime(value: string): number | null {
+  const trimmed = value.trim();
+  if (!TIME_TEXT.test(trimmed)) {
+    return null;
+  }
+  const ms = Date.parse(trimmed.replace(' ', 'T'));
+  return Number.isFinite(ms) ? Math.floor(ms / 1000) : null;
+}
 
 export type Entry = {
   cursor: string;
@@ -65,10 +81,14 @@ export function mergeEntries(fresh: Entry[], prev: Entry[], older: Entry[]): Ent
   return out.slice(0, BUFFER_MAX);
 }
 
-/** Filter fields as the query parameters the API takes. Empty values are not sent. */
+/** Filter fields as typed. `since`/`until` are the time text; an empty value means no bound. */
 export type Filter = { sources: string[]; project: string | null; severity: string | null; since: string; until: string };
 
-export function buildQuery(filter: Filter): LogQuery {
+/**
+ * The query the API takes, or null when a typed time is not in the accepted form (Apply then shows the hint). Empty
+ * values are not sent; `since`/`until` are epoch seconds.
+ */
+export function buildQuery(filter: Filter): LogQuery | null {
   const query: LogQuery = {};
   // Every source selected is the same as no source filter. An empty selection never reaches here (Apply is disabled).
   if (filter.sources.length > 0 && filter.sources.length < SOURCES.length) {
@@ -81,10 +101,18 @@ export function buildQuery(filter: Filter): LogQuery {
     query.severity = filter.severity;
   }
   if (filter.since.trim()) {
-    query.since = filter.since.trim();
+    const since = parseLogTime(filter.since);
+    if (since === null) {
+      return null;
+    }
+    query.since = since;
   }
   if (filter.until.trim()) {
-    query.until = filter.until.trim();
+    const until = parseLogTime(filter.until);
+    if (until === null) {
+      return null;
+    }
+    query.until = until;
   }
   return query;
 }
@@ -120,24 +148,35 @@ export function LogsPage() {
     [pages.data],
   );
 
-  // Newest cursor shown: the newest followed entry, else the first loaded entry (the journal's newest).
-  const newestShown = newer[0]?.cursor ?? loaded[0]?.cursor ?? null;
+  // The follow cursor: the response's `newest` (the newest row the walk examined, which moves even when no entry
+  // matched). Until a follow response exists, the newest entry shown is the start.
+  const [followCursor, setFollowCursor] = useState<string | null>(null);
+  const [followTruncated, setFollowTruncated] = useState(false);
+  const startCursor = followCursor ?? newer[0]?.cursor ?? loaded[0]?.cursor ?? null;
   const follower = useLogs(
-    { ...applied, after: newestShown ?? undefined },
-    { enabled: follow && newestShown !== null, refetchInterval: follow && newestShown !== null ? FOLLOW_MS : false },
+    { ...applied, after: startCursor ?? undefined },
+    {
+      enabled: follow && startCursor !== null,
+      // A follow response that says more may exist polls again soon (bounded: one catch-up delay, not a loop).
+      refetchInterval: follow && startCursor !== null ? (followTruncated ? FOLLOW_CATCHUP_MS : FOLLOW_MS) : false,
+    },
   );
 
-  // Prepend the entries the follow query returned, once per poll result. The merge is in mergeEntries (order kept,
-  // duplicates by cursor dropped, capped at BUFFER_MAX). A poll that finds nothing new leaves the list unchanged.
+  // Once per follow poll result: prepend the entries it returned (order kept, duplicates by cursor dropped, capped at
+  // BUFFER_MAX) and move the follow cursor to the response's `newest`, even when it returned no entries.
   useEffect(() => {
     if (!follow || follower.data?.available === false) {
       return;
     }
     const fetched = toEntries(follower.data?.items);
-    if (fetched.length === 0) {
-      return;
+    const next = text(follower.data?.newest);
+    if (next) {
+      setFollowCursor(next);
     }
-    setNewer((prev) => mergeEntries(fetched, prev, loaded));
+    setFollowTruncated(follower.data?.truncated === true);
+    if (fetched.length > 0) {
+      setNewer((prev) => mergeEntries(fetched, prev, loaded));
+    }
     // Runs once per follow poll result; `loaded` is read at that moment.
   }, [follower.dataUpdatedAt]);
 
@@ -151,16 +190,17 @@ export function LogsPage() {
   }, [shown.length]);
 
   const apply = () => {
-    const sinceTrim = since.trim();
-    const untilTrim = until.trim();
-    if (sources.length === 0 || (sinceTrim && !TIME_TEXT.test(sinceTrim)) || (untilTrim && !TIME_TEXT.test(untilTrim))) {
+    const query = buildQuery({ sources, project, severity, since, until });
+    if (sources.length === 0 || query === null) {
       setInvalid(sources.length > 0);
       return;
     }
     setInvalid(false);
     setNewer([]);
+    setFollowCursor(null);
+    setFollowTruncated(false);
     setLimitHit(false);
-    setApplied(buildQuery({ sources, project, severity, since, until }));
+    setApplied(query);
   };
 
   const reset = () => {
@@ -171,6 +211,8 @@ export function LogsPage() {
     setUntil('');
     setInvalid(false);
     setNewer([]);
+    setFollowCursor(null);
+    setFollowTruncated(false);
     setLimitHit(false);
     setApplied({});
   };

@@ -1319,6 +1319,43 @@ class JournalReadBoundsTests(unittest.TestCase):
         self.assertEqual(problem, 'journal output too large')
 
 
+class LogWalkDeadlineTests(unittest.TestCase):
+    """N1: one deadline for the whole log walk. After one good batch, running out of time returns what there is with
+    `truncated` and honest cursors, never `available: false`. Deterministic: the journal and the clock are patched."""
+
+    def test_a_walk_that_runs_out_of_time_keeps_its_good_batches(self):
+        install = Path(tempfile.mkdtemp(prefix='ac-walk-deadline-'))
+        self.addCleanup(shutil.rmtree, install, True)
+        # Matches are sparse (every 50th row), so the first batch cannot fill `limit`: a walk that is allowed to go on
+        # would read a second batch, which the spent deadline must forbid.
+        rows = [{'MESSAGE': f'controller {"ERROR" if i % 50 == 0 else "INFO"} line {i}', 'PRIORITY': '6',
+                 '_SYSTEMD_USER_UNIT': 'autocontroller.service', '__CURSOR': f's=1;i={i}', '__REALTIME_TIMESTAMP': str(i)}
+                for i in range(300, 0, -1)]
+        now = [0.0]
+        calls = []
+
+        def journal(argv, *, timeout=None):
+            calls.append(timeout)
+            now[0] += 13.0  # the first batch takes the whole walk budget
+            cursor = next((a.split('=', 1)[1] for a in argv if a.startswith('--cursor=')), None)
+            start = 0 if cursor is None else next(i for i, r in enumerate(rows) if r['__CURSOR'] == cursor)
+            return rows[start:start + 201], None
+
+        with mock.patch.object(mgmt, '_run_journal', side_effect=journal), \
+                mock.patch.object(mgmt, '_runtime_secrets', return_value=[]), \
+                mock.patch.object(mgmt, '_project_entry', return_value={'name': 'alpha'}), \
+                mock.patch.object(mgmt.time, 'monotonic', side_effect=lambda: now[0]):
+            doc = mgmt.logs_read(install, sources=['controller'], severity='err', limit=8)
+        self.assertTrue(doc['available'], 'a walk that ran out of time after a good batch is not unavailable')
+        self.assertTrue(doc['truncated'], 'more rows may exist beyond the walk')
+        self.assertEqual([i['cursor'] for i in doc['items']], [f's=1;i={i}' for i in (300, 250, 200, 150, 100)],
+                         'the matches already read in the good batch are returned')
+        self.assertEqual(doc['newest'], 's=1;i=300')
+        self.assertEqual(doc['older'], 's=1;i=100', 'the oldest row the good batch examined (the last row of its 201)')
+        self.assertEqual(len(calls), 1, 'no second batch starts once the walk deadline has passed')
+        self.assertLessEqual(calls[0], mgmt.LOG_TIMEOUT, 'each batch gets at most the per-call timeout')
+
+
 class TroubleshootingBudgetTests(unittest.TestCase):
     """NB3: the whole troubleshooting document has one deadline. A section that cannot start before it is skipped
     (reported, never waited for), and a timeout-taking helper gets the time left, not its own full timeout."""
@@ -1650,9 +1687,10 @@ class SessionEventScopeCacheTests(unittest.TestCase):
 
         with mock.patch.object(mgmt, 'SESSION_EVENT_IDLE_SECONDS', 0.5):
             out = self._stream(write)
-        self.assertEqual(out, [{'type': 'connected'}, {'type': 'session.updated', 'sessionID': self.IN},
-                               {'type': 'session.updated', 'sessionID': self.IN}, {'type': 'unavailable'}],
-                         'the heartbeats are not yielded, both events are forwarded, and the close ends the stream')
+        # Each heartbeat is a None tick (web_app sends `: keepalive`); the two events are forwarded; the close ends it.
+        self.assertEqual(out, [{'type': 'connected'}, {'type': 'session.updated', 'sessionID': self.IN}] + [None] * 6
+                         + [{'type': 'session.updated', 'sessionID': self.IN}, {'type': 'unavailable'}],
+                         'each heartbeat is forwarded as a keepalive tick; both events are forwarded; the close ends it')
 
 
 class ProviderSecretGuardTests(ProviderRuntimeFixture):

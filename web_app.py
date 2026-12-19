@@ -6,6 +6,7 @@ Started by `python3 management.py serve`, which execs this file with the venv in
 """
 import argparse
 import asyncio
+import concurrent.futures
 import contextlib
 import threading
 import hmac
@@ -34,11 +35,22 @@ SSE_POLL_SECONDS = 2
 SSE_KEEPALIVE_SECONDS = 15
 SSE_MAX_SECONDS = 60 * 60
 class _SessionSlot:
-    """One open session stream's slot in the per-app counter. release() is idempotent."""
+    """One open session stream's slot in the per-app counter. release() is idempotent. A slot can be deferred: while a
+    worker thread is still inside the stream, the release waits for that thread (the response's own end does not free it)."""
 
     def __init__(self, streams: dict):
         self._streams = streams
         self._held = True
+        self._deferred = False
+
+    def defer_release(self):
+        """The stream's worker is still running: the response's end must not release the slot. The worker's done
+        callback releases it (see _session_event_stream)."""
+        self._deferred = True
+
+    @property
+    def deferred(self) -> bool:
+        return self._deferred
 
     def release(self):
         if self._held:
@@ -47,8 +59,9 @@ class _SessionSlot:
 
 
 class _SessionStreamResponse(StreamingResponse):
-    """A session stream whose slot is released when the whole response call ends, whatever happens inside it: a body
-    that finishes, a client that disconnects, or a send that raises before the body starts (the generator never runs)."""
+    """A session stream whose slot is released when the response call ends, unless a worker is still in flight (then
+    the worker's completion releases it). Covers a body that finishes, a client that disconnects, and a send that raises
+    before the body starts (the generator never runs, so nothing is deferred)."""
 
     def __init__(self, content, slot: _SessionSlot, **kwargs):
         super().__init__(content, **kwargs)
@@ -58,7 +71,8 @@ class _SessionStreamResponse(StreamingResponse):
         try:
             await super().__call__(scope, receive, send)
         finally:
-            self._slot.release()
+            if not self._slot.deferred:
+                self._slot.release()
 
 
 SESSION_STREAMS_MAX = 4  # concurrent session streams; each holds one executor thread (the status SSE shares it)
@@ -335,11 +349,14 @@ class SessionDiffOut(_Out):
 
 
 class UnifiedLogsOut(_Out):
+    """One log page, always newest first. `older` is the OLDEST row the walk examined and `newest` the NEWEST row it
+    examined (examined, not only shown: a page of non-matching rows still moves both cursors). Pass `older` to page
+    back and `newest` as `after` to follow live. `truncated` means a further page may exist within the bounds."""
     available: bool
     reason: str | None = None
     items: list[dict[str, Any]]  # always newest first
-    older: str | None = None  # the oldest returned entry's cursor: pass as `older` to page back
-    newest: str | None = None  # the newest returned entry's cursor: pass as `after` to continue a live tail
+    older: str | None = None
+    newest: str | None = None
     truncated: bool
 
 
@@ -687,6 +704,10 @@ def create_app(install_root: Path, web: dict) -> FastAPI:
     app.state.sessions = mgmt.SessionStore()
     app.state.throttle = mgmt.LoginThrottle()
     app.state.session_streams = {'open': 0}
+    # Session-stream reads run here, not in the default pool the status stream also uses (N2). One worker per allowed
+    # stream: a slot is held until its worker ends, so the cap bounds the threads.
+    app.state.session_executor = concurrent.futures.ThreadPoolExecutor(max_workers=SESSION_STREAMS_MAX,
+                                                                       thread_name_prefix='session-stream')
     app.state.setup_token_path = setup_path
 
     @app.exception_handler(_Unauthorized)
@@ -1162,17 +1183,17 @@ def create_app(install_root: Path, web: dict) -> FastAPI:
     async def sessions_events(request: Request):
         token = request.cookies.get(mgmt.SESSION_COOKIE, '')
         # Check and take the slot with no await in between (one event-loop step). _SessionStreamResponse releases it
-        # when the response call ends, on every path.
+        # when the response call ends, unless a worker thread is still running (then the worker's completion releases it).
         streams = request.app.state.session_streams
         if streams.get('open', 0) >= SESSION_STREAMS_MAX:
             return _error(429, 'too_many_streams', 'too many open session streams; close one and retry',
                           headers={'Retry-After': '5'})
         streams['open'] = streams.get('open', 0) + 1
         slot = _SessionSlot(streams)
-        return _SessionStreamResponse(_session_event_stream(request, token), slot, media_type='text/event-stream',
+        return _SessionStreamResponse(_session_event_stream(request, token, slot), slot, media_type='text/event-stream',
                                       headers={'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no'})
 
-    async def _session_event_stream(request: Request, token: str):
+    async def _session_event_stream(request: Request, token: str, slot: _SessionSlot):
         """Forwards minimal notifications from one runtime connection. Ends on disconnect, logout/expiry (re-checked
         each loop), SSE_MAX_SECONDS, or runtime failure (an `unavailable` event first). Never closes the generator
         while a worker thread is inside it: the stop flag is read by the generator, and the close waits for the worker."""
@@ -1185,14 +1206,17 @@ def create_app(install_root: Path, web: dict) -> FastAPI:
         def _next():
             return next(gen, _done)
 
-        pending = None
+        pending = None  # asyncio wrapper of the in-flight read (cancelled with the task, while the thread may still run)
+        worker = None  # its concurrent future: done only when the thread has really returned
         try:
             while True:
                 if await request.is_disconnected():
                     return
-                pending = loop.run_in_executor(None, _next)
+                # A dedicated pool: a worker blocked on a runtime read never starves the status stream's default pool.
+                worker = request.app.state.session_executor.submit(_next)
+                pending = asyncio.wrap_future(worker)
                 item = await pending
-                pending = None
+                worker = pending = None
                 if item is _done:
                     return
                 if item is None:
@@ -1201,13 +1225,21 @@ def create_app(install_root: Path, web: dict) -> FastAPI:
                 yield f'event: session\ndata: {json.dumps(item, sort_keys=True)}\n\n'
         finally:
             stop.set()
-            if pending is not None:
-                # A worker is inside the generator: let its bounded read finish (at most the idle timeout) rather than
-                # closing a running generator, which raises ValueError in the worker.
+            if worker is not None and not worker.done():
+                # A worker is still inside the generator. Closing it from here raises ValueError in the worker, so the
+                # close and the slot release wait for the thread to end. Cancelling the wrapper does not end the thread,
+                # and the slot stays taken until it does: the cap bounds threads, not only open responses.
+                def _close_and_release(_future):
+                    with contextlib.suppress(Exception):
+                        gen.close()
+                    with contextlib.suppress(RuntimeError):  # the loop may already be closed at shutdown
+                        loop.call_soon_threadsafe(slot.release)
+
+                worker.add_done_callback(_close_and_release)
+                slot.defer_release()
+            else:
                 with contextlib.suppress(Exception):
-                    await asyncio.wait_for(asyncio.shield(pending), mgmt.SESSION_EVENT_IDLE_SECONDS + 2)
-            with contextlib.suppress(Exception):
-                gen.close()
+                    gen.close()
 
     @app.get(f'{API_PREFIX}/sessions/{{session_id}}', dependencies=[Depends(_require_session)],
              response_model=SessionDetailOut,
@@ -1236,7 +1268,7 @@ def create_app(install_root: Path, web: dict) -> FastAPI:
     @app.get(f'{API_PREFIX}/logs', dependencies=[Depends(_require_session)], response_model=UnifiedLogsOut,
              responses={**ERR_UNAUTH, **ERR_NOT_FOUND, **ERR_BODY})
     def unified_logs_route(sources: str | None = None, project: str | None = None, severity: str | None = None,
-                   since: str | None = None, until: str | None = None, after: str | None = None,
+                   since: int | None = None, until: int | None = None, after: str | None = None,
                    older: str | None = None, limit: Annotated[int, Field(ge=1, le=500)] = 200):
         wanted = None if sources is None else [s for s in sources.split(',') if s]
         return _call(mgmt.logs_read, root, sources=wanted, project=project, severity=severity, since=since,
