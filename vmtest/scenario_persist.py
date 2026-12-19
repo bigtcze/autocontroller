@@ -147,8 +147,7 @@ def step_engram_first_install_failure(ctx) -> str:
     require(b'Existing configuration found' in proc.stdout, 'repeated install did not take the existing-config path')
     # install.sh ends with `enable --now`, which starts the controller. Stop it, then take the
     # gh-call baseline, so only calls made inside the injected window are counted.
-    ctx.ssh.run('tester', ['systemctl', '--user', 'stop', SERVICE], timeout=180, check=False)
-    _wait_for(lambda: _service_show(ctx, 'ActiveState') == 'inactive', 200, 'service inactive before injection')
+    _stop_service(ctx)
     svc_before = _gh_svc_count(ctx)
     _bundle_block(ctx)
     try:
@@ -202,6 +201,14 @@ def _wait_for(predicate, timeout: float, what: str) -> None:
     while not predicate():
         require(time.monotonic() < deadline, f'{what} not reached within {timeout:.0f}s')
         time.sleep(15)
+
+
+def _stop_service(ctx) -> None:
+    """Stop the controller. A stop that interrupts startup leaves the unit 'failed' (exit 70): count it as stopped and reset it."""
+    ctx.ssh.run('tester', ['systemctl', '--user', 'stop', SERVICE], timeout=180, check=False)
+    _wait_for(lambda: _service_show(ctx, 'ActiveState') in ('inactive', 'failed'), 200, 'service stopped')
+    ctx.ssh.run('tester', ['systemctl', '--user', 'reset-failed', SERVICE], timeout=60, check=False)
+    require(_service_show(ctx, 'ActiveState') == 'inactive', 'service not inactive after reset-failed')
 
 
 def step_engram_recovered_and_healthy(ctx) -> str:

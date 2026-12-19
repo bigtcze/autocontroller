@@ -9,7 +9,7 @@ import time
 from .runner import ScenarioAbort
 from .scenario import (GUEST_HOME, INSTALL, REPO_SRC, RUNTIME_SERVICE, SERVICE, require, save, ssh_out,
                        sudo_out)
-from .scenario_persist import (MEMORY, _bundle_block, _bundle_restore, _service_show)
+from .scenario_persist import (MEMORY, _bundle_block, _bundle_restore, _service_show, _stop_service)
 
 
 def _sha256(ctx, path: str) -> str:
@@ -41,8 +41,7 @@ def step_engram_upgrade_rollback(ctx) -> str:
     refused fail-closed. The active generation and its data stay untouched, no candidate is
     committed, upgrade_failure_total gains exactly one, and the controller exits 70 rather than run
     a non-pinned Engram. The bundle and the original pin are restored afterwards."""
-    ctx.ssh.run('tester', ['systemctl', '--user', 'stop', SERVICE], timeout=180, check=False)
-    _wait_service(ctx, 'inactive', 200)
+    _stop_service(ctx)
     active_path = f'{MEMORY}/active.json'
     original = ssh_out(ctx, 'tester', ['cat', active_path]).strip()
     generation_before = json.loads(original)['generation']
@@ -142,8 +141,7 @@ def step_repeated_install(ctx) -> str:
     proc = ctx.ssh.run('tester', ['sh', '-c', f'cd {REPO_SRC} && bash install.sh </dev/null'], timeout=120, check=False)
     require(proc.returncode == 2 and b'Stop the existing AutoController' in proc.stderr,
             f'install while active: rc={proc.returncode}, expected 2 with stop message')
-    ctx.ssh.run('tester', ['systemctl', '--user', 'stop', SERVICE], timeout=180, check=False)
-    _wait_service(ctx, 'inactive', 200)
+    _stop_service(ctx)
     cfg_before = _sha256(ctx, cfg)
     active_before = _sha256(ctx, f'{MEMORY}/active.json')
     proc = ctx.ssh.run('tester', ['sh', '-c', f'cd {REPO_SRC} && bash install.sh --install-only </dev/null'],

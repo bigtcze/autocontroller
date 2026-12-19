@@ -132,6 +132,8 @@ controller activity.
 - Rewriting only the `version` field of `memory/active.json` through the guest helper
   `set_active_version.py` to force a refused upgrade (step g). The generation pointer is never touched.
 
+A `systemctl --user stop` that interrupts a startup in progress can leave the unit `failed` (exit 70) instead of `inactive`. The harness accepts `failed` as stopped and clears it with `reset-failed` (`_stop_service` in `vmtest/scenario_persist.py`).
+
 ## Artifact layout
 
 `--artifacts DIR` receives:
