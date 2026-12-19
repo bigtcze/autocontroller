@@ -1452,15 +1452,19 @@ class SessionLogRouteTests(WebTestBase):
                     '__REALTIME_TIMESTAMP': str(100 * i)} for i in range(1, 8)]
         root, server, _ = self._server_with_journal(entries)
         headers, _csrf = self.admin(root, server)
-        seen, query = [], 'limit=1'
-        for _page in range(10):
+        seen, pages, older = [], 0, None
+        while True:
+            query = 'limit=1' + ('' if older is None else f"&older={urllib.parse.quote(older, safe='')}")
             status, _, raw = server.request('GET', f'/api/v1/logs?{query}', headers=headers)
             self.assertEqual(status, 200, raw)
             doc = json.loads(raw)
+            pages += 1
+            self.assertLessEqual(pages, 10, 'the walk advances on every page (no stall at limit=1)')
             seen.extend(i['cursor'] for i in doc['items'])
             if not doc['truncated']:
                 break
-            query = f"limit=3&older={urllib.parse.quote(doc['older'], safe='')}"
+            older = doc['older']
+        self.assertEqual(pages, 7, 'one entry per page, seven pages for seven entries, all at limit=1')
         self.assertEqual(seen, [f's=1;i={i}' for i in range(7, 0, -1)],
                          'every entry exactly once, newest first: no repeated boundary, no skipped entry')
         self.assertEqual(len(seen), 7, 'limit=1 advances on every page (the boundary drop never empties a page)')

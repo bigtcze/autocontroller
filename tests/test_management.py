@@ -1736,6 +1736,8 @@ class ProviderSecretGuardTests(ProviderRuntimeFixture):
             'credentials: leak-credentials6': 'credentials key',
             'AWS_SESSION=leak-awssession7': 'aws session env',
             'note="a password=leak-nested8" end': 'a credential inside a non-credential value',
+            'a' * 70 + '_password=LEAKLONG1': 'a credential key longer than 64 characters',
+            '{"' + 'x' * 60 + 'password": "LEAKJ65"}': 'a JSON key of 65+ characters',
         }
         for text, label in cases.items():
             with self.subTest(label):
@@ -1744,7 +1746,8 @@ class ProviderSecretGuardTests(ProviderRuntimeFixture):
                                'zzz', 'pw@', 'abc.def', 'dXNlcjpwYXNz', 'RUNTIME-SECRET-VALUE',
                                'json-pw-value', 'json-key-value', 'envtok-value', 'envsec-value',
                                'leak-tokenvalue1', 'leak-tokenvalue2', 'leak-accesstoken3', 'leak-secretvalue4',
-                               'leak-pwhint5', 'leak-credentials6', 'leak-awssession7', 'leak-nested8'):
+                               'leak-pwhint5', 'leak-credentials6', 'leak-awssession7', 'leak-nested8',
+                               'LEAKLONG1', 'LEAKJ65'):
                     self.assertNotIn(secret, out, label)
         self.assertEqual(len(mgmt._scrub_secrets('a' * 900)), 500, 'the runtime-error cut stays at 500 characters')
         self.assertEqual(len(mgmt._scrub_secrets('a' * 900, limit=120)), 120)
@@ -1777,9 +1780,16 @@ class ProviderSecretGuardTests(ProviderRuntimeFixture):
         self.assertLess(time.monotonic() - started, 5.0, 'the scrub of a long run is linear')
         self.assertTrue(truncated)
         self.assertLessEqual(len(text.encode('utf-8')), mgmt.SESSION_TEXT_BYTES)
-        started = time.monotonic()
-        mgmt._scrub_secrets('a' * 200000 + '_token=x')
-        self.assertLess(time.monotonic() - started, 5.0)
+        adversarial = {'key characters and = repeated': 'a=' * 100000,
+                       'one 200k key with password= at the end': 'a' * 200000 + 'password=x',
+                       'a long key with password= last': 'a' * 200000 + '_password=x',
+                       '"key": repeated': '"key": ' * 30000,
+                       'password= repeated': 'password=' * 25000,
+                       'quotes run': '"' * 200000}
+        for label, value in adversarial.items():
+            started = time.monotonic()
+            mgmt._scrub_secrets(value)
+            self.assertLess(time.monotonic() - started, 1.0, f'{label}: the scan stays linear')
 
     def test_a_runtime_message_that_repeats_the_submitted_key_is_scrubbed(self):
         """The key is stripped before binding, and a runtime error that repeats it is scrubbed."""

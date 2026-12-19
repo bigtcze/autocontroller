@@ -3278,7 +3278,9 @@ _TOKEN_PATTERNS = (
 # Assignments and JSON pairs: `password=x`, `api_key: x`, `"apiKey": "x"`, `tokenValue=x`, `GITHUB_TOKEN=abc`. A key is
 # bounded and starts at a word boundary, so the scan is linear. Only a credential key (the `_is_credential` rule, minus
 # usage counts) has its value replaced; any other key leaves its value in the text for the scan to continue into.
-_ASSIGN_KEY = re.compile(r'(?i)((?<![A-Za-z0-9_-])["\']?[A-Za-z0-9_-]{1,64}?["\']?\s*[=:]\s*)')
+# The key is the whole run of key characters, matched possessively (no backtracking into it), so the scan is linear at
+# any key length. Only the credential predicate decides whether the value that follows is masked.
+_ASSIGN_KEY = re.compile(r'(?i)(?P<pre>(?<![A-Za-z0-9_-])["\']?(?P<key>[A-Za-z0-9_-]++)["\']?\s*+[=:]\s*)')
 _ASSIGN_VALUE = re.compile(r'"[^"\n]*"|\'[^\'\n]*\'|[^\s,;&\'"}]+')
 # A PEM block runs from BEGIN to its END; a BEGIN without an END masks to the end of the input (fail closed). Each search
 # resumes where the last one ended, so the total work is linear however many BEGIN lines there are.
@@ -3303,15 +3305,10 @@ def _mask_pem(text: str) -> str:
     return ''.join(out)
 
 
-def _key_of(key_with_separator: str) -> str:
-    """The bare key of a matched `"key": ` or `key=` prefix (quotes and separator removed)."""
-    return re.sub(r'^["\']|["\']?\s*[=:]\s*$', '', key_with_separator)
-
-
 def _mask_assignments(text: str) -> str:
     out, pos = [], 0
     for match in _ASSIGN_KEY.finditer(text):
-        if match.start() < pos or not _is_credential_key(_key_of(match.group(1))):
+        if match.start() < pos or not _is_credential_key(match.group('key')):
             continue
         value = _ASSIGN_VALUE.match(text, match.end())
         if value is None:
