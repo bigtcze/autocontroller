@@ -1335,6 +1335,18 @@ class SessionStreamSlotTests(unittest.TestCase):
         "slots[0].release()\n"
         "slots[0].release()\n"
         "print(refused, streams['open'], web_app.SESSION_STREAMS_MAX)\n"
+        "import asyncio\n"
+        "async def failing_send(message):\n"
+        "    raise OSError('client went away before the headers')\n"
+        "async def receive():\n"
+        "    return {'type': 'http.disconnect'}\n"
+        "streams['open'] = 1\n"
+        "resp = web_app._SessionStreamResponse(iter([]), web_app._SessionSlot(streams), media_type='text/event-stream')\n"
+        "try:\n"
+        "    asyncio.run(resp({'type': 'http', 'method': 'GET', 'headers': []}, receive, failing_send))\n"
+        "except OSError:\n"
+        "    pass\n"
+        "print('send-failed', streams['open'])\n"
     )
 
     def test_the_fifth_stream_is_refused_and_a_released_slot_frees_exactly_one(self):
@@ -1343,9 +1355,11 @@ class SessionStreamSlotTests(unittest.TestCase):
         proc = subprocess.run([str(venv_python), '-c', self.SCRIPT], capture_output=True, text=True, timeout=120,
                               check=False, cwd=str(ROOT))
         self.assertEqual(proc.returncode, 0, proc.stderr[-600:])
-        refused, open_after, cap = proc.stdout.split()
+        first, second = proc.stdout.strip().splitlines()[:2]
+        refused, open_after, cap = first.split()
         self.assertEqual(refused, 'True', 'the route refuses a stream once the cap is reached (429)')
         self.assertEqual(int(open_after), int(cap) - 1, 'a released slot frees one place; a second release frees none')
+        self.assertEqual(second, 'send-failed 0', 'a send that raises before the body starts still releases the slot')
 
 
 class SessionLogRouteTests(WebTestBase):
@@ -1438,7 +1452,7 @@ class SessionLogRouteTests(WebTestBase):
                     '__REALTIME_TIMESTAMP': str(100 * i)} for i in range(1, 8)]
         root, server, _ = self._server_with_journal(entries)
         headers, _csrf = self.admin(root, server)
-        seen, query = [], 'limit=3'
+        seen, query = [], 'limit=1'
         for _page in range(10):
             status, _, raw = server.request('GET', f'/api/v1/logs?{query}', headers=headers)
             self.assertEqual(status, 200, raw)
@@ -1449,6 +1463,7 @@ class SessionLogRouteTests(WebTestBase):
             query = f"limit=3&older={urllib.parse.quote(doc['older'], safe='')}"
         self.assertEqual(seen, [f's=1;i={i}' for i in range(7, 0, -1)],
                          'every entry exactly once, newest first: no repeated boundary, no skipped entry')
+        self.assertEqual(len(seen), 7, 'limit=1 advances on every page (the boundary drop never empties a page)')
         status, _, raw = server.request('GET', '/api/v1/logs?limit=3', headers=headers)
         first = json.loads(raw)
         self.assertEqual((first['newest'], first['older']), ('s=1;i=7', 's=1;i=5'),

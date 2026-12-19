@@ -2074,10 +2074,10 @@ def _cap(value, secrets=(), limit: int = SESSION_TEXT_BYTES):
     """Redact first (so a secret cannot straddle the cut), then cap by UTF-8 bytes; (value, truncated)."""
     if not isinstance(value, str):
         return None, False
-    # Only the first 4x-limit characters are scrubbed: the regexes stay linear and the output cannot reach past them.
-    clean = _scrub_secrets(value[:limit * 4], secrets, limit=_NO_CUT)
+    # The whole value is scrubbed before the cut (every pattern is linear), so no secret prefix survives a window edge.
+    clean = _scrub_secrets(value, secrets, limit=_NO_CUT)
     raw = clean.encode('utf-8')
-    if len(raw) <= limit and len(value) <= limit * 4:
+    if len(raw) <= limit:
         return clean, False
     return raw[:limit].decode('utf-8', 'ignore'), True
 
@@ -2271,16 +2271,6 @@ def _normalize_part(part: dict, secrets=()) -> dict:
                 'input': _scrub_value(input_doc, secrets), 'output': out_text, 'output_truncated': out_cut,
                 'error': error_text, 'exit': _int_or_none(metadata.get('exit'))}
     return {'type': kind}
-
-
-def _is_credential_key(key) -> bool:
-    """Diagnostics only (tool input, the shared scrub): a credential-named key. Narrower than _is_credential, which the
-    provider and MCP code keep: TOKEN counts only as the last word (`access_token`, `GITHUB_TOKEN`), so `tokens`,
-    `max_tokens` and `token_count` stay visible."""
-    import managed_runtime
-    name = re.sub(r'[^A-Za-z0-9]+', '_', re.sub(r'([a-z0-9])([A-Z])', r'\1_\2', str(key))).strip('_').upper()
-    return (name.rsplit('_', 1)[-1] in CREDENTIAL_WORDS or name.endswith('APIKEY')
-            or name in managed_runtime.CREDENTIAL_ENV_EXACT)
 
 
 def _scrub_value(value, secrets=()):
@@ -2625,16 +2615,21 @@ def logs_read(install_root: Path, *, sources=None, project=None, severity=None, 
     canonical = None if project is None else _project_entry(install_root, project)['name']
     units = sorted({LOG_UNITS[s] for s in wanted if s in LOG_UNITS} | ({UNIT_CONTROLLER} if 'engram' in wanted else set()))
     secrets = _runtime_secrets(install_root)
-    argv = _journal_argv(units, since=since, until=until, after=after, older=older, limit=limit,
+    # Read one probe row beyond the page (it shows whether a further page exists: `more` below). With `older` the
+    # boundary row comes back first and is dropped, so one more row is read to keep the probe after the drop.
+    read = limit + (2 if older is not None else 1)
+    argv = _journal_argv(units, since=since, until=until, after=after, older=older, limit=read,
                          priority=severity_max)
     entries, problem = _run_journal(argv)
     if entries is None:
         return {'available': False, 'reason': problem, 'items': [], 'older': None, 'newest': None, 'truncated': False}
     # `--cursor=` (used for `older`) starts AT the named entry, so the boundary entry comes back first. Drop it: the
     # previous page already returned it, so every page is exclusive of its boundary and no entry repeats or is skipped.
-    raw_count = len(entries)
     if older is not None and entries and entries[0].get('__CURSOR') == older:
         entries = entries[1:]
+    # `truncated` is true exactly when a further page exists: more than `limit` rows came back after the boundary drop.
+    more = len(entries) > limit
+    entries = entries[:limit]
     # journalctl answers `after` oldest first (forward) and the other reads newest first. Every response is newest
     # first, so the order never depends on the direction.
     if after is not None:
@@ -2648,12 +2643,13 @@ def logs_read(install_root: Path, *, sources=None, project=None, severity=None, 
         if view is None or not _log_matches(view, severity_max=severity_max, project=canonical):
             continue
         items.append(view)
-    # Both cursors come from the raw page (filters never move them): `older` is the oldest entry (pass it as `older` to
-    # page back), `newest` the newest entry (pass it as `after` to continue a live tail). Each is None on an empty page.
+    # Both cursors come from the entries returned by this page, after the boundary drop and the `limit` cut. `older` is
+    # the oldest (pass it as `older` to page back), `newest` the newest (pass it as `after` to continue a live tail).
+    # Each is None on an empty page.
     cursors = [e.get('__CURSOR') for e in entries if isinstance(e.get('__CURSOR'), str)]
     return {'available': True, 'reason': None, 'items': items,
             'older': cursors[-1] if cursors else None, 'newest': cursors[0] if cursors else None,
-            'truncated': raw_count >= limit}
+            'truncated': more}
 
 
 def _log_source(entry: dict, wanted: set) -> str | None:
@@ -2771,6 +2767,11 @@ CREDENTIAL_WORDS = frozenset({'KEY', 'APIKEY', 'AUTH', 'AUTHORIZATION', 'BEARER'
                               'SECRET', 'TOKEN', 'PASSWORD'})
 
 
+def _key_name(key) -> str:
+    """A key in one comparable form: camelCase split, non-alphanumerics to '_', upper case (`tokenValue` -> TOKEN_VALUE)."""
+    return re.sub(r'[^A-Za-z0-9]+', '_', re.sub(r'([a-z0-9])([A-Z])', r'\1_\2', str(key))).strip('_').upper()
+
+
 def _is_credential(key) -> bool:
     """Credential-named keys in camelCase, snake_case or header form (apiKey, api_key, x-api-key, Authorization, Set-Cookie).
 
@@ -2778,9 +2779,18 @@ def _is_credential(key) -> bool:
     in CREDENTIAL_WORDS (`passphrase`, `Set-Cookie`), or a name ending in APIKEY. Narrow on purpose: `keyLabel`,
     `authMode`, `cookie_dir`, `private_repos` and `keyboard` stay visible."""
     import managed_runtime
-    name = re.sub(r'[^A-Za-z0-9]+', '_', re.sub(r'([a-z0-9])([A-Z])', r'\1_\2', str(key))).strip('_').upper()
+    name = _key_name(key)
     return (managed_runtime.is_credential_env(name) or name.rsplit('_', 1)[-1] in CREDENTIAL_WORDS
             or name.endswith('APIKEY'))
+
+
+_USAGE_COUNT_KEY = re.compile(r'(?:^|_)TOKENS$|TOKEN_(?:COUNT|BUDGET)')
+
+
+def _is_credential_key(key) -> bool:
+    """Diagnostics (tool input, the text scrub): `_is_credential` (the same substring rule) minus usage counts such as
+    `tokens`, `max_tokens`, `token_count` and `token_budget`. Provider and MCP code keep `_is_credential` unchanged."""
+    return _is_credential(key) and _USAGE_COUNT_KEY.search(_key_name(key)) is None
 
 
 def _is_custom(entry) -> bool:
@@ -3262,16 +3272,55 @@ _TOKEN_PATTERNS = (
     re.compile(r'github_pat_[A-Za-z0-9_]{8,}'),
     re.compile(r'\bsk-[A-Za-z0-9_-]{8,}'),
     re.compile(r'\bAKIA[0-9A-Z]{16}\b'),
-    re.compile(r'-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----', re.S),
-    # Assignments and JSON pairs: `password=x`, `api_key: x`, `"apiKey": "x"`, `GITHUB_TOKEN=abc`, `*_SECRET=`.
-    # Group 1 keeps the key (with its quotes) and the separator; only the value is replaced. The key starts at a word
-    # boundary and is bounded, so the match is linear. `token` counts only as the last part of the key (`access_token`,
-    # `GITHUB_TOKEN`), never `tokens`, `token_count` or `max_tokens`.
-    re.compile(r'(?i)((?<![A-Za-z0-9_-])["\']?(?:[A-Za-z0-9_-]{0,64}(?:password|passwd|api[_-]?key|secret|credential)'
-               r'[A-Za-z0-9_-]{0,64}|[A-Za-z0-9_-]{0,64}token)["\']?\s*[=:]\s*)(?:"[^"\n]*"|\'[^\'\n]*\'|[^\s,;&\'"}]+)'),
-    re.compile(r'(?i)\b([a-z][a-z0-9+.-]*://)[^\s/@]+@'),
+    # Linear: the scheme and the userinfo are bounded, so no start position scans far.
+    re.compile(r'(?i)\b([a-z][a-z0-9+.-]{0,31}://)[^\s/@]{1,256}@'),
 )
-_ASSIGNMENT = _TOKEN_PATTERNS[5]
+# Assignments and JSON pairs: `password=x`, `api_key: x`, `"apiKey": "x"`, `tokenValue=x`, `GITHUB_TOKEN=abc`. A key is
+# bounded and starts at a word boundary, so the scan is linear. Only a credential key (the `_is_credential` rule, minus
+# usage counts) has its value replaced; any other key leaves its value in the text for the scan to continue into.
+_ASSIGN_KEY = re.compile(r'(?i)((?<![A-Za-z0-9_-])["\']?[A-Za-z0-9_-]{1,64}?["\']?\s*[=:]\s*)')
+_ASSIGN_VALUE = re.compile(r'"[^"\n]*"|\'[^\'\n]*\'|[^\s,;&\'"}]+')
+# A PEM block runs from BEGIN to its END; a BEGIN without an END masks to the end of the input (fail closed). Each search
+# resumes where the last one ended, so the total work is linear however many BEGIN lines there are.
+_PEM_BEGIN = re.compile(r'-----BEGIN [A-Z ]{0,40}PRIVATE KEY-----')
+_PEM_END = re.compile(r'-----END [A-Z ]{0,40}PRIVATE KEY-----')
+
+
+def _mask_pem(text: str) -> str:
+    out, pos = [], 0
+    while True:
+        begin = _PEM_BEGIN.search(text, pos)
+        if begin is None:
+            break
+        out.append(text[pos:begin.start()])
+        out.append(REDACTED)
+        end = _PEM_END.search(text, begin.end())
+        if end is None:
+            pos = len(text)
+            break
+        pos = end.end()
+    out.append(text[pos:])
+    return ''.join(out)
+
+
+def _key_of(key_with_separator: str) -> str:
+    """The bare key of a matched `"key": ` or `key=` prefix (quotes and separator removed)."""
+    return re.sub(r'^["\']|["\']?\s*[=:]\s*$', '', key_with_separator)
+
+
+def _mask_assignments(text: str) -> str:
+    out, pos = [], 0
+    for match in _ASSIGN_KEY.finditer(text):
+        if match.start() < pos or not _is_credential_key(_key_of(match.group(1))):
+            continue
+        value = _ASSIGN_VALUE.match(text, match.end())
+        if value is None:
+            continue
+        out.append(text[pos:match.end()])
+        out.append(REDACTED)
+        pos = value.end()
+    out.append(text[pos:])
+    return ''.join(out)
 
 
 def _scrub_secrets(text: str, secrets_list=(), *, limit: int = 500) -> str:
@@ -3283,14 +3332,15 @@ def _scrub_secrets(text: str, secrets_list=(), *, limit: int = 500) -> str:
     text = str(text)
     for value in sorted((v for v in secrets_list if isinstance(v, str) and len(v) >= 4), key=len, reverse=True):
         text = text.replace(value, REDACTED)
+    text = _mask_pem(text)
     for pattern in _TOKEN_PATTERNS:
-        if pattern is _ASSIGNMENT:
-            text = pattern.sub(lambda m: m.group(1) + REDACTED, text)
-        elif pattern.groups == 1:
+        if pattern.groups == 1:
             text = pattern.sub(lambda m: m.group(1) + REDACTED + '@', text)
         else:
             text = pattern.sub(REDACTED, text)
+    # Bearer/Basic run before the assignment scan: `Authorization: Bearer x` is one credential, masked whole.
     text = re.sub(r'(?i)(bearer|basic)\s+[A-Za-z0-9._~+/=-]+', r'\1 ' + REDACTED, text)
+    text = _mask_assignments(text)
     return text[:limit]
 
 

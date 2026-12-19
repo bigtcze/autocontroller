@@ -19,7 +19,6 @@ from typing import Annotated, Any, Literal
 from fastapi import Depends, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
-from starlette.background import BackgroundTask
 from pydantic import BaseModel, ConfigDict, Field
 
 import management as mgmt
@@ -35,8 +34,7 @@ SSE_POLL_SECONDS = 2
 SSE_KEEPALIVE_SECONDS = 15
 SSE_MAX_SECONDS = 60 * 60
 class _SessionSlot:
-    """One open session stream's slot in the per-app counter. release() is idempotent, so the generator's finally and
-    the response's background task can both call it."""
+    """One open session stream's slot in the per-app counter. release() is idempotent."""
 
     def __init__(self, streams: dict):
         self._streams = streams
@@ -46,6 +44,21 @@ class _SessionSlot:
         if self._held:
             self._held = False
             self._streams['open'] = max(0, self._streams.get('open', 0) - 1)
+
+
+class _SessionStreamResponse(StreamingResponse):
+    """A session stream whose slot is released when the whole response call ends, whatever happens inside it: a body
+    that finishes, a client that disconnects, or a send that raises before the body starts (the generator never runs)."""
+
+    def __init__(self, content, slot: _SessionSlot, **kwargs):
+        super().__init__(content, **kwargs)
+        self._slot = slot
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._slot.release()
 
 
 SESSION_STREAMS_MAX = 4  # concurrent session streams; each holds one executor thread (the status SSE shares it)
@@ -1148,20 +1161,18 @@ def create_app(install_root: Path, web: dict) -> FastAPI:
                               '`unavailable` events. No conversation content.'}, **ERR_UNAUTH})
     async def sessions_events(request: Request):
         token = request.cookies.get(mgmt.SESSION_COOKIE, '')
-        # Check and take the slot with no await in between (one event-loop step). The slot is released exactly once,
-        # by whichever runs first: the generator's finally (a stream that was iterated) or the response's background
-        # task (a stream that was never iterated, or that ended before its finally ran).
+        # Check and take the slot with no await in between (one event-loop step). _SessionStreamResponse releases it
+        # when the response call ends, on every path.
         streams = request.app.state.session_streams
         if streams.get('open', 0) >= SESSION_STREAMS_MAX:
             return _error(429, 'too_many_streams', 'too many open session streams; close one and retry',
                           headers={'Retry-After': '5'})
         streams['open'] = streams.get('open', 0) + 1
         slot = _SessionSlot(streams)
-        return StreamingResponse(_session_event_stream(request, token, slot), media_type='text/event-stream',
-                                 headers={'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no'},
-                                 background=BackgroundTask(slot.release))
+        return _SessionStreamResponse(_session_event_stream(request, token), slot, media_type='text/event-stream',
+                                      headers={'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no'})
 
-    async def _session_event_stream(request: Request, token: str, slot):
+    async def _session_event_stream(request: Request, token: str):
         """Forwards minimal notifications from one runtime connection. Ends on disconnect, logout/expiry (re-checked
         each loop), SSE_MAX_SECONDS, or runtime failure (an `unavailable` event first). Never closes the generator
         while a worker thread is inside it: the stop flag is read by the generator, and the close waits for the worker."""
@@ -1189,7 +1200,6 @@ def create_app(install_root: Path, web: dict) -> FastAPI:
                     continue
                 yield f'event: session\ndata: {json.dumps(item, sort_keys=True)}\n\n'
         finally:
-            slot.release()
             stop.set()
             if pending is not None:
                 # A worker is inside the generator: let its bounded read finish (at most the idle timeout) rather than

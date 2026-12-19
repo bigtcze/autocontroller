@@ -1305,6 +1305,20 @@ class JournalReadBoundsTests(unittest.TestCase):
         self.assertEqual(problem, 'journal read timed out')
 
 
+    def test_a_child_that_floods_past_the_byte_cap_is_killed_and_reported_too_large(self):
+        flooder = Path(tempfile.mkdtemp(prefix='ac-journal-flood-'))
+        self.addCleanup(shutil.rmtree, flooder, True)
+        script = flooder / 'flood.py'
+        script.write_text("import sys\nwhile True:\n    sys.stdout.write('x' * 65536)\n    sys.stdout.flush()\n",
+                          encoding='utf-8')
+        with mock.patch.object(mgmt, 'LOG_STDOUT_BYTES', 256 * 1024):
+            started = time.monotonic()
+            entries, problem = mgmt._run_journal([sys.executable, str(script)])
+        self.assertLess(time.monotonic() - started, 10, 'the flood is cut off at the cap, not read to the end')
+        self.assertIsNone(entries, 'an over-cap read is never an empty success')
+        self.assertEqual(problem, 'journal output too large')
+
+
 class SessionAssociationTests(unittest.TestCase):
     """Issue #125 slice A, step 5: a session is the controller's root when its title ticket matches the checkpoint, or
     its marker names it; an unreadable store is `unknown`, never `other`."""
@@ -1714,18 +1728,28 @@ class ProviderSecretGuardTests(ProviderRuntimeFixture):
             '{"apiKey": "json-key-value"}': 'json camel key pair',
             'GITHUB_TOKEN=envtok-value': 'env token',
             'MY_SERVICE_SECRET=envsec-value': 'env secret suffix',
+            'tokenValue=leak-tokenvalue1': 'camel token value',
+            'token_value: leak-tokenvalue2': 'snake token value',
+            'access_token_value=leak-accesstoken3': 'access token value',
+            'secret_value=leak-secretvalue4': 'secret value',
+            'db_password_hint: leak-pwhint5': 'password hint key',
+            'credentials: leak-credentials6': 'credentials key',
+            'AWS_SESSION=leak-awssession7': 'aws session env',
+            'note="a password=leak-nested8" end': 'a credential inside a non-credential value',
         }
         for text, label in cases.items():
             with self.subTest(label):
                 out = mgmt._scrub_secrets(text, ['RUNTIME-SECRET-VALUE'])
                 for secret in ('abcdefghijklmnop', 'sk-proj-abcdefgh', 'AKIAABCDEFGHIJKLMNOP', 'MIIB', 'hunter2',
                                'zzz', 'pw@', 'abc.def', 'dXNlcjpwYXNz', 'RUNTIME-SECRET-VALUE',
-                               'json-pw-value', 'json-key-value', 'envtok-value', 'envsec-value'):
+                               'json-pw-value', 'json-key-value', 'envtok-value', 'envsec-value',
+                               'leak-tokenvalue1', 'leak-tokenvalue2', 'leak-accesstoken3', 'leak-secretvalue4',
+                               'leak-pwhint5', 'leak-credentials6', 'leak-awssession7', 'leak-nested8'):
                     self.assertNotIn(secret, out, label)
         self.assertEqual(len(mgmt._scrub_secrets('a' * 900)), 500, 'the runtime-error cut stays at 500 characters')
         self.assertEqual(len(mgmt._scrub_secrets('a' * 900, limit=120)), 120)
         # Usage and count keys are not credentials: they stay visible (N2).
-        for text in ('tokens: 1200 used', 'max_tokens: 4096', 'token_count=7', 'token_budget: 9'):
+        for text in ('tokens: 1200 used', 'max_tokens: 4096', 'token_count=7', 'token_budget: 9', 'tokens=1200'):
             self.assertEqual(mgmt._scrub_secrets(text), text, 'usage counts are not masked')
         self.assertEqual(mgmt._scrub_value({'tokens': 1200, 'max_tokens': 4096, 'access_token': 'hidden-val'}),
                          {'tokens': 1200, 'max_tokens': 4096, 'access_token': mgmt.REDACTED},
@@ -1733,6 +1757,15 @@ class ProviderSecretGuardTests(ProviderRuntimeFixture):
         # Past 100 entries the rest is dropped and the cut is marked (N2).
         self.assertEqual(len(mgmt._scrub_value(list(range(150)))), 101)
         self.assertIn('(truncated)', mgmt._scrub_value({str(i): i for i in range(150)}))
+
+    def test_no_secret_prefix_survives_the_cap_window(self):
+        """N2 (fffde6d): a long quoted secret or PEM block keeps no prefix once the cap cuts the value."""
+        quoted, _ = mgmt._cap('password="' + 'z' * 20000 + '"')
+        self.assertNotIn('zzzz', quoted, 'a long quoted password leaks no prefix')
+        pem, _ = mgmt._cap('-----BEGIN PRIVATE KEY-----\n' + 'A' * 20000 + '\n-----END PRIVATE KEY-----')
+        self.assertNotIn('AAAA', pem, 'a long PEM block leaks no prefix')
+        unterminated, _ = mgmt._cap('-----BEGIN PRIVATE KEY-----\n' + 'A' * 200000)
+        self.assertNotIn('AAAA', unterminated, 'an unterminated PEM block masks to the end (fail closed)')
 
     def test_a_long_credential_free_run_is_scrubbed_quickly_and_capped_correctly(self):
         """N1: the assignment pattern is linear, and _cap bounds its input, so a 200k-character run is quick and the
