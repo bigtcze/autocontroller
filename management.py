@@ -817,10 +817,15 @@ def project_log_tail(install_root: Path, name: str, file_name: str) -> bytes:
         return handle.read(LOG_TAIL_BYTES)
 
 
-def runtime_probe(install_root: Path) -> dict:
+def _budget_left(deadline: float, clock) -> float:
+    """Seconds left before `deadline` (at least a tiny positive value, so a helper fails fast instead of waiting)."""
+    return max(0.01, deadline - clock())
+
+
+def runtime_probe(install_root: Path, *, timeout: float = RUNTIME_TIMEOUT) -> dict:
     """GET runtime: the live OpenCode server's /api/info version (the same loopback helper as the providers)."""
     try:
-        doc = runtime_call(install_root, 'GET', '/api/info', timeout=RUNTIME_TIMEOUT)
+        doc = runtime_call(install_root, 'GET', '/api/info', timeout=min(timeout, RUNTIME_TIMEOUT))
     except ManagementError as exc:
         # The status route's contract: any failure of the live server, including a runtime 4xx or 404, is 503.
         raise RuntimeUnavailable(str(exc)) from exc
@@ -2171,13 +2176,21 @@ def _session_doc(install_root: Path, session_id: str) -> dict:
     return doc
 
 
-def _is_ticket_root(ticket: int | None, checkpoint: dict) -> bool:
-    """True when the session's guarded title names the checkpoint's ticket number: the controller's root for it."""
+def _is_ticket_root(title: str | None, project: str, checkpoint: dict) -> bool:
+    """True when the session's title is the controller's guarded root for the checkpoint: exactly
+    "<project> <kind> #<number> [guard:<a>-<b>]" (autonomy-controller.py `--title`, opencode-project-safe.py
+    `_root_title_pattern`). The project name and kind must match, not only the number, so another project's
+    same-numbered root is not claimed."""
     number = _int_or_none(checkpoint.get('number'))
-    return ticket is not None and number is not None and ticket == number
+    kind = checkpoint.get('kind')
+    if not isinstance(title, str) or number is None or not isinstance(kind, str) or not kind:
+        return False
+    expected = re.compile(r'^' + re.escape(project) + ' ' + re.escape(kind) + r' #' + str(number)
+                          + r' \[guard:\d+-\d+\]$')
+    return expected.fullmatch(title) is not None
 
 
-def _association(install_root: Path, project: str, session_id: str, ticket: int | None) -> dict:
+def _association(install_root: Path, project: str, session_id: str, title: str | None) -> dict:
     """The controller's own link to a session. `state` is 'controller' when the session is this project's root
     for the checkpoint's ticket (its title names the checkpoint number) or the pending marker's session, 'other'
     when it is not, and 'unknown' when the store cannot be read (never reported as 'other')."""
@@ -2195,7 +2208,7 @@ def _association(install_root: Path, project: str, session_id: str, ticket: int 
     checkpoint = checkpoint if isinstance(checkpoint, dict) else {}
     marker_session = marker.get('session_id') if isinstance(marker, dict) else None
     pr_number = _int_or_none(checkpoint.get('pr_number'))
-    return {'state': 'controller' if marker_session == session_id or _is_ticket_root(ticket, checkpoint)
+    return {'state': 'controller' if marker_session == session_id or _is_ticket_root(title, project, checkpoint)
             else 'other', 'pr_number': pr_number}
 
 
@@ -2218,11 +2231,12 @@ def session_list(install_root: Path, *, project: str | None = None, cursor: str 
                        query=urllib.parse.urlencode(params))
     rows = doc.get('data') if isinstance(doc, dict) and isinstance(doc.get('data'), list) else []
     secrets = _runtime_secrets(install_root)
+    entries = _project_entries(install_root)  # read once for the whole page, as _session_descendants does
     items = []
     for row in rows:
         if not isinstance(row, dict):
             continue
-        project_name = _in_scope(install_root, _session_directory(row))
+        project_name = _in_scope(install_root, _session_directory(row), entries)
         if project_name is None or (wanted is not None and project_name != wanted):
             continue
         items.append(_normalize_session(row, project_name, secrets))
@@ -2308,7 +2322,7 @@ def session_detail(install_root: Path, session_id: str) -> dict:
     secrets = _runtime_secrets(install_root)
     view = _normalize_session(doc, project, secrets)
     child_items, children_truncated = _session_descendants(install_root, project, sid, secrets)
-    association = _association(install_root, project, sid, view['ticket'])
+    association = _association(install_root, project, sid, doc.get('title') if isinstance(doc.get('title'), str) else None)
     return {'session': view, 'children': child_items,
             'children_truncated': children_truncated,
             'association': association['state'], 'pr_number': association['pr_number'],
@@ -2506,12 +2520,13 @@ LOG_LIMIT_DEFAULT = 200
 LOG_LIMIT_MAX = 500
 LOG_MESSAGE_BYTES = 2000
 LOG_STDOUT_BYTES = 4 * 1024 * 1024
-LOG_TIMEOUT = 10
+LOG_TIMEOUT = 10  # per journalctl call
+LOG_BATCHES = 5  # severity/project filtering reads at most this many journalctl batches per response
 LOG_SEVERITY = {'emerg': 0, 'alert': 1, 'crit': 2, 'err': 3, 'error': 3, 'warning': 4, 'warn': 4,
                 'notice': 5, 'info': 6, 'debug': 7}
 LOG_TIME = re.compile(r'[0-9][0-9A-Za-z :.,+-]{0,63}')
 LOG_CURSOR = re.compile(r's=[0-9a-f]{1,64};[ -~]{0,512}')
-_LOG_WORD = re.compile(r'\b(EMERG|ALERT|CRIT|ERROR|ERR|WARNING|WARN|NOTICE|INFO|DEBUG)\b')
+_LOG_WORD = re.compile(r'\b(EMERG|ALERT|CRITICAL|CRIT|ERROR|ERR|WARNING|WARN|NOTICE|INFO|DEBUG)\b')
 
 
 def _log_severity_filter(value) -> int | None:
@@ -2556,18 +2571,22 @@ def _log_entry_view(entry: dict, source: str, secrets) -> dict | None:
             'message': message, 'truncated': cut}
 
 
+def _log_rank(view: dict) -> int | None:
+    """Severity rank (0 most severe). The Python LEVEL word wins: units write plain stdout/stderr, so journald stores
+    their ERROR lines and tracebacks as PRIORITY=6 (info). PRIORITY is the fallback when no word is present."""
+    if view['level'] is not None:
+        word = view['level'].lower()
+        return LOG_SEVERITY.get('crit' if word == 'critical' else word)
+    return view['priority']
+
+
 def _log_matches(view: dict, *, severity_max: int | None, project: str | None) -> bool:
-    """Severity: PRIORITY (0 most severe) when present, else the LEVEL word in the message. Project: the configured
-    name as a whole word in the message (the controller prefixes its lines with the project name)."""
+    """Severity by _log_rank. Project: the configured name as a whole word in the message (the controller prefixes
+    its lines with the project name)."""
     if severity_max is not None:
-        if view['priority'] is not None:
-            if view['priority'] > severity_max:
-                return False
-        else:
-            word = (view['level'] or '').lower()
-            rank = LOG_SEVERITY.get(word)
-            if rank is None or rank > severity_max:
-                return False
+        rank = _log_rank(view)
+        if rank is None or rank > severity_max:
+            return False
     if project is not None and not re.search(r'(?<![A-Za-z0-9_.-])' + re.escape(project) + r'(?![A-Za-z0-9_.-])',
                                              view['message']):
         return False
@@ -2575,33 +2594,37 @@ def _log_matches(view: dict, *, severity_max: int | None, project: str | None) -
 
 
 def _journal_argv(units: list[str], *, since: str | None, until: str | None, after: str | None,
-                  older: str | None, limit: int, priority: int | None = None) -> list[str]:
+                  older: str | None, limit: int) -> list[str]:
     """One fixed argv. `older` starts at that cursor walking newest-first (paging back); `after` continues forward
-    (live tail). Every value is validated by the caller and passed as one `--name=value` token, never a separate word."""
-    # _SYSTEMD_USER_UNIT is needed for source attribution; --output-fields limits what is printed, so it must be listed.
+    (live tail). Every value is validated by the caller and passed as one `--name=value` token, never a separate word.
+
+    Severity is never passed to journalctl: units write plain stdout/stderr, so their ERROR lines carry PRIORITY=6.
+    Severity and project are filtered in Python over bounded batches (logs_read)."""
+    # The attribution fields are listed because --output-fields limits what is printed. USER_UNIT is set for user-manager
+    # failures (`_SYSTEMD_USER_UNIT=init.scope` with `USER_UNIT=<unit>`), which _SYSTEMD_USER_UNIT alone misses.
     argv = ['journalctl', '--user', '-o', 'json', '--no-pager',
-            '--output-fields=MESSAGE,PRIORITY,__REALTIME_TIMESTAMP,_SYSTEMD_USER_UNIT', f'--lines={limit}']
+            '--output-fields=MESSAGE,PRIORITY,__REALTIME_TIMESTAMP,_SYSTEMD_USER_UNIT,USER_UNIT', f'--lines={limit}']
     # A live tail (`after`) reads forward: the entries newer than the cursor, oldest first, as journalctl defines
     # --after-cursor. Paging back (`older`, or no cursor) reads newest first.
     if after is None:
         argv.append('--reverse')
-    for unit in units:
-        argv.append(f'--unit={unit}')
     if since is not None:
         argv.append(f'--since={since}')
     if until is not None:
         argv.append(f'--until={until}')
-    if priority is not None:
-        # The severity ceiling is applied by journalctl itself (0..priority), so the bounded page holds matches only.
-        argv.append(f'--priority=0..{priority}')
     if older is not None:
         argv.append(f'--cursor={older}')
     if after is not None:
         argv.append(f'--after-cursor={after}')
+    # Matches go last (positional words). Matches on one field are ORed; `+` (its own word) ORs the two groups, so a
+    # unit matches on either attribution field: (_SYSTEMD_USER_UNIT is a unit) OR (USER_UNIT is a unit).
+    argv += [f'_SYSTEMD_USER_UNIT={unit}' for unit in units]
+    argv.append('+')
+    argv += [f'USER_UNIT={unit}' for unit in units]
     return argv
 
 
-def _run_journal(argv: list[str]) -> tuple[list | None, str | None]:
+def _run_journal(argv: list[str], *, timeout: float | None = None) -> tuple[list | None, str | None]:
     """(entries, None) on success; (None, reason) when journalctl is missing, times out, overflows or fails.
 
     Stdout is read with selectors against the remaining deadline (a silent child cannot block past LOG_TIMEOUT), and
@@ -2616,7 +2639,7 @@ def _run_journal(argv: list[str]) -> tuple[list | None, str | None]:
     except OSError:
         return None, 'journal could not be started'
     chunks, size = [], 0
-    deadline = time.monotonic() + LOG_TIMEOUT
+    deadline = time.monotonic() + (LOG_TIMEOUT if timeout is None else timeout)
     selector = selectors.DefaultSelector()
     try:
         selector.register(proc.stdout, selectors.EVENT_READ)
@@ -2661,7 +2684,7 @@ def _run_journal(argv: list[str]) -> tuple[list | None, str | None]:
 
 
 def logs_read(install_root: Path, *, sources=None, project=None, severity=None, since=None, until=None,
-              after=None, older=None, limit: int = LOG_LIMIT_DEFAULT) -> dict:
+              after=None, older=None, limit: int = LOG_LIMIT_DEFAULT, budget: float | None = None) -> dict:
     """GET logs: always newest first, filtered and bounded. Sources: controller, runtime, web, engram.
 
     `older` (the oldest returned entry) pages back; `newest` (the newest returned entry) is the `after` cursor for a live
@@ -2684,46 +2707,62 @@ def logs_read(install_root: Path, *, sources=None, project=None, severity=None, 
     canonical = None if project is None else _project_entry(install_root, project)['name']
     units = sorted({LOG_UNITS[s] for s in wanted if s in LOG_UNITS} | ({UNIT_CONTROLLER} if 'engram' in wanted else set()))
     secrets = _runtime_secrets(install_root)
-    # Read one probe row beyond the page (it shows whether a further page exists: `more` below). With `older` the
-    # boundary row comes back first and is dropped, so one more row is read to keep the probe after the drop.
-    read = limit + (2 if older is not None else 1)
-    argv = _journal_argv(units, since=since, until=until, after=after, older=older, limit=read,
-                         priority=severity_max)
-    entries, problem = _run_journal(argv)
-    if entries is None:
-        return {'available': False, 'reason': problem, 'items': [], 'older': None, 'newest': None, 'truncated': False}
-    # `--cursor=` (used for `older`) starts AT the named entry, so the boundary entry comes back first. Drop it: the
-    # previous page already returned it, so every page is exclusive of its boundary and no entry repeats or is skipped.
-    if older is not None and entries and entries[0].get('__CURSOR') == older:
-        entries = entries[1:]
-    # `truncated` is true exactly when a further page exists: more than `limit` rows came back after the boundary drop.
-    more = len(entries) > limit
-    entries = entries[:limit]
-    # journalctl answers `after` oldest first (forward) and the other reads newest first. Every response is newest
-    # first, so the order never depends on the direction.
-    if after is not None:
-        entries = list(reversed(entries))
-    items = []
-    for entry in entries:
-        source = _log_source(entry, wanted)
-        if source is None:
-            continue
-        view = _log_entry_view(entry, source, secrets)
-        if view is None or not _log_matches(view, severity_max=severity_max, project=canonical):
-            continue
-        items.append(view)
-    # Both cursors come from the entries returned by this page, after the boundary drop and the `limit` cut. `older` is
-    # the oldest (pass it as `older` to page back), `newest` the newest (pass it as `after` to continue a live tail).
-    # Each is None on an empty page.
-    cursors = [e.get('__CURSOR') for e in entries if isinstance(e.get('__CURSOR'), str)]
-    return {'available': True, 'reason': None, 'items': items,
-            'older': cursors[-1] if cursors else None, 'newest': cursors[0] if cursors else None,
-            'truncated': more}
+    # Severity and project are filtered here, so a page can be short of matches in one batch. Batches are read in a
+    # bounded walk: up to LOG_BATCHES reads, each continuing from the last raw row scanned. Each batch reads one probe
+    # row beyond its share, and `older` drops its boundary row, so the walk never repeats or skips an entry.
+    # One walk, one direction. `after` walks forward (journal order); otherwise backward from `older` (or the newest
+    # row). Each batch reads `limit` rows plus one: the probe that shows more rows exist. `older` adds the boundary row
+    # (`--cursor=` starts AT it), so it reads one more. The walk continues from the last row it examined, so no row is
+    # examined twice and no match is skipped. At most LOG_BATCHES batches run.
+    forward = after is not None
+    cursor = after if forward else older
+    found, examined, truncated = [], [], True
+    for _ in range(LOG_BATCHES):
+        read = limit + (2 if cursor is not None and not forward else 1)
+        raw, problem = _run_journal(_journal_argv(units, since=since, until=until, after=cursor if forward else None,
+                                                  older=None if forward else cursor, limit=read),
+                                    timeout=LOG_TIMEOUT if budget is None else min(LOG_TIMEOUT, budget))
+        if raw is None:
+            return {'available': False, 'reason': problem, 'items': [], 'older': None, 'newest': None, 'truncated': False}
+        exhausted = len(raw) < read  # a short batch: the journal has no further rows in this direction
+        rows = raw
+        if not forward and cursor is not None and rows and rows[0].get('__CURSOR') == cursor:
+            rows = rows[1:]  # the boundary row was examined by the previous batch
+        done = False
+        for index, row in enumerate(rows):
+            if isinstance(row.get('__CURSOR'), str):
+                examined.append(row['__CURSOR'])
+            source = _log_source(row, wanted)
+            view = None if source is None else _log_entry_view(row, source, secrets)
+            if view is not None and _log_matches(view, severity_max=severity_max, project=canonical):
+                found.append(view)
+            if len(found) == limit:
+                truncated = index + 1 < len(rows) or not exhausted
+                done = True
+                break
+        if done:
+            break
+        if exhausted:
+            truncated = False
+            break
+        next_cursor = rows[-1].get('__CURSOR') if rows else None
+        if not isinstance(next_cursor, str):
+            break  # cannot continue honestly: truncated stays True
+        cursor = next_cursor
+    if forward:
+        found.reverse()  # the forward walk collected oldest first; every page is returned newest first
+    newest = examined[-1] if forward and examined else (examined[0] if examined else None)
+    oldest = examined[0] if forward and examined else (examined[-1] if examined else None)
+    return {'available': True, 'reason': None, 'items': found, 'older': oldest, 'newest': newest,
+            'truncated': truncated}
 
 
 def _log_source(entry: dict, wanted: set) -> str | None:
-    """The source of one entry: the controller unit's Engram lines are source `engram`; other units keep their name."""
+    """The source of one entry: the controller unit's Engram lines are source `engram`; other units keep their name.
+    A user-manager failure (`_SYSTEMD_USER_UNIT=init.scope`) is attributed by USER_UNIT."""
     unit = entry.get('_SYSTEMD_USER_UNIT')
+    if unit == 'init.scope' and isinstance(entry.get('USER_UNIT'), str):
+        unit = entry['USER_UNIT']
     if unit == UNIT_CONTROLLER:
         message = entry.get('MESSAGE') if isinstance(entry.get('MESSAGE'), str) else ''
         if 'engram' in message.lower():
@@ -2735,16 +2774,26 @@ def _log_source(entry: dict, wanted: set) -> str | None:
     return None
 
 
-def troubleshooting(install_root: Path, now: float | None = None) -> dict:
+TROUBLESHOOTING_BUDGET = 12  # seconds for the whole document; a section not started in time is skipped, not waited for
+
+
+def troubleshooting(install_root: Path, now: float | None = None, *, clock=time.monotonic) -> dict:
     """GET troubleshooting: fault-isolated sections. Each piece is its own try; a failure is unknown, never a 500.
+
+    The whole document has TROUBLESHOOTING_BUDGET seconds. A section that cannot start before the deadline is reported
+    as skipped; timeout-taking helpers get the time left (min of their own timeout and the remainder).
 
     Passive: reads status, Engram diagnostics, the lock and per-project diagnostics. Never writes, tests or starts.
     """
     import managed_runtime
     now = time.time() if now is None else now
     out = {'generated_at': int(now)}
+    deadline = clock() + TROUBLESHOOTING_BUDGET
 
     def section(name, fn):
+        if clock() >= deadline:
+            out[name] = {'state': 'unknown', 'reason': 'skipped: troubleshooting time budget exhausted'}
+            return
         try:
             out[name] = fn()
         except Exception as exc:
@@ -2762,7 +2811,7 @@ def troubleshooting(install_root: Path, now: float | None = None) -> dict:
 
     def runtime_section():
         try:
-            return {'state': 'live', **runtime_probe(install_root)}
+            return {'state': 'live', **runtime_probe(install_root, timeout=_budget_left(deadline, clock))}
         except RuntimeUnavailable as exc:
             return {'state': 'unavailable', 'reason': _scrub_secrets(str(exc), _runtime_secrets(install_root), limit=200)}
 
@@ -2786,7 +2835,7 @@ def troubleshooting(install_root: Path, now: float | None = None) -> dict:
     section('projects', project_rows)
 
     def latest_errors():
-        logs = logs_read(install_root, severity='err', limit=20)
+        logs = logs_read(install_root, severity='err', limit=20, budget=_budget_left(deadline, clock))
         return {'available': logs['available'], 'reason': logs['reason'], 'items': logs['items']}
 
     section('logs', latest_errors)

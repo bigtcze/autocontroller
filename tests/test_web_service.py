@@ -96,12 +96,32 @@ if LOG:
         fh.write(json.dumps(sys.argv[1:]) + '\n')
 if os.environ.get('FAKE_JOURNAL_FAIL'):
     sys.exit(int(os.environ['FAKE_JOURNAL_FAIL']))
-known = ('--user', '-o', 'json', '--no-pager', '--output-fields=', '--lines=', '--reverse', '--unit=',
-         '--since=', '--until=', '--cursor=', '--after-cursor=', '--priority=')
+known = ('--user', '-o', 'json', '--no-pager', '--output-fields=', '--lines=', '--reverse',
+         '--since=', '--until=', '--cursor=', '--after-cursor=')
+MATCH = ('_SYSTEMD_USER_UNIT=', 'USER_UNIT=')
 for arg in sys.argv[1:]:
-    if not arg.startswith(known) and arg != 'json' and arg != '--user':
+    if not arg.startswith(known + MATCH) and arg not in ('json', '--user', '+'):
         print(f'fake journalctl: unexpected argument {arg!r}', file=sys.stderr)
         sys.exit(2)
+# Journal match semantics: matches on one field are ORed; different fields in a group are ANDed; `+` ORs the groups.
+GROUPS = [[]]
+for arg in sys.argv[1:]:
+    if arg == '+':
+        GROUPS.append([])
+    elif arg.startswith(MATCH):
+        GROUPS[-1].append(arg)
+def keep(entry):
+    groups = [g for g in GROUPS if g]
+    if not groups:
+        return True
+    for group in groups:
+        by_field = {}
+        for match in group:
+            field, value = match.split('=', 1)
+            by_field.setdefault(field, set()).add(value)
+        if all(entry.get(field) in values for field, values in by_field.items()):
+            return True
+    return False
 path = os.environ.get('FAKE_JOURNAL_FILE', '')
 if path and os.path.exists(path):
     lines = [line for line in open(path, encoding='utf-8').read().splitlines() if line.strip()]
@@ -116,11 +136,8 @@ if path and os.path.exists(path):
             if key in ids:
                 start = ids.index(key)
                 lines = lines[start:] if arg.startswith('--cursor=') else lines[start + 1:]
-    # Like journalctl --priority=0..N: keep entries whose PRIORITY is within the range (applied before --lines).
-    for arg in sys.argv[1:]:
-        if arg.startswith('--priority='):
-            top = int(arg.split('=', 1)[1].split('..', 1)[1])
-            lines = [line for line in lines if int(json.loads(line).get('PRIORITY', 6)) <= top]
+    # Like journalctl matches (applied before --lines): the unit attribution fields, as described above.
+    lines = [line for line in lines if keep(json.loads(line))]
     # Like journalctl --lines=N: at most N entries after the cursor/reverse handling.
     for arg in sys.argv[1:]:
         if arg.startswith('--lines='):
@@ -1426,7 +1443,7 @@ class SessionLogRouteTests(WebTestBase):
 
     def test_after_is_a_forward_live_tail_and_severity_is_a_journal_filter(self):
         """Gap 2 follow-up: `after` returns the entries newer than the cursor, oldest first (no --reverse), and
-        severity is applied by journalctl (--priority), so an older match is never lost to a Python window."""
+        severity is filtered in Python over bounded batches, so an older match is never lost to a window."""
         entries = [{'MESSAGE': f'controller line {i}', 'PRIORITY': '3' if i in (2, 6) else '6',
                     '_SYSTEMD_USER_UNIT': 'autocontroller.service', '__CURSOR': f's=1;i={i}',
                     '__REALTIME_TIMESTAMP': str(100 * i)} for i in range(1, 8)]
@@ -1442,7 +1459,7 @@ class SessionLogRouteTests(WebTestBase):
         status, _, raw = server.request('GET', '/api/v1/logs?severity=err&limit=10', headers=headers)
         self.assertEqual(status, 200, raw)
         self.assertEqual([i['cursor'] for i in json.loads(raw)['items']], [f's=1;i={i}' for i in (6, 2)],
-                         'the severity filter reaches journalctl: a match is never lost to a Python window')
+                         'the severity filter walks the batches: a match is never lost to a window')
 
     def test_older_paging_is_exclusive_of_its_boundary_entry(self):
         """Gap 2 regression: following `older` yields every entry exactly once, newest first. With `--cursor=` taken as
@@ -1472,6 +1489,59 @@ class SessionLogRouteTests(WebTestBase):
         first = json.loads(raw)
         self.assertEqual((first['newest'], first['older']), ('s=1;i=7', 's=1;i=5'),
                          'both cursors are on every page: newest for the live tail, older for history')
+
+    def test_severity_finds_plain_error_lines_stored_as_priority_6(self):
+        """B2 (a): units write plain stdout, so a Python ERROR line is stored at PRIORITY=6. Filtering by PRIORITY
+        missed it. The LEVEL word must count, and the match must be found behind more than `limit` info lines."""
+        entries = [{'MESSAGE': f'controller INFO line {i}', 'PRIORITY': '6',
+                    '_SYSTEMD_USER_UNIT': 'autocontroller.service', '__CURSOR': f's=1;i={i}',
+                    '__REALTIME_TIMESTAMP': str(100 * i)} for i in range(1, 8)]
+        entries[1] = {**entries[1], 'MESSAGE': 'controller ERROR sync failed', '__CURSOR': 's=1;i=2'}
+        root, server, _ = self._server_with_journal(entries)
+        headers, _csrf = self.admin(root, server)
+        status, _, raw = server.request('GET', '/api/v1/logs?severity=err&limit=1', headers=headers)
+        self.assertEqual(status, 200, raw)
+        doc = json.loads(raw)
+        self.assertEqual([i['cursor'] for i in doc['items']], ['s=1;i=2'],
+                         'the ERROR line at PRIORITY=6 is found behind newer info lines')
+        self.assertTrue(doc['truncated'], 'older rows remain beyond the bounded walk')
+
+    def test_user_manager_failure_is_attributed_by_user_unit(self):
+        """B2 (b): a failed user-manager unit logs with _SYSTEMD_USER_UNIT=init.scope and USER_UNIT=<unit>. It must be
+        attributed to the controller source, not dropped."""
+        entries = [{'MESSAGE': 'Failed to start autocontroller.service', 'PRIORITY': '3',
+                    '_SYSTEMD_USER_UNIT': 'init.scope', 'USER_UNIT': 'autocontroller.service',
+                    '__CURSOR': 's=1;i=1', '__REALTIME_TIMESTAMP': '100'}]
+        root, server, _ = self._server_with_journal(entries)
+        headers, _csrf = self.admin(root, server)
+        status, _, raw = server.request('GET', '/api/v1/logs?sources=controller&severity=err', headers=headers)
+        self.assertEqual(status, 200, raw)
+        items = json.loads(raw)['items']
+        self.assertEqual([(i['cursor'], i['source']) for i in items], [('s=1;i=1', 'controller')],
+                         'a user-manager failure is attributed by USER_UNIT')
+
+    def test_filtered_paging_never_skips_or_repeats_a_match(self):
+        """B2 (c): with severity filtering in Python over batches, following `older` yields every matching entry
+        exactly once, newest first. Matches are sparse, so the walk crosses several batches."""
+        entries = [{'MESSAGE': f'controller {"ERROR" if i % 5 == 0 else "INFO"} line {i}', 'PRIORITY': '6',
+                    '_SYSTEMD_USER_UNIT': 'autocontroller.service', '__CURSOR': f's=1;i={i}',
+                    '__REALTIME_TIMESTAMP': str(100 * i)} for i in range(1, 26)]
+        root, server, _ = self._server_with_journal(entries)
+        headers, _csrf = self.admin(root, server)
+        seen, pages, older = [], 0, None
+        while True:
+            query = 'severity=err&limit=2' + ('' if older is None else f"&older={urllib.parse.quote(older, safe='')}")
+            status, _, raw = server.request('GET', f'/api/v1/logs?{query}', headers=headers)
+            self.assertEqual(status, 200, raw)
+            doc = json.loads(raw)
+            pages += 1
+            self.assertLessEqual(pages, 20, 'the walk advances on every page')
+            seen.extend(i['cursor'] for i in doc['items'])
+            if not doc['truncated']:
+                break
+            older = doc['older']
+        self.assertEqual(seen, [f's=1;i={i}' for i in (25, 20, 15, 10, 5)],
+                         'every matching entry exactly once, newest first: no skip, no repeat')
 
     def test_logs_refuse_bad_parameters_and_option_injection(self):
         root, server, _ = self._server_with_journal()

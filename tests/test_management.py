@@ -1319,6 +1319,40 @@ class JournalReadBoundsTests(unittest.TestCase):
         self.assertEqual(problem, 'journal output too large')
 
 
+class TroubleshootingBudgetTests(unittest.TestCase):
+    """NB3: the whole troubleshooting document has one deadline. A section that cannot start before it is skipped
+    (reported, never waited for), and a timeout-taking helper gets the time left, not its own full timeout."""
+
+    def test_sections_after_the_deadline_are_skipped_and_the_probe_gets_the_time_left(self):
+        install = Path(tempfile.mkdtemp(prefix='ac-trouble-'))
+        self.addCleanup(shutil.rmtree, install, True)
+        now = [0.0]  # the fake monotonic clock: only the sections below move it
+        seen = {}
+
+        def status(root, when):
+            now[0] = 11.9  # 0.1 s of the 12 s budget left for the sections that follow
+            return {'state': 'ok'}
+
+        def probe(root, *, timeout):
+            seen['timeout'] = timeout
+            now[0] = 12.5  # the probe runs out the budget, so the sections after it are skipped
+            raise mgmt.RuntimeUnavailable('runtime down')
+
+        with mock.patch.object(mgmt, 'status', side_effect=status), \
+                mock.patch.object(mgmt, 'engram', return_value={'state': 'ok'}), \
+                mock.patch('managed_runtime.load_lock', return_value={'components': {}}), \
+                mock.patch.object(mgmt, '_runtime_secrets', return_value=[]), \
+                mock.patch.object(mgmt, 'runtime_probe', side_effect=probe), \
+                mock.patch.object(mgmt, 'logs_read', return_value={'available': False, 'reason': 'x', 'items': []}), \
+                mock.patch.object(mgmt, 'unit_state', return_value={'ActiveState': 'inactive'}), \
+                mock.patch.object(mgmt, 'projects', return_value=[]):
+            doc = mgmt.troubleshooting(install, now=0.0, clock=lambda: now[0])
+        self.assertAlmostEqual(seen['timeout'], 0.1, places=2, msg='the probe gets the time left, not RUNTIME_TIMEOUT')
+        self.assertEqual(doc['status'], {'state': 'ok'})
+        self.assertEqual(doc['controller'], {'state': 'unknown', 'reason': 'skipped: troubleshooting time budget exhausted'})
+        self.assertEqual(doc['projects'], {'state': 'unknown', 'reason': 'skipped: troubleshooting time budget exhausted'})
+
+
 class SessionAssociationTests(unittest.TestCase):
     """Issue #125 slice A, step 5: a session is the controller's root when its title ticket matches the checkpoint, or
     its marker names it; an unreadable store is `unknown`, never `other`."""
@@ -1330,19 +1364,28 @@ class SessionAssociationTests(unittest.TestCase):
         store = mock.Mock()
         store.load_checkpoint.return_value = checkpoint
         store.load_marker.return_value = None
+        root_title = 'alpha issue #125 [guard:1700000000-42]'
         with mock.patch.object(mgmt, '_open_store', return_value=(store, None)):
-            self.assertEqual(mgmt._association(install, 'alpha', 'ses_root00000001', 125),
+            self.assertEqual(mgmt._association(install, 'alpha', 'ses_root00000001', root_title),
                              {'state': 'controller', 'pr_number': 220})
-            self.assertEqual(mgmt._association(install, 'alpha', 'ses_other0000002', 7),
+            self.assertEqual(mgmt._association(install, 'alpha', 'ses_other0000002', 'alpha issue #7 [guard:1-2]'),
                              {'state': 'other', 'pr_number': 220})
+            self.assertEqual(mgmt._association(install, 'alpha', 'ses_other0000003', 'alpha issue #125'),
+                             {'state': 'other', 'pr_number': 220}, 'an unguarded title is not the controller root')
+            self.assertEqual(mgmt._association(install, 'alpha', 'ses_other0000004', 'beta issue #125 [guard:1-2]'),
+                             {'state': 'other', 'pr_number': 220}, 'another project with the same number is not the root')
+            self.assertEqual(mgmt._association(install, 'alpha', 'ses_other0000005', 'alpha pr #125 [guard:1-2]'),
+                             {'state': 'other', 'pr_number': 220}, 'a different kind is not the root')
+            self.assertEqual(mgmt._association(install, 'alpha', 'ses_other0000006', 'controller alpha issue #125 [guard:1-2]'),
+                             {'state': 'other', 'pr_number': 220}, 'a wrong project prefix is not the root')
         with mock.patch.object(mgmt, '_open_store', return_value=(None, 'unreadable')):
-            self.assertEqual(mgmt._association(install, 'alpha', 'ses_root00000001', 125),
+            self.assertEqual(mgmt._association(install, 'alpha', 'ses_root00000001', root_title),
                              {'state': 'unknown', 'pr_number': None}, 'an unreadable store is never reported as other')
         failing = mock.Mock()
         failing.load_checkpoint.return_value = checkpoint
         failing.load_marker.side_effect = sqlite3.DatabaseError('corrupt marker row')
         with mock.patch.object(mgmt, '_open_store', return_value=(failing, None)):
-            self.assertEqual(mgmt._association(install, 'alpha', 'ses_other0000002', 7),
+            self.assertEqual(mgmt._association(install, 'alpha', 'ses_other0000002', 'alpha issue #7 [guard:1-2]'),
                              {'state': 'unknown', 'pr_number': None}, 'a failed marker read is unknown, not other')
 
     def test_detail_walks_every_level_and_is_bounded_and_cycle_safe(self):
