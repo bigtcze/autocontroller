@@ -869,7 +869,11 @@ export function useLogPages(query: LogQuery) {
   });
 }
 
-/** One log page: the first page (no cursor) or a live tail (`after`). The caller never sends `older` and `after` together. */
+/**
+ * One log page: the first page (no cursor) or a live tail (`after`). The caller never sends `older` and `after` together.
+ * `query` is the key: pass a stable object for a polled tail (see useLogFollow), or the cursor changes the key and every
+ * new cursor fetches at once.
+ */
 export function useLogs(query: LogQuery, options: { refetchInterval?: number | false; enabled?: boolean } = {}) {
   return useQuery({
     enabled: options.enabled ?? true,
@@ -879,6 +883,33 @@ export function useLogs(query: LogQuery, options: { refetchInterval?: number | f
       signal,
     })),
     refetchInterval: options.refetchInterval ?? false,
+    retry: false,
+  });
+}
+
+/**
+ * The live tail (Follow live). The key is `['logs', 'follow', filter]`, so it does not change when the cursor moves.
+ * `cursor` is read at fetch time (a ref the caller updates from each response), and `pace` is the polling interval,
+ * which the caller sets (4 s, or a short delay while the last response was truncated).
+ */
+export function useLogFollow(
+  filter: LogQuery,
+  options: { cursor: () => string | undefined; pace: number | false; enabled: boolean; onData: (data: LogsResponse) => void },
+) {
+  const { cursor, onData } = options;
+  return useQuery({
+    enabled: options.enabled,
+    queryKey: ['logs', 'follow', filter],
+    queryFn: async ({ signal }) => {
+      const data = await unwrap<LogsResponse>(api.GET('/api/v1/logs', {
+        params: { query: { ...filter, after: cursor(), limit: 200 } },
+        signal,
+      }));
+      onData(data);
+      return data;
+    },
+    refetchInterval: options.pace,
+    refetchIntervalInBackground: false,
     retry: false,
   });
 }

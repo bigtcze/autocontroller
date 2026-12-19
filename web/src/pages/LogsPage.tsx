@@ -1,7 +1,7 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Badge, Button, Checkbox, Code, Group, MultiSelect, Select, Stack, Table, Text, TextInput, Title } from '@mantine/core';
 import { useTranslation } from 'react-i18next';
-import { useLogs, useLogPages, useProjects, type LogQuery } from '../api/queries';
+import { useLogFollow, useLogPages, useProjects, type LogQuery } from '../api/queries';
 import { asDict, text } from '../api/readers';
 import { EmptyState, ErrorState, LoadingState } from '../components/StateViews';
 import { Notice } from '../components/Notice';
@@ -16,7 +16,7 @@ export const FOLLOW_CATCHUP_MS = 250;
 
 const SOURCES = ['controller', 'runtime', 'web', 'engram'] as const;
 /** The accepted time form: `YYYY-MM-DD HH:MM` (local time), with an optional `:SS`. Parsed by Date, sent as epoch seconds. */
-const TIME_TEXT = /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(:\d{2})?$/;
+const TIME_TEXT = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?$/;
 
 /**
  * Epoch seconds for a time typed in the filter, or null when it is not in the accepted form. The API takes absolute
@@ -24,11 +24,20 @@ const TIME_TEXT = /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(:\d{2})?$/;
  */
 export function parseLogTime(value: string): number | null {
   const trimmed = value.trim();
-  if (!TIME_TEXT.test(trimmed)) {
+  const match = TIME_TEXT.exec(trimmed);
+  if (!match) {
     return null;
   }
-  const ms = Date.parse(trimmed.replace(' ', 'T'));
-  return Number.isFinite(ms) ? Math.floor(ms / 1000) : null;
+  const [, year, month, day, hour, minute, second = '0'] = match;
+  const date = new Date(Number(year), Number(month) - 1, Number(day), Number(hour), Number(minute), Number(second));
+  // Date rolls an impossible value over (2026-02-31 becomes March 3, 24:00 the next day): reject unless the parts read back.
+  const readBack = [date.getFullYear(), date.getMonth() + 1, date.getDate(), date.getHours(), date.getMinutes(),
+    date.getSeconds()];
+  const typed = [year, month, day, hour, minute, second].map(Number);
+  if (readBack.some((part, index) => part !== typed[index])) {
+    return null;
+  }
+  return Math.floor(date.getTime() / 1000);
 }
 
 export type Entry = {
@@ -121,8 +130,9 @@ export function buildQuery(filter: Filter): LogQuery | null {
  * The unified log viewer, newest first.
  *  - Filters build the query; Apply runs it. Clear resets it.
  *  - "Load older" fetches the next page with the `older` cursor of the oldest shown page (infinite query).
- *  - "Follow live" polls with `after=<newest shown>` every FOLLOW_MS and prepends the new entries. The `after` query
- *    never carries `older`.
+ *  - "Follow live" polls with `after=<follow cursor>` every FOLLOW_MS (250 ms while truncated) and prepends the new
+ *    entries. The cursor moves with each response's `newest` and is held in a ref, so the poll key stays stable.
+ *    The `after` query never carries `older`.
  *  - `available: false` shows the reason, not an error. Entries are plain text in a Code block.
  */
 export function LogsPage() {
@@ -148,37 +158,38 @@ export function LogsPage() {
     [pages.data],
   );
 
-  // The follow cursor: the response's `newest` (the newest row the walk examined, which moves even when no entry
-  // matched). Until a follow response exists, the newest entry shown is the start.
-  const [followCursor, setFollowCursor] = useState<string | null>(null);
-  const [followTruncated, setFollowTruncated] = useState(false);
-  const startCursor = followCursor ?? newer[0]?.cursor ?? loaded[0]?.cursor ?? null;
-  const follower = useLogs(
-    { ...applied, after: startCursor ?? undefined },
-    {
-      enabled: follow && startCursor !== null,
-      // A follow response that says more may exist polls again soon (bounded: one catch-up delay, not a loop).
-      refetchInterval: follow && startCursor !== null ? (followTruncated ? FOLLOW_CATCHUP_MS : FOLLOW_MS) : false,
+  // The follow cursor lives in a ref, not in the query key: a new cursor must not start a fetch. It starts at the
+  // newest entry shown and moves to each follow response's `newest` (the newest row the walk examined, which moves
+  // even when no entry matched). Apply and Clear reset it.
+  const followCursor = useRef<string | null>(null);
+  // Whether the last follow response was truncated: it sets the pace (a short catch-up delay). A state value, so a
+  // change re-renders the page and the new pace takes effect.
+  const [catchUp, setCatchUp] = useState(false);
+  const latestLoaded = useRef<Entry[]>([]);
+  latestLoaded.current = loaded;
+  const latestShown = useRef<Entry[]>([]);
+  latestShown.current = newer.length > 0 ? newer : loaded;
+  const follower = useLogFollow(applied, {
+    enabled: follow,
+    // A truncated response means more rows may exist: poll again after the short catch-up delay, not the full interval.
+    pace: catchUp ? FOLLOW_CATCHUP_MS : FOLLOW_MS,
+    // Until a follow response has set the cursor, the start is the newest entry shown.
+    cursor: () => followCursor.current ?? latestShown.current[0]?.cursor ?? undefined,
+    onData: (data) => {
+      if (data.available === false) {
+        return;
+      }
+      const next = text(data.newest);
+      if (next) {
+        followCursor.current = next;
+      }
+      setCatchUp(data.truncated === true);
+      const fetched = toEntries(data.items);
+      if (fetched.length > 0) {
+        setNewer((prev) => mergeEntries(fetched, prev, latestLoaded.current));
+      }
     },
-  );
-
-  // Once per follow poll result: prepend the entries it returned (order kept, duplicates by cursor dropped, capped at
-  // BUFFER_MAX) and move the follow cursor to the response's `newest`, even when it returned no entries.
-  useEffect(() => {
-    if (!follow || follower.data?.available === false) {
-      return;
-    }
-    const fetched = toEntries(follower.data?.items);
-    const next = text(follower.data?.newest);
-    if (next) {
-      setFollowCursor(next);
-    }
-    setFollowTruncated(follower.data?.truncated === true);
-    if (fetched.length > 0) {
-      setNewer((prev) => mergeEntries(fetched, prev, loaded));
-    }
-    // Runs once per follow poll result; `loaded` is read at that moment.
-  }, [follower.dataUpdatedAt]);
+  });
 
   const shown = useMemo(() => mergeEntries(newer, [], loaded), [newer, loaded]);
 
@@ -197,8 +208,8 @@ export function LogsPage() {
     }
     setInvalid(false);
     setNewer([]);
-    setFollowCursor(null);
-    setFollowTruncated(false);
+    followCursor.current = null;
+    setCatchUp(false);
     setLimitHit(false);
     setApplied(query);
   };
@@ -211,8 +222,8 @@ export function LogsPage() {
     setUntil('');
     setInvalid(false);
     setNewer([]);
-    setFollowCursor(null);
-    setFollowTruncated(false);
+    followCursor.current = null;
+    setCatchUp(false);
     setLimitHit(false);
     setApplied({});
   };

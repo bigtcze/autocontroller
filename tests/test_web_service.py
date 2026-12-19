@@ -1572,8 +1572,9 @@ class SessionLogRouteTests(WebTestBase):
         self.assertEqual(seen, [f's=1;i={i}' for i in (25, 20, 15, 10, 5)],
                          'every matching entry exactly once, newest first: no skip, no repeat')
 
-    # K1 fixture: 450 controller entries (more than one 200-row batch, so backward walks cross batches). Entry i sits at
-    # realtime i*10 s; every 5th is an ERROR. `since=4000` keeps i >= 400 (the bound is inside the walk, not at its start).
+    # K1 fixture: 450 controller entries. Entry i sits at realtime i*10 s; every 5th is an ERROR. A backward batch reads
+    # 201 rows (i=450..250 first), so `since=1000` (i >= 100) falls inside the SECOND, cursor batch (i=249..49): the
+    # bound must hold on a batch that carries a cursor, which is where a --since would make journalctl refuse.
     SINCE_ENTRIES = [{'MESSAGE': f'controller {"ERROR" if i % 5 == 0 else "INFO"} line {i}', 'PRIORITY': '6',
                       '_SYSTEMD_USER_UNIT': 'autocontroller.service', '__CURSOR': f's=1;i={i}',
                       '__REALTIME_TIMESTAMP': str(i * 10_000_000)} for i in range(1, 451)]
@@ -1584,14 +1585,22 @@ class SessionLogRouteTests(WebTestBase):
         batch carried --since and journalctl refused the pair: available:false)."""
         root, server, _ = self._server_with_journal(self.SINCE_ENTRIES)
         headers, _csrf = self.admin(root, server)
-        status, _, raw = server.request('GET', '/api/v1/logs?severity=err&limit=200&since=4000', headers=headers)
+        status, _, raw = server.request('GET', '/api/v1/logs?severity=err&limit=200&since=1000', headers=headers)
         self.assertEqual(status, 200, raw)
         doc = json.loads(raw)
         self.assertTrue(doc['available'], 'since with a cursor batch must not make journalctl refuse (available:false)')
-        expected = [f's=1;i={i}' for i in range(450, 399, -1) if i % 5 == 0]
+        expected = [f's=1;i={i}' for i in range(450, 99, -1) if i % 5 == 0]
         self.assertEqual([i['cursor'] for i in doc['items']], expected,
                          'the ERRORs at or after the bound, newest first, across the batches')
         self.assertFalse(doc['truncated'], 'the bound ends the walk: no older page exists')
+        # The batch size is max(limit, 200) + the probe row: 201 lines per batch, and the walk ran a cursor batch.
+        argv_calls = [json.loads(line) for line in (root / 'journalctl-argv.log').read_text().splitlines()]
+        self.assertTrue(any(a for a in argv_calls if '--lines=201' in a), 'a batch reads max(limit, 200) + 1 rows')
+        self.assertTrue(any(any(a.startswith('--cursor=') for a in call) for call in argv_calls),
+                        'the walk crossed into a cursor batch')
+        self.assertTrue(all(not any(a.startswith('--since=') for a in call) or
+                            not any(a.startswith('--cursor=') for a in call) for call in argv_calls),
+                        'no journalctl call carries --since together with a cursor')
 
     def test_since_with_older_paging_stops_at_the_bound_with_no_skip_or_repeat(self):
         """K1: following `older` with `since` ends at the bound. Every entry at or after it comes back exactly once."""
@@ -1599,7 +1608,7 @@ class SessionLogRouteTests(WebTestBase):
         headers, _csrf = self.admin(root, server)
         seen, pages, older = [], 0, None
         while True:
-            query = 'limit=150&since=4000' + ('' if older is None else f"&older={urllib.parse.quote(older, safe='')}")
+            query = 'limit=150&since=1000' + ('' if older is None else f"&older={urllib.parse.quote(older, safe='')}")
             status, _, raw = server.request('GET', f'/api/v1/logs?{query}', headers=headers)
             self.assertEqual(status, 200, raw)
             doc = json.loads(raw)
@@ -1610,7 +1619,7 @@ class SessionLogRouteTests(WebTestBase):
             if not doc['truncated']:
                 break
             older = doc['older']
-        self.assertEqual(seen, [f's=1;i={i}' for i in range(450, 399, -1)],
+        self.assertEqual(seen, [f's=1;i={i}' for i in range(450, 99, -1)],
                          'every entry at or after the bound exactly once, newest first: no repeat, no skip')
 
     def test_since_with_after_is_a_forward_tail_that_never_sends_since(self):
@@ -1633,6 +1642,7 @@ class SessionLogRouteTests(WebTestBase):
         refused = {'severity=bogus': 'invalid severity', 'sources=controller,nope': 'invalid sources',
                    'since=--output%3Dcat': 'invalid_request', 'until=x%20y': 'invalid_request',
                    'since=2026-12-19': 'invalid_request', 'since=-5': 'invalid since',
+                   'since=1800000000&until=1700000000': 'invalid since: after until',
                    'older=--output%3Dcat': 'invalid older cursor', 'after=%3Brm': 'invalid after cursor',
                    'limit=0': 'invalid_request', 'limit=501': 'invalid_request',
                    'older=s%3D1%3Bi%3D1&after=s%3D1%3Bi%3D2': 'older and after cannot be combined'}

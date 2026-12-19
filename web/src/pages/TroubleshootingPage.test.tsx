@@ -136,6 +136,14 @@ describe('Troubleshooting page', () => {
     expect(await screen.findByText('Logs are unavailable: journal not readable')).toBeTruthy();
   });
 
+  it('says more error entries may exist when the logs section is truncated', async () => {
+    mockApi(routes(doc({ logs: { available: true, reason: null, truncated: true, items: [
+      { cursor: 'c1', time: 1, source: 'controller', priority: 3, level: 'err', message: 'controller failed', truncated: false },
+    ] } })));
+    renderApp(<TroubleshootingPage />, '/troubleshooting');
+    expect(await screen.findByText(/More error entries may exist beyond this bounded search/)).toBeTruthy();
+  });
+
   it('shows a 500 response as a failed section, not as a healthy page', async () => {
     mockApi({ ...routes(doc()), 'GET /api/v1/troubleshooting': () => apiError(500, 'internal') });
     renderApp(<TroubleshootingPage />, '/troubleshooting');

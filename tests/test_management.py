@@ -1355,6 +1355,31 @@ class LogWalkDeadlineTests(unittest.TestCase):
         self.assertEqual(len(calls), 1, 'no second batch starts once the walk deadline has passed')
         self.assertLessEqual(calls[0], mgmt.LOG_TIMEOUT, 'each batch gets at most the per-call timeout')
 
+    def test_a_later_batch_that_fails_keeps_the_good_items_as_truncated_not_unavailable(self):
+        """N5: the first batch reads fine; the second fails (journal error). The walk keeps what it has, truncated, and
+        reports the response as available. Only a failure of the first batch makes the response unavailable."""
+        install = Path(tempfile.mkdtemp(prefix='ac-walk-later-'))
+        self.addCleanup(shutil.rmtree, install, True)
+        rows = [{'MESSAGE': f'controller {"ERROR" if i % 50 == 0 else "INFO"} line {i}', 'PRIORITY': '6',
+                 '_SYSTEMD_USER_UNIT': 'autocontroller.service', '__CURSOR': f's=1;i={i}', '__REALTIME_TIMESTAMP': str(i)}
+                for i in range(300, 0, -1)]
+        calls = []
+
+        def journal(argv, *, timeout=None):
+            calls.append(argv)
+            if len(calls) > 1:
+                return None, 'journal read timed out'
+            return rows[:201], None
+
+        with mock.patch.object(mgmt, '_run_journal', side_effect=journal), \
+                mock.patch.object(mgmt, '_runtime_secrets', return_value=[]), \
+                mock.patch.object(mgmt, '_project_entry', return_value={'name': 'alpha'}):
+            doc = mgmt.logs_read(install, sources=['controller'], severity='err', limit=8)
+        self.assertEqual(len(calls), 2, 'the walk tried a second batch after the first one was good')
+        self.assertTrue(doc['available'], 'a later batch that fails does not hide the good items')
+        self.assertTrue(doc['truncated'])
+        self.assertEqual([i['cursor'] for i in doc['items']], [f's=1;i={i}' for i in (300, 250, 200, 150, 100)])
+
 
 class TroubleshootingBudgetTests(unittest.TestCase):
     """NB3: the whole troubleshooting document has one deadline. A section that cannot start before it is skipped
@@ -1380,7 +1405,8 @@ class TroubleshootingBudgetTests(unittest.TestCase):
                 mock.patch('managed_runtime.load_lock', return_value={'components': {}}), \
                 mock.patch.object(mgmt, '_runtime_secrets', return_value=[]), \
                 mock.patch.object(mgmt, 'runtime_probe', side_effect=probe), \
-                mock.patch.object(mgmt, 'logs_read', return_value={'available': False, 'reason': 'x', 'items': []}), \
+                mock.patch.object(mgmt, 'logs_read', return_value={'available': False, 'reason': 'x', 'items': [],
+                                                                  'truncated': False}) as logs, \
                 mock.patch.object(mgmt, 'unit_state', return_value={'ActiveState': 'inactive'}), \
                 mock.patch.object(mgmt, 'projects', return_value=[]):
             doc = mgmt.troubleshooting(install, now=0.0, clock=lambda: now[0])
@@ -1388,6 +1414,31 @@ class TroubleshootingBudgetTests(unittest.TestCase):
         self.assertEqual(doc['status'], {'state': 'ok'})
         self.assertEqual(doc['controller'], {'state': 'unknown', 'reason': 'skipped: troubleshooting time budget exhausted'})
         self.assertEqual(doc['projects'], {'state': 'unknown', 'reason': 'skipped: troubleshooting time budget exhausted'})
+        self.assertEqual(logs.call_count, 0, 'the logs section starts after the budget is spent, so it is skipped')
+
+    def test_the_logs_section_gets_the_budget_left_at_its_start(self):
+        """N5: troubleshooting hands logs_read the time it has left (its remaining budget), not the full walk budget."""
+        install = Path(tempfile.mkdtemp(prefix='ac-trouble-logs-'))
+        self.addCleanup(shutil.rmtree, install, True)
+        now = [0.0]
+
+        def status(root, when):
+            now[0] = 5.0  # 7 s of the 12 s budget left when the logs section starts
+            return {'state': 'ok'}
+
+        with mock.patch.object(mgmt, 'status', side_effect=status), \
+                mock.patch.object(mgmt, 'engram', return_value={'state': 'ok'}), \
+                mock.patch('managed_runtime.load_lock', return_value={'components': {}}), \
+                mock.patch.object(mgmt, '_runtime_secrets', return_value=[]), \
+                mock.patch.object(mgmt, 'runtime_probe', return_value={'state': 'ok'}), \
+                mock.patch.object(mgmt, 'logs_read', return_value={'available': True, 'reason': None, 'items': [],
+                                                                  'truncated': False}) as logs, \
+                mock.patch.object(mgmt, 'unit_state', return_value={'ActiveState': 'inactive'}), \
+                mock.patch.object(mgmt, 'projects', return_value=[]):
+            mgmt.troubleshooting(install, now=0.0, clock=lambda: now[0])
+        self.assertEqual(logs.call_count, 1)
+        self.assertAlmostEqual(logs.call_args.kwargs['budget'], 7.0, places=2,
+                               msg='the logs walk is given the 7 s left, not its own 12 s')
 
 
 class SessionAssociationTests(unittest.TestCase):

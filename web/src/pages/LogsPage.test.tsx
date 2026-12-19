@@ -1,7 +1,7 @@
-import { describe, expect, it } from 'vitest';
-import { screen, waitFor, within } from '@testing-library/react';
+import { describe, expect, it, vi } from 'vitest';
+import { act, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { BUFFER_MAX, LogsPage, buildQuery, mergeEntries, parseLogTime, type Entry } from './LogsPage';
+import { BUFFER_MAX, FOLLOW_MS, LogsPage, buildQuery, mergeEntries, parseLogTime, type Entry } from './LogsPage';
 import { apiError, json, mockApi, openSelect, pickOption, renderApp } from '../test/render';
 
 const SESSION = { authenticated: true, csrf_token: 'csrf-1' };
@@ -64,6 +64,10 @@ describe('parseLogTime', () => {
     expect(parseLogTime('2026-12-19T08:00:30')).toBe(Math.floor(new Date('2026-12-19T08:00:30').getTime() / 1000));
     expect(parseLogTime('2 hours ago')).toBeNull();
     expect(parseLogTime('--output=cat')).toBeNull();
+    // Impossible parts roll over in Date; they are refused rather than sent as another time.
+    expect(parseLogTime('2026-02-31 08:00')).toBeNull();
+    expect(parseLogTime('2026-12-19 24:00')).toBeNull();
+    expect(parseLogTime('2026-12-19 08:60')).toBeNull();
   });
 });
 
@@ -132,6 +136,54 @@ describe('Logs page', () => {
     await userEvent.click(screen.getByRole('checkbox', { name: 'Follow live' }));
     await waitFor(() => expect(lastLogsQuery(calls).get('after')).toBe('c9'));
     expect(screen.getAllByText('shown line')).toHaveLength(1);
+  });
+
+  it('follow polls at its interval, not nonstop, when every response moves newest (B1)', async () => {
+    // Every response moves `newest`. Before the fix the cursor was in the query key, so each new cursor fetched at once
+    // and the interval never applied. Fake timers: the test advances the clock, nothing waits in real time.
+    let served = 0;
+    const { calls } = mockApi({
+      ...logsRoutes({ available: true, reason: null, items: [entry('c2', 'shown line')], older: 'c2', newest: 'c2', truncated: false }),
+      'GET /api/v1/logs': () => {
+        served += 1;
+        if (served === 1) {
+          return json({ available: true, reason: null, items: [entry('c2', 'shown line')], older: 'c2', newest: 'c2', truncated: false });
+        }
+        return json({ available: true, reason: null, items: [], older: 'c2', newest: `c${100 + served}`, truncated: false });
+      },
+    });
+    renderApp(<LogsPage />, '/logs');
+    // Real timers until the page has its first response; the fake clock starts only for the follow interval.
+    await screen.findByText('shown line');
+    const logCalls = () => calls.filter((call) => call.key === 'GET /api/v1/logs');
+    const before = logCalls().length;
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+    try {
+      await act(async () => {
+        screen.getByRole('checkbox', { name: 'Follow live' }).click();
+        await Promise.resolve();
+      });
+      const started = logCalls().length - before;
+      // Half an interval later: no burst from the cursor moving.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(FOLLOW_MS / 2);
+      });
+      expect(logCalls().length - before - started).toBe(0);
+      // One interval after the start: at most one follow request, never a run of them.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(FOLLOW_MS / 2);
+      });
+      expect(logCalls().length - before - started).toBeLessThanOrEqual(1);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(FOLLOW_MS * 2);
+      });
+      // Three more intervals: about one request each, not a burst. The cursor moved, so `after` advanced.
+      expect(logCalls().length - before - started).toBeLessThanOrEqual(4);
+      const afters = logCalls().map((call) => new URL(call.url).searchParams.get('after'));
+      expect(afters.at(-1)).not.toBe(afters[0]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('shows the display-limit notice when the list reaches the buffer cap', async () => {

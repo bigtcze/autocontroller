@@ -2710,6 +2710,8 @@ def logs_read(install_root: Path, *, sources=None, project=None, severity=None, 
         if value is not None and not (isinstance(value, int) and not isinstance(value, bool)
                                       and LOG_EPOCH_MIN <= value <= LOG_EPOCH_MAX):
             raise ManagementError(f'invalid {name}')
+    if since is not None and until is not None and since > until:
+        raise ManagementError('invalid since: after until')
     for name, value in (('older', older), ('after', after)):
         if value is not None and (not isinstance(value, str) or not LOG_CURSOR.fullmatch(value)):
             raise ManagementError(f'invalid {name} cursor')
