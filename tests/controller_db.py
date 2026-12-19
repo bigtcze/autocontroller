@@ -33,6 +33,20 @@ def seed_quota(path, state: dict) -> None:
         store.close()
 
 
+def assign_roles(path, model: str = 'example-provider/big', roles=None) -> Path:
+    """Give each native role (all five by default) a model in controller.db, the rows the runtime reads."""
+    import native_agents
+    path = ensure_db(path)
+    store = storage.Store(path)
+    try:
+        with store.write() as tx:
+            for role in roles or native_agents.ROLES:
+                tx.set_role_model(role, model, None)
+    finally:
+        store.close()
+    return path
+
+
 def read_quota(path, default=None):
     """The quota state (load_quota), or ``default`` when controller.db is missing."""
     try:

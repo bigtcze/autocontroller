@@ -776,6 +776,10 @@ class SlicePlusWebTests(WebTestBase):
         headers, csrf = self.admin(root, server)
         status, _, raw = server.request('GET', '/api/v1/mcp')
         self.assertEqual(status, 401, raw)
+        # No managed config yet: the route lists the default servers (exa and context7), as a fresh install does.
+        status, _, raw = server.request('GET', '/api/v1/mcp', headers=headers)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(sorted(s['name'] for s in json.loads(raw)['servers']), ['context7', 'exa'])
         status, _, raw = server.request('PUT', '/api/v1/mcp/exa', {'type': 'local', 'command': ['x']}, headers=headers)
         self.assertEqual(status, 403, 'an MCP write is a mutation: the session alone is not enough')
         status, _, raw = server.request('DELETE', '/api/v1/mcp/exa',
@@ -1747,6 +1751,8 @@ class GitHubRouteTests(WebTestBase):
         self.assertEqual(server.request('POST', '/api/v1/onboarding', body, headers=headers)[0], 403)
         self.assertEqual(server.request('POST', '/api/v1/onboarding', body, headers={})[0], 401)
         self.assertFalse((root / 'systemd-run.log').exists(), 'a refused request must not launch an onboarding')
+        import controller_db as cdb
+        cdb.assign_roles(root / 'state' / 'controller.db')
         status, _, raw = server.request('POST', '/api/v1/onboarding', body, headers={**headers, 'X-CSRF-Token': csrf})
         self.assertEqual(status, 202, raw)
         argv = json.loads((root / 'systemd-run.log').read_text(encoding='utf-8').splitlines()[0])

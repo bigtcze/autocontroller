@@ -479,8 +479,9 @@ the attempt. Killed gh children are reaped.
 member affiliations). Accounts with more repositories than that see only the first page, and the response does not say
 so. Only repositories the account can push to, and that are not archived, are listed.
 
-`POST onboarding` refuses with 409 while lifecycle.lock is held, while onboarding.lock is held, or while GitHub is not
-connected with every scope. It starts `onboarding.py add --yes URL` as a transient unit with the web process `PATH`;
+`POST onboarding` refuses with 409 while lifecycle.lock is held, while onboarding.lock is held, while GitHub is not
+connected with every scope, or while a native agent role has no model. The 409 for unassigned agents has `error` `refused`
+and names the unassigned roles. A default `model` in the managed config satisfies the check for every role. It starts `onboarding.py add --yes URL` as a transient unit with the web process `PATH`;
 the URL must be `https://github.com/OWNER/REPO` (one validator, shared with the CLI), and `add_ruleset`/`project_number`
 are passed only as explicit consent. `--yes` skips the CLI's authorization text, so the GUI shows that text itself
 before it posts. A killed `add` can leave the record `running`; the GUI combines it with the unit state to tell a
