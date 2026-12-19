@@ -2125,6 +2125,15 @@
       "SessionDetailOut": {
         "additionalProperties": true,
         "properties": {
+          "association": {
+            "enum": [
+              "controller",
+              "other",
+              "unknown"
+            ],
+            "title": "Association",
+            "type": "string"
+          },
           "children": {
             "items": {
               "$ref": "#/components/schemas/SessionOutView"
@@ -2134,10 +2143,6 @@
           },
           "children_truncated": {
             "title": "Children Truncated",
-            "type": "boolean"
-          },
-          "controller_work": {
-            "title": "Controller Work",
             "type": "boolean"
           },
           "pr_number": {
@@ -2164,24 +2169,13 @@
               }
             ],
             "title": "Ticket"
-          },
-          "ticket_source": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Ticket Source"
           }
         },
         "required": [
           "session",
           "children",
           "children_truncated",
-          "controller_work"
+          "association"
         ],
         "title": "SessionDetailOut",
         "type": "object"

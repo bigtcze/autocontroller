@@ -407,14 +407,10 @@ Base path `/api/v1`. Responses are JSON; the event stream is `text/event-stream`
 | Status | `GET status` (includes `pending` and the apply record), `GET events` (SSE: `status` events, `: keepalive` every 15 s) |
 | Projects | `GET projects`, `GET projects/{name}/diagnostics`, `GET`/`POST projects/{name}/recovery`, `GET projects/{name}/logs`, `GET projects/{name}/logs/{file}` |
 | Services | `GET engram`, `GET runtime` |
-| Sessions (issue #125, read-only) | `GET sessions` (`project`, `cursor`, `limit` ≤200), `GET sessions/{id}` (envelope, bounded child tree, PR/ticket/controller-work association), `GET sessions/{id}/messages` (`cursor`, `limit` ≤500, `truncated`), `GET sessions/{id}/diff`, `GET sessions/events` (SSE `session` events `{type, sessionID}` only, plus `connected`/`unavailable`) |
+| Sessions (issue #125, read-only) | `GET sessions` (`project`, `cursor`, `limit` ≤200), `GET sessions/{id}` (envelope, bounded child tree, PR, ticket and `association`: `controller`, `other` or `unknown`), `GET sessions/{id}/messages` (`cursor`, `limit` ≤500, `truncated`), `GET sessions/{id}/diff`, `GET sessions/events` (SSE `session` events `{type, sessionID}` only, plus `connected`/`unavailable`) |
 | Troubleshooting (issue #125, read-only) | `GET troubleshooting` (200 even when the controller, runtime or Engram is down; each section is fault-isolated, with `unknown`/`unavailable` markers) |
-| Logs (issue #125, read-only) | `GET logs` (`sources`, `project`, `severity`, `since`, `until`, `older`, `after`, `limit` ≤500; newest first; `available: false` when journalctl is missing or unreadable) |
+| Logs (issue #125, read-only) | `GET logs` (`sources`, `project`, `severity`, `since`, `until`, `older`, `after`, `limit` ≤500; newest first, except `after`, a forward live tail; `severity` is a journalctl priority filter; `available: false` when journalctl is missing, times out or is unreadable) |
 
-Session routes return 404 for any session whose directory is outside every configured project, the same as an
-unknown id. Session reads return 503 `runtime_unavailable` while the runtime is down. Every text field is redacted and
-capped by bytes with an explicit `truncated` flag. The SSE route ends on disconnect, logout or expiry, `SSE_MAX_SECONDS`,
-or runtime failure.
 | Config | `GET`/`PUT`/`PATCH settings`, `GET roles`, `PUT`/`DELETE roles/{role}` |
 | Models | `GET models` (persisted catalog, no runtime needed), `POST models/refresh` (reads the live runtime), `PUT`/`DELETE providers/{id}/models/{model_id}` (custom providers) |
 | Providers | `GET providers`, `GET`/`PUT`/`DELETE providers/{id}`, `POST providers/{id}/key`, `POST providers/{id}/oauth`, `GET`/`DELETE providers/{id}/oauth/{attempt}`, `POST providers/{id}/oauth/{attempt}/complete`, `POST providers/{id}/external`, `DELETE providers/{id}/connections/{credential}`, `POST providers/{id}/models/discover`, `GET`/`PUT provider-config` |
@@ -422,6 +418,11 @@ or runtime failure.
 | Apply | `POST apply` |
 | GitHub onboarding | `GET github` (gh login and scopes, never a token), `POST github/connect` (202: a device sign-in `{status: 'pending', attempt_id, code, url, expires}`, which is `gh auth login` when signed out or `gh auth refresh` when signed in with some scopes; or `{status: 'connected'}` when every scope is present), `GET`/`DELETE github/connect/{attempt}` (`{status, message}`), `GET github/repositories` (`{repositories: [{repo, default_branch, private, admin, configured}]}`), `GET github/projects?owner=`, `POST onboarding` (`{url, add_ruleset, project_number}`, 202, 409 when GitHub is not connected or a lock is held), `GET onboarding` (last `state/onboarding.json` record and unit state) |
 | Work | `GET releases` (per project: `enabled`, `release_enabled`, `decision`, and the unfinished `release` with qualification, request, version scope, notes and display-only `approval`), `GET projects/{name}/backlog` (active items with the owned `task`), `GET projects/{name}/github-releases` |
+
+Session routes return 404 for any session whose directory is outside every configured project, the same as an
+unknown id. Session reads return 503 `runtime_unavailable` while the runtime is down. Every text field is redacted and
+capped by bytes with an explicit `truncated` flag. The SSE route ends on disconnect, logout or expiry, `SSE_MAX_SECONDS`,
+or runtime failure.
 
 GitHub routes call `gh` on the host. Each `gh` call is bounded to 4 s (`GH_CALL_TIMEOUT`). `POST github/connect` makes at
 most two of those calls (one status read) and then waits at most 5 s for gh's code and URL (`GH_CODE_DEADLINE`), so its

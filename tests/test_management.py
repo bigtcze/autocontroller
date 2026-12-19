@@ -1237,6 +1237,76 @@ class ProviderRuntimeFixture(unittest.TestCase):
         return path
 
 
+class SessionScopeTests(unittest.TestCase):
+    """Issue #125 slice A: a session is in scope only when its real directory is inside a configured project
+    directory. Symlinks and `..` are resolved, `~` is expanded, and `/a/proj2` is never inside `/a/proj`."""
+
+    def setUp(self):
+        self.base = Path(tempfile.mkdtemp(prefix='ac-scope-unit-'))
+        self.addCleanup(shutil.rmtree, self.base, True)
+        self.home = self.base / 'home'
+        self.home.mkdir()
+        self.env = mock.patch.dict(os.environ, {'HOME': str(self.home)})
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        self.proj = self.base / 'a' / 'proj'
+        self.proj.mkdir(parents=True)
+        (self.base / 'a' / 'proj2').mkdir()
+        self.outside = self.base / 'outside'
+        self.outside.mkdir()
+        (self.proj / 'escape').symlink_to(self.outside)
+        self.install = self.base / 'install'
+        self.install.mkdir()
+        self.write_projects([str(self.proj)])
+
+    def write_projects(self, dirs):
+        projects = [{'name': f'p{i}', 'repo': 'example-owner/p', 'directory': d, 'enabled': True}
+                    for i, d in enumerate(dirs)]
+        (self.install / 'config.json').write_text(json.dumps({'projects': projects}), encoding='utf-8')
+
+    def test_scope_follows_symlinks_dotdot_prefixes_and_tilde(self):
+        scope = lambda d: mgmt._in_scope(self.install, d)  # noqa: E731
+        self.assertEqual(scope(str(self.proj / 'x')), 'p0')
+        self.assertIsNone(scope(str(self.proj / 'escape' / 'x')), 'a symlink out of the project is out of scope')
+        self.assertIsNone(scope(str(self.proj / '..' / '..' / 'outside')), '`..` cannot climb out of the project')
+        self.assertEqual(scope(str(self.proj / 'sub' / '..' / 'x')), 'p0', '`..` that stays inside is in scope')
+        self.assertIsNone(scope(str(self.base / 'a' / 'proj2')), 'a prefix collision is not containment')
+        self.assertIsNone(scope('relative/path'), 'a relative session directory is out of scope')
+        self.write_projects(['~/work'])
+        (self.home / 'work').mkdir()
+        self.assertEqual(scope(str(self.home / 'work' / 'x')), 'p0', 'a ~ project directory is expanded')
+        self.assertIsNone(scope(str(self.home / 'workshop')), '~ expansion keeps the component boundary')
+
+
+class SessionNormalizerTypeGuardTests(unittest.TestCase):
+    """Issue #125 slice A, step 6: a non-string agent or type is unknown, never a TypeError from a membership test."""
+
+    def test_non_string_agent_and_type_read_as_unknown(self):
+        self.assertIsNone(mgmt._normalize_session({'agent': ['orchestrator']}, 'alpha')['role'])
+        self.assertIsNone(mgmt._normalize_message({'type': {'x': 1}})['type'])
+
+
+class SessionAssociationTests(unittest.TestCase):
+    """Issue #125 slice A, step 5: a session is the controller's root when its title ticket matches the checkpoint, or
+    its marker names it; an unreadable store is `unknown`, never `other`."""
+
+    def test_controller_root_is_matched_by_ticket_and_an_unreadable_store_is_unknown(self):
+        install = Path(tempfile.mkdtemp(prefix='ac-assoc-'))
+        self.addCleanup(shutil.rmtree, install, True)
+        checkpoint = {'kind': 'issue', 'number': 125, 'pr_number': 220}
+        store = mock.Mock()
+        store.load_checkpoint.return_value = checkpoint
+        store.load_marker.return_value = None
+        with mock.patch.object(mgmt, '_open_store', return_value=(store, None)):
+            self.assertEqual(mgmt._association(install, 'alpha', 'ses_root00000001', 125),
+                             {'state': 'controller', 'pr_number': 220})
+            self.assertEqual(mgmt._association(install, 'alpha', 'ses_other0000002', 7),
+                             {'state': 'other', 'pr_number': 220})
+        with mock.patch.object(mgmt, '_open_store', return_value=(None, 'unreadable')):
+            self.assertEqual(mgmt._association(install, 'alpha', 'ses_root00000001', 125),
+                             {'state': 'unknown', 'pr_number': None}, 'an unreadable store is never reported as other')
+
+
 class SessionEventScopeCacheTests(unittest.TestCase):
     """Issue #125 slice A, gap 3: the live stream caches scope verdicts per connection. An in-scope session is looked
     up once however many events it sends; an out-of-scope or unknown one is never forwarded; a failed lookup ends the
@@ -1245,6 +1315,7 @@ class SessionEventScopeCacheTests(unittest.TestCase):
     IN = 'ses_inscope0000000001'
     OUT = 'ses_outside000000000002'
     BROKEN = 'ses_broken0000000000003'
+    REFUSED = 'ses_refused000000000004'
 
     def setUp(self):
         self.root = Path(tempfile.mkdtemp(prefix='ac-scope-'))
@@ -1262,6 +1333,8 @@ class SessionEventScopeCacheTests(unittest.TestCase):
         self.lookups.append(sid)
         if sid == self.BROKEN:
             raise mgmt.RuntimeUnavailable('runtime went away')
+        if sid == self.REFUSED:
+            raise mgmt.ProviderError('runtime refused the lookup')
         directory = self.project if sid == self.IN else '/home/example/elsewhere'
         return {'data': {'id': sid, 'location': {'directory': directory}}}
 
@@ -1299,6 +1372,12 @@ class SessionEventScopeCacheTests(unittest.TestCase):
         self.assertEqual(self.lookups.count(self.IN), 1, 'the scope verdict is cached for this connection')
         self.assertEqual(self.lookups.count(self.OUT), 1, 'a negative verdict is cached as well')
         self.assertEqual(out[0], {'type': 'connected'})
+
+    def test_a_runtime_4xx_on_the_scope_lookup_ends_the_stream_unavailable(self):
+        out = self._events([self.REFUSED, self.IN])
+        self.assertFalse(any(e.get('sessionID') == self.REFUSED for e in out), 'a refused lookup is never forwarded')
+        self.assertEqual(out[-1], {'type': 'unavailable'}, 'any non-NotFound scope failure fails closed')
+        self.assertEqual(self.lookups, [self.REFUSED])
 
     def test_a_failed_lookup_ends_the_stream_and_is_never_forwarded_or_cached(self):
         out = self._events([self.BROKEN, self.IN])
@@ -1606,12 +1685,17 @@ class ProviderSecretGuardTests(ProviderRuntimeFixture):
             'Authorization: Bearer abc.def': 'bearer',
             'Basic dXNlcjpwYXNz': 'basic',
             'leak RUNTIME-SECRET-VALUE here': 'runtime secret',
+            '{"password": "json-pw-value"}': 'json password pair',
+            '{"apiKey": "json-key-value"}': 'json camel key pair',
+            'GITHUB_TOKEN=envtok-value': 'env token',
+            'MY_SERVICE_SECRET=envsec-value': 'env secret suffix',
         }
         for text, label in cases.items():
             with self.subTest(label):
                 out = mgmt._scrub_secrets(text, ['RUNTIME-SECRET-VALUE'])
                 for secret in ('abcdefghijklmnop', 'sk-proj-abcdefgh', 'AKIAABCDEFGHIJKLMNOP', 'MIIB', 'hunter2',
-                               'zzz', 'pw@', 'abc.def', 'dXNlcjpwYXNz', 'RUNTIME-SECRET-VALUE'):
+                               'zzz', 'pw@', 'abc.def', 'dXNlcjpwYXNz', 'RUNTIME-SECRET-VALUE',
+                               'json-pw-value', 'json-key-value', 'envtok-value', 'envsec-value'):
                     self.assertNotIn(secret, out, label)
         self.assertEqual(len(mgmt._scrub_secrets('a' * 900)), 500, 'the runtime-error cut stays at 500 characters')
         self.assertEqual(len(mgmt._scrub_secrets('a' * 900, limit=120)), 120)

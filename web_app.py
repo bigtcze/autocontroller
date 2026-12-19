@@ -6,6 +6,8 @@ Started by `python3 management.py serve`, which execs this file with the venv in
 """
 import argparse
 import asyncio
+import contextlib
+import threading
 import hmac
 import ipaddress
 import json
@@ -31,6 +33,7 @@ API_PREFIX = '/api/v1'
 SSE_POLL_SECONDS = 2
 SSE_KEEPALIVE_SECONDS = 15
 SSE_MAX_SECONDS = 60 * 60
+SESSION_STREAMS_MAX = 4  # concurrent session streams; each holds one executor thread (the status SSE shares it)
 # One cap for every request body (the largest legitimate body is a settings document).
 BODY_MAX_BYTES = 1024 * 1024
 LifecycleRefusal = mgmt.LifecycleRefusal
@@ -287,10 +290,9 @@ class SessionDetailOut(_Out):
     session: SessionOutView
     children: list[SessionOutView]
     children_truncated: bool
-    controller_work: bool
+    association: Literal['controller', 'other', 'unknown']
     pr_number: int | None = None
     ticket: int | None = None
-    ticket_source: str | None = None
 
 
 class SessionMessagesOut(_Out):
@@ -655,6 +657,7 @@ def create_app(install_root: Path, web: dict) -> FastAPI:
                   max_body_size=BODY_MAX_BYTES)
     app.state.sessions = mgmt.SessionStore()
     app.state.throttle = mgmt.LoginThrottle()
+    app.state.session_streams = {'open': 0}
     app.state.setup_token_path = setup_path
 
     @app.exception_handler(_Unauthorized)
@@ -1129,25 +1132,36 @@ def create_app(install_root: Path, web: dict) -> FastAPI:
                               '`unavailable` events. No conversation content.'}, **ERR_UNAUTH})
     async def sessions_events(request: Request):
         token = request.cookies.get(mgmt.SESSION_COOKIE, '')
+        streams = request.app.state.session_streams
+        if streams.get('open', 0) >= SESSION_STREAMS_MAX:
+            return _error(429, 'too_many_streams', 'too many open session streams; close one and retry',
+                          headers={'Retry-After': '5'})
         return StreamingResponse(_session_event_stream(request, token), media_type='text/event-stream',
                                  headers={'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no'})
 
     async def _session_event_stream(request: Request, token: str):
         """Forwards minimal notifications from one runtime connection. Ends on disconnect, logout/expiry (re-checked
-        each loop), SSE_MAX_SECONDS, or runtime failure (an `unavailable` event first)."""
+        each loop), SSE_MAX_SECONDS, or runtime failure (an `unavailable` event first). Never closes the generator
+        while a worker thread is inside it: the stop flag is read by the generator, and the close waits for the worker."""
         sessions = request.app.state.sessions
+        streams = request.app.state.session_streams
+        streams['open'] = streams.get('open', 0) + 1  # counted from the first iteration; released in `finally`
         loop = asyncio.get_running_loop()
-        gen = mgmt.session_events(root, lambda: sessions.alive(token), SSE_MAX_SECONDS)
+        stop = threading.Event()
+        gen = mgmt.session_events(root, lambda: sessions.alive(token) and not stop.is_set(), SSE_MAX_SECONDS)
         _done = object()
 
         def _next():
             return next(gen, _done)
 
+        pending = None
         try:
             while True:
                 if await request.is_disconnected():
                     return
-                item = await loop.run_in_executor(None, _next)
+                pending = loop.run_in_executor(None, _next)
+                item = await pending
+                pending = None
                 if item is _done:
                     return
                 if item is None:
@@ -1155,7 +1169,15 @@ def create_app(install_root: Path, web: dict) -> FastAPI:
                     continue
                 yield f'event: session\ndata: {json.dumps(item, sort_keys=True)}\n\n'
         finally:
-            gen.close()
+            streams['open'] = max(0, streams.get('open', 0) - 1)
+            stop.set()
+            if pending is not None:
+                # A worker is inside the generator: let its bounded read finish (at most the idle timeout) rather than
+                # closing a running generator, which raises ValueError in the worker.
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(asyncio.shield(pending), mgmt.SESSION_EVENT_IDLE_SECONDS + 2)
+            with contextlib.suppress(Exception):
+                gen.close()
 
     @app.get(f'{API_PREFIX}/sessions/{{session_id}}', dependencies=[Depends(_require_session)],
              response_model=SessionDetailOut,

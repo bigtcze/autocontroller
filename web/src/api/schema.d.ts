@@ -1693,19 +1693,20 @@ export interface components {
         };
         /** SessionDetailOut */
         SessionDetailOut: {
+            /**
+             * Association
+             * @enum {string}
+             */
+            association: "controller" | "other" | "unknown";
             /** Children */
             children: components["schemas"]["SessionOutView"][];
             /** Children Truncated */
             children_truncated: boolean;
-            /** Controller Work */
-            controller_work: boolean;
             /** Pr Number */
             pr_number?: number | null;
             session: components["schemas"]["SessionOutView"];
             /** Ticket */
             ticket?: number | null;
-            /** Ticket Source */
-            ticket_source?: string | null;
         } & {
             [key: string]: unknown;
         };

@@ -2016,7 +2016,7 @@ def runtime_call(install_root: Path, method: str, path: str, body=None, timeout:
         with opener.open(request, timeout=timeout) as response:
             raw = response.read(RUNTIME_MAX_BYTES + 1)
     except urllib.error.HTTPError as exc:
-        raise _runtime_http_error(exc) from None
+        raise _runtime_http_error(exc, (password,)) from None
     except (urllib.error.URLError, OSError, TimeoutError) as exc:
         raise RuntimeUnavailable(f'runtime did not answer: {exc.__class__.__name__}') from None
     if len(raw) > RUNTIME_MAX_BYTES:
@@ -2029,7 +2029,7 @@ def runtime_call(install_root: Path, method: str, path: str, body=None, timeout:
         raise RuntimeUnavailable('runtime answered with invalid JSON') from None
 
 
-def _runtime_http_error(exc):
+def _runtime_http_error(exc, secrets=()):
     """Map one runtime HTTP error to the management refusal. The body is read bounded and only its message is kept."""
     if exc.code >= 500:
         return RuntimeUnavailable(f'runtime failed with HTTP {exc.code}')
@@ -2039,7 +2039,7 @@ def _runtime_http_error(exc):
     try:
         doc = json.loads(exc.read(64 * 1024).decode('utf-8'))
         if isinstance(doc, dict) and isinstance(doc.get('message'), str):
-            message = doc['message'][:500]
+            message = _scrub_secrets(doc['message'], secrets, limit=500)
     except (OSError, UnicodeDecodeError, ValueError, RecursionError):
         pass
     return ProviderError(message or f'runtime refused the request (HTTP {exc.code})')
@@ -2090,22 +2090,24 @@ def _runtime_secrets(install_root: Path) -> tuple:
         return ()
 
 
-def _int_or_none(value):
-    return value if isinstance(value, int) and not isinstance(value, bool) else None
-
-
 def _in_scope(install_root: Path, directory) -> str | None:
-    """The configured project name whose directory contains `directory`, or None (out of scope)."""
+    """The configured project name whose directory contains `directory`, or None (out of scope).
+
+    Both sides are resolved with realpath (symlinks and `..` are followed; `~` is expanded in the config), and the
+    containment test compares whole path components, so `/a/proj2` is never inside `/a/proj`."""
     if not isinstance(directory, str) or not os.path.isabs(directory):
         return None
-    target = os.path.normpath(directory)
+    target = os.path.realpath(directory)
     doc = _json_file(install_root / 'config.json')
     entries = doc.get('projects') if isinstance(doc, dict) else None
     for entry in entries if isinstance(entries, list) else []:
         if not isinstance(entry, dict) or not isinstance(entry.get('directory'), str):
             continue
-        root = os.path.normpath(entry['directory'])
-        if os.path.isabs(root) and (target == root or target.startswith(root.rstrip(os.sep) + os.sep)):
+        expanded = os.path.expanduser(entry['directory'])
+        if not os.path.isabs(expanded):
+            continue
+        root = os.path.realpath(expanded)
+        if target == root or target.startswith(root.rstrip(os.sep) + os.sep):
             return entry.get('name') if isinstance(entry.get('name'), str) else None
     return None
 
@@ -2136,10 +2138,10 @@ def _normalize_session(doc: dict, project: str, secrets=()) -> dict:
         'project': project,
         'directory': _session_directory(doc),
         'title': title, 'title_truncated': title_cut,
-        'role': doc.get('agent') if doc.get('agent') in SESSION_ROLES else None,
-        'model': {'id': _text(model.get('id')), 'provider': _text(model.get('providerID')),
-                  'variant': _text(model.get('variant'))},
-        'outcome': _text(doc.get('outcome')),
+        'role': doc.get('agent') if isinstance(doc.get('agent'), str) and doc.get('agent') in SESSION_ROLES else None,
+        'model': {'id': _cap(model.get('id'), secrets, 200)[0], 'provider': _cap(model.get('providerID'), secrets, 200)[0],
+                  'variant': _cap(model.get('variant'), secrets, 100)[0]},
+        'outcome': _cap(doc.get('outcome'), secrets, 100)[0],
         'timing': {'created': _int_or_none(time_doc.get('created')), 'updated': _int_or_none(time_doc.get('updated')),
                    'busy': _int_or_none(time_doc.get('busy')), 'idle': _int_or_none(time_doc.get('idle'))},
         # Tokens and cost only when the runtime reports them (a zero-token session still reports zeros).
@@ -2162,25 +2164,34 @@ def _session_doc(install_root: Path, session_id: str) -> dict:
     return doc
 
 
-def _association(install_root: Path, project: str, session_id: str) -> dict | None:
-    """The controller's own association: the pending execution marker's session (controller work) and the checkpoint
-    PR. Read through lifecycle's project views, the same source as project_diagnostics. None when not controller work."""
-    import lifecycle
+def _is_ticket_root(ticket: int | None, checkpoint: dict) -> bool:
+    """True when the session's guarded title names the checkpoint's ticket number: the controller's root for it."""
+    number = _int_or_none(checkpoint.get('number'))
+    return ticket is not None and number is not None and ticket == number
+
+
+def _association(install_root: Path, project: str, session_id: str, ticket: int | None) -> dict:
+    """The controller's own link to a session. `state` is 'controller' when the session is this project's root
+    for the checkpoint's ticket (its title names the checkpoint number) or the pending marker's session, 'other'
+    when it is not, and 'unknown' when the store cannot be read (never reported as 'other')."""
     store, _problem = _open_store(install_root)
     if store is None:
-        return None
+        return {'state': 'unknown', 'pr_number': None}
     try:
-        views = lifecycle._project_views(store, project)
-    except Exception:
-        return None
+        checkpoint = _store_read(store, 'load_checkpoint', project)
+        marker = _store_read(store, 'load_marker', project)
     finally:
         store.close()
-    marker = views.get('marker')
-    if not isinstance(marker, dict) or marker.get('session_id') != session_id:
-        return None
-    checkpoint = views.get('checkpoint') or {}
-    return {'kind': _text(checkpoint.get('kind')), 'number': _int_or_none(checkpoint.get('number')),
-            'pr_number': _int_or_none(checkpoint.get('pr_number'))}
+    # _store_read returns None only when a read failed. A missing marker is a normal state (no pending work).
+    if checkpoint is None:
+        return {'state': 'unknown', 'pr_number': None}
+    checkpoint = checkpoint if isinstance(checkpoint, dict) else {}
+    marker_session = marker.get('session_id') if isinstance(marker, dict) else None
+    if marker is None and not checkpoint:
+        return {'state': 'other', 'pr_number': None}
+    pr_number = _int_or_none(checkpoint.get('pr_number'))
+    return {'state': 'controller' if marker_session == session_id or _is_ticket_root(ticket, checkpoint)
+            else 'other', 'pr_number': pr_number}
 
 
 def session_list(install_root: Path, *, project: str | None = None, cursor: str | None = None,
@@ -2229,12 +2240,11 @@ def session_detail(install_root: Path, session_id: str) -> dict:
     for row in rows:
         if isinstance(row, dict) and _in_scope(install_root, _session_directory(row)) == project:
             child_items.append(_normalize_session(row, project, secrets))
-    association = _association(install_root, project, sid)
+    association = _association(install_root, project, sid, view['ticket'])
     return {'session': view, 'children': child_items,
             'children_truncated': len(rows) >= SESSION_CHILD_MAX,
-            'controller_work': association is not None,
-            'pr_number': association.get('pr_number') if association else None,
-            'ticket': view['ticket'], 'ticket_source': 'title' if view['ticket'] is not None else None}
+            'association': association['state'], 'pr_number': association['pr_number'],
+            'ticket': view['ticket']}
 
 
 _MESSAGE_TYPES = frozenset({'user', 'assistant', 'idle', 'synthetic', 'compaction'})
@@ -2257,7 +2267,8 @@ def _normalize_part(part: dict, secrets=()) -> dict:
         error_text, _ = _cap(message, secrets, 1000)
         metadata = state.get('metadata') if isinstance(state.get('metadata'), dict) else {}
         input_doc = state.get('input') if isinstance(state.get('input'), dict) else None
-        return {'type': 'tool', 'name': _text(part.get('name')), 'status': _text(state.get('status')),
+        return {'type': 'tool', 'name': _cap(part.get('name'), secrets, 200)[0],
+                'status': _cap(state.get('status'), secrets, 100)[0],
                 'input': _scrub_value(input_doc, secrets), 'output': out_text, 'output_truncated': out_cut,
                 'error': error_text, 'exit': _int_or_none(metadata.get('exit'))}
     return {'type': kind}
@@ -2268,7 +2279,8 @@ def _scrub_value(value, secrets=()):
     if isinstance(value, str):
         return _scrub_secrets(value, secrets, limit=SESSION_TEXT_BYTES)
     if isinstance(value, dict):
-        return {str(k)[:200]: _scrub_value(v, secrets) for k, v in list(value.items())[:100]}
+        return {str(k)[:200]: (REDACTED if _is_credential(k) and v is not None else _scrub_value(v, secrets))
+                for k, v in list(value.items())[:100]}
     if isinstance(value, list):
         return [_scrub_value(v, secrets) for v in value[:100]]
     if isinstance(value, (int, float, bool)) or value is None:
@@ -2277,7 +2289,7 @@ def _scrub_value(value, secrets=()):
 
 
 def _normalize_message(doc: dict, secrets=()) -> dict:
-    kind = doc.get('type') if doc.get('type') in _MESSAGE_TYPES else None
+    kind = doc.get('type') if isinstance(doc.get('type'), str) and doc.get('type') in _MESSAGE_TYPES else None
     time_doc = doc.get('time') if isinstance(doc.get('time'), dict) else {}
     model = doc.get('model') if isinstance(doc.get('model'), dict) else {}
     parts = doc.get('content') if isinstance(doc.get('content'), list) else []
@@ -2292,8 +2304,8 @@ def _normalize_message(doc: dict, secrets=()) -> dict:
         error_view = {'type': _text(error.get('type')), 'status': _int_or_none(error.get('status')),
                       'message': _cap(error.get('message'), secrets, 1000)[0]}
     return {'id': _text(doc.get('id')), 'type': kind,
-            'role': doc.get('agent') if doc.get('agent') in SESSION_ROLES else None,
-            'model': {'id': _text(model.get('id')), 'variant': _text(model.get('variant'))},
+            'role': doc.get('agent') if isinstance(doc.get('agent'), str) and doc.get('agent') in SESSION_ROLES else None,
+            'model': {'id': _cap(model.get('id'), secrets, 200)[0], 'variant': _cap(model.get('variant'), secrets, 100)[0]},
             'time': {'created': _int_or_none(time_doc.get('created')), 'completed': _int_or_none(time_doc.get('completed'))},
             'finish': _text(doc.get('finish')), 'error': error_view, 'content': content}
 
@@ -2384,7 +2396,8 @@ def session_events(install_root: Path, still_open, max_seconds: float):
                     verdict = True
                 except NotFound:
                     verdict = False
-                except RuntimeUnavailable:
+                except Exception:
+                    # Fail closed: any other failure of the scope lookup (runtime, 4xx, bad shape) ends the stream.
                     yield {'type': 'unavailable'}
                     return
                 if len(scope) < SESSION_SCOPE_CACHE_MAX:
@@ -2404,7 +2417,7 @@ def session_diff(install_root: Path, session_id: str) -> dict:
         if not isinstance(row, dict):
             continue
         patch, cut = _cap(row.get('patch'), secrets, 64 * 1024)
-        files.append({'file': _text(row.get('file')), 'status': _text(row.get('status')),
+        files.append({'file': _cap(row.get('file'), secrets, 500)[0], 'status': _cap(row.get('status'), secrets, 100)[0],
                       'additions': _int_or_none(row.get('additions')), 'deletions': _int_or_none(row.get('deletions')),
                       'patch': patch, 'patch_truncated': cut})
     return {'files': files, 'truncated': len(rows) > 200}
@@ -2489,19 +2502,25 @@ def _log_matches(view: dict, *, severity_max: int | None, project: str | None) -
 
 
 def _journal_argv(units: list[str], *, since: str | None, until: str | None, after: str | None,
-                  older: str | None, limit: int) -> list[str]:
+                  older: str | None, limit: int, priority: int | None = None) -> list[str]:
     """One fixed argv. `older` starts at that cursor walking newest-first (paging back); `after` continues forward
     (live tail). Every value is validated by the caller and passed as one `--name=value` token, never a separate word."""
     # _SYSTEMD_USER_UNIT is needed for source attribution; --output-fields limits what is printed, so it must be listed.
     argv = ['journalctl', '--user', '-o', 'json', '--no-pager',
-            '--output-fields=MESSAGE,PRIORITY,__REALTIME_TIMESTAMP,_SYSTEMD_USER_UNIT',
-            f'--lines={limit}', '--reverse']
+            '--output-fields=MESSAGE,PRIORITY,__REALTIME_TIMESTAMP,_SYSTEMD_USER_UNIT', f'--lines={limit}']
+    # A live tail (`after`) reads forward: the entries newer than the cursor, oldest first, as journalctl defines
+    # --after-cursor. Paging back (`older`, or no cursor) reads newest first.
+    if after is None:
+        argv.append('--reverse')
     for unit in units:
         argv.append(f'--unit={unit}')
     if since is not None:
         argv.append(f'--since={since}')
     if until is not None:
         argv.append(f'--until={until}')
+    if priority is not None:
+        # The severity ceiling is applied by journalctl itself (0..priority), so the bounded page holds matches only.
+        argv.append(f'--priority=0..{priority}')
     if older is not None:
         argv.append(f'--cursor={older}')
     if after is not None:
@@ -2510,22 +2529,49 @@ def _journal_argv(units: list[str], *, since: str | None, until: str | None, aft
 
 
 def _run_journal(argv: list[str]) -> tuple[list | None, str | None]:
-    """(entries, None) on success; (None, reason) when journalctl is missing, times out or its output is unusable."""
+    """(entries, None) on success; (None, reason) when journalctl is missing, times out, overflows or fails.
+
+    Stdout is read from the pipe in bounded chunks; past LOG_STDOUT_BYTES the process is killed and nothing is kept.
+    """
     import shutil
     if shutil.which(argv[0]) is None:
         return None, 'journalctl not found'
     try:
-        proc = subprocess.run(argv, capture_output=True, timeout=LOG_TIMEOUT, check=False, stdin=subprocess.DEVNULL)
-    except subprocess.TimeoutExpired:
-        return None, 'journal read timed out'
+        proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
     except OSError:
         return None, 'journal could not be started'
-    if proc.returncode != 0:
+    chunks, size, overflow = [], 0, False
+    deadline = time.monotonic() + LOG_TIMEOUT
+    try:
+        while True:
+            if time.monotonic() > deadline:
+                _kill_and_reap(proc)
+                return None, 'journal read timed out'
+            chunk = proc.stdout.read(65536)
+            if not chunk:
+                break
+            size += len(chunk)
+            if size > LOG_STDOUT_BYTES:
+                overflow = True
+                _kill_and_reap(proc)
+                break
+            chunks.append(chunk)
+        if overflow:
+            return None, 'journal output too large'
+        try:
+            code = proc.wait(timeout=max(0.1, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            _kill_and_reap(proc)
+            return None, 'journal read timed out'
+    finally:
+        if proc.stdout is not None:
+            proc.stdout.close()
+        if proc.poll() is None:
+            _kill_and_reap(proc)
+    if code != 0:
         return None, 'journal unreadable'
-    if len(proc.stdout) > LOG_STDOUT_BYTES:
-        return None, 'journal output too large'
     entries = []
-    for line in proc.stdout.decode('utf-8', 'replace').splitlines():
+    for line in b''.join(chunks).decode('utf-8', 'replace').splitlines():
         if not line.strip():
             continue
         try:
@@ -2560,7 +2606,8 @@ def logs_read(install_root: Path, *, sources=None, project=None, severity=None, 
     canonical = None if project is None else _project_entry(install_root, project)['name']
     units = sorted({LOG_UNITS[s] for s in wanted if s in LOG_UNITS} | ({UNIT_CONTROLLER} if 'engram' in wanted else set()))
     secrets = _runtime_secrets(install_root)
-    argv = _journal_argv(units, since=since, until=until, after=after, older=older, limit=limit)
+    argv = _journal_argv(units, since=since, until=until, after=after, older=older, limit=limit,
+                         priority=severity_max)
     entries, problem = _run_journal(argv)
     if entries is None:
         return {'available': False, 'reason': problem, 'items': [], 'older': None, 'truncated': False}
@@ -2628,7 +2675,7 @@ def troubleshooting(install_root: Path, now: float | None = None) -> dict:
         try:
             return {'state': 'live', **runtime_probe(install_root)}
         except RuntimeUnavailable as exc:
-            return {'state': 'unavailable', 'reason': str(exc)[:200]}
+            return {'state': 'unavailable', 'reason': _scrub_secrets(str(exc), _runtime_secrets(install_root), limit=200)}
 
     section('runtime', runtime_section)
     section('controller', lambda: {'unit': _unit_summary(unit_state(UNIT_CONTROLLER))})
@@ -2643,7 +2690,7 @@ def troubleshooting(install_root: Path, now: float | None = None) -> dict:
                 row['recovery'] = {'pending': diag.get('recovery_request', {}).get('pending'),
                                    'latest_result': diag.get('recovery_request', {}).get('latest_result')}
             except ManagementError as exc:
-                row['recovery'] = {'state': 'unknown', 'reason': str(exc)[:200]}
+                row['recovery'] = {'state': 'unknown', 'reason': _scrub_secrets(str(exc), _runtime_secrets(install_root), limit=200)}
             rows.append(row)
         return rows
 
@@ -2654,7 +2701,8 @@ def troubleshooting(install_root: Path, now: float | None = None) -> dict:
         return {'available': logs['available'], 'reason': logs['reason'], 'items': logs['items']}
 
     section('logs', latest_errors)
-    return out
+    # The boundary: every text field of the document passes the one shared scrubber (credential-named keys masked).
+    return _scrub_value(out, _runtime_secrets(install_root))
 
 
 # ---------------------------------------------------------------- settings (slice B)
@@ -3191,9 +3239,13 @@ _TOKEN_PATTERNS = (
     re.compile(r'\bsk-[A-Za-z0-9_-]{8,}'),
     re.compile(r'\bAKIA[0-9A-Z]{16}\b'),
     re.compile(r'-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----', re.S),
-    re.compile(r'(?i)\b(password|passwd|token|api_key|apikey|secret)(\s*[=:]\s*)[^\s,;&\'"]+'),
+    # Assignments and JSON pairs: `password=x`, `api_key: x`, `"apiKey": "x"`, `GITHUB_TOKEN=abc`, `*_SECRET=`.
+    # Group 1 keeps the key (with its quotes) and the separator; only the value is replaced.
+    re.compile(r'(?i)(["\']?[A-Za-z0-9_-]*(?:password|passwd|token|api[_-]?key|secret|credential)[A-Za-z0-9_-]*["\']?'
+               r'\s*[=:]\s*)(?:"[^"\n]*"|\'[^\'\n]*\'|[^\s,;&\'"}]+)'),
     re.compile(r'(?i)\b([a-z][a-z0-9+.-]*://)[^\s/@]+@'),
 )
+_ASSIGNMENT = _TOKEN_PATTERNS[5]
 
 
 def _scrub_secrets(text: str, secrets_list=(), *, limit: int = 500) -> str:
@@ -3206,8 +3258,8 @@ def _scrub_secrets(text: str, secrets_list=(), *, limit: int = 500) -> str:
     for value in sorted((v for v in secrets_list if isinstance(v, str) and len(v) >= 4), key=len, reverse=True):
         text = text.replace(value, REDACTED)
     for pattern in _TOKEN_PATTERNS:
-        if pattern.groups == 2:
-            text = pattern.sub(lambda m: m.group(1) + m.group(2) + REDACTED, text)
+        if pattern is _ASSIGNMENT:
+            text = pattern.sub(lambda m: m.group(1) + REDACTED, text)
         elif pattern.groups == 1:
             text = pattern.sub(lambda m: m.group(1) + REDACTED + '@', text)
         else:

@@ -97,7 +97,7 @@ if LOG:
 if os.environ.get('FAKE_JOURNAL_FAIL'):
     sys.exit(int(os.environ['FAKE_JOURNAL_FAIL']))
 known = ('--user', '-o', 'json', '--no-pager', '--output-fields=', '--lines=', '--reverse', '--unit=',
-         '--since=', '--until=', '--cursor=', '--after-cursor=')
+         '--since=', '--until=', '--cursor=', '--after-cursor=', '--priority=')
 for arg in sys.argv[1:]:
     if not arg.startswith(known) and arg != 'json' and arg != '--user':
         print(f'fake journalctl: unexpected argument {arg!r}', file=sys.stderr)
@@ -116,6 +116,11 @@ if path and os.path.exists(path):
             if key in ids:
                 start = ids.index(key)
                 lines = lines[start:] if arg.startswith('--cursor=') else lines[start + 1:]
+    # Like journalctl --priority=0..N: keep entries whose PRIORITY is within the range (applied before --lines).
+    for arg in sys.argv[1:]:
+        if arg.startswith('--priority='):
+            top = int(arg.split('=', 1)[1].split('..', 1)[1])
+            lines = [line for line in lines if int(json.loads(line).get('PRIORITY', 6)) <= top]
     # Like journalctl --lines=N: at most N entries after the cursor/reverse handling.
     for arg in sys.argv[1:]:
         if arg.startswith('--lines='):
@@ -1375,6 +1380,24 @@ class SessionLogRouteTests(WebTestBase):
         status, _, raw = server.request('GET', '/api/v1/logs?project=example-project&sources=controller', headers=headers)
         self.assertEqual(status, 200, raw)
         self.assertTrue(all('example-project' in i['message'] for i in json.loads(raw)['items']))
+
+    def test_after_is_a_forward_live_tail_and_severity_is_a_journal_filter(self):
+        """Gap 2 follow-up: `after` returns the entries newer than the cursor, oldest first (no --reverse), and
+        severity is applied by journalctl (--priority), so an older match is never lost to a Python window."""
+        entries = [{'MESSAGE': f'controller line {i}', 'PRIORITY': '3' if i in (2, 6) else '6',
+                    '_SYSTEMD_USER_UNIT': 'autocontroller.service', '__CURSOR': f's=1;i={i}',
+                    '__REALTIME_TIMESTAMP': str(100 * i)} for i in range(1, 8)]
+        root, server, _ = self._server_with_journal(entries)
+        headers, _csrf = self.admin(root, server)
+        status, _, raw = server.request('GET', '/api/v1/logs?after=s%3D1%3Bi%3D3&limit=10', headers=headers)
+        self.assertEqual(status, 200, raw)
+        doc = json.loads(raw)
+        self.assertEqual([i['cursor'] for i in doc['items']], [f's=1;i={i}' for i in range(4, 8)],
+                         'entries newer than the cursor, oldest first')
+        status, _, raw = server.request('GET', '/api/v1/logs?severity=err&limit=10', headers=headers)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual([i['cursor'] for i in json.loads(raw)['items']], [f's=1;i={i}' for i in (6, 2)],
+                         'the severity filter reaches journalctl: a match is never lost to a Python window')
 
     def test_older_paging_is_exclusive_of_its_boundary_entry(self):
         """Gap 2 regression: following `older` yields every entry exactly once, newest first. With `--cursor=` taken as
