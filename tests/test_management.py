@@ -1510,32 +1510,50 @@ class SessionEventScopeCacheTests(unittest.TestCase):
         directory = self.project if sid == self.IN else '/home/example/elsewhere'
         return {'data': {'id': sid, 'location': {'directory': directory}}}
 
-    def _events(self, sids):
-        """Run session_events against a loopback server that sends one notification per id, then closes."""
+    def _serve(self, write):
+        """A loopback /api/event stand-in: `write(wfile)` produces the whole response body, pauses included."""
         import http.server
         import threading
-        body = ''.join(f'data: {json.dumps({"id": f"evt{i}", "type": "session.updated", "data": {"sessionID": s}})}\n\n'
-                       for i, s in enumerate(sids)).encode('utf-8')
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
                 self.send_response(200)
                 self.send_header('Content-Type', 'text/event-stream')
                 self.end_headers()
-                self.wfile.write(body)
+                try:
+                    write(self.wfile)
+                except OSError:  # the client has gone (its read timed out); nothing more to send
+                    pass
 
             def log_message(self, *args):
                 pass
 
         server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        server.daemon_threads = True
         self.addCleanup(server.server_close)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         self.addCleanup(server.shutdown)
-        url = f'http://127.0.0.1:{server.server_address[1]}'
+        return f'http://127.0.0.1:{server.server_address[1]}'
+
+    def _stream(self, write, max_seconds=30):
+        url = self._serve(write)
         with mock.patch('managed_runtime.live_endpoint', return_value=(url, 'pw')), \
                 mock.patch.object(mgmt, 'runtime_call', side_effect=self._runtime_call):
-            return list(mgmt.session_events(self.root, lambda: True, 30))
+            return list(mgmt.session_events(self.root, lambda: True, max_seconds))
+
+    @staticmethod
+    def _data_line(sid):
+        return f'data: {json.dumps({"id": "evt", "type": "session.updated", "data": {"sessionID": sid}})}\n\n'.encode()
+
+    def _events(self, sids):
+        """Run session_events against a loopback server that sends one notification per id, then closes."""
+        body = ''.join(self._data_line(s).decode() for s in sids).encode('utf-8')
+
+        def write(wfile):
+            wfile.write(body)
+
+        return self._stream(write)
 
     def test_an_in_scope_session_is_looked_up_once_and_an_out_of_scope_one_is_never_forwarded(self):
         out = self._events([self.IN, self.OUT, self.IN, self.IN, self.OUT])
@@ -1556,6 +1574,42 @@ class SessionEventScopeCacheTests(unittest.TestCase):
         self.assertFalse(any(e.get('sessionID') == self.BROKEN for e in out), 'an unknown session is never forwarded')
         self.assertEqual(out[-1], {'type': 'unavailable'}, 'the stream ends honestly when the lookup fails')
         self.assertEqual(self.lookups, [self.BROKEN], 'a failed lookup ends the stream before anything else runs')
+
+    def test_a_silence_past_the_idle_timeout_ends_the_stream_and_the_response_is_never_read_again(self):
+        """B1: a read timeout is a broken stream. A timed-out HTTP response raises on every later read, so the stream
+        must end at the timeout: no None tick, and the event that follows the silence is not forwarded."""
+        def write(wfile):
+            wfile.write(self._data_line(self.IN))
+            wfile.flush()
+            time.sleep(1.0)  # silent for twice the patched idle timeout
+            wfile.write(b': heartbeat\n\n' + self._data_line(self.IN))
+            wfile.flush()
+
+        with mock.patch.object(mgmt, 'SESSION_EVENT_IDLE_SECONDS', 0.5):
+            out = self._stream(write)
+        self.assertEqual(out, [{'type': 'connected'}, {'type': 'session.updated', 'sessionID': self.IN},
+                               {'type': 'unavailable'}])
+
+    def test_heartbeats_under_the_idle_timeout_keep_the_stream_open(self):
+        """B1: heartbeat lines reset the read timer, so a stream that stays under the idle timeout keeps forwarding. The
+        shipped idle timeout must also sit above the runtime's 15 s heartbeat (it was 5 s, so every idle stream reset)."""
+        self.assertGreater(mgmt.SESSION_EVENT_IDLE_SECONDS, 15, 'the idle timeout is above the 15 s heartbeat')
+
+        def write(wfile):
+            wfile.write(self._data_line(self.IN))
+            wfile.flush()
+            for _ in range(6):  # 1.2 s in total, every gap under the patched 0.5 s idle timeout
+                time.sleep(0.2)
+                wfile.write(b': heartbeat\n\n')
+                wfile.flush()
+            wfile.write(self._data_line(self.IN))
+            wfile.flush()
+
+        with mock.patch.object(mgmt, 'SESSION_EVENT_IDLE_SECONDS', 0.5):
+            out = self._stream(write)
+        self.assertEqual(out, [{'type': 'connected'}, {'type': 'session.updated', 'sessionID': self.IN},
+                               {'type': 'session.updated', 'sessionID': self.IN}, {'type': 'unavailable'}],
+                         'the heartbeats are not yielded, both events are forwarded, and the close ends the stream')
 
 
 class ProviderSecretGuardTests(ProviderRuntimeFixture):

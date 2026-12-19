@@ -2402,7 +2402,9 @@ def session_messages(install_root: Path, session_id: str, *, cursor: str | None 
             'truncated': isinstance(nxt, str)}
 
 
-SESSION_EVENT_IDLE_SECONDS = 5
+# The runtime sends `: heartbeat` about every 15 s on an idle /api/event. The read timeout sits above that, so an idle but
+# healthy stream never times out. A timeout is a broken stream: a timed-out HTTP response cannot be read again.
+SESSION_EVENT_IDLE_SECONDS = 20
 SESSION_SCOPE_CACHE_MAX = 512  # per connection: bounded memory on a long-lived stream
 
 
@@ -2410,9 +2412,10 @@ def session_events(install_root: Path, still_open, max_seconds: float):
     """Live notifications for in-scope sessions over one connection to the runtime's /api/event. Nothing is stored.
 
     Yields {'type': 'connected'} first, then {'type': <runtime event type>, 'sessionID': <id>} for in-scope sessions
-    only, None on an idle tick (so the caller can re-check its connection), and {'type': 'unavailable'} before the
-    generator ends when the runtime cannot be reached or its stream fails. Ends when `still_open()` turns False
-    or after `max_seconds`.
+    only, and {'type': 'unavailable'} before the generator ends when the runtime cannot be reached, its stream ends,
+    or no line arrives within SESSION_EVENT_IDLE_SECONDS (a timed-out response is never read again). Heartbeat lines
+    are read, not yielded, so `still_open()` and `max_seconds` are re-checked about every 15 s on an idle stream.
+    Ends when `still_open()` turns False or after `max_seconds`.
     """
     import base64
     import managed_runtime
@@ -2437,10 +2440,7 @@ def session_events(install_root: Path, still_open, max_seconds: float):
         while still_open() and time.monotonic() - started < max_seconds:
             try:
                 line = response.readline()
-            except TimeoutError:
-                yield None
-                continue
-            except OSError:
+            except OSError:  # includes TimeoutError: no line within SESSION_EVENT_IDLE_SECONDS, so the stream is broken
                 yield {'type': 'unavailable'}
                 return
             if not line:
