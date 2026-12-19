@@ -208,10 +208,14 @@ def step_engram_recovered_and_healthy(ctx) -> str:
     deadline = time.monotonic() + 900
     while True:
         state = _service_show(ctx, 'ActiveState')
-        if state == 'active' and ctx.ssh.run('tester', ['test', '-f', f'{MEMORY}/active.json'],
-                                             timeout=30, check=False).returncode == 0:
+        # 'active' can precede the end of startup(); the failure marker is removed only after it succeeds.
+        marker = _marker_exists(ctx)
+        if state == 'active' and not marker and ctx.ssh.run('tester', ['test', '-f', f'{MEMORY}/active.json'],
+                                                            timeout=30, check=False).returncode == 0:
             break
-        require(time.monotonic() < deadline, f'service not active with Engram within 900s (state={state})')
+        require(time.monotonic() < deadline,
+                f'service not active with Engram and failure marker cleared within 900s '
+                f'(state={state}, failure marker present={marker})')
         time.sleep(15)
     health = ssh_out(ctx, 'tester', ['sh', '-c', f'{GUEST_HOME}/.local/bin/autocontroller memory'], timeout=120)
     require('"status": "ok"' in health or '"status":"ok"' in health, f'memory health not ok: {health[:200]}')
