@@ -181,10 +181,6 @@ A fresh install lands on the wizard after the admin account is created. An insta
 not forced through the earlier steps: the wizard opens on Finish, and the Overview does not show the "Finish setup" card.
 This includes a migrated v1.x install that has projects but no web admin yet: it reaches `/setup` only after the admin is
 created, and then opens on Finish.
-The stepper is vertical on narrow screens. It works through the same reverse-proxy setup as the rest of the GUI, with the
-one-time setup token; no SSH tunnel is needed.
-
-### Models page
 
 **Fresh-install database (issue #126).** A fresh install has no `state/controller.db` until the controller starts. The first
 catalog refresh or role write from the wizard, the GUI or `autocontroller roles set` creates it, through the same atomic
@@ -193,6 +189,16 @@ rollback is pending, while `lifecycle.lock` is held (it never waits for the lock
 controller then imports or recovers as before. The one-time import of OMO role settings is skipped in that case, because
 the database already exists when the controller starts. This is acceptable on a fresh install, where the roles are set
 explicitly.
+
+**Runtime reload (issue #126).** The managed runtime reads the five roles only when it starts, and a role write does not
+reload it. When onboarding starts while no controller runs and the live runtime serves older roles, it restarts the runtime
+once and waits for it to answer, before any repository change. A controller that is running is never restarted by onboarding;
+the apply step reloads roles for it.
+
+The stepper is vertical on narrow screens. It works through the same reverse-proxy setup as the rest of the GUI, with the
+one-time setup token; no SSH tunnel is needed.
+
+### Models page
 
 The page lists the persisted model catalog (`GET /api/v1/models`, stored in the database and served without the runtime)
 for the providers that are offered (configured in the managed config, or connected with a usable connection such as an
@@ -491,7 +497,7 @@ Base path `/api/v1`. Responses are JSON; the event stream is `text/event-stream`
 | Providers | `GET providers`, `GET`/`PUT`/`DELETE providers/{id}`, `POST providers/{id}/key`, `POST providers/{id}/oauth`, `GET`/`DELETE providers/{id}/oauth/{attempt}`, `POST providers/{id}/oauth/{attempt}/complete`, `POST providers/{id}/external`, `DELETE providers/{id}/connections/{credential}`, `POST providers/{id}/models/discover`, `GET`/`PUT provider-config` |
 | MCP servers | `GET mcp`, `PUT`/`DELETE mcp/{name}`, `GET mcp/{name}/tools`, `POST mcp/{name}/test`, `GET`/`PUT mcp-config` |
 | Apply | `POST apply` |
-| GitHub onboarding | `GET github` (gh login and scopes, never a token), `POST github/connect` (202: a device sign-in `{status: 'pending', attempt_id, code, url, expires}`, which is `gh auth login` when signed out or `gh auth refresh` when signed in with some scopes; or `{status: 'connected'}` when every scope is present), `GET`/`DELETE github/connect/{attempt}` (`{status, message}`), `GET github/repositories` (`{repositories: [{repo, default_branch, private, admin, configured}]}`), `GET github/projects?owner=`, `POST onboarding` (`{url, add_ruleset, project_number}`, 202, 409 when GitHub is not connected or a lock is held), `GET onboarding` (last `state/onboarding.json` record and unit state) |
+| GitHub onboarding | `GET github` (gh login and scopes, never a token), `POST github/connect` (202: a device sign-in `{status: 'pending', attempt_id, code, url, expires}`, which is `gh auth login` when signed out or `gh auth refresh` when signed in with some scopes; or `{status: 'connected'}` when every scope is present), `GET`/`DELETE github/connect/{attempt}` (`{status, message}`), `GET github/repositories` (`{repositories: [{repo, default_branch, private, admin, configured}]}`), `GET github/projects?owner=`, `POST onboarding` (`{url, add_ruleset, project_number}`, 202, 409 when GitHub is not connected, a lock is held, or an agent role has no model), `GET onboarding` (last `state/onboarding.json` record and unit state) |
 | Work | `GET releases` (per project: `enabled`, `release_enabled`, `decision`, and the unfinished `release` with qualification, request, version scope, notes and display-only `approval`), `GET projects/{name}/backlog` (active items with the owned `task`), `GET projects/{name}/github-releases` |
 
 Session routes return 404 for any session whose directory is outside every configured project, the same as an
@@ -512,8 +518,8 @@ the attempt. Killed gh children are reaped.
 member affiliations). Accounts with more repositories than that see only the first page, and the response does not say
 so. Only repositories the account can push to, and that are not archived, are listed.
 
-`POST onboarding` refuses with 409 while lifecycle.lock is held, while onboarding.lock is held, while GitHub is not
-connected with every scope, or while a native agent role has no model. The agents check only asks whether each of the five
+`POST onboarding` refuses with 409 while lifecycle.lock is held, while onboarding.lock is held, while a native agent role has
+no model, or while GitHub is not connected with every scope. The agents check only asks whether each of the five
 roles has a model stored (not whether the catalog is fresh); a default `model` in the managed config satisfies it for every
 role. The CLI `autocontroller add` does not apply this check. The 409 for unassigned agents has `error` `refused` and names
 the unassigned roles. It starts `onboarding.py add --yes URL` as a transient unit with the web process `PATH`;

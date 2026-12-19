@@ -74,8 +74,8 @@ function SetupForm() {
     }
     setError(null);
     // mutateAsync, not mutate: the success of setup unmounts this form, which drops per-call mutate callbacks. The
-    // The first-run landing is the wizard (#126). An install that already has projects but no web admin also reaches
-    // this form and is sent to the wizard, which then opens on Finish.
+    // first-run landing is the wizard (#126). An install that already has projects but no web admin also reaches this
+    // form and is sent to the wizard, which then opens on Finish.
     setup.mutateAsync({ token: token.trim(), password }).then(
       () => navigate('/setup'),
       (failure: unknown) => setError(errorText(failure, t)),

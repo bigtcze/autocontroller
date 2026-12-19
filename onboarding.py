@@ -120,6 +120,34 @@ def ensure_runtime(binary):
         return wait_for_runtime(binary)
 
 
+def reload_stale_roles(binary):
+    """Restart an idle managed runtime that serves role rows older than the database (#126 N1), before any preflight.
+
+    The runtime reads the five native roles only when it starts, and the wizard's or CLI's role writes do not reload
+    it. Onboarding's preflight then finds the served agents mismatched and fails after the clone. So, only while no
+    controller runs (the same test as apply's, so a live controller is never restarted here), a live server whose
+    recorded roles_sha256 differs from the current rows is restarted once, and this waits for it to answer. A live
+    server that is current, or no live server (ensure_runtime starts one), is left alone. A failed restart raises
+    ValueError before any repository mutation. Returns True when it restarted the runtime, so the caller re-probes.
+    """
+    import management
+    if lifecycle.controller_running(ROOT) or lifecycle.controller_lock_held(ROOT):
+        return False  # the controller is live: onboarding's preflight keeps its refusal and hint
+    record = management._runtime_record(ROOT)
+    if record is None:
+        return False  # no live server: ensure_runtime starts one with the current rows
+    current = management.roles_digest(ROOT)
+    served = record.get('roles_sha256')
+    if current is None or not isinstance(served, str) or served == current:
+        return False
+    if lifecycle.systemctl('restart', unit=lifecycle.RUNTIME_UNIT) != 0:
+        raise ValueError('Restarting the managed OpenCode runtime to load the new roles failed; no repository was changed. '
+                         'Inspect autocontroller-runtime.service and retry.')
+    print('Restarted the managed OpenCode runtime to load the controller roles.')
+    wait_for_runtime(binary)
+    return True
+
+
 def runtime_preflight(binary, directory=None, *, info=None):
     """Read-only check of the running managed OpenCode: pinned version and the five native roles. No model request.
 
@@ -481,8 +509,11 @@ def onboard(url=None, *, yes=False, add_ruleset=False, project_number=None):
     print(f'AutoController will clone {requested}, create a dedicated GitHub Project, import open issues authored by the owner, members or collaborators, create a bootstrap issue, and autonomously run AI coding sessions and merge reviewed green PRs. Onboarding verifies that the default branch requires the \'required\' status check and adds a ruleset only with separate consent. Onboarding also creates the `release-blocker` label if it is absent. Existing branch protection is never weakened. An empty repository will receive a minimal first commit. AI and CI can incur costs.')
     if not yes and input('Enable autonomous development? [y/N] ').strip().lower() not in ('y','yes'): raise ValueError('Setup cancelled; no repository mutation performed.')
     # Start the managed runtime only if no server answers (a local user unit, no GitHub mutation), then check
-    # its pinned version before repo_details, which may PATCH has_issues, and before any checkout.
-    runtime_preflight(binary,info=ensure_runtime(binary))
+    # its pinned version before repo_details, which may PATCH has_issues, and before any checkout. An idle runtime
+    # that serves older roles is restarted first (N1), so the preflight sees the roles the wizard set.
+    info=ensure_runtime(binary)
+    if reload_stale_roles(binary): info=_api_get(binary,'/api/info')  # a restart makes the earlier probe stale
+    runtime_preflight(binary,info=info)
     info,repo,branch,method=repo_details(requested)
     if any(x['repo'].lower()==repo.lower() for x in config['projects']): raise ValueError('Repository already configured under canonical identity')
     name=repo_key(repo); directory=Path.home()/'repositories'/name

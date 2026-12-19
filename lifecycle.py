@@ -75,7 +75,7 @@ def _create_fresh_database(target: Path) -> None:
     # the build. The lock is taken without waiting; the checks use lock_held_by_caller because this process holds it.
     with locked(target / LIFECYCLE_LOCK, blocking=False):
         if (state / storage.DB_NAME).exists():
-            return  # another writer published it while this one waited for the lock
+            return  # another writer published it before this one took the lock
         if storage._legacy_present(state):
             raise LifecycleError(NO_DATABASE_YET)
         pending = storage.transition_pending(target, lock_held_by_caller=True)
@@ -89,10 +89,14 @@ def _create_fresh_database(target: Path) -> None:
         except storage.StorageError as exc:
             raise LifecycleError(f'controller.db could not be created: {exc}') from exc
         if built is not None:
+            # Same as the controller's activation: register the config projects after the build. activate imports only
+            # legacy JSON, so a fresh build has no config project rows yet. A failure is a refusal, not a traceback.
             store = storage.Store(state / storage.DB_NAME)
             try:
                 with store.write() as tx:
                     storage.sync_projects(tx, config)
+            except storage.StorageError as exc:
+                raise LifecycleError(f'controller.db was created but its projects could not be registered: {exc}') from exc
             finally:
                 store.close()
 
@@ -133,8 +137,9 @@ def open_current_store(target: Path, *, what: str = 'roles') -> storage.Store:
 def write_role(target: Path, role: str, model, variant=None, check=None) -> None:
     """The single role write gate, shared by `autocontroller roles` and the web API. model None clears the role.
 
-    Refuses a missing database, a schema other than the release's (never upgrades here: only the controller's locked
-    activation upgrades it and imports the OMO roles, issue #118), an unknown role, or a malformed model/variant.
+    Creates a missing database for a fresh install (see _create_fresh_database). Refuses a schema other than the
+    release's: it never upgrades here, since only the controller's locked activation upgrades it and imports the OMO
+    roles (issue #118). Also refuses an unknown role or a malformed model/variant.
     check(tx), when given, runs inside the same write transaction before the row is set. A ValueError it raises refuses
     the write as LifecycleError; any other exception it raises (e.g. a ProviderRefusal) also rolls the transaction back
     and propagates unchanged to the caller.

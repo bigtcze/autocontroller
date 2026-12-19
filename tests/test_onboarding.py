@@ -8,9 +8,14 @@ import onboarding as o
 import bootstrap_policy as b
 import project_board_lookup
 import controller_db as cdb
+import management
 
 # The authenticated account onboarding runs as (the shape authorize() returns).
 VIEWER={'login':'example-owner','type':'User','id':1001}
+
+class _Stop(Exception):
+    """Ends an onboard() run early in a test, at the first repository-facing step."""
+
 
 class OnboardingTests(unittest.TestCase):
     def test_preflight_verifies_the_pinned_runtime_and_five_native_roles_without_model_request(self):
@@ -98,6 +103,98 @@ class OnboardingTests(unittest.TestCase):
         with patch.object(o.c,'command',return_value=json.dumps({'data':{'version':'2.0.0'}})):
             with self.assertRaisesRegex(ValueError,'pinned version'):
                 o.runtime_preflight(o.ROOT/'managed_runtime.py', Path('/tmp/project'))
+
+    # #126 N1: a runtime started before the wizard wrote its roles serves stale agents. Onboarding restarts an idle
+    # runtime once, before any preflight or repository mutation; a live controller is never restarted by onboarding.
+    def _stale_runtime(self, served='old-digest'):
+        return patch.object(management, '_runtime_record', return_value={'roles_sha256': served}), \
+            patch.object(management, 'roles_digest', return_value='current-digest')
+
+    def test_idle_runtime_with_stale_roles_is_restarted_once_then_waits_for_it(self):
+        binary = o.ROOT/'managed_runtime.py'
+        record, digest = self._stale_runtime()
+        with patch.object(o.lifecycle, 'controller_running', return_value=False), \
+                patch.object(o.lifecycle, 'controller_lock_held', return_value=False), \
+                record, digest, \
+                patch.object(o.lifecycle, 'systemctl', return_value=0) as systemctl, \
+                patch.object(o, 'wait_for_runtime') as wait, \
+                patch('builtins.print'):
+            self.assertTrue(o.reload_stale_roles(binary))
+        systemctl.assert_called_once_with('restart', unit=o.lifecycle.RUNTIME_UNIT)
+        wait.assert_called_once_with(binary)
+
+    def test_failed_restart_refuses_with_a_clear_message_and_does_not_wait(self):
+        record, digest = self._stale_runtime()
+        with patch.object(o.lifecycle, 'controller_running', return_value=False), \
+                patch.object(o.lifecycle, 'controller_lock_held', return_value=False), \
+                record, digest, \
+                patch.object(o.lifecycle, 'systemctl', return_value=1), \
+                patch.object(o, 'wait_for_runtime') as wait:
+            with self.assertRaisesRegex(ValueError, 'no repository was changed'):
+                o.reload_stale_roles(o.ROOT/'managed_runtime.py')
+        wait.assert_not_called()
+
+    def test_controller_running_with_stale_roles_is_never_restarted_by_onboarding(self):
+        record, digest = self._stale_runtime()
+        with patch.object(o.lifecycle, 'controller_running', return_value=True), \
+                patch.object(o.lifecycle, 'controller_lock_held', return_value=False), \
+                record, digest, \
+                patch.object(o.lifecycle, 'systemctl') as systemctl:
+            self.assertFalse(o.reload_stale_roles(o.ROOT/'managed_runtime.py'))
+        systemctl.assert_not_called()
+
+    def test_controller_lock_held_with_stale_roles_is_never_restarted_by_onboarding(self):
+        record, digest = self._stale_runtime()
+        with patch.object(o.lifecycle, 'controller_running', return_value=False), \
+                patch.object(o.lifecycle, 'controller_lock_held', return_value=True), \
+                record, digest, \
+                patch.object(o.lifecycle, 'systemctl') as systemctl:
+            self.assertFalse(o.reload_stale_roles(o.ROOT/'managed_runtime.py'))
+        systemctl.assert_not_called()
+
+    def test_current_roles_are_never_restarted(self):
+        record, digest = self._stale_runtime(served='current-digest')
+        with patch.object(o.lifecycle, 'controller_running', return_value=False), \
+                patch.object(o.lifecycle, 'controller_lock_held', return_value=False), \
+                record, digest, \
+                patch.object(o.lifecycle, 'systemctl') as systemctl:
+            self.assertFalse(o.reload_stale_roles(o.ROOT/'managed_runtime.py'))
+        systemctl.assert_not_called()
+
+    def test_no_live_server_is_left_to_ensure_runtime(self):
+        with patch.object(o.lifecycle, 'controller_running', return_value=False), \
+                patch.object(o.lifecycle, 'controller_lock_held', return_value=False), \
+                patch.object(management, '_runtime_record', return_value=None), \
+                patch.object(o.lifecycle, 'systemctl') as systemctl:
+            self.assertFalse(o.reload_stale_roles(o.ROOT/'managed_runtime.py'))
+        systemctl.assert_not_called()
+
+    def test_onboard_restarts_stale_runtime_before_the_first_preflight_and_any_repo_mutation(self):
+        # Ordering, not just the helper: the reload and its preflight run before repo_details, the clone and any
+        # GitHub mutation. The first call that changes repository state is the one this test guards.
+        events = []
+        info = {'version': o.PINNED_OPENCODE_VERSION}
+
+        def stop_at_repo_details(repo):
+            events.append('repo_details')
+            raise _Stop()  # the first repository-facing step ends the run here
+
+        with patch.object(o, 'opencode_binary', return_value=o.ROOT/'managed_runtime.py'), \
+                patch.object(o, 'authorize', return_value={'login': 'example-owner', 'id': 1}), \
+                patch.object(o.c, 'json_read', return_value={'projects': []}), \
+                patch.object(o, 'ensure_runtime', side_effect=lambda b: events.append('ensure') or info), \
+                patch.object(o, 'reload_stale_roles', side_effect=lambda b: events.append('reload') or True), \
+                patch.object(o, '_api_get', side_effect=lambda b, p: events.append('reprobe') or info), \
+                patch.object(o, 'runtime_preflight', side_effect=lambda b, *a, info=None: events.append('preflight')), \
+                patch.object(o, 'repo_details', side_effect=stop_at_repo_details), \
+                patch.object(o, 'create_checkout', side_effect=lambda *a: events.append('clone')), \
+                patch.object(o, 'run', side_effect=lambda *a, **k: events.append('run')), \
+                patch('builtins.print'):
+            with self.assertRaises(_Stop):  # the first repository-facing call ends the run here
+                o.onboard('https://github.com/example-owner/demo', yes=True)
+        self.assertEqual(events[:4], ['ensure', 'reload', 'reprobe', 'preflight'])
+        self.assertLess(events.index('preflight'), events.index('repo_details'))
+        self.assertNotIn('clone', events[:events.index('repo_details')])
     def test_missing_bootstrap_checks_do_not_stall_forever(self):
         from subprocess import CompletedProcess
         p=CompletedProcess([],0,stdout='[]',stderr='')
