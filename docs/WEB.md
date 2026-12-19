@@ -10,7 +10,7 @@ thin client over it.
 ## The GUI
 
 The GUI is a React + TypeScript single-page app in `web/` (Mantine, TanStack Query, React Router, i18next). It has a
-login and first-run setup screen, a password change, and an authenticated shell with ten sections in a collapsible,
+login and first-run setup screen, a password change, and an authenticated shell with eleven sections in a collapsible,
 keyboard-accessible sidebar. Light, dark and system colour schemes are available. **Overview** shows real controller,
 runtime, web and project state from the management API. **AI Providers** lists the runtime's providers (connected
 first, searchable, with a connected-only filter) and connects them with an API key or a sign-in, adds custom providers,
@@ -18,7 +18,7 @@ and offers advanced JSON; see "AI Providers" below. Controller, runtime, web and
 states come from the status snapshot: they update from the live event stream when it is delivering, and every 15 seconds
 otherwise. Engram state polls every 15 seconds. The project list (names and repositories) and the runtime version load
 once per page view; use Refresh to reload them. **Models**, **AI Agents**, **MCP Servers**, **Projects**, **Project detail**,
-**Releases** and **Settings** are described below. **Sessions** and **Logs** are honest "not available yet" placeholders; no data is invented. Ordinary users never see raw JSON, package names or CLI syntax. The reusable schema-validated
+**Releases** and **Settings** are described below. **Sessions**, **Troubleshooting** and **Logs** are described in their own sections below; no data is invented. Ordinary users never see raw JSON, package names or CLI syntax. The reusable schema-validated
 JSON editor is a component for later settings screens.
 
 Build (developers and CI, not the controller at runtime):
@@ -199,6 +199,49 @@ A stored model that is no longer in the catalog is shown with a warning and kept
 choose another model. **Use runtime default** removes the role's setting (`DELETE /api/v1/roles/{role}`). Changes take
 effect after Apply, the same as other pending changes. The page sets no default model.
 
+### Sessions and session detail
+
+**Sessions** (`/sessions`) lists the agent sessions of the configured projects, read from the AI runtime. Each row shows
+the project, the title, the role, the model and variant, the state, the start time, the ticket association, and tokens
+and cost. The list shows the ticket only; the pull request is shown on the session detail page. A session the runtime has
+not gone idle for is **Active**; a finished session shows its outcome. The busy time is shown as the time it started.
+Tokens and cost show only when the runtime reported them; otherwise the row says "Not reported", never zero. A project filter narrows the list, and **Load more** fetches the next page by the runtime's
+cursor. A runtime that is down shows "The AI runtime is not reachable"; that is not an empty list.
+
+**Session detail** (`/sessions/{id}`) shows the session's facts, its association (controller session, another session
+or unknown), the pull request number when the controller recorded one, and the child tree of every role, nested by
+parent. The tree is read breadth-first, at most 50 descendants and 5 levels deep, within an 8-second budget; when a cap
+or the budget is hit, a child's listing fails, or a page of children may hide more, the page says so. A cycle or repeated id in the runtime's data is shown once. Messages page with **Load more**: text, reasoning, and
+tool calls with their input (pretty-printed JSON), output and error. A part the runtime shortened is marked. Changed
+files are listed; a patch opens when its file is selected. Nothing on these pages starts, stops, or changes a session.
+All text is plain text: session and message content is never rendered as HTML or Markdown.
+
+Live updates: a Sessions page holds one event stream (`GET sessions/events`). A notice for a session refreshes its
+rows, detail, messages and diff, and a notice for a child session also refreshes the open parent's tree. When the runtime is unreachable the page says "Live updates paused", reconnects with
+increasing delays up to 30 seconds, and refreshes all session data when the stream returns. Closing the page closes the
+stream. Without a live stream the pages do not refresh by themselves.
+
+### Troubleshooting
+
+**Troubleshooting** (`/troubleshooting`) is a read-only status page built from `GET troubleshooting`: the controller
+unit (state, substate, restarts), the AI runtime (live or unavailable, with its version or sanitized reason), the web
+service unit, Engram, the pinned component versions, pending changes and the last apply, each project's state and
+recovery status (the pending request, and the latest recovery result with its outcome and time; a link to the project's
+detail page), and the latest error-level log entries (with a link to
+Logs). It has no action buttons: it tests, starts, repairs and restarts nothing. Each section has its own error marker
+when the server could not read it. Engram shows the current state and the functional probe with its age; a probe older
+than its freshness window is marked stale. A failure that was recorded earlier is labelled as historical, with its
+timestamp, and is never presented as current. The Engram retry shows "attempt N of M" while a recovery retries, and
+"Not retrying" otherwise. The page refreshes every 15 seconds.
+
+### Logs
+
+**Logs** (`/logs`) shows controller, runtime, web and Engram entries, newest first. Filters: sources, project,
+minimum severity, and since/until times typed as local `2026-12-19 08:00` (the page sends epoch seconds; relative times are refused). **Load older** fetches the
+page before the oldest row the walk examined (the response's `older`). **Follow live** polls every 4 seconds from the response's `newest` (the newest row examined, so a stretch of non-matching rows still moves it) and prepends the matches; while a response is `truncated` it polls again after 250 ms. The cursor moves without restarting the poll, so the interval sets the pace. Stopping and restarting Follow resumes from where it stopped. Follow starts from the newest row shown or, with none, the newest row the first page examined; if the journal returned no rows at all, Follow waits until a filter change or a page reload loads a new first page. The follow poll also shows the logs endpoint's own access lines (the web service logs each request), so a followed `web` source includes them. The list keeps at most 2,000 entries; when that limit is reached the page says so, and Load older is disabled. Apply is disabled while no source is selected. A failed follow poll shows a notice and keeps polling. When the journal
+cannot be read the page shows the reason; it does not show an error page. Messages are plain text in a monospace block
+and are never rendered as HTML.
+
 ### Projects and project detail
 
 **Projects** lists each managed repository with its live state, the current ticket and pull request (links to GitHub), and
@@ -258,7 +301,7 @@ a 422 shows the controller's message on the form, and changes take effect after 
 [CONFIGURATION.md](CONFIGURATION.md). The advanced JSON edits the whole configuration (`PUT`, with the revision) and keeps
 stored secrets hidden.
 
-Not yet in the GUI: the setup wizard (Issue #126) and command sign-ins. Sessions and Logs are not in the GUI yet.
+Not yet in the GUI: the setup wizard (Issue #126) and command sign-ins.
 
 Scope limits: one administrator, password login, no OIDC, no multi-user or RBAC, and no second controller.
 
@@ -407,6 +450,9 @@ Base path `/api/v1`. Responses are JSON; the event stream is `text/event-stream`
 | Status | `GET status` (includes `pending` and the apply record), `GET events` (SSE: `status` events, `: keepalive` every 15 s) |
 | Projects | `GET projects`, `GET projects/{name}/diagnostics`, `GET`/`POST projects/{name}/recovery`, `GET projects/{name}/logs`, `GET projects/{name}/logs/{file}` |
 | Services | `GET engram`, `GET runtime` |
+| Sessions (issue #125, read-only) | `GET sessions` (`project`, `cursor`, `limit` ≤200), `GET sessions/{id}` (envelope, bounded child tree, PR, ticket and `association`: `controller`, `other` or `unknown`), `GET sessions/{id}/messages` (`cursor`, `limit` ≤500, `truncated`), `GET sessions/{id}/diff`, `GET sessions/events` (SSE `session` events `{type, sessionID}` only, plus `connected`/`unavailable`, and `: keepalive` on each runtime heartbeat; `429 too_many_streams` with `Retry-After: 5` when the stream cap is full) |
+| Troubleshooting (issue #125, read-only) | `GET troubleshooting` (200 even when the controller, runtime or Engram is down; each section is fault-isolated, with `unknown`/`unavailable` markers) |
+| Logs (issue #125, read-only) | `GET logs` (`sources`, `project`, `severity`, `since`, `until` (epoch seconds, integers; `since` is a bound, sent to journalctl only on a batch with no cursor), `older`, `after`, `limit` ≤500; always newest first, with `older` (the oldest row the walk examined, page back) and `newest` (the newest row examined, the `after` cursor for a live tail); `severity` is applied in Python: the `LEVEL` word in the message (`CRITICAL`, `ERROR`, ...) wins, else journald `PRIORITY`, because units write plain stdout (an `ERROR` line is stored at `PRIORITY=6`); it filters over a bounded walk of up to 5 journalctl batches of at least 200 rows, within one 12 s deadline (each journalctl call at most 10 s); if the deadline passes after a good batch the rows read so far are returned with `truncated: true`; `GET troubleshooting` gives its logs section the time left of its 12 s budget (the budget bounds section starts and the journal/runtime calls, not each unit-state read); `available: false` when journalctl is missing, times out before any batch succeeds, or is unreadable) |
 | Config | `GET`/`PUT`/`PATCH settings`, `GET roles`, `PUT`/`DELETE roles/{role}` |
 | Models | `GET models` (persisted catalog, no runtime needed), `POST models/refresh` (reads the live runtime), `PUT`/`DELETE providers/{id}/models/{model_id}` (custom providers) |
 | Providers | `GET providers`, `GET`/`PUT`/`DELETE providers/{id}`, `POST providers/{id}/key`, `POST providers/{id}/oauth`, `GET`/`DELETE providers/{id}/oauth/{attempt}`, `POST providers/{id}/oauth/{attempt}/complete`, `POST providers/{id}/external`, `DELETE providers/{id}/connections/{credential}`, `POST providers/{id}/models/discover`, `GET`/`PUT provider-config` |
@@ -414,6 +460,11 @@ Base path `/api/v1`. Responses are JSON; the event stream is `text/event-stream`
 | Apply | `POST apply` |
 | GitHub onboarding | `GET github` (gh login and scopes, never a token), `POST github/connect` (202: a device sign-in `{status: 'pending', attempt_id, code, url, expires}`, which is `gh auth login` when signed out or `gh auth refresh` when signed in with some scopes; or `{status: 'connected'}` when every scope is present), `GET`/`DELETE github/connect/{attempt}` (`{status, message}`), `GET github/repositories` (`{repositories: [{repo, default_branch, private, admin, configured}]}`), `GET github/projects?owner=`, `POST onboarding` (`{url, add_ruleset, project_number}`, 202, 409 when GitHub is not connected or a lock is held), `GET onboarding` (last `state/onboarding.json` record and unit state) |
 | Work | `GET releases` (per project: `enabled`, `release_enabled`, `decision`, and the unfinished `release` with qualification, request, version scope, notes and display-only `approval`), `GET projects/{name}/backlog` (active items with the owned `task`), `GET projects/{name}/github-releases` |
+
+Session routes return 404 for any session whose directory is outside every configured project, the same as an
+unknown id. Session reads return 503 `runtime_unavailable` while the runtime is down. Every text field is redacted and
+capped by bytes with an explicit `truncated` flag. The SSE route ends on disconnect, logout or expiry, `SSE_MAX_SECONDS`,
+or runtime failure.
 
 GitHub routes call `gh` on the host. Each `gh` call is bounded to 4 s (`GH_CALL_TIMEOUT`). `POST github/connect` makes at
 most two of those calls (one status read) and then waits at most 5 s for gh's code and URL (`GH_CODE_DEADLINE`), so its
@@ -628,7 +679,7 @@ at once, and a successful reload clears `pending.providers`.
 - The default `bind` is `0.0.0.0` (all interfaces). For a reverse proxy on the same host, bind loopback
   (`127.0.0.1`); for one on another host, bind the private interface and list only that proxy in `trusted_proxies`
   (see Reverse proxy). Otherwise firewall the port.
-- The GUI covers Overview, Projects, Project detail, AI Providers, Models, AI Agents, MCP Servers, Releases, Settings and the account screens in this release; Sessions and Logs are placeholders. `web/dist`
+- The GUI covers Overview, Projects, Project detail, Sessions, Troubleshooting, Logs, AI Providers, Models, AI Agents, MCP Servers, Releases, Settings and the account screens in this release. `web/dist`
   is served same-origin only when present, and the not-installed page is shown otherwise (packaging is Issue #127).
   No OIDC, multi-user accounts, RBAC or second controller.
 - Not verified against live systemd: the web unit, `systemd-run` launch of the apply unit, the `apply` restart path

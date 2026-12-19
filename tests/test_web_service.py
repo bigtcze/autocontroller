@@ -14,6 +14,7 @@ import sys
 import tempfile
 import time
 import unittest
+import urllib.parse
 from pathlib import Path
 
 import management as mgmt
@@ -79,6 +80,91 @@ def write_fake_systemd_run(install_root: Path) -> None:
     shim = install_root / 'fake-bin' / 'systemd-run'
     shim.parent.mkdir(mode=0o700, exist_ok=True)
     shim.write_text(FAKE_SYSTEMD_RUN, encoding='utf-8')
+    shim.chmod(0o700)
+
+
+# A `journalctl` shim first on PATH for the web server. It records argv to a log, then answers from
+# $FAKE_JOURNAL_FILE (JSON lines, one journal entry each) or, when $FAKE_JOURNAL_FAIL is set, exits with that code.
+# It refuses any option it was not written to expect, so a bad argv shows up as a failure, not as a real read.
+FAKE_JOURNALCTL = r'''#!/usr/bin/env python3
+import json
+import os
+import sys
+LOG = os.environ.get('FAKE_JOURNAL_LOG', '')
+if LOG:
+    with open(LOG, 'a', encoding='utf-8') as fh:
+        fh.write(json.dumps(sys.argv[1:]) + '\n')
+if os.environ.get('FAKE_JOURNAL_FAIL'):
+    sys.exit(int(os.environ['FAKE_JOURNAL_FAIL']))
+known = ('--user', '-o', 'json', '--no-pager', '--output-fields=', '--lines=', '--reverse',
+         '--since=', '--until=', '--cursor=', '--after-cursor=')
+MATCH = ('_SYSTEMD_USER_UNIT=', 'USER_UNIT=')
+for arg in sys.argv[1:]:
+    if not arg.startswith(known + MATCH) and arg not in ('json', '--user', '+'):
+        print(f'fake journalctl: unexpected argument {arg!r}', file=sys.stderr)
+        sys.exit(2)
+# journalctl 'Please specify only one of --since=, --cursor=, --cursor-file=, and --after-cursor=' (exit 1): the real CLI
+# refuses --since together with a cursor, so the shim does too.
+if any(a.startswith('--since=') for a in sys.argv[1:]) and any(a.startswith(('--cursor=', '--after-cursor=')) for a in sys.argv[1:]):
+    print('Please specify only one of --since=, --cursor=, --cursor-file=, and --after-cursor=', file=sys.stderr)
+    sys.exit(1)
+# Journal match semantics: matches on one field are ORed; different fields in a group are ANDed; `+` ORs the groups.
+GROUPS = [[]]
+for arg in sys.argv[1:]:
+    if arg == '+':
+        GROUPS.append([])
+    elif arg.startswith(MATCH):
+        GROUPS[-1].append(arg)
+def keep(entry):
+    groups = [g for g in GROUPS if g]
+    if not groups:
+        return True
+    for group in groups:
+        by_field = {}
+        for match in group:
+            field, value = match.split('=', 1)
+            by_field.setdefault(field, set()).add(value)
+        if all(entry.get(field) in values for field, values in by_field.items()):
+            return True
+    return False
+path = os.environ.get('FAKE_JOURNAL_FILE', '')
+if path and os.path.exists(path):
+    lines = [line for line in open(path, encoding='utf-8').read().splitlines() if line.strip()]
+    # Like journalctl --reverse: newest first (the fixture is written oldest first).
+    if '--reverse' in sys.argv[1:]:
+        lines.reverse()
+    # Like journalctl: --cursor=C starts AT entry C (inclusive); --after-cursor=C starts after it.
+    for arg in sys.argv[1:]:
+        if arg.startswith('--cursor=') or arg.startswith('--after-cursor='):
+            key = arg.split('=', 1)[1]
+            ids = [json.loads(line).get('__CURSOR') for line in lines]
+            if key in ids:
+                start = ids.index(key)
+                lines = lines[start:] if arg.startswith('--cursor=') else lines[start + 1:]
+    # Like journalctl matches (applied before --lines): the unit attribution fields, as described above.
+    lines = [line for line in lines if keep(json.loads(line))]
+    # Like journalctl --since=@N / --until=@N (epoch seconds, inclusive): bounds against __REALTIME_TIMESTAMP (µs).
+    for arg in sys.argv[1:]:
+        if arg.startswith('--since=@'):
+            bound = int(arg.split('@', 1)[1]) * 1_000_000
+            lines = [line for line in lines if int(json.loads(line)['__REALTIME_TIMESTAMP']) >= bound]
+        elif arg.startswith('--until=@'):
+            bound = int(arg.split('@', 1)[1]) * 1_000_000
+            lines = [line for line in lines if int(json.loads(line)['__REALTIME_TIMESTAMP']) <= bound]
+    # Like journalctl --lines=N: at most N entries after the cursor/reverse handling.
+    for arg in sys.argv[1:]:
+        if arg.startswith('--lines='):
+            lines = lines[:int(arg.split('=', 1)[1])]
+    sys.stdout.write(''.join(line + '\n' for line in lines))
+sys.exit(0)
+'''
+
+
+def write_fake_journalctl(install_root: Path) -> None:
+    """A `journalctl` shim first on PATH for the web server (see FAKE_JOURNALCTL). Tests never read the real journal."""
+    shim = install_root / 'fake-bin' / 'journalctl'
+    shim.parent.mkdir(mode=0o700, exist_ok=True)
+    shim.write_text(FAKE_JOURNALCTL, encoding='utf-8')
     shim.chmod(0o700)
 
 
@@ -164,6 +250,8 @@ class WebServer:
         write_fake_systemctl(self.install_root)
         write_fake_systemd_run(self.install_root)
         write_fake_gh(self.install_root)
+        write_fake_journalctl(self.install_root)
+        env.setdefault('FAKE_JOURNAL_LOG', str(self.install_root / 'journalctl-argv.log'))
         self.process = subprocess.Popen(
             [sys.executable, str(ROOT / 'management.py'), 'serve', '--install-root', str(self.install_root)],
             cwd=str(ROOT), env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
@@ -569,6 +657,20 @@ class SlicePlusWebTests(WebTestBase):
         self.assertIn(json.loads(raw).get('state'), ('unknown', 'stopped', 'failed', 'unhealthy', 'retrying'))
         status, _, raw = server.request('GET', '/api/v1/status', headers=headers)
         self.assertEqual(status, 200, raw)
+
+    def test_engram_route_redacts_a_recorded_failure_that_carries_a_credential(self):
+        """Issue #125: the Engram route is a managed diagnostic surface. memory.Runtime.record stores the failure text
+        unredacted; the route must return it scrubbed (the message stays, the token value does not)."""
+        import memory
+        root, server = self.fixture_install()
+        headers, _ = self.admin(root, server)
+        recorder = memory.Runtime(root / 'state')
+        recorder.record('starting')
+        recorder.record('failed', failure=RuntimeError('engram did not start: token=sekret-value'))
+        status, _, raw = server.request('GET', '/api/v1/engram', headers=headers)
+        self.assertEqual(status, 200, raw)
+        self.assertIn('engram did not start', json.loads(raw)['current_failure']['message'])
+        self.assertNotIn('sekret-value', raw.decode())
 
     def test_corrupt_on_disk_values_read_as_unknown_not_as_a_server_error(self):
         """A health phase and a VERSION tag of the wrong type are unreadable values: 200 with unknown/null, never 500."""
@@ -1245,6 +1347,394 @@ class SlicePlusWebTests(WebTestBase):
         for unit in ('autocontroller.service', 'autocontroller-runtime.service'):
             text = (ROOT / unit).read_text(encoding='utf-8')
             self.assertNotIn('autocontroller-web', text, f'{unit} must not reference the web unit')
+
+
+class SessionStreamSlotTests(unittest.TestCase):
+    """Issue #125 slice A, N3: the session stream cap is taken and released through one counter. The fifth open stream
+    is refused, and a released slot frees exactly one place (a second release frees nothing). It runs the real
+    web_app._SessionSlot in the private web venv, as the other venv-only checks do."""
+
+    SCRIPT = (
+        "import web_app\n"
+        "streams = {'open': 0}\n"
+        "slots = []\n"
+        "for _ in range(web_app.SESSION_STREAMS_MAX):\n"
+        "    streams['open'] += 1\n"
+        "    slots.append(web_app._SessionSlot(streams))\n"
+        "refused = streams['open'] >= web_app.SESSION_STREAMS_MAX\n"
+        "slots[0].release()\n"
+        "slots[0].release()\n"
+        "print(refused, streams['open'], web_app.SESSION_STREAMS_MAX)\n"
+        "import asyncio\n"
+        "async def failing_send(message):\n"
+        "    raise OSError('client went away before the headers')\n"
+        "async def receive():\n"
+        "    return {'type': 'http.disconnect'}\n"
+        "streams['open'] = 1\n"
+        "resp = web_app._SessionStreamResponse(iter([]), web_app._SessionSlot(streams), media_type='text/event-stream')\n"
+        "try:\n"
+        "    asyncio.run(resp({'type': 'http', 'method': 'GET', 'headers': []}, receive, failing_send))\n"
+        "except OSError:\n"
+        "    pass\n"
+        "print('send-failed', streams['open'])\n"
+        "# N2: a worker still in flight keeps the slot past the response's end; its completion frees exactly one place.\n"
+        "streams['open'] = 1\n"
+        "slot = web_app._SessionSlot(streams)\n"
+        "slot.defer_release()\n"
+        "async def ok_send(message):\n"
+        "    return None\n"
+        "async def body_stream():\n"
+        "    yield b''\n"
+        "resp = web_app._SessionStreamResponse(body_stream(), slot, media_type='text/event-stream')\n"
+        "asyncio.run(resp({'type': 'http', 'method': 'GET', 'headers': []}, receive, ok_send))\n"
+        "print('deferred-open', streams['open'])\n"
+        "slot.release()\n"
+        "slot.release()\n"
+        "print('released', streams['open'])\n"
+    )
+
+    def test_the_fifth_stream_is_refused_and_a_released_slot_frees_exactly_one(self):
+        venv_python = mgmt.python_of(mgmt.web_venv_dir(ROOT))
+        self.assertTrue(venv_python.is_file(), f'web venv missing; run: python3 {ROOT / "management.py"} web-env install')
+        proc = subprocess.run([str(venv_python), '-c', self.SCRIPT], capture_output=True, text=True, timeout=120,
+                              check=False, cwd=str(ROOT))
+        self.assertEqual(proc.returncode, 0, proc.stderr[-600:])
+        first, second, deferred, released = proc.stdout.strip().splitlines()[:4]
+        refused, open_after, cap = first.split()
+        self.assertEqual(refused, 'True', 'the route refuses a stream once the cap is reached (429)')
+        self.assertEqual(int(open_after), int(cap) - 1, 'a released slot frees one place; a second release frees none')
+        self.assertEqual(second, 'send-failed 0', 'a send that raises before the body starts still releases the slot')
+        self.assertEqual(deferred, 'deferred-open 1', 'a deferred slot survives the response end while its worker runs (N2)')
+        self.assertEqual(released, 'released 0', 'the worker completion frees the slot exactly once')
+
+
+class SessionLogRouteTests(WebTestBase):
+    """Issue #125 slice A over HTTP without a runtime: auth on every new route, logs filters and refusals, the
+    journal-unavailable path, and troubleshooting when the controller is stopped or failed. The journal is the fake
+    shim (FAKE_JOURNAL_FILE); the real journal is never read."""
+
+    NEW_ROUTES = ('/api/v1/sessions', '/api/v1/sessions/events', '/api/v1/sessions/ses_abcdefgh1234',
+                  '/api/v1/sessions/ses_abcdefgh1234/messages', '/api/v1/sessions/ses_abcdefgh1234/diff',
+                  '/api/v1/troubleshooting', '/api/v1/logs')
+
+    def _journal(self, root, entries):
+        """Writes the fake journal's JSON-lines answer; the shim reads FAKE_JOURNAL_FILE on every call."""
+        path = root / 'journal.jsonl'
+        path.write_text(''.join(json.dumps(e) + '\n' for e in entries), encoding='utf-8')
+        return path
+
+    def _server_with_journal(self, entries=(), env=None):
+        """A web server whose journalctl shim answers from a fixture file written before it starts."""
+        root, server = self.fixture_install(env_extra={'FAKE_JOURNAL_FILE': str(self._journal_path(entries)), **(env or {})})
+        return root, server, None
+
+    def _journal_path(self, entries):
+        root = Path(tempfile.mkdtemp(prefix='ac-journal-'))
+        self.addCleanup(shutil.rmtree, root, True)
+        return self._journal(root, list(entries))
+
+    def test_every_new_route_refuses_without_a_session(self):
+        root, server = self.fixture_install()
+        for path in self.NEW_ROUTES:
+            with self.subTest(path=path):
+                status, _, raw = server.request('GET', path)
+                self.assertEqual(status, 401, raw)
+
+    def test_logs_filters_and_redaction_and_newest_first(self):
+        entries = [
+            {'MESSAGE': 'example-project INFO token=abc123 started', 'PRIORITY': '6',
+             '_SYSTEMD_USER_UNIT': 'autocontroller.service', '__CURSOR': 's=1;i=1', '__REALTIME_TIMESTAMP': '100'},
+            {'MESSAGE': 'example-project ERROR ghp_abcdefghijklmnop failed', 'PRIORITY': '3',
+             '_SYSTEMD_USER_UNIT': 'autocontroller.service', '__CURSOR': 's=1;i=2', '__REALTIME_TIMESTAMP': '200'},
+            {'MESSAGE': 'opencode up', 'PRIORITY': '6', '_SYSTEMD_USER_UNIT': 'autocontroller-runtime.service',
+             '__CURSOR': 's=1;i=3', '__REALTIME_TIMESTAMP': '300'},
+            {'MESSAGE': 'engram: failed to start', 'PRIORITY': '3',
+             '_SYSTEMD_USER_UNIT': 'autocontroller.service', '__CURSOR': 's=1;i=4', '__REALTIME_TIMESTAMP': '400'},
+        ]
+        root, server, _ = self._server_with_journal(entries)
+        headers, _csrf = self.admin(root, server)
+        status, _, raw = server.request('GET', '/api/v1/logs?limit=50', headers=headers)
+        self.assertEqual(status, 200, raw)
+        doc = json.loads(raw)
+        self.assertTrue(doc['available'])
+        self.assertEqual([i['cursor'] for i in doc['items']], ['s=1;i=4', 's=1;i=3', 's=1;i=2', 's=1;i=1'])
+        self.assertNotIn('abc123', raw.decode())
+        self.assertNotIn('ghp_abcdefghijklmnop', raw.decode())
+        self.assertEqual({i['source'] for i in doc['items']}, {'controller', 'runtime', 'engram'})
+
+        status, _, raw = server.request('GET', '/api/v1/logs?severity=err&sources=engram', headers=headers)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual([i['cursor'] for i in json.loads(raw)['items']], ['s=1;i=4'])
+
+        status, _, raw = server.request('GET', '/api/v1/logs?project=example-project&sources=controller', headers=headers)
+        self.assertEqual(status, 200, raw)
+        self.assertTrue(all('example-project' in i['message'] for i in json.loads(raw)['items']))
+
+    def test_after_is_a_forward_live_tail_and_severity_is_a_journal_filter(self):
+        """Gap 2 follow-up: `after` returns the entries newer than the cursor, oldest first (no --reverse), and
+        severity is filtered in Python over bounded batches, so an older match is never lost to a window."""
+        entries = [{'MESSAGE': f'controller line {i}', 'PRIORITY': '3' if i in (2, 6) else '6',
+                    '_SYSTEMD_USER_UNIT': 'autocontroller.service', '__CURSOR': f's=1;i={i}',
+                    '__REALTIME_TIMESTAMP': str(100 * i)} for i in range(1, 8)]
+        root, server, _ = self._server_with_journal(entries)
+        headers, _csrf = self.admin(root, server)
+        status, _, raw = server.request('GET', '/api/v1/logs?after=s%3D1%3Bi%3D3&limit=10', headers=headers)
+        self.assertEqual(status, 200, raw)
+        doc = json.loads(raw)
+        self.assertEqual([i['cursor'] for i in doc['items']], [f's=1;i={i}' for i in range(7, 3, -1)],
+                         'entries newer than the cursor, newest first like every other read')
+        self.assertEqual((doc['newest'], doc['older']), ('s=1;i=7', 's=1;i=4'),
+                         'newest is the newest returned entry (a live-tail cursor); older the oldest')
+        status, _, raw = server.request('GET', '/api/v1/logs?severity=err&limit=10', headers=headers)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual([i['cursor'] for i in json.loads(raw)['items']], [f's=1;i={i}' for i in (6, 2)],
+                         'the severity filter walks the batches: a match is never lost to a window')
+
+    def test_older_paging_is_exclusive_of_its_boundary_entry(self):
+        """Gap 2 regression: following `older` yields every entry exactly once, newest first. With `--cursor=` taken as
+        inclusive (no boundary drop), page 2 would repeat page 1's last entry and this test fails."""
+        entries = [{'MESSAGE': f'controller INFO line {i}', 'PRIORITY': '6',
+                    '_SYSTEMD_USER_UNIT': 'autocontroller.service', '__CURSOR': f's=1;i={i}',
+                    '__REALTIME_TIMESTAMP': str(100 * i)} for i in range(1, 8)]
+        root, server, _ = self._server_with_journal(entries)
+        headers, _csrf = self.admin(root, server)
+        seen, pages, older = [], 0, None
+        while True:
+            query = 'limit=1' + ('' if older is None else f"&older={urllib.parse.quote(older, safe='')}")
+            status, _, raw = server.request('GET', f'/api/v1/logs?{query}', headers=headers)
+            self.assertEqual(status, 200, raw)
+            doc = json.loads(raw)
+            pages += 1
+            self.assertLessEqual(pages, 10, 'the walk advances on every page (no stall at limit=1)')
+            seen.extend(i['cursor'] for i in doc['items'])
+            if not doc['truncated']:
+                break
+            older = doc['older']
+        self.assertEqual(pages, 7, 'one entry per page, seven pages for seven entries, all at limit=1')
+        self.assertEqual(seen, [f's=1;i={i}' for i in range(7, 0, -1)],
+                         'every entry exactly once, newest first: no repeated boundary, no skipped entry')
+        self.assertEqual(len(seen), 7, 'limit=1 advances on every page (the boundary drop never empties a page)')
+        status, _, raw = server.request('GET', '/api/v1/logs?limit=3', headers=headers)
+        first = json.loads(raw)
+        self.assertEqual((first['newest'], first['older']), ('s=1;i=7', 's=1;i=5'),
+                         'both cursors are on every page: newest for the live tail, older for history')
+
+    def test_severity_finds_plain_error_lines_stored_as_priority_6(self):
+        """B2 (a): units write plain stdout, so a Python ERROR line is stored at PRIORITY=6. Filtering by PRIORITY
+        missed it. The LEVEL word must count, and the match must be found behind more than `limit` info lines."""
+        entries = [{'MESSAGE': f'controller INFO line {i}', 'PRIORITY': '6',
+                    '_SYSTEMD_USER_UNIT': 'autocontroller.service', '__CURSOR': f's=1;i={i}',
+                    '__REALTIME_TIMESTAMP': str(100 * i)} for i in range(1, 8)]
+        entries[1] = {**entries[1], 'MESSAGE': 'controller ERROR sync failed', '__CURSOR': 's=1;i=2'}
+        root, server, _ = self._server_with_journal(entries)
+        headers, _csrf = self.admin(root, server)
+        status, _, raw = server.request('GET', '/api/v1/logs?severity=err&limit=1', headers=headers)
+        self.assertEqual(status, 200, raw)
+        doc = json.loads(raw)
+        self.assertEqual([i['cursor'] for i in doc['items']], ['s=1;i=2'],
+                         'the ERROR line at PRIORITY=6 is found behind newer info lines')
+        self.assertTrue(doc['truncated'], 'older rows remain beyond the bounded walk')
+
+    def test_user_manager_failure_is_attributed_by_user_unit(self):
+        """B2 (b): a failed user-manager unit logs with _SYSTEMD_USER_UNIT=init.scope and USER_UNIT=<unit>. It must be
+        attributed to the controller source, not dropped."""
+        entries = [{'MESSAGE': 'Failed to start autocontroller.service', 'PRIORITY': '3',
+                    '_SYSTEMD_USER_UNIT': 'init.scope', 'USER_UNIT': 'autocontroller.service',
+                    '__CURSOR': 's=1;i=1', '__REALTIME_TIMESTAMP': '100'}]
+        root, server, _ = self._server_with_journal(entries)
+        headers, _csrf = self.admin(root, server)
+        status, _, raw = server.request('GET', '/api/v1/logs?sources=controller&severity=err', headers=headers)
+        self.assertEqual(status, 200, raw)
+        items = json.loads(raw)['items']
+        self.assertEqual([(i['cursor'], i['source']) for i in items], [('s=1;i=1', 'controller')],
+                         'a user-manager failure is attributed by USER_UNIT')
+
+    def test_filtered_paging_never_skips_or_repeats_a_match(self):
+        """B2 (c): with severity filtering in Python over batches, following `older` yields every matching entry
+        exactly once, newest first. Matches are sparse, so the walk crosses several batches."""
+        entries = [{'MESSAGE': f'controller {"ERROR" if i % 5 == 0 else "INFO"} line {i}', 'PRIORITY': '6',
+                    '_SYSTEMD_USER_UNIT': 'autocontroller.service', '__CURSOR': f's=1;i={i}',
+                    '__REALTIME_TIMESTAMP': str(100 * i)} for i in range(1, 26)]
+        root, server, _ = self._server_with_journal(entries)
+        headers, _csrf = self.admin(root, server)
+        seen, pages, older = [], 0, None
+        while True:
+            query = 'severity=err&limit=2' + ('' if older is None else f"&older={urllib.parse.quote(older, safe='')}")
+            status, _, raw = server.request('GET', f'/api/v1/logs?{query}', headers=headers)
+            self.assertEqual(status, 200, raw)
+            doc = json.loads(raw)
+            pages += 1
+            self.assertLessEqual(pages, 20, 'the walk advances on every page')
+            seen.extend(i['cursor'] for i in doc['items'])
+            if not doc['truncated']:
+                break
+            older = doc['older']
+        self.assertEqual(seen, [f's=1;i={i}' for i in (25, 20, 15, 10, 5)],
+                         'every matching entry exactly once, newest first: no skip, no repeat')
+
+    # K1 fixture: 450 controller entries. Entry i sits at realtime i*10 s; every 5th is an ERROR. A backward batch reads
+    # 201 rows (i=450..250 first), so `since=1000` (i >= 100) falls inside the SECOND, cursor batch (i=249..49): the
+    # bound must hold on a batch that carries a cursor, which is where a --since would make journalctl refuse.
+    SINCE_ENTRIES = [{'MESSAGE': f'controller {"ERROR" if i % 5 == 0 else "INFO"} line {i}', 'PRIORITY': '6',
+                      '_SYSTEMD_USER_UNIT': 'autocontroller.service', '__CURSOR': f's=1;i={i}',
+                      '__REALTIME_TIMESTAMP': str(i * 10_000_000)} for i in range(1, 451)]
+
+    def test_since_with_severity_walks_batches_without_a_cursor_clash(self):
+        """K1: `since` is a bound, not a cursor, so it is never sent with a cursor batch. A severity walk that crosses
+        batches with `since` returns the matches at or after the bound and stops there (before the fix, the cursor
+        batch carried --since and journalctl refused the pair: available:false)."""
+        root, server, _ = self._server_with_journal(self.SINCE_ENTRIES)
+        headers, _csrf = self.admin(root, server)
+        status, _, raw = server.request('GET', '/api/v1/logs?severity=err&limit=200&since=1000', headers=headers)
+        self.assertEqual(status, 200, raw)
+        doc = json.loads(raw)
+        self.assertTrue(doc['available'], 'since with a cursor batch must not make journalctl refuse (available:false)')
+        expected = [f's=1;i={i}' for i in range(450, 99, -1) if i % 5 == 0]
+        self.assertEqual([i['cursor'] for i in doc['items']], expected,
+                         'the ERRORs at or after the bound, newest first, across the batches')
+        self.assertFalse(doc['truncated'], 'the bound ends the walk: no older page exists')
+        # The batch size is max(limit, 200) + the probe row: 201 lines per batch, and the walk ran a cursor batch.
+        argv_calls = [json.loads(line) for line in (root / 'journalctl-argv.log').read_text().splitlines()]
+        self.assertTrue(any(a for a in argv_calls if '--lines=201' in a), 'a batch reads max(limit, 200) + 1 rows')
+        self.assertTrue(any(any(a.startswith('--cursor=') for a in call) for call in argv_calls),
+                        'the walk crossed into a cursor batch')
+        self.assertTrue(all(not any(a.startswith('--since=') for a in call) or
+                            not any(a.startswith('--cursor=') for a in call) for call in argv_calls),
+                        'no journalctl call carries --since together with a cursor')
+
+    def test_since_with_older_paging_stops_at_the_bound_with_no_skip_or_repeat(self):
+        """K1: following `older` with `since` ends at the bound. Every entry at or after it comes back exactly once."""
+        root, server, _ = self._server_with_journal(self.SINCE_ENTRIES)
+        headers, _csrf = self.admin(root, server)
+        seen, pages, older = [], 0, None
+        while True:
+            query = 'limit=150&since=1000' + ('' if older is None else f"&older={urllib.parse.quote(older, safe='')}")
+            status, _, raw = server.request('GET', f'/api/v1/logs?{query}', headers=headers)
+            self.assertEqual(status, 200, raw)
+            doc = json.loads(raw)
+            self.assertTrue(doc['available'], raw)
+            pages += 1
+            self.assertLessEqual(pages, 12, 'the walk advances and stops at the bound')
+            seen.extend(i['cursor'] for i in doc['items'])
+            if not doc['truncated']:
+                break
+            older = doc['older']
+        self.assertEqual(seen, [f's=1;i={i}' for i in range(450, 99, -1)],
+                         'every entry at or after the bound exactly once, newest first: no repeat, no skip')
+
+    def test_since_with_after_is_a_forward_tail_that_never_sends_since(self):
+        """K1: `after` is bounded by its cursor, so `since` is not sent with it (journalctl refuses the pair). The
+        response is the forward tail, and the call is available."""
+        root, server, _ = self._server_with_journal(self.SINCE_ENTRIES)
+        headers, _csrf = self.admin(root, server)
+        status, _, raw = server.request('GET', '/api/v1/logs?after=s%3D1%3Bi%3D448&since=4000&limit=10', headers=headers)
+        self.assertEqual(status, 200, raw)
+        doc = json.loads(raw)
+        self.assertTrue(doc['available'], 'since with after must not make journalctl refuse')
+        self.assertEqual([i['cursor'] for i in doc['items']], ['s=1;i=450', 's=1;i=449'],
+                         'the entries newer than the cursor, newest first')
+
+    def test_logs_refuse_bad_parameters_and_option_injection(self):
+        root, server, _ = self._server_with_journal()
+        headers, _csrf = self.admin(root, server)
+        argv_log = root / 'journalctl-argv.log'
+        # since/until are epoch-second integers: FastAPI refuses a non-integer as invalid_request (422) before the walk.
+        refused = {'severity=bogus': 'invalid severity', 'sources=controller,nope': 'invalid sources',
+                   'since=--output%3Dcat': 'invalid_request', 'until=x%20y': 'invalid_request',
+                   'since=2026-12-19': 'invalid_request', 'since=-5': 'invalid since',
+                   'since=1800000000&until=1700000000': 'invalid since: after until',
+                   'older=--output%3Dcat': 'invalid older cursor', 'after=%3Brm': 'invalid after cursor',
+                   'limit=0': 'invalid_request', 'limit=501': 'invalid_request',
+                   'older=s%3D1%3Bi%3D1&after=s%3D1%3Bi%3D2': 'older and after cannot be combined'}
+        for query, reason in refused.items():
+            with self.subTest(query=query):
+                status, _, raw = server.request('GET', f'/api/v1/logs?{query}', headers=headers)
+                self.assertEqual(status, 422, raw)
+                self.assertIn(reason, json.loads(raw)['detail'] + json.loads(raw)['error'])
+        # Refused values never reach journalctl: the shim logs every call, and no call was made.
+        self.assertFalse(argv_log.exists(), 'a refused parameter must never start journalctl')
+
+    def test_journal_unavailable_is_reported_not_a_500(self):
+        root, server, _ = self._server_with_journal(env={'FAKE_JOURNAL_FAIL': '1'})
+        headers, _csrf = self.admin(root, server)
+        status, _, raw = server.request('GET', '/api/v1/logs', headers=headers)
+        self.assertEqual(status, 200, raw)
+        doc = json.loads(raw)
+        self.assertFalse(doc['available'])
+        self.assertEqual(doc['reason'], 'journal unreadable')
+        self.assertEqual(doc['items'], [])
+
+    def test_troubleshooting_keeps_the_last_failure_and_logs_across_a_web_restart(self):
+        """Gap 1 (issue #125 AC): controller failed at startup, Engram unavailable, runtime down. The route answers 200
+        with the recorded startup failure (sanitized message and timestamp) and the error logs; a web restart on the
+        same install root (a new process, a new login) returns the same evidence. The health file is written by the
+        real memory.Runtime.record, so the fixture matches the production schema."""
+        import memory
+        self.journal_file = str(self._journal_path([
+            {'MESSAGE': 'controller ERROR engram startup failed: token=sekret-value ghp_abcdefghijklmnop',
+             'PRIORITY': '3', '_SYSTEMD_USER_UNIT': 'autocontroller.service', '__CURSOR': 's=9;i=1',
+             '__REALTIME_TIMESTAMP': '1700000000000000'},
+        ]))
+        root, server = self.fixture_install(env_extra={'FAKE_JOURNAL_FILE': self.journal_file})
+        # The controller unit is failed at startup, and Engram recorded that failure through the production writer.
+        set_unit_state(root, active='failed', sub='failed', restarts=2)
+        recorder = memory.Runtime(root / 'state')
+        recorder.record('starting')
+        recorder.record('failed', failure=RuntimeError('engram did not start: token=sekret-value'))
+
+        headers, _csrf = self.admin(root, server)
+        status, _, raw = server.request('GET', '/api/v1/troubleshooting', headers=headers)
+        self.assertEqual(status, 200, raw)
+        before = json.loads(raw)
+        engram_before = before['engram']
+        self.assertEqual(before['status']['controller']['unit']['state'], 'failed')
+        self.assertEqual(before['runtime']['state'], 'unavailable')
+        self.assertEqual(engram_before['state'], 'failed')
+        # Engram is unavailable: no live process, no socket and no HTTP answer, so nothing was probed as healthy.
+        self.assertEqual(engram_before['engram']['http'], 'not checked')
+        self.assertEqual(engram_before['engram']['socket'], 'not checked')
+        recorded = engram_before['current_failure']
+        self.assertEqual(recorded['kind'], 'startup')
+        self.assertIn('engram did not start', recorded['message'])
+        self.assertIsNotNone(recorded['at'], 'the failure carries its timestamp')
+        self.assertNotIn('sekret-value', raw.decode())
+        self.assertTrue(any('engram startup failed' in i['message'] for i in before['logs']['items']), before['logs'])
+        self.assertFalse(any('ghp_abcdefghijklmnop' in i['message'] for i in before['logs']['items']))
+
+        # Restart the web service on the same install root (new process), then log in again: same evidence.
+        port = server.port
+        server.close()
+        restarted = WebServer(root, port, extra={}, env_extra={'FAKE_JOURNAL_FILE': self.journal_file})
+        restarted.__enter__()
+        self.addCleanup(restarted.close)
+        status, login_headers, raw = restarted.request('POST', '/api/v1/login', {'password': PASSWORD})
+        self.assertEqual(status, 200, raw)
+        session = {'Cookie': f'{mgmt.SESSION_COOKIE}={cookie_of(login_headers)}'}
+        status, _, raw = restarted.request('GET', '/api/v1/troubleshooting', headers=session)
+        self.assertEqual(status, 200, raw)
+        after = json.loads(raw)
+        self.assertEqual(after['engram']['state'], 'failed')
+        # The recorded evidence is the message and its timestamp; age_seconds is derived from "now" and may tick.
+        self.assertEqual({k: after['engram']['current_failure'][k] for k in ('kind', 'message', 'at')},
+                         {k: recorded[k] for k in ('kind', 'message', 'at')})
+        self.assertGreaterEqual(after['engram']['current_failure']['age_seconds'], recorded['age_seconds'])
+        self.assertEqual(after['logs']['items'], before['logs']['items'])
+
+    def test_troubleshooting_answers_when_the_controller_is_stopped_and_engram_is_unknown(self):
+        root, server, _ = self._server_with_journal()
+        headers, _csrf = self.admin(root, server)
+        set_unit_state(root, active='failed', sub='failed', restarts=3)
+        status, _, raw = server.request('GET', '/api/v1/troubleshooting', headers=headers)
+        self.assertEqual(status, 200, raw)
+        doc = json.loads(raw)
+        self.assertEqual(doc['status']['controller']['unit']['state'], 'failed')
+        self.assertIn('engram', doc)
+        self.assertIn('components', doc)
+        self.assertEqual(doc['runtime']['state'], 'unavailable')
+        # A read never starts or tests a service: the controller stays failed after the call.
+        status, _, raw = server.request('GET', '/api/v1/troubleshooting', headers=headers)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(json.loads(raw)['status']['controller']['unit']['state'], 'failed')
 
 
 class GitHubRouteTests(WebTestBase):

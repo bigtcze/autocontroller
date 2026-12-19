@@ -1,4 +1,4 @@
-import { useMutation, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { ApiError, api, csrfHeaders, unwrap, type CsrfResponse, type EngramResponse, type ProjectsResponse,
   type ProviderConfigResponse, type ProviderOauthStart, type ProviderOauthState, type ProviderWrite,
   type ModelsResponse, type McpConfigResponse, type McpListResponse, type McpTestResponse, type McpToolsResponse,
@@ -6,7 +6,9 @@ import { ApiError, api, csrfHeaders, unwrap, type CsrfResponse, type EngramRespo
   type SessionState, type SetupState, type StatusResponse, type GithubStatus, type GithubConnect, type GithubAttempt,
   type GithubRepositories, type GithubProjects, type OnboardingState, type OnboardingLaunch, type BacklogResponse,
   type RecoveryResponse, type ReleasesResponse, type GithubReleasesResponse, type SettingsResponse,
-  type ApplyLaunch, type DiagnosticsResponse, type RecoveryRequestResponse } from './client';
+  type ApplyLaunch, type DiagnosticsResponse, type RecoveryRequestResponse, type SessionListResponse,
+  type SessionDetailResponse, type SessionMessagesResponse, type SessionDiffResponse, type TroubleshootingResponse,
+  type LogsResponse } from './client';
 
 export const queryKeys = {
   setup: ['setup'] as const,
@@ -768,5 +770,138 @@ export function useApply(csrfToken: string | null) {
   return useMutation({
     mutationFn: () => unwrap<ApplyLaunch>(api.POST('/api/v1/apply', { headers: csrfHeaders('POST', csrfToken) })),
     onSuccess: () => void queryClient.invalidateQueries({ queryKey: queryKeys.status }),
+  });
+}
+
+// ---- sessions, troubleshooting and logs (#125). Read-only: no action is taken from these hooks.
+
+/** Every session query, so a live resync can invalidate the whole explorer in one call. */
+export const SESSION_QUERY_ROOT = ['sessions'] as const;
+
+/**
+ * Session list for one project filter, paged by the runtime cursor ("load more" fetches the next page). Keys start with
+ * SESSION_QUERY_ROOT, so a live notice can invalidate every page with one prefix.
+ */
+export function useSessionList(project: string | null) {
+  return useInfiniteQuery({
+    queryKey: [...SESSION_QUERY_ROOT, 'list', project],
+    queryFn: ({ signal, pageParam }) => unwrap<SessionListResponse>(api.GET('/api/v1/sessions', {
+      params: { query: { project: project ?? undefined, cursor: pageParam ?? undefined, limit: 50 } },
+      signal,
+    })),
+    initialPageParam: null as string | null,
+    getNextPageParam: (last) => last.cursor ?? undefined,
+    retry: false,
+  });
+}
+
+/** One session with its child tree. 503 runtime_unavailable is an error, distinct from an empty result. */
+export function useSessionDetail(id: string) {
+  return useQuery({
+    queryKey: [...SESSION_QUERY_ROOT, 'detail', id],
+    queryFn: ({ signal }) => unwrap<SessionDetailResponse>(api.GET('/api/v1/sessions/{session_id}', {
+      params: { path: { session_id: id } },
+      signal,
+    })),
+    retry: false,
+  });
+}
+
+/** Messages of one session, paged by the runtime cursor ("load more"). */
+export function useSessionMessages(id: string) {
+  return useInfiniteQuery({
+    queryKey: [...SESSION_QUERY_ROOT, 'messages', id],
+    queryFn: ({ signal, pageParam }) => unwrap<SessionMessagesResponse>(api.GET('/api/v1/sessions/{session_id}/messages', {
+      params: { path: { session_id: id }, query: { cursor: pageParam ?? undefined, limit: 100 } },
+      signal,
+    })),
+    initialPageParam: null as string | null,
+    getNextPageParam: (last) => last.cursor ?? undefined,
+    retry: false,
+  });
+}
+
+/** The changed files and patches of one session. */
+export function useSessionDiff(id: string) {
+  return useQuery({
+    queryKey: [...SESSION_QUERY_ROOT, 'diff', id],
+    queryFn: ({ signal }) => unwrap<SessionDiffResponse>(api.GET('/api/v1/sessions/{session_id}/diff', {
+      params: { path: { session_id: id } },
+      signal,
+    })),
+    retry: false,
+  });
+}
+
+/** Global troubleshooting: always 200, each section fault-isolated. Passive refresh only. */
+export function useTroubleshooting() {
+  return useQuery({
+    queryKey: ['troubleshooting'],
+    queryFn: ({ signal }) => unwrap<TroubleshootingResponse>(api.GET('/api/v1/troubleshooting', { signal })),
+    refetchInterval: POLL_MS,
+    retry: false,
+  });
+}
+
+/** One unified log page. The caller builds the filter object; `older`/`after` are cursors from the previous page. */
+export type LogQuery = {
+  sources?: string;
+  project?: string;
+  severity?: string;
+  /** Epoch seconds (the page converts the typed time). */
+  since?: number;
+  until?: number;
+  older?: string;
+  after?: string;
+};
+
+/** Log pages for one filter, paged back with the `older` cursor (\"load older\" fetches the next page). */
+export function useLogPages(query: LogQuery) {
+  return useInfiniteQuery({
+    queryKey: ['logs', 'pages', query],
+    queryFn: ({ signal, pageParam }) => unwrap<LogsResponse>(api.GET('/api/v1/logs', {
+      params: { query: { ...query, older: pageParam ?? undefined, limit: 200 } },
+      signal,
+    })),
+    initialPageParam: null as string | null,
+    getNextPageParam: (last) => (last.truncated && last.older ? last.older : undefined),
+    retry: false,
+  });
+}
+
+/**
+ * The live tail (Follow live). The key is `['logs', 'follow', filter]`, so it does not change when the cursor moves.
+ * `cursor` is read at fetch time (a ref the caller updates from each response), and `pace` is the polling interval,
+ * which the caller sets (4 s, or a short delay while the last response was truncated). Without a cursor no request is
+ * sent: a cursorless poll would be a full newest-first walk, not a tail.
+ */
+export function useLogFollow(
+  filter: LogQuery,
+  options: {
+    cursor: () => string | undefined;
+    pace: number | false;
+    enabled: boolean;
+    onData: (data: LogsResponse, filter: LogQuery) => void;
+  },
+) {
+  const { cursor, onData } = options;
+  return useQuery({
+    enabled: options.enabled,
+    queryKey: ['logs', 'follow', filter],
+    queryFn: async ({ signal }) => {
+      const after = cursor();
+      if (after === undefined) {
+        return null;
+      }
+      const data = await unwrap<LogsResponse>(api.GET('/api/v1/logs', {
+        params: { query: { ...filter, after, limit: 200 } },
+        signal,
+      }));
+      onData(data, filter);
+      return data;
+    },
+    refetchInterval: options.pace,
+    refetchIntervalInBackground: false,
+    retry: false,
   });
 }

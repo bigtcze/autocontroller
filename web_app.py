@@ -6,6 +6,9 @@ Started by `python3 management.py serve`, which execs this file with the venv in
 """
 import argparse
 import asyncio
+import concurrent.futures
+import contextlib
+import threading
 import hmac
 import ipaddress
 import json
@@ -31,6 +34,48 @@ API_PREFIX = '/api/v1'
 SSE_POLL_SECONDS = 2
 SSE_KEEPALIVE_SECONDS = 15
 SSE_MAX_SECONDS = 60 * 60
+class _SessionSlot:
+    """One open session stream's slot in the per-app counter. release() is idempotent. A slot can be deferred: while a
+    worker thread is still inside the stream, the release waits for that thread (the response's own end does not free it)."""
+
+    def __init__(self, streams: dict):
+        self._streams = streams
+        self._held = True
+        self._deferred = False
+
+    def defer_release(self):
+        """The stream's worker is still running: the response's end must not release the slot. The worker's done
+        callback releases it (see _session_event_stream)."""
+        self._deferred = True
+
+    @property
+    def deferred(self) -> bool:
+        return self._deferred
+
+    def release(self):
+        if self._held:
+            self._held = False
+            self._streams['open'] = max(0, self._streams.get('open', 0) - 1)
+
+
+class _SessionStreamResponse(StreamingResponse):
+    """A session stream whose slot is released when the response call ends, unless a worker is still in flight (then
+    the worker's completion releases it). Covers a body that finishes, a client that disconnects, and a send that raises
+    before the body starts (the generator never runs, so nothing is deferred)."""
+
+    def __init__(self, content, slot: _SessionSlot, **kwargs):
+        super().__init__(content, **kwargs)
+        self._slot = slot
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            if not self._slot.deferred:
+                self._slot.release()
+
+
+SESSION_STREAMS_MAX = 4  # concurrent session streams; each holds one executor thread (the status SSE shares it)
 # One cap for every request body (the largest legitimate body is a settings document).
 BODY_MAX_BYTES = 1024 * 1024
 LifecycleRefusal = mgmt.LifecycleRefusal
@@ -259,6 +304,71 @@ class RuntimeOut(_Out):
 class RoleValueOut(_Out):
     model: str
     variant: str | None = None
+
+
+class SessionOutView(_Out):
+    id: str | None = None
+    parent_id: str | None = None
+    project: str
+    directory: str | None = None
+    title: str | None = None
+    title_truncated: bool
+    role: str | None = None
+    model: dict[str, Any]
+    outcome: str | None = None
+    timing: dict[str, Any]
+    tokens: dict[str, Any] | None = None
+    cost: float | None = None
+    ticket: int | None = None
+
+
+class SessionListOut(_Out):
+    items: list[SessionOutView]
+    cursor: str | None = None
+    truncated: bool
+
+
+class SessionDetailOut(_Out):
+    session: SessionOutView
+    children: list[SessionOutView]
+    children_truncated: bool
+    association: Literal['controller', 'other', 'unknown']
+    pr_number: int | None = None
+    ticket: int | None = None
+
+
+class SessionMessagesOut(_Out):
+    items: list[dict[str, Any]]
+    cursor: str | None = None
+    truncated: bool
+
+
+class SessionDiffOut(_Out):
+    files: list[dict[str, Any]]
+    truncated: bool
+
+
+class UnifiedLogsOut(_Out):
+    """One log page, always newest first. `older` is the OLDEST row the walk examined and `newest` the NEWEST row it
+    examined (examined, not only shown: a page of non-matching rows still moves both cursors). Pass `older` to page
+    back and `newest` as `after` to follow live. `truncated` means a further page may exist within the bounds."""
+    available: bool
+    reason: str | None = None
+    items: list[dict[str, Any]]  # always newest first
+    older: str | None = None
+    newest: str | None = None
+    truncated: bool
+
+
+class TroubleshootingOut(_Out):
+    generated_at: int
+    status: dict[str, Any]
+    engram: dict[str, Any]
+    components: dict[str, Any]
+    runtime: dict[str, Any]
+    controller: dict[str, Any]
+    projects: list[dict[str, Any]] | dict[str, Any]
+    logs: dict[str, Any]
 
 
 class RolesOut(_Out):
@@ -593,6 +703,11 @@ def create_app(install_root: Path, web: dict) -> FastAPI:
                   max_body_size=BODY_MAX_BYTES)
     app.state.sessions = mgmt.SessionStore()
     app.state.throttle = mgmt.LoginThrottle()
+    app.state.session_streams = {'open': 0}
+    # Session-stream reads run here, not in the default pool the status stream also uses (N2). One worker per allowed
+    # stream: a slot is held until its worker ends, so the cap bounds the threads.
+    app.state.session_executor = concurrent.futures.ThreadPoolExecutor(max_workers=SESSION_STREAMS_MAX,
+                                                                       thread_name_prefix='session-stream')
     app.state.setup_token_path = setup_path
 
     @app.exception_handler(_Unauthorized)
@@ -736,10 +851,10 @@ def create_app(install_root: Path, web: dict) -> FastAPI:
     # ---- slice B: read routes (session required). Business logic lives in management.py; these only adapt HTTP.
     root = install_root
 
-    def _call(fn, *args):
+    def _call(fn, *args, **kwargs):
         """Run one management call; map its refusals to HTTP. Used by every slice-B route."""
         try:
-            return fn(*args)
+            return fn(*args, **kwargs)
         except mgmt.NotFound as exc:
             raise _HttpError(404, 'not_found', str(exc)) from exc
         except mgmt.SettingsConflict as exc:
@@ -1051,6 +1166,113 @@ def create_app(install_root: Path, web: dict) -> FastAPI:
              responses={**ERR_UNAUTH, **ERR_MUTATION, **ERR_BUSY, **ERR_PROVIDER_CONFLICT, **ERR_BODY, **ERR_SETTINGS})
     def mcp_config_put(body: McpConfigIn):
         return _call(mgmt.mcp_config_write, root, body.revision, body.mcp)
+
+    # ---- issue #125 slice A: session explorer, troubleshooting, unified logs. Read-only; business rules in management.py.
+
+    @app.get(f'{API_PREFIX}/sessions', dependencies=[Depends(_require_session)], response_model=SessionListOut,
+             responses={**ERR_UNAUTH, **ERR_NOT_FOUND, **ERR_RUNTIME, **ERR_BODY})
+    def sessions_list(project: str | None = None, cursor: str | None = None,
+                      limit: Annotated[int, Field(ge=1, le=200)] = 50):
+        return _call(mgmt.session_list, root, project=project, cursor=cursor, limit=limit)
+
+    @app.get(f'{API_PREFIX}/sessions/events', dependencies=[Depends(_require_session)],
+             response_class=StreamingResponse,
+             responses={200: {'content': {'text/event-stream': {}}, 'description':
+                              'SSE `{type, sessionID}` notifications for in-scope sessions; `connected` and '
+                              '`unavailable` events. No conversation content.'}, **ERR_UNAUTH})
+    async def sessions_events(request: Request):
+        token = request.cookies.get(mgmt.SESSION_COOKIE, '')
+        # Check and take the slot with no await in between (one event-loop step). _SessionStreamResponse releases it
+        # when the response call ends, unless a worker thread is still running (then the worker's completion releases it).
+        streams = request.app.state.session_streams
+        if streams.get('open', 0) >= SESSION_STREAMS_MAX:
+            return _error(429, 'too_many_streams', 'too many open session streams; close one and retry',
+                          headers={'Retry-After': '5'})
+        streams['open'] = streams.get('open', 0) + 1
+        slot = _SessionSlot(streams)
+        return _SessionStreamResponse(_session_event_stream(request, token, slot), slot, media_type='text/event-stream',
+                                      headers={'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no'})
+
+    async def _session_event_stream(request: Request, token: str, slot: _SessionSlot):
+        """Forwards minimal notifications from one runtime connection. Ends on disconnect, logout/expiry (re-checked
+        each loop), SSE_MAX_SECONDS, or runtime failure (an `unavailable` event first). Never closes the generator
+        while a worker thread is inside it: the stop flag is read by the generator, and the close waits for the worker."""
+        sessions = request.app.state.sessions
+        loop = asyncio.get_running_loop()
+        stop = threading.Event()
+        gen = mgmt.session_events(root, lambda: sessions.alive(token) and not stop.is_set(), SSE_MAX_SECONDS)
+        _done = object()
+
+        def _next():
+            return next(gen, _done)
+
+        pending = None  # asyncio wrapper of the in-flight read (cancelled with the task, while the thread may still run)
+        worker = None  # its concurrent future: done only when the thread has really returned
+        try:
+            while True:
+                if await request.is_disconnected():
+                    return
+                # A dedicated pool: a worker blocked on a runtime read never starves the status stream's default pool.
+                worker = request.app.state.session_executor.submit(_next)
+                pending = asyncio.wrap_future(worker)
+                item = await pending
+                worker = pending = None
+                if item is _done:
+                    return
+                if item is None:
+                    yield ': keepalive\n\n'
+                    continue
+                yield f'event: session\ndata: {json.dumps(item, sort_keys=True)}\n\n'
+        finally:
+            stop.set()
+            if worker is not None and not worker.done():
+                # A worker is still inside the generator. Closing it from here raises ValueError in the worker, so the
+                # close and the slot release wait for the thread to end. Cancelling the wrapper does not end the thread,
+                # and the slot stays taken until it does: the cap bounds threads, not only open responses.
+                def _close_and_release(_future):
+                    with contextlib.suppress(Exception):
+                        gen.close()
+                    with contextlib.suppress(RuntimeError):  # the loop may already be closed at shutdown
+                        loop.call_soon_threadsafe(slot.release)
+
+                worker.add_done_callback(_close_and_release)
+                slot.defer_release()
+            else:
+                with contextlib.suppress(Exception):
+                    gen.close()
+
+    @app.get(f'{API_PREFIX}/sessions/{{session_id}}', dependencies=[Depends(_require_session)],
+             response_model=SessionDetailOut,
+             responses={**ERR_UNAUTH, **ERR_NOT_FOUND, **ERR_RUNTIME, **ERR_BODY})
+    def session_detail(session_id: str):
+        return _call(mgmt.session_detail, root, session_id)
+
+    @app.get(f'{API_PREFIX}/sessions/{{session_id}}/messages', dependencies=[Depends(_require_session)],
+             response_model=SessionMessagesOut,
+             responses={**ERR_UNAUTH, **ERR_NOT_FOUND, **ERR_RUNTIME, **ERR_BODY})
+    def session_messages(session_id: str, cursor: str | None = None,
+                         limit: Annotated[int, Field(ge=1, le=500)] = 100):
+        return _call(mgmt.session_messages, root, session_id, cursor=cursor, limit=limit)
+
+    @app.get(f'{API_PREFIX}/sessions/{{session_id}}/diff', dependencies=[Depends(_require_session)],
+             response_model=SessionDiffOut,
+             responses={**ERR_UNAUTH, **ERR_NOT_FOUND, **ERR_RUNTIME, **ERR_BODY})
+    def session_diff(session_id: str):
+        return _call(mgmt.session_diff, root, session_id)
+
+    @app.get(f'{API_PREFIX}/troubleshooting', dependencies=[Depends(_require_session)],
+             response_model=TroubleshootingOut, responses={**ERR_UNAUTH})
+    def troubleshooting_route():
+        return _call(mgmt.troubleshooting, root)
+
+    @app.get(f'{API_PREFIX}/logs', dependencies=[Depends(_require_session)], response_model=UnifiedLogsOut,
+             responses={**ERR_UNAUTH, **ERR_NOT_FOUND, **ERR_BODY})
+    def unified_logs_route(sources: str | None = None, project: str | None = None, severity: str | None = None,
+                   since: int | None = None, until: int | None = None, after: str | None = None,
+                   older: str | None = None, limit: Annotated[int, Field(ge=1, le=500)] = 200):
+        wanted = None if sources is None else [s for s in sources.split(',') if s]
+        return _call(mgmt.logs_read, root, sources=wanted, project=project, severity=severity, since=since,
+                     until=until, after=after, older=older, limit=limit)
 
     # ---- slice B: live events. Snapshot-based SSE: one `status` event now, then on change, plus keepalive comments.
 

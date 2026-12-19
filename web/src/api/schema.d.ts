@@ -192,6 +192,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/logs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Unified Logs Route */
+        get: operations["unified_logs_route_api_v1_logs_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/mcp": {
         parameters: {
             query?: never;
@@ -763,6 +780,91 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/sessions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Sessions List */
+        get: operations["sessions_list_api_v1_sessions_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/sessions/events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Sessions Events */
+        get: operations["sessions_events_api_v1_sessions_events_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/sessions/{session_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Session Detail */
+        get: operations["session_detail_api_v1_sessions__session_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/sessions/{session_id}/diff": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Session Diff */
+        get: operations["session_diff_api_v1_sessions__session_id__diff_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/sessions/{session_id}/messages": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Session Messages */
+        get: operations["session_messages_api_v1_sessions__session_id__messages_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/settings": {
         parameters: {
             query?: never;
@@ -809,6 +911,23 @@ export interface paths {
         };
         /** Status Route */
         get: operations["status_route_api_v1_status_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/troubleshooting": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Troubleshooting Route */
+        get: operations["troubleshooting_route_api_v1_troubleshooting_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1572,6 +1691,60 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
+        /** SessionDetailOut */
+        SessionDetailOut: {
+            /**
+             * Association
+             * @enum {string}
+             */
+            association: "controller" | "other" | "unknown";
+            /** Children */
+            children: components["schemas"]["SessionOutView"][];
+            /** Children Truncated */
+            children_truncated: boolean;
+            /** Pr Number */
+            pr_number?: number | null;
+            session: components["schemas"]["SessionOutView"];
+            /** Ticket */
+            ticket?: number | null;
+        } & {
+            [key: string]: unknown;
+        };
+        /** SessionDiffOut */
+        SessionDiffOut: {
+            /** Files */
+            files: {
+                [key: string]: unknown;
+            }[];
+            /** Truncated */
+            truncated: boolean;
+        } & {
+            [key: string]: unknown;
+        };
+        /** SessionListOut */
+        SessionListOut: {
+            /** Cursor */
+            cursor?: string | null;
+            /** Items */
+            items: components["schemas"]["SessionOutView"][];
+            /** Truncated */
+            truncated: boolean;
+        } & {
+            [key: string]: unknown;
+        };
+        /** SessionMessagesOut */
+        SessionMessagesOut: {
+            /** Cursor */
+            cursor?: string | null;
+            /** Items */
+            items: {
+                [key: string]: unknown;
+            }[];
+            /** Truncated */
+            truncated: boolean;
+        } & {
+            [key: string]: unknown;
+        };
         /** SessionOut */
         SessionOut: {
             /**
@@ -1581,6 +1754,43 @@ export interface components {
             authenticated: true;
             /** Csrf Token */
             csrf_token: string;
+        } & {
+            [key: string]: unknown;
+        };
+        /** SessionOutView */
+        SessionOutView: {
+            /** Cost */
+            cost?: number | null;
+            /** Directory */
+            directory?: string | null;
+            /** Id */
+            id?: string | null;
+            /** Model */
+            model: {
+                [key: string]: unknown;
+            };
+            /** Outcome */
+            outcome?: string | null;
+            /** Parent Id */
+            parent_id?: string | null;
+            /** Project */
+            project: string;
+            /** Role */
+            role?: string | null;
+            /** Ticket */
+            ticket?: number | null;
+            /** Timing */
+            timing: {
+                [key: string]: unknown;
+            };
+            /** Title */
+            title?: string | null;
+            /** Title Truncated */
+            title_truncated: boolean;
+            /** Tokens */
+            tokens?: {
+                [key: string]: unknown;
+            } | null;
         } & {
             [key: string]: unknown;
         };
@@ -1665,6 +1875,67 @@ export interface components {
             pr_number?: number | null;
             /** Url */
             url?: string | null;
+        } & {
+            [key: string]: unknown;
+        };
+        /** TroubleshootingOut */
+        TroubleshootingOut: {
+            /** Components */
+            components: {
+                [key: string]: unknown;
+            };
+            /** Controller */
+            controller: {
+                [key: string]: unknown;
+            };
+            /** Engram */
+            engram: {
+                [key: string]: unknown;
+            };
+            /** Generated At */
+            generated_at: number;
+            /** Logs */
+            logs: {
+                [key: string]: unknown;
+            };
+            /** Projects */
+            projects: {
+                [key: string]: unknown;
+            }[] | {
+                [key: string]: unknown;
+            };
+            /** Runtime */
+            runtime: {
+                [key: string]: unknown;
+            };
+            /** Status */
+            status: {
+                [key: string]: unknown;
+            };
+        } & {
+            [key: string]: unknown;
+        };
+        /**
+         * UnifiedLogsOut
+         * @description One log page, always newest first. `older` is the OLDEST row the walk examined and `newest` the NEWEST row it
+         *     examined (examined, not only shown: a page of non-matching rows still moves both cursors). Pass `older` to page
+         *     back and `newest` as `after` to follow live. `truncated` means a further page may exist within the bounds.
+         */
+        UnifiedLogsOut: {
+            /** Available */
+            available: boolean;
+            /** Items */
+            items: {
+                [key: string]: unknown;
+            }[];
+            /** Newest */
+            newest?: string | null;
+            /** Older */
+            older?: string | null;
+            /** Reason */
+            reason?: string | null;
+            /** Truncated */
+            truncated: boolean;
         } & {
             [key: string]: unknown;
         };
@@ -2253,6 +2524,62 @@ export interface operations {
             };
             /** @description `json_required`: mutations need application/json. */
             415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+        };
+    };
+    unified_logs_route_api_v1_logs_get: {
+        parameters: {
+            query?: {
+                sources?: string | null;
+                project?: string | null;
+                severity?: string | null;
+                since?: number | null;
+                until?: number | null;
+                after?: string | null;
+                older?: string | null;
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UnifiedLogsOut"];
+                };
+            };
+            /** @description No valid session cookie (`unauthenticated`). */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `not_found`: unknown project, role or log. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `invalid_request` (a body or path field failed validation; `detail` names the fields only) or `invalid_settings`. */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -4815,6 +5142,272 @@ export interface operations {
             };
         };
     };
+    sessions_list_api_v1_sessions_get: {
+        parameters: {
+            query?: {
+                project?: string | null;
+                cursor?: string | null;
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SessionListOut"];
+                };
+            };
+            /** @description No valid session cookie (`unauthenticated`). */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `not_found`: unknown project, role or log. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `invalid_request` (a body or path field failed validation; `detail` names the fields only) or `invalid_settings`. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `runtime_unavailable` or `auth_unavailable`. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+        };
+    };
+    sessions_events_api_v1_sessions_events_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description SSE `{type, sessionID}` notifications for in-scope sessions; `connected` and `unavailable` events. No conversation content. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/event-stream": unknown;
+                };
+            };
+            /** @description No valid session cookie (`unauthenticated`). */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+        };
+    };
+    session_detail_api_v1_sessions__session_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SessionDetailOut"];
+                };
+            };
+            /** @description No valid session cookie (`unauthenticated`). */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `not_found`: unknown project, role or log. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `invalid_request` (a body or path field failed validation; `detail` names the fields only) or `invalid_settings`. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `runtime_unavailable` or `auth_unavailable`. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+        };
+    };
+    session_diff_api_v1_sessions__session_id__diff_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SessionDiffOut"];
+                };
+            };
+            /** @description No valid session cookie (`unauthenticated`). */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `not_found`: unknown project, role or log. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `invalid_request` (a body or path field failed validation; `detail` names the fields only) or `invalid_settings`. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `runtime_unavailable` or `auth_unavailable`. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+        };
+    };
+    session_messages_api_v1_sessions__session_id__messages_get: {
+        parameters: {
+            query?: {
+                cursor?: string | null;
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SessionMessagesOut"];
+                };
+            };
+            /** @description No valid session cookie (`unauthenticated`). */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `not_found`: unknown project, role or log. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `invalid_request` (a body or path field failed validation; `detail` names the fields only) or `invalid_settings`. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `runtime_unavailable` or `auth_unavailable`. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+        };
+    };
     settings_get_api_v1_settings_get: {
         parameters: {
             query?: never;
@@ -5109,6 +5702,35 @@ export interface operations {
             };
             /** @description `runtime_unavailable` or `auth_unavailable`. */
             503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+        };
+    };
+    troubleshooting_route_api_v1_troubleshooting_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TroubleshootingOut"];
+                };
+            };
+            /** @description No valid session cookie (`unauthenticated`). */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };

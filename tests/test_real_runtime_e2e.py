@@ -1105,6 +1105,160 @@ class WebRuntimeTests(unittest.TestCase):
         self.assertEqual(status, 200, raw)
         return {'Cookie': f'{mgmt.SESSION_COOKIE}={tws.cookie_of(headers)}'}, json.loads(raw)['csrf_token']
 
+    def test_session_explorer_shows_the_tree_messages_errors_scope_and_live_events(self):
+        """Issue #125 slice A over the real pinned OpenCode: an orchestrator→fixer tree in a configured project, the
+        child's shell tool input and output, a 429 error session, an out-of-scope session (404), runtime stopped
+        (503 for sessions, 200 for troubleshooting), and the live event route forwarding {type, sessionID} only."""
+        import test_web_service as tws
+        import threading
+        import urllib.request
+        # One controller database for the runtime and the web service; the configured project directory is the repo.
+        self.rt.set_roles({'orchestrator': ('fixture/fixture-alt', 'high'), 'fixer': ('fixture/fixture', 'low')})
+        db = self.rt.base / 'controller.db'
+        self.rt.start()
+        root = self.rt.install_root
+        # The run's repo is the configured project directory: the web service's only scope source.
+        project = {'name': 'alpha', 'repo': 'example-owner/alpha', 'directory': str(self.rt.repo), 'enabled': True}
+        server = tws.WebServer(root, tws.free_port(), extra={'projects': [project], 'poll_seconds': 300},
+                               env_extra={'AUTOCONTROLLER_DB': str(db)})
+        server.__enter__()
+        self.addCleanup(server.close)
+        headers, _csrf = self._admin(root, server)
+
+        # Live forwarding: one connection to the route, opened before the run starts.
+        lines = []
+        connected = threading.Event()
+
+        def subscribe():
+            req = urllib.request.Request(f"http://127.0.0.1:{server.port}/api/v1/sessions/events",
+                                         headers={'Cookie': headers['Cookie']})
+            with urllib.request.urlopen(req, timeout=120) as response:
+                connected.set()
+                for raw in response:
+                    lines.append(raw.decode('utf-8', 'replace').rstrip('\n'))
+
+        threading.Thread(target=subscribe, daemon=True).start()
+        self.assertTrue(connected.wait(60), 'the live event route must answer')
+
+        # A delegated run: the orchestrator calls the fixer, whose shell tool writes a file.
+        self.rt.fixture.script(
+            {'tool': 'subagent', 'args': {'agent': 'fixer', 'description': 'probe', 'prompt': 'FIXER-TASK'}},
+            {'text': 'ORCH-DONE'})
+        self.rt.fixture.script_lane('You are Fixer', {'tool': 'shell', 'args': {'command': 'echo fixer-ran > fixer.txt'}},
+                                    {'text': 'FIXER-DONE'})
+        result = self.rt.launcher('run', '--format', 'json', '--agent', 'orchestrator', '--title', 'alpha delegate', 'delegate')
+        self.assertEqual(result.returncode, 0, result.stderr[-400:])
+        root_sid = next(json.loads(l)['sessionID'] for l in result.stdout.splitlines()
+                        if l.startswith('{') and 'sessionID' in json.loads(l))
+
+        # A 429 error session in the same project.
+        self.rt.fixture.script({'error': 429, 'body': {'error': {'message': 'You exceeded your current quota.',
+                                                                 'type': 'insufficient_quota', 'code': 'insufficient_quota'}}})
+        self.rt.launcher('run', '--format', 'json', '--agent', 'orchestrator', '--title', 'alpha fail', 'fail')
+        time.sleep(1)
+
+        # The list shows both sessions with the project, the tree's child and the error outcome.
+        status, _, raw = server.request('GET', '/api/v1/sessions?limit=50', headers=headers)
+        self.assertEqual(status, 200, raw)
+        items = json.loads(raw)['items']
+        by_title = {i['title']: i for i in items}
+        self.assertIn('alpha delegate', by_title, [(i['title'], i['project']) for i in items])
+        self.assertEqual(by_title['alpha delegate']['project'], 'alpha')
+        self.assertEqual(by_title['alpha fail']['outcome'], 'failed')
+
+        # The root's detail: its child tree holds the fixer, with the fixer's model and variant.
+        status, _, raw = server.request('GET', f'/api/v1/sessions/{root_sid}', headers=headers)
+        self.assertEqual(status, 200, raw)
+        detail = json.loads(raw)
+        self.assertEqual(len(detail['children']), 1)
+        child = detail['children'][0]
+        self.assertEqual(child['role'], 'fixer')
+        self.assertEqual(child['model'], {'id': 'fixture', 'provider': 'fixture', 'variant': 'low'})
+        self.assertIsNone(detail['session']['ticket'], 'a title without a guard suffix carries no ticket')
+
+        # The child's messages: the shell tool part keeps its input and its output.
+        status, _, raw = server.request('GET', f"/api/v1/sessions/{child['id']}/messages?limit=100", headers=headers)
+        self.assertEqual(status, 200, raw)
+        tool_parts = [p for m in json.loads(raw)['items'] for p in m['content'] if p['type'] == 'tool']
+        self.assertTrue(any(p['name'] == 'shell' and p['input'] == {'command': 'echo fixer-ran > fixer.txt'}
+                            and p['status'] == 'completed' for p in tool_parts), tool_parts)
+
+        # The error session's messages expose the provider error type, status and message.
+        error_sid = by_title['alpha fail']['id']
+        status, _, raw = server.request('GET', f'/api/v1/sessions/{error_sid}/messages', headers=headers)
+        self.assertEqual(status, 200, raw)
+        errors = [m['error'] for m in json.loads(raw)['items'] if m['error']]
+        self.assertEqual(errors[0]['status'], 429)
+        self.assertEqual(errors[0]['type'], 'provider.quota')
+
+        # Scope: a session whose directory is outside every configured project is not found.
+        # A real session in a directory outside every configured project must be invisible on every session route.
+        outside = self.rt.base / 'outside-repo'
+        outside.mkdir(mode=0o700)
+        rr.git(['init', '-q', '-b', 'main'], outside)
+        self.rt.fixture.script({'text': 'OUTSIDE'})
+        outside_run = self.rt.launcher('run', '--format', 'json', '--agent', 'orchestrator', '--title', 'stranger',
+                                       'hello', cwd=outside)
+        self.assertEqual(outside_run.returncode, 0, outside_run.stderr[-300:])
+        outside_sid = next(json.loads(l)['sessionID'] for l in outside_run.stdout.splitlines()
+                           if l.startswith('{') and 'sessionID' in json.loads(l))
+        for path in (f'/api/v1/sessions/{outside_sid}', f'/api/v1/sessions/{outside_sid}/messages',
+                     f'/api/v1/sessions/{outside_sid}/diff'):
+            with self.subTest(path=path):
+                status, _, raw = server.request('GET', path, headers=headers)
+                self.assertEqual(status, 404, raw)
+        status, _, raw = server.request('GET', '/api/v1/sessions?limit=50', headers=headers)
+        self.assertNotIn(outside_sid, raw.decode('utf-8', 'replace'), 'an out-of-scope session must not be listed')
+        status, _, raw = server.request('GET', '/api/v1/sessions/ses_doesnotexist0000000', headers=headers)
+        self.assertEqual(status, 404, raw)
+
+        # Live forwarding saw this run's notifications, with no conversation content in them.
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and not any('session' in l for l in lines):
+            time.sleep(0.2)
+        forwarded = [json.loads(l[5:]) for l in lines if l.startswith('data:') and 'sessionID' in l]
+        self.assertTrue(forwarded, 'the live route must forward in-scope session notifications')
+        for event in forwarded:
+            self.assertEqual(set(event), {'type', 'sessionID'}, 'only the minimal notification may leave the server')
+
+        # Runtime stopped: session reads are 503; troubleshooting still answers 200, with an honest runtime section.
+        # The open live stream must end with an `unavailable` notice, not hang.
+        self.rt.stop()
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline and not any('unavailable' in l for l in lines):
+            time.sleep(0.2)
+        self.assertTrue(any('unavailable' in l for l in lines), 'the live stream must report the runtime unavailable')
+        status, _, raw = server.request('GET', '/api/v1/sessions', headers=headers)
+        self.assertEqual(status, 503, raw)
+        self.assertEqual(json.loads(raw)['error'], 'runtime_unavailable')
+        status, _, raw = server.request('GET', '/api/v1/troubleshooting', headers=headers)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(json.loads(raw)['runtime']['state'], 'unavailable')
+
+        # Reconnect after restart: a fresh live connection forwards again, and sessions answer 200 once live.
+        self.rt.server = None
+        self.rt.start()
+        after = []
+        ready = threading.Event()
+
+        def resubscribe():
+            req = urllib.request.Request(f"http://127.0.0.1:{server.port}/api/v1/sessions/events",
+                                         headers={'Cookie': headers['Cookie']})
+            with urllib.request.urlopen(req, timeout=120) as response:
+                ready.set()
+                for raw_line in response:
+                    after.append(raw_line.decode('utf-8', 'replace').rstrip('\n'))
+
+        threading.Thread(target=resubscribe, daemon=True).start()
+        self.assertTrue(ready.wait(60), 'the live route must answer after a runtime restart')
+        status, _, raw = server.request('GET', '/api/v1/sessions', headers=headers)
+        self.assertEqual(status, 200, raw)
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and not any('"connected"' in l for l in after):
+            time.sleep(0.2)
+        self.assertTrue(any('"connected"' in l for l in after),
+                        'a reconnected live stream must announce `connected` from the restarted runtime')
+
 
 class McpServerTests(_Base):
     """Issue #123 against the real pinned OpenCode, offline: a connected stdio server, a failed remote and a failed

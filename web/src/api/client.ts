@@ -139,6 +139,13 @@ export type ReleasesResponse = Schemas['ReleasesOut'];
 export type GithubReleasesResponse = Schemas['GithubReleasesOut'];
 export type SettingsResponse = Schemas['SettingsOut'];
 export type ApplyLaunch = Schemas['ApplyLaunchOut'];
+export type SessionView = Schemas['SessionOutView'];
+export type SessionListResponse = Schemas['SessionListOut'];
+export type SessionDetailResponse = Schemas['SessionDetailOut'];
+export type SessionMessagesResponse = Schemas['SessionMessagesOut'];
+export type SessionDiffResponse = Schemas['SessionDiffOut'];
+export type TroubleshootingResponse = Schemas['TroubleshootingOut'];
+export type LogsResponse = Schemas['UnifiedLogsOut'];
 
 // Diagnostics and the recovery request return open objects in the contract (no named schema), so their types come
 // from the generated operation response, not from a handwritten shape.

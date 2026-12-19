@@ -181,6 +181,10 @@ The installer checks the OS and systemd, but not the CPU architecture. AutoContr
 
 The managed launcher refuses `run` when a directory from the working directory up to the outermost repository root has an OpenCode plugin: a `.opencode/plugin` or `plugins` entry, or a `plugin`/`plugins` key in `opencode.json(c)` or `.opencode/opencode.json(c)`. The message names each file. Remove those plugin files from the project; the managed config does not load plugins. See [RUNTIME.md](RUNTIME.md).
 
+## Controller, runtime or Engram looks wrong in the web GUI
+
+The web GUI's **Troubleshooting** page (`/troubleshooting`) shows the controller unit, the runtime, the web service, Engram, the pinned component versions, pending changes, per-project recovery state and the latest error-level logs. It reads `GET /api/v1/troubleshooting` and takes no action. Each section is independent: a stopped or failed service shows as unknown or unavailable, not as a server error. See [WEB.md](WEB.md#troubleshooting).
+
 ## Where to get more detail
 
 - Full command reference: [USAGE.md](USAGE.md).

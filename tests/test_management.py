@@ -9,7 +9,9 @@ import os
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -1237,6 +1239,511 @@ class ProviderRuntimeFixture(unittest.TestCase):
         return path
 
 
+class SessionScopeTests(unittest.TestCase):
+    """Issue #125 slice A: a session is in scope only when its real directory is inside a configured project
+    directory. Symlinks and `..` are resolved, `~` is expanded, and `/a/proj2` is never inside `/a/proj`."""
+
+    def setUp(self):
+        self.base = Path(tempfile.mkdtemp(prefix='ac-scope-unit-'))
+        self.addCleanup(shutil.rmtree, self.base, True)
+        self.home = self.base / 'home'
+        self.home.mkdir()
+        self.env = mock.patch.dict(os.environ, {'HOME': str(self.home)})
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        self.proj = self.base / 'a' / 'proj'
+        self.proj.mkdir(parents=True)
+        (self.base / 'a' / 'proj2').mkdir()
+        self.outside = self.base / 'outside'
+        self.outside.mkdir()
+        (self.proj / 'escape').symlink_to(self.outside)
+        self.install = self.base / 'install'
+        self.install.mkdir()
+        self.write_projects([str(self.proj)])
+
+    def write_projects(self, dirs):
+        projects = [{'name': f'p{i}', 'repo': 'example-owner/p', 'directory': d, 'enabled': True}
+                    for i, d in enumerate(dirs)]
+        (self.install / 'config.json').write_text(json.dumps({'projects': projects}), encoding='utf-8')
+
+    def test_scope_follows_symlinks_dotdot_prefixes_and_tilde(self):
+        scope = lambda d: mgmt._in_scope(self.install, d)  # noqa: E731
+        self.assertEqual(scope(str(self.proj / 'x')), 'p0')
+        self.assertIsNone(scope(str(self.proj / 'escape' / 'x')), 'a symlink out of the project is out of scope')
+        self.assertIsNone(scope(str(self.proj / '..' / '..' / 'outside')), '`..` cannot climb out of the project')
+        self.assertEqual(scope(str(self.proj / 'sub' / '..' / 'x')), 'p0', '`..` that stays inside is in scope')
+        self.assertIsNone(scope(str(self.base / 'a' / 'proj2')), 'a prefix collision is not containment')
+        self.assertIsNone(scope('relative/path'), 'a relative session directory is out of scope')
+        self.write_projects(['~/work'])
+        (self.home / 'work').mkdir()
+        self.assertEqual(scope(str(self.home / 'work' / 'x')), 'p0', 'a ~ project directory is expanded')
+        self.assertIsNone(scope(str(self.home / 'workshop')), '~ expansion keeps the component boundary')
+
+
+class SessionNormalizerTypeGuardTests(unittest.TestCase):
+    """Issue #125 slice A, step 6: a non-string agent or type is unknown, never a TypeError from a membership test."""
+
+    def test_non_string_agent_and_type_read_as_unknown(self):
+        self.assertIsNone(mgmt._normalize_session({'agent': ['orchestrator']}, 'alpha')['role'])
+        self.assertIsNone(mgmt._normalize_message({'type': {'x': 1}})['type'])
+
+
+class JournalReadBoundsTests(unittest.TestCase):
+    """Issue #125 slice A, N4: a journal read that stays silent past its deadline is killed and reported as unavailable,
+    never an empty success. A real journal is never read: the argv is a local sleeping script."""
+
+    def test_a_silent_journal_past_the_deadline_is_killed_and_reported_unavailable(self):
+        sleeper = Path(tempfile.mkdtemp(prefix='ac-journal-sleep-'))
+        self.addCleanup(shutil.rmtree, sleeper, True)
+        script = sleeper / 'slow.py'
+        script.write_text('import time\ntime.sleep(30)\n', encoding='utf-8')
+        with mock.patch.object(mgmt, 'LOG_TIMEOUT', 0.5):
+            started = time.monotonic()
+            entries, problem = mgmt._run_journal([sys.executable, str(script)])
+        self.assertLess(time.monotonic() - started, 10, 'the deadline is enforced, not the child sleep')
+        self.assertIsNone(entries)
+        self.assertEqual(problem, 'journal read timed out')
+
+
+    def test_a_child_that_floods_past_the_byte_cap_is_killed_and_reported_too_large(self):
+        flooder = Path(tempfile.mkdtemp(prefix='ac-journal-flood-'))
+        self.addCleanup(shutil.rmtree, flooder, True)
+        script = flooder / 'flood.py'
+        script.write_text("import sys\nwhile True:\n    sys.stdout.write('x' * 65536)\n    sys.stdout.flush()\n",
+                          encoding='utf-8')
+        with mock.patch.object(mgmt, 'LOG_STDOUT_BYTES', 256 * 1024):
+            started = time.monotonic()
+            entries, problem = mgmt._run_journal([sys.executable, str(script)])
+        self.assertLess(time.monotonic() - started, 10, 'the flood is cut off at the cap, not read to the end')
+        self.assertIsNone(entries, 'an over-cap read is never an empty success')
+        self.assertEqual(problem, 'journal output too large')
+
+
+class LogWalkDeadlineTests(unittest.TestCase):
+    """N1: one deadline for the whole log walk. After one good batch, running out of time returns what there is with
+    `truncated` and honest cursors, never `available: false`. Deterministic: the journal and the clock are patched."""
+
+    def test_a_walk_that_runs_out_of_time_keeps_its_good_batches(self):
+        install = Path(tempfile.mkdtemp(prefix='ac-walk-deadline-'))
+        self.addCleanup(shutil.rmtree, install, True)
+        # Matches are sparse (every 50th row), so the first batch cannot fill `limit`: a walk that is allowed to go on
+        # would read a second batch, which the spent deadline must forbid.
+        rows = [{'MESSAGE': f'controller {"ERROR" if i % 50 == 0 else "INFO"} line {i}', 'PRIORITY': '6',
+                 '_SYSTEMD_USER_UNIT': 'autocontroller.service', '__CURSOR': f's=1;i={i}', '__REALTIME_TIMESTAMP': str(i)}
+                for i in range(300, 0, -1)]
+        now = [0.0]
+        calls = []
+
+        def journal(argv, *, timeout=None):
+            calls.append(timeout)
+            now[0] += 13.0  # the first batch takes the whole walk budget
+            cursor = next((a.split('=', 1)[1] for a in argv if a.startswith('--cursor=')), None)
+            start = 0 if cursor is None else next(i for i, r in enumerate(rows) if r['__CURSOR'] == cursor)
+            return rows[start:start + 201], None
+
+        with mock.patch.object(mgmt, '_run_journal', side_effect=journal), \
+                mock.patch.object(mgmt, '_runtime_secrets', return_value=[]), \
+                mock.patch.object(mgmt, '_project_entry', return_value={'name': 'alpha'}), \
+                mock.patch.object(mgmt.time, 'monotonic', side_effect=lambda: now[0]):
+            doc = mgmt.logs_read(install, sources=['controller'], severity='err', limit=8)
+        self.assertTrue(doc['available'], 'a walk that ran out of time after a good batch is not unavailable')
+        self.assertTrue(doc['truncated'], 'more rows may exist beyond the walk')
+        self.assertEqual([i['cursor'] for i in doc['items']], [f's=1;i={i}' for i in (300, 250, 200, 150, 100)],
+                         'the matches already read in the good batch are returned')
+        self.assertEqual(doc['newest'], 's=1;i=300')
+        self.assertEqual(doc['older'], 's=1;i=100', 'the oldest row the good batch examined (the last row of its 201)')
+        self.assertEqual(len(calls), 1, 'no second batch starts once the walk deadline has passed')
+        self.assertLessEqual(calls[0], mgmt.LOG_TIMEOUT, 'each batch gets at most the per-call timeout')
+
+    def test_a_later_batch_that_fails_keeps_the_good_items_as_truncated_not_unavailable(self):
+        """N5: the first batch reads fine; the second fails (journal error). The walk keeps what it has, truncated, and
+        reports the response as available. Only a failure of the first batch makes the response unavailable."""
+        install = Path(tempfile.mkdtemp(prefix='ac-walk-later-'))
+        self.addCleanup(shutil.rmtree, install, True)
+        rows = [{'MESSAGE': f'controller {"ERROR" if i % 50 == 0 else "INFO"} line {i}', 'PRIORITY': '6',
+                 '_SYSTEMD_USER_UNIT': 'autocontroller.service', '__CURSOR': f's=1;i={i}', '__REALTIME_TIMESTAMP': str(i)}
+                for i in range(300, 0, -1)]
+        calls = []
+
+        def journal(argv, *, timeout=None):
+            calls.append(argv)
+            if len(calls) > 1:
+                return None, 'journal read timed out'
+            return rows[:201], None
+
+        with mock.patch.object(mgmt, '_run_journal', side_effect=journal), \
+                mock.patch.object(mgmt, '_runtime_secrets', return_value=[]), \
+                mock.patch.object(mgmt, '_project_entry', return_value={'name': 'alpha'}):
+            doc = mgmt.logs_read(install, sources=['controller'], severity='err', limit=8)
+        self.assertEqual(len(calls), 2, 'the walk tried a second batch after the first one was good')
+        self.assertTrue(doc['available'], 'a later batch that fails does not hide the good items')
+        self.assertTrue(doc['truncated'])
+        self.assertEqual([i['cursor'] for i in doc['items']], [f's=1;i={i}' for i in (300, 250, 200, 150, 100)])
+
+
+class TroubleshootingBudgetTests(unittest.TestCase):
+    """NB3: the whole troubleshooting document has one deadline. A section that cannot start before it is skipped
+    (reported, never waited for), and a timeout-taking helper gets the time left, not its own full timeout."""
+
+    def test_sections_after_the_deadline_are_skipped_and_the_probe_gets_the_time_left(self):
+        install = Path(tempfile.mkdtemp(prefix='ac-trouble-'))
+        self.addCleanup(shutil.rmtree, install, True)
+        now = [0.0]  # the fake monotonic clock: only the sections below move it
+        seen = {}
+
+        def status(root, when):
+            now[0] = 11.9  # 0.1 s of the 12 s budget left for the sections that follow
+            return {'state': 'ok'}
+
+        def probe(root, *, timeout):
+            seen['timeout'] = timeout
+            now[0] = 12.5  # the probe runs out the budget, so the sections after it are skipped
+            raise mgmt.RuntimeUnavailable('runtime down')
+
+        with mock.patch.object(mgmt, 'status', side_effect=status), \
+                mock.patch.object(mgmt, 'engram', return_value={'state': 'ok'}), \
+                mock.patch('managed_runtime.load_lock', return_value={'components': {}}), \
+                mock.patch.object(mgmt, '_runtime_secrets', return_value=[]), \
+                mock.patch.object(mgmt, 'runtime_probe', side_effect=probe), \
+                mock.patch.object(mgmt, 'logs_read', return_value={'available': False, 'reason': 'x', 'items': [],
+                                                                  'truncated': False}) as logs, \
+                mock.patch.object(mgmt, 'unit_state', return_value={'ActiveState': 'inactive'}), \
+                mock.patch.object(mgmt, 'projects', return_value=[]):
+            doc = mgmt.troubleshooting(install, now=0.0, clock=lambda: now[0])
+        self.assertAlmostEqual(seen['timeout'], 0.1, places=2, msg='the probe gets the time left, not RUNTIME_TIMEOUT')
+        self.assertEqual(doc['status'], {'state': 'ok'})
+        self.assertEqual(doc['controller'], {'state': 'unknown', 'reason': 'skipped: troubleshooting time budget exhausted'})
+        self.assertEqual(doc['projects'], {'state': 'unknown', 'reason': 'skipped: troubleshooting time budget exhausted'})
+        self.assertEqual(logs.call_count, 0, 'the logs section starts after the budget is spent, so it is skipped')
+
+    def test_the_logs_section_gets_the_budget_left_at_its_start(self):
+        """N5: troubleshooting hands logs_read the time it has left (its remaining budget), not the full walk budget."""
+        install = Path(tempfile.mkdtemp(prefix='ac-trouble-logs-'))
+        self.addCleanup(shutil.rmtree, install, True)
+        now = [0.0]
+
+        def status(root, when):
+            now[0] = 5.0  # 7 s of the 12 s budget left when the logs section starts
+            return {'state': 'ok'}
+
+        with mock.patch.object(mgmt, 'status', side_effect=status), \
+                mock.patch.object(mgmt, 'engram', return_value={'state': 'ok'}), \
+                mock.patch('managed_runtime.load_lock', return_value={'components': {}}), \
+                mock.patch.object(mgmt, '_runtime_secrets', return_value=[]), \
+                mock.patch.object(mgmt, 'runtime_probe', return_value={'state': 'ok'}), \
+                mock.patch.object(mgmt, 'logs_read', return_value={'available': True, 'reason': None, 'items': [],
+                                                                  'truncated': False}) as logs, \
+                mock.patch.object(mgmt, 'unit_state', return_value={'ActiveState': 'inactive'}), \
+                mock.patch.object(mgmt, 'projects', return_value=[]):
+            mgmt.troubleshooting(install, now=0.0, clock=lambda: now[0])
+        self.assertEqual(logs.call_count, 1)
+        self.assertAlmostEqual(logs.call_args.kwargs['budget'], 7.0, places=2,
+                               msg='the logs walk is given the 7 s left, not its own 12 s')
+
+
+class SessionAssociationTests(unittest.TestCase):
+    """Issue #125 slice A, step 5: a session is the controller's root when its title ticket matches the checkpoint, or
+    its marker names it; an unreadable store is `unknown`, never `other`."""
+
+    def test_controller_root_is_matched_by_ticket_and_an_unreadable_store_is_unknown(self):
+        install = Path(tempfile.mkdtemp(prefix='ac-assoc-'))
+        self.addCleanup(shutil.rmtree, install, True)
+        checkpoint = {'kind': 'issue', 'number': 125, 'pr_number': 220}
+        store = mock.Mock()
+        store.load_checkpoint.return_value = checkpoint
+        store.load_marker.return_value = None
+        root_title = 'alpha issue #125 [guard:1700000000-42]'
+        with mock.patch.object(mgmt, '_open_store', return_value=(store, None)):
+            self.assertEqual(mgmt._association(install, 'alpha', 'ses_root00000001', root_title),
+                             {'state': 'controller', 'pr_number': 220})
+            self.assertEqual(mgmt._association(install, 'alpha', 'ses_other0000002', 'alpha issue #7 [guard:1-2]'),
+                             {'state': 'other', 'pr_number': 220})
+            self.assertEqual(mgmt._association(install, 'alpha', 'ses_other0000003', 'alpha issue #125'),
+                             {'state': 'other', 'pr_number': 220}, 'an unguarded title is not the controller root')
+            self.assertEqual(mgmt._association(install, 'alpha', 'ses_other0000004', 'beta issue #125 [guard:1-2]'),
+                             {'state': 'other', 'pr_number': 220}, 'another project with the same number is not the root')
+            self.assertEqual(mgmt._association(install, 'alpha', 'ses_other0000005', 'alpha pr #125 [guard:1-2]'),
+                             {'state': 'other', 'pr_number': 220}, 'a different kind is not the root')
+            self.assertEqual(mgmt._association(install, 'alpha', 'ses_other0000006', 'controller alpha issue #125 [guard:1-2]'),
+                             {'state': 'other', 'pr_number': 220}, 'a wrong project prefix is not the root')
+        with mock.patch.object(mgmt, '_open_store', return_value=(None, 'unreadable')):
+            self.assertEqual(mgmt._association(install, 'alpha', 'ses_root00000001', root_title),
+                             {'state': 'unknown', 'pr_number': None}, 'an unreadable store is never reported as other')
+        failing = mock.Mock()
+        failing.load_checkpoint.return_value = checkpoint
+        failing.load_marker.side_effect = sqlite3.DatabaseError('corrupt marker row')
+        with mock.patch.object(mgmt, '_open_store', return_value=(failing, None)):
+            self.assertEqual(mgmt._association(install, 'alpha', 'ses_other0000002', 'alpha issue #7 [guard:1-2]'),
+                             {'state': 'unknown', 'pr_number': None}, 'a failed marker read is unknown, not other')
+
+    def test_detail_walks_every_level_and_is_bounded_and_cycle_safe(self):
+        """The child tree is a bounded breadth-first walk: a grandchild appears with its parent_id, the descendant cap
+        and the depth cap set children_truncated, and a cycle in the runtime's parent links terminates."""
+        base = Path(tempfile.mkdtemp(prefix='ac-walk-'))
+        self.addCleanup(shutil.rmtree, base, True)
+        project_dir = base / 'proj'
+        project_dir.mkdir()
+        install = base / 'install'
+        install.mkdir()
+        (install / 'config.json').write_text(json.dumps({'projects': [
+            {'name': 'alpha', 'repo': 'example-owner/alpha', 'directory': str(project_dir), 'enabled': True}]}),
+            encoding='utf-8')
+        inside = str(project_dir / 'work')
+        outside = str(base / 'elsewhere')
+
+        def envelope(sid, parent, directory=inside):
+            return {'id': sid, 'parentID': parent, 'agent': 'fixer', 'title': sid, 'location': {'directory': directory}}
+
+        tree = {
+            'ses_root00000001': [envelope('ses_child0000001', 'ses_root00000001'),
+                                 envelope('ses_stray0000001', 'ses_root00000001', outside)],
+            'ses_child0000001': [envelope('ses_grand0000001', 'ses_child0000001'),
+                                 # A cycle back to the root and a repeat of a seen ID must not loop or duplicate.
+                                 envelope('ses_root00000001', 'ses_child0000001'),
+                                 envelope('ses_grand0000001', 'ses_child0000001')],
+            'ses_grand0000001': [envelope('ses_child0000001', 'ses_grand0000001')],
+        }
+        root = envelope('ses_root00000001', None)
+
+        def runtime(install_root, method, path, *, timeout=None, query=None):
+            if path == '/api/session/ses_root00000001':
+                return {'data': root}
+            params = dict(p.split('=') for p in (query or '').split('&') if '=' in p)
+            return {'data': tree.get(params.get('parentID'), [])}
+
+        with mock.patch.object(mgmt, 'runtime_call', side_effect=runtime), \
+                mock.patch.object(mgmt, '_association', return_value={'state': 'other', 'pr_number': None}):
+            detail = mgmt.session_detail(install, 'ses_root00000001')
+            ids = [c['id'] for c in detail['children']]
+            self.assertEqual(ids, ['ses_child0000001', 'ses_grand0000001'], 'the grandchild appears, once, in walk order')
+            self.assertEqual({c['id']: c['parent_id'] for c in detail['children']},
+                             {'ses_child0000001': 'ses_root00000001', 'ses_grand0000001': 'ses_child0000001'})
+            self.assertFalse(detail['children_truncated'], 'a complete, bounded tree is not truncated')
+
+            # A descendant cap: with SESSION_CHILD_MAX below the tree size, the walk stops and says so.
+            with mock.patch.object(mgmt, 'SESSION_CHILD_MAX', 1):
+                capped = mgmt.session_detail(install, 'ses_root00000001')
+            self.assertEqual(len(capped['children']), 1)
+            self.assertTrue(capped['children_truncated'])
+
+            # A depth cap: a chain deeper than SESSION_DEPTH_MAX is cut and flagged.
+            chain = {'ses_root00000001': [envelope('ses_d1xxxxxxxx', 'ses_root00000001')]}
+            for level in range(1, 8):
+                parent = f'ses_d{level}xxxxxxxx'
+                child = f'ses_d{level + 1}xxxxxxxx'
+                chain[parent] = [envelope(child, parent)]
+            tree.clear()
+            tree.update(chain)
+            with mock.patch.object(mgmt, 'SESSION_DEPTH_MAX', 3):
+                deep = mgmt.session_detail(install, 'ses_root00000001')
+            self.assertEqual(len(deep['children']), 3, 'three levels are shown')
+            self.assertTrue(deep['children_truncated'], 'the cut below the depth cap is visible')
+
+    def test_detail_survives_a_failed_child_listing_and_reports_budget_and_dropped_rows_as_truncated(self):
+        """A child listing that fails (NotFound or ProviderError) skips that node: the parent detail still returns, is
+        never a 404, and is flagged truncated. An exhausted wall-clock budget stops the walk and is flagged. A row listed
+        under a parent it does not name is dropped and flagged. Out-of-scope rows stay silently dropped."""
+        base = Path(tempfile.mkdtemp(prefix='ac-walk-fail-'))
+        self.addCleanup(shutil.rmtree, base, True)
+        project_dir = base / 'proj'
+        project_dir.mkdir()
+        install = base / 'install'
+        install.mkdir()
+        (install / 'config.json').write_text(json.dumps({'projects': [
+            {'name': 'alpha', 'repo': 'example-owner/alpha', 'directory': str(project_dir), 'enabled': True}]}),
+            encoding='utf-8')
+        inside = str(project_dir / 'work')
+
+        def envelope(sid, parent, directory=inside):
+            return {'id': sid, 'parentID': parent, 'agent': 'fixer', 'title': sid, 'location': {'directory': directory}}
+
+        root = envelope('ses_root00000001', None)
+        tree = {
+            'ses_root00000001': [envelope('ses_ok000000001', 'ses_root00000001'),
+                                 envelope('ses_gone00000001', 'ses_root00000001'),
+                                 envelope('ses_bad000000001', 'ses_root00000001')],
+            'ses_ok000000001': [],
+        }
+        failures = {'ses_gone00000001': mgmt.NotFound('gone'), 'ses_bad000000001': mgmt.ProviderError('refused')}
+
+        def runtime(install_root, method, path, *, timeout=None, query=None):
+            if path == '/api/session/ses_root00000001':
+                return {'data': root}
+            params = dict(p.split('=') for p in (query or '').split('&') if '=' in p)
+            parent = params.get('parentID')
+            if parent in failures:
+                raise failures[parent]
+            return {'data': tree.get(parent, [])}
+
+        with mock.patch.object(mgmt, 'runtime_call', side_effect=runtime), \
+                mock.patch.object(mgmt, '_association', return_value={'state': 'other', 'pr_number': None}):
+            # The two children whose own listing fails are still rows of the root, so they are shown; they are just not
+            # expanded. The detail still returns (no 404), and the tree is flagged because two listings were skipped.
+            detail = mgmt.session_detail(install, 'ses_root00000001')
+            self.assertEqual([c['id'] for c in detail['children']],
+                             ['ses_ok000000001', 'ses_gone00000001', 'ses_bad000000001'])
+            self.assertTrue(detail['children_truncated'], 'a skipped node must not look like a complete tree')
+
+            # A row under the wrong parent is dropped and flagged. (ses_moved is listed under ses_ok but names ses_root.)
+            tree['ses_root00000001'] = [envelope('ses_ok000000001', 'ses_root00000001')]
+            tree['ses_ok000000001'] = [envelope('ses_moved0000001', 'ses_root00000001')]
+            failures.clear()
+            mismatch = mgmt.session_detail(install, 'ses_root00000001')
+            self.assertEqual([c['id'] for c in mismatch['children']], ['ses_ok000000001'])
+            self.assertTrue(mismatch['children_truncated'], 'a dropped row must be visible as truncation')
+
+            # An exhausted budget stops before any listing and is flagged.
+            with mock.patch.object(mgmt, 'SESSION_WALK_SECONDS', 0):
+                budget = mgmt.session_detail(install, 'ses_root00000001')
+            self.assertEqual(budget['children'], [])
+            self.assertTrue(budget['children_truncated'])
+
+            # Each listing is given at most RUNTIME_TIMEOUT, and never more than the time left in the budget.
+            seen_timeouts = []
+
+            def record(install_root, method, path, *, timeout=None, query=None):
+                seen_timeouts.append(timeout)
+                return runtime(install_root, method, path, timeout=timeout, query=query)
+
+            with mock.patch.object(mgmt, 'runtime_call', side_effect=record):
+                mgmt.session_detail(install, 'ses_root00000001')
+            self.assertTrue(seen_timeouts and all(0 < t <= mgmt.RUNTIME_TIMEOUT for t in seen_timeouts), seen_timeouts)
+
+
+class SessionEventScopeCacheTests(unittest.TestCase):
+    """Issue #125 slice A, gap 3: the live stream caches scope verdicts per connection. An in-scope session is looked
+    up once however many events it sends; an out-of-scope or unknown one is never forwarded; a failed lookup ends the
+    stream as unavailable and is never cached as in scope. A local fake event server stands in for the runtime."""
+
+    IN = 'ses_inscope0000000001'
+    OUT = 'ses_outside000000000002'
+    BROKEN = 'ses_broken0000000000003'
+    REFUSED = 'ses_refused000000000004'
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix='ac-scope-'))
+        self.addCleanup(shutil.rmtree, self.root, True)
+        (self.root / 'state').mkdir(mode=0o700)
+        project = str(self.root / 'repo')
+        Path(project).mkdir(mode=0o700)
+        (self.root / 'config.json').write_text(json.dumps({'projects': [
+            {'name': 'alpha', 'repo': 'example-owner/alpha', 'directory': project, 'enabled': True}]}), encoding='utf-8')
+        self.project = project
+        self.lookups = []
+
+    def _runtime_call(self, install_root, method, path, **kwargs):
+        sid = path.rsplit('/', 1)[-1]
+        self.lookups.append(sid)
+        if sid == self.BROKEN:
+            raise mgmt.RuntimeUnavailable('runtime went away')
+        if sid == self.REFUSED:
+            raise mgmt.ProviderError('runtime refused the lookup')
+        directory = self.project if sid == self.IN else '/home/example/elsewhere'
+        return {'data': {'id': sid, 'location': {'directory': directory}}}
+
+    def _serve(self, write):
+        """A loopback /api/event stand-in: `write(wfile)` produces the whole response body, pauses included."""
+        import http.server
+        import threading
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/event-stream')
+                self.end_headers()
+                try:
+                    write(self.wfile)
+                except OSError:  # the client has gone (its read timed out); nothing more to send
+                    pass
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        server.daemon_threads = True
+        self.addCleanup(server.server_close)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.shutdown)
+        return f'http://127.0.0.1:{server.server_address[1]}'
+
+    def _stream(self, write, max_seconds=30):
+        url = self._serve(write)
+        with mock.patch('managed_runtime.live_endpoint', return_value=(url, 'pw')), \
+                mock.patch.object(mgmt, 'runtime_call', side_effect=self._runtime_call):
+            return list(mgmt.session_events(self.root, lambda: True, max_seconds))
+
+    @staticmethod
+    def _data_line(sid):
+        return f'data: {json.dumps({"id": "evt", "type": "session.updated", "data": {"sessionID": sid}})}\n\n'.encode()
+
+    def _events(self, sids):
+        """Run session_events against a loopback server that sends one notification per id, then closes."""
+        body = ''.join(self._data_line(s).decode() for s in sids).encode('utf-8')
+
+        def write(wfile):
+            wfile.write(body)
+
+        return self._stream(write)
+
+    def test_an_in_scope_session_is_looked_up_once_and_an_out_of_scope_one_is_never_forwarded(self):
+        out = self._events([self.IN, self.OUT, self.IN, self.IN, self.OUT])
+        forwarded = [e['sessionID'] for e in out if e.get('sessionID')]
+        self.assertEqual(forwarded, [self.IN, self.IN, self.IN], 'only the in-scope events are forwarded, each')
+        self.assertEqual(self.lookups.count(self.IN), 1, 'the scope verdict is cached for this connection')
+        self.assertEqual(self.lookups.count(self.OUT), 1, 'a negative verdict is cached as well')
+        self.assertEqual(out[0], {'type': 'connected'})
+
+    def test_a_runtime_4xx_on_the_scope_lookup_ends_the_stream_unavailable(self):
+        out = self._events([self.REFUSED, self.IN])
+        self.assertFalse(any(e.get('sessionID') == self.REFUSED for e in out), 'a refused lookup is never forwarded')
+        self.assertEqual(out[-1], {'type': 'unavailable'}, 'any non-NotFound scope failure fails closed')
+        self.assertEqual(self.lookups, [self.REFUSED])
+
+    def test_a_failed_lookup_ends_the_stream_and_is_never_forwarded_or_cached(self):
+        out = self._events([self.BROKEN, self.IN])
+        self.assertFalse(any(e.get('sessionID') == self.BROKEN for e in out), 'an unknown session is never forwarded')
+        self.assertEqual(out[-1], {'type': 'unavailable'}, 'the stream ends honestly when the lookup fails')
+        self.assertEqual(self.lookups, [self.BROKEN], 'a failed lookup ends the stream before anything else runs')
+
+    def test_a_silence_past_the_idle_timeout_ends_the_stream_and_the_response_is_never_read_again(self):
+        """B1: a read timeout is a broken stream. A timed-out HTTP response raises on every later read, so the stream
+        must end at the timeout: no None tick, and the event that follows the silence is not forwarded."""
+        def write(wfile):
+            wfile.write(self._data_line(self.IN))
+            wfile.flush()
+            time.sleep(1.0)  # silent for twice the patched idle timeout
+            wfile.write(b': heartbeat\n\n' + self._data_line(self.IN))
+            wfile.flush()
+
+        with mock.patch.object(mgmt, 'SESSION_EVENT_IDLE_SECONDS', 0.5):
+            out = self._stream(write)
+        self.assertEqual(out, [{'type': 'connected'}, {'type': 'session.updated', 'sessionID': self.IN},
+                               {'type': 'unavailable'}])
+
+    def test_heartbeats_under_the_idle_timeout_keep_the_stream_open(self):
+        """B1: heartbeat lines reset the read timer, so a stream that stays under the idle timeout keeps forwarding. The
+        shipped idle timeout must also sit above the runtime's 15 s heartbeat (it was 5 s, so every idle stream reset)."""
+        self.assertGreater(mgmt.SESSION_EVENT_IDLE_SECONDS, 15, 'the idle timeout is above the 15 s heartbeat')
+
+        def write(wfile):
+            wfile.write(self._data_line(self.IN))
+            wfile.flush()
+            for _ in range(6):  # 1.2 s in total, every gap under the patched 0.5 s idle timeout
+                time.sleep(0.2)
+                wfile.write(b': heartbeat\n\n')
+                wfile.flush()
+            wfile.write(self._data_line(self.IN))
+            wfile.flush()
+
+        with mock.patch.object(mgmt, 'SESSION_EVENT_IDLE_SECONDS', 0.5):
+            out = self._stream(write)
+        # Each heartbeat is a None tick (web_app sends `: keepalive`); the two events are forwarded; the close ends it.
+        self.assertEqual(out, [{'type': 'connected'}, {'type': 'session.updated', 'sessionID': self.IN}] + [None] * 6
+                         + [{'type': 'session.updated', 'sessionID': self.IN}, {'type': 'unavailable'}],
+                         'each heartbeat is forwarded as a keepalive tick; both events are forwarded; the close ends it')
+
+
 class ProviderSecretGuardTests(ProviderRuntimeFixture):
     """Every path that could move or orphan a stored secret is refused, with runtime_call stubbed (no network)."""
 
@@ -1520,6 +2027,89 @@ class ProviderSecretGuardTests(ProviderRuntimeFixture):
                 mgmt.provider_delete(self.root, 'local')
         self.assertEqual([c for c in self.calls if c[0] == 'DELETE'], [],
                          'the document check runs before any credential is destroyed')
+
+    def test_shared_scrub_covers_every_credential_shape_and_the_runtime_secret(self):
+        """Issue #125: one redaction helper for logs, session text and troubleshooting. Each shape is removed."""
+        cases = {
+            'ghp_abcdefghijklmnop': 'github token',
+            'gho_abcdefghijklmnop': 'github oauth',
+            # Built at runtime so the tracked text never holds a token-shaped literal (repository contract).
+            'github' + '_pat_11ABCDEFG0123456789_xyz': 'fine-grained pat',
+            'key sk-proj-abcdefgh12345678 end': 'openai-style key',
+            'AKIAABCDEFGHIJKLMNOP': 'aws access key',
+            '-----BEGIN RSA PRIVATE KEY-----\nMIIB\n-----END RSA PRIVATE KEY-----': 'pem block',
+            'password=hunter2': 'password assignment',
+            'api_key: zzz': 'api key assignment',
+            'https://user:pw@example.test/x': 'url userinfo',
+            'Authorization: Bearer abc.def': 'bearer',
+            'Basic dXNlcjpwYXNz': 'basic',
+            'leak RUNTIME-SECRET-VALUE here': 'runtime secret',
+            '{"password": "json-pw-value"}': 'json password pair',
+            '{"apiKey": "json-key-value"}': 'json camel key pair',
+            'GITHUB_TOKEN=envtok-value': 'env token',
+            'MY_SERVICE_SECRET=envsec-value': 'env secret suffix',
+            'tokenValue=leak-tokenvalue1': 'camel token value',
+            'token_value: leak-tokenvalue2': 'snake token value',
+            'access_token_value=leak-accesstoken3': 'access token value',
+            'secret_value=leak-secretvalue4': 'secret value',
+            'db_password_hint: leak-pwhint5': 'password hint key',
+            'credentials: leak-credentials6': 'credentials key',
+            'AWS_SESSION=leak-awssession7': 'aws session env',
+            'note="a password=leak-nested8" end': 'a credential inside a non-credential value',
+            'a' * 70 + '_password=LEAKLONG1': 'a credential key longer than 64 characters',
+            '{"' + 'x' * 60 + 'password": "LEAKJ65"}': 'a JSON key of 65+ characters',
+        }
+        for text, label in cases.items():
+            with self.subTest(label):
+                out = mgmt._scrub_secrets(text, ['RUNTIME-SECRET-VALUE'])
+                for secret in ('abcdefghijklmnop', 'sk-proj-abcdefgh', 'AKIAABCDEFGHIJKLMNOP', 'MIIB', 'hunter2',
+                               'zzz', 'pw@', 'abc.def', 'dXNlcjpwYXNz', 'RUNTIME-SECRET-VALUE',
+                               'json-pw-value', 'json-key-value', 'envtok-value', 'envsec-value',
+                               'leak-tokenvalue1', 'leak-tokenvalue2', 'leak-accesstoken3', 'leak-secretvalue4',
+                               'leak-pwhint5', 'leak-credentials6', 'leak-awssession7', 'leak-nested8',
+                               'LEAKLONG1', 'LEAKJ65'):
+                    self.assertNotIn(secret, out, label)
+        self.assertEqual(len(mgmt._scrub_secrets('a' * 900)), 500, 'the runtime-error cut stays at 500 characters')
+        self.assertEqual(len(mgmt._scrub_secrets('a' * 900, limit=120)), 120)
+        # Usage and count keys are not credentials: they stay visible (N2).
+        for text in ('tokens: 1200 used', 'max_tokens: 4096', 'token_count=7', 'token_budget: 9', 'tokens=1200'):
+            self.assertEqual(mgmt._scrub_secrets(text), text, 'usage counts are not masked')
+        self.assertEqual(mgmt._scrub_value({'tokens': 1200, 'max_tokens': 4096, 'access_token': 'hidden-val'}),
+                         {'tokens': 1200, 'max_tokens': 4096, 'access_token': mgmt.REDACTED},
+                         'tool-input keys: usage counts visible, credential-named keys masked')
+        # Past 100 entries the rest is dropped and the cut is marked (N2).
+        self.assertEqual(len(mgmt._scrub_value(list(range(150)))), 101)
+        self.assertIn('(truncated)', mgmt._scrub_value({str(i): i for i in range(150)}))
+
+    def test_no_secret_prefix_survives_the_cap_window(self):
+        """N2 (fffde6d): a long quoted secret or PEM block keeps no prefix once the cap cuts the value."""
+        quoted, _ = mgmt._cap('password="' + 'z' * 20000 + '"')
+        self.assertNotIn('zzzz', quoted, 'a long quoted password leaks no prefix')
+        pem, _ = mgmt._cap('-----BEGIN PRIVATE KEY-----\n' + 'A' * 20000 + '\n-----END PRIVATE KEY-----')
+        self.assertNotIn('AAAA', pem, 'a long PEM block leaks no prefix')
+        unterminated, _ = mgmt._cap('-----BEGIN PRIVATE KEY-----\n' + 'A' * 200000)
+        self.assertNotIn('AAAA', unterminated, 'an unterminated PEM block masks to the end (fail closed)')
+
+    def test_a_long_credential_free_run_is_scrubbed_quickly_and_capped_correctly(self):
+        """N1: the assignment pattern is linear, and _cap bounds its input, so a 200k-character run is quick and the
+        truncated flag stays correct. A generous wall bound keeps this deterministic, not a load test."""
+        import time
+        run = 'a' * 200000
+        started = time.monotonic()
+        text, truncated = mgmt._cap(run + ' token=hidden-tail')
+        self.assertLess(time.monotonic() - started, 5.0, 'the scrub of a long run is linear')
+        self.assertTrue(truncated)
+        self.assertLessEqual(len(text.encode('utf-8')), mgmt.SESSION_TEXT_BYTES)
+        adversarial = {'key characters and = repeated': 'a=' * 100000,
+                       'one 200k key with password= at the end': 'a' * 200000 + 'password=x',
+                       'a long key with password= last': 'a' * 200000 + '_password=x',
+                       '"key": repeated': '"key": ' * 30000,
+                       'password= repeated': 'password=' * 25000,
+                       'quotes run': '"' * 200000}
+        for label, value in adversarial.items():
+            started = time.monotonic()
+            mgmt._scrub_secrets(value)
+            self.assertLess(time.monotonic() - started, 1.0, f'{label}: the scan stays linear')
 
     def test_a_runtime_message_that_repeats_the_submitted_key_is_scrubbed(self):
         """The key is stripped before binding, and a runtime error that repeats it is scrubbed."""
