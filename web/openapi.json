@@ -2726,6 +2726,17 @@
             "title": "Items",
             "type": "array"
           },
+          "newest": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Newest"
+          },
           "older": {
             "anyOf": [
               {

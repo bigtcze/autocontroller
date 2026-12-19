@@ -1923,6 +1923,8 @@ export interface components {
             items: {
                 [key: string]: unknown;
             }[];
+            /** Newest */
+            newest?: string | null;
             /** Older */
             older?: string | null;
             /** Reason */

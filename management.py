@@ -2074,9 +2074,10 @@ def _cap(value, secrets=(), limit: int = SESSION_TEXT_BYTES):
     """Redact first (so a secret cannot straddle the cut), then cap by UTF-8 bytes; (value, truncated)."""
     if not isinstance(value, str):
         return None, False
-    clean = _scrub_secrets(value, secrets, limit=_NO_CUT)
+    # Only the first 4x-limit characters are scrubbed: the regexes stay linear and the output cannot reach past them.
+    clean = _scrub_secrets(value[:limit * 4], secrets, limit=_NO_CUT)
     raw = clean.encode('utf-8')
-    if len(raw) <= limit:
+    if len(raw) <= limit and len(value) <= limit * 4:
         return clean, False
     return raw[:limit].decode('utf-8', 'ignore'), True
 
@@ -2178,17 +2179,15 @@ def _association(install_root: Path, project: str, session_id: str, ticket: int 
     if store is None:
         return {'state': 'unknown', 'pr_number': None}
     try:
-        checkpoint = _store_read(store, 'load_checkpoint', project)
-        marker = _store_read(store, 'load_marker', project)
+        checkpoint, checkpoint_ok = _store_result(store, 'load_checkpoint', project)
+        marker, marker_ok = _store_result(store, 'load_marker', project)
     finally:
         store.close()
-    # _store_read returns None only when a read failed. A missing marker is a normal state (no pending work).
-    if checkpoint is None:
+    # A failed read is unknown, never other. A missing marker (None with ok) is a normal state: no pending work.
+    if not (checkpoint_ok and marker_ok):
         return {'state': 'unknown', 'pr_number': None}
     checkpoint = checkpoint if isinstance(checkpoint, dict) else {}
     marker_session = marker.get('session_id') if isinstance(marker, dict) else None
-    if marker is None and not checkpoint:
-        return {'state': 'other', 'pr_number': None}
     pr_number = _int_or_none(checkpoint.get('pr_number'))
     return {'state': 'controller' if marker_session == session_id or _is_ticket_root(ticket, checkpoint)
             else 'other', 'pr_number': pr_number}
@@ -2274,15 +2273,30 @@ def _normalize_part(part: dict, secrets=()) -> dict:
     return {'type': kind}
 
 
+def _is_credential_key(key) -> bool:
+    """Diagnostics only (tool input, the shared scrub): a credential-named key. Narrower than _is_credential, which the
+    provider and MCP code keep: TOKEN counts only as the last word (`access_token`, `GITHUB_TOKEN`), so `tokens`,
+    `max_tokens` and `token_count` stay visible."""
+    import managed_runtime
+    name = re.sub(r'[^A-Za-z0-9]+', '_', re.sub(r'([a-z0-9])([A-Z])', r'\1_\2', str(key))).strip('_').upper()
+    return (name.rsplit('_', 1)[-1] in CREDENTIAL_WORDS or name.endswith('APIKEY')
+            or name in managed_runtime.CREDENTIAL_ENV_EXACT)
+
+
 def _scrub_value(value, secrets=()):
-    """A JSON value with every string redacted (tool input is shown as-is, so its strings must be scrubbed)."""
+    """A JSON value with every string redacted (tool input is shown as-is, so its strings must be scrubbed). Past 100
+    entries the rest is dropped and a '(truncated)' marker says so."""
     if isinstance(value, str):
         return _scrub_secrets(value, secrets, limit=SESSION_TEXT_BYTES)
     if isinstance(value, dict):
-        return {str(k)[:200]: (REDACTED if _is_credential(k) and v is not None else _scrub_value(v, secrets))
-                for k, v in list(value.items())[:100]}
+        out = {str(k)[:200]: (REDACTED if _is_credential_key(k) and v is not None else _scrub_value(v, secrets))
+               for k, v in list(value.items())[:100]}
+        if len(value) > 100:
+            out['(truncated)'] = True
+        return out
     if isinstance(value, list):
-        return [_scrub_value(v, secrets) for v in value[:100]]
+        out = [_scrub_value(v, secrets) for v in value[:100]]
+        return out + ['(truncated)'] if len(value) > 100 else out
     if isinstance(value, (int, float, bool)) or value is None:
         return value
     return None
@@ -2531,8 +2545,10 @@ def _journal_argv(units: list[str], *, since: str | None, until: str | None, aft
 def _run_journal(argv: list[str]) -> tuple[list | None, str | None]:
     """(entries, None) on success; (None, reason) when journalctl is missing, times out, overflows or fails.
 
-    Stdout is read from the pipe in bounded chunks; past LOG_STDOUT_BYTES the process is killed and nothing is kept.
+    Stdout is read with selectors against the remaining deadline (a silent child cannot block past LOG_TIMEOUT), and
+    past LOG_STDOUT_BYTES the process is killed. A timeout or cap kill is never an empty success.
     """
+    import selectors
     import shutil
     if shutil.which(argv[0]) is None:
         return None, 'journalctl not found'
@@ -2540,34 +2556,36 @@ def _run_journal(argv: list[str]) -> tuple[list | None, str | None]:
         proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
     except OSError:
         return None, 'journal could not be started'
-    chunks, size, overflow = [], 0, False
+    chunks, size = [], 0
     deadline = time.monotonic() + LOG_TIMEOUT
+    selector = selectors.DefaultSelector()
     try:
+        selector.register(proc.stdout, selectors.EVENT_READ)
         while True:
-            if time.monotonic() > deadline:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 _kill_and_reap(proc)
                 return None, 'journal read timed out'
-            chunk = proc.stdout.read(65536)
+            if not selector.select(remaining):
+                continue  # nothing yet: the deadline check above decides
+            chunk = os.read(proc.stdout.fileno(), 65536)
             if not chunk:
                 break
             size += len(chunk)
             if size > LOG_STDOUT_BYTES:
-                overflow = True
                 _kill_and_reap(proc)
-                break
+                return None, 'journal output too large'
             chunks.append(chunk)
-        if overflow:
-            return None, 'journal output too large'
         try:
-            code = proc.wait(timeout=max(0.1, deadline - time.monotonic()))
+            code = proc.wait(timeout=max(0.0, deadline - time.monotonic()))
         except subprocess.TimeoutExpired:
             _kill_and_reap(proc)
             return None, 'journal read timed out'
     finally:
-        if proc.stdout is not None:
-            proc.stdout.close()
+        selector.close()
         if proc.poll() is None:
             _kill_and_reap(proc)
+        _close_pipe(proc)
     if code != 0:
         return None, 'journal unreadable'
     entries = []
@@ -2585,9 +2603,10 @@ def _run_journal(argv: list[str]) -> tuple[list | None, str | None]:
 
 def logs_read(install_root: Path, *, sources=None, project=None, severity=None, since=None, until=None,
               after=None, older=None, limit: int = LOG_LIMIT_DEFAULT) -> dict:
-    """GET logs: newest first, filtered, bounded. Sources: controller, runtime, web, engram (controller's Engram lines).
+    """GET logs: always newest first, filtered and bounded. Sources: controller, runtime, web, engram.
 
-    `older` is the journal cursor of the oldest entry of the previous page; `after` continues a live tail forward.
+    `older` (the oldest returned entry) pages back; `newest` (the newest returned entry) is the `after` cursor for a live
+    tail. `after` reads forward in journal order and is reversed here, so the items never change order.
     """
     if not 1 <= limit <= LOG_LIMIT_MAX:
         raise ManagementError(f'limit must be 1..{LOG_LIMIT_MAX}')
@@ -2610,12 +2629,16 @@ def logs_read(install_root: Path, *, sources=None, project=None, severity=None, 
                          priority=severity_max)
     entries, problem = _run_journal(argv)
     if entries is None:
-        return {'available': False, 'reason': problem, 'items': [], 'older': None, 'truncated': False}
+        return {'available': False, 'reason': problem, 'items': [], 'older': None, 'newest': None, 'truncated': False}
     # `--cursor=` (used for `older`) starts AT the named entry, so the boundary entry comes back first. Drop it: the
     # previous page already returned it, so every page is exclusive of its boundary and no entry repeats or is skipped.
     raw_count = len(entries)
     if older is not None and entries and entries[0].get('__CURSOR') == older:
         entries = entries[1:]
+    # journalctl answers `after` oldest first (forward) and the other reads newest first. Every response is newest
+    # first, so the order never depends on the direction.
+    if after is not None:
+        entries = list(reversed(entries))
     items = []
     for entry in entries:
         source = _log_source(entry, wanted)
@@ -2625,11 +2648,12 @@ def logs_read(install_root: Path, *, sources=None, project=None, severity=None, 
         if view is None or not _log_matches(view, severity_max=severity_max, project=canonical):
             continue
         items.append(view)
-    # A full journal page means there may be older entries; the next page starts at the oldest entry returned here.
-    truncated = raw_count >= limit
+    # Both cursors come from the raw page (filters never move them): `older` is the oldest entry (pass it as `older` to
+    # page back), `newest` the newest entry (pass it as `after` to continue a live tail). Each is None on an empty page.
+    cursors = [e.get('__CURSOR') for e in entries if isinstance(e.get('__CURSOR'), str)]
     return {'available': True, 'reason': None, 'items': items,
-            'older': entries[-1].get('__CURSOR') if truncated and entries else None,
-            'truncated': truncated}
+            'older': cursors[-1] if cursors else None, 'newest': cursors[0] if cursors else None,
+            'truncated': raw_count >= limit}
 
 
 def _log_source(entry: dict, wanted: set) -> str | None:
@@ -3240,9 +3264,11 @@ _TOKEN_PATTERNS = (
     re.compile(r'\bAKIA[0-9A-Z]{16}\b'),
     re.compile(r'-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----', re.S),
     # Assignments and JSON pairs: `password=x`, `api_key: x`, `"apiKey": "x"`, `GITHUB_TOKEN=abc`, `*_SECRET=`.
-    # Group 1 keeps the key (with its quotes) and the separator; only the value is replaced.
-    re.compile(r'(?i)(["\']?[A-Za-z0-9_-]*(?:password|passwd|token|api[_-]?key|secret|credential)[A-Za-z0-9_-]*["\']?'
-               r'\s*[=:]\s*)(?:"[^"\n]*"|\'[^\'\n]*\'|[^\s,;&\'"}]+)'),
+    # Group 1 keeps the key (with its quotes) and the separator; only the value is replaced. The key starts at a word
+    # boundary and is bounded, so the match is linear. `token` counts only as the last part of the key (`access_token`,
+    # `GITHUB_TOKEN`), never `tokens`, `token_count` or `max_tokens`.
+    re.compile(r'(?i)((?<![A-Za-z0-9_-])["\']?(?:[A-Za-z0-9_-]{0,64}(?:password|passwd|api[_-]?key|secret|credential)'
+               r'[A-Za-z0-9_-]{0,64}|[A-Za-z0-9_-]{0,64}token)["\']?\s*[=:]\s*)(?:"[^"\n]*"|\'[^\'\n]*\'|[^\s,;&\'"}]+)'),
     re.compile(r'(?i)\b([a-z][a-z0-9+.-]*://)[^\s/@]+@'),
 )
 _ASSIGNMENT = _TOKEN_PATTERNS[5]
@@ -4180,14 +4206,21 @@ def releases_list(install_root: Path) -> dict:
     return {'releases': rows, 'available': True}
 
 
-def _store_read(store, loader: str, *args):
-    """One read through an open Store; None when the value is unreadable (a corrupt row is null, never a 500). S5."""
+def _store_result(store, loader: str, *args) -> tuple:
+    """(value, ok): ok is False when the read failed (a corrupt row or a database error), so a caller can tell a failed
+    read from a missing value. Never raises for those errors."""
     import sqlite3
     import storage
     try:
-        return getattr(store, loader)(*args)
+        return getattr(store, loader)(*args), True
     except (storage.StorageError, sqlite3.Error, ValueError, TypeError, KeyError, AttributeError):
-        return None
+        return None, False
+
+
+def _store_read(store, loader: str, *args):
+    """One read through an open Store; None when the value is missing or unreadable (a corrupt row is null, never a
+    500). Use _store_result where a failed read must not look like a missing value."""
+    return _store_result(store, loader, *args)[0]
 
 
 def _release_row(entry: dict, current: dict | None, decision: dict | None) -> dict:

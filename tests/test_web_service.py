@@ -1319,6 +1319,35 @@ class SlicePlusWebTests(WebTestBase):
             self.assertNotIn('autocontroller-web', text, f'{unit} must not reference the web unit')
 
 
+class SessionStreamSlotTests(unittest.TestCase):
+    """Issue #125 slice A, N3: the session stream cap is taken and released through one counter. The fifth open stream
+    is refused, and a released slot frees exactly one place (a second release frees nothing). It runs the real
+    web_app._SessionSlot in the private web venv, as the other venv-only checks do."""
+
+    SCRIPT = (
+        "import web_app\n"
+        "streams = {'open': 0}\n"
+        "slots = []\n"
+        "for _ in range(web_app.SESSION_STREAMS_MAX):\n"
+        "    streams['open'] += 1\n"
+        "    slots.append(web_app._SessionSlot(streams))\n"
+        "refused = streams['open'] >= web_app.SESSION_STREAMS_MAX\n"
+        "slots[0].release()\n"
+        "slots[0].release()\n"
+        "print(refused, streams['open'], web_app.SESSION_STREAMS_MAX)\n"
+    )
+
+    def test_the_fifth_stream_is_refused_and_a_released_slot_frees_exactly_one(self):
+        venv_python = mgmt.python_of(mgmt.web_venv_dir(ROOT))
+        self.assertTrue(venv_python.is_file(), f'web venv missing; run: python3 {ROOT / "management.py"} web-env install')
+        proc = subprocess.run([str(venv_python), '-c', self.SCRIPT], capture_output=True, text=True, timeout=120,
+                              check=False, cwd=str(ROOT))
+        self.assertEqual(proc.returncode, 0, proc.stderr[-600:])
+        refused, open_after, cap = proc.stdout.split()
+        self.assertEqual(refused, 'True', 'the route refuses a stream once the cap is reached (429)')
+        self.assertEqual(int(open_after), int(cap) - 1, 'a released slot frees one place; a second release frees none')
+
+
 class SessionLogRouteTests(WebTestBase):
     """Issue #125 slice A over HTTP without a runtime: auth on every new route, logs filters and refusals, the
     journal-unavailable path, and troubleshooting when the controller is stopped or failed. The journal is the fake
@@ -1392,8 +1421,10 @@ class SessionLogRouteTests(WebTestBase):
         status, _, raw = server.request('GET', '/api/v1/logs?after=s%3D1%3Bi%3D3&limit=10', headers=headers)
         self.assertEqual(status, 200, raw)
         doc = json.loads(raw)
-        self.assertEqual([i['cursor'] for i in doc['items']], [f's=1;i={i}' for i in range(4, 8)],
-                         'entries newer than the cursor, oldest first')
+        self.assertEqual([i['cursor'] for i in doc['items']], [f's=1;i={i}' for i in range(7, 3, -1)],
+                         'entries newer than the cursor, newest first like every other read')
+        self.assertEqual((doc['newest'], doc['older']), ('s=1;i=7', 's=1;i=4'),
+                         'newest is the newest returned entry (a live-tail cursor); older the oldest')
         status, _, raw = server.request('GET', '/api/v1/logs?severity=err&limit=10', headers=headers)
         self.assertEqual(status, 200, raw)
         self.assertEqual([i['cursor'] for i in json.loads(raw)['items']], [f's=1;i={i}' for i in (6, 2)],
@@ -1418,6 +1449,10 @@ class SessionLogRouteTests(WebTestBase):
             query = f"limit=3&older={urllib.parse.quote(doc['older'], safe='')}"
         self.assertEqual(seen, [f's=1;i={i}' for i in range(7, 0, -1)],
                          'every entry exactly once, newest first: no repeated boundary, no skipped entry')
+        status, _, raw = server.request('GET', '/api/v1/logs?limit=3', headers=headers)
+        first = json.loads(raw)
+        self.assertEqual((first['newest'], first['older']), ('s=1;i=7', 's=1;i=5'),
+                         'both cursors are on every page: newest for the live tail, older for history')
 
     def test_logs_refuse_bad_parameters_and_option_injection(self):
         root, server, _ = self._server_with_journal()

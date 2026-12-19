@@ -9,7 +9,9 @@ import os
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -1286,6 +1288,23 @@ class SessionNormalizerTypeGuardTests(unittest.TestCase):
         self.assertIsNone(mgmt._normalize_message({'type': {'x': 1}})['type'])
 
 
+class JournalReadBoundsTests(unittest.TestCase):
+    """Issue #125 slice A, N4: a journal read that stays silent past its deadline is killed and reported as unavailable,
+    never an empty success. A real journal is never read: the argv is a local sleeping script."""
+
+    def test_a_silent_journal_past_the_deadline_is_killed_and_reported_unavailable(self):
+        sleeper = Path(tempfile.mkdtemp(prefix='ac-journal-sleep-'))
+        self.addCleanup(shutil.rmtree, sleeper, True)
+        script = sleeper / 'slow.py'
+        script.write_text('import time\ntime.sleep(30)\n', encoding='utf-8')
+        with mock.patch.object(mgmt, 'LOG_TIMEOUT', 0.5):
+            started = time.monotonic()
+            entries, problem = mgmt._run_journal([sys.executable, str(script)])
+        self.assertLess(time.monotonic() - started, 10, 'the deadline is enforced, not the child sleep')
+        self.assertIsNone(entries)
+        self.assertEqual(problem, 'journal read timed out')
+
+
 class SessionAssociationTests(unittest.TestCase):
     """Issue #125 slice A, step 5: a session is the controller's root when its title ticket matches the checkpoint, or
     its marker names it; an unreadable store is `unknown`, never `other`."""
@@ -1305,6 +1324,12 @@ class SessionAssociationTests(unittest.TestCase):
         with mock.patch.object(mgmt, '_open_store', return_value=(None, 'unreadable')):
             self.assertEqual(mgmt._association(install, 'alpha', 'ses_root00000001', 125),
                              {'state': 'unknown', 'pr_number': None}, 'an unreadable store is never reported as other')
+        failing = mock.Mock()
+        failing.load_checkpoint.return_value = checkpoint
+        failing.load_marker.side_effect = sqlite3.DatabaseError('corrupt marker row')
+        with mock.patch.object(mgmt, '_open_store', return_value=(failing, None)):
+            self.assertEqual(mgmt._association(install, 'alpha', 'ses_other0000002', 7),
+                             {'state': 'unknown', 'pr_number': None}, 'a failed marker read is unknown, not other')
 
 
 class SessionEventScopeCacheTests(unittest.TestCase):
@@ -1699,6 +1724,29 @@ class ProviderSecretGuardTests(ProviderRuntimeFixture):
                     self.assertNotIn(secret, out, label)
         self.assertEqual(len(mgmt._scrub_secrets('a' * 900)), 500, 'the runtime-error cut stays at 500 characters')
         self.assertEqual(len(mgmt._scrub_secrets('a' * 900, limit=120)), 120)
+        # Usage and count keys are not credentials: they stay visible (N2).
+        for text in ('tokens: 1200 used', 'max_tokens: 4096', 'token_count=7', 'token_budget: 9'):
+            self.assertEqual(mgmt._scrub_secrets(text), text, 'usage counts are not masked')
+        self.assertEqual(mgmt._scrub_value({'tokens': 1200, 'max_tokens': 4096, 'access_token': 'hidden-val'}),
+                         {'tokens': 1200, 'max_tokens': 4096, 'access_token': mgmt.REDACTED},
+                         'tool-input keys: usage counts visible, credential-named keys masked')
+        # Past 100 entries the rest is dropped and the cut is marked (N2).
+        self.assertEqual(len(mgmt._scrub_value(list(range(150)))), 101)
+        self.assertIn('(truncated)', mgmt._scrub_value({str(i): i for i in range(150)}))
+
+    def test_a_long_credential_free_run_is_scrubbed_quickly_and_capped_correctly(self):
+        """N1: the assignment pattern is linear, and _cap bounds its input, so a 200k-character run is quick and the
+        truncated flag stays correct. A generous wall bound keeps this deterministic, not a load test."""
+        import time
+        run = 'a' * 200000
+        started = time.monotonic()
+        text, truncated = mgmt._cap(run + ' token=hidden-tail')
+        self.assertLess(time.monotonic() - started, 5.0, 'the scrub of a long run is linear')
+        self.assertTrue(truncated)
+        self.assertLessEqual(len(text.encode('utf-8')), mgmt.SESSION_TEXT_BYTES)
+        started = time.monotonic()
+        mgmt._scrub_secrets('a' * 200000 + '_token=x')
+        self.assertLess(time.monotonic() - started, 5.0)
 
     def test_a_runtime_message_that_repeats_the_submitted_key_is_scrubbed(self):
         """The key is stripped before binding, and a runtime error that repeats it is scrubbed."""

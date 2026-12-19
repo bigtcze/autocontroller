@@ -409,7 +409,7 @@ Base path `/api/v1`. Responses are JSON; the event stream is `text/event-stream`
 | Services | `GET engram`, `GET runtime` |
 | Sessions (issue #125, read-only) | `GET sessions` (`project`, `cursor`, `limit` ≤200), `GET sessions/{id}` (envelope, bounded child tree, PR, ticket and `association`: `controller`, `other` or `unknown`), `GET sessions/{id}/messages` (`cursor`, `limit` ≤500, `truncated`), `GET sessions/{id}/diff`, `GET sessions/events` (SSE `session` events `{type, sessionID}` only, plus `connected`/`unavailable`) |
 | Troubleshooting (issue #125, read-only) | `GET troubleshooting` (200 even when the controller, runtime or Engram is down; each section is fault-isolated, with `unknown`/`unavailable` markers) |
-| Logs (issue #125, read-only) | `GET logs` (`sources`, `project`, `severity`, `since`, `until`, `older`, `after`, `limit` ≤500; newest first, except `after`, a forward live tail; `severity` is a journalctl priority filter; `available: false` when journalctl is missing, times out or is unreadable) |
+| Logs (issue #125, read-only) | `GET logs` (`sources`, `project`, `severity`, `since`, `until`, `older`, `after`, `limit` ≤500; always newest first, with `older` (oldest returned, page back) and `newest` (newest returned, the `after` cursor for a live tail); `severity` is a journalctl priority filter; `available: false` when journalctl is missing, times out or is unreadable) |
 
 | Config | `GET`/`PUT`/`PATCH settings`, `GET roles`, `PUT`/`DELETE roles/{role}` |
 | Models | `GET models` (persisted catalog, no runtime needed), `POST models/refresh` (reads the live runtime), `PUT`/`DELETE providers/{id}/models/{model_id}` (custom providers) |
