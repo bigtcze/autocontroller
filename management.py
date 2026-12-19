@@ -2091,17 +2091,23 @@ def _runtime_secrets(install_root: Path) -> tuple:
         return ()
 
 
-def _in_scope(install_root: Path, directory) -> str | None:
+def _project_entries(install_root: Path) -> list:
+    """The configured project entries (config.json), or an empty list when the file is missing or malformed."""
+    doc = _json_file(install_root / 'config.json')
+    entries = doc.get('projects') if isinstance(doc, dict) else None
+    return entries if isinstance(entries, list) else []
+
+
+def _in_scope(install_root: Path, directory, entries: list | None = None) -> str | None:
     """The configured project name whose directory contains `directory`, or None (out of scope).
 
     Both sides are resolved with realpath (symlinks and `..` are followed; `~` is expanded in the config), and the
-    containment test compares whole path components, so `/a/proj2` is never inside `/a/proj`."""
+    containment test compares whole path components, so `/a/proj2` is never inside `/a/proj`. A caller that checks many
+    rows passes `entries` (from _project_entries) so config.json is read once."""
     if not isinstance(directory, str) or not os.path.isabs(directory):
         return None
     target = os.path.realpath(directory)
-    doc = _json_file(install_root / 'config.json')
-    entries = doc.get('projects') if isinstance(doc, dict) else None
-    for entry in entries if isinstance(entries, list) else []:
+    for entry in (_project_entries(install_root) if entries is None else entries):
         if not isinstance(entry, dict) or not isinstance(entry.get('directory'), str):
             continue
         expanded = os.path.expanduser(entry['directory'])
@@ -2226,42 +2232,62 @@ def session_list(install_root: Path, *, project: str | None = None, cursor: str 
 
 
 SESSION_DEPTH_MAX = 5
+# Wall-clock budget for the whole child walk. Each listing gets the time left (capped at RUNTIME_TIMEOUT), so one detail
+# request cannot wait minutes on a slow runtime.
+SESSION_WALK_SECONDS = 8
 
 
 def _session_descendants(install_root: Path, project: str, root_id: str, secrets) -> tuple[list, bool]:
-    """Breadth-first walk of the child tree below `root_id`, bounded and in scope.
+    """Breadth-first walk of the child tree below `root_id`, bounded in size, depth and time, and in scope.
 
     Each node is one runtime listing (`parentID`). At most SESSION_CHILD_MAX descendants and SESSION_DEPTH_MAX levels
-    are returned; a cap that is hit (or a full listing page, which may hide more) sets the truncated flag. Every row is
-    scope-checked against the same project and an out-of-scope or undecidable row is dropped and not expanded (fail
-    closed). A seen-set stops cycles and repeated IDs. Each returned item carries its own `parent_id`.
+    are returned, and the walk stops when SESSION_WALK_SECONDS is used up. Each of these sets the truncated flag: a cap
+    or the budget that is hit, a full listing page (which may hide more), a node whose listing failed (it is skipped),
+    and a row listed under a parent it does not name. A row outside the project is dropped silently and never expanded
+    (fail closed); it must not leak, so it does not change the flag. A seen-set stops cycles and repeated IDs. Each item
+    carries its own `parent_id`. RuntimeUnavailable propagates; any other listing failure only skips that node.
     """
     items: list = []
     truncated = False
     seen = {root_id}
     frontier = [root_id]
+    entries = _project_entries(install_root)
+    deadline = time.monotonic() + SESSION_WALK_SECONDS
     for depth in range(SESSION_DEPTH_MAX):
         if not frontier:
             break
         next_frontier = []
         for parent in frontier:
-            remaining = SESSION_CHILD_MAX - len(items)
-            if remaining <= 0:
+            room = SESSION_CHILD_MAX - len(items)
+            if room <= 0:
                 return items, True
-            raw = runtime_call(install_root, 'GET', '/api/session', timeout=RUNTIME_TIMEOUT,
-                               query=urllib.parse.urlencode({'parentID': parent, 'limit': remaining}))
+            budget = deadline - time.monotonic()
+            if budget <= 0:
+                return items, True
+            try:
+                raw = runtime_call(install_root, 'GET', '/api/session', timeout=min(RUNTIME_TIMEOUT, budget),
+                                   query=urllib.parse.urlencode({'parentID': parent, 'limit': room}))
+            except RuntimeUnavailable:
+                raise
+            except ManagementError:
+                # One node's listing failed (not found, or refused by the runtime): skip that node, keep the walk.
+                truncated = True
+                continue
             rows = raw.get('data') if isinstance(raw, dict) and isinstance(raw.get('data'), list) else []
-            if len(rows) >= remaining:
+            if len(rows) >= room:
                 # A full page may hide more children; the list is then shown as truncated, never as complete.
                 truncated = True
             for row in rows:
-                if not isinstance(row, dict) or _in_scope(install_root, _session_directory(row)) != project:
+                if not isinstance(row, dict) or _in_scope(install_root, _session_directory(row), entries) != project:
                     continue
                 child_id = row.get('id')
-                if not isinstance(child_id, str) or child_id in seen or not SESSION_ID.fullmatch(child_id):
+                if not isinstance(child_id, str) or not SESSION_ID.fullmatch(child_id):
                     continue
                 # The item must sit under the parent it was listed under, so the GUI tree matches the walk.
                 if row.get('parentID') != parent:
+                    truncated = True
+                    continue
+                if child_id in seen:
                     continue
                 seen.add(child_id)
                 items.append(_normalize_session(row, project, secrets))

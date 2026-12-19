@@ -1408,6 +1408,76 @@ class SessionAssociationTests(unittest.TestCase):
             self.assertEqual(len(deep['children']), 3, 'three levels are shown')
             self.assertTrue(deep['children_truncated'], 'the cut below the depth cap is visible')
 
+    def test_detail_survives_a_failed_child_listing_and_reports_budget_and_dropped_rows_as_truncated(self):
+        """A child listing that fails (NotFound or ProviderError) skips that node: the parent detail still returns, is
+        never a 404, and is flagged truncated. An exhausted wall-clock budget stops the walk and is flagged. A row listed
+        under a parent it does not name is dropped and flagged. Out-of-scope rows stay silently dropped."""
+        base = Path(tempfile.mkdtemp(prefix='ac-walk-fail-'))
+        self.addCleanup(shutil.rmtree, base, True)
+        project_dir = base / 'proj'
+        project_dir.mkdir()
+        install = base / 'install'
+        install.mkdir()
+        (install / 'config.json').write_text(json.dumps({'projects': [
+            {'name': 'alpha', 'repo': 'example-owner/alpha', 'directory': str(project_dir), 'enabled': True}]}),
+            encoding='utf-8')
+        inside = str(project_dir / 'work')
+
+        def envelope(sid, parent, directory=inside):
+            return {'id': sid, 'parentID': parent, 'agent': 'fixer', 'title': sid, 'location': {'directory': directory}}
+
+        root = envelope('ses_root00000001', None)
+        tree = {
+            'ses_root00000001': [envelope('ses_ok000000001', 'ses_root00000001'),
+                                 envelope('ses_gone00000001', 'ses_root00000001'),
+                                 envelope('ses_bad000000001', 'ses_root00000001')],
+            'ses_ok000000001': [],
+        }
+        failures = {'ses_gone00000001': mgmt.NotFound('gone'), 'ses_bad000000001': mgmt.ProviderError('refused')}
+
+        def runtime(install_root, method, path, *, timeout=None, query=None):
+            if path == '/api/session/ses_root00000001':
+                return {'data': root}
+            params = dict(p.split('=') for p in (query or '').split('&') if '=' in p)
+            parent = params.get('parentID')
+            if parent in failures:
+                raise failures[parent]
+            return {'data': tree.get(parent, [])}
+
+        with mock.patch.object(mgmt, 'runtime_call', side_effect=runtime), \
+                mock.patch.object(mgmt, '_association', return_value={'state': 'other', 'pr_number': None}):
+            # The two children whose own listing fails are still rows of the root, so they are shown; they are just not
+            # expanded. The detail still returns (no 404), and the tree is flagged because two listings were skipped.
+            detail = mgmt.session_detail(install, 'ses_root00000001')
+            self.assertEqual([c['id'] for c in detail['children']],
+                             ['ses_ok000000001', 'ses_gone00000001', 'ses_bad000000001'])
+            self.assertTrue(detail['children_truncated'], 'a skipped node must not look like a complete tree')
+
+            # A row under the wrong parent is dropped and flagged. (ses_moved is listed under ses_ok but names ses_root.)
+            tree['ses_root00000001'] = [envelope('ses_ok000000001', 'ses_root00000001')]
+            tree['ses_ok000000001'] = [envelope('ses_moved0000001', 'ses_root00000001')]
+            failures.clear()
+            mismatch = mgmt.session_detail(install, 'ses_root00000001')
+            self.assertEqual([c['id'] for c in mismatch['children']], ['ses_ok000000001'])
+            self.assertTrue(mismatch['children_truncated'], 'a dropped row must be visible as truncation')
+
+            # An exhausted budget stops before any listing and is flagged.
+            with mock.patch.object(mgmt, 'SESSION_WALK_SECONDS', 0):
+                budget = mgmt.session_detail(install, 'ses_root00000001')
+            self.assertEqual(budget['children'], [])
+            self.assertTrue(budget['children_truncated'])
+
+            # Each listing is given at most RUNTIME_TIMEOUT, and never more than the time left in the budget.
+            seen_timeouts = []
+
+            def record(install_root, method, path, *, timeout=None, query=None):
+                seen_timeouts.append(timeout)
+                return runtime(install_root, method, path, timeout=timeout, query=query)
+
+            with mock.patch.object(mgmt, 'runtime_call', side_effect=record):
+                mgmt.session_detail(install, 'ses_root00000001')
+            self.assertTrue(seen_timeouts and all(0 < t <= mgmt.RUNTIME_TIMEOUT for t in seen_timeouts), seen_timeouts)
+
 
 class SessionEventScopeCacheTests(unittest.TestCase):
     """Issue #125 slice A, gap 3: the live stream caches scope verdicts per connection. An in-scope session is looked
@@ -1777,7 +1847,8 @@ class ProviderSecretGuardTests(ProviderRuntimeFixture):
         cases = {
             'ghp_abcdefghijklmnop': 'github token',
             'gho_abcdefghijklmnop': 'github oauth',
-            'github_pat_11ABCDEFG0123456789_xyz': 'fine-grained pat',
+            # Built at runtime so the tracked text never holds a token-shaped literal (repository contract).
+            'github' + '_pat_11ABCDEFG0123456789_xyz': 'fine-grained pat',
             'key sk-proj-abcdefgh12345678 end': 'openai-style key',
             'AKIAABCDEFGHIJKLMNOP': 'aws access key',
             '-----BEGIN RSA PRIVATE KEY-----\nMIIB\n-----END RSA PRIVATE KEY-----': 'pem block',

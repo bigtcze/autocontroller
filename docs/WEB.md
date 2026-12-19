@@ -210,8 +210,8 @@ cursor. A runtime that is down shows "The AI runtime is not reachable"; that is 
 
 **Session detail** (`/sessions/{id}`) shows the session's facts, its association (controller session, another session
 or unknown), the pull request number when the controller recorded one, and the child tree of every role, nested by
-parent. The tree is read breadth-first, at most 50 descendants and 5 levels deep; when either cap is hit, or a page of
-children may hide more, the page says so. A cycle or repeated id in the runtime's data is shown once. Messages page with **Load more**: text, reasoning, and
+parent. The tree is read breadth-first, at most 50 descendants and 5 levels deep, within an 8-second budget; when a cap
+or the budget is hit, a child's listing fails, or a page of children may hide more, the page says so. A cycle or repeated id in the runtime's data is shown once. Messages page with **Load more**: text, reasoning, and
 tool calls with their input (pretty-printed JSON), output and error. A part the runtime shortened is marked. Changed
 files are listed; a patch opens when its file is selected. Nothing on these pages starts, stops, or changes a session.
 All text is plain text: session and message content is never rendered as HTML or Markdown.
