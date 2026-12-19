@@ -261,6 +261,68 @@ class RoleValueOut(_Out):
     variant: str | None = None
 
 
+class SessionOutView(_Out):
+    id: str | None = None
+    parent_id: str | None = None
+    project: str
+    directory: str | None = None
+    title: str | None = None
+    title_truncated: bool
+    role: str | None = None
+    model: dict[str, Any]
+    outcome: str | None = None
+    timing: dict[str, Any]
+    tokens: dict[str, Any] | None = None
+    cost: float | None = None
+    ticket: int | None = None
+
+
+class SessionListOut(_Out):
+    items: list[SessionOutView]
+    cursor: str | None = None
+    truncated: bool
+
+
+class SessionDetailOut(_Out):
+    session: SessionOutView
+    children: list[SessionOutView]
+    children_truncated: bool
+    controller_work: bool
+    pr_number: int | None = None
+    ticket: int | None = None
+    ticket_source: str | None = None
+
+
+class SessionMessagesOut(_Out):
+    items: list[dict[str, Any]]
+    cursor: str | None = None
+    truncated: bool
+
+
+class SessionDiffOut(_Out):
+    files: list[dict[str, Any]]
+    truncated: bool
+
+
+class UnifiedLogsOut(_Out):
+    available: bool
+    reason: str | None = None
+    items: list[dict[str, Any]]
+    older: str | None = None
+    truncated: bool
+
+
+class TroubleshootingOut(_Out):
+    generated_at: int
+    status: dict[str, Any]
+    engram: dict[str, Any]
+    components: dict[str, Any]
+    runtime: dict[str, Any]
+    controller: dict[str, Any]
+    projects: list[dict[str, Any]] | dict[str, Any]
+    logs: dict[str, Any]
+
+
 class RolesOut(_Out):
     roles: dict[str, RoleValueOut | None]
     restart_hint: str
@@ -736,10 +798,10 @@ def create_app(install_root: Path, web: dict) -> FastAPI:
     # ---- slice B: read routes (session required). Business logic lives in management.py; these only adapt HTTP.
     root = install_root
 
-    def _call(fn, *args):
+    def _call(fn, *args, **kwargs):
         """Run one management call; map its refusals to HTTP. Used by every slice-B route."""
         try:
-            return fn(*args)
+            return fn(*args, **kwargs)
         except mgmt.NotFound as exc:
             raise _HttpError(404, 'not_found', str(exc)) from exc
         except mgmt.SettingsConflict as exc:
@@ -1051,6 +1113,82 @@ def create_app(install_root: Path, web: dict) -> FastAPI:
              responses={**ERR_UNAUTH, **ERR_MUTATION, **ERR_BUSY, **ERR_PROVIDER_CONFLICT, **ERR_BODY, **ERR_SETTINGS})
     def mcp_config_put(body: McpConfigIn):
         return _call(mgmt.mcp_config_write, root, body.revision, body.mcp)
+
+    # ---- issue #125 slice A: session explorer, troubleshooting, unified logs. Read-only; business rules in management.py.
+
+    @app.get(f'{API_PREFIX}/sessions', dependencies=[Depends(_require_session)], response_model=SessionListOut,
+             responses={**ERR_UNAUTH, **ERR_NOT_FOUND, **ERR_RUNTIME, **ERR_BODY})
+    def sessions_list(project: str | None = None, cursor: str | None = None,
+                      limit: Annotated[int, Field(ge=1, le=200)] = 50):
+        return _call(mgmt.session_list, root, project=project, cursor=cursor, limit=limit)
+
+    @app.get(f'{API_PREFIX}/sessions/events', dependencies=[Depends(_require_session)],
+             response_class=StreamingResponse,
+             responses={200: {'content': {'text/event-stream': {}}, 'description':
+                              'SSE `{type, sessionID}` notifications for in-scope sessions; `connected` and '
+                              '`unavailable` events. No conversation content.'}, **ERR_UNAUTH})
+    async def sessions_events(request: Request):
+        token = request.cookies.get(mgmt.SESSION_COOKIE, '')
+        return StreamingResponse(_session_event_stream(request, token), media_type='text/event-stream',
+                                 headers={'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no'})
+
+    async def _session_event_stream(request: Request, token: str):
+        """Forwards minimal notifications from one runtime connection. Ends on disconnect, logout/expiry (re-checked
+        each loop), SSE_MAX_SECONDS, or runtime failure (an `unavailable` event first)."""
+        sessions = request.app.state.sessions
+        loop = asyncio.get_running_loop()
+        gen = mgmt.session_events(root, lambda: sessions.alive(token), SSE_MAX_SECONDS)
+        _done = object()
+
+        def _next():
+            return next(gen, _done)
+
+        try:
+            while True:
+                if await request.is_disconnected():
+                    return
+                item = await loop.run_in_executor(None, _next)
+                if item is _done:
+                    return
+                if item is None:
+                    yield ': keepalive\n\n'
+                    continue
+                yield f'event: session\ndata: {json.dumps(item, sort_keys=True)}\n\n'
+        finally:
+            gen.close()
+
+    @app.get(f'{API_PREFIX}/sessions/{{session_id}}', dependencies=[Depends(_require_session)],
+             response_model=SessionDetailOut,
+             responses={**ERR_UNAUTH, **ERR_NOT_FOUND, **ERR_RUNTIME, **ERR_BODY})
+    def session_detail(session_id: str):
+        return _call(mgmt.session_detail, root, session_id)
+
+    @app.get(f'{API_PREFIX}/sessions/{{session_id}}/messages', dependencies=[Depends(_require_session)],
+             response_model=SessionMessagesOut,
+             responses={**ERR_UNAUTH, **ERR_NOT_FOUND, **ERR_RUNTIME, **ERR_BODY})
+    def session_messages(session_id: str, cursor: str | None = None,
+                         limit: Annotated[int, Field(ge=1, le=500)] = 100):
+        return _call(mgmt.session_messages, root, session_id, cursor=cursor, limit=limit)
+
+    @app.get(f'{API_PREFIX}/sessions/{{session_id}}/diff', dependencies=[Depends(_require_session)],
+             response_model=SessionDiffOut,
+             responses={**ERR_UNAUTH, **ERR_NOT_FOUND, **ERR_RUNTIME, **ERR_BODY})
+    def session_diff(session_id: str):
+        return _call(mgmt.session_diff, root, session_id)
+
+    @app.get(f'{API_PREFIX}/troubleshooting', dependencies=[Depends(_require_session)],
+             response_model=TroubleshootingOut, responses={**ERR_UNAUTH})
+    def troubleshooting_route():
+        return _call(mgmt.troubleshooting, root)
+
+    @app.get(f'{API_PREFIX}/logs', dependencies=[Depends(_require_session)], response_model=UnifiedLogsOut,
+             responses={**ERR_UNAUTH, **ERR_NOT_FOUND, **ERR_BODY})
+    def unified_logs_route(sources: str | None = None, project: str | None = None, severity: str | None = None,
+                   since: str | None = None, until: str | None = None, after: str | None = None,
+                   older: str | None = None, limit: Annotated[int, Field(ge=1, le=500)] = 200):
+        wanted = None if sources is None else [s for s in sources.split(',') if s]
+        return _call(mgmt.logs_read, root, sources=wanted, project=project, severity=severity, since=since,
+                     until=until, after=after, older=older, limit=limit)
 
     # ---- slice B: live events. Snapshot-based SSE: one `status` event now, then on change, plus keepalive comments.
 

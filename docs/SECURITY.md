@@ -87,6 +87,10 @@ The same isolated, tool-less, credential-free call also authors the release note
 
 Treat Issue, PR, comment, repository and dependency content as untrusted. The review oracle reads PR content, so prompt injection in that content could steer its outcome line. The controller does not detect this. See [ARCHITECTURE.md](ARCHITECTURE.md#review-protocol).
 
+## Session explorer, logs and troubleshooting (issue #125)
+
+These read-only web routes expose OpenCode session text, tool input and output, and journal lines. Scope: a session is shown only when its directory is inside a configured project's `directory`; otherwise it is a 404, and the same holds for children. Every text field, including tool input strings and journal messages, passes one redaction helper (`management._scrub_secrets`). It removes GitHub tokens, Bearer/Basic credentials, `sk-` and `AKIA` keys, PEM blocks, `password=`/`token=`/`api_key=`/`secret=` assignments, URL userinfo and the runtime's own secret. Redaction is best effort against the listed shapes. The live stream forwards only `{type, sessionID}` notifications, with no content, and stores nothing. Journal arguments are validated and passed as fixed argv, never through a shell.
+
 ## What is not verified
 
 - The lifecycle guards and memory scope checks have only been exercised by the offline suite.

@@ -1237,6 +1237,76 @@ class ProviderRuntimeFixture(unittest.TestCase):
         return path
 
 
+class SessionEventScopeCacheTests(unittest.TestCase):
+    """Issue #125 slice A, gap 3: the live stream caches scope verdicts per connection. An in-scope session is looked
+    up once however many events it sends; an out-of-scope or unknown one is never forwarded; a failed lookup ends the
+    stream as unavailable and is never cached as in scope. A local fake event server stands in for the runtime."""
+
+    IN = 'ses_inscope0000000001'
+    OUT = 'ses_outside000000000002'
+    BROKEN = 'ses_broken0000000000003'
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix='ac-scope-'))
+        self.addCleanup(shutil.rmtree, self.root, True)
+        (self.root / 'state').mkdir(mode=0o700)
+        project = str(self.root / 'repo')
+        Path(project).mkdir(mode=0o700)
+        (self.root / 'config.json').write_text(json.dumps({'projects': [
+            {'name': 'alpha', 'repo': 'example-owner/alpha', 'directory': project, 'enabled': True}]}), encoding='utf-8')
+        self.project = project
+        self.lookups = []
+
+    def _runtime_call(self, install_root, method, path, **kwargs):
+        sid = path.rsplit('/', 1)[-1]
+        self.lookups.append(sid)
+        if sid == self.BROKEN:
+            raise mgmt.RuntimeUnavailable('runtime went away')
+        directory = self.project if sid == self.IN else '/home/example/elsewhere'
+        return {'data': {'id': sid, 'location': {'directory': directory}}}
+
+    def _events(self, sids):
+        """Run session_events against a loopback server that sends one notification per id, then closes."""
+        import http.server
+        import threading
+        body = ''.join(f'data: {json.dumps({"id": f"evt{i}", "type": "session.updated", "data": {"sessionID": s}})}\n\n'
+                       for i, s in enumerate(sids)).encode('utf-8')
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/event-stream')
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.addCleanup(server.server_close)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.shutdown)
+        url = f'http://127.0.0.1:{server.server_address[1]}'
+        with mock.patch('managed_runtime.live_endpoint', return_value=(url, 'pw')), \
+                mock.patch.object(mgmt, 'runtime_call', side_effect=self._runtime_call):
+            return list(mgmt.session_events(self.root, lambda: True, 30))
+
+    def test_an_in_scope_session_is_looked_up_once_and_an_out_of_scope_one_is_never_forwarded(self):
+        out = self._events([self.IN, self.OUT, self.IN, self.IN, self.OUT])
+        forwarded = [e['sessionID'] for e in out if e.get('sessionID')]
+        self.assertEqual(forwarded, [self.IN, self.IN, self.IN], 'only the in-scope events are forwarded, each')
+        self.assertEqual(self.lookups.count(self.IN), 1, 'the scope verdict is cached for this connection')
+        self.assertEqual(self.lookups.count(self.OUT), 1, 'a negative verdict is cached as well')
+        self.assertEqual(out[0], {'type': 'connected'})
+
+    def test_a_failed_lookup_ends_the_stream_and_is_never_forwarded_or_cached(self):
+        out = self._events([self.BROKEN, self.IN])
+        self.assertFalse(any(e.get('sessionID') == self.BROKEN for e in out), 'an unknown session is never forwarded')
+        self.assertEqual(out[-1], {'type': 'unavailable'}, 'the stream ends honestly when the lookup fails')
+        self.assertEqual(self.lookups, [self.BROKEN], 'a failed lookup ends the stream before anything else runs')
+
+
 class ProviderSecretGuardTests(ProviderRuntimeFixture):
     """Every path that could move or orphan a stored secret is refused, with runtime_call stubbed (no network)."""
 
@@ -1520,6 +1590,31 @@ class ProviderSecretGuardTests(ProviderRuntimeFixture):
                 mgmt.provider_delete(self.root, 'local')
         self.assertEqual([c for c in self.calls if c[0] == 'DELETE'], [],
                          'the document check runs before any credential is destroyed')
+
+    def test_shared_scrub_covers_every_credential_shape_and_the_runtime_secret(self):
+        """Issue #125: one redaction helper for logs, session text and troubleshooting. Each shape is removed."""
+        cases = {
+            'ghp_abcdefghijklmnop': 'github token',
+            'gho_abcdefghijklmnop': 'github oauth',
+            'github_pat_11ABCDEFG0123456789_xyz': 'fine-grained pat',
+            'key sk-proj-abcdefgh12345678 end': 'openai-style key',
+            'AKIAABCDEFGHIJKLMNOP': 'aws access key',
+            '-----BEGIN RSA PRIVATE KEY-----\nMIIB\n-----END RSA PRIVATE KEY-----': 'pem block',
+            'password=hunter2': 'password assignment',
+            'api_key: zzz': 'api key assignment',
+            'https://user:pw@example.test/x': 'url userinfo',
+            'Authorization: Bearer abc.def': 'bearer',
+            'Basic dXNlcjpwYXNz': 'basic',
+            'leak RUNTIME-SECRET-VALUE here': 'runtime secret',
+        }
+        for text, label in cases.items():
+            with self.subTest(label):
+                out = mgmt._scrub_secrets(text, ['RUNTIME-SECRET-VALUE'])
+                for secret in ('abcdefghijklmnop', 'sk-proj-abcdefgh', 'AKIAABCDEFGHIJKLMNOP', 'MIIB', 'hunter2',
+                               'zzz', 'pw@', 'abc.def', 'dXNlcjpwYXNz', 'RUNTIME-SECRET-VALUE'):
+                    self.assertNotIn(secret, out, label)
+        self.assertEqual(len(mgmt._scrub_secrets('a' * 900)), 500, 'the runtime-error cut stays at 500 characters')
+        self.assertEqual(len(mgmt._scrub_secrets('a' * 900, limit=120)), 120)
 
     def test_a_runtime_message_that_repeats_the_submitted_key_is_scrubbed(self):
         """The key is stripped before binding, and a runtime error that repeats it is scrubbed."""

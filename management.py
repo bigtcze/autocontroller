@@ -22,6 +22,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -753,6 +754,8 @@ def engram(install_root: Path) -> dict:
     """lifecycle.engram_diagnostics with the controller unit state (None when unreadable). Never starts Engram.
 
     The controller unit is the one lifecycle's engram_expected reads (a clean controller stop is not an Engram fault).
+    The document is scrubbed here, once, with the runtime secrets: the recorded failure text is written unredacted by
+    memory.Runtime.record, and this route is a managed diagnostic surface (issue #125).
     """
     import lifecycle
     try:
@@ -760,7 +763,8 @@ def engram(install_root: Path) -> dict:
     except (lifecycle.LifecycleError, OSError) as exc:
         raise _refusal(exc) from exc
     # `phase` is copied from the health file, which lifecycle does not type-check: a non-string reads as unknown.
-    return {**doc, 'phase': _text(doc.get('phase'))}
+    doc = {**doc, 'phase': _text(doc.get('phase'))}
+    return _scrub_value(doc, _runtime_secrets(install_root))
 
 
 def _log_folder(install_root: Path, name: str) -> Path | None:
@@ -2041,6 +2045,618 @@ def _runtime_http_error(exc):
     return ProviderError(message or f'runtime refused the request (HTTP {exc.code})')
 
 
+# ---------------------------------------------------------------- sessions (issue #125, slice A)
+# Read-only views of OpenCode sessions through runtime_call. Scope: a session is exposed only when its directory is
+# inside a configured project directory; anything else is NotFound. Unknown shapes normalize to None, never a crash.
+
+SESSION_PAGE_DEFAULT = 50
+SESSION_PAGE_MAX = 200
+SESSION_TEXT_BYTES = 4000
+SESSION_MESSAGES_DEFAULT = 100
+SESSION_MESSAGES_MAX = 500
+SESSION_CHILD_MAX = 50
+SESSION_ID = re.compile(r'ses_[A-Za-z0-9]{6,64}')
+SESSION_ROLES = frozenset({'orchestrator', 'fixer', 'oracle', 'designer', 'explorer'})
+SESSION_CURSOR = re.compile(r'[A-Za-z0-9_=-]{1,512}')
+SESSION_FILTER_LIMIT = 200
+
+
+def _session_id(value) -> str:
+    if not isinstance(value, str) or not SESSION_ID.fullmatch(value):
+        raise NotFound('no such session')
+    return value
+
+
+_NO_CUT = 1 << 30
+
+
+def _cap(value, secrets=(), limit: int = SESSION_TEXT_BYTES):
+    """Redact first (so a secret cannot straddle the cut), then cap by UTF-8 bytes; (value, truncated)."""
+    if not isinstance(value, str):
+        return None, False
+    clean = _scrub_secrets(value, secrets, limit=_NO_CUT)
+    raw = clean.encode('utf-8')
+    if len(raw) <= limit:
+        return clean, False
+    return raw[:limit].decode('utf-8', 'ignore'), True
+
+
+def _runtime_secrets(install_root: Path) -> tuple:
+    """The live runtime's password, for redaction only. Empty when the runtime record cannot be read."""
+    import managed_runtime
+    try:
+        return (managed_runtime.live_endpoint(install_root)[1],)
+    except Exception:
+        return ()
+
+
+def _int_or_none(value):
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _in_scope(install_root: Path, directory) -> str | None:
+    """The configured project name whose directory contains `directory`, or None (out of scope)."""
+    if not isinstance(directory, str) or not os.path.isabs(directory):
+        return None
+    target = os.path.normpath(directory)
+    doc = _json_file(install_root / 'config.json')
+    entries = doc.get('projects') if isinstance(doc, dict) else None
+    for entry in entries if isinstance(entries, list) else []:
+        if not isinstance(entry, dict) or not isinstance(entry.get('directory'), str):
+            continue
+        root = os.path.normpath(entry['directory'])
+        if os.path.isabs(root) and (target == root or target.startswith(root.rstrip(os.sep) + os.sep)):
+            return entry.get('name') if isinstance(entry.get('name'), str) else None
+    return None
+
+
+def _session_directory(doc: dict):
+    location = doc.get('location')
+    if isinstance(location, dict) and isinstance(location.get('directory'), str):
+        return location['directory']
+    return doc.get('directory') if isinstance(doc.get('directory'), str) else None
+
+
+def _normalize_session(doc: dict, project: str, secrets=()) -> dict:
+    """One OpenCode session envelope (pinned 2.5.1 shape) as the API view. Missing or odd fields are None."""
+    time_doc = doc.get('time') if isinstance(doc.get('time'), dict) else {}
+    tokens = doc.get('tokens') if isinstance(doc.get('tokens'), dict) else {}
+    cache = tokens.get('cache') if isinstance(tokens.get('cache'), dict) else {}
+    model = doc.get('model') if isinstance(doc.get('model'), dict) else {}
+    title, title_cut = _cap(doc.get('title'), secrets, 500)
+    # The controller's guarded title: "<project> <kind> #<n> [guard:<a>-<b>]". Parsed only from a configured project.
+    ticket = None
+    match = re.search(r'#(\d+)\s+\[guard:\d+-\d+\]$', title or '')
+    if match:
+        ticket = int(match.group(1))
+    cost = doc.get('cost')
+    return {
+        'id': doc.get('id') if isinstance(doc.get('id'), str) else None,
+        'parent_id': doc.get('parentID') if isinstance(doc.get('parentID'), str) else None,
+        'project': project,
+        'directory': _session_directory(doc),
+        'title': title, 'title_truncated': title_cut,
+        'role': doc.get('agent') if doc.get('agent') in SESSION_ROLES else None,
+        'model': {'id': _text(model.get('id')), 'provider': _text(model.get('providerID')),
+                  'variant': _text(model.get('variant'))},
+        'outcome': _text(doc.get('outcome')),
+        'timing': {'created': _int_or_none(time_doc.get('created')), 'updated': _int_or_none(time_doc.get('updated')),
+                   'busy': _int_or_none(time_doc.get('busy')), 'idle': _int_or_none(time_doc.get('idle'))},
+        # Tokens and cost only when the runtime reports them (a zero-token session still reports zeros).
+        'tokens': None if not tokens else {'input': _int_or_none(tokens.get('input')),
+                                           'output': _int_or_none(tokens.get('output')),
+                                           'reasoning': _int_or_none(tokens.get('reasoning')),
+                                           'cache_read': _int_or_none(cache.get('read')),
+                                           'cache_write': _int_or_none(cache.get('write'))},
+        'cost': cost if isinstance(cost, (int, float)) and not isinstance(cost, bool) else None,
+        'ticket': ticket,
+    }
+
+
+def _session_doc(install_root: Path, session_id: str) -> dict:
+    """The session envelope when it is in scope; NotFound otherwise (out of scope and unknown look the same)."""
+    raw = runtime_call(install_root, 'GET', f'/api/session/{session_id}', timeout=RUNTIME_TIMEOUT)
+    doc = raw.get('data') if isinstance(raw, dict) else None
+    if not isinstance(doc, dict) or _in_scope(install_root, _session_directory(doc)) is None:
+        raise NotFound('no such session')
+    return doc
+
+
+def _association(install_root: Path, project: str, session_id: str) -> dict | None:
+    """The controller's own association: the pending execution marker's session (controller work) and the checkpoint
+    PR. Read through lifecycle's project views, the same source as project_diagnostics. None when not controller work."""
+    import lifecycle
+    store, _problem = _open_store(install_root)
+    if store is None:
+        return None
+    try:
+        views = lifecycle._project_views(store, project)
+    except Exception:
+        return None
+    finally:
+        store.close()
+    marker = views.get('marker')
+    if not isinstance(marker, dict) or marker.get('session_id') != session_id:
+        return None
+    checkpoint = views.get('checkpoint') or {}
+    return {'kind': _text(checkpoint.get('kind')), 'number': _int_or_none(checkpoint.get('number')),
+            'pr_number': _int_or_none(checkpoint.get('pr_number'))}
+
+
+def session_list(install_root: Path, *, project: str | None = None, cursor: str | None = None,
+                 limit: int = SESSION_PAGE_DEFAULT) -> dict:
+    """GET sessions: configured-project sessions only, cursor-paginated. Runtime down => RuntimeUnavailable.
+
+    The runtime lists every session of its own; out-of-scope rows are dropped here, so a page can hold fewer
+    than `limit` items. `cursor` continues the runtime's own listing.
+    """
+    if not 1 <= limit <= SESSION_PAGE_MAX:
+        raise ManagementError(f'limit must be 1..{SESSION_PAGE_MAX}')
+    if cursor is not None and not SESSION_CURSOR.fullmatch(cursor):
+        raise ManagementError('invalid cursor')
+    wanted = None
+    if project is not None:
+        wanted = _project_entry(install_root, project)['name']
+    params = {'limit': limit, **({'cursor': cursor} if cursor else {})}
+    doc = runtime_call(install_root, 'GET', '/api/session', timeout=RUNTIME_TIMEOUT,
+                       query=urllib.parse.urlencode(params))
+    rows = doc.get('data') if isinstance(doc, dict) and isinstance(doc.get('data'), list) else []
+    secrets = _runtime_secrets(install_root)
+    items = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        project_name = _in_scope(install_root, _session_directory(row))
+        if project_name is None or (wanted is not None and project_name != wanted):
+            continue
+        items.append(_normalize_session(row, project_name, secrets))
+    nxt = doc.get('cursor', {}).get('next') if isinstance(doc, dict) and isinstance(doc.get('cursor'), dict) else None
+    return {'items': items, 'cursor': nxt if isinstance(nxt, str) else None,
+            'truncated': isinstance(nxt, str)}
+
+
+def session_detail(install_root: Path, session_id: str) -> dict:
+    """GET sessions/{id}: one in-scope session, its pr/ticket association and a bounded child tree."""
+    sid = _session_id(session_id)
+    doc = _session_doc(install_root, sid)
+    project = _in_scope(install_root, _session_directory(doc))
+    secrets = _runtime_secrets(install_root)
+    view = _normalize_session(doc, project, secrets)
+    children = runtime_call(install_root, 'GET', '/api/session', timeout=RUNTIME_TIMEOUT,
+                            query=urllib.parse.urlencode({'parentID': sid, 'limit': SESSION_CHILD_MAX}))
+    rows = children.get('data') if isinstance(children, dict) and isinstance(children.get('data'), list) else []
+    child_items = []
+    for row in rows:
+        if isinstance(row, dict) and _in_scope(install_root, _session_directory(row)) == project:
+            child_items.append(_normalize_session(row, project, secrets))
+    association = _association(install_root, project, sid)
+    return {'session': view, 'children': child_items,
+            'children_truncated': len(rows) >= SESSION_CHILD_MAX,
+            'controller_work': association is not None,
+            'pr_number': association.get('pr_number') if association else None,
+            'ticket': view['ticket'], 'ticket_source': 'title' if view['ticket'] is not None else None}
+
+
+_MESSAGE_TYPES = frozenset({'user', 'assistant', 'idle', 'synthetic', 'compaction'})
+
+
+def _normalize_part(part: dict, secrets=()) -> dict:
+    """One assistant content part. Tool parts keep input and output (redacted, capped); unknown kinds keep only type."""
+    kind = part.get('type') if isinstance(part.get('type'), str) else None
+    if kind in ('text', 'reasoning'):
+        text, cut = _cap(part.get('text'), secrets)
+        return {'type': kind, 'text': text, 'truncated': cut}
+    if kind == 'tool':
+        state = part.get('state') if isinstance(part.get('state'), dict) else {}
+        output_parts = state.get('content') if isinstance(state.get('content'), list) else []
+        output = '\n'.join(p['text'] for p in output_parts
+                           if isinstance(p, dict) and isinstance(p.get('text'), str))
+        out_text, out_cut = _cap(output, secrets)
+        error = state.get('error')
+        message = error.get('message') if isinstance(error, dict) else error
+        error_text, _ = _cap(message, secrets, 1000)
+        metadata = state.get('metadata') if isinstance(state.get('metadata'), dict) else {}
+        input_doc = state.get('input') if isinstance(state.get('input'), dict) else None
+        return {'type': 'tool', 'name': _text(part.get('name')), 'status': _text(state.get('status')),
+                'input': _scrub_value(input_doc, secrets), 'output': out_text, 'output_truncated': out_cut,
+                'error': error_text, 'exit': _int_or_none(metadata.get('exit'))}
+    return {'type': kind}
+
+
+def _scrub_value(value, secrets=()):
+    """A JSON value with every string redacted (tool input is shown as-is, so its strings must be scrubbed)."""
+    if isinstance(value, str):
+        return _scrub_secrets(value, secrets, limit=SESSION_TEXT_BYTES)
+    if isinstance(value, dict):
+        return {str(k)[:200]: _scrub_value(v, secrets) for k, v in list(value.items())[:100]}
+    if isinstance(value, list):
+        return [_scrub_value(v, secrets) for v in value[:100]]
+    if isinstance(value, (int, float, bool)) or value is None:
+        return value
+    return None
+
+
+def _normalize_message(doc: dict, secrets=()) -> dict:
+    kind = doc.get('type') if doc.get('type') in _MESSAGE_TYPES else None
+    time_doc = doc.get('time') if isinstance(doc.get('time'), dict) else {}
+    model = doc.get('model') if isinstance(doc.get('model'), dict) else {}
+    parts = doc.get('content') if isinstance(doc.get('content'), list) else []
+    if kind == 'user' and isinstance(doc.get('text'), str):
+        text, cut = _cap(doc['text'], secrets)
+        content = [{'type': 'text', 'text': text, 'truncated': cut}]
+    else:
+        content = [_normalize_part(p, secrets) for p in parts[:100] if isinstance(p, dict)]
+    error = doc.get('error') if isinstance(doc.get('error'), dict) else None
+    error_view = None
+    if error is not None:
+        error_view = {'type': _text(error.get('type')), 'status': _int_or_none(error.get('status')),
+                      'message': _cap(error.get('message'), secrets, 1000)[0]}
+    return {'id': _text(doc.get('id')), 'type': kind,
+            'role': doc.get('agent') if doc.get('agent') in SESSION_ROLES else None,
+            'model': {'id': _text(model.get('id')), 'variant': _text(model.get('variant'))},
+            'time': {'created': _int_or_none(time_doc.get('created')), 'completed': _int_or_none(time_doc.get('completed'))},
+            'finish': _text(doc.get('finish')), 'error': error_view, 'content': content}
+
+
+def session_messages(install_root: Path, session_id: str, *, cursor: str | None = None,
+                     limit: int = SESSION_MESSAGES_DEFAULT) -> dict:
+    sid = _session_id(session_id)
+    _session_doc(install_root, sid)
+    if not 1 <= limit <= SESSION_MESSAGES_MAX:
+        raise ManagementError(f'limit must be 1..{SESSION_MESSAGES_MAX}')
+    if cursor is not None and not SESSION_CURSOR.fullmatch(cursor):
+        raise ManagementError('invalid cursor')
+    params = {'limit': limit, 'order': 'asc', **({'cursor': cursor} if cursor else {})}
+    doc = runtime_call(install_root, 'GET', f'/api/session/{sid}/message', timeout=RUNTIME_TIMEOUT,
+                       query=urllib.parse.urlencode(params))
+    rows = doc.get('data') if isinstance(doc, dict) and isinstance(doc.get('data'), list) else []
+    nxt = doc.get('cursor', {}).get('next') if isinstance(doc, dict) and isinstance(doc.get('cursor'), dict) else None
+    secrets = _runtime_secrets(install_root)
+    return {'items': [_normalize_message(r, secrets) for r in rows if isinstance(r, dict)],
+            'cursor': nxt if isinstance(nxt, str) else None,
+            'truncated': isinstance(nxt, str)}
+
+
+SESSION_EVENT_IDLE_SECONDS = 5
+SESSION_SCOPE_CACHE_MAX = 512  # per connection: bounded memory on a long-lived stream
+
+
+def session_events(install_root: Path, still_open, max_seconds: float):
+    """Live notifications for in-scope sessions over one connection to the runtime's /api/event. Nothing is stored.
+
+    Yields {'type': 'connected'} first, then {'type': <runtime event type>, 'sessionID': <id>} for in-scope sessions
+    only, None on an idle tick (so the caller can re-check its connection), and {'type': 'unavailable'} before the
+    generator ends when the runtime cannot be reached or its stream fails. Ends when `still_open()` turns False
+    or after `max_seconds`.
+    """
+    import base64
+    import managed_runtime
+    try:
+        url, password = managed_runtime.live_endpoint(install_root)
+    except Exception:
+        yield {'type': 'unavailable'}
+        return
+    token = base64.b64encode(f'opencode:{password}'.encode('utf-8')).decode('ascii')
+    request = urllib.request.Request(url + '/api/event', headers={'Authorization': 'Basic ' + token,
+                                                                  'Accept': 'text/event-stream'})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        response = opener.open(request, timeout=SESSION_EVENT_IDLE_SECONDS)
+    except (urllib.error.URLError, OSError, ValueError):
+        yield {'type': 'unavailable'}
+        return
+    started = time.monotonic()
+    scope: dict[str, bool] = {}  # this connection's scope verdicts only: never shared, never persisted
+    yield {'type': 'connected'}
+    with response:
+        while still_open() and time.monotonic() - started < max_seconds:
+            try:
+                line = response.readline()
+            except TimeoutError:
+                yield None
+                continue
+            except OSError:
+                yield {'type': 'unavailable'}
+                return
+            if not line:
+                yield {'type': 'unavailable'}
+                return
+            if not line.startswith(b'data:'):
+                continue
+            try:
+                event = json.loads(line[5:].decode('utf-8'))
+            except (UnicodeDecodeError, ValueError, RecursionError):
+                continue
+            data = event.get('data') if isinstance(event, dict) else None
+            sid = data.get('sessionID') if isinstance(data, dict) else None
+            kind = event.get('type') if isinstance(event, dict) else None
+            if not isinstance(sid, str) or not SESSION_ID.fullmatch(sid) or not isinstance(kind, str):
+                continue
+            # Scope decisions are cached for this one connection only (local, never shared or persisted), so a busy
+            # stream does not make one runtime call per event. Only definitive answers are cached: an in-scope session
+            # or a not-found/out-of-scope one. A failed lookup ends the stream as unavailable and caches nothing, so an
+            # unknown session is never forwarded. Past SESSION_SCOPE_CACHE_MAX ids, lookups simply run again.
+            if sid in scope:
+                verdict = scope[sid]
+            else:
+                try:
+                    _session_doc(install_root, sid)
+                    verdict = True
+                except NotFound:
+                    verdict = False
+                except RuntimeUnavailable:
+                    yield {'type': 'unavailable'}
+                    return
+                if len(scope) < SESSION_SCOPE_CACHE_MAX:
+                    scope[sid] = verdict
+            if verdict:
+                yield {'type': kind[:80], 'sessionID': sid}
+
+
+def session_diff(install_root: Path, session_id: str) -> dict:
+    sid = _session_id(session_id)
+    _session_doc(install_root, sid)
+    doc = runtime_call(install_root, 'GET', f'/api/session/{sid}/diff', timeout=RUNTIME_TIMEOUT)
+    rows = doc.get('data') if isinstance(doc, dict) and isinstance(doc.get('data'), list) else []
+    secrets = _runtime_secrets(install_root)
+    files = []
+    for row in rows[:200]:
+        if not isinstance(row, dict):
+            continue
+        patch, cut = _cap(row.get('patch'), secrets, 64 * 1024)
+        files.append({'file': _text(row.get('file')), 'status': _text(row.get('status')),
+                      'additions': _int_or_none(row.get('additions')), 'deletions': _int_or_none(row.get('deletions')),
+                      'patch': patch, 'patch_truncated': cut})
+    return {'files': files, 'truncated': len(rows) > 200}
+
+
+# ---------------------------------------------------------------- unified logs and troubleshooting (issue #125, slice A)
+# Read-only. journalctl runs as a fixed argv (never a shell); every filter is validated before argv is built, so no
+# value can become an option. Stdout is bounded and the call has a timeout; failure is `available: false`, not a 500.
+
+LOG_UNITS = {'controller': UNIT_CONTROLLER, 'runtime': UNIT_RUNTIME, 'web': UNIT_WEB}
+LOG_SOURCES = frozenset({'controller', 'runtime', 'web', 'engram'})
+LOG_LIMIT_DEFAULT = 200
+LOG_LIMIT_MAX = 500
+LOG_MESSAGE_BYTES = 2000
+LOG_STDOUT_BYTES = 4 * 1024 * 1024
+LOG_TIMEOUT = 10
+LOG_SEVERITY = {'emerg': 0, 'alert': 1, 'crit': 2, 'err': 3, 'error': 3, 'warning': 4, 'warn': 4,
+                'notice': 5, 'info': 6, 'debug': 7}
+LOG_TIME = re.compile(r'[0-9][0-9A-Za-z :.,+-]{0,63}')
+LOG_CURSOR = re.compile(r's=[0-9a-f]{1,64};[ -~]{0,512}')
+_LOG_WORD = re.compile(r'\b(EMERG|ALERT|CRIT|ERROR|ERR|WARNING|WARN|NOTICE|INFO|DEBUG)\b')
+
+
+def _log_severity_filter(value) -> int | None:
+    """The numeric PRIORITY ceiling for `severity=<name>` (entries at or above it in severity)."""
+    if value is None:
+        return None
+    if not isinstance(value, str) or value.lower() not in LOG_SEVERITY:
+        raise ManagementError('invalid severity')
+    return LOG_SEVERITY[value.lower()]
+
+
+def _log_level(entry: dict) -> tuple[int | None, str | None]:
+    """(PRIORITY, LEVEL word) of one journal entry; each is None when absent or unreadable."""
+    priority = entry.get('PRIORITY')
+    try:
+        number = int(priority) if priority is not None else None
+    except (TypeError, ValueError):
+        number = None
+    word = None
+    message = entry.get('MESSAGE') if isinstance(entry.get('MESSAGE'), str) else ''
+    match = _LOG_WORD.search(message)
+    if match:
+        word = match.group(1)
+    return number, word
+
+
+def _log_entry_view(entry: dict, source: str, secrets) -> dict | None:
+    """One journal entry in the API shape. Redacted and capped. None for a malformed row."""
+    cursor = entry.get('__CURSOR')
+    if not isinstance(cursor, str):
+        return None
+    number, word = _log_level(entry)
+    raw_message = entry.get('MESSAGE')
+    if isinstance(raw_message, list):
+        raw_message = bytes(raw_message).decode('utf-8', 'replace') if all(isinstance(b, int) for b in raw_message) else ''
+    message, cut = _cap(raw_message if isinstance(raw_message, str) else '', secrets, LOG_MESSAGE_BYTES)
+    try:
+        realtime = int(entry.get('__REALTIME_TIMESTAMP'))
+    except (TypeError, ValueError):
+        realtime = None
+    return {'cursor': cursor, 'time': realtime, 'source': source, 'priority': number, 'level': word,
+            'message': message, 'truncated': cut}
+
+
+def _log_matches(view: dict, *, severity_max: int | None, project: str | None) -> bool:
+    """Severity: PRIORITY (0 most severe) when present, else the LEVEL word in the message. Project: the configured
+    name as a whole word in the message (the controller prefixes its lines with the project name)."""
+    if severity_max is not None:
+        if view['priority'] is not None:
+            if view['priority'] > severity_max:
+                return False
+        else:
+            word = (view['level'] or '').lower()
+            rank = LOG_SEVERITY.get(word)
+            if rank is None or rank > severity_max:
+                return False
+    if project is not None and not re.search(r'(?<![A-Za-z0-9_.-])' + re.escape(project) + r'(?![A-Za-z0-9_.-])',
+                                             view['message']):
+        return False
+    return True
+
+
+def _journal_argv(units: list[str], *, since: str | None, until: str | None, after: str | None,
+                  older: str | None, limit: int) -> list[str]:
+    """One fixed argv. `older` starts at that cursor walking newest-first (paging back); `after` continues forward
+    (live tail). Every value is validated by the caller and passed as one `--name=value` token, never a separate word."""
+    # _SYSTEMD_USER_UNIT is needed for source attribution; --output-fields limits what is printed, so it must be listed.
+    argv = ['journalctl', '--user', '-o', 'json', '--no-pager',
+            '--output-fields=MESSAGE,PRIORITY,__REALTIME_TIMESTAMP,_SYSTEMD_USER_UNIT',
+            f'--lines={limit}', '--reverse']
+    for unit in units:
+        argv.append(f'--unit={unit}')
+    if since is not None:
+        argv.append(f'--since={since}')
+    if until is not None:
+        argv.append(f'--until={until}')
+    if older is not None:
+        argv.append(f'--cursor={older}')
+    if after is not None:
+        argv.append(f'--after-cursor={after}')
+    return argv
+
+
+def _run_journal(argv: list[str]) -> tuple[list | None, str | None]:
+    """(entries, None) on success; (None, reason) when journalctl is missing, times out or its output is unusable."""
+    import shutil
+    if shutil.which(argv[0]) is None:
+        return None, 'journalctl not found'
+    try:
+        proc = subprocess.run(argv, capture_output=True, timeout=LOG_TIMEOUT, check=False, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        return None, 'journal read timed out'
+    except OSError:
+        return None, 'journal could not be started'
+    if proc.returncode != 0:
+        return None, 'journal unreadable'
+    if len(proc.stdout) > LOG_STDOUT_BYTES:
+        return None, 'journal output too large'
+    entries = []
+    for line in proc.stdout.decode('utf-8', 'replace').splitlines():
+        if not line.strip():
+            continue
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(entry, dict):
+            entries.append(entry)
+    return entries, None
+
+
+def logs_read(install_root: Path, *, sources=None, project=None, severity=None, since=None, until=None,
+              after=None, older=None, limit: int = LOG_LIMIT_DEFAULT) -> dict:
+    """GET logs: newest first, filtered, bounded. Sources: controller, runtime, web, engram (controller's Engram lines).
+
+    `older` is the journal cursor of the oldest entry of the previous page; `after` continues a live tail forward.
+    """
+    if not 1 <= limit <= LOG_LIMIT_MAX:
+        raise ManagementError(f'limit must be 1..{LOG_LIMIT_MAX}')
+    wanted = set(LOG_SOURCES if sources is None else sources)
+    if not wanted <= LOG_SOURCES or not wanted:
+        raise ManagementError('invalid sources')
+    for name, value in (('since', since), ('until', until)):
+        if value is not None and (not isinstance(value, str) or not LOG_TIME.fullmatch(value)):
+            raise ManagementError(f'invalid {name}')
+    for name, value in (('older', older), ('after', after)):
+        if value is not None and (not isinstance(value, str) or not LOG_CURSOR.fullmatch(value)):
+            raise ManagementError(f'invalid {name} cursor')
+    if older is not None and after is not None:
+        raise ManagementError('older and after cannot be combined')
+    severity_max = _log_severity_filter(severity)
+    canonical = None if project is None else _project_entry(install_root, project)['name']
+    units = sorted({LOG_UNITS[s] for s in wanted if s in LOG_UNITS} | ({UNIT_CONTROLLER} if 'engram' in wanted else set()))
+    secrets = _runtime_secrets(install_root)
+    argv = _journal_argv(units, since=since, until=until, after=after, older=older, limit=limit)
+    entries, problem = _run_journal(argv)
+    if entries is None:
+        return {'available': False, 'reason': problem, 'items': [], 'older': None, 'truncated': False}
+    # `--cursor=` (used for `older`) starts AT the named entry, so the boundary entry comes back first. Drop it: the
+    # previous page already returned it, so every page is exclusive of its boundary and no entry repeats or is skipped.
+    raw_count = len(entries)
+    if older is not None and entries and entries[0].get('__CURSOR') == older:
+        entries = entries[1:]
+    items = []
+    for entry in entries:
+        source = _log_source(entry, wanted)
+        if source is None:
+            continue
+        view = _log_entry_view(entry, source, secrets)
+        if view is None or not _log_matches(view, severity_max=severity_max, project=canonical):
+            continue
+        items.append(view)
+    # A full journal page means there may be older entries; the next page starts at the oldest entry returned here.
+    truncated = raw_count >= limit
+    return {'available': True, 'reason': None, 'items': items,
+            'older': entries[-1].get('__CURSOR') if truncated and entries else None,
+            'truncated': truncated}
+
+
+def _log_source(entry: dict, wanted: set) -> str | None:
+    """The source of one entry: the controller unit's Engram lines are source `engram`; other units keep their name."""
+    unit = entry.get('_SYSTEMD_USER_UNIT')
+    if unit == UNIT_CONTROLLER:
+        message = entry.get('MESSAGE') if isinstance(entry.get('MESSAGE'), str) else ''
+        if 'engram' in message.lower():
+            return 'engram' if 'engram' in wanted else None
+        return 'controller' if 'controller' in wanted else None
+    for name, value in LOG_UNITS.items():
+        if unit == value:
+            return name if name in wanted else None
+    return None
+
+
+def troubleshooting(install_root: Path, now: float | None = None) -> dict:
+    """GET troubleshooting: fault-isolated sections. Each piece is its own try; a failure is unknown, never a 500.
+
+    Passive: reads status, Engram diagnostics, the lock and per-project diagnostics. Never writes, tests or starts.
+    """
+    import managed_runtime
+    now = time.time() if now is None else now
+    out = {'generated_at': int(now)}
+
+    def section(name, fn):
+        try:
+            out[name] = fn()
+        except Exception as exc:
+            out[name] = {'state': 'unknown', 'reason': exc.__class__.__name__}
+
+    section('status', lambda: status(install_root, now))
+    section('engram', lambda: engram(install_root))
+
+    def versions():
+        lock = managed_runtime.load_lock(install_root)
+        return {name: {'version': comp.get('version')} for name, comp in lock.get('components', {}).items()
+                if isinstance(comp, dict)}
+
+    section('components', versions)
+
+    def runtime_section():
+        try:
+            return {'state': 'live', **runtime_probe(install_root)}
+        except RuntimeUnavailable as exc:
+            return {'state': 'unavailable', 'reason': str(exc)[:200]}
+
+    section('runtime', runtime_section)
+    section('controller', lambda: {'unit': _unit_summary(unit_state(UNIT_CONTROLLER))})
+
+    def project_rows():
+        rows = []
+        for entry in projects(install_root, now):
+            name = entry['name']
+            row = {'name': name, 'state': entry['state']}
+            try:
+                diag = project_diagnostics(install_root, name, now)
+                row['recovery'] = {'pending': diag.get('recovery_request', {}).get('pending'),
+                                   'latest_result': diag.get('recovery_request', {}).get('latest_result')}
+            except ManagementError as exc:
+                row['recovery'] = {'state': 'unknown', 'reason': str(exc)[:200]}
+            rows.append(row)
+        return rows
+
+    section('projects', project_rows)
+
+    def latest_errors():
+        logs = logs_read(install_root, severity='err', limit=20)
+        return {'available': logs['available'], 'reason': logs['reason'], 'items': logs['items']}
+
+    section('logs', latest_errors)
+    return out
+
+
 # ---------------------------------------------------------------- settings (slice B)
 # One write path for the form (PATCH) and the advanced JSON (PUT): load under the locks, restore redacted
 # placeholders from the current document, refuse identity and project add/remove, validate, then CAS-write.
@@ -2569,12 +3185,35 @@ def _mcp_secret_values(entry) -> list:
     return [v for v in values if len(v) >= 4]
 
 
-def _scrub_secrets(text: str, secrets_list=()) -> str:
-    """Runtime error text with stored secret values and bearer/basic credentials removed, cut to 500 characters."""
-    for value in sorted(secrets_list, key=len, reverse=True):
+_TOKEN_PATTERNS = (
+    re.compile(r'gh[pousr]_[A-Za-z0-9]{8,}'),
+    re.compile(r'github_pat_[A-Za-z0-9_]{8,}'),
+    re.compile(r'\bsk-[A-Za-z0-9_-]{8,}'),
+    re.compile(r'\bAKIA[0-9A-Z]{16}\b'),
+    re.compile(r'-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----', re.S),
+    re.compile(r'(?i)\b(password|passwd|token|api_key|apikey|secret)(\s*[=:]\s*)[^\s,;&\'"]+'),
+    re.compile(r'(?i)\b([a-z][a-z0-9+.-]*://)[^\s/@]+@'),
+)
+
+
+def _scrub_secrets(text: str, secrets_list=(), *, limit: int = 500) -> str:
+    """Text with stored secret values, credential-shaped tokens, bearer/basic credentials and URL userinfo removed.
+
+    One helper for every new surface (logs, session text, troubleshooting). The runtime-error caller keeps its 500-char
+    cut; `limit` lets the log and session callers choose their own cap. Non-strings are never returned as-is.
+    """
+    text = str(text)
+    for value in sorted((v for v in secrets_list if isinstance(v, str) and len(v) >= 4), key=len, reverse=True):
         text = text.replace(value, REDACTED)
+    for pattern in _TOKEN_PATTERNS:
+        if pattern.groups == 2:
+            text = pattern.sub(lambda m: m.group(1) + m.group(2) + REDACTED, text)
+        elif pattern.groups == 1:
+            text = pattern.sub(lambda m: m.group(1) + REDACTED + '@', text)
+        else:
+            text = pattern.sub(REDACTED, text)
     text = re.sub(r'(?i)(bearer|basic)\s+[A-Za-z0-9._~+/=-]+', r'\1 ' + REDACTED, text)
-    return text[:500]
+    return text[:limit]
 
 
 def _scrubbed_runtime_error(exc: ProviderError, entry) -> ProviderError:
