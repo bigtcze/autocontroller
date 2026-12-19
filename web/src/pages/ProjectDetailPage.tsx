@@ -35,18 +35,21 @@ export function ProjectDetailPage() {
   const enabled = listed?.enabled ?? false;
   const controllerRunning = status.data?.controller.running === true;
 
-  if (status.isPending || projects.isPending || recovery.isPending) {
+  if (status.isPending || projects.isPending) {
     return <LoadingState />;
-  }
-  if (recovery.isError) {
-    return <ErrorState error={recovery.error} onRetry={() => void recovery.refetch()} />;
   }
   if (projects.isError) {
     return <ErrorState error={projects.error} onRetry={() => void projects.refetch()} />;
   }
-  // A project missing from the list is not found; it is not "disabled".
+  // Checked before recovery: the backend 404s recovery for an unknown project, which is not found, not an error.
   if (!listed) {
     return <Notice tone="error">{t('error.notFound')}</Notice>;
+  }
+  if (recovery.isPending) {
+    return <LoadingState />;
+  }
+  if (recovery.isError) {
+    return <ErrorState error={recovery.error} onRetry={() => void recovery.refetch()} />;
   }
 
   const taskOpen = Boolean(listed?.task);

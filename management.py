@@ -550,11 +550,11 @@ def _json_file(path: Path):
     return doc if isinstance(doc, dict) else None
 
 
-def unit_state(unit: str) -> dict | None:
+def unit_state(unit: str, timeout: float = UNIT_TIMEOUT) -> dict | None:
     """lifecycle.unit_state with a bounded wait. None when it cannot be read (the caller reports unknown, never stopped)."""
     import lifecycle
     try:
-        return lifecycle.unit_state(unit, timeout=UNIT_TIMEOUT)
+        return lifecycle.unit_state(unit, timeout=timeout)
     except lifecycle.LifecycleError:
         return None
 
@@ -695,24 +695,26 @@ def projects(install_root: Path, now: float | None = None) -> list[dict]:
         return []
     store, _problem = lifecycle._open_status_store(install_root / 'state' / storage.DB_NAME)
     out = []
-    for entry in entries:
-        if not isinstance(entry, dict) or not isinstance(entry.get('name'), str):
-            continue
-        name = entry['name']
-        disabled = not entry.get('enabled', True)
-        if disabled:
-            state = 'DISABLED'
-        elif store is None:
-            state = 'unknown'
-        else:
-            state = lifecycle.project_state(lifecycle._project_views(store, name), now=now)
-        task = _store_read(store, 'load_checkpoint', name) if store is not None and not disabled else None
-        release = _store_read(store, 'load_release', name) if store is not None else None
-        out.append({'name': name, 'repo': _text(entry.get('repo')), 'enabled': not disabled, 'state': state,
-                    'task': _task_view(task) if task else None,
-                    'release': _release_summary(release) if release else None})
-    if store is not None:
-        store.close()
+    try:
+        for entry in entries:
+            if not isinstance(entry, dict) or not isinstance(entry.get('name'), str):
+                continue
+            name = entry['name']
+            disabled = not entry.get('enabled', True)
+            if disabled:
+                state = 'DISABLED'
+            elif store is None:
+                state = 'unknown'
+            else:
+                state = lifecycle.project_state(lifecycle._project_views(store, name), now=now)
+            task = _store_read(store, 'load_checkpoint', name) if store is not None and not disabled else None
+            release = _store_read(store, 'load_release', name) if store is not None else None
+            out.append({'name': name, 'repo': _text(entry.get('repo')), 'enabled': not disabled, 'state': state,
+                        'task': _task_view(task) if task else None,
+                        'release': _release_summary(release) if release else None})
+    finally:
+        if store is not None:
+            store.close()
     return out
 
 
@@ -3005,16 +3007,17 @@ def github_scopes(headers: str) -> set[str]:
 
 
 APPLY_UNIT = 'autocontroller-apply'
-# systemd-run returns in well under a second; the web client gives up at 15 s, so the launch is bounded tightly.
-# systemd-run returns in well under a second; 10 s keeps the onboarding launch (github_status + systemd-run) under the
-# web client's 15 s budget even when both are slow.
+# The web client gives up at 15 s. The onboarding launch shares one WEB_BUDGET_SECONDS deadline across its pre-checks,
+# unit read and systemd-run (see onboarding_launch), so its worst case stays under the client budget.
 APPLY_LAUNCH_TIMEOUT = 10
+WEB_BUDGET_SECONDS = 13
 # The system interpreter, not the web venv's: the apply runs stdlib-only, like the controller (the web unit's ExecStart).
 SYSTEM_PYTHON = '/usr/bin/python3'
 
 
 ONBOARDING_RECORD = 'onboarding.json'
-_GITHUB_REPO_URL = re.compile(r'https://github\.com/([A-Za-z0-9][A-Za-z0-9-]*)/([A-Za-z0-9_.-]+?)(?:\.git)?/?')
+# v1.1.1's rule exactly (onboarding.repo_url used re.I): the scheme and host are case-insensitive, and `.GIT` is a suffix.
+_GITHUB_REPO_URL = re.compile(r'https://github\.com/([A-Za-z0-9][A-Za-z0-9-]*)/([A-Za-z0-9_.-]+?)(?:\.git)?/?', re.I)
 
 
 def repo_url_parts(value) -> str:
@@ -3028,18 +3031,22 @@ ONBOARDING_UNIT = 'autocontroller-onboarding'
 _LOADED_STATES = ('activating', 'active', 'deactivating', 'reloading')
 
 
-def _transient_launch(unit_base: str, command: list[str], busy_label: str, *, env_path: str | None = None) -> dict:
+def _transient_launch(unit_base: str, command: list[str], busy_label: str, *, env_path: str | None = None,
+                      deadline: float | None = None) -> dict:
     """Start `command` in a transient user unit (survives a web restart). A loaded unit name is busy (ApplyBusy => 409);
-    a missing or failing systemd-run is unavailable (RuntimeUnavailable => 503). Bounded by APPLY_LAUNCH_TIMEOUT.
+    a missing or failing systemd-run is unavailable (RuntimeUnavailable => 503). systemd-run is bounded by
+    APPLY_LAUNCH_TIMEOUT, or by `deadline` (a time.monotonic() instant) when the caller has spent part of its budget.
     env_path (onboarding only) is passed as --setenv=PATH so gh, opencode and git resolve as in the web unit."""
     unit = f'{unit_base}.service'
-    existing = unit_state(unit)
+    left = lambda: APPLY_LAUNCH_TIMEOUT if deadline is None else max(0.1, deadline - time.monotonic())
+    existing = unit_state(unit, timeout=min(UNIT_TIMEOUT, left()))
     if existing is not None and existing.get('ActiveState') in _LOADED_STATES:
         raise ApplyBusy(f'{busy_label} is already running ({unit} is {existing["ActiveState"]})')
     setenv = [f'--setenv=PATH={env_path}'] if env_path else []
     argv = ['systemd-run', '--user', f'--unit={unit_base}', '--collect', '--quiet', *setenv, '--', *command]
+    timeout = left()
     try:
-        proc = subprocess.run(argv, capture_output=True, text=True, timeout=APPLY_LAUNCH_TIMEOUT, check=False)
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False)
     except FileNotFoundError as exc:
         raise RuntimeUnavailable('systemd-run is not available; run the command from a terminal') from exc
     except (OSError, subprocess.TimeoutExpired) as exc:
@@ -3065,6 +3072,8 @@ def onboarding_launch(install_root: Path, url: str, add_ruleset: bool = False, p
     explicit: --yes skips only the intro prompt; --add-ruleset is needed for a ruleset (see onboarding.ensure_required_check).
     """
     import lifecycle
+    # One deadline for the whole request: the GitHub status (up to two bounded gh calls), the unit read and systemd-run.
+    deadline = time.monotonic() + WEB_BUDGET_SECONDS
     repo = repo_url_parts(url)
     if lifecycle._lifecycle_lock_held(install_root / lifecycle.LIFECYCLE_LOCK):
         raise SettingsBusy('an update, rollback or uninstall holds lifecycle.lock; retry later')
@@ -3081,16 +3090,18 @@ def onboarding_launch(install_root: Path, url: str, add_ruleset: bool = False, p
         argv.append('--add-ruleset')
     if project_number is not None:
         argv += ['--project-number', str(int(project_number))]
-    return _transient_launch(ONBOARDING_UNIT, argv, 'an onboarding', env_path=os.environ.get('PATH', ''))
+    return _transient_launch(ONBOARDING_UNIT, argv, 'an onboarding', env_path=os.environ.get('PATH', ''),
+                             deadline=deadline)
 
 
 GH_BINARY = 'gh'
 GH_HOST = 'github.com'
 GH_DEVICE_URL = 'https://github.com/login/device'
-GH_CALL_TIMEOUT = 8
-GH_CODE_DEADLINE = 8
-GH_REAP_SECONDS = 2
+GH_CALL_TIMEOUT = 4  # one status read is at most two calls (auth status, api -i user): 8 s
+GH_CODE_DEADLINE = 5  # the connect POST waits at most this long for gh's code and URL
+GH_REAP_SECONDS = 1  # bounded wait after kill; a child that ignores SIGKILL is abandoned
 GH_ATTEMPT_SECONDS = 900
+GH_RETAIN_SECONDS = 600  # a finished attempt keeps its status this long, then is pruned (item 4)
 GH_SCOPES = 'repo,project,workflow'
 _GH_CODE = re.compile(r'\b([A-Z0-9]{4}-[A-Z0-9]{4})\b')
 _GH_URL = re.compile(r'https?://\S+')
@@ -3125,6 +3136,7 @@ def _kill_and_reap(proc: subprocess.Popen):
         proc.wait(timeout=GH_REAP_SECONDS)
     except subprocess.TimeoutExpired:
         pass
+    _close_pipe(proc)
 
 
 def github_status() -> dict:
@@ -3158,7 +3170,8 @@ def _pump_device_output(entry: dict):
                 if entry['url'] is None and (found := _GH_URL.search(line)):
                     entry['url'] = found.group(0).rstrip('.,')
                     if entry['url'] != GH_DEVICE_URL:
-                        entry.update(state='failed', message='gh printed an unexpected verification URL')
+                        entry.update(state='failed', finished=time.time(),
+                                     message='gh printed an unexpected verification URL')
                         bad = True
                 if entry['code'] and entry['url']:
                     entry['ready'].set()
@@ -3180,19 +3193,29 @@ def _settle(entry: dict):
         return None
     rc = entry['proc'].poll()
     if rc is not None:
-        entry.update(state='completed' if rc == 0 else 'failed',
+        entry.update(state='completed' if rc == 0 else 'failed', finished=time.time(),
                      message=None if rc == 0 else 'GitHub sign-in was not completed')
         return None
     if time.time() > entry['deadline']:
-        entry.update(state='expired', message='the sign-in expired; start it again')
+        entry.update(state='expired', finished=time.time(), message='the sign-in expired; start it again')
         return entry['proc']
     return None
 
 
 def _sweep_attempts() -> list:
-    """Settle every pending attempt, so one nobody polls cannot wedge reconnects (B3). Caller holds the lock."""
+    """Settle every pending attempt, so one nobody polls cannot wedge reconnects (B3), and prune finished attempts
+    older than GH_RETAIN_SECONDS (item 4). Returns processes to kill or close (outside the lock). Caller holds the lock."""
     doomed = [_settle(entry) for entry in _GH_ATTEMPTS.values()]
+    now = time.time()
+    for key in [k for k, v in _GH_ATTEMPTS.items() if v['state'] != 'pending' and now - v['finished'] > GH_RETAIN_SECONDS]:
+        _close_pipe(_GH_ATTEMPTS.pop(key)['proc'])
     return [proc for proc in doomed if proc is not None]
+
+
+def _close_pipe(proc: subprocess.Popen):
+    """Close a finished process's stdout pipe, so the descriptor is not held for the life of the service."""
+    if proc.stdout is not None and not proc.stdout.closed:
+        proc.stdout.close()
 
 
 def github_connect_start() -> dict:
@@ -3225,7 +3248,7 @@ def github_connect_start() -> dict:
     kill = None
     with _GH_ATTEMPTS_LOCK:
         if entry['state'] == 'pending' and (entry['code'] is None or entry['url'] is None):
-            entry.update(state='failed', message='gh did not print a device code')
+            entry.update(state='failed', finished=time.time(), message='gh did not print a device code')
             kill = entry['proc']
         failed, message = entry['state'] != 'pending', entry['message']
     if kill is not None:
@@ -3243,7 +3266,7 @@ def _spawn_device_flow(args: list[str]) -> dict:
                                 stderr=subprocess.STDOUT, text=True)
     except OSError as exc:
         raise GitHubError(f'gh could not start: {exc.__class__.__name__}') from exc
-    return {'proc': proc, 'state': 'pending', 'code': None, 'url': None, 'message': None,
+    return {'proc': proc, 'state': 'pending', 'code': None, 'url': None, 'message': None, 'finished': None,
             'ready': threading.Event(), 'deadline': time.time() + GH_ATTEMPT_SECONDS}
 
 
@@ -3274,7 +3297,7 @@ def github_connect_cancel(attempt: str) -> dict:
     with _GH_ATTEMPTS_LOCK:
         pending = entry['state'] == 'pending'
         if pending:
-            entry.update(state='cancelled', message='cancelled')
+            entry.update(state='cancelled', finished=time.time(), message='cancelled')
     if pending:
         _kill_and_reap(entry['proc'])
     return {'status': entry['state']}
@@ -3342,8 +3365,9 @@ def project_backlog(install_root: Path, name: str) -> dict:
     """
     entry = _project_entry(install_root, _resolved_name(install_root, name))
     controller = _controller_module()
-    # active_items needs only the owner and number (no ensure_metadata). Its GraphQL paging runs through gh, which
-    # is bounded by GH_CALL_TIMEOUT per call; a large board can take several calls, so it can exceed the usual 15 s.
+    # active_items needs only the owner and number (no ensure_metadata). Its GraphQL paging calls gh through the
+    # controller's _graphql with the controller's own 240 s timeout, not GH_CALL_TIMEOUT, so this route is NOT bounded
+    # under 15 s and can be slow on a large board (documented in docs/WEB.md; the controller takes no timeout argument).
     try:
         project = controller.GitHubProject(entry['repo'], str(entry['project_owner']), int(entry['project_number']))
         active = project.active_items()
@@ -3438,8 +3462,9 @@ def _release_view(coord: dict) -> dict:
     qual = coord.get('qualification') if isinstance(coord.get('qualification'), dict) else {}
     request = coord.get('request') if isinstance(coord.get('request'), dict) else None
     tag = _text(coord.get('tag')) or _text(request.get('tag') if request else None)
-    # The controller binds approval to the candidate SHA (autonomy-controller.py), so that is the phrase's SHA (S6).
-    sha = _text(coord.get('candidate')) or _text(qual.get('sha'))
+    # The controller binds approval to the candidate SHA (autonomy-controller.py). With no candidate there is no phrase
+    # the controller would accept, so approval is null (item 9): the qualification SHA is never used for it.
+    sha = _text(coord.get('candidate'))
     approval = None
     if coord.get('type') == 'FEATURE' and coord.get('phase') == 'approval' and request is not None and tag and sha:
         approval = {'tag': tag, 'sha': sha, 'phrase': f'{release_policy.APPROVAL_RESPONSE} {tag} {sha}'}

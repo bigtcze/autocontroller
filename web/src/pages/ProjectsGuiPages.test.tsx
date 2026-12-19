@@ -129,7 +129,11 @@ describe('project detail: recovery and diagnosis', () => {
   });
 
   it('shows not-found, not disabled, for a project missing from the list', async () => {
-    mockApi(detailRoutes({ 'GET /api/v1/projects': () => json({ projects: [] }) }));
+    // The backend 404s recovery for an unknown project; that must not surface as an error.
+    mockApi(detailRoutes({
+      'GET /api/v1/projects': () => json({ projects: [] }),
+      'GET /api/v1/projects/example-project/recovery': () => apiError(404, 'not_found'),
+    }));
     renderDetail();
 
     expect(await screen.findByText('Not found.')).toBeTruthy();
@@ -145,6 +149,22 @@ describe('project detail: recovery and diagnosis', () => {
     expect(await screen.findByText('Wait for the running session.')).toBeTruthy();
     expect(screen.queryByRole('dialog')).toBeNull();
     expect(calls.some((call) => call.key.startsWith('POST'))).toBe(false);
+  });
+});
+
+describe('projects: row detail', () => {
+  it('shows the task phase and a Details link to the project page', async () => {
+    mockApi({
+      'GET /api/v1/session': () => json(SESSION),
+      'GET /api/v1/status': () => json(status()),
+      'GET /api/v1/projects': () => json({ projects: [PROJECT] }),
+      'GET /api/v1/github': () => json(GITHUB_NOT_CONNECTED),
+      'GET /api/v1/settings': () => json({ revision: 'rev-1', config: { projects: [] } }),
+    });
+    renderApp(<ProjectsPage />, '/projects');
+
+    expect(await screen.findByText('implement')).toBeTruthy();
+    expect(screen.getByRole('link', { name: 'Details' }).getAttribute('href')).toBe('/projects/example-project');
   });
 });
 
@@ -211,6 +231,26 @@ describe('releases', () => {
     expect(screen.getByRole('link', { name: 'Open coordinator issue' }).getAttribute('href')).toBe('https://github.com/example-owner/example-repo/issues/40');
     expect(screen.getByRole('link', { name: 'Qualification run' }).getAttribute('href')).toBe('https://github.com/example-owner/example-repo/actions/runs/555');
     expect(screen.queryByRole('button', { name: /approve/i })).toBeNull();
+  });
+
+  it('shows the first non-draft, non-prerelease release as the latest once history loads', async () => {
+    mockApi({
+      'GET /api/v1/releases': () => json({ releases: [RELEASE_ROW], available: true }),
+      'GET /api/v1/projects/example-project/github-releases': () => json({
+        releases: [
+          { tag: 'v1.4.0-rc.1', prerelease: true, draft: false, published_at: '2026-12-18T10:00:00Z' },
+          { tag: 'v1.4.0-draft', prerelease: false, draft: true, published_at: null },
+          { tag: 'v1.3.0', prerelease: false, draft: false, published_at: '2026-12-10T10:00:00Z' },
+          { tag: 'v1.2.3', prerelease: false, draft: false, published_at: '2026-11-01T10:00:00Z' },
+        ],
+      }),
+    });
+    renderApp(<ReleasesPage />, '/releases');
+
+    await userEvent.click(await screen.findByRole('button', { name: 'example-project' }));
+
+    expect(await screen.findByText('v1.3.0')).toBeTruthy();
+    expect(screen.getByText('Latest release').parentElement?.textContent).toBe('Latest release: v1.3.0');
   });
 });
 

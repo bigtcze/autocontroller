@@ -647,24 +647,26 @@ class EnsureRequiredCheckTests(unittest.TestCase):
         ask.assert_not_called()
         run.assert_not_called()
 
-    def test_add_records_failed_when_onboarding_lock_is_held(self):
-        # S4: a held onboarding.lock writes a clear `failed` record before the refusal, and never calls add_action.
-        root=Path(tempfile.mkdtemp())
+    def test_a_second_add_with_onboarding_lock_held_leaves_the_running_record_and_exits_nonzero(self):
+        # Item 3: the second `add` must not overwrite a live `running` record. It raises (non-zero exit) with the
+        # message, never calls add_action, and leaves state/onboarding.json exactly as the first run wrote it.
         import fcntl
-        holder=(root/'onboarding.lock'); holder.parent.mkdir(parents=True,exist_ok=True)
+        root=Path(tempfile.mkdtemp())
+        (root/'state').mkdir(); record=root/'state'/'onboarding.json'
+        running='{"schema": 1, "status": "running", "url": "https://github.com/example-owner/one", "repo": null, "message": null, "at": 1.0}\n'
+        record.write_text(running,encoding='utf-8')
+        holder=root/'onboarding.lock'
         with holder.open('a') as held:
             fcntl.flock(held,fcntl.LOCK_EX|fcntl.LOCK_NB)
             with patch.object(o,'ROOT',root), patch.object(o,'add_action') as add, \
-                 patch.object(o.sys,'argv',['onboarding.py','add','https://github.com/example-owner/one','--yes']), \
+                 patch.object(o.sys,'argv',['onboarding.py','add','https://github.com/example-owner/two','--yes']), \
                  patch.dict(o.os.environ,{},clear=False):
                 o.os.environ.pop('OPENCODE_SESSION_ID',None)
                 with self.assertRaises(o.lifecycle.LifecycleError) as caught:
                     o.main()
         self.assertIn('another onboarding is running',str(caught.exception))
         add.assert_not_called()
-        record=json.loads((root/'state'/'onboarding.json').read_text(encoding='utf-8'))
-        self.assertEqual(record['status'],'failed')
-        self.assertIn('another onboarding is running',record['message'])
+        self.assertEqual(record.read_text(encoding='utf-8'),running)
 
     def test_agent_session_refused_before_any_add_state_write(self):
         # B1: `add` is refused inside an agent session before the record, the lock file or any gh/systemctl call.

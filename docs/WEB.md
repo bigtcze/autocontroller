@@ -402,11 +402,12 @@ Base path `/api/v1`. Responses are JSON; the event stream is `text/event-stream`
 | Providers | `GET providers`, `GET`/`PUT`/`DELETE providers/{id}`, `POST providers/{id}/key`, `POST providers/{id}/oauth`, `GET`/`DELETE providers/{id}/oauth/{attempt}`, `POST providers/{id}/oauth/{attempt}/complete`, `POST providers/{id}/external`, `DELETE providers/{id}/connections/{credential}`, `POST providers/{id}/models/discover`, `GET`/`PUT provider-config` |
 | MCP servers | `GET mcp`, `PUT`/`DELETE mcp/{name}`, `GET mcp/{name}/tools`, `POST mcp/{name}/test`, `GET`/`PUT mcp-config` |
 | Apply | `POST apply` |
-| GitHub onboarding | `GET github` (gh login and scopes, never a token), `POST github/connect` (202: a device sign-in `{status: 'pending', attempt_id, code, url, expires}`, or `{status: 'connected'}` / `{status: 'missing_scopes'}` when gh is already signed in), `GET`/`DELETE github/connect/{attempt}` (`{status, message}`), `GET github/repositories` (`{repositories: [{repo, default_branch, private, admin, configured}]}`), `GET github/projects?owner=`, `POST onboarding` (`{url, add_ruleset, project_number}`, 202, 409 when GitHub is not connected or a lock is held), `GET onboarding` (last `state/onboarding.json` record and unit state) |
+| GitHub onboarding | `GET github` (gh login and scopes, never a token), `POST github/connect` (202: a device sign-in `{status: 'pending', attempt_id, code, url, expires}`, which is `gh auth login` when signed out or `gh auth refresh` when signed in with some scopes; or `{status: 'connected'}` when every scope is present), `GET`/`DELETE github/connect/{attempt}` (`{status, message}`), `GET github/repositories` (`{repositories: [{repo, default_branch, private, admin, configured}]}`), `GET github/projects?owner=`, `POST onboarding` (`{url, add_ruleset, project_number}`, 202, 409 when GitHub is not connected or a lock is held), `GET onboarding` (last `state/onboarding.json` record and unit state) |
 | Work | `GET releases` (per project: `enabled`, `release_enabled`, `decision`, and the unfinished `release` with qualification, request, version scope, notes and display-only `approval`), `GET projects/{name}/backlog` (active items with the owned `task`), `GET projects/{name}/github-releases` |
 
-GitHub routes call `gh` on the host. Each direct `gh` call is bounded to 8 s (`GH_CALL_TIMEOUT`), and the connect POST
-waits at most 8 s for gh's code and URL, so it stays under the 15 s client budget. The device flow is one sign-in at a
+GitHub routes call `gh` on the host. Each `gh` call is bounded to 4 s (`GH_CALL_TIMEOUT`). `POST github/connect` makes at
+most two of those calls (one status read) and then waits at most 5 s for gh's code and URL (`GH_CODE_DEADLINE`), so its
+worst case is 13 s, plus at most 1 s to reap a killed gh (`GH_REAP_SECONDS`): 14 s, under the 15 s client budget. The device flow is one sign-in at a
 time: `gh auth login` (or `gh auth refresh` for an account already signed in with some scopes) runs through the same
 attempt machinery, requests `repo,project,workflow`, and returns a pending attempt with the code and URL. An attempt
 nobody polls is settled before the next one starts, so it cannot wedge reconnects. A temporary `GH_TOKEN`/`GITHUB_TOKEN`
@@ -422,7 +423,9 @@ connected with every scope. It starts `onboarding.py add --yes URL` as a transie
 the URL must be `https://github.com/OWNER/REPO` (one validator, shared with the CLI), and `add_ruleset`/`project_number`
 are passed only as explicit consent. `--yes` skips the CLI's authorization text, so the GUI shows that text itself
 before it posts. A killed `add` can leave the record `running`; the GUI combines it with the unit state to tell a
-stuck run from a live one. A launch that finds onboarding.lock held writes `failed` ("another onboarding is running").
+stuck run from a live one. When onboarding.lock is held, the web refuses with 409 before launching and writes nothing. A
+second `add` that loses the lock race exits non-zero with "another onboarding is running" and leaves the existing record
+untouched.
 Apply does not get the PATH override. The launch is bounded at 10 s (`APPLY_LAUNCH_TIMEOUT`).
 
 `GET projects/{name}/backlog` is the one route with a longer bound. Its active items come from the controller's GraphQL

@@ -930,8 +930,8 @@ def main():
         try:
             fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError as exc:
-            # Another onboarding (or a settings write) holds the lock: record it so the GUI shows why nothing ran.
-            _write_onboarding(state_dir,'failed',args.url,None,'another onboarding is running (onboarding.lock is held)',time.time())
+            # Another onboarding (or a settings write) holds the lock. Leave the record alone: a live `running` record
+            # belongs to that run. The web's pre-check already refuses with 409 before this point (item 3).
             raise lifecycle.LifecycleError('another onboarding is running (onboarding.lock is held); retry later') from exc
         add_action(args)
 

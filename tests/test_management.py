@@ -2741,6 +2741,54 @@ class GitHubManagementTests(unittest.TestCase):
         self.assertIsNotNone(mgmt._GH_ATTEMPTS[held['attempt_id']]['proc'].poll())
         mgmt.github_connect_cancel(third['attempt_id'])
 
+    def test_onboarding_launch_shares_one_deadline_so_a_slow_status_leaves_less_for_systemd_run(self):
+        # Item 2: the GitHub pre-check spends part of one WEB_BUDGET_SECONDS deadline; systemd-run gets what remains.
+        root = self.root / 'install-deadline'
+        root.mkdir()
+        seen = {}
+        clock = [100.0]
+
+        def slow_status():
+            clock[0] += 8.0  # the status read takes its full two-call worst case
+            return {'ok': True}
+
+        def record(argv, **kw):
+            seen['timeout'] = kw['timeout']
+            return subprocess.CompletedProcess(argv, 0, '', '')
+
+        with mock.patch.object(mgmt, 'github_status', side_effect=slow_status), \
+             mock.patch.object(mgmt, 'unit_state', return_value=None), \
+             mock.patch.object(mgmt.time, 'monotonic', side_effect=lambda: clock[0]), \
+             mock.patch.object(mgmt.subprocess, 'run', side_effect=record):
+            mgmt.onboarding_launch(root, 'https://github.com/example-owner/one')
+        self.assertLessEqual(seen['timeout'], mgmt.WEB_BUDGET_SECONDS - 8.0 + 1e-6)
+        self.assertLess(seen['timeout'], mgmt.APPLY_LAUNCH_TIMEOUT)
+
+    def test_connect_status_calls_are_bounded_so_the_connect_worst_case_is_under_15_seconds(self):
+        # Item 2: the connect path makes at most two bounded gh calls, then waits at most GH_CODE_DEADLINE for the code.
+        self.assertLessEqual(2 * mgmt.GH_CALL_TIMEOUT + mgmt.GH_CODE_DEADLINE + mgmt.GH_REAP_SECONDS, 15)
+        self.assertLessEqual(mgmt.WEB_BUDGET_SECONDS, 15)
+
+    def test_finished_attempts_are_pruned_after_retention_and_their_pipes_closed(self):
+        # Item 4: a finished attempt older than GH_RETAIN_SECONDS is dropped and its stdout pipe closed; a recent one stays.
+        import subprocess as sp
+        import threading
+        import time
+        def finished_entry(age):
+            proc = sp.Popen(['true'], stdout=sp.PIPE, stderr=sp.STDOUT, text=True)
+            proc.wait(timeout=10)
+            return {'proc': proc, 'state': 'completed', 'code': 'A', 'url': 'u', 'message': None,
+                    'finished': time.time() - age, 'ready': threading.Event(), 'deadline': 0.0}
+        old, recent = finished_entry(mgmt.GH_RETAIN_SECONDS + 60), finished_entry(5)
+        mgmt._GH_ATTEMPTS.clear()
+        mgmt._GH_ATTEMPTS.update({'old': old, 'recent': recent})
+        with mgmt._GH_ATTEMPTS_LOCK:
+            mgmt._sweep_attempts()
+        self.assertNotIn('old', mgmt._GH_ATTEMPTS)
+        self.assertIn('recent', mgmt._GH_ATTEMPTS)
+        self.assertTrue(old['proc'].stdout.closed)
+        self.assertFalse(recent['proc'].stdout.closed)
+
     def test_an_unexpected_verification_url_fails_the_attempt(self):
         os.environ['FAKE_GH_MODE'] = 'bad_url'
         with self.assertRaises(mgmt.GitHubError):
@@ -2777,6 +2825,15 @@ class GitHubManagementTests(unittest.TestCase):
         rows = mgmt.github_repositories(root)['repositories']
         self.assertEqual(rows, [{'repo': 'example-owner/one', 'default_branch': 'main', 'private': True,
                                  'admin': False, 'configured': True}])
+
+    def test_repo_url_matches_v111_case_rule_and_dot_git_suffix(self):
+        # Item 1: v1.1.1 used re.I, so the host is case-insensitive, and `.GIT` (any case) is a suffix that resolves to o/r.
+        import onboarding
+        self.assertEqual(mgmt.repo_url_parts('https://GitHub.com/o/r'), 'o/r')
+        self.assertEqual(mgmt.repo_url_parts('https://github.com/o/r.GIT'), 'o/r')
+        self.assertEqual(onboarding.repo_url('https://GitHub.com/o/r.GIT'), 'o/r')
+        with self.assertRaises(mgmt.ManagementError):
+            mgmt.repo_url_parts('https://github.com/o/..')
 
     def test_one_repo_url_rule_refuses_dot_names_in_the_web_and_the_cli(self):
         # S9: management and onboarding share one rule; `.` and `..` are never a repository name.
@@ -2949,6 +3006,25 @@ class GitHubManagementTests(unittest.TestCase):
         coord = self._feature_coord(candidate='ccc', qualification={'sha': 'qqq', 'run_id': 9})
         approval = mgmt._release_view(coord)['approval']
         self.assertEqual(approval, {'tag': 'v1.1.0', 'sha': 'ccc', 'phrase': 'APPROVE FEATURE RELEASE v1.1.0 ccc'})
+
+    def test_projects_closes_the_store_even_when_a_read_raises(self):
+        # Item 8: the store closes in a finally, so an unexpected error in the loop does not leak the connection.
+        root = self.root / 'install-projects-close'
+        (root / 'state').mkdir(parents=True)
+        (root / 'config.json').write_text(json.dumps({'projects': [
+            {'name': 'example-project', 'repo': 'example-owner/one', 'enabled': True}]}), encoding='utf-8')
+        store = mock.Mock()
+        import lifecycle
+        with mock.patch.object(lifecycle, '_open_status_store', return_value=(store, None)), \
+             mock.patch.object(lifecycle, 'project_state', side_effect=RuntimeError('boom')):
+            with self.assertRaises(RuntimeError):
+                mgmt.projects(root, now=1.0)
+        store.close.assert_called_once()
+
+    def test_no_candidate_means_no_approval_phrase_even_with_a_qualification_sha(self):
+        # Item 9: without a candidate the controller would reject any phrase, so approval is null, not a qualification-SHA phrase.
+        coord = self._feature_coord(candidate=None, qualification={'sha': 'qqq', 'run_id': 9})
+        self.assertIsNone(mgmt._release_view(coord)['approval'])
 
     def test_the_backlog_attaches_the_task_only_to_the_matching_item(self):
         # S8: one checkpoint read; only the item whose Issue number matches the owned task carries `task`.
