@@ -9,6 +9,7 @@ import { Notice } from '../components/Notice';
 import { useSessionLive } from '../api/sessionLive';
 import type { TFunction } from 'i18next';
 import { sessionFacts } from '../api/sessionView';
+import { stateLabel } from './sessionFormat';
 
 /**
  * One session: its facts, association, the recursive child tree, messages (paged) and changed files. It holds the one
@@ -17,7 +18,7 @@ import { sessionFacts } from '../api/sessionView';
 export function SessionDetailPage() {
   const { t } = useTranslation();
   const { id = '' } = useParams();
-  const live = useSessionLive(true);
+  const live = useSessionLive();
   const detail = useSessionDetail(id);
 
   if (detail.isPending) {
@@ -35,6 +36,7 @@ export function SessionDetailPage() {
       <Anchor component={Link} to="/sessions" size="sm">{t('sessions.backToList')}</Anchor>
       {live === 'paused' ? <Notice tone="warn">{t('sessions.paused')}</Notice> : null}
       <Title order={2}>{data.session.title ?? data.session.id ?? t('sessions.detailTitle')}</Title>
+      {data.session.title_truncated ? <Notice tone="warn">{t('sessions.titleTruncated')}</Notice> : null}
       <SessionFacts session={data.session} t={t} />
       <Notice tone={data.association === 'controller' ? 'ok' : 'info'}>
         {data.association === 'controller' ? t('sessions.associationController')
@@ -53,38 +55,73 @@ export function SessionDetailPage() {
 function SessionFacts({ session, t }: { session: SessionView; t: TFunction }) {
   const dash = t('sessions.notReported');
   const parent = session.parent_id;
-  const variant = sessionFacts(session).modelVariant;
+  const facts = sessionFacts(session);
+  const outcome = stateLabel(session, t);
   return (
     <Group gap="xs" align="center">
       <Badge variant="light">{session.role ?? dash}</Badge>
-      <Text size="sm" ff="monospace">{sessionFacts(session).modelId ?? dash}</Text>
-      {variant ? <Badge variant="outline">{t('sessions.variant', { value: variant })}</Badge> : null}
-      <Text size="sm">{session.outcome ? t('sessions.versionOutcome', { value: session.outcome }) : dash}</Text>
+      {outcome.active ? <Badge color="blue" variant="light">{outcome.text}</Badge>
+        : <Text size="sm">{t('sessions.versionOutcome', { value: outcome.text })}</Text>}
+      <Text size="sm" ff="monospace">{facts.modelId ?? dash}</Text>
+      {facts.modelVariant ? <Badge variant="outline">{t('sessions.variant', { value: facts.modelVariant })}</Badge> : null}
       {parent ? <Text size="sm" c="dimmed">{t('sessions.parent')}: <Code>{parent}</Code></Text> : null}
     </Group>
   );
 }
 
-/** A session node with its child nodes, nested in the same way at each level. Text is always a text node. */
-function SessionTree({ rootId, children, childrenTruncated, t }: {
+/**
+ * The child tree, nested by each node's parent_id. A seen-set guards against a cycle or a repeated id in the data, so
+ * rendering always terminates. Text is always a text node.
+ */
+export function SessionTree({ rootId, children, childrenTruncated, t }: {
   rootId: string; children: SessionView[]; childrenTruncated: boolean; t: TFunction;
 }) {
-  const direct = children.filter((child) => child.parent_id === rootId);
+  const roots = buildTree(rootId, children);
   return (
     <Stack gap="xs">
       <Title order={4}>{t('sessions.hierarchy')}</Title>
-      {direct.length === 0 ? <EmptyState message={t('sessions.noChildren')} /> : null}
-      <Stack gap={4} component="ul" style={{ listStyle: 'none', paddingLeft: 0 }}>
-        {direct.map((child) => (
-          <li key={child.id ?? ''}>
-            <Text size="sm">{child.role ?? t('sessions.notReported')} · {child.title ?? child.id ?? t('sessions.notReported')}</Text>
-            <Text size="xs" c="dimmed" ff="monospace">{sessionFacts(child).modelId ?? t('sessions.notReported')}</Text>
-            <SessionTree rootId={child.id ?? ''} children={children.filter((c) => c.parent_id === child.id)}
-              childrenTruncated={false} t={t} />
-          </li>
-        ))}
-      </Stack>
+      {roots.length === 0 ? <EmptyState message={t('sessions.noChildren')} /> : null}
+      <TreeList nodes={roots} t={t} />
       {childrenTruncated ? <Notice tone="warn">{t('sessions.childrenTruncated')}</Notice> : null}
+    </Stack>
+  );
+}
+
+type TreeNode = { session: SessionView; children: TreeNode[] };
+
+/** The direct children of `rootId`, each with its own children, following parent_id. Each id is placed once. */
+export function buildTree(rootId: string, children: SessionView[]): TreeNode[] {
+  const byParent = new Map<string, SessionView[]>();
+  for (const child of children) {
+    if (child.parent_id) {
+      byParent.set(child.parent_id, [...(byParent.get(child.parent_id) ?? []), child]);
+    }
+  }
+  const placed = new Set<string>([rootId]);
+  const grow = (parent: string): TreeNode[] => (byParent.get(parent) ?? []).flatMap((session) => {
+    if (!session.id || placed.has(session.id)) {
+      return [];
+    }
+    placed.add(session.id);
+    return [{ session, children: grow(session.id) }];
+  });
+  return grow(rootId);
+}
+
+function TreeList({ nodes, t }: { nodes: TreeNode[]; t: TFunction }) {
+  if (nodes.length === 0) {
+    return null;
+  }
+  return (
+    <Stack gap={4} component="ul" style={{ listStyle: 'none', paddingLeft: 0 }}>
+      {nodes.map((node) => (
+        <li key={node.session.id ?? ''}>
+          <Text size="sm">{t('sessions.treeItem', { role: node.session.role ?? t('sessions.notReported'),
+            title: node.session.title ?? node.session.id ?? t('sessions.notReported') })}</Text>
+          <Text size="xs" c="dimmed" ff="monospace">{sessionFacts(node.session).modelId ?? t('sessions.notReported')}</Text>
+          <TreeList nodes={node.children} t={t} />
+        </li>
+      ))}
     </Stack>
   );
 }
@@ -106,6 +143,7 @@ function Messages({ id, t }: { id: string; t: TFunction }) {
       {items.map((message, index) => (
         <MessageView key={String(message.id ?? index)} message={message} t={t} />
       ))}
+      {truncated ? <Notice tone="warn">{t('sessions.messagesTruncated')}</Notice> : null}
       {truncated ? (
         <Group>
           <Button size="xs" variant="default" loading={messages.isFetchingNextPage}
@@ -132,7 +170,7 @@ function MessageView({ message, t }: { message: Record<string, unknown>; t: TFun
         </Group>
         {parts.map((part, index) => <PartView key={index} part={part} t={t} />)}
         {error ? (
-          <Notice tone="error">{t('sessions.messageError', { type: String(error.type ?? '') })}: {String(error.message ?? '')}</Notice>
+          <Notice tone="error">{t('sessions.messageError', { type: String(error.type ?? ''), message: String(error.message ?? '') })}</Notice>
         ) : null}
       </Stack>
     </Paper>

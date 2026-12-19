@@ -1,9 +1,10 @@
 import type { SessionView } from './client';
+import { num, text } from './readers';
 
 /**
  * Typed reads of the session envelope. The generated contract types `model`, `timing` and `tokens` as open maps of
  * unknown values, so each field is read here once. A value that is absent or of the wrong type reads as null, which the
- * UI shows as "not reported". Nothing is defaulted to zero or invented.
+ * UI shows as "not reported". Nothing is defaulted to zero or invented. Primitive readers live in ./readers.
  */
 export type SessionFacts = {
   modelId: string | null;
@@ -13,17 +14,9 @@ export type SessionFacts = {
   idle: number | null;
 };
 
-function num(value: unknown): number | null {
-  return typeof value === 'number' && Number.isFinite(value) ? value : null;
-}
-
-function text(value: unknown): string | null {
-  return typeof value === 'string' && value !== '' ? value : null;
-}
-
 export function sessionFacts(session: SessionView): SessionFacts {
-  const model = session.model as Record<string, unknown>;
-  const timing = session.timing as Record<string, unknown>;
+  const model = (session.model ?? {}) as Record<string, unknown>;
+  const timing = (session.timing ?? {}) as Record<string, unknown>;
   return {
     modelId: text(model.id),
     modelVariant: text(model.variant),
@@ -31,6 +24,17 @@ export function sessionFacts(session: SessionView): SessionFacts {
     busy: num(timing.busy),
     idle: num(timing.idle),
   };
+}
+
+/**
+ * Active or finished, from the envelope alone (no extra backend call). `timing.idle` is the epoch time a session went
+ * idle; a session without it is still running. A session with it is finished and shows its outcome. The list and
+ * detail pages label the state, so a running session is never shown as finished.
+ */
+export type SessionState = 'active' | 'finished';
+
+export function sessionState(session: SessionView): SessionState {
+  return sessionFacts(session).idle === null ? 'active' : 'finished';
 }
 
 export type TokenCounts = {

@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router';
 import { ApiError, type SessionView } from '../api/client';
 import { sessionFacts, sessionTokens } from '../api/sessionView';
+import { formatTime, stateLabel } from './sessionFormat';
 import type { TFunction } from 'i18next';
 import { useProjects, useSessionList } from '../api/queries';
 import { useSessionLive } from '../api/sessionLive';
@@ -11,10 +12,6 @@ import { githubUrl } from '../api/githubUrl';
 import { EmptyState, ErrorState, LoadingState } from '../components/StateViews';
 import { Notice } from '../components/Notice';
 
-/** Epoch milliseconds from the runtime; absent or not a number reads as "not reported". */
-export function formatTime(ms: number | null | undefined): string | null {
-  return typeof ms === 'number' && Number.isFinite(ms) ? new Date(ms).toLocaleString() : null;
-}
 
 /** A value the runtime reported, or the translated "not reported" text. Never an invented value. */
 function reported(value: string | number | null | undefined, t: TFunction): string {
@@ -29,7 +26,7 @@ export function SessionsPage() {
   const { t } = useTranslation();
   const projects = useProjects();
   const [project, setProject] = useState<string | null>(null);
-  const live = useSessionLive(true);
+  const live = useSessionLive();
   const list = useSessionList(project);
 
   const pages = list.data?.pages ?? [];
@@ -103,9 +100,12 @@ function repoFor(projects: { name: string; repo?: string | null }[], name: strin
 function SessionRow({ session, t, repo }: { session: SessionView; t: TFunction; repo: string | null }) {
   const facts = sessionFacts(session);
   const tokens = sessionTokens(session);
-  const model = [facts.modelId, facts.modelVariant ? t('sessions.variant', { value: facts.modelVariant }) : null]
-    .filter(Boolean).join(' · ');
+  const model = facts.modelId === null ? null
+    : facts.modelVariant === null ? facts.modelId
+    : t('sessions.modelVariant', { model: facts.modelId, variant: facts.modelVariant });
   const timing = formatTime(facts.created);
+  const busySince = formatTime(facts.busy);
+  const outcome = stateLabel(session, t);
   const usage = tokens
     ? t('sessions.tokens', {
       input: reported(tokens.input, t), output: reported(tokens.output, t),
@@ -125,11 +125,15 @@ function SessionRow({ session, t, repo }: { session: SessionView; t: TFunction; 
         <Text size="xs" c="dimmed">{session.project}</Text>
       </Table.Td>
       <Table.Td><Text size="sm">{reported(session.role, t)}</Text></Table.Td>
-      <Table.Td><Text size="sm" ff="monospace">{model || t('sessions.notReported')}</Text></Table.Td>
-      <Table.Td><Text size="sm">{reported(session.outcome, t)}</Text></Table.Td>
+      <Table.Td><Text size="sm" ff="monospace">{model ?? t('sessions.notReported')}</Text></Table.Td>
+      <Table.Td>
+        <Group gap="xs">
+          {outcome.active ? <Badge color="blue" variant="light">{outcome.text}</Badge> : <Text size="sm">{outcome.text}</Text>}
+        </Group>
+      </Table.Td>
       <Table.Td>
         <Text size="sm">{timing ? t('sessions.created', { time: timing }) : t('sessions.notReported')}</Text>
-        {facts.busy !== null ? <Text size="xs" c="dimmed">{t('sessions.busy', { seconds: facts.busy })}</Text> : null}
+        {busySince ? <Text size="xs" c="dimmed">{t('sessions.busySince', { time: busySince })}</Text> : null}
       </Table.Td>
       <Table.Td>
         <Text size="sm">{usage}</Text>

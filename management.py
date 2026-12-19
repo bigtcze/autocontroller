@@ -2225,6 +2225,55 @@ def session_list(install_root: Path, *, project: str | None = None, cursor: str 
             'truncated': isinstance(nxt, str)}
 
 
+SESSION_DEPTH_MAX = 5
+
+
+def _session_descendants(install_root: Path, project: str, root_id: str, secrets) -> tuple[list, bool]:
+    """Breadth-first walk of the child tree below `root_id`, bounded and in scope.
+
+    Each node is one runtime listing (`parentID`). At most SESSION_CHILD_MAX descendants and SESSION_DEPTH_MAX levels
+    are returned; a cap that is hit (or a full listing page, which may hide more) sets the truncated flag. Every row is
+    scope-checked against the same project and an out-of-scope or undecidable row is dropped and not expanded (fail
+    closed). A seen-set stops cycles and repeated IDs. Each returned item carries its own `parent_id`.
+    """
+    items: list = []
+    truncated = False
+    seen = {root_id}
+    frontier = [root_id]
+    for depth in range(SESSION_DEPTH_MAX):
+        if not frontier:
+            break
+        next_frontier = []
+        for parent in frontier:
+            remaining = SESSION_CHILD_MAX - len(items)
+            if remaining <= 0:
+                return items, True
+            raw = runtime_call(install_root, 'GET', '/api/session', timeout=RUNTIME_TIMEOUT,
+                               query=urllib.parse.urlencode({'parentID': parent, 'limit': remaining}))
+            rows = raw.get('data') if isinstance(raw, dict) and isinstance(raw.get('data'), list) else []
+            if len(rows) >= remaining:
+                # A full page may hide more children; the list is then shown as truncated, never as complete.
+                truncated = True
+            for row in rows:
+                if not isinstance(row, dict) or _in_scope(install_root, _session_directory(row)) != project:
+                    continue
+                child_id = row.get('id')
+                if not isinstance(child_id, str) or child_id in seen or not SESSION_ID.fullmatch(child_id):
+                    continue
+                # The item must sit under the parent it was listed under, so the GUI tree matches the walk.
+                if row.get('parentID') != parent:
+                    continue
+                seen.add(child_id)
+                items.append(_normalize_session(row, project, secrets))
+                next_frontier.append(child_id)
+        frontier = next_frontier
+        if depth == SESSION_DEPTH_MAX - 1 and frontier:
+            # Nodes exist at the last allowed level, and their children are not listed. The flag is conservative: it is
+            # set even when those nodes have no children, so "truncated" means "may continue below the depth cap".
+            truncated = True
+    return items, truncated
+
+
 def session_detail(install_root: Path, session_id: str) -> dict:
     """GET sessions/{id}: one in-scope session, its pr/ticket association and a bounded child tree."""
     sid = _session_id(session_id)
@@ -2232,16 +2281,10 @@ def session_detail(install_root: Path, session_id: str) -> dict:
     project = _in_scope(install_root, _session_directory(doc))
     secrets = _runtime_secrets(install_root)
     view = _normalize_session(doc, project, secrets)
-    children = runtime_call(install_root, 'GET', '/api/session', timeout=RUNTIME_TIMEOUT,
-                            query=urllib.parse.urlencode({'parentID': sid, 'limit': SESSION_CHILD_MAX}))
-    rows = children.get('data') if isinstance(children, dict) and isinstance(children.get('data'), list) else []
-    child_items = []
-    for row in rows:
-        if isinstance(row, dict) and _in_scope(install_root, _session_directory(row)) == project:
-            child_items.append(_normalize_session(row, project, secrets))
+    child_items, children_truncated = _session_descendants(install_root, project, sid, secrets)
     association = _association(install_root, project, sid, view['ticket'])
     return {'session': view, 'children': child_items,
-            'children_truncated': len(rows) >= SESSION_CHILD_MAX,
+            'children_truncated': children_truncated,
             'association': association['state'], 'pr_number': association['pr_number'],
             'ticket': view['ticket']}
 

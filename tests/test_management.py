@@ -1345,6 +1345,69 @@ class SessionAssociationTests(unittest.TestCase):
             self.assertEqual(mgmt._association(install, 'alpha', 'ses_other0000002', 7),
                              {'state': 'unknown', 'pr_number': None}, 'a failed marker read is unknown, not other')
 
+    def test_detail_walks_every_level_and_is_bounded_and_cycle_safe(self):
+        """The child tree is a bounded breadth-first walk: a grandchild appears with its parent_id, the descendant cap
+        and the depth cap set children_truncated, and a cycle in the runtime's parent links terminates."""
+        base = Path(tempfile.mkdtemp(prefix='ac-walk-'))
+        self.addCleanup(shutil.rmtree, base, True)
+        project_dir = base / 'proj'
+        project_dir.mkdir()
+        install = base / 'install'
+        install.mkdir()
+        (install / 'config.json').write_text(json.dumps({'projects': [
+            {'name': 'alpha', 'repo': 'example-owner/alpha', 'directory': str(project_dir), 'enabled': True}]}),
+            encoding='utf-8')
+        inside = str(project_dir / 'work')
+        outside = str(base / 'elsewhere')
+
+        def envelope(sid, parent, directory=inside):
+            return {'id': sid, 'parentID': parent, 'agent': 'fixer', 'title': sid, 'location': {'directory': directory}}
+
+        tree = {
+            'ses_root00000001': [envelope('ses_child0000001', 'ses_root00000001'),
+                                 envelope('ses_stray0000001', 'ses_root00000001', outside)],
+            'ses_child0000001': [envelope('ses_grand0000001', 'ses_child0000001'),
+                                 # A cycle back to the root and a repeat of a seen ID must not loop or duplicate.
+                                 envelope('ses_root00000001', 'ses_child0000001'),
+                                 envelope('ses_grand0000001', 'ses_child0000001')],
+            'ses_grand0000001': [envelope('ses_child0000001', 'ses_grand0000001')],
+        }
+        root = envelope('ses_root00000001', None)
+
+        def runtime(install_root, method, path, *, timeout=None, query=None):
+            if path == '/api/session/ses_root00000001':
+                return {'data': root}
+            params = dict(p.split('=') for p in (query or '').split('&') if '=' in p)
+            return {'data': tree.get(params.get('parentID'), [])}
+
+        with mock.patch.object(mgmt, 'runtime_call', side_effect=runtime), \
+                mock.patch.object(mgmt, '_association', return_value={'state': 'other', 'pr_number': None}):
+            detail = mgmt.session_detail(install, 'ses_root00000001')
+            ids = [c['id'] for c in detail['children']]
+            self.assertEqual(ids, ['ses_child0000001', 'ses_grand0000001'], 'the grandchild appears, once, in walk order')
+            self.assertEqual({c['id']: c['parent_id'] for c in detail['children']},
+                             {'ses_child0000001': 'ses_root00000001', 'ses_grand0000001': 'ses_child0000001'})
+            self.assertFalse(detail['children_truncated'], 'a complete, bounded tree is not truncated')
+
+            # A descendant cap: with SESSION_CHILD_MAX below the tree size, the walk stops and says so.
+            with mock.patch.object(mgmt, 'SESSION_CHILD_MAX', 1):
+                capped = mgmt.session_detail(install, 'ses_root00000001')
+            self.assertEqual(len(capped['children']), 1)
+            self.assertTrue(capped['children_truncated'])
+
+            # A depth cap: a chain deeper than SESSION_DEPTH_MAX is cut and flagged.
+            chain = {'ses_root00000001': [envelope('ses_d1xxxxxxxx', 'ses_root00000001')]}
+            for level in range(1, 8):
+                parent = f'ses_d{level}xxxxxxxx'
+                child = f'ses_d{level + 1}xxxxxxxx'
+                chain[parent] = [envelope(child, parent)]
+            tree.clear()
+            tree.update(chain)
+            with mock.patch.object(mgmt, 'SESSION_DEPTH_MAX', 3):
+                deep = mgmt.session_detail(install, 'ses_root00000001')
+            self.assertEqual(len(deep['children']), 3, 'three levels are shown')
+            self.assertTrue(deep['children_truncated'], 'the cut below the depth cap is visible')
+
 
 class SessionEventScopeCacheTests(unittest.TestCase):
     """Issue #125 slice A, gap 3: the live stream caches scope verdicts per connection. An in-scope session is looked

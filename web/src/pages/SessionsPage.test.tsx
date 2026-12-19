@@ -6,7 +6,7 @@ import { App } from '../App';
 import { SessionDetailPage } from './SessionDetailPage';
 import { SessionsPage } from './SessionsPage';
 import { SESSION_BACKOFF_MS } from '../api/sessionLive';
-import { apiError, json, mockApi, renderApp } from '../test/render';
+import { apiError, json, mockApi, pickOption, renderApp } from '../test/render';
 import { EventSourceStub } from '../test/setup';
 
 const SESSION = { authenticated: true, csrf_token: 'csrf-1' };
@@ -74,10 +74,28 @@ describe('Sessions list', () => {
     expect(link.getAttribute('rel')).toContain('noopener');
   });
 
-  it('shows busy time when the runtime reports it', async () => {
+  it('shows when a running session became busy, as a time (the runtime sends epoch milliseconds)', async () => {
     mockApi(sessionRoutes());
     renderApp(<SessionsPage />, '/sessions');
-    expect(await screen.findByText('Busy 60 s')).toBeTruthy();
+    expect(await screen.findByText(/Busy since /)).toBeTruthy();
+    expect(screen.queryByText(/Busy 60 s/)).toBeNull();
+  });
+
+  it('labels a session without an idle time as Active, and a finished one with its outcome', async () => {
+    mockApi(sessionRoutes({}, [
+      session({ id: 'ses_run', title: 'Still running', outcome: null, timing: { created: 1, updated: 2, busy: 1, idle: null } }),
+      session({ id: 'ses_done', title: 'Done one', outcome: 'succeeded', timing: { created: 1, updated: 2, busy: 1, idle: 3 } }),
+    ]));
+    renderApp(<SessionsPage />, '/sessions');
+    expect(await screen.findByText('Active')).toBeTruthy();
+    expect(screen.getByText('succeeded')).toBeTruthy();
+  });
+
+  it('shows only the ticket on the list; the PR is on the detail page, not in the list', async () => {
+    mockApi(sessionRoutes());
+    renderApp(<SessionsPage />, '/sessions');
+    await screen.findByRole('link', { name: 'Issue #42' });
+    expect(screen.queryByText(/PR #/)).toBeNull();
   });
 
   it('shows reported tokens and cost when the runtime provides them', async () => {
@@ -139,6 +157,30 @@ describe('Sessions list', () => {
     await waitFor(() => expect(screen.queryByText(/Live updates paused/)).toBeNull());
   });
 
+  it('applies the project filter to the session list query', async () => {
+    const { calls } = mockApi(sessionRoutes());
+    renderApp(<SessionsPage />, '/sessions');
+    await screen.findByRole('link', { name: 'Fix parser' });
+    await pickOption(screen.getByRole('combobox', { name: 'Project' }), 'example-project');
+    await waitFor(() => expect(calls.some((call) => call.url.includes('project=example-project'))).toBe(true));
+  });
+
+  it('a stream error backs off, then reconnects and resyncs the list', async () => {
+    const { calls } = mockApi(sessionRoutes());
+    renderApp(<SessionsPage />, '/sessions');
+    await screen.findByRole('link', { name: 'Fix parser' });
+    await openLiveStream();
+    const before = calls.filter((call) => call.key === 'GET /api/v1/sessions').length;
+
+    // A dropped stream is an error event on the source: the page pauses and schedules a reconnect with backoff.
+    act(() => EventSourceStub.instances[0].onerror?.());
+    expect(await screen.findByText(/Live updates paused/)).toBeTruthy();
+    await waitFor(() => expect(EventSourceStub.instances.length).toBeGreaterThan(1), { timeout: SESSION_BACKOFF_MS[0] + 2000 });
+    act(() => EventSourceStub.emit('session', { type: 'connected' }));
+    await waitFor(() => expect(calls.filter((call) => call.key === 'GET /api/v1/sessions').length).toBeGreaterThan(before));
+    await waitFor(() => expect(screen.queryByText(/Live updates paused/)).toBeNull());
+  });
+
   it('closes the live stream on unmount', async () => {
     mockApi(sessionRoutes());
     const view = renderApp(<SessionsPage />, '/sessions');
@@ -185,6 +227,42 @@ describe('Session detail', () => {
     });
   }
 
+  it('a notice for a child session also refreshes the open parent detail', async () => {
+    const { calls } = mockApi(detailRoutes());
+    renderApp(<Routes><Route path="/sessions/:id" element={<SessionDetailPage />} /></Routes>, '/sessions/ses_parent');
+    await screen.findByText(/oracle · Child review/);
+    await openLiveStream();
+    const before = calls.filter((call) => call.key === 'GET /api/v1/sessions/ses_parent').length;
+    act(() => EventSourceStub.emit('session', { type: 'message.updated', sessionID: 'ses_grand' }));
+    await waitFor(() => expect(calls.filter((call) => call.key === 'GET /api/v1/sessions/ses_parent').length).toBeGreaterThan(before));
+  });
+
+  it('shows the PR association on the detail page', async () => {
+    mockApi(detailRoutes({
+      'GET /api/v1/sessions/ses_parent': () => json({
+        session: PARENT, children: [], children_truncated: false, association: 'controller', pr_number: 9, ticket: 42,
+      }),
+    }));
+    renderApp(<Routes><Route path="/sessions/:id" element={<SessionDetailPage />} /></Routes>, '/sessions/ses_parent');
+    expect(await screen.findByText(/PR #9/)).toBeTruthy();
+  });
+
+  it('a cyclic or repeated child id terminates the tree and is placed once', async () => {
+    // ses_loop lists ses_parent as its child (a cycle) and ses_child is repeated: the tree must still finish.
+    const loop = session({ id: 'ses_loop', parent_id: 'ses_parent', role: 'explorer', title: 'Looping child' });
+    const cyc = session({ id: 'ses_parent', parent_id: 'ses_loop', role: 'orchestrator', title: 'Parent run' });
+    mockApi(detailRoutes({
+      'GET /api/v1/sessions/ses_parent': () => json({
+        session: PARENT, children: [loop, cyc, CHILD, CHILD], children_truncated: false,
+        association: 'controller', pr_number: null, ticket: 42,
+      }),
+    }));
+    renderApp(<Routes><Route path="/sessions/:id" element={<SessionDetailPage />} /></Routes>, '/sessions/ses_parent');
+    expect(await screen.findByText(/explorer · Looping child/)).toBeTruthy();
+    expect(screen.getAllByText(/oracle · Child review/)).toHaveLength(1);
+    expect(screen.queryByText(/orchestrator · Parent run/)).toBeNull();
+  });
+
   it('shows the child hierarchy of all roles, nested by parent', async () => {
     mockApi(detailRoutes());
     renderApp(<Routes><Route path="/sessions/:id" element={<SessionDetailPage />} /></Routes>, '/sessions/ses_parent');
@@ -220,6 +298,29 @@ describe('Session detail', () => {
     }));
     renderApp(<Routes><Route path="/sessions/:id" element={<SessionDetailPage />} /></Routes>, '/sessions/ses_parent');
     expect(await screen.findByText('Shortened: the full text is longer than the display limit.')).toBeTruthy();
+  });
+
+  it('shows a message-paging truncation and a shortened title', async () => {
+    mockApi(detailRoutes({
+      'GET /api/v1/sessions/ses_parent/messages': () => json({
+        items: [{ id: 'm', type: 'assistant', role: 'assistant', model: {}, time: {}, finish: null, error: null,
+          content: [{ type: 'text', text: 'page one', truncated: false }] }],
+        cursor: 'next-page', truncated: true,
+      }),
+    }));
+    renderApp(<Routes><Route path="/sessions/:id" element={<SessionDetailPage />} /></Routes>, '/sessions/ses_parent');
+    expect(await screen.findByText('More messages exist. Load more to continue.')).toBeTruthy();
+  });
+
+  it('shows the shortened-title notice when the runtime cut the title', async () => {
+    mockApi(detailRoutes({
+      'GET /api/v1/sessions/ses_parent': () => json({
+        session: session({ id: 'ses_parent', title: 'cut', title_truncated: true }), children: [], children_truncated: false,
+        association: 'unknown', pr_number: null, ticket: null,
+      }),
+    }));
+    renderApp(<Routes><Route path="/sessions/:id" element={<SessionDetailPage />} /></Routes>, '/sessions/ses_parent');
+    expect(await screen.findByText('Title shortened')).toBeTruthy();
   });
 
   it('shows a 503 runtime_unavailable on the detail page as an error, not as an idle session', async () => {

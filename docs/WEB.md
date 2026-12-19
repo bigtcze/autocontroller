@@ -202,19 +202,22 @@ effect after Apply, the same as other pending changes. The page sets no default 
 ### Sessions and session detail
 
 **Sessions** (`/sessions`) lists the agent sessions of the configured projects, read from the AI runtime. Each row shows
-the project, the title, the role, the model and variant, the outcome, the start time, the ticket or pull request
-association, and tokens and cost. Tokens and cost show only when the runtime reported them; otherwise the row says
-"Not reported", never zero. A project filter narrows the list, and **Load more** fetches the next page by the runtime's
+the project, the title, the role, the model and variant, the state, the start time, the ticket association, and tokens
+and cost. The list shows the ticket only; the pull request is shown on the session detail page. A session the runtime has
+not gone idle for is **Active**; a finished session shows its outcome. The busy time is shown as the time it started.
+Tokens and cost show only when the runtime reported them; otherwise the row says "Not reported", never zero. A project filter narrows the list, and **Load more** fetches the next page by the runtime's
 cursor. A runtime that is down shows "The AI runtime is not reachable"; that is not an empty list.
 
 **Session detail** (`/sessions/{id}`) shows the session's facts, its association (controller session, another session
-or unknown), and the child tree of every role, nested by parent. Messages page with **Load more**: text, reasoning, and
+or unknown), the pull request number when the controller recorded one, and the child tree of every role, nested by
+parent. The tree is read breadth-first, at most 50 descendants and 5 levels deep; when either cap is hit, or a page of
+children may hide more, the page says so. A cycle or repeated id in the runtime's data is shown once. Messages page with **Load more**: text, reasoning, and
 tool calls with their input (pretty-printed JSON), output and error. A part the runtime shortened is marked. Changed
 files are listed; a patch opens when its file is selected. Nothing on these pages starts, stops, or changes a session.
 All text is plain text: session and message content is never rendered as HTML or Markdown.
 
 Live updates: a Sessions page holds one event stream (`GET sessions/events`). A notice for a session refreshes its
-rows, detail, messages and diff. When the runtime is unreachable the page says "Live updates paused", reconnects with
+rows, detail, messages and diff, and a notice for a child session also refreshes the open parent's tree. When the runtime is unreachable the page says "Live updates paused", reconnects with
 increasing delays up to 30 seconds, and refreshes all session data when the stream returns. Closing the page closes the
 stream. Without a live stream the pages do not refresh by themselves.
 
@@ -223,18 +226,20 @@ stream. Without a live stream the pages do not refresh by themselves.
 **Troubleshooting** (`/troubleshooting`) is a read-only status page built from `GET troubleshooting`: the controller
 unit (state, substate, restarts), the AI runtime (live or unavailable, with its version or sanitized reason), the web
 service unit, Engram, the pinned component versions, pending changes and the last apply, each project's state and
-recovery status (with a link to the project's detail page), and the latest error-level log entries (with a link to
+recovery status (the pending request, and the latest recovery result with its outcome and time; a link to the project's
+detail page), and the latest error-level log entries (with a link to
 Logs). It has no action buttons: it tests, starts, repairs and restarts nothing. Each section has its own error marker
 when the server could not read it. Engram shows the current state and the functional probe with its age; a probe older
 than its freshness window is marked stale. A failure that was recorded earlier is labelled as historical, with its
-timestamp, and is never presented as current. The page refreshes every 15 seconds.
+timestamp, and is never presented as current. The Engram retry shows "attempt N of M" while a recovery retries, and
+"Not retrying" otherwise. The page refreshes every 15 seconds.
 
 ### Logs
 
 **Logs** (`/logs`) shows controller, runtime, web and Engram entries, newest first. Filters: sources, project,
 minimum severity, and since/until times (for example `2026-12-19 08:00` or `2 hours ago`). **Load older** fetches the
 page before the oldest entry shown. **Follow live** polls every 4 seconds for entries newer than the newest one shown,
-and prepends them. The list keeps at most 2,000 entries; older entries are dropped from the view. When the journal
+and prepends them. The list keeps at most 2,000 entries; when that limit is reached the page says so, and Load older is disabled. Apply is disabled while no source is selected. A failed follow poll shows a notice and keeps polling. When the journal
 cannot be read the page shows the reason; it does not show an error page. Messages are plain text in a monospace block
 and are never rendered as HTML.
 

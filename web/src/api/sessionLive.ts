@@ -32,12 +32,12 @@ function parseNotice(data: unknown): SessionNotice | null {
  * A 429 (too many streams) is seen only as a stream error, so it also backs off and retries instead of failing hard.
  * The stream closes on unmount.
  */
-export function useSessionLive(enabled: boolean): LiveState {
+export function useSessionLive(): LiveState {
   const queryClient = useQueryClient();
   const [state, setState] = useState<LiveState>('connecting');
 
   useEffect(() => {
-    if (!enabled || typeof EventSource === 'undefined') {
+    if (typeof EventSource === 'undefined') {
       return;
     }
     let source: EventSource | null = null;
@@ -81,11 +81,13 @@ export function useSessionLive(enabled: boolean): LiveState {
           scheduleReconnect();
           return;
         }
+        // A child's notice also changes its open parent's tree, so every session-detail query is invalidated (bounded
+        // and cheap); the session's own messages and diff refresh with the notice's session.
         if (typeof notice.sessionID === 'string') {
-          for (const kind of ['detail', 'messages', 'diff']) {
-            void queryClient.invalidateQueries({ queryKey: [...SESSION_QUERY_ROOT, kind, notice.sessionID] });
-          }
+          void queryClient.invalidateQueries({ queryKey: [...SESSION_QUERY_ROOT, 'messages', notice.sessionID] });
+          void queryClient.invalidateQueries({ queryKey: [...SESSION_QUERY_ROOT, 'diff', notice.sessionID] });
         }
+        void queryClient.invalidateQueries({ queryKey: [...SESSION_QUERY_ROOT, 'detail'] });
         void queryClient.invalidateQueries({ queryKey: [...SESSION_QUERY_ROOT, 'list'] });
       });
       source.onerror = () => {
@@ -102,7 +104,7 @@ export function useSessionLive(enabled: boolean): LiveState {
       }
       source?.close();
     };
-  }, [enabled, queryClient]);
+  }, [queryClient]);
 
   return state;
 }

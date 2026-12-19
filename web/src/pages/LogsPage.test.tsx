@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { screen, waitFor } from '@testing-library/react';
+import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { LogsPage, buildQuery } from './LogsPage';
-import { json, mockApi, pickOption, renderApp } from '../test/render';
+import { BUFFER_MAX, LogsPage, buildQuery, mergeEntries, type Entry } from './LogsPage';
+import { apiError, json, mockApi, openSelect, pickOption, renderApp } from '../test/render';
 
 const SESSION = { authenticated: true, csrf_token: 'csrf-1' };
 const PROJECTS = { projects: [{ name: 'example-project', repo: 'example-owner/example-repo', state: 'RUNNING' }] };
@@ -52,7 +52,79 @@ describe('buildQuery', () => {
   });
 });
 
+describe('mergeEntries', () => {
+  const row = (cursor: string): Entry => ({ cursor, time: 1, source: 'controller', level: 'err', message: cursor, truncated: false });
+
+  it('puts fresh entries first, keeps order, and drops a duplicate cursor (first occurrence wins)', () => {
+    const merged = mergeEntries([row('c4'), row('c3')], [row('c2')], [row('c2'), row('c1')]);
+    expect(merged.map((entry) => entry.cursor)).toEqual(['c4', 'c3', 'c2', 'c1']);
+  });
+
+  it('caps the list at the buffer limit and keeps the newest', () => {
+    const older = Array.from({ length: BUFFER_MAX }, (_, i) => row(`old${i}`));
+    const merged = mergeEntries([row('new')], [], older);
+    expect(merged).toHaveLength(BUFFER_MAX);
+    expect(merged[0].cursor).toBe('new');
+  });
+});
+
 describe('Logs page', () => {
+  it('disables Apply and does not send a query when no source is selected', async () => {
+    const { calls } = mockApi(logsRoutes({ available: true, reason: null, items: [], older: null, newest: null, truncated: false }));
+    renderApp(<LogsPage />, '/logs');
+    await screen.findByText('No entries match these filters.');
+    // Deselect every source by toggling each option in the open listbox; the selection ends up empty.
+    const list = await openSelect(screen.getByRole('combobox', { name: 'Sources' }));
+    for (const label of ['Controller', 'Runtime', 'Web', 'Engram']) {
+      await userEvent.click(within(list).getByText(label));
+    }
+    expect(screen.getByRole('button', { name: 'Apply filters' }).hasAttribute('disabled')).toBe(true);
+    expect(screen.getByText('Select at least one source to apply the filters.')).toBeTruthy();
+    const before = calls.filter((call) => call.key === 'GET /api/v1/logs').length;
+    await userEvent.click(screen.getByRole('button', { name: 'Apply filters' }));
+    expect(calls.filter((call) => call.key === 'GET /api/v1/logs').length).toBe(before);
+  });
+
+  it('follow merges new entries ahead of the shown ones, without duplicates', async () => {
+    const { calls } = mockApi(logsRoutes({
+      available: true, reason: null, items: [entry('c2', 'second line'), entry('c1', 'first line')],
+      older: 'c1', newest: 'c2', truncated: false,
+    }));
+    renderApp(<LogsPage />, '/logs');
+    await screen.findByText('second line');
+    await userEvent.click(screen.getByRole('checkbox', { name: 'Follow live' }));
+    await waitFor(() => expect(lastLogsQuery(calls).get('after')).toBe('c2'));
+    // The stub returns the same page again; nothing is duplicated.
+    expect(screen.getAllByText('second line')).toHaveLength(1);
+  });
+
+  it('shows the display-limit notice when the list reaches the buffer cap', async () => {
+    const many = Array.from({ length: BUFFER_MAX }, (_, i) => entry(`c${i}`, `line ${i}`));
+    mockApi(logsRoutes({ available: true, reason: null, items: many, older: 'c0', newest: 'c1999', truncated: true }));
+    renderApp(<LogsPage />, '/logs');
+    expect(await screen.findByText(/Display limit of 2000 entries reached/)).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Load older' }).hasAttribute('disabled')).toBe(true);
+  });
+
+  it('shows a non-blocking notice when a follow poll fails, and keeps the list', async () => {
+    let fail = false;
+    mockApi({
+      ...logsRoutes({ available: true, reason: null, items: [entry('c2', 'kept line')], older: 'c2', newest: 'c2', truncated: false }),
+      'GET /api/v1/logs': () => {
+        if (fail) {
+          return apiError(500, 'internal');
+        }
+        return json({ available: true, reason: null, items: [entry('c2', 'kept line')], older: 'c2', newest: 'c2', truncated: false });
+      },
+    });
+    renderApp(<LogsPage />, '/logs');
+    await screen.findByText('kept line');
+    fail = true;
+    await userEvent.click(screen.getByRole('checkbox', { name: 'Follow live' }));
+    expect(await screen.findByText('Live follow failed. It keeps retrying every few seconds.')).toBeTruthy();
+    expect(screen.getByText('kept line')).toBeTruthy();
+  });
+
   it('apply builds the query from the filters', async () => {
     const { calls } = mockApi(logsRoutes({ available: true, reason: null, items: [], older: null, newest: null, truncated: false }));
     renderApp(<LogsPage />, '/logs');

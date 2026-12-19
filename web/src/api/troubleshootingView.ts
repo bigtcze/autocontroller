@@ -1,26 +1,9 @@
+import { asDict } from './readers';
+
 /**
- * Typed reads of the troubleshooting document. Every section is `unknown`-typed in the generated contract, and the
- * backend marks a failed section as `{state: 'unknown', reason}`. Each reader returns null for a missing or
- * wrong-typed value, so the page shows "missing" and never a guessed value.
+ * Section-level reads of the troubleshooting document. Every section is `unknown`-typed in the generated contract, and the
+ * backend marks a failed section as `{state: 'unknown', reason}`. Primitive readers live in ./readers.
  */
-
-export type Dict = Record<string, unknown>;
-
-export function asDict(value: unknown): Dict | null {
-  return typeof value === 'object' && value !== null && !Array.isArray(value) ? (value as Dict) : null;
-}
-
-export function text(value: unknown): string | null {
-  return typeof value === 'string' && value !== '' ? value : null;
-}
-
-export function num(value: unknown): number | null {
-  return typeof value === 'number' && Number.isFinite(value) ? value : null;
-}
-
-export function bool(value: unknown): boolean | null {
-  return typeof value === 'boolean' ? value : null;
-}
 
 /**
  * A section the backend could not read is `{state: 'unknown', reason}` (fault isolation). A section that is missing
@@ -33,4 +16,33 @@ export function sectionFailed(section: unknown): boolean {
   }
   const dict = asDict(section);
   return dict === null || (dict.state === 'unknown' && typeof dict.reason === 'string');
+}
+
+/**
+ * Engram retry state. The backend sends `{attempt, attempts}` while a recovery is retrying, and null otherwise.
+ * Returns null when there is no retry, so the page says "Not retrying".
+ */
+export function retryAttempt(retry: unknown): { attempt: number; attempts: number } | null {
+  const dict = asDict(retry);
+  const attempt = typeof dict?.attempt === 'number' && Number.isFinite(dict.attempt) ? dict.attempt : null;
+  const attempts = typeof dict?.attempts === 'number' && Number.isFinite(dict.attempts) ? dict.attempts : null;
+  return attempt === null || attempts === null ? null : { attempt, attempts };
+}
+
+export type RecoveryResult = { status: string; message: string; at: string | null };
+
+/**
+ * The latest recovery outcome of one project, from `lifecycle.read_recovery_result`: {schema, nonce, status, message, at}.
+ * `at` is an ISO string once the backend converts the stamp. Returns null when there is none.
+ */
+export function recoveryResult(value: unknown): RecoveryResult | null {
+  const dict = asDict(value);
+  if (!dict || typeof dict.status !== 'string') {
+    return null;
+  }
+  return {
+    status: dict.status,
+    message: typeof dict.message === 'string' ? dict.message : '',
+    at: typeof dict.at === 'string' && dict.at !== '' ? dict.at : null,
+  };
 }

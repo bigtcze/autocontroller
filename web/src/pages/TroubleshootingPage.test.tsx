@@ -20,7 +20,7 @@ function doc(overrides: Record<string, unknown> = {}) {
       projects: {},
     },
     engram: {
-      state: 'unhealthy',
+      state: 'retrying',
       cause: 'socket missing',
       problems: ['Engram backend is not running healthily'],
       notes: [],
@@ -33,6 +33,7 @@ function doc(overrides: Record<string, unknown> = {}) {
       version: { active: '0.9.0', pinned: '0.9.0', match: true },
       probe: { result: 'failed', at: '2026-12-18T23:00:00Z', age_seconds: 3600, stale: true },
       failure_marker: 'failed',
+      retry: { attempt: 2, attempts: 5 },
       current_failure: null,
       historical_failure: { kind: 'socket', message: 'socket file never appeared', at: '2026-12-18T22:59:00Z', age: 3660 },
       evidence_note: null,
@@ -88,6 +89,37 @@ describe('Troubleshooting page', () => {
     expect(screen.getByText('connection refused')).toBeTruthy();
   });
 
+  it('shows the Engram retry as attempt N of M while retrying', async () => {
+    mockApi(routes(doc()));
+    renderApp(<TroubleshootingPage />, '/troubleshooting');
+    expect(await screen.findByText('attempt 2 of 5')).toBeTruthy();
+  });
+
+  it('shows "Not retrying" when the backend reports no retry', async () => {
+    const base = doc();
+    mockApi(routes({ ...base, engram: { ...(base.engram as Record<string, unknown>), retry: null } }));
+    renderApp(<TroubleshootingPage />, '/troubleshooting');
+    expect(await screen.findByText('Not retrying')).toBeTruthy();
+  });
+
+  it('shows a project pending recovery request and its latest result with outcome and time', async () => {
+    mockApi(routes(doc({
+      projects: [{ name: 'example-project', state: 'STOPPED', recovery: {
+        pending: true,
+        latest_result: { schema: 1, nonce: 'n1', status: 'failed', message: 'worker did not start', at: '2026-12-19T10:00:00Z' },
+      } }],
+    })));
+    renderApp(<TroubleshootingPage />, '/troubleshooting');
+    expect(await screen.findByText(/Pending · Last result: failed at 2026-12-19T10:00:00Z: worker did not start/)).toBeTruthy();
+  });
+
+  it('marks the pending panel as failed when the status section failed', async () => {
+    mockApi(routes(doc({ status: { state: 'unknown', reason: 'OSError' } })));
+    renderApp(<TroubleshootingPage />, '/troubleshooting');
+    const pending = (await screen.findByRole('heading', { name: 'Pending changes' })).closest('div')?.parentElement;
+    expect(within(pending as HTMLElement).getByText('Unavailable: this section failed to load.')).toBeTruthy();
+  });
+
   it('shows the project state and a link to its detail page, with no action buttons', async () => {
     mockApi(routes(doc()));
     renderApp(<TroubleshootingPage />, '/troubleshooting');
@@ -104,7 +136,7 @@ describe('Troubleshooting page', () => {
     expect(await screen.findByText('Logs are unavailable: journal not readable')).toBeTruthy();
   });
 
-  it('shows a 503 or a failed request as an error, not as a healthy page', async () => {
+  it('shows a 500 response as a failed section, not as a healthy page', async () => {
     mockApi({ ...routes(doc()), 'GET /api/v1/troubleshooting': () => apiError(500, 'internal') });
     renderApp(<TroubleshootingPage />, '/troubleshooting');
     expect(await screen.findByText('This section could not be read.')).toBeTruthy();

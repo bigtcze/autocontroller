@@ -3,8 +3,11 @@ import { Anchor, Badge, Group, Paper, SimpleGrid, Stack, Table, Text, Title } fr
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router';
 import type { TFunction } from 'i18next';
+import type { TroubleshootingResponse } from '../api/client';
+import type { Dict } from '../api/readers';
 import { useTroubleshooting } from '../api/queries';
-import { asDict, bool, num, sectionFailed, text, type Dict } from '../api/troubleshootingView';
+import { asDict, bool, num, text } from '../api/readers';
+import { recoveryResult, retryAttempt, sectionFailed } from '../api/troubleshootingView';
 import { StatusBadge } from '../components/StatusBadge';
 import { Notice } from '../components/Notice';
 import { LoadingState } from '../components/StateViews';
@@ -35,12 +38,12 @@ export function TroubleshootingPage() {
       {query.isPending ? <LoadingState /> : null}
       {query.isError ? <Notice tone="error">{t('troubleshooting.sectionFailed')}</Notice> : null}
 
-      {query.data ? <Sections doc={query.data as unknown as Dict} t={t} /> : null}
+      {query.data ? <Sections doc={query.data} t={t} /> : null}
     </Stack>
   );
 }
 
-function Sections({ doc, t }: { doc: Dict; t: TFunction }) {
+function Sections({ doc, t }: { doc: TroubleshootingResponse; t: TFunction }) {
   return (
     <SimpleGrid cols={{ base: 1, lg: 2 }} spacing="md">
       <ControllerSection section={doc.controller} status={doc.status} t={t} />
@@ -152,7 +155,6 @@ function EngramSection({ section, t }: { section: unknown; t: TFunction }) {
   const probe = asDict(engram?.probe);
   const current = asDict(engram?.current_failure);
   const historical = asDict(engram?.historical_failure);
-  const retry = asDict(engram?.retry);
   const evidence = text(engram?.evidence);
   const probeStale = bool(probe?.stale) === true;
   const probeAge = num(probe?.age_seconds);
@@ -171,29 +173,28 @@ function EngramSection({ section, t }: { section: unknown; t: TFunction }) {
           <Row label={t('troubleshooting.engramHttp')} value={text(engine?.http)} t={t} />
           <Row label={t('troubleshooting.engramProbe')} value={text(probe?.result)} t={t} />
           {probeAge !== null ? (
-            <Text size="sm" c={probeStale ? 'orange' : 'dimmed'}>
-              {t('troubleshooting.engramProbeAge', { age: `${probeAge} s` })}
-              {probeStale ? ` · ${t('troubleshooting.stale', { age: `${probeAge} s` })}` : ''}
-            </Text>
+            <Text size="sm" c="dimmed">{t('troubleshooting.engramProbeAge', { age: t('troubleshooting.ageSeconds', { value: probeAge }) })}</Text>
           ) : null}
-          {probeStale && probeAge === null ? <Notice tone="warn">{t('troubleshooting.stale', { age: t('troubleshooting.unknownValue') })}</Notice> : null}
+          {probeStale ? (
+            <Notice tone="warn">{t('troubleshooting.stale', {
+              age: probeAge === null ? t('troubleshooting.unknownValue') : t('troubleshooting.ageSeconds', { value: probeAge }),
+            })}</Notice>
+          ) : null}
           <Row label={t('troubleshooting.engramActive')} value={text(version?.active)} mono t={t} />
           <Row label={t('troubleshooting.engramPinned')} value={text(version?.pinned)} mono t={t} />
           <Row label={t('troubleshooting.engramDatabase')} value={
             num(engine?.database_bytes) !== null ? t('troubleshooting.engramDatabaseBytes', { bytes: String(num(engine?.database_bytes)) }) : t('troubleshooting.engramNoDatabase')
           } t={t} />
           <Row label={t('troubleshooting.engramMarker')} value={text(engram.failure_marker)} t={t} />
-          {retry ? <Row label={t('troubleshooting.engramRetry')} value={text(retry.state) ?? t('troubleshooting.dataMissing')} t={t} /> : null}
+          <Row label={t('troubleshooting.engramRetry')} value={retryText(engram.retry, t)} t={t} />
           {current ? (
             <Notice tone="error">
-              {t('troubleshooting.engramCurrentFailure')}: {text(current.kind) ?? ''} — {text(current.message) ?? ''}
-              {stampText(current.at, t)}
+              {t('troubleshooting.engramCurrentFailure', { detail: failureText(current, t) })}
             </Notice>
           ) : null}
           {historical ? (
             <Notice tone="warn">
-              {t('troubleshooting.engramHistoricalFailure')}: {text(historical.kind) ?? ''} — {text(historical.message) ?? ''}
-              {stampText(historical.at, t)}
+              {t('troubleshooting.engramHistoricalFailure', { detail: failureText(historical, t) })}
             </Notice>
           ) : null}
           {evidence === 'historical' ? <Notice tone="info">{t('troubleshooting.engramEvidenceHistorical')}</Notice> : null}
@@ -206,10 +207,19 @@ function EngramSection({ section, t }: { section: unknown; t: TFunction }) {
   );
 }
 
-/** An ISO failure stamp as " (at <time>)", or nothing when it is missing. */
-function stampText(value: unknown, t: TFunction): string {
-  const stamp = text(value);
-  return stamp ? ` (${t('troubleshooting.engramFailureAt', { time: stamp })})` : '';
+/** "<kind> — <message> (at <time>)" for a recorded failure; the time is omitted when the stamp is missing. */
+function failureText(failure: Dict, t: TFunction): string {
+  const stamp = text(failure.at);
+  return t('troubleshooting.failureDetail', { kind: text(failure.kind) ?? t('troubleshooting.unknownValue'),
+    message: text(failure.message) ?? t('troubleshooting.unknownValue') })
+    + (stamp ? t('troubleshooting.engramFailureAt', { time: stamp }) : '');
+}
+
+/** The Engram retry state: "attempt N of M" while retrying, "Not retrying" when the backend reports null. */
+function retryText(value: unknown, t: TFunction): string {
+  const retry = retryAttempt(value);
+  return retry ? t('troubleshooting.engramRetryAttempt', { attempt: retry.attempt, attempts: retry.attempts })
+    : t('troubleshooting.engramNotRetrying');
 }
 
 function Problems({ list, t }: { list: unknown; t: TFunction }) {
@@ -229,7 +239,7 @@ function ComponentsSection({ section, t }: { section: unknown; t: TFunction }) {
   const components = asDict(section);
   const rows = components ? Object.entries(components) : [];
   return (
-    <Panel title={t('troubleshooting.components')} failed={components === null}>
+    <Panel title={t('troubleshooting.components')} failed={sectionFailed(section)}>
       {rows.length === 0 ? <Text size="sm" c="dimmed">{t('troubleshooting.dataMissing')}</Text> : null}
       <Stack gap="xs">
         {rows.map(([name, value]) => (
@@ -242,6 +252,7 @@ function ComponentsSection({ section, t }: { section: unknown; t: TFunction }) {
 
 function PendingSection({ status, t }: { status: unknown; t: TFunction }) {
   const doc = asDict(status);
+  const failed = sectionFailed(status);
   const pending = asDict(doc?.pending);
   const apply = asDict(doc?.apply);
   const applyRecord = asDict(apply?.record);
@@ -249,7 +260,7 @@ function PendingSection({ status, t }: { status: unknown; t: TFunction }) {
   const pendingLabel = (value: unknown) => (value === true ? t('troubleshooting.pendingYes')
     : value === false ? t('troubleshooting.pendingNone') : t('troubleshooting.unknownValue'));
   return (
-    <Panel title={t('troubleshooting.pending')} failed={doc === null}>
+    <Panel title={t('troubleshooting.pending')} failed={failed}>
       <Stack gap="xs">
         <Row label={t('troubleshooting.pendingConfig')} value={pending ? pendingLabel(pending.config) : null} t={t} />
         <Row label={t('troubleshooting.pendingRoles')} value={pending ? pendingLabel(pending.roles) : null} t={t} />
@@ -275,16 +286,19 @@ function ProjectsSection({ section, t }: { section: unknown; t: TFunction }) {
                 const row = asDict(entry) ?? {};
                 const name = text(row.name) ?? t('troubleshooting.dataMissing');
                 const recovery = asDict(row.recovery);
-                const recoveryText = recovery === null ? t('troubleshooting.dataMissing')
-                  : recovery.pending === true ? t('troubleshooting.projectRecoveryPending')
-                  : text(recovery.reason) ?? t('troubleshooting.projectRecoveryNone');
+                const result = recoveryResult(recovery?.latest_result);
+                const recoveryText = recovery === null || sectionFailed(recovery) ? t('troubleshooting.dataMissing')
+                  : [recovery.pending === true ? t('troubleshooting.projectRecoveryPending') : null,
+                    result ? t('troubleshooting.projectRecoveryResult', {
+                      status: result.status, time: result.at ?? t('troubleshooting.unknownValue'), message: result.message,
+                    }) : t('troubleshooting.projectRecoveryNone')].filter(Boolean).join(t('troubleshooting.separator'));
                 return (
                   <Table.Tr key={`${name}-${index}`}>
                     <Table.Td><Text size="sm" fw={500}>{name}</Text></Table.Td>
                     <Table.Td>
                       {text(row.state) ? <StatusBadge kind="project" value={text(row.state) ?? ''} /> : <Text size="sm">{t('troubleshooting.dataMissing')}</Text>}
                     </Table.Td>
-                    <Table.Td><Text size="sm" c="dimmed">{recoveryText}</Text></Table.Td>
+                    <Table.Td><Text size="sm" c="dimmed" style={{ overflowWrap: 'anywhere' }}>{recoveryText}</Text></Table.Td>
                     <Table.Td>
                       {text(row.name) ? (
                         <Anchor component={Link} to={`/projects/${encodeURIComponent(text(row.name) ?? '')}`} size="sm">

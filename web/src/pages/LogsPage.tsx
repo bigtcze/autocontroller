@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { Badge, Button, Checkbox, Code, Group, MultiSelect, Select, Stack, Table, Text, TextInput, Title } from '@mantine/core';
 import { useTranslation } from 'react-i18next';
 import { useLogs, useLogPages, useProjects, type LogQuery } from '../api/queries';
-import { asDict, text } from '../api/troubleshootingView';
+import { asDict, text } from '../api/readers';
 import { EmptyState, ErrorState, LoadingState } from '../components/StateViews';
 import { Notice } from '../components/Notice';
 
@@ -49,11 +49,28 @@ export function toEntries(rows: unknown): Entry[] {
   return out;
 }
 
+/**
+ * The entries to show: `fresh` (newest first) ahead of `older` (newest first), duplicates by cursor dropped (the first
+ * occurrence wins), capped at BUFFER_MAX. Order is preserved; nothing is re-sorted by time.
+ */
+export function mergeEntries(fresh: Entry[], prev: Entry[], older: Entry[]): Entry[] {
+  const seen = new Set<string>();
+  const out: Entry[] = [];
+  for (const entry of [...fresh, ...prev, ...older]) {
+    if (!seen.has(entry.cursor)) {
+      seen.add(entry.cursor);
+      out.push(entry);
+    }
+  }
+  return out.slice(0, BUFFER_MAX);
+}
+
 /** Filter fields as the query parameters the API takes. Empty values are not sent. */
 export type Filter = { sources: string[]; project: string | null; severity: string | null; since: string; until: string };
 
 export function buildQuery(filter: Filter): LogQuery {
   const query: LogQuery = {};
+  // Every source selected is the same as no source filter. An empty selection never reaches here (Apply is disabled).
   if (filter.sources.length > 0 && filter.sources.length < SOURCES.length) {
     query.sources = filter.sources.join(',');
   }
@@ -92,6 +109,7 @@ export function LogsPage() {
   const [applied, setApplied] = useState<LogQuery>({});
   const [follow, setFollow] = useState(false);
   const [newer, setNewer] = useState<Entry[]>([]);
+  const [limitHit, setLimitHit] = useState(false);
 
   const pages = useLogPages(applied);
   const firstPage = pages.data?.pages[0];
@@ -109,7 +127,8 @@ export function LogsPage() {
     { enabled: follow && newestShown !== null, refetchInterval: follow && newestShown !== null ? FOLLOW_MS : false },
   );
 
-  // Prepend the entries the follow query returned. A poll that finds nothing newer leaves the list unchanged.
+  // Prepend the entries the follow query returned, once per poll result. The merge is in mergeEntries (order kept,
+  // duplicates by cursor dropped, capped at BUFFER_MAX). A poll that finds nothing new leaves the list unchanged.
   useEffect(() => {
     if (!follow || follower.data?.available === false) {
       return;
@@ -118,35 +137,29 @@ export function LogsPage() {
     if (fetched.length === 0) {
       return;
     }
-    setNewer((prev) => {
-      const known = new Set([...prev, ...loaded].map((entry) => entry.cursor));
-      const fresh = fetched.filter((entry) => !known.has(entry.cursor));
-      return fresh.length === 0 ? prev : [...fresh, ...prev].slice(0, BUFFER_MAX);
-    });
+    setNewer((prev) => mergeEntries(fetched, prev, loaded));
     // Runs once per follow poll result; `loaded` is read at that moment.
   }, [follower.dataUpdatedAt]);
 
-  const shown = useMemo(() => {
-    const seen = new Set<string>();
-    const out: Entry[] = [];
-    for (const entry of [...newer, ...loaded]) {
-      if (!seen.has(entry.cursor)) {
-        seen.add(entry.cursor);
-        out.push(entry);
-      }
+  const shown = useMemo(() => mergeEntries(newer, [], loaded), [newer, loaded]);
+
+  // The list is capped: when the cap cuts entries, or Load older would go past it, the page says so.
+  useEffect(() => {
+    if (shown.length >= BUFFER_MAX) {
+      setLimitHit(true);
     }
-    return out.slice(0, BUFFER_MAX);
-  }, [newer, loaded]);
+  }, [shown.length]);
 
   const apply = () => {
     const sinceTrim = since.trim();
     const untilTrim = until.trim();
-    if ((sinceTrim && !TIME_TEXT.test(sinceTrim)) || (untilTrim && !TIME_TEXT.test(untilTrim))) {
-      setInvalid(true);
+    if (sources.length === 0 || (sinceTrim && !TIME_TEXT.test(sinceTrim)) || (untilTrim && !TIME_TEXT.test(untilTrim))) {
+      setInvalid(sources.length > 0);
       return;
     }
     setInvalid(false);
     setNewer([]);
+    setLimitHit(false);
     setApplied(buildQuery({ sources, project, severity, since, until }));
   };
 
@@ -158,10 +171,12 @@ export function LogsPage() {
     setUntil('');
     setInvalid(false);
     setNewer([]);
+    setLimitHit(false);
     setApplied({});
   };
 
   const hasOlder = pages.hasNextPage === true;
+  const loadOlderBlocked = hasOlder && shown.length >= BUFFER_MAX;
 
   return (
     <Stack gap="lg">
@@ -192,20 +207,22 @@ export function LogsPage() {
               { value: 'info', label: t('logs.severityInfo') },
             ]}
             onChange={setSeverity} />
-          <TextInput aria-label={t('logs.since')} label={t('logs.since')} placeholder="2026-12-19 08:00"
+          <TextInput aria-label={t('logs.since')} label={t('logs.since')} placeholder={t('logs.sincePlaceholder')}
             value={since} onChange={(event) => setSince(event.currentTarget.value)} w={200} />
-          <TextInput aria-label={t('logs.until')} label={t('logs.until')} placeholder="2 hours ago"
+          <TextInput aria-label={t('logs.until')} label={t('logs.until')} placeholder={t('logs.untilPlaceholder')}
             value={until} onChange={(event) => setUntil(event.currentTarget.value)} w={200} />
-          <Button variant="default" onClick={apply}>{t('logs.apply')}</Button>
+          <Button variant="default" onClick={apply} disabled={sources.length === 0}>{t('logs.apply')}</Button>
           <Button variant="subtle" onClick={reset}>{t('logs.clear')}</Button>
         </Group>
         <Text size="xs" c="dimmed">{t('logs.timeHint')}</Text>
+        {sources.length === 0 ? <Notice tone="warn">{t('logs.noSources')}</Notice> : null}
         {invalid ? <Notice tone="error">{t('logs.invalidSince')}</Notice> : null}
         <Group gap="xs">
           <Checkbox label={t('logs.follow')} checked={follow} onChange={(event) => setFollow(event.currentTarget.checked)} />
           {follow ? <Text size="xs" c="dimmed">{t('logs.followHint')}</Text> : null}
           {newer.length > 0 ? <Badge variant="light">{t('logs.newEntries', { count: newer.length })}</Badge> : null}
         </Group>
+        {follower.isError && follow ? <Notice tone="warn">{t('logs.followFailed')}</Notice> : null}
       </Stack>
 
       {pages.isPending ? <LoadingState /> : null}
@@ -249,13 +266,13 @@ export function LogsPage() {
 
       {hasOlder ? (
         <Group>
-          <Button size="xs" variant="default" loading={pages.isFetchingNextPage}
+          <Button size="xs" variant="default" loading={pages.isFetchingNextPage} disabled={loadOlderBlocked}
             onClick={() => void pages.fetchNextPage()}>
             {t('logs.loadOlder')}
           </Button>
         </Group>
       ) : null}
-      {shown.length >= BUFFER_MAX ? <Notice tone="info">{t('logs.bufferFull', { count: BUFFER_MAX })}</Notice> : null}
+      {limitHit ? <Notice tone="info">{t('logs.bufferFull', { count: BUFFER_MAX })}</Notice> : null}
     </Stack>
   );
 }

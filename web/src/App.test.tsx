@@ -143,6 +143,29 @@ describe('overview and navigation', () => {
     expect(await screen.findByText('1.2.3')).toBeTruthy();
   });
 
+  it('routes /logs and /troubleshooting to their pages, not to a placeholder', async () => {
+    mockApi({
+      ...SIGNED_IN,
+      'GET /api/v1/logs': () => json({ available: true, reason: null, items: [], older: null, newest: null, truncated: false }),
+      'GET /api/v1/troubleshooting': () => json({ generated_at: 1, status: {}, engram: {}, runtime: {}, controller: {},
+        components: {}, projects: [], logs: { available: true, reason: null, items: [] } }),
+    });
+    renderApp(<App />, '/logs');
+    expect(await screen.findByRole('heading', { name: 'Logs' })).toBeTruthy();
+    expect(screen.queryByText('Not available yet')).toBeNull();
+  });
+
+  it('routes /troubleshooting to the Troubleshooting page', async () => {
+    mockApi({
+      ...SIGNED_IN,
+      'GET /api/v1/troubleshooting': () => json({ generated_at: 1, status: {}, engram: {}, runtime: {}, controller: {},
+        components: {}, projects: [], logs: { available: true, reason: null, items: [] } }),
+    });
+    renderApp(<App />, '/troubleshooting');
+    expect(await screen.findByRole('heading', { name: 'Troubleshooting' })).toBeTruthy();
+    expect(screen.queryByText('Not available yet')).toBeNull();
+  });
+
   it('exposes all eleven navigation entries with accessible names', async () => {
     mockApi(SIGNED_IN);
     renderApp(<App />);
