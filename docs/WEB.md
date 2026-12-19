@@ -250,7 +250,8 @@ then applies. Any other `null` is refused (422, "<path> cannot be cleared"): a b
 `release.enabled`), an absent key, anything under `web` (a cleared `web.bind` would widen the listen address), and
 `projects.<name>: null`. A `null` inside a list is always refused, at any depth. Identity fields cannot be removed or
 changed (422). In the GUI, `web.bind` and `web.port` cannot be emptied: the form reports it and sends nothing. An emptied
-list field is sent as `null`, which removes a non-empty stored list. A PUT (Advanced JSON) stores a `null` only where the
+list field is sent as `null`, which removes a non-empty stored list; an emptied `web.trusted_proxies` is sent as `[]`, its
+default. A PUT (Advanced JSON) stores a `null` only where the
 stored document already holds `null` at that same path, so existing nulls round-trip and a new one is refused (422); a
 `null` inside a list is always refused. A 409 reloads the settings,
 a 422 shows the controller's message on the form, and changes take effect after Apply. Identity fields are read-only. The help text follows

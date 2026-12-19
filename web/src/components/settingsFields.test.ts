@@ -22,9 +22,16 @@ describe('changedFields clearing semantics', () => {
   });
 
   it('sends null for an emptied list field, so the default applies instead of a refused empty list', () => {
+    const listField: FieldSpec = { id: 'conflicting_services', path: ['conflicting_services'], kind: 'list', fallback: [] };
+    const start: FormValues = { conflicting_services: 'a.service' };
+    const values: FormValues = { conflicting_services: '' };
+    expect(changedFields([listField], values, start)).toEqual({ conflicting_services: null });
+  });
+
+  it('sends [] for an emptied web.trusted_proxies, because a web key is never cleared', () => {
     const listField: FieldSpec = { id: 'web_trusted_proxies', path: ['web', 'trusted_proxies'], kind: 'list', fallback: [] };
     const start: FormValues = { web_trusted_proxies: '10.0.0.1' };
     const values: FormValues = { web_trusted_proxies: '' };
-    expect(changedFields([listField], values, start)).toEqual({ web: { trusted_proxies: null } });
+    expect(changedFields([listField], values, start)).toEqual({ web: { trusted_proxies: [] } });
   });
 });

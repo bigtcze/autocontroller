@@ -519,6 +519,7 @@ class SettingsTests(unittest.TestCase):
         refused = [
             {'web': {'bind': None}}, {'web': {'port': None}},                       # web.* is never cleared
             {'conflicting_services': ['a.service', None]},                          # a null inside a list
+            {'x_list': [{'a': 1, 'b': None}]},                                      # a null in an object in a list
             {'projects': {'example-project': {'enabled': None}}},                   # a bool: would resume the project
             {'projects': {'example-project': {'release': {'enabled': None}}}},      # a bool: would re-enable releases
             {'projects': {'example-project': {'release': None}}},                   # an object: would re-enable releases

@@ -2184,16 +2184,21 @@ def _validated(install_root: Path, config) -> None:
         raise SettingsError(f'settings are invalid: {exc.__class__.__name__}') from exc
 
 
-def _refuse_nulls(value, path: str):
-    """A null inside a list is never stored (the controller would pass None on), so it is refused at any depth."""
+def _refuse_nulls(value, path: str, anywhere: bool = False):
+    """A null inside a list is never stored (the controller would pass None on), so it is refused at any depth.
+
+    anywhere=True (a value a PATCH replaces wholesale) also refuses a null object member at any depth; PUT checks
+    object members against the stored document instead (_refuse_new_nulls)."""
     if isinstance(value, list):
         for i, item in enumerate(value):
             if item is None:
                 raise SettingsError(f'{path}[{i}] cannot be null; remove the item instead')
-            _refuse_nulls(item, f'{path}[{i}]')
+            _refuse_nulls(item, f'{path}[{i}]', anywhere)
     elif isinstance(value, dict):
         for key, item in value.items():
-            _refuse_nulls(item, f'{path}.{key}')
+            if anywhere and item is None:
+                raise SettingsError(f'{path}.{key} cannot be null; set a value instead')
+            _refuse_nulls(item, f'{path}.{key}', anywhere)
 
 
 def _deep_merge(base, changes, path: str = ''):
@@ -2203,7 +2208,7 @@ def _deep_merge(base, changes, path: str = ''):
     (the controller's default then applies). Anywhere else it is refused (422), because a removed bool or object
     flips its meaning (enabled, release.enabled), and a removed web.bind widens the listen address."""
     if not isinstance(changes, dict):
-        _refuse_nulls(changes, path)
+        _refuse_nulls(changes, path, anywhere=True)
         return changes
     out = dict(base) if isinstance(base, dict) else {}
     for key, value in changes.items():

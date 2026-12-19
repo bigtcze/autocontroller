@@ -110,7 +110,8 @@ function jsonValue(field: FieldSpec, value: string | number | boolean): unknown 
   }
   if (field.kind === 'list') {
     const items = String(value).split(',').map((item) => item.trim()).filter((item) => item !== '');
-    return items.length > 0 ? items : null;
+    // A web.* key is never cleared (the server refuses it); its documented default is the empty list.
+    return items.length > 0 || field.path[0] === 'web' ? items : null;
   }
   if (field.kind === 'number') {
     return value === '' ? null : Number(value);
