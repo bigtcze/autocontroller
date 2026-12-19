@@ -139,6 +139,11 @@ future live check would confirm or correct each one.
 1. `gh auth status --hostname github.com` exit codes and the `auth login --web --scopes` argv.
 2. `gh api -i user` returns an `X-OAuth-Scopes` header, and `gh auth refresh --scopes` adds scopes.
 3. `gh auth setup-git` is accepted without side effects on the rest of the environment.
+4. `gh auth login --web` prints a one-time code and `https://github.com/login/device`. The fake prints both, and can hold
+   a sign-in open with `state['device_hold_file']` (its file exists while the sign-in is pending).
+5. `gh repo list --json ...`, `gh project list --format json` and `gh release list --repo R --json ...` return the JSON
+   rows the management code reads. `release list` and `repo list` are fakes built from `state['releases']` and
+   `state['repos']`. These are assumptions to confirm live, like the rest of this section.
 4. `gh api repos/O/R` fields used by onboarding: `permissions.push`, `permissions.admin`, `has_issues`, `allow_*_merge`, `default_branch`, `owner.login`, `viewer_association`.
 5. Disabled issues on a repository can be enabled by a PATCH with `has_issues=true` for admins, and refused otherwise.
 6. `gh api --method POST repos/O/R/issues` returns the created issue with `author_association` and `user`.

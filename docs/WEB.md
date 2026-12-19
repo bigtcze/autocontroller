@@ -353,6 +353,32 @@ Base path `/api/v1`. Responses are JSON; the event stream is `text/event-stream`
 | Providers | `GET providers`, `GET`/`PUT`/`DELETE providers/{id}`, `POST providers/{id}/key`, `POST providers/{id}/oauth`, `GET`/`DELETE providers/{id}/oauth/{attempt}`, `POST providers/{id}/oauth/{attempt}/complete`, `POST providers/{id}/external`, `DELETE providers/{id}/connections/{credential}`, `POST providers/{id}/models/discover`, `GET`/`PUT provider-config` |
 | MCP servers | `GET mcp`, `PUT`/`DELETE mcp/{name}`, `GET mcp/{name}/tools`, `POST mcp/{name}/test`, `GET`/`PUT mcp-config` |
 | Apply | `POST apply` |
+| GitHub onboarding | `GET github` (gh login and scopes, never a token), `POST github/connect` (202: a device sign-in `{status: 'pending', attempt_id, code, url, expires}`, or `{status: 'connected'}` / `{status: 'missing_scopes'}` when gh is already signed in), `GET`/`DELETE github/connect/{attempt}` (`{status, message}`), `GET github/repositories` (`{repositories: [{repo, default_branch, private, admin, configured}]}`), `GET github/projects?owner=`, `POST onboarding` (`{url, add_ruleset, project_number}`, 202, 409 when GitHub is not connected or a lock is held), `GET onboarding` (last `state/onboarding.json` record and unit state) |
+| Work | `GET releases` (per project: `enabled`, `release_enabled`, `decision`, and the unfinished `release` with qualification, request, version scope, notes and display-only `approval`), `GET projects/{name}/backlog` (active items with the owned `task`), `GET projects/{name}/github-releases` |
+
+GitHub routes call `gh` on the host, with each call bounded to 8 s so no request approaches the 15 s client budget.
+The device flow is one sign-in at a time; it requests `repo,project,workflow`, and an account that is signed in with
+some scopes is refreshed with `gh auth refresh` instead. A temporary `GH_TOKEN`/`GITHUB_TOKEN` refuses it (409).
+Only the code and the GitHub device URL are read from gh's output; any other verification URL fails the attempt.
+Killed gh children are reaped.
+
+`GET github/repositories` lists one page of 100 from `gh api user/repos` (owner, collaborator and organization
+member affiliations). Accounts with more repositories than that see only the first page, and the response does not say
+so. Only repositories the account can push to, and that are not archived, are listed.
+
+`POST onboarding` refuses with 409 while lifecycle.lock is held, while onboarding.lock is held, or while GitHub is not
+connected with every scope. It starts `onboarding.py add --yes URL` as a transient unit with the web process `PATH`;
+the URL must be `https://github.com/OWNER/REPO`, and `add_ruleset`/`project_number` are passed only as explicit
+consent. Apply does not get the PATH override.
+
+`GET projects/{name}/backlog` reads the Project's active items with one GraphQL paging run, which goes through `gh`.
+A large board can take several calls, so this read can exceed the usual 15 s budget; the client should expect it to be
+slower than the other reads. Each item's `task` comes from one store read. Pause and resume use `PATCH settings` on each
+project's `enabled` field; the last enabled project cannot be paused there (422).
+
+`approval` is display only: it appears for a FEATURE release in the approval phase with a persisted request, and it
+carries the phrase the owner would post (`APPROVE FEATURE RELEASE <tag> <sha>`). Nothing in the GUI posts it.
+`notes` is the AI-authored text, bounded to 20000 characters.
 
 ### MCP servers (API and the MCP Servers page)
 

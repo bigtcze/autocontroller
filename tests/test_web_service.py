@@ -82,6 +82,46 @@ def write_fake_systemd_run(install_root: Path) -> None:
     shim.chmod(0o700)
 
 
+FAKE_GH = r'''#!/usr/bin/env python3
+"""gh stand-in for the web tests: answers the GitHub read routes from fixed JSON; anything else exits 4."""
+import json, sys
+args = sys.argv[1:]
+import os
+# The test toggles sign-out with a flag file in the install root (the server's gh inherits that path, not test state).
+SIGNED_OUT = os.path.exists(os.path.join(os.environ.get('HOME', ''), 'gh-signed-out'))
+if args[:2] == ['auth', 'status']:
+    sys.exit(1 if SIGNED_OUT else 0)
+if args[:2] == ['auth', 'login']:
+    print('First copy your one-time code: WXYZ-9876')
+    print('Open https://github.com/login/device in your browser')
+    sys.exit(0)
+if args[:2] == ['api', '-i']:
+    print('HTTP/2.0 200 OK\r\nX-OAuth-Scopes: repo, project, workflow\r\n\r\n{}')
+    sys.exit(0)
+if args[:2] == ['api', 'user/repos?affiliation=owner,collaborator,organization_member&per_page=100']:
+    print(json.dumps([{'full_name': 'example-owner/one', 'archived': False, 'private': False, 'default_branch': 'main',
+                       'permissions': {'push': True, 'admin': False}}]))
+    sys.exit(0)
+if args[:2] == ['project', 'list']:
+    print(json.dumps({'projects': [{'number': 3, 'title': 'Board', 'url': 'https://example.invalid/p/3', 'closed': False}]}))
+    sys.exit(0)
+if args[:2] == ['release', 'list']:
+    print(json.dumps([{'tagName': 'v1.2.0', 'name': 'v1.2.0', 'publishedAt': '2026-01-02T00:00:00Z',
+                       'isDraft': False, 'isPrerelease': False}]))
+    sys.exit(0)
+sys.stderr.write('fake gh (web tests): unsupported ' + ' '.join(args) + '\n')
+sys.exit(4)
+'''
+
+
+def write_fake_gh(install_root: Path) -> None:
+    """A `gh` shim first on PATH for the web server. It answers the GitHub read routes only and never reaches GitHub."""
+    shim = install_root / 'fake-bin' / 'gh'
+    shim.parent.mkdir(mode=0o700, exist_ok=True)
+    shim.write_text(FAKE_GH, encoding='utf-8')
+    shim.chmod(0o700)
+
+
 def set_unit_state(install_root: Path, *, active: str, sub: str, pid: int = 0, restarts: int = 0) -> None:
     """Script the fake controller unit's `show` result (the only unit state the web server reads)."""
     path = install_root / 'systemctl-state.json'
@@ -123,6 +163,7 @@ class WebServer:
                **self.env_extra}
         write_fake_systemctl(self.install_root)
         write_fake_systemd_run(self.install_root)
+        write_fake_gh(self.install_root)
         self.process = subprocess.Popen(
             [sys.executable, str(ROOT / 'management.py'), 'serve', '--install-root', str(self.install_root)],
             cwd=str(ROOT), env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
@@ -1204,6 +1245,97 @@ class SlicePlusWebTests(WebTestBase):
         for unit in ('autocontroller.service', 'autocontroller-runtime.service'):
             text = (ROOT / unit).read_text(encoding='utf-8')
             self.assertNotIn('autocontroller-web', text, f'{unit} must not reference the web unit')
+
+
+class GitHubRouteTests(WebTestBase):
+    """#124 routes over real HTTP: session/CSRF gates, the onboarding launch, GitHub reads through the fake gh shim."""
+
+    def test_onboarding_post_requires_csrf_and_a_session_and_launches_once(self):
+        root, server = self.fixture_install()
+        headers, csrf = self.admin(root, server)
+        body = {'url': 'https://github.com/example-owner/one', 'add_ruleset': True, 'project_number': 3}
+        self.assertEqual(server.request('POST', '/api/v1/onboarding', body, headers=headers)[0], 403)
+        self.assertEqual(server.request('POST', '/api/v1/onboarding', body, headers={})[0], 401)
+        self.assertFalse((root / 'systemd-run.log').exists(), 'a refused request must not launch an onboarding')
+        status, _, raw = server.request('POST', '/api/v1/onboarding', body, headers={**headers, 'X-CSRF-Token': csrf})
+        self.assertEqual(status, 202, raw)
+        argv = json.loads((root / 'systemd-run.log').read_text(encoding='utf-8').splitlines()[0])
+        self.assertIn('--unit=autocontroller-onboarding', argv)
+        expected = [mgmt.SYSTEM_PYTHON, str(root / 'onboarding.py'), 'add',
+                    'https://github.com/example-owner/one', '--yes', '--add-ruleset', '--project-number', '3']
+        self.assertEqual(argv[-len(expected):], expected)
+
+    def test_onboarding_post_refuses_when_github_is_not_connected_and_connect_reports_connected(self):
+        root, server = self.fixture_install()
+        headers, csrf = self.admin(root, server)
+        mutate = {**headers, 'X-CSRF-Token': csrf}
+        status, _, raw = server.request('POST', '/api/v1/github/connect', {}, headers=mutate)
+        self.assertEqual(status, 202, raw)
+        self.assertEqual(json.loads(raw)['status'], 'connected')
+        (root / 'gh-signed-out').write_text('signed out', encoding='utf-8')
+        status, _, raw = server.request('POST', '/api/v1/onboarding', {'url': 'https://github.com/example-owner/one'},
+                                        headers=mutate)
+        self.assertEqual(status, 409, raw)
+        self.assertFalse((root / 'systemd-run.log').exists(), 'a refused onboarding must not launch')
+
+    def test_onboarding_post_refuses_a_non_github_url_without_launching(self):
+        root, server = self.fixture_install()
+        headers, csrf = self.admin(root, server)
+        status, _, raw = server.request('POST', '/api/v1/onboarding', {'url': 'https://evil.example.com/a/b'},
+                                        headers={**headers, 'X-CSRF-Token': csrf})
+        self.assertEqual(status, 422, raw)
+        self.assertEqual(json.loads(raw)['error'], 'invalid_request')
+        self.assertFalse((root / 'systemd-run.log').exists())
+
+    def test_onboarding_get_reads_the_record_and_is_session_gated(self):
+        root, server = self.fixture_install()
+        headers, _ = self.admin(root, server)
+        self.assertEqual(server.request('GET', '/api/v1/onboarding', headers={})[0], 401)
+        (root / 'state' / 'onboarding.json').write_text(json.dumps({'schema': 1, 'status': 'completed', 'repo': 'x/y'}),
+                                                        encoding='utf-8')
+        status, _, raw = server.request('GET', '/api/v1/onboarding', headers=headers)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(json.loads(raw)['record']['status'], 'completed')
+
+    def test_github_status_and_repository_and_project_reads_use_the_fake_gh(self):
+        root, server = self.fixture_install()
+        headers, _ = self.admin(root, server)
+        status, _, raw = server.request('GET', '/api/v1/github', headers=headers)
+        self.assertEqual(status, 200, raw)
+        self.assertTrue(json.loads(raw)['ok'])
+        status, _, raw = server.request('GET', '/api/v1/github/repositories', headers=headers)
+        self.assertEqual(json.loads(raw)['repositories'][0]['repo'], 'example-owner/one')
+        status, _, raw = server.request('GET', '/api/v1/github/projects?owner=example-owner', headers=headers)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(json.loads(raw)['projects'][0]['number'], 3)
+        status, _, raw = server.request('GET', '/api/v1/github/projects?owner=bad%20owner', headers=headers)
+        self.assertEqual(status, 422, raw)
+
+    def test_github_connect_is_csrf_gated_and_a_token_refusal_is_409(self):
+        root, server = self.fixture_install()
+        headers, csrf = self.admin(root, server)
+        (root / 'gh-signed-out').write_text('signed out', encoding='utf-8')
+        self.assertEqual(server.request('POST', '/api/v1/github/connect', {}, headers=headers)[0], 403)
+        status, _, raw = server.request('POST', '/api/v1/github/connect', {}, headers={**headers, 'X-CSRF-Token': csrf})
+        self.assertEqual(status, 202, raw)
+        attempt = json.loads(raw)['attempt_id']
+        self.assertEqual(server.request('GET', f'/api/v1/github/connect/{attempt}', headers={})[0], 401)
+        status, _, raw = server.request('GET', f'/api/v1/github/connect/{attempt}', headers=headers)
+        self.assertEqual(status, 200, raw)
+        # Mutations check the content type first (415), then CSRF (403): a DELETE without a token is refused either way.
+        self.assertIn(server.request('DELETE', f'/api/v1/github/connect/{attempt}', headers=headers)[0], (403, 415))
+        self.assertEqual(server.request('DELETE', f'/api/v1/github/connect/{attempt}', headers={**headers, 'Content-Type': 'application/json'})[0], 403)
+        self.assertEqual(server.request('GET', '/api/v1/github/connect/unknownattempt', headers=headers)[0], 404)
+
+    def test_backlog_releases_and_github_releases_routes_are_session_gated_and_404_unknown_projects(self):
+        root, server = self.fixture_install()
+        headers, _ = self.admin(root, server)
+        self.assertEqual(server.request('GET', '/api/v1/releases', headers={})[0], 401)
+        status, _, raw = server.request('GET', '/api/v1/releases', headers=headers)
+        self.assertEqual(status, 200, raw)
+        self.assertIn('releases', json.loads(raw))
+        self.assertEqual(server.request('GET', '/api/v1/projects/no-such-project/backlog', headers=headers)[0], 404)
+        self.assertEqual(server.request('GET', '/api/v1/projects/no-such-project/github-releases', headers=headers)[0], 404)
 
 
 if __name__ == '__main__':

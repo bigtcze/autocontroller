@@ -632,4 +632,43 @@ class EnsureRequiredCheckTests(unittest.TestCase):
         run.assert_not_called()
 
 
+class AddFlagsAndRecordTests(unittest.TestCase):
+    """`add --yes` needs a URL; --add-ruleset and --project-number are add-only; the record runs -> completed|failed."""
+
+    def run_main(self, argv):
+        with patch('sys.argv',['onboarding.py']+argv), patch.object(o,'ROOT',Path(tempfile.mkdtemp())):
+            o.main()
+
+    def test_add_yes_without_a_url_is_refused_before_any_work(self):
+        with patch.object(o,'onboard') as onboard, patch.object(o,'add_action') as add:
+            with self.assertRaisesRegex(ValueError,'needs a repository URL'):
+                self.run_main(['add','--yes'])
+        onboard.assert_not_called(); add.assert_not_called()
+
+    def test_add_ruleset_and_project_number_are_refused_for_other_actions(self):
+        for argv in (['status','--add-ruleset'],['status','--project-number','3'],['update','--project-number','3']):
+            with self.subTest(argv=argv), patch.object(o,'lifecycle') as lifecycle:
+                with self.assertRaisesRegex(ValueError,'apply only to add'):
+                    self.run_main(argv)
+                lifecycle.update.assert_not_called()
+
+    def test_record_is_running_then_completed_with_the_repo(self):
+        root=Path(tempfile.mkdtemp())
+        args=Mock(url='https://github.com/example-owner/one',yes=True,add_ruleset=False,project_number=None)
+        with patch.object(o,'ROOT',root), patch.object(o,'onboard',return_value='example-owner/one'):
+            o.add_action(args, clock=lambda: 5.0)
+        record=json.loads((root/'state'/'onboarding.json').read_text())
+        self.assertEqual(record['status'],'completed'); self.assertEqual(record['repo'],'example-owner/one')
+        self.assertEqual(record['url'],'https://github.com/example-owner/one')
+
+    def test_a_failed_add_is_recorded_and_reraised(self):
+        root=Path(tempfile.mkdtemp())
+        args=Mock(url='https://github.com/example-owner/one',yes=True,add_ruleset=False,project_number=None)
+        with patch.object(o,'ROOT',root), patch.object(o,'onboard',side_effect=ValueError('owner declined')):
+            with self.assertRaisesRegex(ValueError,'owner declined'):
+                o.add_action(args, clock=lambda: 5.0)
+        record=json.loads((root/'state'/'onboarding.json').read_text())
+        self.assertEqual(record['status'],'failed'); self.assertIn('owner declined',record['message'])
+
+
 if __name__=='__main__':unittest.main()

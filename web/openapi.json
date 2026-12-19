@@ -20,6 +20,29 @@
         "title": "ApplyLaunchOut",
         "type": "object"
       },
+      "BacklogOut": {
+        "additionalProperties": true,
+        "properties": {
+          "items": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "project": {
+            "title": "Project",
+            "type": "string"
+          }
+        },
+        "required": [
+          "project",
+          "items"
+        ],
+        "title": "BacklogOut",
+        "type": "object"
+      },
       "CatalogModelOut": {
         "additionalProperties": true,
         "properties": {
@@ -260,6 +283,201 @@
           "detail"
         ],
         "title": "ErrorOut",
+        "type": "object"
+      },
+      "GithubAttemptOut": {
+        "additionalProperties": true,
+        "properties": {
+          "message": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Message"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "title": "GithubAttemptOut",
+        "type": "object"
+      },
+      "GithubConnectOut": {
+        "additionalProperties": true,
+        "properties": {
+          "attempt_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Attempt Id"
+          },
+          "code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Code"
+          },
+          "expires": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expires"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Url"
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "title": "GithubConnectOut",
+        "type": "object"
+      },
+      "GithubProjectsOut": {
+        "additionalProperties": true,
+        "properties": {
+          "owner": {
+            "title": "Owner",
+            "type": "string"
+          },
+          "projects": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Projects",
+            "type": "array"
+          }
+        },
+        "required": [
+          "owner",
+          "projects"
+        ],
+        "title": "GithubProjectsOut",
+        "type": "object"
+      },
+      "GithubReleasesOut": {
+        "additionalProperties": true,
+        "properties": {
+          "project": {
+            "title": "Project",
+            "type": "string"
+          },
+          "releases": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Releases",
+            "type": "array"
+          }
+        },
+        "required": [
+          "project",
+          "releases"
+        ],
+        "title": "GithubReleasesOut",
+        "type": "object"
+      },
+      "GithubRepositoriesOut": {
+        "additionalProperties": true,
+        "properties": {
+          "repositories": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Repositories",
+            "type": "array"
+          }
+        },
+        "required": [
+          "repositories"
+        ],
+        "title": "GithubRepositoriesOut",
+        "type": "object"
+      },
+      "GithubStatusOut": {
+        "additionalProperties": true,
+        "properties": {
+          "logged_in": {
+            "title": "Logged In",
+            "type": "boolean"
+          },
+          "missing_scopes": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Missing Scopes",
+            "type": "array"
+          },
+          "ok": {
+            "title": "Ok",
+            "type": "boolean"
+          },
+          "required_scopes": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Required Scopes",
+            "type": "array"
+          },
+          "scopes": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Scopes",
+            "type": "array"
+          },
+          "token_env": {
+            "title": "Token Env",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "logged_in",
+          "token_env",
+          "scopes",
+          "required_scopes",
+          "missing_scopes",
+          "ok"
+        ],
+        "title": "GithubStatusOut",
         "type": "object"
       },
       "HealthOut": {
@@ -769,6 +987,86 @@
           "status"
         ],
         "title": "OkOut",
+        "type": "object"
+      },
+      "OnboardingIn": {
+        "properties": {
+          "add_ruleset": {
+            "default": false,
+            "title": "Add Ruleset",
+            "type": "boolean"
+          },
+          "project_number": {
+            "anyOf": [
+              {
+                "maximum": 999999999.0,
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Number"
+          },
+          "url": {
+            "maxLength": 300,
+            "minLength": 1,
+            "title": "Url",
+            "type": "string"
+          }
+        },
+        "required": [
+          "url"
+        ],
+        "title": "OnboardingIn",
+        "type": "object"
+      },
+      "OnboardingLaunchOut": {
+        "additionalProperties": true,
+        "properties": {
+          "started": {
+            "title": "Started",
+            "type": "boolean"
+          },
+          "unit": {
+            "title": "Unit",
+            "type": "string"
+          }
+        },
+        "required": [
+          "unit",
+          "started"
+        ],
+        "title": "OnboardingLaunchOut",
+        "type": "object"
+      },
+      "OnboardingOut": {
+        "additionalProperties": true,
+        "properties": {
+          "record": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Record"
+          },
+          "unit": {
+            "additionalProperties": true,
+            "title": "Unit",
+            "type": "object"
+          }
+        },
+        "required": [
+          "record",
+          "unit"
+        ],
+        "title": "OnboardingOut",
         "type": "object"
       },
       "PasswordIn": {
@@ -1612,6 +1910,29 @@
         "title": "RecoveryPendingOut",
         "type": "object"
       },
+      "ReleasesOut": {
+        "additionalProperties": true,
+        "properties": {
+          "available": {
+            "title": "Available",
+            "type": "boolean"
+          },
+          "releases": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Releases",
+            "type": "array"
+          }
+        },
+        "required": [
+          "releases",
+          "available"
+        ],
+        "title": "ReleasesOut",
+        "type": "object"
+      },
       "RoleIn": {
         "properties": {
           "model": {
@@ -2097,6 +2418,345 @@
           }
         },
         "summary": "Events"
+      }
+    },
+    "/api/v1/github": {
+      "get": {
+        "operationId": "github_get_api_v1_github_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GithubStatusOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            },
+            "description": "No valid session cookie (`unauthenticated`)."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            },
+            "description": "`runtime_unavailable` or `auth_unavailable`."
+          }
+        },
+        "summary": "Github Get"
+      }
+    },
+    "/api/v1/github/connect": {
+      "post": {
+        "operationId": "github_connect_post_api_v1_github_connect_post",
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GithubConnectOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            },
+            "description": "No valid session cookie (`unauthenticated`)."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            },
+            "description": "`csrf_failed` (missing or wrong X-CSRF-Token) or `bad_origin`."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            },
+            "description": "`conflict`, `busy` or `refused`: the management layer refused the change."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            },
+            "description": "`json_required`: mutations need application/json."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            },
+            "description": "`runtime_unavailable` or `auth_unavailable`."
+          }
+        },
+        "summary": "Github Connect Post"
+      }
+    },
+    "/api/v1/github/connect/{attempt}": {
+      "delete": {
+        "operationId": "github_connect_delete_api_v1_github_connect__attempt__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "attempt",
+            "required": true,
+            "schema": {
+              "title": "Attempt",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GithubAttemptOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            },
+            "description": "No valid session cookie (`unauthenticated`)."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            },
+            "description": "`csrf_failed` (missing or wrong X-CSRF-Token) or `bad_origin`."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            },
+            "description": "`not_found`: unknown project, role or log."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            },
+            "description": "`json_required`: mutations need application/json."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            },
+            "description": "`invalid_request` (a body or path field failed validation; `detail` names the fields only) or `invalid_settings`."
+          }
+        },
+        "summary": "Github Connect Delete"
+      },
+      "get": {
+        "operationId": "github_connect_get_api_v1_github_connect__attempt__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "attempt",
+            "required": true,
+            "schema": {
+              "title": "Attempt",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GithubAttemptOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            },
+            "description": "No valid session cookie (`unauthenticated`)."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            },
+            "description": "`not_found`: unknown project, role or log."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            },
+            "description": "`invalid_request` (a body or path field failed validation; `detail` names the fields only) or `invalid_settings`."
+          }
+        },
+        "summary": "Github Connect Get"
+      }
+    },
+    "/api/v1/github/projects": {
+      "get": {
+        "operationId": "github_projects_get_api_v1_github_projects_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "owner",
+            "required": true,
+            "schema": {
+              "title": "Owner",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GithubProjectsOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            },
+            "description": "No valid session cookie (`unauthenticated`)."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            },
+            "description": "`invalid_request` (a body or path field failed validation; `detail` names the fields only) or `invalid_settings`."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            },
+            "description": "`runtime_unavailable` or `auth_unavailable`."
+          }
+        },
+        "summary": "Github Projects Get"
+      }
+    },
+    "/api/v1/github/repositories": {
+      "get": {
+        "operationId": "github_repositories_get_api_v1_github_repositories_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GithubRepositoriesOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            },
+            "description": "No valid session cookie (`unauthenticated`)."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            },
+            "description": "`runtime_unavailable` or `auth_unavailable`."
+          }
+        },
+        "summary": "Github Repositories Get"
       }
     },
     "/api/v1/health": {
@@ -2815,6 +3475,120 @@
         "summary": "Models Refresh Route"
       }
     },
+    "/api/v1/onboarding": {
+      "get": {
+        "operationId": "onboarding_get_api_v1_onboarding_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OnboardingOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            },
+            "description": "No valid session cookie (`unauthenticated`)."
+          }
+        },
+        "summary": "Onboarding Get"
+      },
+      "post": {
+        "operationId": "onboarding_post_api_v1_onboarding_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OnboardingIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OnboardingLaunchOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            },
+            "description": "No valid session cookie (`unauthenticated`)."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            },
+            "description": "`csrf_failed` (missing or wrong X-CSRF-Token) or `bad_origin`."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            },
+            "description": "`conflict`, `busy` or `refused`: the management layer refused the change."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            },
+            "description": "`json_required`: mutations need application/json."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            },
+            "description": "`invalid_request` (a body or path field failed validation; `detail` names the fields only) or `invalid_settings`."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            },
+            "description": "`runtime_unavailable` or `auth_unavailable`."
+          }
+        },
+        "summary": "Onboarding Post"
+      }
+    },
     "/api/v1/openapi.json": {
       "get": {
         "operationId": "openapi_api_v1_openapi_json_get",
@@ -2967,6 +3741,75 @@
         "summary": "Projects Route"
       }
     },
+    "/api/v1/projects/{name}/backlog": {
+      "get": {
+        "operationId": "backlog_get_api_v1_projects__name__backlog_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "title": "Name",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BacklogOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            },
+            "description": "No valid session cookie (`unauthenticated`)."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            },
+            "description": "`not_found`: unknown project, role or log."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            },
+            "description": "`invalid_request` (a body or path field failed validation; `detail` names the fields only) or `invalid_settings`."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            },
+            "description": "`runtime_unavailable` or `auth_unavailable`."
+          }
+        },
+        "summary": "Backlog Get"
+      }
+    },
     "/api/v1/projects/{name}/diagnostics": {
       "get": {
         "operationId": "diagnostics_route_api_v1_projects__name__diagnostics_get",
@@ -3036,6 +3879,75 @@
           }
         },
         "summary": "Diagnostics Route"
+      }
+    },
+    "/api/v1/projects/{name}/github-releases": {
+      "get": {
+        "operationId": "github_releases_get_api_v1_projects__name__github_releases_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "title": "Name",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GithubReleasesOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            },
+            "description": "No valid session cookie (`unauthenticated`)."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            },
+            "description": "`not_found`: unknown project, role or log."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            },
+            "description": "`invalid_request` (a body or path field failed validation; `detail` names the fields only) or `invalid_settings`."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            },
+            "description": "`runtime_unavailable` or `auth_unavailable`."
+          }
+        },
+        "summary": "Github Releases Get"
       }
     },
     "/api/v1/projects/{name}/logs": {
@@ -4669,6 +5581,34 @@
           }
         },
         "summary": "Provider Oauth Complete Route"
+      }
+    },
+    "/api/v1/releases": {
+      "get": {
+        "operationId": "releases_get_api_v1_releases_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReleasesOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            },
+            "description": "No valid session cookie (`unauthenticated`)."
+          }
+        },
+        "summary": "Releases Get"
       }
     },
     "/api/v1/roles": {
