@@ -186,6 +186,76 @@ describe('Logs page', () => {
     }
   });
 
+  it('apply with follow on sends no cursorless follow walk and shows no new entries badge (N1)', async () => {
+    // Before the fix, Follow fetched at once with no `after` after Apply (the cursor was empty while the new page
+    // loaded): a full newest-first walk, merged as "new entries". Only the page request may run without `after`.
+    let filtered = false;
+    const { calls } = mockApi({
+      ...logsRoutes({ available: true, reason: null, items: [], older: null, newest: null, truncated: false }),
+      // A real tail after `b1` returns nothing new, so a follow request with `after` gets no rows.
+      'GET /api/v1/logs': () => {
+        const after = new URL(calls[calls.length - 1].url).searchParams.get('after');
+        if (filtered && after === null) {
+          return json({ available: true, reason: null, items: [entry('b1', 'filtered line B')], older: 'b1', newest: 'b1', truncated: false });
+        }
+        if (filtered) {
+          return json({ available: true, reason: null, items: [], older: null, newest: 'b1', truncated: false });
+        }
+        return json({ available: true, reason: null, items: [entry('a2', 'first line A')], older: 'a2', newest: 'a2', truncated: false });
+      },
+    });
+    renderApp(<LogsPage />, '/logs');
+    await screen.findByText('first line A');
+    await userEvent.click(screen.getByRole('checkbox', { name: 'Follow live' }));
+    await waitFor(() => expect(lastLogsQuery(calls).get('after')).toBe('a2'));
+    const logCalls = () => calls.filter((call) => call.key === 'GET /api/v1/logs');
+    const withoutAfter = () => logCalls().filter((call) => !new URL(call.url).searchParams.has('after')).length;
+    const before = withoutAfter();
+    filtered = true;
+    await pickOption(screen.getByRole('combobox', { name: 'Minimum severity' }), 'Error and worse');
+    await userEvent.click(screen.getByRole('button', { name: 'Apply filters' }));
+    await screen.findByText('filtered line B');
+    expect(withoutAfter() - before).toBe(1);
+    // The badge is "N new entries"; the follow hint also contains the words, so match the badge exactly.
+    expect(screen.queryByText(/^\d+ new entries$/)).toBeNull();
+  });
+
+  it('a follow response still pending across Apply does not add rows or move the cursor (N1 optional)', async () => {
+    // The first follow poll (after=a2) is held open. Apply changes the filter; the held response is released after.
+    let served = 0;
+    let releaseStale: (response: Response) => void = () => {};
+    const { calls } = mockApi({
+      ...logsRoutes({ available: true, reason: null, items: [], older: null, newest: null, truncated: false }),
+      'GET /api/v1/logs': () => {
+        served += 1;
+        if (served === 1) {
+          return json({ available: true, reason: null, items: [entry('a2', 'first line A')], older: 'a2', newest: 'a2', truncated: false });
+        }
+        if (served === 2) {
+          return new Promise<Response>((resolve) => {
+            releaseStale = resolve;
+          });
+        }
+        const filtered = new URL(calls[calls.length - 1].url).searchParams.get('after') === null;
+        return json(filtered
+          ? { available: true, reason: null, items: [entry('b1', 'filtered line B')], older: 'b1', newest: 'b1', truncated: false }
+          : { available: true, reason: null, items: [], older: null, newest: 'b1', truncated: false });
+      },
+    });
+    renderApp(<LogsPage />, '/logs');
+    await screen.findByText('first line A');
+    await userEvent.click(screen.getByRole('checkbox', { name: 'Follow live' }));
+    await waitFor(() => expect(served).toBe(2));
+    await pickOption(screen.getByRole('combobox', { name: 'Minimum severity' }), 'Error and worse');
+    await userEvent.click(screen.getByRole('button', { name: 'Apply filters' }));
+    await screen.findByText('filtered line B');
+    await act(async () => {
+      releaseStale(json({ available: true, reason: null, items: [entry('x1', 'stale line')], older: 'x1', newest: 'x9', truncated: false }));
+    });
+    expect(screen.queryByText('stale line')).toBeNull();
+    expect(screen.queryByText(/^\d+ new entries$/)).toBeNull();
+  });
+
   it('shows the display-limit notice when the list reaches the buffer cap', async () => {
     const many = Array.from({ length: BUFFER_MAX }, (_, i) => entry(`c${i}`, `line ${i}`));
     mockApi(logsRoutes({ available: true, reason: null, items: many, older: 'c0', newest: 'c1999', truncated: true }));

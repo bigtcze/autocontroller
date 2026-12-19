@@ -162,6 +162,9 @@ export function LogsPage() {
   // newest entry shown and moves to each follow response's `newest` (the newest row the walk examined, which moves
   // even when no entry matched). Apply and Clear reset it.
   const followCursor = useRef<string | null>(null);
+  // The filter the page shows. A follow response for another filter (a request still in flight from before Apply)
+  // is ignored: it must not move the cursor or add rows.
+  const appliedRef = useRef<LogQuery>(applied);
   // Whether the last follow response was truncated: it sets the pace (a short catch-up delay). A state value, so a
   // change re-renders the page and the new pace takes effect.
   const [catchUp, setCatchUp] = useState(false);
@@ -169,14 +172,17 @@ export function LogsPage() {
   latestLoaded.current = loaded;
   const latestShown = useRef<Entry[]>([]);
   latestShown.current = newer.length > 0 ? newer : loaded;
+  // Follow starts only once a row is shown (the cursor, else the newest entry shown). With no row there is nothing to
+  // tail from, and a cursorless poll would be a full walk, so Follow waits.
+  const followStart = followCursor.current ?? latestShown.current[0]?.cursor ?? null;
   const follower = useLogFollow(applied, {
-    enabled: follow,
+    enabled: follow && followStart !== null,
     // A truncated response means more rows may exist: poll again after the short catch-up delay, not the full interval.
     pace: catchUp ? FOLLOW_CATCHUP_MS : FOLLOW_MS,
     // Until a follow response has set the cursor, the start is the newest entry shown.
     cursor: () => followCursor.current ?? latestShown.current[0]?.cursor ?? undefined,
-    onData: (data) => {
-      if (data.available === false) {
+    onData: (data, filter) => {
+      if (filter !== appliedRef.current || data.available === false) {
         return;
       }
       const next = text(data.newest);
@@ -211,6 +217,7 @@ export function LogsPage() {
     followCursor.current = null;
     setCatchUp(false);
     setLimitHit(false);
+    appliedRef.current = query;
     setApplied(query);
   };
 
@@ -225,6 +232,7 @@ export function LogsPage() {
     followCursor.current = null;
     setCatchUp(false);
     setLimitHit(false);
+    appliedRef.current = {};
     setApplied({});
   };
 
@@ -271,7 +279,16 @@ export function LogsPage() {
         {sources.length === 0 ? <Notice tone="warn">{t('logs.noSources')}</Notice> : null}
         {invalid ? <Notice tone="error">{t('logs.invalidSince')}</Notice> : null}
         <Group gap="xs">
-          <Checkbox label={t('logs.follow')} checked={follow} onChange={(event) => setFollow(event.currentTarget.checked)} />
+          <Checkbox
+            label={t('logs.follow')}
+            checked={follow}
+            onChange={(event) => {
+              setFollow(event.currentTarget.checked);
+              if (!event.currentTarget.checked) {
+                setCatchUp(false);
+              }
+            }}
+          />
           {follow ? <Text size="xs" c="dimmed">{t('logs.followHint')}</Text> : null}
           {newer.length > 0 ? <Badge variant="light">{t('logs.newEntries', { count: newer.length })}</Badge> : null}
         </Group>
