@@ -2,6 +2,7 @@ import { useEffect, useState, type ReactNode } from 'react';
 import { Group, Paper, SimpleGrid, Stack, Table, Text, Title, Button, Badge } from '@mantine/core';
 import { useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
+import { Link } from 'react-router';
 import { POLL_MS, useEngram, useProjects, useRuntime, useStatus, queryKeys } from '../api/queries';
 import { EmptyState, ErrorState, LoadingState } from '../components/StateViews';
 import { StatusBadge } from '../components/StatusBadge';
@@ -108,7 +109,16 @@ export function OverviewPage() {
           <Title order={4} mb="sm">{t('overview.projects')}</Title>
           {projects.isPending ? <LoadingState /> : null}
           {projects.isError ? <ErrorState error={projects.error} onRetry={() => void projects.refetch()} /> : null}
-          {projects.data && projects.data.projects.length === 0 ? <EmptyState message={t('overview.noProjects')} /> : null}
+          {projects.data && projects.data.projects.length === 0 ? (
+            <Stack gap="sm" align="flex-start">
+              <EmptyState message={t('overview.noProjects')} />
+              <Paper withBorder p="md" radius="md" w="100%">
+                <Text size="sm" fw={600}>{t('overview.finishSetupTitle')}</Text>
+                <Text size="sm" c="dimmed" mb="sm">{t('overview.finishSetupBody')}</Text>
+                <Button component={Link} to="/setup" size="xs">{t('overview.finishSetup')}</Button>
+              </Paper>
+            </Stack>
+          ) : null}
           {projects.data && projects.data.projects.length > 0 ? (
             <Table.ScrollContainer minWidth={320}>
               <Table verticalSpacing="xs" striped={false} highlightOnHover>

@@ -10,7 +10,7 @@ thin client over it.
 ## The GUI
 
 The GUI is a React + TypeScript single-page app in `web/` (Mantine, TanStack Query, React Router, i18next). It has a
-login and first-run setup screen, a password change, and an authenticated shell with eleven sections in a collapsible,
+login and first-run setup screen, a password change, and an authenticated shell with twelve sections in a collapsible,
 keyboard-accessible sidebar. Light, dark and system colour schemes are available. **Overview** shows real controller,
 runtime, web and project state from the management API. **AI Providers** lists the runtime's providers (connected
 first, searchable, with a connected-only filter) and connects them with an API key or a sign-in, adds custom providers,
@@ -157,7 +157,30 @@ A fresh install has two remote defaults, **Exa** (`exa`) and **Context7** (`cont
   start or reconnect, in every live runtime location (see [SECURITY.md](SECURITY.md) for the web admin access
   boundary). Add a local server only if you would run that command yourself.
 
-Not in this page: the setup wizard (Issue #126).
+### Setup wizard
+
+**Setup** (`/setup`, also in the sidebar) takes a fresh install from the admin password to a running controller. It is a
+Mantine stepper; each step renders the page or panel that owns it, so the wizard adds no logic of its own:
+
+1. **GitHub**: the GitHub connection panel. Done when the account has every required scope.
+2. **AI providers**: the AI Providers page. Done when at least one provider is offered (configured, or connected).
+3. **Models**: the Models page. Done when the catalog has a model of an offered provider.
+4. **AI agents**: the AI Agents page. Done when all five roles have a model.
+5. **MCP servers** (optional, never blocks): the MCP Servers page. Exa and Context7 are preconfigured.
+6. **First project**: the onboarding form. Until steps 1 to 4 are done, the step shows a message that names the
+   incomplete required steps in place of the form. The server still decides: a refusal (409) is shown with its own message.
+7. **Finish**: the configured project count, the last onboarding outcome, whether the controller is running, and links
+   to Overview and Projects.
+
+The wizard stores nothing. The step it opens is the first incomplete required step, derived from server state on every
+load, so an interrupted setup resumes where it stopped without losing settings or creating duplicates. Any step can be
+reopened from the stepper. Optional services are not required. The wizard itself makes no AI call; adding the first
+project starts the same onboarding as the Projects page, which then runs AI sessions and may incur costs.
+
+A fresh install lands on the wizard after the admin account is created. An install with a configured project is never
+redirected: the wizard opens on Finish, and the Overview shows the "Finish setup" card only while no project is configured.
+The stepper is vertical on narrow screens. It works through the same reverse-proxy setup as the rest of the GUI, with the
+one-time setup token; no SSH tunnel is needed.
 
 ### Models page
 
@@ -269,8 +292,8 @@ Onboarding (`POST /api/v1/onboarding`) adds one repository. The repository list 
 managed. The Project is either a new dedicated Project or an existing one of the owner. **Add the required-check ruleset**
 is optional and needs admin rights; it adds a ruleset and removes nothing. Setup needs an explicit confirmation that covers
 the clone, the Project, the issue import, the bootstrap issue, autonomous AI sessions that open and may merge pull requests,
-and the AI costs. The run is polled until it completes or fails. Both the connection panel and the onboarding form are
-standalone components, reused by the setup wizard (Issue #126).
+and the AI costs. The run is polled until it completes or fails. The connection panel and the onboarding form are
+standalone components; the setup wizard (below) reuses them.
 
 ### Releases
 
@@ -301,7 +324,7 @@ a 422 shows the controller's message on the form, and changes take effect after 
 [CONFIGURATION.md](CONFIGURATION.md). The advanced JSON edits the whole configuration (`PUT`, with the revision) and keeps
 stored secrets hidden.
 
-Not yet in the GUI: the setup wizard (Issue #126) and command sign-ins.
+Not yet in the GUI: command sign-ins.
 
 Scope limits: one administrator, password login, no OIDC, no multi-user or RBAC, and no second controller.
 

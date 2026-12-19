@@ -19,10 +19,11 @@ import { SessionsPage } from './pages/SessionsPage';
 import { SessionDetailPage } from './pages/SessionDetailPage';
 import { TroubleshootingPage } from './pages/TroubleshootingPage';
 import { LogsPage } from './pages/LogsPage';
+import { SetupWizardPage } from './pages/SetupWizardPage';
 
 /** Nav paths that have their own route above; every other nav path is a placeholder. */
-const IMPLEMENTED = new Set(['/', '/projects', '/sessions', '/ai-providers', '/ai-agents', '/models', '/mcp-servers', '/logs',
-  '/troubleshooting', '/releases', '/settings']);
+const IMPLEMENTED = new Set(['/', '/setup', '/projects', '/sessions', '/ai-providers', '/ai-agents', '/models', '/mcp-servers',
+  '/logs', '/troubleshooting', '/releases', '/settings']);
 
 /**
  * Gate: first run shows setup, a signed-out user sees login, and only a live session reaches the console.
@@ -57,6 +58,7 @@ export function App() {
     <Routes>
       <Route element={<AppLayout />}>
         <Route index element={<OverviewPage />} />
+        <Route path="setup" element={<SetupWizardPage />} />
         <Route path="account/password" element={<PasswordPage />} />
         <Route path="ai-providers" element={<ProvidersPage />} />
         <Route path="ai-agents" element={<AgentsPage />} />
