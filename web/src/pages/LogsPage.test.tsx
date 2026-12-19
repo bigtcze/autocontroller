@@ -256,6 +256,61 @@ describe('Logs page', () => {
     expect(screen.queryByText(/^\d+ new entries$/)).toBeNull();
   });
 
+  it('Clear keeps Follow live working: the new row appears and the next after moves (B1)', async () => {
+    // Before the fix, Clear gave the cleared filter a new object, so the follow filter check dropped every response
+    // and the cursor never moved.
+    const { calls } = mockApi({
+      ...logsRoutes({ available: true, reason: null, items: [entry('a2', 'first line A')], older: 'a2', newest: 'a2', truncated: false }),
+      'GET /api/v1/logs': () => {
+        const after = new URL(calls[calls.length - 1].url).searchParams.get('after');
+        if (after === 'a2') {
+          return json({ available: true, reason: null, items: [entry('a3', 'cleared follow line')], older: 'a3', newest: 'a3', truncated: false });
+        }
+        if (after === 'a3') {
+          return json({ available: true, reason: null, items: [], older: null, newest: 'a3', truncated: false });
+        }
+        return json({ available: true, reason: null, items: [entry('a2', 'first line A')], older: 'a2', newest: 'a2', truncated: false });
+      },
+    });
+    renderApp(<LogsPage />, '/logs');
+    await screen.findByText('first line A');
+    await userEvent.click(screen.getByRole('button', { name: 'Clear filters' }));
+    // Fake clock from the moment Follow starts: the polls are driven by advancing it, not by real waiting.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+    try {
+      await act(async () => {
+        screen.getByRole('checkbox', { name: 'Follow live' }).click();
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(screen.getByText('cleared follow line')).toBeTruthy();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(FOLLOW_MS);
+      });
+      expect(lastLogsQuery(calls).get('after')).toBe('a3');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('empty first page with newest: follow starts from it and a matching row appears (NB1)', async () => {
+    // A filter with no matches still examined rows: its `newest` is the follow start. Before the fix Follow stayed idle.
+    const { calls } = mockApi({
+      ...logsRoutes({ available: true, reason: null, items: [], older: null, newest: 'x9', truncated: false }),
+      'GET /api/v1/logs': () => {
+        const after = new URL(calls[calls.length - 1].url).searchParams.get('after');
+        if (after === 'x9') {
+          return json({ available: true, reason: null, items: [entry('x10', 'later error line')], older: 'x10', newest: 'x10', truncated: false });
+        }
+        return json({ available: true, reason: null, items: [], older: null, newest: 'x9', truncated: false });
+      },
+    });
+    renderApp(<LogsPage />, '/logs');
+    await screen.findByText('No entries match these filters.');
+    await userEvent.click(screen.getByRole('checkbox', { name: 'Follow live' }));
+    await waitFor(() => expect(lastLogsQuery(calls).get('after')).toBe('x9'));
+    expect(await screen.findByText('later error line')).toBeTruthy();
+  });
+
   it('shows the display-limit notice when the list reaches the buffer cap', async () => {
     const many = Array.from({ length: BUFFER_MAX }, (_, i) => entry(`c${i}`, `line ${i}`));
     mockApi(logsRoutes({ available: true, reason: null, items: many, older: 'c0', newest: 'c1999', truncated: true }));

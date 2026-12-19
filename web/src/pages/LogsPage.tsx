@@ -3,6 +3,7 @@ import { Badge, Button, Checkbox, Code, Group, MultiSelect, Select, Stack, Table
 import { useTranslation } from 'react-i18next';
 import { useLogFollow, useLogPages, useProjects, type LogQuery } from '../api/queries';
 import { asDict, text } from '../api/readers';
+import type { LogsResponse } from '../api/client';
 import { EmptyState, ErrorState, LoadingState } from '../components/StateViews';
 import { Notice } from '../components/Notice';
 
@@ -90,6 +91,16 @@ export function mergeEntries(fresh: Entry[], prev: Entry[], older: Entry[]): Ent
   return out.slice(0, BUFFER_MAX);
 }
 
+/** A stable identity for a query: two objects with the same fields are the same filter. */
+export function filterKey(query: LogQuery): string {
+  return JSON.stringify(query);
+}
+
+/** The newest row the first page examined (set even when no row matched), or null. */
+function firstNewest(page: LogsResponse | undefined): string | null {
+  return page?.available === false ? null : text(page?.newest);
+}
+
 /** Filter fields as typed. `since`/`until` are the time text; an empty value means no bound. */
 export type Filter = { sources: string[]; project: string | null; severity: string | null; since: string; until: string };
 
@@ -174,15 +185,16 @@ export function LogsPage() {
   latestShown.current = newer.length > 0 ? newer : loaded;
   // Follow starts only once a row is shown (the cursor, else the newest entry shown). With no row there is nothing to
   // tail from, and a cursorless poll would be a full walk, so Follow waits.
-  const followStart = followCursor.current ?? latestShown.current[0]?.cursor ?? null;
+  // With no row shown (a filter with no matches yet), the first page's `newest` is still the examined position.
+  const followStart = followCursor.current ?? latestShown.current[0]?.cursor ?? firstNewest(firstPage) ?? null;
   const follower = useLogFollow(applied, {
     enabled: follow && followStart !== null,
     // A truncated response means more rows may exist: poll again after the short catch-up delay, not the full interval.
     pace: catchUp ? FOLLOW_CATCHUP_MS : FOLLOW_MS,
-    // Until a follow response has set the cursor, the start is the newest entry shown.
-    cursor: () => followCursor.current ?? latestShown.current[0]?.cursor ?? undefined,
+    // Until a follow response has set the cursor, the start is the newest entry shown, else the first page's `newest`.
+    cursor: () => followCursor.current ?? latestShown.current[0]?.cursor ?? firstNewest(firstPage) ?? undefined,
     onData: (data, filter) => {
-      if (filter !== appliedRef.current || data.available === false) {
+      if (filterKey(filter) !== filterKey(appliedRef.current) || data.available === false) {
         return;
       }
       const next = text(data.newest);
@@ -232,8 +244,9 @@ export function LogsPage() {
     followCursor.current = null;
     setCatchUp(false);
     setLimitHit(false);
-    appliedRef.current = {};
-    setApplied({});
+    const cleared: LogQuery = {};
+    appliedRef.current = cleared;
+    setApplied(cleared);
   };
 
   const hasOlder = pages.hasNextPage === true;
