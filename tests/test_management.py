@@ -495,6 +495,31 @@ class SettingsTests(unittest.TestCase):
             mgmt.patch_settings(self.root, current['revision'], {'poll_seconds': 90})
         self.assertEqual((self.root / 'config.json').read_bytes(), before)
 
+    def test_a_null_in_a_patch_removes_the_key_at_any_depth_and_the_result_validates(self):
+        # Item 1 (RFC 7396): null deletes the key so the controller's default applies; storing null broke pr_ci_state.
+        self.write({**self.config, 'projects': [{**_project(), 'required_check': 'ci',
+                                                'release': {'enabled': True, 'blocker_label': 'blocker'}}]})
+        current = mgmt.read_settings(self.root)
+        mgmt.patch_settings(self.root, current['revision'], {
+            'agent': None,
+            'projects': {'example-project': {'required_check': None, 'release': {'blocker_label': None}}}})
+        disk = self.read_disk()
+        self.assertNotIn('agent', disk)
+        project = disk['projects'][0]
+        self.assertNotIn('required_check', project)
+        self.assertEqual(project['release'], {'enabled': True})
+        mgmt._validated(self.root, disk)  # the result still passes the controller's validation
+
+    def test_a_null_on_an_identity_field_is_still_refused_and_nothing_is_written(self):
+        current = mgmt.read_settings(self.root)
+        before = (self.root / 'config.json').read_bytes()
+        for changes in ({'projects': {'example-project': {'repo': None}}},
+                        {'projects': {'example-project': {'project_number': None}}},
+                        {'opencode': None}):
+            with self.subTest(changes=changes), self.assertRaises(mgmt.SettingsError):
+                mgmt.patch_settings(self.root, current['revision'], changes)
+        self.assertEqual((self.root / 'config.json').read_bytes(), before)
+
     def test_patch_of_a_nested_release_key_keeps_its_siblings_and_replaces_lists(self):
         release = {'enabled': True, 'workflow': 'release-main.yml', 'required_assets': ['a.tar.gz', 'b.tar.gz']}
         self.write({**self.config, 'projects': [{**_project(), 'release': release}]})
@@ -517,7 +542,7 @@ class SettingsTests(unittest.TestCase):
         current = mgmt.read_settings(self.root)
         before = (self.root / 'config.json').read_bytes()
         release = {'enabled': True}
-        bad = [{'poll_seconds': 'soon'}, {'poll_seconds': True}, {'poll_seconds': None}, {'poll_seconds': 0},
+        bad = [{'poll_seconds': 'soon'}, {'poll_seconds': True}, {'poll_seconds': 0},
                {'retry_max_seconds': -5}, {'drain_timeout_seconds': -1}, {'log_keep_count': 'x'},
                {'poll_seconds': float('inf')}, {'release_decision_timeout_seconds': float('-inf')},
                {'projects': {'example-project': {'release': {**release, 'maintenance_days': 'abc'}}}},
@@ -526,6 +551,9 @@ class SettingsTests(unittest.TestCase):
             with self.subTest(changes=changes), self.assertRaises(mgmt.SettingsError):
                 mgmt.patch_settings(self.root, current['revision'], changes)
         self.assertEqual((self.root / 'config.json').read_bytes(), before)
+        # A null for a numeric setting is not stored: the key is removed, the controller default applies, and it validates.
+        mgmt.patch_settings(self.root, current['revision'], {'poll_seconds': None})
+        self.assertNotIn('poll_seconds', self.read_disk())
 
 
 class ProjectLogTests(unittest.TestCase):
@@ -877,8 +905,31 @@ class ApplyLaunchTests(unittest.TestCase):
              mock.patch.object(mgmt.subprocess, 'run', side_effect=timed_out):
             with self.assertRaises(mgmt.RuntimeUnavailable):
                 mgmt.apply_launch(root)
-        self.assertEqual(seen['timeout'], mgmt.APPLY_LAUNCH_TIMEOUT)
-        self.assertGreater(mgmt.APPLY_LAUNCH_TIMEOUT, 0)
+        self.assertLessEqual(seen['timeout'], mgmt.WEB_BUDGET_SECONDS)
+        self.assertGreater(seen['timeout'], 0)
+
+    def test_the_post_failure_unit_read_uses_the_remaining_deadline_not_a_fresh_ten_seconds(self):
+        # Item 2: after a failed systemd-run, the second unit_state read is bounded by what is left of the one deadline.
+        from unittest import mock
+        import subprocess
+        root = Path(tempfile.mkdtemp(prefix='ac-apply-launch-'))
+        self.addCleanup(shutil.rmtree, root, True)
+        clock = [0.0]
+        reads = []
+
+        def read(unit, timeout):
+            reads.append(timeout)
+            clock[0] += 9.0  # the first read and the failed launch together spend most of the budget
+            return None
+
+        failed = subprocess.CompletedProcess(['systemd-run'], 1, '', 'refused')
+        with mock.patch.object(mgmt, 'unit_state', side_effect=read), \
+             mock.patch.object(mgmt.time, 'monotonic', side_effect=lambda: clock[0]), \
+             mock.patch.object(mgmt.subprocess, 'run', return_value=failed):
+            with self.assertRaises(mgmt.RuntimeUnavailable):
+                mgmt._transient_launch(mgmt.APPLY_UNIT, ['true'], 'an apply', deadline=mgmt.WEB_BUDGET_SECONDS)
+        self.assertEqual(len(reads), 2)
+        self.assertLessEqual(reads[1], mgmt.WEB_BUDGET_SECONDS - 9.0 + 1e-6)
 
     def test_missing_systemd_run_is_unavailable_not_a_crash(self):
         from unittest import mock
@@ -2762,7 +2813,6 @@ class GitHubManagementTests(unittest.TestCase):
              mock.patch.object(mgmt.subprocess, 'run', side_effect=record):
             mgmt.onboarding_launch(root, 'https://github.com/example-owner/one')
         self.assertLessEqual(seen['timeout'], mgmt.WEB_BUDGET_SECONDS - 8.0 + 1e-6)
-        self.assertLess(seen['timeout'], mgmt.APPLY_LAUNCH_TIMEOUT)
 
     def test_connect_status_calls_are_bounded_so_the_connect_worst_case_is_under_15_seconds(self):
         # Item 2: the connect path makes at most two bounded gh calls, then waits at most GH_CODE_DEADLINE for the code.
@@ -2861,6 +2911,20 @@ class GitHubManagementTests(unittest.TestCase):
         os.environ['FAKE_GH_MODE'] = 'truncated'
         with self.assertRaisesRegex(mgmt.GitHubError, 'truncated'):
             mgmt.github_projects('example-owner')
+
+    def test_the_project_list_limit_is_one_shared_constant_for_github_and_onboarding(self):
+        # Item 3: github_projects and onboarding.project_for read the same limit (1000), and the truncation check stays.
+        from unittest import mock
+        import onboarding
+        self.assertEqual(mgmt.PROJECT_LIST_LIMIT, 1000)
+        with mock.patch.object(mgmt, '_gh_json', return_value={'projects': [], 'totalCount': 0}) as gh_json:
+            mgmt.github_projects('example-owner')
+        self.assertEqual(gh_json.call_args.args[0][-2:], ['--limit', '1000'])
+        # A list reported longer than the limit is refused as truncated, with the same limit on the call.
+        with mock.patch.object(onboarding, 'gh', return_value={'projects': [], 'totalCount': 1001}) as gh:
+            with self.assertRaisesRegex(ValueError, 'truncated'):
+                onboarding.project_for('example-owner/one', 'example-owner', {'projects': []})
+        self.assertIn('1000', gh.call_args.args)
 
     def test_gh_failure_on_repositories_is_github_error(self):
         os.environ['FAKE_GH_MODE'] = 'logged_out'

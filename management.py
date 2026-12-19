@@ -2185,13 +2185,17 @@ def _validated(install_root: Path, config) -> None:
 
 
 def _deep_merge(base, changes):
-    """Recursive merge for PATCH: objects merge key by key at any depth; lists and scalars are replaced."""
-    if isinstance(changes, dict) and isinstance(base, dict):
-        out = dict(base)
-        for key, value in changes.items():
-            out[key] = _deep_merge(base.get(key), value) if key in base else value
-        return out
-    return changes
+    """JSON merge-patch (RFC 7396) for PATCH: objects merge key by key at any depth, a null value deletes its key (so
+    the controller's default applies), and lists and scalars are replaced."""
+    if not isinstance(changes, dict):
+        return changes
+    out = dict(base) if isinstance(base, dict) else {}
+    for key, value in changes.items():
+        if value is None:
+            out.pop(key, None)
+        else:
+            out[key] = _deep_merge(out.get(key), value)
+    return out
 
 
 def _merge(current: dict, changes: dict) -> dict:
@@ -2201,15 +2205,20 @@ def _merge(current: dict, changes: dict) -> dict:
         if key == 'projects':
             if not isinstance(value, dict):
                 raise SettingsError('form projects must be an object keyed by project name')
-            by_name = {p.get('name'): p for p in merged.get('projects', []) if isinstance(p, dict)}
+            projects = merged.get('projects') if isinstance(merged.get('projects'), list) else []
+            index = {p.get('name'): i for i, p in enumerate(projects) if isinstance(p, dict)}
             for name, fields in value.items():
-                if name not in by_name:
+                if name not in index:
                     raise SettingsError(f'unknown project {name!r}; projects cannot be added here')
                 if not isinstance(fields, dict):
                     raise SettingsError(f'{name} fields must be an object')
-                by_name[name].update(_deep_merge(by_name[name], fields))
+                # Replaced in place (not updated): a null field must drop its key. Identity fields are refused later by
+                # _check_projects, which sees the dropped key as a change.
+                projects[index[name]] = _deep_merge(projects[index[name]], fields)
+        elif value is None:
+            merged.pop(key, None)
         else:
-            merged[key] = _deep_merge(merged.get(key), value) if key in merged else value
+            merged[key] = _deep_merge(merged.get(key), value)
     return merged
 
 
@@ -3007,9 +3016,8 @@ def github_scopes(headers: str) -> set[str]:
 
 
 APPLY_UNIT = 'autocontroller-apply'
-# The web client gives up at 15 s. The onboarding launch shares one WEB_BUDGET_SECONDS deadline across its pre-checks,
-# unit read and systemd-run (see onboarding_launch), so its worst case stays under the client budget.
-APPLY_LAUNCH_TIMEOUT = 10
+# The web client gives up at 15 s. Each launch takes one WEB_BUDGET_SECONDS deadline (set by its caller) across its
+# pre-checks, unit reads and systemd-run, so the request's worst case stays under the client budget.
 WEB_BUDGET_SECONDS = 13
 # The system interpreter, not the web venv's: the apply runs stdlib-only, like the controller (the web unit's ExecStart).
 SYSTEM_PYTHON = '/usr/bin/python3'
@@ -3031,14 +3039,14 @@ ONBOARDING_UNIT = 'autocontroller-onboarding'
 _LOADED_STATES = ('activating', 'active', 'deactivating', 'reloading')
 
 
-def _transient_launch(unit_base: str, command: list[str], busy_label: str, *, env_path: str | None = None,
-                      deadline: float | None = None) -> dict:
+def _transient_launch(unit_base: str, command: list[str], busy_label: str, *, deadline: float,
+                      env_path: str | None = None) -> dict:
     """Start `command` in a transient user unit (survives a web restart). A loaded unit name is busy (ApplyBusy => 409);
-    a missing or failing systemd-run is unavailable (RuntimeUnavailable => 503). systemd-run is bounded by
-    APPLY_LAUNCH_TIMEOUT, or by `deadline` (a time.monotonic() instant) when the caller has spent part of its budget.
+    a missing or failing systemd-run is unavailable (RuntimeUnavailable => 503). Every bounded step (the unit reads and
+    systemd-run) takes what is left of `deadline` (a time.monotonic() instant), so the caller's whole request is bounded.
     env_path (onboarding only) is passed as --setenv=PATH so gh, opencode and git resolve as in the web unit."""
     unit = f'{unit_base}.service'
-    left = lambda: APPLY_LAUNCH_TIMEOUT if deadline is None else max(0.1, deadline - time.monotonic())
+    left = lambda: max(0.1, deadline - time.monotonic())
     existing = unit_state(unit, timeout=min(UNIT_TIMEOUT, left()))
     if existing is not None and existing.get('ActiveState') in _LOADED_STATES:
         raise ApplyBusy(f'{busy_label} is already running ({unit} is {existing["ActiveState"]})')
@@ -3053,7 +3061,7 @@ def _transient_launch(unit_base: str, command: list[str], busy_label: str, *, en
         raise RuntimeUnavailable(f'systemd-run did not complete: {exc.__class__.__name__}') from exc
     if proc.returncode != 0:
         # A name collision that appeared between the check and the launch is a busy run, not a server fault.
-        again = unit_state(unit)
+        again = unit_state(unit, timeout=min(UNIT_TIMEOUT, left()))
         if again is not None and again.get('ActiveState') in _LOADED_STATES:
             raise ApplyBusy(f'{busy_label} is already running')
         raise RuntimeUnavailable(f'systemd-run refused the {busy_label} launch (exit {proc.returncode})')
@@ -3062,7 +3070,8 @@ def _transient_launch(unit_base: str, command: list[str], busy_label: str, *, en
 
 def apply_launch(install_root: Path) -> dict:
     """POST apply: start `onboarding.py apply --yes` in a transient user unit so it survives a web restart."""
-    return _transient_launch(APPLY_UNIT, [SYSTEM_PYTHON, str(install_root / 'onboarding.py'), 'apply', '--yes'], 'an apply')
+    return _transient_launch(APPLY_UNIT, [SYSTEM_PYTHON, str(install_root / 'onboarding.py'), 'apply', '--yes'], 'an apply',
+                             deadline=time.monotonic() + WEB_BUDGET_SECONDS)
 
 
 def onboarding_launch(install_root: Path, url: str, add_ruleset: bool = False, project_number: int | None = None) -> dict:
@@ -3103,6 +3112,9 @@ GH_REAP_SECONDS = 1  # bounded wait after kill; a child that ignores SIGKILL is 
 GH_ATTEMPT_SECONDS = 900
 GH_RETAIN_SECONDS = 600  # a finished attempt keeps its status this long, then is pruned (item 4)
 GH_SCOPES = 'repo,project,workflow'
+# One limit for every owner Project list (github_projects and onboarding.project_for). A list longer than this is
+# refused as truncated, never silently cut short.
+PROJECT_LIST_LIMIT = 1000
 _GH_CODE = re.compile(r'\b([A-Z0-9]{4}-[A-Z0-9]{4})\b')
 _GH_URL = re.compile(r'https?://\S+')
 _GH_ATTEMPTS: dict = {}
@@ -3337,7 +3349,7 @@ def github_projects(owner: str) -> dict:
     """GET github/projects?owner=: the owner's open Projects (number, title, url). Read-only."""
     if not isinstance(owner, str) or not _GH_OWNER.fullmatch(owner):
         raise ManagementError('owner must be a GitHub login')
-    data = _gh_json(['project', 'list', '--owner', owner, '--format', 'json', '--limit', '200'])
+    data = _gh_json(['project', 'list', '--owner', owner, '--format', 'json', '--limit', str(PROJECT_LIST_LIMIT)])
     rows = data.get('projects') if isinstance(data, dict) else None
     if not isinstance(rows, list):
         raise GitHubError('gh returned an unexpected Project list')

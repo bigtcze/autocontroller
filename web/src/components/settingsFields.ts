@@ -97,13 +97,18 @@ export function initialValues(fields: FieldSpec[], source: unknown): FormValues 
   return Object.fromEntries(fields.map((field) => [field.id, formValue(field, source)]));
 }
 
-/** The JSON value a changed field sends. An empty optional text clears the key (null); an empty number clears it too. */
+/**
+ * The JSON value a changed field sends. An emptied text, number or list field sends null, which the PATCH merge treats
+ * as "delete this key" so the controller default applies (docs/WEB.md); an empty list is refused for some keys, such as
+ * release.qualification_jobs.
+ */
 function jsonValue(field: FieldSpec, value: string | number | boolean): unknown {
   if (field.kind === 'bool') {
     return value;
   }
   if (field.kind === 'list') {
-    return String(value).split(',').map((item) => item.trim()).filter((item) => item !== '');
+    const items = String(value).split(',').map((item) => item.trim()).filter((item) => item !== '');
+    return items.length > 0 ? items : null;
   }
   if (field.kind === 'number') {
     return value === '' ? null : Number(value);

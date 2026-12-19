@@ -223,13 +223,14 @@ def create_checkout(repo, branch, directory, user):
 
 
 def project_for(repo, owner, config, number=None):
+    import management
     title=f'AutoController · {repo}'
     if number is not None:
         # An existing owner Project chosen by number: read it (never create), and refuse a closed or assigned one.
         p=gh('project','view',str(number),'--owner',owner,'--format','json')
         if not isinstance(p,dict) or p.get('closed'): raise ValueError('Project is closed or not readable; choose an open Project')
     else:
-        data=gh('project','list','--owner',owner,'--format','json','--limit','1000','--closed')
+        data=gh('project','list','--owner',owner,'--format','json','--limit',str(management.PROJECT_LIST_LIMIT),'--closed')
         projects=data.get('projects')
         if not isinstance(projects,list) or data.get('totalCount',len(projects))>len(projects): raise ValueError('Project list truncated; refusing possible duplicate')
         matches=[p for p in projects if p.get('title')==title]

@@ -56,7 +56,7 @@ export function ProjectDetailPage() {
   const pending = recovery.data.pending !== null;
   const reasons = [
     !enabled && t('project.reasonDisabled'),
-    !taskOpen && t('project.reasonNoTask'),
+    enabled && !taskOpen && t('project.reasonNoTask'),
     pending && t('project.reasonPending'),
     !controllerRunning && t('project.reasonStopped'),
   ].filter(Boolean) as string[];

@@ -213,7 +213,8 @@ disabled only when the project is disabled, there is no unfinished task, a recov
 is not running. It stays enabled while the project is RUNNING. The outcome of the last recovery is shown from
 `GET projects/{name}/recovery`, which is polled while a request is pending. The backlog lists the controller's admitted,
 unfinished items from the GitHub Project, read-only, each with a link to GitHub; its status is GitHub's Project status, shown
-as is. It is a live GitHub read; a GitHub outage shows a retry action, not an empty list.
+as is. It is a live GitHub read; a GitHub outage shows a retry action, not an empty list. The admitted backlog is shown on
+the project detail page, not the Projects list, because it is a live GitHub read that may be slow.
 
 ### GitHub connection and onboarding
 
@@ -243,8 +244,10 @@ review evidence belongs to pull requests, not releases, so the release page does
 ### Settings
 
 **Settings** has friendly forms for the global keys, the web service and each project's keys and release settings. Each form
-saves only the fields that changed (`PATCH /api/v1/settings` with the revision). A 409 reloads the settings, a 422 shows the
-controller's message on the form, and changes take effect after Apply. Identity fields are read-only. The help text follows
+saves only the fields that changed (`PATCH /api/v1/settings` with the revision). In a PATCH, `null` removes the key (JSON
+merge-patch, at any depth, including a project's fields), so an emptied text, number or list field returns to the controller's
+default. Identity fields cannot be removed or changed (422). A 409 reloads the settings,
+a 422 shows the controller's message on the form, and changes take effect after Apply. Identity fields are read-only. The help text follows
 [CONFIGURATION.md](CONFIGURATION.md). The advanced JSON edits the whole configuration (`PUT`, with the revision) and keeps
 stored secrets hidden.
 
@@ -426,7 +429,9 @@ before it posts. A killed `add` can leave the record `running`; the GUI combines
 stuck run from a live one. When onboarding.lock is held, the web refuses with 409 before launching and writes nothing. A
 second `add` that loses the lock race exits non-zero with "another onboarding is running" and leaves the existing record
 untouched.
-Apply does not get the PATH override. The launch is bounded at 10 s (`APPLY_LAUNCH_TIMEOUT`).
+Apply does not get the PATH override. Both launches (apply and onboarding) share one 13 s deadline (`WEB_BUDGET_SECONDS`)
+across their pre-checks, unit reads and `systemd-run`, including the second unit read after a failed launch, so each
+launch request stays under the 15 s client budget.
 
 `GET projects/{name}/backlog` is the one route with a longer bound. Its active items come from the controller's GraphQL
 paging, which runs each `gh` call with the controller's own 240 s timeout (not the 8 s used elsewhere), so a large

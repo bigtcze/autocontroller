@@ -120,12 +120,14 @@ describe('project detail: recovery and diagnosis', () => {
 
   it('disables recovery with a reason when the project is disabled', async () => {
     mockApi(detailRoutes({
-      'GET /api/v1/projects': () => json({ projects: [{ ...PROJECT, enabled: false, state: 'DISABLED' }] }),
+      'GET /api/v1/projects': () => json({ projects: [{ ...PROJECT, enabled: false, task: null, state: 'DISABLED' }] }),
     }));
     renderDetail();
 
     expect((await screen.findByRole('button', { name: 'Recover project' })).hasAttribute('disabled')).toBe(true);
     expect(screen.getByText('Enable the project to recover it.')).toBeTruthy();
+    // Item 4: a disabled project with no task is told only that it is disabled. The no-task reason is for enabled projects.
+    expect(screen.queryByText('There is no unfinished task to recover.')).toBeNull();
   });
 
   it('shows not-found, not disabled, for a project missing from the list', async () => {
