@@ -56,9 +56,11 @@ What `install.sh` does:
 - installs missing system packages (`ca-certificates curl git python3 tar gzip extrepo`), GitHub CLI from its official repository, and mise through `extrepo`;
 - runs `loginctl enable-linger` for your user;
 - installs the program files to `~/scripts/autocontroller`, links the user unit into `~/.config/systemd/user`, and links the CLI at `~/.local/bin/autocontroller`;
-- starts guided onboarding.
+- on a fresh install (no repository configured), starts only `autocontroller-runtime.service` and prints the setup steps. Onboarding is not started by the installer.
 
-The installer also installs the pinned OpenCode and Engram runtime packages under `~/scripts/autocontroller/runtime/`, checksum-verified against `runtime.lock.json`. It enables and starts `autocontroller-runtime.service`, then enables `autocontroller.service`, which requires the runtime unit. Engram is staged from that package on the first service start. See [RUNTIME.md](RUNTIME.md).
+The installer also installs the pinned OpenCode and Engram runtime packages under `~/scripts/autocontroller/runtime/`, checksum-verified against `runtime.lock.json`. It enables and starts `autocontroller-runtime.service`. When a repository is already configured, it also enables and starts `autocontroller.service`, which requires the runtime unit. Engram is staged from that package on the first service start. See [RUNTIME.md](RUNTIME.md).
+
+A fresh install finishes in the browser. Open the web GUI on port 8790 (`http://<this host>:8790/`, or through your reverse proxy) and complete the setup wizard. The one-time setup token is in `~/scripts/autocontroller/state/web/setup-token`; it is removed once the admin account exists. The controller does not start until onboarding completes. As an alternative, run `autocontroller add` from a normal terminal.
 
 ## Onboarding
 

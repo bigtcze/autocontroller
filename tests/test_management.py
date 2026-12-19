@@ -3429,6 +3429,8 @@ class GitHubManagementTests(unittest.TestCase):
         # Item 2: the GitHub pre-check spends part of one WEB_BUDGET_SECONDS deadline; systemd-run gets what remains.
         root = self.root / 'install-deadline'
         root.mkdir()
+        import controller_db as cdb
+        cdb.assign_roles(root / 'state' / storage.DB_NAME)
         seen = {}
         clock = [100.0]
 
@@ -3585,6 +3587,8 @@ class GitHubManagementTests(unittest.TestCase):
     def test_onboarding_launch_passes_only_the_validated_argv_to_systemd_run(self):
         root = self.root / 'install'
         root.mkdir()
+        import controller_db as cdb
+        cdb.assign_roles(root / 'state' / storage.DB_NAME)
         seen = {}
 
         def record(argv, **kw):
@@ -3638,6 +3642,45 @@ class GitHubManagementTests(unittest.TestCase):
             with self.assertRaisesRegex(mgmt.GitHubRefusal, 'connect GitHub first'):
                 mgmt.onboarding_launch(root, 'https://github.com/example-owner/one')
         self.assertFalse(any('systemd-run' in c.args[0] for c in run.call_args_list if c.args))
+
+    def test_onboarding_launch_is_refused_until_all_five_native_roles_have_a_model(self):
+        # Agents gate: no default model and a role unset -> refused before any unit, naming the unassigned role.
+        import controller_db as cdb
+        root = self.root / 'install-agents'
+        (root / 'state').mkdir(parents=True)
+        cdb.assign_roles(root / 'state' / storage.DB_NAME, roles=['orchestrator', 'fixer', 'oracle', 'designer'])
+        with mock.patch.object(mgmt, 'unit_state', return_value=None), \
+             mock.patch.object(mgmt, 'github_status', return_value={'ok': True}), \
+             mock.patch.object(mgmt.subprocess, 'run') as run:
+            with self.assertRaises(mgmt.LifecycleRefusal) as caught:
+                mgmt.onboarding_launch(root, 'https://github.com/example-owner/one')
+        run.assert_not_called()
+        self.assertIn('explorer', str(caught.exception))
+        self.assertNotIn('orchestrator, ', str(caught.exception))
+
+    def test_onboarding_launch_is_allowed_once_all_five_native_roles_are_assigned(self):
+        import controller_db as cdb
+        root = self.root / 'install-five'
+        (root / 'state').mkdir(parents=True)
+        cdb.assign_roles(root / 'state' / storage.DB_NAME)
+        with mock.patch.object(mgmt, 'unit_state', return_value=None), \
+             mock.patch.object(mgmt, 'github_status', return_value={'ok': True}), \
+             mock.patch.object(mgmt.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, '', '')) as run:
+            out = mgmt.onboarding_launch(root, 'https://github.com/example-owner/one')
+        self.assertEqual(out, {'unit': 'autocontroller-onboarding.service', 'started': True})
+        self.assertTrue(run.called)
+
+    def test_onboarding_launch_is_allowed_by_a_managed_default_model_without_role_rows(self):
+        root = self.root / 'install-default-model'
+        config = root / 'state' / 'runtime' / 'config' / 'opencode.json'
+        config.parent.mkdir(parents=True)
+        config.write_text(json.dumps({'model': 'example-provider/big'}), encoding='utf-8')
+        with mock.patch.object(mgmt, 'unit_state', return_value=None), \
+             mock.patch.object(mgmt, 'github_status', return_value={'ok': True}), \
+             mock.patch.object(mgmt.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, '', '')) as run:
+            out = mgmt.onboarding_launch(root, 'https://github.com/example-owner/one')
+        self.assertEqual(out, {'unit': 'autocontroller-onboarding.service', 'started': True})
+        self.assertTrue(run.called)
 
     def test_onboarding_status_reads_the_record_and_the_transient_unit(self):
         root = self.root / 'install'
