@@ -2184,17 +2184,39 @@ def _validated(install_root: Path, config) -> None:
         raise SettingsError(f'settings are invalid: {exc.__class__.__name__}') from exc
 
 
-def _deep_merge(base, changes):
-    """JSON merge-patch (RFC 7396) for PATCH: objects merge key by key at any depth, a null value deletes its key (so
-    the controller's default applies), and lists and scalars are replaced."""
+def _refuse_nulls(value, path: str):
+    """A null inside a list is never stored (the controller would pass None on), so it is refused at any depth."""
+    if isinstance(value, list):
+        for i, item in enumerate(value):
+            if item is None:
+                raise SettingsError(f'{path}[{i}] cannot be null; remove the item instead')
+            _refuse_nulls(item, f'{path}[{i}]')
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            _refuse_nulls(item, f'{path}.{key}')
+
+
+def _deep_merge(base, changes, path: str = ''):
+    """PATCH merge (JSON merge-patch shape). Objects merge key by key at any depth; lists and scalars are replaced.
+
+    A null deletes its key only when the stored value is a string, number or list and the key is not under `web`
+    (the controller's default then applies). Anywhere else it is refused (422), because a removed bool or object
+    flips its meaning (enabled, release.enabled), and a removed web.bind widens the listen address."""
     if not isinstance(changes, dict):
+        _refuse_nulls(changes, path)
         return changes
     out = dict(base) if isinstance(base, dict) else {}
     for key, value in changes.items():
+        here = f'{path}.{key}' if path else key
         if value is None:
-            out.pop(key, None)
+            stored = out.get(key)
+            numeric = isinstance(stored, (int, float)) and not isinstance(stored, bool)
+            under_web = here == 'web' or here.startswith('web.')
+            if key not in out or not (isinstance(stored, (str, list)) or numeric) or under_web:
+                raise SettingsError(f'{here} cannot be cleared; set a value instead')
+            out.pop(key)
         else:
-            out[key] = _deep_merge(out.get(key), value)
+            out[key] = _deep_merge(out.get(key), value, here)
     return out
 
 
@@ -2205,7 +2227,9 @@ def _merge(current: dict, changes: dict) -> dict:
         if key == 'projects':
             if not isinstance(value, dict):
                 raise SettingsError('form projects must be an object keyed by project name')
-            projects = merged.get('projects') if isinstance(merged.get('projects'), list) else []
+            projects = merged.get('projects')
+            if not isinstance(projects, list):
+                raise SettingsError('projects must be a list in the stored config')
             index = {p.get('name'): i for i, p in enumerate(projects) if isinstance(p, dict)}
             for name, fields in value.items():
                 if name not in index:
@@ -2214,11 +2238,9 @@ def _merge(current: dict, changes: dict) -> dict:
                     raise SettingsError(f'{name} fields must be an object')
                 # Replaced in place (not updated): a null field must drop its key. Identity fields are refused later by
                 # _check_projects, which sees the dropped key as a change.
-                projects[index[name]] = _deep_merge(projects[index[name]], fields)
-        elif value is None:
-            merged.pop(key, None)
+                projects[index[name]] = _deep_merge(projects[index[name]], fields, f'projects.{name}')
         else:
-            merged[key] = _deep_merge(merged.get(key), value)
+            merged = _deep_merge(merged, {key: value})
     return merged
 
 
@@ -2268,8 +2290,32 @@ def write_settings(install_root: Path, revision: str, build) -> dict:
     return {'revision': config_revision(text.encode('utf-8')), 'config': redact(restored)}
 
 
+def _refuse_new_nulls(incoming, current, path: str = ''):
+    """PUT (Advanced JSON): a null is stored only where the current document already holds a null at that path (a key
+    present with value null). A null inside a list is always refused. Existing nulls round-trip."""
+    if isinstance(incoming, list):
+        # Lists are matched by position (as the controller reads them): a dict element is checked against the stored
+        # element at the same index, and a null element is refused outright.
+        _refuse_nulls(incoming, path)
+        base = current if isinstance(current, list) else []
+        for i, item in enumerate(incoming):
+            _refuse_new_nulls(item, base[i] if i < len(base) else None, f'{path}[{i}]')
+        return
+    if not isinstance(incoming, dict):
+        return
+    base = current if isinstance(current, dict) else {}
+    for key, value in incoming.items():
+        here = f'{path}.{key}' if path else key
+        if value is None and not (key in base and base[key] is None):
+            raise SettingsError(f'{here} cannot be null; set a value instead')
+        _refuse_new_nulls(value, base.get(key), here)
+
+
 def put_settings(install_root: Path, revision: str, document) -> dict:
-    return write_settings(install_root, revision, lambda current: document)
+    def build(current):
+        _refuse_new_nulls(document, current)
+        return document
+    return write_settings(install_root, revision, build)
 
 
 def patch_settings(install_root: Path, revision: str, changes) -> dict:

@@ -539,6 +539,7 @@ export const en = {
     save: 'Save',
     saved: 'Saved. Changes take effect after Apply.',
     nothingToSave: 'No changes to save.',
+    requiredEmpty: 'This value cannot be empty. Enter a value to save.',
     reloaded: 'The configuration changed elsewhere. It was reloaded; review it and save again.',
     advanced: 'Advanced JSON',
     advancedIntro: 'The whole configuration. Secrets are hidden and kept on save.',

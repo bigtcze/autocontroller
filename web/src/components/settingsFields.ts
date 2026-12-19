@@ -15,6 +15,8 @@ export type FieldSpec = {
   options?: string[];
   min?: number;
   max?: number;
+  /** Cannot be cleared: an empty value is a client-side error and nothing is sent (a removed web.bind widens the bind). */
+  required?: boolean;
 };
 export type FormValues = Record<string, string | number | boolean>;
 
@@ -36,8 +38,8 @@ export const GLOBAL_FIELDS: FieldSpec[] = [
 ];
 
 export const WEB_FIELDS: FieldSpec[] = [
-  { id: 'web_bind', path: ['web', 'bind'], kind: 'text', fallback: '0.0.0.0' },
-  { id: 'web_port', path: ['web', 'port'], kind: 'number', fallback: 8790, min: 1, max: 65535 },
+  { id: 'web_bind', path: ['web', 'bind'], kind: 'text', fallback: '0.0.0.0', required: true },
+  { id: 'web_port', path: ['web', 'port'], kind: 'number', fallback: 8790, min: 1, max: 65535, required: true },
   { id: 'web_trusted_proxies', path: ['web', 'trusted_proxies'], kind: 'list', fallback: [] },
 ];
 
@@ -116,6 +118,11 @@ function jsonValue(field: FieldSpec, value: string | number | boolean): unknown 
   return value === '' ? null : value;
 }
 
+/** The required fields the user emptied. A non-empty list means the form must not save (nothing is sent). */
+export function emptyRequired(fields: FieldSpec[], values: FormValues): FieldSpec[] {
+  return fields.filter((field) => field.required && values[field.id] === '');
+}
+
 /**
  * The nested PATCH object with only the fields the user changed. Unchanged fields are never sent, so an edit cannot
  * overwrite a value the user did not touch. Read-only fields are never sent.
@@ -124,6 +131,10 @@ export function changedFields(fields: FieldSpec[], values: FormValues, initial: 
   const changes: Record<string, unknown> = {};
   for (const field of fields) {
     if (field.kind === 'readonly' || values[field.id] === initial[field.id]) {
+      continue;
+    }
+    // A required field is never cleared: the form refuses it first (see emptyRequired), so nothing is sent for it.
+    if (field.required && values[field.id] === '') {
       continue;
     }
     let node = changes;

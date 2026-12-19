@@ -11,7 +11,7 @@ import { JsonEditor } from '../components/JsonEditor';
 import { GithubConnectPanel } from '../components/GithubConnectPanel';
 import type { JsonSchema } from '../components/jsonSchema';
 import {
-  GLOBAL_FIELDS, IDENTITY_FIELDS, PROJECT_FIELDS, RELEASE_FIELDS, WEB_FIELDS, changedFields, initialValues,
+  GLOBAL_FIELDS, IDENTITY_FIELDS, PROJECT_FIELDS, RELEASE_FIELDS, WEB_FIELDS, changedFields, emptyRequired, initialValues,
   type FieldId, type FieldSpec, type FormValues,
 } from '../components/settingsFields';
 
@@ -125,8 +125,12 @@ function SettingsForm({ fields, source, csrfToken, onSaved, projectName, readOnl
   const set = (id: FieldId, value: string | number | boolean) => setValues((current) => ({ ...current, [id]: value }));
 
   const save = () => {
-    const changes = changedFields(fields, values, initial);
     setNotice(null);
+    if (emptyRequired(fields, values).length > 0) {
+      setNotice({ tone: 'error', text: t('settings.requiredEmpty') });
+      return;
+    }
+    const changes = changedFields(fields, values, initial);
     if (Object.keys(changes).length === 0) {
       setNotice({ tone: 'info', text: t('settings.nothingToSave') });
       return;

@@ -244,9 +244,15 @@ review evidence belongs to pull requests, not releases, so the release page does
 ### Settings
 
 **Settings** has friendly forms for the global keys, the web service and each project's keys and release settings. Each form
-saves only the fields that changed (`PATCH /api/v1/settings` with the revision). In a PATCH, `null` removes the key (JSON
-merge-patch, at any depth, including a project's fields), so an emptied text, number or list field returns to the controller's
-default. Identity fields cannot be removed or changed (422). A 409 reloads the settings,
+saves only the fields that changed (`PATCH /api/v1/settings` with the revision). In a PATCH, a `null` deletes its key only
+when the stored value is a string, number or list, the key exists, and it is not under `web`; the controller's default
+then applies. Any other `null` is refused (422, "<path> cannot be cleared"): a bool or object (it would flip `enabled` or
+`release.enabled`), an absent key, anything under `web` (a cleared `web.bind` would widen the listen address), and
+`projects.<name>: null`. A `null` inside a list is always refused, at any depth. Identity fields cannot be removed or
+changed (422). In the GUI, `web.bind` and `web.port` cannot be emptied: the form reports it and sends nothing. An emptied
+list field is sent as `null`, which removes a non-empty stored list. A PUT (Advanced JSON) stores a `null` only where the
+stored document already holds `null` at that same path, so existing nulls round-trip and a new one is refused (422); a
+`null` inside a list is always refused. A 409 reloads the settings,
 a 422 shows the controller's message on the form, and changes take effect after Apply. Identity fields are read-only. The help text follows
 [CONFIGURATION.md](CONFIGURATION.md). The advanced JSON edits the whole configuration (`PUT`, with the revision) and keeps
 stored secrets hidden.

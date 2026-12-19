@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { changedFields, PROJECT_FIELDS, RELEASE_FIELDS, type FieldSpec, type FormValues } from './settingsFields';
+import { changedFields, emptyRequired, PROJECT_FIELDS, RELEASE_FIELDS, WEB_FIELDS, type FieldSpec, type FormValues } from './settingsFields';
 
 describe('changedFields clearing semantics', () => {
   const fields: FieldSpec[] = [...PROJECT_FIELDS, ...RELEASE_FIELDS];
@@ -11,6 +11,14 @@ describe('changedFields clearing semantics', () => {
   it('sends null for an emptied text field, so the PATCH merge removes the key', () => {
     const values = { ...initial, required_check: '' };
     expect(changedFields(fields, values, initial)).toEqual({ required_check: null });
+  });
+
+  it('sends nothing for an emptied web_bind and reports it as an empty required field', () => {
+    const bindFields: FieldSpec[] = WEB_FIELDS.filter((field) => field.id === 'web_bind');
+    const start: FormValues = { web_bind: '127.0.0.1' };
+    const values: FormValues = { web_bind: '' };
+    expect(changedFields(bindFields, values, start)).toEqual({});
+    expect(emptyRequired(bindFields, values).map((field) => field.id)).toEqual(['web_bind']);
   });
 
   it('sends null for an emptied list field, so the default applies instead of a refused empty list', () => {

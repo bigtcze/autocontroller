@@ -510,6 +510,48 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(project['release'], {'enabled': True})
         mgmt._validated(self.root, disk)  # the result still passes the controller's validation
 
+    def test_a_null_that_would_change_meaning_or_widen_access_is_refused_and_nothing_is_written(self):
+        # Problems 1-3: a null inside a list, web.* keys, a bool or object key, and an absent key are refused (422).
+        self.write({**self.config, 'conflicting_services': ['a.service'],
+                    'projects': [{**_project(), 'release': {'enabled': True}, 'enabled': False}]})
+        current = mgmt.read_settings(self.root)
+        before = (self.root / 'config.json').read_bytes()
+        refused = [
+            {'web': {'bind': None}}, {'web': {'port': None}},                       # web.* is never cleared
+            {'conflicting_services': ['a.service', None]},                          # a null inside a list
+            {'projects': {'example-project': {'enabled': None}}},                   # a bool: would resume the project
+            {'projects': {'example-project': {'release': {'enabled': None}}}},      # a bool: would re-enable releases
+            {'projects': {'example-project': {'release': None}}},                   # an object: would re-enable releases
+            {'projects': {'example-project': {'base_branch': None}}},               # absent key: nothing to clear
+            {'nonexistent_key': None},                                              # absent top-level key
+        ]
+        for changes in refused:
+            with self.subTest(changes=changes), self.assertRaises(mgmt.SettingsError):
+                mgmt.patch_settings(self.root, current['revision'], changes)
+        self.assertEqual((self.root / 'config.json').read_bytes(), before)
+
+    def test_put_refuses_a_new_null_and_a_null_in_a_list_but_keeps_an_existing_null(self):
+        # Problem 4: PUT stores a null only where the current document already holds one. The controller accepts
+        # release_decision_model: null, so an existing null there round-trips; a new required_check: null does not.
+        self.write({**self.config, 'release_decision_model': None,
+                    'projects': [{**_project(), 'required_check': 'ci', 'conflicting_services': ['a.service']}]})
+        current = mgmt.read_settings(self.root)
+        body = json.loads(json.dumps(current['config']))
+        after_round_trip = mgmt.put_settings(self.root, current['revision'], body)  # existing null: accepted
+        self.assertIsNone(self.read_disk()['release_decision_model'])
+        before = (self.root / 'config.json').read_bytes()
+        new_null = [
+            lambda b: b['projects'][0].__setitem__('required_check', None),
+            lambda b: b['projects'][0].__setitem__('base_branch', None),
+            lambda b: b['projects'][0]['conflicting_services'].append(None),
+        ]
+        for edit in new_null:
+            body = json.loads(json.dumps(after_round_trip['config']))
+            edit(body)
+            with self.subTest(edit=edit), self.assertRaises(mgmt.SettingsError):
+                mgmt.put_settings(self.root, after_round_trip['revision'], body)
+        self.assertEqual((self.root / 'config.json').read_bytes(), before)
+
     def test_a_null_on_an_identity_field_is_still_refused_and_nothing_is_written(self):
         current = mgmt.read_settings(self.root)
         before = (self.root / 'config.json').read_bytes()
