@@ -2603,6 +2603,10 @@ mode = os.environ.get('FAKE_GH_MODE', 'ok')
 if args[:2] == ['auth', 'status']:
     sys.exit(1 if mode in ('logged_out', 'bad_url', 'no_code') else 0)
 if args[:2] == ['auth', 'refresh']:
+    print('First copy your one-time code: WXYZ-9876')
+    print('Open https://github.com/login/device in your browser')
+    sys.stdout.flush()
+    time.sleep(float(os.environ.get('FAKE_GH_HOLD', '0')))
     sys.exit(0)
 if args[:2] == ['auth', 'login']:
     if mode == 'bad_url':
@@ -2632,7 +2636,8 @@ if args[:2] == ['api', 'user/repos?affiliation=owner,collaborator,organization_m
     sys.exit(0)
 if args[:2] == ['project', 'list']:
     print(json.dumps({'projects': [{'number': 3, 'title': 'Board', 'url': 'https://github.com/orgs/example-owner/projects/3', 'closed': False},
-                                   {'number': 4, 'title': 'Old', 'url': 'x', 'closed': True}]}))
+                                   {'number': 4, 'title': 'Old', 'url': 'x', 'closed': True}],
+                      'totalCount': 500 if mode == 'truncated' else 2}))
     sys.exit(0)
 if args[:2] == ['release', 'list']:
     print(json.dumps([{'tagName': 'v1.2.0', 'name': 'v1.2.0', 'publishedAt': '2026-01-02T00:00:00Z',
@@ -2691,20 +2696,50 @@ class GitHubManagementTests(unittest.TestCase):
         self.assertEqual(start['code'], 'WXYZ-9876')
         self.assertEqual(start['url'], 'https://github.com/login/device')
         self.assertIn('attempt_id', start)
+        # ready fires on the code and URL (S1), before gh exits: wait for the exit, then poll.
+        mgmt._GH_ATTEMPTS[start['attempt_id']]['proc'].wait(timeout=10)
         self.assertEqual(mgmt.github_connect_status(start['attempt_id'])['status'], 'completed')
 
     def test_an_account_already_signed_in_with_every_scope_is_connected_without_a_sign_in(self):
         self.assertEqual(mgmt.github_connect_start(), {'status': 'connected'})
         self.assertEqual(mgmt._GH_ATTEMPTS, {})
 
-    def test_an_account_missing_scopes_is_refreshed_not_logged_in_again(self):
+    def test_an_account_missing_scopes_is_refreshed_through_a_device_attempt(self):
+        # B2: refresh is a device flow. It returns a pending attempt with the code and URL, and the sign-in is held
+        # open (it is not run through _gh, which would kill it at the call timeout).
         os.environ['FAKE_GH_MODE'] = 'missing_scopes'
+        os.environ['FAKE_GH_HOLD'] = '30'
+        self.addCleanup(os.environ.pop, 'FAKE_GH_HOLD', None)
         with mock.patch.object(mgmt, '_gh', wraps=mgmt._gh) as gh:
-            out = mgmt.github_connect_start()
-        self.assertEqual(out, {'status': 'missing_scopes'})
-        called = [c.args[0] for c in gh.call_args_list]
-        self.assertIn(['auth', 'refresh', '--hostname', 'github.com', '--scopes', 'repo,project,workflow'], called)
-        self.assertNotIn(['auth', 'login'], [a[:2] for a in called])
+            start = mgmt.github_connect_start()
+        self.assertEqual(start['status'], 'pending')
+        self.assertEqual(start['code'], 'WXYZ-9876')
+        self.assertEqual(start['url'], 'https://github.com/login/device')
+        self.assertNotIn(['auth', 'refresh'], [c.args[0][:2] for c in gh.call_args_list])
+        attempt = mgmt._GH_ATTEMPTS[start['attempt_id']]
+        self.assertEqual(attempt['proc'].args, [mgmt.GH_BINARY, 'auth', 'refresh', '--hostname', 'github.com',
+                                                '--scopes', 'repo,project,workflow'])
+        self.assertIsNone(attempt['proc'].poll(), 'the refresh must still be running, not killed at 8 s')
+        self.assertEqual(mgmt.github_connect_cancel(start['attempt_id'])['status'], 'cancelled')
+
+    def test_an_abandoned_attempt_that_exited_or_expired_does_not_wedge_a_reconnect(self):
+        # B3: nobody polls the first attempt. Once gh exits, the next start settles it and succeeds (no 409).
+        os.environ['FAKE_GH_MODE'] = 'logged_out'
+        os.environ['FAKE_GH_HOLD'] = '0'
+        first = mgmt.github_connect_start()
+        mgmt._GH_ATTEMPTS[first['attempt_id']]['proc'].wait(timeout=10)
+        second = mgmt.github_connect_start()
+        self.assertNotEqual(second['attempt_id'], first['attempt_id'])
+        self.assertEqual(mgmt._GH_ATTEMPTS[first['attempt_id']]['state'], 'completed')
+        mgmt.github_connect_cancel(second['attempt_id'])
+        # An attempt past its deadline is expired and killed by the sweep, not left pending.
+        os.environ['FAKE_GH_HOLD'] = '30'
+        held = mgmt.github_connect_start()
+        mgmt._GH_ATTEMPTS[held['attempt_id']]['deadline'] = 0.0
+        third = mgmt.github_connect_start()
+        self.assertEqual(mgmt._GH_ATTEMPTS[held['attempt_id']]['state'], 'expired')
+        self.assertIsNotNone(mgmt._GH_ATTEMPTS[held['attempt_id']]['proc'].poll())
+        mgmt.github_connect_cancel(third['attempt_id'])
 
     def test_an_unexpected_verification_url_fails_the_attempt(self):
         os.environ['FAKE_GH_MODE'] = 'bad_url'
@@ -2743,6 +2778,20 @@ class GitHubManagementTests(unittest.TestCase):
         self.assertEqual(rows, [{'repo': 'example-owner/one', 'default_branch': 'main', 'private': True,
                                  'admin': False, 'configured': True}])
 
+    def test_one_repo_url_rule_refuses_dot_names_in_the_web_and_the_cli(self):
+        # S9: management and onboarding share one rule; `.` and `..` are never a repository name.
+        import onboarding
+        self.assertEqual(mgmt.repo_url_parts('https://github.com/example-owner/one.git'), 'example-owner/one')
+        for url in ('https://github.com/example-owner/.', 'https://github.com/example-owner/..',
+                    'https://github.com/example-owner/../x', 'https://github.com/example-owner/one/extra'):
+            with self.subTest(url=url):
+                with self.assertRaises(mgmt.ManagementError):
+                    mgmt.repo_url_parts(url)
+                with self.assertRaises(ValueError):
+                    onboarding.repo_url(url)
+        with self.assertRaises(mgmt.ManagementError):
+            mgmt.onboarding_launch(self.root / 'install', 'https://github.com/example-owner/..')
+
     def test_repositories_without_a_config_are_listed_unconfigured(self):
         rows = mgmt.github_repositories(self.root / 'no-install')['repositories']
         self.assertFalse(rows[0]['configured'])
@@ -2752,6 +2801,9 @@ class GitHubManagementTests(unittest.TestCase):
         self.assertEqual([p['number'] for p in out['projects']], [3])
         with self.assertRaises(mgmt.ManagementError):
             mgmt.github_projects('bad owner;rm')
+        os.environ['FAKE_GH_MODE'] = 'truncated'
+        with self.assertRaisesRegex(mgmt.GitHubError, 'truncated'):
+            mgmt.github_projects('example-owner')
 
     def test_gh_failure_on_repositories_is_github_error(self):
         os.environ['FAKE_GH_MODE'] = 'logged_out'
@@ -2891,6 +2943,58 @@ class GitHubManagementTests(unittest.TestCase):
             with self.subTest(coord=coord):
                 install = self._store_with_release(coord)
                 self.assertIsNone(mgmt.releases_list(install)['releases'][0]['release']['approval'])
+
+    def test_the_approval_phrase_uses_the_candidate_sha_not_the_qualification_sha(self):
+        # S6: the controller binds approval to the candidate, so the phrase carries it even when qualification differs.
+        coord = self._feature_coord(candidate='ccc', qualification={'sha': 'qqq', 'run_id': 9})
+        approval = mgmt._release_view(coord)['approval']
+        self.assertEqual(approval, {'tag': 'v1.1.0', 'sha': 'ccc', 'phrase': 'APPROVE FEATURE RELEASE v1.1.0 ccc'})
+
+    def test_the_backlog_attaches_the_task_only_to_the_matching_item(self):
+        # S8: one checkpoint read; only the item whose Issue number matches the owned task carries `task`.
+        root = self.root / 'install-backlog'
+        (root / 'state').mkdir(parents=True)
+        (root / 'config.json').write_text(json.dumps({'projects': [
+            {'name': 'example-project', 'repo': 'example-owner/one', 'project_owner': 'example-owner',
+             'project_number': 3, 'enabled': True}]}), encoding='utf-8')
+        items = [{'number': 7, 'title': 'Seven', 'url': 'https://github.com/example-owner/one/issues/7', 'status': 'Ready'},
+                 {'number': 8, 'title': 'Eight', 'url': 'https://github.com/example-owner/one/issues/8', 'status': 'Ready'}]
+        task = {'kind': 'ISSUE', 'number': 8, 'phase': 'implement', 'url': 'https://github.com/example-owner/one/pull/9',
+                'pr_number': 9}
+        store = mock.Mock()
+        store.load_checkpoint.return_value = task
+        with mock.patch.object(mgmt, '_controller_module') as ctl, \
+             mock.patch.object(mgmt, '_open_store', return_value=(store, None)):
+            ctl.return_value.GitHubProject.return_value.active_items.return_value = items
+            out = mgmt.project_backlog(root, 'example-project')
+        self.assertEqual(store.load_checkpoint.call_count, 1)
+        by_number = {i['number']: i['task'] for i in out['items']}
+        self.assertIsNone(by_number[7])
+        self.assertEqual(by_number[8], {'kind': 'ISSUE', 'number': 8, 'phase': 'implement',
+                                        'url': 'https://github.com/example-owner/one/pull/9', 'pr_number': 9})
+
+    def test_a_corrupt_release_value_is_null_not_a_500_and_the_store_is_closed(self):
+        # S5: a corrupt evidence JSON column makes load_release raise; that project reads null, the rest still list.
+        import sqlite3
+        install = self._store_with_release(self._feature_coord(), decision='FEATURE')
+        db = install / 'state' / 'controller.db'
+        conn = sqlite3.connect(db)
+        conn.execute("INSERT INTO release_evidence (release_id, kind, unattributed) "
+                     "SELECT id, 'attribution_refusal', '{not json' FROM releases LIMIT 1")
+        conn.commit()
+        conn.close()
+        out = mgmt.releases_list(install)
+        self.assertTrue(out['available'])
+        row = out['releases'][0]
+        self.assertIsNone(row['release'])
+        self.assertEqual(row['decision'], 'FEATURE')
+        with mock.patch.object(mgmt, '_open_store') as opened:
+            store = mock.Mock()
+            store.load_release.side_effect = ValueError('corrupt')
+            store.load_decision.return_value = None
+            opened.return_value = (store, None)
+            mgmt.releases_list(install)
+        store.close.assert_called_once()
 
     def test_releases_are_empty_without_a_readable_database(self):
         root = self.root / 'install-empty'

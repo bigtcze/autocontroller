@@ -1239,10 +1239,12 @@ export interface components {
             enabled: boolean;
             /** Name */
             name: string;
+            release?: components["schemas"]["ReleaseSummaryOut"] | null;
             /** Repo */
             repo: string | null;
             /** State */
             state: string;
+            task?: components["schemas"]["TaskSummaryOut"] | null;
         } & {
             [key: string]: unknown;
         };
@@ -1502,6 +1504,19 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
+        /** ReleaseSummaryOut */
+        ReleaseSummaryOut: {
+            /** Number */
+            number?: number | null;
+            /** Phase */
+            phase?: string | null;
+            /** Tag */
+            tag?: string | null;
+            /** Type */
+            type?: string | null;
+        } & {
+            [key: string]: unknown;
+        };
         /** ReleasesOut */
         ReleasesOut: {
             /** Available */
@@ -1635,6 +1650,21 @@ export interface components {
             /** Version */
             version: string;
             web: components["schemas"]["WebUnitOut"];
+        } & {
+            [key: string]: unknown;
+        };
+        /** TaskSummaryOut */
+        TaskSummaryOut: {
+            /** Kind */
+            kind?: string | null;
+            /** Number */
+            number?: number | null;
+            /** Phase */
+            phase?: string | null;
+            /** Pr Number */
+            pr_number?: number | null;
+            /** Url */
+            url?: string | null;
         } & {
             [key: string]: unknown;
         };

@@ -156,8 +156,15 @@ def auth(argv: list[str], state: dict) -> str:
             raise Fail(1, 'You are not logged in to any GitHub hosts')
         if state.get('refresh_fail'):
             raise Fail(1, 'Authentication refresh was aborted by the user')
+        # Refresh is a device flow too: it prints the code and URL, and a test may hold it with device_hold_file.
+        device = state.get('device', {'code': 'ABCD-1234', 'url': 'https://github.com/login/device'})
+        hold = state.get('device_hold_file')
+        if hold and os.path.exists(hold):
+            raise Fail(1, 'device flow held')
+        if hold:
+            Path(hold).write_text('pending', encoding='utf-8')
         state['scopes'] = sorted(set(state.get('scopes', [])) | split_scopes(opts.get('--scopes', '')))
-        return ''
+        return f"First copy your one-time code: {device['code']}\nOpen {device['url']} in your browser\n"
     if sub == 'setup-git':
         if not state.get('logged_in'):
             raise Fail(1, 'You are not logged into any GitHub hosts')
@@ -476,18 +483,6 @@ def release_list(args: list[str], state: dict) -> str:
     return json.dumps(rows) + '\n'
 
 
-def repo_list(args: list[str], state: dict) -> str:
-    """`gh repo list --json nameWithOwner,...`: the fixture repos the account can see, as JSON rows."""
-    _, opts, _, _ = parse(args)
-    if '--json' not in opts:
-        raise Unsupported('repo list ' + ' '.join(args))
-    rows = [{'nameWithOwner': r['full_name'], 'isArchived': bool(r.get('archived')),
-             'viewerPermission': r.get('viewer_permission', 'WRITE'),
-             'defaultBranchRef': {'name': r.get('default_branch', 'main')}}
-            for r in state.get('repos', {}).values()]
-    return json.dumps(rows) + '\n'
-
-
 def release_cmd(args: list[str], state: dict) -> str:
     """`gh release download <tag> --repo R --dir D --pattern NAME`: copy the named asset file."""
     if not args or args[0] != 'download':
@@ -535,8 +530,6 @@ def handle(argv: list[str], state: dict, body: str | None = None) -> str:
         return release_list(argv[2:], state)
     if argv[0] == 'release' and len(argv) > 1:
         return release_cmd(argv[1:], state)
-    if argv[:2] == ['repo', 'list']:
-        return repo_list(argv[2:], state)
     raise Unsupported(' '.join(argv))
 
 

@@ -108,6 +108,34 @@ describe('project detail: recovery and diagnosis', () => {
     expect(screen.getByText('The controller is not running, so recovery cannot start.')).toBeTruthy();
   });
 
+  it('disables recovery with a reason when the project has no unfinished task', async () => {
+    mockApi(detailRoutes({
+      'GET /api/v1/projects': () => json({ projects: [{ ...PROJECT, task: null, state: 'IDLE' }] }),
+    }));
+    renderDetail();
+
+    expect((await screen.findByRole('button', { name: 'Recover project' })).hasAttribute('disabled')).toBe(true);
+    expect(screen.getByText('There is no unfinished task to recover.')).toBeTruthy();
+  });
+
+  it('disables recovery with a reason when the project is disabled', async () => {
+    mockApi(detailRoutes({
+      'GET /api/v1/projects': () => json({ projects: [{ ...PROJECT, enabled: false, state: 'DISABLED' }] }),
+    }));
+    renderDetail();
+
+    expect((await screen.findByRole('button', { name: 'Recover project' })).hasAttribute('disabled')).toBe(true);
+    expect(screen.getByText('Enable the project to recover it.')).toBeTruthy();
+  });
+
+  it('shows not-found, not disabled, for a project missing from the list', async () => {
+    mockApi(detailRoutes({ 'GET /api/v1/projects': () => json({ projects: [] }) }));
+    renderDetail();
+
+    expect(await screen.findByText('Not found.')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Recover project' })).toBeNull();
+  });
+
   it('diagnose is read-only: it loads diagnostics with no confirmation and no POST', async () => {
     const { calls } = mockApi(detailRoutes());
     renderDetail();
@@ -142,6 +170,25 @@ describe('projects: pause', () => {
     });
     expect(patch?.headers.get('X-CSRF-Token')).toBe('csrf-1');
     expect(await screen.findByText('Some changes take effect after Apply.')).toBeTruthy();
+  });
+});
+
+describe('links from the server are checked before they reach href', () => {
+  it('renders a javascript: task URL as plain text, not a link', async () => {
+    mockApi({
+      'GET /api/v1/session': () => json(SESSION),
+      'GET /api/v1/status': () => json(status()),
+      'GET /api/v1/projects': () => json({
+        projects: [{ ...PROJECT, task: { ...PROJECT.task, url: 'javascript:alert(1)' } }],
+      }),
+      'GET /api/v1/github': () => json(GITHUB_NOT_CONNECTED),
+      'GET /api/v1/settings': () => json({ revision: 'rev-1', config: { projects: [] } }),
+    });
+    renderApp(<ProjectsPage />, '/projects');
+
+    expect(await screen.findByText('Issue #7')).toBeTruthy();
+    expect(screen.queryByRole('link', { name: 'Issue #7' })).toBeNull();
+    expect(document.querySelectorAll('a[href^="javascript:"]').length).toBe(0);
   });
 });
 
@@ -191,6 +238,35 @@ describe('GitHub connect', () => {
     await waitFor(() => expect(calls.filter((call) => call.key === 'GET /api/v1/github/connect/att-1').length).toBeGreaterThanOrEqual(2), { timeout: 8000 });
     await waitFor(() => expect(calls.filter((call) => call.key === 'GET /api/v1/github').length).toBeGreaterThanOrEqual(2), { timeout: 8000 });
   }, 15000);
+});
+
+describe('onboarding errors and GitHub cancel', () => {
+  it('shows the controller message when a repository cannot be listed', async () => {
+    mockApi({
+      'GET /api/v1/github/repositories': () => apiError(503, 'github_unavailable'),
+      'GET /api/v1/onboarding': () => json({ record: null, unit: { state: 'inactive' } }),
+    });
+    renderApp(<OnboardingForm csrfToken="csrf-1" />, '/');
+
+    expect(await screen.findByText('GitHub could not be reached. Check the GitHub connection, then retry.')).toBeTruthy();
+  });
+
+  it('shows the cancel failure instead of dropping it', async () => {
+    mockApi({
+      'GET /api/v1/github': () => json(GITHUB_NOT_CONNECTED),
+      'POST /api/v1/github/connect': () => json({
+        status: 'device', attempt_id: 'att-2', code: 'WXYZ-9999', url: 'https://github.com/login/device', expires: 1,
+      }),
+      'GET /api/v1/github/connect/att-2': () => json({ status: 'pending' }),
+      'DELETE /api/v1/github/connect/att-2': () => apiError(503, 'github_unavailable'),
+    });
+    renderApp(<GithubConnectPanel csrfToken="csrf-1" />, '/');
+
+    await userEvent.click(await screen.findByRole('button', { name: 'Connect GitHub' }));
+    await userEvent.click(await screen.findByRole('button', { name: 'Cancel' }));
+
+    expect(await screen.findByText('GitHub could not be reached. Check the GitHub connection, then retry.')).toBeTruthy();
+  });
 });
 
 describe('onboarding', () => {
@@ -266,6 +342,80 @@ describe('settings: partial PATCH', () => {
     await userEvent.type(poll, '600');
     await userEvent.click(screen.getAllByRole('button', { name: 'Save' })[0]);
 
+    expect(await screen.findByText('The configuration changed elsewhere. It was reloaded; review it and save again.')).toBeTruthy();
+    await waitFor(() => expect(reads).toBeGreaterThanOrEqual(2));
+  });
+
+  it('shows the controller detail for a 422 and keeps the form', async () => {
+    mockApi({
+      'GET /api/v1/session': () => json(SESSION),
+      'GET /api/v1/settings': () => json({ revision: 'rev-1', config: CONFIG }),
+      'GET /api/v1/status': () => json(status()),
+      'GET /api/v1/github': () => json(GITHUB_NOT_CONNECTED),
+      'PATCH /api/v1/settings': () => json({ error: 'invalid_settings', detail: 'poll_seconds must be at least 1' }, 422),
+    });
+    renderApp(<SettingsPage />, '/settings');
+
+    const poll = await screen.findByLabelText(/Idle check interval/);
+    await userEvent.clear(poll);
+    await userEvent.type(poll, '600');
+    await userEvent.click(screen.getAllByRole('button', { name: 'Save' })[0]);
+
+    expect(await screen.findByText('poll_seconds must be at least 1')).toBeTruthy();
+    expect((poll as HTMLInputElement).value).toBe('600');
+  });
+
+  it('sends a project form PATCH with only its changed field', async () => {
+    const withProject = { ...CONFIG, projects: [{ name: 'example-project', repo: 'example-owner/example-repo', enabled: true, base_branch: 'main', merge_method: 'squash' }] };
+    const { calls } = mockApi({
+      'GET /api/v1/session': () => json(SESSION),
+      'GET /api/v1/settings': () => json({ revision: 'rev-4', config: withProject }),
+      'GET /api/v1/status': () => json(status()),
+      'GET /api/v1/github': () => json(GITHUB_NOT_CONNECTED),
+      'PATCH /api/v1/settings': () => json({ revision: 'rev-5', config: withProject }),
+    });
+    renderApp(<SettingsPage />, '/settings');
+
+    await userEvent.click(await screen.findByRole('button', { name: 'Project example-project' }));
+    const branch = await screen.findByLabelText('Base branch');
+    await userEvent.clear(branch);
+    await userEvent.type(branch, 'develop');
+    // Inside the open project item the project form's Save comes first, the release form's second.
+    await userEvent.click(screen.getAllByRole('button', { name: 'Save' })[0]);
+
+    await waitFor(() => expect(calls.some((call) => call.key === 'PATCH /api/v1/settings')).toBe(true));
+    expect(JSON.parse(calls.find((call) => call.key === 'PATCH /api/v1/settings')?.body ?? '{}')).toEqual({
+      revision: 'rev-4',
+      changes: { projects: { 'example-project': { base_branch: 'develop' } } },
+    });
+  });
+
+  it('saves the Advanced JSON with its revision, and a 409 reloads it', async () => {
+    let reads = 0;
+    const { calls } = mockApi({
+      'GET /api/v1/session': () => json(SESSION),
+      'GET /api/v1/settings': () => {
+        reads += 1;
+        return json({ revision: 'rev-1', config: CONFIG });
+      },
+      'GET /api/v1/status': () => json(status()),
+      'GET /api/v1/github': () => json(GITHUB_NOT_CONNECTED),
+      'PUT /api/v1/settings': () => apiError(409, 'conflict'),
+    });
+    renderApp(<SettingsPage />, '/settings');
+
+    await userEvent.click(await screen.findByRole('button', { name: 'Advanced JSON' }));
+    const editor = await screen.findByRole('textbox', { name: 'Advanced JSON' });
+    await userEvent.clear(editor);
+    await userEvent.click(editor);
+    await userEvent.paste(JSON.stringify({ ...CONFIG, poll_seconds: 45 }));
+    await userEvent.click(screen.getByRole('button', { name: 'Save JSON' }));
+
+    await waitFor(() => expect(calls.some((call) => call.key === 'PUT /api/v1/settings')).toBe(true));
+    expect(JSON.parse(calls.find((call) => call.key === 'PUT /api/v1/settings')?.body ?? '{}')).toEqual({
+      revision: 'rev-1',
+      config: { ...CONFIG, poll_seconds: 45 },
+    });
     expect(await screen.findByText('The configuration changed elsewhere. It was reloaded; review it and save again.')).toBeTruthy();
     await waitFor(() => expect(reads).toBeGreaterThanOrEqual(2));
   });

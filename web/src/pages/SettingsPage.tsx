@@ -2,9 +2,8 @@ import { useEffect, useState } from 'react';
 import { Accordion, Button, Group, NumberInput, Select, Stack, Switch, Text, TextInput, Title } from '@mantine/core';
 import { useTranslation } from 'react-i18next';
 import { useQueryClient } from '@tanstack/react-query';
-import { ApiError } from '../api/client';
-import { errorText } from '../api/errors';
-import { queryKeys, useReplaceSettings, usePatchSettings, useSession, useSettings } from '../api/queries';
+import { failureNotice } from '../api/failureNotice';
+import { useReplaceSettings, usePatchSettings, useSession, useSettings } from '../api/queries';
 import { ErrorState, LoadingState } from '../components/StateViews';
 import { Notice } from '../components/Notice';
 import { ApplyBar } from '../components/ApplyBar';
@@ -138,15 +137,8 @@ function SettingsForm({ fields, source, csrfToken, onSaved, projectName, readOnl
         setNotice({ tone: 'ok', text: t('settings.saved') });
         onSaved?.();
       },
-      onError: (failure) => {
-        if (failure instanceof ApiError && failure.status === 409) {
-          void queryClient.invalidateQueries({ queryKey: queryKeys.settings });
-          setNotice({ tone: 'warn', text: t('settings.reloaded') });
-        } else {
-          // A 422 names the field problem; it stays on this form, and the Save button stays available to retry.
-          setNotice({ tone: 'error', text: errorText(failure, t) });
-        }
-      },
+      // A 422 names the field problem; it stays on this form, and the Save button stays available to retry.
+      onError: (failure) => setNotice(failureNotice(failure, queryClient, t('settings.reloaded'), t)),
     });
   };
 
@@ -217,14 +209,7 @@ function AdvancedSettings({ revision, config, csrfToken, onSaved }: {
         setNotice({ tone: 'ok', text: t('settings.advancedSaved') });
         onSaved();
       },
-      onError: (failure) => {
-        if (failure instanceof ApiError && failure.status === 409) {
-          void queryClient.invalidateQueries({ queryKey: queryKeys.settings });
-          setNotice({ tone: 'warn', text: t('settings.reloaded') });
-        } else {
-          setNotice({ tone: 'error', text: errorText(failure, t) });
-        }
-      },
+      onError: (failure) => setNotice(failureNotice(failure, queryClient, t('settings.reloaded'), t)),
     });
   };
 

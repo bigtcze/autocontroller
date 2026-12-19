@@ -3,19 +3,16 @@ import { Anchor, Button, Group, Modal, Stack, Table, Text, Title } from '@mantin
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router';
 import { useQueryClient } from '@tanstack/react-query';
-import { ApiError, type ProjectSummary } from '../api/client';
-import { errorText } from '../api/errors';
-import { queryKeys, useGithub, useProjects, usePatchSettings, useSession, useSettings } from '../api/queries';
+import type { ProjectSummary } from '../api/client';
+import { failureNotice } from '../api/failureNotice';
+import { githubUrl } from '../api/githubUrl';
+import { useGithub, useProjects, usePatchSettings, useSession, useSettings } from '../api/queries';
 import { ErrorState, LoadingState } from '../components/StateViews';
 import { Notice } from '../components/Notice';
 import { StatusBadge } from '../components/StatusBadge';
 import { ApplyBar } from '../components/ApplyBar';
 import { GithubConnectPanel } from '../components/GithubConnectPanel';
 import { OnboardingForm } from '../components/OnboardingForm';
-
-/** The task and release fields the list reads. The contract leaves them open, so only what the page shows is named. */
-type TaskView = { number?: number; url?: string; pr_number?: number | null };
-type ReleaseView = { phase?: string };
 
 /**
  * Projects: the managed repositories with live state, the current ticket and pull request, the release phase and a
@@ -55,14 +52,7 @@ export function ProjectsPage() {
         setChanged(true);
         setNotice({ tone: 'ok', text: t('projects.saved') });
       },
-      onError: (failure) => {
-        if (failure instanceof ApiError && failure.status === 409) {
-          void queryClient.invalidateQueries({ queryKey: queryKeys.settings });
-          setNotice({ tone: 'warn', text: t('projects.conflict') });
-        } else {
-          setNotice({ tone: 'error', text: errorText(failure, t) });
-        }
-      },
+      onError: (failure) => setNotice(failureNotice(failure, queryClient, t('projects.conflict'), t)),
     });
   };
 
@@ -117,25 +107,35 @@ export function ProjectsPage() {
 
 function ProjectRow({ project, disabled, onToggle }: { project: ProjectSummary; disabled: boolean; onToggle: () => void }) {
   const { t } = useTranslation();
-  const task = project.task as TaskView | null;
-  const release = project.release as ReleaseView | null;
+  const { task, release } = project;
   const repo = project.repo ?? '';
+  const prUrl = task?.pr_number ? githubUrl(`https://github.com/${repo}/pull/${task.pr_number}`) : undefined;
+  const ticketUrl = githubUrl(task?.url);
   return (
     <Table.Tr>
       <Table.Td>
         <Anchor component={Link} to={`/projects/${encodeURIComponent(project.name)}`} fw={600}>{project.name}</Anchor>
         <Text size="xs" c="dimmed">{repo || t('overview.noRepo')}</Text>
       </Table.Td>
-      <Table.Td><StatusBadge kind="project" value={project.state} /></Table.Td>
+      <Table.Td>
+        {/* The state code gets its badge; any detail after it (e.g. "WAITING until …") is shown whole beside it. */}
+        <Stack gap={2}>
+          <StatusBadge kind="project" value={project.state.split(' ')[0]} />
+          {project.state.includes(' ') ? <Text size="xs" c="dimmed">{project.state.slice(project.state.indexOf(' ') + 1)}</Text> : null}
+        </Stack>
+      </Table.Td>
       <Table.Td>
         <Stack gap={2}>
-          {task?.number !== undefined && task.url ? (
-            <Anchor href={task.url} target="_blank" rel="noopener noreferrer" size="sm">
-              {t('projects.ticket', { number: task.number })}
-            </Anchor>
+          {typeof task?.number === 'number' ? (
+            ticketUrl ? (
+              <Anchor href={ticketUrl} target="_blank" rel="noopener noreferrer" size="sm">
+                {t('projects.ticket', { number: task.number })}
+              </Anchor>
+            ) : <Text size="sm">{t('projects.ticket', { number: task.number })}</Text>
           ) : <Text size="sm" c="dimmed">{t('projects.none')}</Text>}
-          {task?.pr_number && repo ? (
-            <Anchor href={`https://github.com/${repo}/pull/${task.pr_number}`} target="_blank" rel="noopener noreferrer" size="sm">
+          {task?.phase ? <Text size="xs" c="dimmed">{task.phase}</Text> : null}
+          {task?.pr_number && prUrl ? (
+            <Anchor href={prUrl} target="_blank" rel="noopener noreferrer" size="sm">
               {t('projects.pr', { number: task.pr_number })}
             </Anchor>
           ) : null}
@@ -143,9 +143,12 @@ function ProjectRow({ project, disabled, onToggle }: { project: ProjectSummary; 
       </Table.Td>
       <Table.Td><Text size="sm">{release?.phase ?? t('projects.none')}</Text></Table.Td>
       <Table.Td>
-        <Button size="xs" variant="default" disabled={disabled} onClick={onToggle}>
-          {project.enabled ? t('projects.pause') : t('projects.resume')}
-        </Button>
+        <Group gap="xs" wrap="nowrap">
+          <Button size="xs" variant="default" disabled={disabled} onClick={onToggle}>
+            {project.enabled ? t('projects.pause') : t('projects.resume')}
+          </Button>
+          <Anchor component={Link} to={`/projects/${encodeURIComponent(project.name)}`} size="sm">{t('projects.details')}</Anchor>
+        </Group>
       </Table.Td>
     </Table.Tr>
   );

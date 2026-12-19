@@ -1,8 +1,9 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Anchor, Button, CopyButton, Group, Stack, Text } from '@mantine/core';
 import { useTranslation } from 'react-i18next';
 import { useQueryClient } from '@tanstack/react-query';
 import { errorText } from '../api/errors';
+import { githubUrl } from '../api/githubUrl';
 import { queryKeys, useCancelGithubConnect, useGithub, useGithubAttempt, useStartGithubConnect } from '../api/queries';
 import { ErrorState, LoadingState } from './StateViews';
 import { Notice } from './Notice';
@@ -83,8 +84,12 @@ function DeviceCodeStep({ attemptId, code, url, csrfToken, onFinished }: Device 
   const queryClient = useQueryClient();
   const attempt = useGithubAttempt(attemptId);
   const cancel = useCancelGithubConnect(attemptId, csrfToken);
+  const [cancelError, setCancelError] = useState<string | null>(null);
   const result = attempt.data?.status;
   const message = attempt.data?.message ?? null;
+  // Kept in a ref so the effect reads the latest callback without re-running on each render.
+  const finishedRef = useRef(onFinished);
+  finishedRef.current = onFinished;
 
   // The GitHub status is refetched here, once the attempt has left `pending`. The poll query itself stays read-only.
   useEffect(() => {
@@ -92,9 +97,9 @@ function DeviceCodeStep({ attemptId, code, url, csrfToken, onFinished }: Device 
       if (result === 'completed') {
         void queryClient.invalidateQueries({ queryKey: queryKeys.github });
       }
-      onFinished(result, message);
+      finishedRef.current(result, message);
     }
-  }, [result]);
+  }, [result, message, queryClient]);
 
   return (
     <Stack gap="sm">
@@ -108,15 +113,22 @@ function DeviceCodeStep({ attemptId, code, url, csrfToken, onFinished }: Device 
             <Button size="xs" variant="default" onClick={copy}>{copied ? t('github.copied') : t('github.copyCode')}</Button>
           )}
         </CopyButton>
-        {url.startsWith('https://github.com/') ? (
-          <Anchor href={url} target="_blank" rel="noopener noreferrer" size="sm">{t('github.openGithub')}</Anchor>
+        {githubUrl(url) ? (
+          <Anchor href={githubUrl(url)} target="_blank" rel="noopener noreferrer" size="sm">{t('github.openGithub')}</Anchor>
         ) : null}
       </Group>
       <Text size="sm" c="dimmed">{t('github.waiting')}</Text>
       {attempt.isError ? <Notice tone="error">{errorText(attempt.error, t)}</Notice> : null}
+      {cancelError ? <Notice tone="error">{cancelError}</Notice> : null}
       <Group>
         <Button size="xs" variant="default" loading={cancel.isPending}
-          onClick={() => cancel.mutate(undefined, { onSuccess: () => onFinished('cancelled', null) })}>
+          onClick={() => {
+            setCancelError(null);
+            cancel.mutate(undefined, {
+              onSuccess: () => onFinished('cancelled', null),
+              onError: (failure) => setCancelError(errorText(failure, t)),
+            });
+          }}>
           {t('github.cancel')}
         </Button>
       </Group>

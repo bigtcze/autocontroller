@@ -55,6 +55,10 @@ repositories. Relevant threats:
   `0.0.0.0`. The web service's venv is hash-pinned and private to `runtime/web-<sha12>/`. Web admin access equals
   arbitrary command execution as the controller user (the full statement is in `docs/SECURITY.md`); the admin password
   and the bind address are the controls (loopback or a firewall, see `docs/WEB.md`).
+  GitHub connect (#124) runs `gh auth login|refresh --web` and returns only the one-time code and the
+  `https://github.com/login/device` URL; tokens are never read or returned, and `GH_TOKEN`/`GITHUB_TOKEN` is refused.
+  Onboarding from the GUI passes one validated repository URL as an argv element, requires explicit consent flags and
+  keeps the agent refusal; the GUI renders only `https://github.com/` links and never posts release approvals.
 
 ## Known limitations
 

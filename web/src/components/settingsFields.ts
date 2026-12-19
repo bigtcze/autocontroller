@@ -32,6 +32,7 @@ export const GLOBAL_FIELDS: FieldSpec[] = [
   { id: 'retry_max_seconds', path: ['retry_max_seconds'], kind: 'number', fallback: 14400, min: 1 },
   { id: 'release_decision_model', path: ['release_decision_model'], kind: 'text' },
   { id: 'release_decision_timeout_seconds', path: ['release_decision_timeout_seconds'], kind: 'number', fallback: 300, min: 30, max: 3600 },
+  { id: 'update_repository', path: ['update_repository'], kind: 'text', fallback: 'bigtcze/autocontroller' },
 ];
 
 export const WEB_FIELDS: FieldSpec[] = [
@@ -46,6 +47,9 @@ export const IDENTITY_FIELDS: FieldSpec[] = [
   { id: 'directory', path: ['directory'], kind: 'readonly' },
   { id: 'project_owner', path: ['project_owner'], kind: 'readonly' },
   { id: 'project_number', path: ['project_number'], kind: 'readonly' },
+  { id: 'bootstrap_issue', path: ['bootstrap_issue'], kind: 'readonly', fallback: 0 },
+  { id: 'standard_version', path: ['standard_version'], kind: 'readonly' },
+  { id: 'legacy_pending_markers', path: ['legacy_pending_markers'], kind: 'list', fallback: [] },
 ];
 
 export const PROJECT_FIELDS: FieldSpec[] = [

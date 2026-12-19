@@ -3,6 +3,7 @@ import { Anchor, Button, Group, Stack, Table, Text, Title } from '@mantine/core'
 import { useTranslation } from 'react-i18next';
 import { Link, useParams } from 'react-router';
 import { errorText } from '../api/errors';
+import { githubUrl } from '../api/githubUrl';
 import { useBacklog, useDiagnostics, useProjects, useRecovery, useRequestRecovery, useSession, useStatus } from '../api/queries';
 import { ErrorState, LoadingState } from '../components/StateViews';
 import { Notice } from '../components/Notice';
@@ -39,6 +40,13 @@ export function ProjectDetailPage() {
   }
   if (recovery.isError) {
     return <ErrorState error={recovery.error} onRetry={() => void recovery.refetch()} />;
+  }
+  if (projects.isError) {
+    return <ErrorState error={projects.error} onRetry={() => void projects.refetch()} />;
+  }
+  // A project missing from the list is not found; it is not "disabled".
+  if (!listed) {
+    return <Notice tone="error">{t('error.notFound')}</Notice>;
   }
 
   const taskOpen = Boolean(listed?.task);
@@ -110,7 +118,9 @@ export function ProjectDetailPage() {
               {(backlog.data.items as BacklogItem[]).map((item) => (
                 <Table.Tr key={item.number}>
                   <Table.Td>
-                    <Anchor href={item.url} target="_blank" rel="noopener noreferrer" size="sm">#{item.number}</Anchor>{' '}
+                    {githubUrl(item.url) ? (
+                      <Anchor href={githubUrl(item.url)} target="_blank" rel="noopener noreferrer" size="sm">#{item.number}</Anchor>
+                    ) : <Text component="span" size="sm">#{item.number}</Text>}{' '}
                     <Text component="span" size="sm">{item.title}</Text>
                   </Table.Td>
                   <Table.Td><Text size="sm" c="dimmed">{item.status}</Text></Table.Td>

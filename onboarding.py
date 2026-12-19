@@ -35,10 +35,12 @@ def gh(*args):
 
 
 def repo_url(value):
-    match = re.fullmatch(r'https://github\.com/([A-Za-z0-9][A-Za-z0-9-]*)/([A-Za-z0-9_.-]+?)(?:\.git)?/?',value.strip(),re.I)
-    if not match or match[2] in ('.','..'):
-        raise ValueError('Enter a GitHub repository URL, e.g. https://github.com/owner/repository')
-    return '/'.join(match.groups())
+    # One rule for CLI and web (S9): management.repo_url_parts owns the regex and the `.`/`..` refusal.
+    import management
+    try:
+        return management.repo_url_parts(value)
+    except management.ManagementError as exc:
+        raise ValueError('Enter a GitHub repository URL, e.g. https://github.com/owner/repository') from exc
 
 
 def identifier(repo):
@@ -921,8 +923,16 @@ def main():
     if args.action=='recover':
         if args.url is None: raise lifecycle.LifecycleError('recover needs a project: autocontroller recover <project>')
         print(recover_action(args.url,yes=args.yes)); return
+    # `add` is the only action left here. Refused inside an agent session before any state write (B1).
+    lifecycle.refuse_agent(os.environ,'onboarding add')
+    state_dir=ROOT/'state'; state_dir.mkdir(mode=0o700,parents=True,exist_ok=True)
     with (ROOT/'onboarding.lock').open('a') as lock:
-        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        try:
+            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            # Another onboarding (or a settings write) holds the lock: record it so the GUI shows why nothing ran.
+            _write_onboarding(state_dir,'failed',args.url,None,'another onboarding is running (onboarding.lock is held)',time.time())
+            raise lifecycle.LifecycleError('another onboarding is running (onboarding.lock is held); retry later') from exc
         add_action(args)
 
 

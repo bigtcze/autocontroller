@@ -1100,6 +1100,16 @@
             "title": "Name",
             "type": "string"
           },
+          "release": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ReleaseSummaryOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "repo": {
             "anyOf": [
               {
@@ -1114,6 +1124,16 @@
           "state": {
             "title": "State",
             "type": "string"
+          },
+          "task": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TaskSummaryOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -1910,6 +1930,57 @@
         "title": "RecoveryPendingOut",
         "type": "object"
       },
+      "ReleaseSummaryOut": {
+        "additionalProperties": true,
+        "properties": {
+          "number": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Number"
+          },
+          "phase": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Phase"
+          },
+          "tag": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tag"
+          },
+          "type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Type"
+          }
+        },
+        "title": "ReleaseSummaryOut",
+        "type": "object"
+      },
       "ReleasesOut": {
         "additionalProperties": true,
         "properties": {
@@ -2230,6 +2301,68 @@
           "projects"
         ],
         "title": "StatusOut",
+        "type": "object"
+      },
+      "TaskSummaryOut": {
+        "additionalProperties": true,
+        "properties": {
+          "kind": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Kind"
+          },
+          "number": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Number"
+          },
+          "phase": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Phase"
+          },
+          "pr_number": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pr Number"
+          },
+          "url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Url"
+          }
+        },
+        "title": "TaskSummaryOut",
         "type": "object"
       },
       "UnitSummaryOut": {

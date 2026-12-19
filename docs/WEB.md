@@ -211,8 +211,9 @@ nothing, so it asks for no confirmation. **Recover project** always opens a conf
 interrupted, the unfinished task is recovered safely with its work preserved, and other projects are not affected. It is
 disabled only when the project is disabled, there is no unfinished task, a recovery is already pending, or the controller
 is not running. It stays enabled while the project is RUNNING. The outcome of the last recovery is shown from
-`GET projects/{name}/recovery`, which is polled while a request is pending. The backlog is a live GitHub read; a GitHub
-outage shows a retry action, not an empty list.
+`GET projects/{name}/recovery`, which is polled while a request is pending. The backlog lists the controller's admitted,
+unfinished items from the GitHub Project, read-only, each with a link to GitHub; its status is GitHub's Project status, shown
+as is. It is a live GitHub read; a GitHub outage shows a retry action, not an empty list.
 
 ### GitHub connection and onboarding
 
@@ -233,7 +234,11 @@ standalone components, reused by the setup wizard (Issue #126).
 issue, qualification run, version scope and the AI-drafted notes as plain text. For a Feature release that waits for
 approval, the page shows the exact approval phrase with a copy button and a link to the coordinator issue. **The owner
 approves on GitHub** by posting that phrase; the console has no approve button and never posts it. Previous GitHub releases
-of one project load on demand from GitHub.
+of one project load on demand from GitHub, and the first one that is neither a draft nor a pre-release is shown as the
+latest release.
+
+Release evidence is the qualification CI run plus the request and approval comments on the coordinator Issue. Oracle
+review evidence belongs to pull requests, not releases, so the release page does not show it.
 
 ### Settings
 
@@ -400,11 +405,13 @@ Base path `/api/v1`. Responses are JSON; the event stream is `text/event-stream`
 | GitHub onboarding | `GET github` (gh login and scopes, never a token), `POST github/connect` (202: a device sign-in `{status: 'pending', attempt_id, code, url, expires}`, or `{status: 'connected'}` / `{status: 'missing_scopes'}` when gh is already signed in), `GET`/`DELETE github/connect/{attempt}` (`{status, message}`), `GET github/repositories` (`{repositories: [{repo, default_branch, private, admin, configured}]}`), `GET github/projects?owner=`, `POST onboarding` (`{url, add_ruleset, project_number}`, 202, 409 when GitHub is not connected or a lock is held), `GET onboarding` (last `state/onboarding.json` record and unit state) |
 | Work | `GET releases` (per project: `enabled`, `release_enabled`, `decision`, and the unfinished `release` with qualification, request, version scope, notes and display-only `approval`), `GET projects/{name}/backlog` (active items with the owned `task`), `GET projects/{name}/github-releases` |
 
-GitHub routes call `gh` on the host, with each call bounded to 8 s so no request approaches the 15 s client budget.
-The device flow is one sign-in at a time; it requests `repo,project,workflow`, and an account that is signed in with
-some scopes is refreshed with `gh auth refresh` instead. A temporary `GH_TOKEN`/`GITHUB_TOKEN` refuses it (409).
-Only the code and the GitHub device URL are read from gh's output; any other verification URL fails the attempt.
-Killed gh children are reaped.
+GitHub routes call `gh` on the host. Each direct `gh` call is bounded to 8 s (`GH_CALL_TIMEOUT`), and the connect POST
+waits at most 8 s for gh's code and URL, so it stays under the 15 s client budget. The device flow is one sign-in at a
+time: `gh auth login` (or `gh auth refresh` for an account already signed in with some scopes) runs through the same
+attempt machinery, requests `repo,project,workflow`, and returns a pending attempt with the code and URL. An attempt
+nobody polls is settled before the next one starts, so it cannot wedge reconnects. A temporary `GH_TOKEN`/`GITHUB_TOKEN`
+refuses it (409). Only the code and the GitHub device URL are read from gh's output; any other verification URL fails
+the attempt. Killed gh children are reaped.
 
 `GET github/repositories` lists one page of 100 from `gh api user/repos` (owner, collaborator and organization
 member affiliations). Accounts with more repositories than that see only the first page, and the response does not say
@@ -412,12 +419,17 @@ so. Only repositories the account can push to, and that are not archived, are li
 
 `POST onboarding` refuses with 409 while lifecycle.lock is held, while onboarding.lock is held, or while GitHub is not
 connected with every scope. It starts `onboarding.py add --yes URL` as a transient unit with the web process `PATH`;
-the URL must be `https://github.com/OWNER/REPO`, and `add_ruleset`/`project_number` are passed only as explicit
-consent. Apply does not get the PATH override.
+the URL must be `https://github.com/OWNER/REPO` (one validator, shared with the CLI), and `add_ruleset`/`project_number`
+are passed only as explicit consent. `--yes` skips the CLI's authorization text, so the GUI shows that text itself
+before it posts. A killed `add` can leave the record `running`; the GUI combines it with the unit state to tell a
+stuck run from a live one. A launch that finds onboarding.lock held writes `failed` ("another onboarding is running").
+Apply does not get the PATH override. The launch is bounded at 10 s (`APPLY_LAUNCH_TIMEOUT`).
 
-`GET projects/{name}/backlog` reads the Project's active items with one GraphQL paging run, which goes through `gh`.
-A large board can take several calls, so this read can exceed the usual 15 s budget; the client should expect it to be
-slower than the other reads. Each item's `task` comes from one store read. Pause and resume use `PATCH settings` on each
+`GET projects/{name}/backlog` is the one route with a longer bound. Its active items come from the controller's GraphQL
+paging, which runs each `gh` call with the controller's own 240 s timeout (not the 8 s used elsewhere), so a large
+board can exceed the 15 s client budget. This is documented, not bounded: the controller's `active_items` takes no
+timeout argument. The client should expect this read to be slower than the others. Each item's `task` comes from one
+store read and is attached only to the item whose number matches. Pause and resume use `PATCH settings` on each
 project's `enabled` field; the last enabled project cannot be paused there (422).
 
 `approval` is display only: it appears for a FEATURE release in the approval phase with a persisted request, and it

@@ -3,6 +3,7 @@ import { Anchor, Badge, Button, CopyButton, Group, Stack, Table, Text, Title } f
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router';
 import { errorText } from '../api/errors';
+import { githubUrl } from '../api/githubUrl';
 import { useGithubReleases, useReleases } from '../api/queries';
 import { ErrorState, LoadingState } from '../components/StateViews';
 import { Notice } from '../components/Notice';
@@ -77,22 +78,24 @@ function ReleaseDetails({ row, release }: { row: ReleaseRow; release: Release })
   const repo = row.repo ?? '';
   const typeLabel = release.type && release.type in TYPE_LABEL ? t(TYPE_LABEL[release.type as keyof typeof TYPE_LABEL]) : t('releases.typeNone');
   const qualificationRun = release.qualification?.run_id;
+  const coordinatorUrl = release.number ? githubUrl(`https://github.com/${repo}/issues/${release.number}`) : undefined;
+  const runUrl = qualificationRun ? githubUrl(`https://github.com/${repo}/actions/runs/${qualificationRun}`) : undefined;
   return (
     <Stack gap="xs">
       <Text size="sm"><b>{typeLabel}</b>{' · '}{t('releases.phase')}: {String(release.phase ?? '')}</Text>
       <Text size="sm">{t('releases.decision', { decision: row.decision ?? '' })}</Text>
       {release.number ? (
-        <Anchor href={`https://github.com/${repo}/issues/${release.number}`} target="_blank" rel="noopener noreferrer" size="sm">
-          {t('releases.coordinator', { number: release.number })}
-        </Anchor>
+        coordinatorUrl ? (
+          <Anchor href={coordinatorUrl} target="_blank" rel="noopener noreferrer" size="sm">
+            {t('releases.coordinator', { number: release.number })}
+          </Anchor>
+        ) : <Text size="sm">{t('releases.coordinator', { number: release.number })}</Text>
       ) : null}
       {release.tag ? <Text size="sm">{t('releases.tag')}: {String(release.tag)}</Text> : null}
       {release.candidate ? <Text size="sm">{t('releases.candidate')}: {String(release.candidate)}</Text> : null}
       {release.baseline ? <Text size="sm">{t('releases.baseline')}: {String(release.baseline)}</Text> : null}
-      {qualificationRun ? (
-        <Anchor href={`https://github.com/${repo}/actions/runs/${qualificationRun}`} target="_blank" rel="noopener noreferrer" size="sm">
-          {t('releases.qualification')}
-        </Anchor>
+      {runUrl ? (
+        <Anchor href={runUrl} target="_blank" rel="noopener noreferrer" size="sm">{t('releases.qualification')}</Anchor>
       ) : null}
       {release.version_scope.length ? (
         <Text size="sm">{t('releases.versionScope')}: {release.version_scope.join(', ')}</Text>
@@ -114,8 +117,8 @@ function ReleaseDetails({ row, release }: { row: ReleaseRow; release: Release })
                 </Button>
               )}
             </CopyButton>
-            {release.number ? (
-              <Anchor href={`https://github.com/${repo}/issues/${release.number}`} target="_blank" rel="noopener noreferrer" size="sm">
+            {coordinatorUrl ? (
+              <Anchor href={coordinatorUrl} target="_blank" rel="noopener noreferrer" size="sm">
                 {t('releases.openIssue')}
               </Anchor>
             ) : null}
@@ -132,6 +135,8 @@ function PreviousReleases({ rows }: { rows: ReleaseRow[] }) {
   const [selected, setSelected] = useState<ReleaseRow | null>(null);
   const history = useGithubReleases(selected?.project ?? '', selected !== null);
   const historyItems = (history.data?.releases ?? []) as HistoryItem[];
+  // The current published release: the first entry that is neither a draft nor a pre-release.
+  const latest = historyItems.find((item) => !item.draft && !item.prerelease);
   if (rows.length === 0) {
     return null;
   }
@@ -150,18 +155,19 @@ function PreviousReleases({ rows }: { rows: ReleaseRow[] }) {
       {history.isFetching ? <LoadingState /> : null}
       {history.isError ? <Notice tone="error">{errorText(history.error, t)}</Notice> : null}
       {history.data && historyItems.length === 0 ? <Text size="sm" c="dimmed">{t('releases.noPrevious')}</Text> : null}
+      {latest ? <Text size="sm"><b>{t('releases.latest')}</b>: {latest.tag}</Text> : null}
       {historyItems.length > 0 ? (
         <Table verticalSpacing="xs">
           <Table.Tbody>
             {historyItems.map((item) => {
               const tag = item.tag ?? '';
+              const tagUrl = githubUrl(`https://github.com/${selected?.repo ?? ''}/releases/tag/${encodeURIComponent(tag)}`);
               return (
                 <Table.Tr key={tag}>
                   <Table.Td>
-                    <Anchor href={`https://github.com/${selected?.repo ?? ''}/releases/tag/${encodeURIComponent(tag)}`}
-                      target="_blank" rel="noopener noreferrer" size="sm">
-                      {tag}
-                    </Anchor>
+                    {tagUrl ? (
+                      <Anchor href={tagUrl} target="_blank" rel="noopener noreferrer" size="sm">{tag}</Anchor>
+                    ) : <Text size="sm">{tag}</Text>}
                   </Table.Td>
                   <Table.Td><Text size="sm">{item.published_at ?? ''}</Text></Table.Td>
                   <Table.Td>

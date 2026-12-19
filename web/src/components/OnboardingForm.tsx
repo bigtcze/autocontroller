@@ -31,7 +31,7 @@ export function OnboardingForm({ csrfToken }: { csrfToken: string | null }) {
 
   const repoOptions = (repositories.data?.repositories ?? []).map((item) => ({
     value: String(item.repo),
-    label: String(item.repo),
+    label: item.configured === true ? `${String(item.repo)} (${t('onboarding.repoConfigured')})` : String(item.repo),
     disabled: item.configured === true,
   }));
   const projectOptions = [

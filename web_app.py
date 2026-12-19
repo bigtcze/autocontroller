@@ -203,11 +203,28 @@ class StatusOut(_Out):
     projects: dict[str, str]
 
 
+class TaskSummaryOut(_Out):
+    kind: str | None = None
+    number: int | None = None
+    url: str | None = None
+    phase: str | None = None
+    pr_number: int | None = None
+
+
+class ReleaseSummaryOut(_Out):
+    type: str | None = None
+    phase: str | None = None
+    tag: str | None = None
+    number: int | None = None
+
+
 class ProjectOut(_Out):
     name: str
     repo: str | None
     enabled: bool
     state: str
+    task: TaskSummaryOut | None = None
+    release: ReleaseSummaryOut | None = None
 
 
 class ProjectsOut(_Out):
