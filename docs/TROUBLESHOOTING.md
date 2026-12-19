@@ -183,7 +183,7 @@ The managed launcher refuses `run` when a directory from the working directory u
 
 ## Controller, runtime or Engram looks wrong in the web GUI
 
-The web Troubleshooting route (`GET /api/v1/troubleshooting`) reports the controller unit, the runtime, Engram, the pinned component versions, per-project recovery state and the latest error-level logs in one read-only response. Each section is independent: a stopped or failed service shows as unknown or unavailable, not as a server error. See [WEB.md](WEB.md#api-overview).
+The web GUI's **Troubleshooting** page (`/troubleshooting`) shows the controller unit, the runtime, the web service, Engram, the pinned component versions, pending changes, per-project recovery state and the latest error-level logs. It reads `GET /api/v1/troubleshooting` and takes no action. Each section is independent: a stopped or failed service shows as unknown or unavailable, not as a server error. See [WEB.md](WEB.md#troubleshooting).
 
 ## Where to get more detail
 

@@ -35,8 +35,8 @@ export function renderApp(ui: ReactElement, path = '/', options: { persistColorS
   );
 }
 
-/** One recorded request: "METHOD /api/v1/path", the body text and the headers the app sent. */
-export type RecordedCall = { key: string; body: string; headers: Headers };
+/** One recorded request: "METHOD /api/v1/path", the body text, the headers, and the full URL with its query string. */
+export type RecordedCall = { key: string; body: string; headers: Headers; url: string };
 
 /** A minimal fetch double keyed by "METHOD /api/v1/path"; unknown routes fail the test loudly. */
 export function mockApi(routes: Record<string, () => Response | Promise<Response>>) {
@@ -46,7 +46,7 @@ export function mockApi(routes: Record<string, () => Response | Promise<Response
     const key = `${request.method} ${url.pathname}`;
     // Reading a body is asynchronous; only requests that carry one pay for it, so reads keep their timing.
     const body = request.body ? await request.clone().text() : '';
-    calls.push({ key, body, headers: request.headers });
+    calls.push({ key, body, headers: request.headers, url: request.url });
     const handler = routes[key];
     if (!handler) {
       throw new Error(`unmocked request: ${key}`);

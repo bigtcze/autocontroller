@@ -143,14 +143,14 @@ describe('overview and navigation', () => {
     expect(await screen.findByText('1.2.3')).toBeTruthy();
   });
 
-  it('exposes all ten navigation entries with accessible names', async () => {
+  it('exposes all eleven navigation entries with accessible names', async () => {
     mockApi(SIGNED_IN);
     renderApp(<App />);
     const nav = await screen.findByRole('navigation', { name: /main navigation/i });
     const names = within(nav).getAllByRole('link').map((link) => link.textContent);
     expect(names).toEqual([
-      'Overview', 'Projects', 'Sessions', 'AI Agents', 'AI Providers', 'Models', 'MCP Servers', 'Logs', 'Releases',
-      'Settings',
+      'Overview', 'Projects', 'Sessions', 'AI Agents', 'AI Providers', 'Models', 'MCP Servers', 'Logs', 'Troubleshooting',
+      'Releases', 'Settings',
     ]);
   });
 

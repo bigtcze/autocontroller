@@ -3,7 +3,7 @@ import { ActionIcon, Alert, AppShell, Box, Burger, Group, Menu, NavLink, ScrollA
 import { useDisclosure } from '@mantine/hooks';
 import {
   Activity, Bot, Boxes, Cable, Cpu, FolderKanban, KeyRound, LayoutDashboard, LogOut, Monitor, Moon, Package,
-  ScrollText, Settings, Sun, UserRound, type LucideIcon,
+  ScrollText, Settings, Stethoscope, Sun, UserRound, type LucideIcon,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { Link, Outlet, useLocation } from 'react-router';
@@ -11,9 +11,10 @@ import { errorText } from '../api/errors';
 import { useLogout, useSession } from '../api/queries';
 
 type NavItem = { path: string; labelKey: 'nav.overview' | 'nav.projects' | 'nav.sessions' | 'nav.aiAgents' |
-  'nav.aiProviders' | 'nav.models' | 'nav.mcpServers' | 'nav.logs' | 'nav.releases' | 'nav.settings'; icon: LucideIcon };
+  'nav.aiProviders' | 'nav.models' | 'nav.mcpServers' | 'nav.logs' | 'nav.troubleshooting' | 'nav.releases' |
+  'nav.settings'; icon: LucideIcon };
 
-// The ten sections of the console, in order. Sessions and Logs are placeholders; the other eight are implemented.
+// The eleven sections of the console, in order. Every entry has its own page.
 export const NAV_ITEMS: NavItem[] = [
   { path: '/', labelKey: 'nav.overview', icon: LayoutDashboard },
   { path: '/projects', labelKey: 'nav.projects', icon: FolderKanban },
@@ -23,6 +24,7 @@ export const NAV_ITEMS: NavItem[] = [
   { path: '/models', labelKey: 'nav.models', icon: Cpu },
   { path: '/mcp-servers', labelKey: 'nav.mcpServers', icon: Boxes },
   { path: '/logs', labelKey: 'nav.logs', icon: ScrollText },
+  { path: '/troubleshooting', labelKey: 'nav.troubleshooting', icon: Stethoscope },
   { path: '/releases', labelKey: 'nav.releases', icon: Package },
   { path: '/settings', labelKey: 'nav.settings', icon: Settings },
 ];

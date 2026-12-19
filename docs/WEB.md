@@ -10,7 +10,7 @@ thin client over it.
 ## The GUI
 
 The GUI is a React + TypeScript single-page app in `web/` (Mantine, TanStack Query, React Router, i18next). It has a
-login and first-run setup screen, a password change, and an authenticated shell with ten sections in a collapsible,
+login and first-run setup screen, a password change, and an authenticated shell with eleven sections in a collapsible,
 keyboard-accessible sidebar. Light, dark and system colour schemes are available. **Overview** shows real controller,
 runtime, web and project state from the management API. **AI Providers** lists the runtime's providers (connected
 first, searchable, with a connected-only filter) and connects them with an API key or a sign-in, adds custom providers,
@@ -18,7 +18,7 @@ and offers advanced JSON; see "AI Providers" below. Controller, runtime, web and
 states come from the status snapshot: they update from the live event stream when it is delivering, and every 15 seconds
 otherwise. Engram state polls every 15 seconds. The project list (names and repositories) and the runtime version load
 once per page view; use Refresh to reload them. **Models**, **AI Agents**, **MCP Servers**, **Projects**, **Project detail**,
-**Releases** and **Settings** are described below. **Sessions** and **Logs** are honest "not available yet" placeholders; no data is invented. Ordinary users never see raw JSON, package names or CLI syntax. The reusable schema-validated
+**Releases** and **Settings** are described below. **Sessions**, **Troubleshooting** and **Logs** are described in their own sections below; no data is invented. Ordinary users never see raw JSON, package names or CLI syntax. The reusable schema-validated
 JSON editor is a component for later settings screens.
 
 Build (developers and CI, not the controller at runtime):
@@ -199,6 +199,45 @@ A stored model that is no longer in the catalog is shown with a warning and kept
 choose another model. **Use runtime default** removes the role's setting (`DELETE /api/v1/roles/{role}`). Changes take
 effect after Apply, the same as other pending changes. The page sets no default model.
 
+### Sessions and session detail
+
+**Sessions** (`/sessions`) lists the agent sessions of the configured projects, read from the AI runtime. Each row shows
+the project, the title, the role, the model and variant, the outcome, the start time, the ticket or pull request
+association, and tokens and cost. Tokens and cost show only when the runtime reported them; otherwise the row says
+"Not reported", never zero. A project filter narrows the list, and **Load more** fetches the next page by the runtime's
+cursor. A runtime that is down shows "The AI runtime is not reachable"; that is not an empty list.
+
+**Session detail** (`/sessions/{id}`) shows the session's facts, its association (controller session, another session
+or unknown), and the child tree of every role, nested by parent. Messages page with **Load more**: text, reasoning, and
+tool calls with their input (pretty-printed JSON), output and error. A part the runtime shortened is marked. Changed
+files are listed; a patch opens when its file is selected. Nothing on these pages starts, stops, or changes a session.
+All text is plain text: session and message content is never rendered as HTML or Markdown.
+
+Live updates: a Sessions page holds one event stream (`GET sessions/events`). A notice for a session refreshes its
+rows, detail, messages and diff. When the runtime is unreachable the page says "Live updates paused", reconnects with
+increasing delays up to 30 seconds, and refreshes all session data when the stream returns. Closing the page closes the
+stream. Without a live stream the pages do not refresh by themselves.
+
+### Troubleshooting
+
+**Troubleshooting** (`/troubleshooting`) is a read-only status page built from `GET troubleshooting`: the controller
+unit (state, substate, restarts), the AI runtime (live or unavailable, with its version or sanitized reason), the web
+service unit, Engram, the pinned component versions, pending changes and the last apply, each project's state and
+recovery status (with a link to the project's detail page), and the latest error-level log entries (with a link to
+Logs). It has no action buttons: it tests, starts, repairs and restarts nothing. Each section has its own error marker
+when the server could not read it. Engram shows the current state and the functional probe with its age; a probe older
+than its freshness window is marked stale. A failure that was recorded earlier is labelled as historical, with its
+timestamp, and is never presented as current. The page refreshes every 15 seconds.
+
+### Logs
+
+**Logs** (`/logs`) shows controller, runtime, web and Engram entries, newest first. Filters: sources, project,
+minimum severity, and since/until times (for example `2026-12-19 08:00` or `2 hours ago`). **Load older** fetches the
+page before the oldest entry shown. **Follow live** polls every 4 seconds for entries newer than the newest one shown,
+and prepends them. The list keeps at most 2,000 entries; older entries are dropped from the view. When the journal
+cannot be read the page shows the reason; it does not show an error page. Messages are plain text in a monospace block
+and are never rendered as HTML.
+
 ### Projects and project detail
 
 **Projects** lists each managed repository with its live state, the current ticket and pull request (links to GitHub), and
@@ -258,7 +297,7 @@ a 422 shows the controller's message on the form, and changes take effect after 
 [CONFIGURATION.md](CONFIGURATION.md). The advanced JSON edits the whole configuration (`PUT`, with the revision) and keeps
 stored secrets hidden.
 
-Not yet in the GUI: the setup wizard (Issue #126) and command sign-ins. Sessions and Logs are not in the GUI yet.
+Not yet in the GUI: the setup wizard (Issue #126) and command sign-ins.
 
 Scope limits: one administrator, password login, no OIDC, no multi-user or RBAC, and no second controller.
 
@@ -637,7 +676,7 @@ at once, and a successful reload clears `pending.providers`.
 - The default `bind` is `0.0.0.0` (all interfaces). For a reverse proxy on the same host, bind loopback
   (`127.0.0.1`); for one on another host, bind the private interface and list only that proxy in `trusted_proxies`
   (see Reverse proxy). Otherwise firewall the port.
-- The GUI covers Overview, Projects, Project detail, AI Providers, Models, AI Agents, MCP Servers, Releases, Settings and the account screens in this release; Sessions and Logs are placeholders. `web/dist`
+- The GUI covers Overview, Projects, Project detail, Sessions, Troubleshooting, Logs, AI Providers, Models, AI Agents, MCP Servers, Releases, Settings and the account screens in this release. `web/dist`
   is served same-origin only when present, and the not-installed page is shown otherwise (packaging is Issue #127).
   No OIDC, multi-user accounts, RBAC or second controller.
 - Not verified against live systemd: the web unit, `systemd-run` launch of the apply unit, the `apply` restart path
