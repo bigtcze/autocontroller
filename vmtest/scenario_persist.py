@@ -92,18 +92,38 @@ def step_stand_in_project(ctx) -> str:
 
 ENGRAM_BUNDLE = f'{INSTALL}/runtime'
 ENGRAM_BUNDLE_ASIDE = f'{INSTALL}/runtime.vmtest-aside'
+POINTER_ASIDE = f'{ENGRAM_BUNDLE_ASIDE}.active.json'
 
 
 def _bundle_block(ctx) -> None:
     """Make the pinned Engram bundle unusable: runtime/ becomes a plain file, so binary() refuses it
     and the one-time repair (managed_runtime install) fails before any download. The real package is
     kept aside and restored by _bundle_restore."""
-    root_run(ctx, ['sh', '-c', f'set -e; rm -rf {ENGRAM_BUNDLE_ASIDE}; mv {ENGRAM_BUNDLE} {ENGRAM_BUNDLE_ASIDE}; '
-                               f'printf x > {ENGRAM_BUNDLE}'], timeout=60)
+    proc = root_run(ctx, ['sh', '-c', f'set -e; rm -rf {ENGRAM_BUNDLE_ASIDE}; mv {ENGRAM_BUNDLE} {ENGRAM_BUNDLE_ASIDE}; '
+                                      f'printf x > {ENGRAM_BUNDLE}'], timeout=60)
+    require(proc.returncode == 0, f'blocking the Engram bundle failed (rc={proc.returncode})')
 
 
 def _bundle_restore(ctx) -> None:
-    root_run(ctx, ['sh', '-c', f'set -e; rm -f {ENGRAM_BUNDLE}; mv {ENGRAM_BUNDLE_ASIDE} {ENGRAM_BUNDLE}'], timeout=60)
+    proc = root_run(ctx, ['sh', '-c', f'set -e; rm -f {ENGRAM_BUNDLE}; mv {ENGRAM_BUNDLE_ASIDE} {ENGRAM_BUNDLE}'],
+                    timeout=60)
+    require(proc.returncode == 0, f'restoring the Engram bundle failed (rc={proc.returncode})')
+
+
+def _pointer_aside(ctx, active_path: str) -> None:
+    """Move active.json aside if it exists. `mv` keeps its owner and mode (cp would create a root-owned
+    copy and the restored file would be unreadable to the controller). An absent file is valid: the
+    first install has not written a pointer yet, so there is nothing to move."""
+    script = f'set -e; if [ -e {active_path} ]; then mv {active_path} {POINTER_ASIDE}; fi'
+    proc = root_run(ctx, ['sh', '-c', script], timeout=60)
+    require(proc.returncode == 0, f'moving {active_path} aside failed (rc={proc.returncode})')
+
+
+def _pointer_restore(ctx, active_path: str) -> None:
+    """Move the aside copy back, only if _pointer_aside moved one. `mv` keeps the original owner and mode."""
+    script = f'set -e; if [ -e {POINTER_ASIDE} ]; then mv {POINTER_ASIDE} {active_path}; fi'
+    proc = root_run(ctx, ['sh', '-c', script], timeout=60)
+    require(proc.returncode == 0, f'restoring {active_path} failed (rc={proc.returncode})')
 
 
 def step_engram_first_install_failure(ctx) -> str:
@@ -112,9 +132,11 @@ def step_engram_first_install_failure(ctx) -> str:
     install.sh runs to completion first (existing-config path, unit links, runtime install with the
     pinned download the guest's user-mode network allows). Then the service is stopped, the pinned
     bundle is made unusable (runtime/ becomes a plain file, so binary() and the repair fail without
-    any network use), and active.json is removed. Starting the service must fail closed: exit 70,
-    failure marker present, no controller-origin gh call. Bundle and pointer are restored afterwards
-    and the service recovers.
+    any network use), and active.json is moved aside with `mv` if it exists (a first install may not
+    have written it yet, in which case nothing is moved). Starting the service must fail closed: exit 70,
+    failure marker present, no controller-origin gh call. Afterwards the bundle is restored, the aside
+    copy is moved back only if one was moved (keeping its original owner and mode), and the service
+    recovers.
     """
     active_path = f'{MEMORY}/active.json'
     proc = ctx.ssh.run('tester', ['sh', '-c', f'cd {REPO_SRC} && bash install.sh </dev/null'],
@@ -125,13 +147,11 @@ def step_engram_first_install_failure(ctx) -> str:
     require(b'Existing configuration found' in proc.stdout, 'repeated install did not take the existing-config path')
     # install.sh ends with `enable --now`, which starts the controller. Stop it, then take the
     # gh-call baseline, so only calls made inside the injected window are counted.
-    ctx.ssh.run('tester', ['systemctl', '--user', 'stop', SERVICE], timeout=180, check=False)
-    _wait_for(lambda: _service_show(ctx, 'ActiveState') == 'inactive', 200, 'service inactive before injection')
+    _stop_service(ctx)
     svc_before = _gh_svc_count(ctx)
     _bundle_block(ctx)
-    root_run(ctx, ['sh', '-c', f'set -e; cp {active_path} {ENGRAM_BUNDLE_ASIDE}.active.json; rm -f {active_path}'],
-             timeout=60)
     try:
+        _pointer_aside(ctx, active_path)
         ctx.ssh.run('tester', ['systemctl', '--user', 'reset-failed', SERVICE], timeout=60, check=False)
         ctx.ssh.run('tester', ['systemctl', '--user', 'start', SERVICE], timeout=120, check=False)
         # memory.startup() raises with no usable Engram; main() returns 70.
@@ -159,8 +179,10 @@ def step_engram_first_install_failure(ctx) -> str:
         ctx.data['failed_first_install_state'] = active
         ctx.data['marker_seen_in_blackhole'] = True
     finally:
-        _bundle_restore(ctx)
-        root_run(ctx, ['sh', '-c', f'set -e; mv {ENGRAM_BUNDLE_ASIDE}.active.json {active_path}'], timeout=60)
+        try:
+            _bundle_restore(ctx)
+        finally:
+            _pointer_restore(ctx, active_path)
     ctx.ssh.run('tester', ['systemctl', '--user', 'reset-failed', SERVICE], timeout=60, check=False)
     ctx.ssh.run('tester', ['systemctl', '--user', 'restart', SERVICE], timeout=120, check=False)
     return (f'service fail-closed without the pinned Engram bundle (state={ctx.data["failed_first_install_state"]}); '
@@ -181,14 +203,26 @@ def _wait_for(predicate, timeout: float, what: str) -> None:
         time.sleep(15)
 
 
+def _stop_service(ctx) -> None:
+    """Stop the controller. A stop that interrupts startup leaves the unit 'failed' (exit 70): count it as stopped and reset it."""
+    ctx.ssh.run('tester', ['systemctl', '--user', 'stop', SERVICE], timeout=180, check=False)
+    _wait_for(lambda: _service_show(ctx, 'ActiveState') in ('inactive', 'failed'), 200, 'service stopped')
+    ctx.ssh.run('tester', ['systemctl', '--user', 'reset-failed', SERVICE], timeout=60, check=False)
+    require(_service_show(ctx, 'ActiveState') == 'inactive', 'service not inactive after reset-failed')
+
+
 def step_engram_recovered_and_healthy(ctx) -> str:
     deadline = time.monotonic() + 900
     while True:
         state = _service_show(ctx, 'ActiveState')
-        if state == 'active' and ctx.ssh.run('tester', ['test', '-f', f'{MEMORY}/active.json'],
-                                             timeout=30, check=False).returncode == 0:
+        # 'active' can precede the end of startup(); the failure marker is removed only after it succeeds.
+        marker = _marker_exists(ctx)
+        if state == 'active' and not marker and ctx.ssh.run('tester', ['test', '-f', f'{MEMORY}/active.json'],
+                                                            timeout=30, check=False).returncode == 0:
             break
-        require(time.monotonic() < deadline, f'service not active with Engram within 900s (state={state})')
+        require(time.monotonic() < deadline,
+                f'service not active with Engram and failure marker cleared within 900s '
+                f'(state={state}, failure marker present={marker})')
         time.sleep(15)
     health = ssh_out(ctx, 'tester', ['sh', '-c', f'{GUEST_HOME}/.local/bin/autocontroller memory'], timeout=120)
     require('"status": "ok"' in health or '"status":"ok"' in health, f'memory health not ok: {health[:200]}')

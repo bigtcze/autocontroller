@@ -11,6 +11,7 @@ import io
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import tarfile
@@ -19,7 +20,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from vmtest import cloudinit, fetch, harness, manifest, qemu, runner, source
+from vmtest import cloudinit, fetch, harness, manifest, qemu, runner, scenario_persist, source
 from vmtest.runner import ScenarioAbort
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -489,6 +490,51 @@ class SetActiveVersionTests(TempDirTest):
         proc = self._run(active, 'v2')
         self.assertNotEqual(proc.returncode, 0)
         self.assertEqual(active.read_text(encoding='utf-8'), original)
+
+
+def _local_root_run(ctx, argv, timeout=120):
+    """Stand-in for scenario.root_run: runs the same sh snippet locally, in the temp dir only."""
+    return subprocess.run(argv, capture_output=True, timeout=timeout, check=False)
+
+
+class PointerAsideTests(TempDirTest):
+    """Step d moves active.json aside with mv and back, so the restored file keeps its inode, owner and mode."""
+
+    def setUp(self):
+        super().setUp()
+        self.active = self.dir / 'active.json'
+        self.aside = self.dir / 'runtime.vmtest-aside.active.json'
+        for patch in (mock.patch.object(scenario_persist, 'root_run', side_effect=_local_root_run),
+                      mock.patch.object(scenario_persist, 'POINTER_ASIDE', str(self.aside))):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def test_absent_pointer_is_a_no_op_both_ways(self):
+        scenario_persist._pointer_aside(None, str(self.active))
+        self.assertFalse(self.active.exists())
+        self.assertFalse(self.aside.exists())
+        scenario_persist._pointer_restore(None, str(self.active))
+        self.assertFalse(self.active.exists())
+
+    def test_present_pointer_round_trips_with_same_inode_and_mode(self):
+        self.active.write_text(json.dumps({'generation': 'gen-1', 'version': 'v1'}), encoding='utf-8')
+        self.active.chmod(0o640)
+        before = self.active.stat()
+        scenario_persist._pointer_aside(None, str(self.active))
+        self.assertFalse(self.active.exists())
+        self.assertTrue(self.aside.exists())
+        scenario_persist._pointer_restore(None, str(self.active))
+        self.assertFalse(self.aside.exists())
+        after = self.active.stat()
+        self.assertEqual(after.st_ino, before.st_ino)  # moved, not copied
+        self.assertEqual(stat.S_IMODE(after.st_mode), 0o640)
+        self.assertEqual(json.loads(self.active.read_text(encoding='utf-8'))['generation'], 'gen-1')
+
+    def test_failed_move_is_reported_not_swallowed(self):
+        failing = mock.Mock(returncode=1)
+        with mock.patch.object(scenario_persist, 'root_run', return_value=failing):
+            with self.assertRaises(ScenarioAbort):
+                scenario_persist._pointer_aside(None, str(self.active))
 
 
 if __name__ == '__main__':
