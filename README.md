@@ -143,7 +143,7 @@ cd "${archive%.tar.gz}" &&
 bash install.sh
 ```
 
-The installer guides you through GitHub authorization and repository onboarding.
+On a fresh install the installer starts the managed runtime and points you to the web setup wizard (port 8790), where you connect GitHub and add the first repository. The CLI `autocontroller add` is the alternative. See [docs/INSTALLATION.md](docs/INSTALLATION.md).
 
 During onboarding, AutoController establishes an engineering baseline adapted to the repository using its [Golden Standard](standards/GOLDEN_STANDARD.md). This covers code quality, testing, security, documentation and development practices.
 

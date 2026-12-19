@@ -1027,7 +1027,9 @@ class WebRuntimeTests(unittest.TestCase):
         # role read both use <install_root>/state/controller.db, so no AUTOCONTROLLER_DB override is needed.
         root = self.rt.install_root
         db = root / 'state' / storage.DB_NAME
-        storage.create_database(db, origin='fresh')
+        # No database is created here: a fresh install has none until the first catalog or role write (#126 B1), so the
+        # refresh below is the first write that creates controller.db.
+        self.assertFalse(db.exists(), 'the fresh path starts without controller.db')
         self.rt.start()
         server = tws.WebServer(root, tws.free_port())
         server.__enter__()

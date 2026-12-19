@@ -164,12 +164,13 @@ def step_clean_install(ctx) -> str:
     require(cfg_mode == '600', f'config.json mode {cfg_mode}, expected 600')
     dir_modes = sudo_out(ctx, ['stat', '-c', '%a', f'{INSTALL}', f'{INSTALL}/state']).split()
     require(dir_modes == ['700', '700'], f'runtime dirs modes {dir_modes}, expected 700')
-    require(_user_unit_state(ctx, RUNTIME_SERVICE) == 'active', f'{RUNTIME_SERVICE} not active after install')
-    require(_user_unit_state(ctx, SERVICE) != 'active', f'{SERVICE} started before onboarding')
+    require(user_unit_state(ctx, RUNTIME_SERVICE) == 'active', f'{RUNTIME_SERVICE} not active after install')
+    require(user_unit_state(ctx, SERVICE) != 'active', f'{SERVICE} started before onboarding')
     return ('APT git/gh/mise installed; linger yes; unit linked; runtime active, controller not started; '
             'setup message exit 0; add GH_TOKEN refusal exit 1 before GitHub contact')
 
 
-def _user_unit_state(ctx, unit: str) -> str:
+def user_unit_state(ctx, unit: str, timeout: float = 30) -> str:
+    """ActiveState of a user unit read as tester via systemctl --user (no login session needed)."""
     return ctx.ssh.run('tester', ['systemctl', '--user', 'show', unit, '-p', 'ActiveState', '--value'],
-                       timeout=30, check=False).stdout.decode('utf-8', 'replace').strip()
+                       timeout=timeout, check=False).stdout.decode('utf-8', 'replace').strip()

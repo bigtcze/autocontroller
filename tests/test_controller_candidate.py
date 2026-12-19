@@ -115,6 +115,28 @@ class ActivationLockTest(unittest.TestCase):
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # released after activation: no BlockingIOError
         fcntl.flock(fd, fcntl.LOCK_UN)
 
+    def test_a_database_the_wizard_created_before_the_first_start_activates_and_syncs_its_projects(self):
+        # #126 B1: the web/CLI wizard creates controller.db on a fresh install (lifecycle._create_fresh_database). The
+        # controller's first start then finds an existing current-schema database: no legacy import, no OMO role import,
+        # no runtime restart, but its config projects are still registered.
+        import lifecycle
+        self.lock.write_text("")
+        config = {"projects": [{"name": "example-project", "repo": "example-owner/example-project",
+                                "directory": str(self.root / "checkout"), "enabled": True}]}
+        (self.root / "checkout").mkdir()
+        (self.root / "config.json").write_text(json.dumps(config), encoding="utf-8")
+        lifecycle.write_role(self.root, "oracle", None)  # the first wizard write: creates the database
+        self.assertTrue((self.state / storage.DB_NAME).exists())
+        with mock.patch.object(self.ctl, "restart_managed_runtime", side_effect=AssertionError("no restart")) as restart:
+            store = self.ctl.activate_in_process(self.state, config, self.lock)
+        try:
+            with store.read() as conn:
+                names = [row[0] for row in conn.execute("SELECT name FROM projects WHERE removed_at IS NULL")]
+        finally:
+            store.close()
+        restart.assert_not_called()
+        self.assertEqual(names, ["example-project"])
+
     def test_storage_pending_check_still_sees_a_real_holder_without_the_caller_flag(self):
         self.hold()
         self.assertIn("lifecycle.lock", storage.transition_pending(self.root))

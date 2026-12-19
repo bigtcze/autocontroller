@@ -13,7 +13,7 @@ import { AdvancedProviderJson } from '../components/AdvancedProviderJson';
  * AI Providers: the runtime's provider catalog with connection state, connect actions and the custom provider form.
  * A 503 (runtime down or still loading) shows a retryable error, never an empty list.
  */
-export function ProvidersPage() {
+export function ProvidersPage({ embedded = false }: { embedded?: boolean }) {
   const { t } = useTranslation();
   const session = useSession();
   const csrfToken = session.data?.csrf_token ?? null;
@@ -52,8 +52,8 @@ export function ProvidersPage() {
 
   const listPane = (
     <Stack gap="md">
-      <Group justify="space-between">
-        <Title order={2}>{t('providers.title')}</Title>
+      <Group justify={embedded ? 'flex-end' : 'space-between'}>
+        {embedded ? null : <Title order={2}>{t('providers.title')}</Title>}
         <Button size="xs" variant="default" onClick={() => { setAdding(true); setSelectedId(null); setDrawerOpen(false); }}>
           {t('providers.customTitle')}
         </Button>

@@ -93,13 +93,13 @@ export function SetupWizardPage() {
           </Group>
 
           {active === 'github' ? <GithubConnectPanel csrfToken={csrfToken} /> : null}
-          {active === 'providers' ? <ProvidersPage /> : null}
-          {active === 'models' ? <ModelsPage /> : null}
-          {active === 'agents' ? <AgentsPage /> : null}
+          {active === 'providers' ? <ProvidersPage embedded /> : null}
+          {active === 'models' ? <ModelsPage embedded /> : null}
+          {active === 'agents' ? <AgentsPage embedded /> : null}
           {active === 'mcp' ? (
             <Stack gap="md">
               <Text size="sm" c="dimmed">{t('setupWizard.mcpIntro')}</Text>
-              <McpServersPage />
+              <McpServersPage embedded />
             </Stack>
           ) : null}
           {active === 'project' ? (

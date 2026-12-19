@@ -3637,6 +3637,10 @@ class GitHubManagementTests(unittest.TestCase):
                 mgmt.onboarding_launch(root, 'https://github.com/example-owner/one')
         run.assert_not_called()
         os.environ['FAKE_GH_MODE'] = 'logged_out'
+        # The agents gate runs first (a local read), so the agents are assigned here: the GitHub check is the refusal
+        # under test.
+        import controller_db as cdb
+        cdb.assign_roles(root / 'state' / storage.DB_NAME)
         with mock.patch.object(mgmt, 'unit_state', return_value=None), \
              mock.patch.object(mgmt.subprocess, 'run') as run:
             with self.assertRaisesRegex(mgmt.GitHubRefusal, 'connect GitHub first'):
@@ -3669,6 +3673,45 @@ class GitHubManagementTests(unittest.TestCase):
             out = mgmt.onboarding_launch(root, 'https://github.com/example-owner/one')
         self.assertEqual(out, {'unit': 'autocontroller-onboarding.service', 'started': True})
         self.assertTrue(run.called)
+
+    def test_a_fresh_install_with_no_controller_db_reaches_onboarding_through_the_wizard_writes(self):
+        # #126 B1: no fixture creates controller.db. The catalog write creates it (storage.activate, origin fresh), the
+        # role writes follow, and the onboarding gate then accepts the launch.
+        root = self.root / 'install-fresh-wizard'
+        (root / 'state').mkdir(parents=True)
+        self.assertFalse((root / 'state' / storage.DB_NAME).exists())
+        store = mgmt._catalog_store(root)
+        try:
+            with store.write() as tx:
+                tx.replace_model_catalog({('example-provider', 'big'): {'id': 'big', 'variants': ['high']}})
+        finally:
+            store.close()
+        self.assertTrue((root / 'state' / storage.DB_NAME).exists(), 'the first catalog write creates controller.db')
+        for role in ('orchestrator', 'fixer', 'oracle', 'designer'):
+            mgmt.roles_set(root, role, 'example-provider/big')
+        with mock.patch.object(mgmt, 'github_status', return_value={'ok': True}), \
+             mock.patch.object(mgmt, 'unit_state', return_value=None), \
+             mock.patch.object(mgmt.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, '', '')):
+            with self.assertRaises(mgmt.LifecycleRefusal):
+                mgmt.onboarding_launch(root, 'https://github.com/example-owner/one')  # explorer still unassigned
+        mgmt.roles_set(root, 'explorer', 'example-provider/big', 'high')
+        with mock.patch.object(mgmt, 'github_status', return_value={'ok': True}), \
+             mock.patch.object(mgmt, 'unit_state', return_value=None), \
+             mock.patch.object(mgmt.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, '', '')) as run:
+            out = mgmt.onboarding_launch(root, 'https://github.com/example-owner/one')
+        self.assertEqual(out, {'unit': 'autocontroller-onboarding.service', 'started': True})
+        self.assertTrue(run.called)
+
+    def test_onboarding_gate_refusal_does_not_create_a_database_for_a_fresh_install(self):
+        # The gate only reads: a fresh install with no roles is refused and no controller.db appears.
+        root = self.root / 'install-fresh-gate'
+        (root / 'state').mkdir(parents=True)
+        with mock.patch.object(mgmt, 'github_status', return_value={'ok': True}), \
+             mock.patch.object(mgmt.subprocess, 'run') as run:
+            with self.assertRaises(mgmt.LifecycleRefusal):
+                mgmt.onboarding_launch(root, 'https://github.com/example-owner/one')
+        run.assert_not_called()
+        self.assertFalse((root / 'state' / storage.DB_NAME).exists())
 
     def test_onboarding_launch_is_allowed_by_a_managed_default_model_without_role_rows(self):
         root = self.root / 'install-default-model'

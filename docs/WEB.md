@@ -177,12 +177,22 @@ load, so an interrupted setup resumes where it stopped without losing settings o
 reopened from the stepper. Optional services are not required. The wizard itself makes no AI call; adding the first
 project starts the same onboarding as the Projects page, which then runs AI sessions and may incur costs.
 
-A fresh install lands on the wizard after the admin account is created. An install with a configured project is never
-redirected: the wizard opens on Finish, and the Overview shows the "Finish setup" card only while no project is configured.
+A fresh install lands on the wizard after the admin account is created. An install that already has a configured project is
+not forced through the earlier steps: the wizard opens on Finish, and the Overview does not show the "Finish setup" card.
+This includes a migrated v1.x install that has projects but no web admin yet: it reaches `/setup` only after the admin is
+created, and then opens on Finish.
 The stepper is vertical on narrow screens. It works through the same reverse-proxy setup as the rest of the GUI, with the
 one-time setup token; no SSH tunnel is needed.
 
 ### Models page
+
+**Fresh-install database (issue #126).** A fresh install has no `state/controller.db` until the controller starts. The first
+catalog refresh or role write from the wizard, the GUI or `autocontroller roles set` creates it, through the same atomic
+build the controller uses (origin `fresh`). That path refuses while legacy v1 JSON state is present, while an update or
+rollback is pending, while `lifecycle.lock` is held (it never waits for the lock), or while WAL/SHM leftovers exist; the
+controller then imports or recovers as before. The one-time import of OMO role settings is skipped in that case, because
+the database already exists when the controller starts. This is acceptable on a fresh install, where the roles are set
+explicitly.
 
 The page lists the persisted model catalog (`GET /api/v1/models`, stored in the database and served without the runtime)
 for the providers that are offered (configured in the managed config, or connected with a usable connection such as an
@@ -503,8 +513,10 @@ member affiliations). Accounts with more repositories than that see only the fir
 so. Only repositories the account can push to, and that are not archived, are listed.
 
 `POST onboarding` refuses with 409 while lifecycle.lock is held, while onboarding.lock is held, while GitHub is not
-connected with every scope, or while a native agent role has no model. The 409 for unassigned agents has `error` `refused`
-and names the unassigned roles. A default `model` in the managed config satisfies the check for every role. It starts `onboarding.py add --yes URL` as a transient unit with the web process `PATH`;
+connected with every scope, or while a native agent role has no model. The agents check only asks whether each of the five
+roles has a model stored (not whether the catalog is fresh); a default `model` in the managed config satisfies it for every
+role. The CLI `autocontroller add` does not apply this check. The 409 for unassigned agents has `error` `refused` and names
+the unassigned roles. It starts `onboarding.py add --yes URL` as a transient unit with the web process `PATH`;
 the URL must be `https://github.com/OWNER/REPO` (one validator, shared with the CLI), and `add_ruleset`/`project_number`
 are passed only as explicit consent. `--yes` skips the CLI's authorization text, so the GUI shows that text itself
 before it posts. A killed `add` can leave the record `running`; the GUI combines it with the unit state to tell a

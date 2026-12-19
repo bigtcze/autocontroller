@@ -1,5 +1,6 @@
 """Native roles own model routing and independent review (#118); the controller owns GitHub gates."""
 import importlib.util
+import os
 from pathlib import Path
 import unittest
 
@@ -290,6 +291,99 @@ class RolesSetRefusesSchemaOne(unittest.TestCase):
         message = self._roles_set_on(newer)
         self.assertIn(f'controller.db is at schema {newer}; this release supports {storage.SCHEMA_VERSION}', message)
         self.assertNotIn('upgrade', message)
+
+
+class FreshInstallCreatesControllerDb(unittest.TestCase):
+    """#126 B1: a fresh install has no controller.db until the controller starts, so the wizard's first catalog and role
+    writes create it through storage.activate (origin fresh). Legacy JSON, a pending transition, a WAL/SHM leftover or a
+    held lifecycle.lock refuse the create and leave the state directory unchanged."""
+
+    def setUp(self):
+        import tempfile
+        import storage
+        tmp = tempfile.TemporaryDirectory(prefix='ac-fresh-')
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        (self.root / 'state').mkdir(mode=0o700)
+        self.db = self.root / 'state' / storage.DB_NAME
+        self.storage = storage
+        import lifecycle
+        self.lifecycle = lifecycle
+
+    def _catalog_then_role(self, role='oracle', model='example-provider/big', variant=None):
+        """What the wizard's Models step then Agents step do: refresh the catalog (creates the DB), then set the role."""
+        import lifecycle
+        store = lifecycle.open_current_store(self.root, what='the model catalog')
+        try:
+            with store.write() as tx:
+                tx.replace_model_catalog({('example-provider', 'big'): {'id': 'big', 'variants': ['high']}})
+        finally:
+            store.close()
+        lifecycle.write_role(self.root, role, model, variant)
+
+    def test_the_first_catalog_write_creates_a_fresh_database_then_roles_are_set(self):
+        import sqlite3
+        self.assertFalse(self.db.exists())
+        self._catalog_then_role('oracle', 'example-provider/big', 'high')
+        self.assertTrue(self.db.exists(), 'the wizard writes create controller.db')
+        conn = sqlite3.connect(f'file:{self.db}?mode=ro', uri=True)
+        try:
+            origin = conn.execute('SELECT origin FROM meta').fetchone()[0]
+            version = conn.execute('PRAGMA user_version').fetchone()[0]
+        finally:
+            conn.close()
+        self.assertEqual(origin, 'fresh')
+        self.assertEqual(version, self.storage.SCHEMA_VERSION)
+        rows = self.storage.read_role_models(self.db)
+        self.assertEqual(rows['oracle'], {'model': 'example-provider/big', 'variant': 'high'})
+
+    def test_a_role_write_creates_the_database_when_it_is_the_first_write(self):
+        self.lifecycle.write_role(self.root, 'fixer', None)  # clearing a role is still a write: it creates the DB
+        self.assertTrue(self.db.exists())
+
+    def test_legacy_v1_json_state_is_refused_and_no_database_is_created(self):
+        (self.root / 'state' / 'ai-cooldown.json').write_text('{}', encoding='utf-8')
+        with self.assertRaises(self.lifecycle.LifecycleError) as caught:
+            self.lifecycle.write_role(self.root, 'oracle', None)
+        self.assertIn('run autocontroller once to activate it', str(caught.exception))
+        self.assertFalse(self.db.exists(), 'the controller must import legacy JSON, not the wizard')
+
+    def test_a_pending_transition_is_refused_and_no_database_is_created(self):
+        (self.root / 'updates').mkdir()
+        (self.root / 'updates' / 'transition.json').write_text('{}', encoding='utf-8')
+        with self.assertRaises(self.lifecycle.LifecycleError) as caught:
+            self.lifecycle.write_role(self.root, 'oracle', None)
+        self.assertIn('transition', str(caught.exception))
+        self.assertFalse(self.db.exists())
+
+    def test_a_held_lifecycle_lock_is_refused_without_waiting_and_no_database_is_created(self):
+        import fcntl
+        lock = self.root / self.storage.LIFECYCLE_LOCK_NAME
+        lock.write_text('')
+        fd = os.open(lock, os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        with self.assertRaisesRegex(self.lifecycle.LifecycleError, 'lifecycle.lock is held'):
+            self.lifecycle.write_role(self.root, 'oracle', None)
+        self.assertFalse(self.db.exists())
+
+    def test_a_wal_leftover_without_a_database_is_refused(self):
+        (self.root / 'state' / (self.storage.DB_NAME + '-wal')).write_bytes(b'')
+        with self.assertRaisesRegex(self.lifecycle.LifecycleError, 'wal/-shm'):
+            self.lifecycle.write_role(self.root, 'oracle', None)
+        self.assertFalse(self.db.exists())
+
+    def test_an_existing_database_at_another_schema_is_still_refused_not_recreated(self):
+        import sqlite3
+        self.storage.create_database(self.db, origin='fresh', now=1.0)
+        conn = sqlite3.connect(self.db)
+        conn.execute('PRAGMA user_version = 1')
+        conn.commit()
+        conn.close()
+        before = self.db.read_bytes()
+        with self.assertRaisesRegex(self.lifecycle.LifecycleError, 'schema 1'):
+            self.lifecycle.write_role(self.root, 'oracle', None)
+        self.assertEqual(self.db.read_bytes(), before)
 
 
 if __name__=='__main__':unittest.main()

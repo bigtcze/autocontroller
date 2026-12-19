@@ -106,6 +106,7 @@ else
  echo 'Installed. The managed runtime is running; the controller is not started yet.'
  echo 'Finish setup in the web GUI on port 8790: http://<this host>:8790/ (or through your reverse proxy).'
  echo "Setup wizard: sign in with the one-time token in $TARGET/state/web/setup-token (the file is removed once an admin exists)."
+ echo 'The wizard needs the built GUI (web/dist); a release install without it shows "GUI not installed". Then use the CLI instead.'
  echo "CLI alternative: $HOME/.local/bin/autocontroller add"
  exit 0
 fi

@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { App } from '../App';
-import { json, mockApi, renderApp } from '../test/render';
+import { json, mockApi, pickOption, renderApp } from '../test/render';
 
 const STATUS = {
   version: '1.2.3',
@@ -65,6 +65,31 @@ describe('setup wizard', () => {
     await userEvent.click(screen.getByRole('button', { name: /First project/ }));
     expect(await screen.findByText('Finish the required steps first: AI agents.')).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Start setup' })).toBeNull();
+  });
+
+  it('with every required step done and no project, shows the onboarding form and the server refusal detail', async () => {
+    const detail = 'the orchestrator role has no model; assign every agent first';
+    const allRoles = Object.fromEntries(
+      ['orchestrator', 'oracle', 'fixer', 'designer', 'explorer'].map((role) => [role, { model: 'openai/gpt-4o', variant: null }]),
+    );
+    mockApi({
+      ...wizardRoutes(allRoles),
+      'GET /api/v1/github/repositories': () => json({
+        repositories: [{ repo: 'example-owner/example-repo', default_branch: 'main', private: false, admin: true, configured: false }],
+      }),
+      'POST /api/v1/onboarding': () => json({ error: 'refused', detail }, 409),
+    });
+    renderApp(<App />, '/setup');
+
+    // Nothing is missing, so the resume point is the first project and the readiness notice is not shown.
+    expect(await screen.findByRole('heading', { name: 'First project' })).toBeTruthy();
+    expect(screen.queryByText(/Finish the required steps first/)).toBeNull();
+
+    const repo = await screen.findByRole('combobox', { name: 'Repository' });
+    await pickOption(repo, 'example-owner/example-repo');
+    await userEvent.click(screen.getByRole('checkbox', { name: 'I understand and allow these actions.' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Start setup' }));
+    expect(await screen.findByText(detail)).toBeTruthy();
   });
 
   it('a migrated install with a configured project resumes at Finish, not at the setup steps', async () => {
