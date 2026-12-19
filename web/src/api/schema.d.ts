@@ -55,6 +55,92 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/github": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Github Get */
+        get: operations["github_get_api_v1_github_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/github/connect": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Github Connect Post */
+        post: operations["github_connect_post_api_v1_github_connect_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/github/connect/{attempt}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Github Connect Get */
+        get: operations["github_connect_get_api_v1_github_connect__attempt__get"];
+        put?: never;
+        post?: never;
+        /** Github Connect Delete */
+        delete: operations["github_connect_delete_api_v1_github_connect__attempt__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/github/projects": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Github Projects Get */
+        get: operations["github_projects_get_api_v1_github_projects_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/github/repositories": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Github Repositories Get */
+        get: operations["github_repositories_get_api_v1_github_repositories_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/health": {
         parameters: {
             query?: never;
@@ -227,6 +313,24 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/onboarding": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Onboarding Get */
+        get: operations["onboarding_get_api_v1_onboarding_get"];
+        put?: never;
+        /** Onboarding Post */
+        post: operations["onboarding_post_api_v1_onboarding_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/openapi.json": {
         parameters: {
             query?: never;
@@ -278,6 +382,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/projects/{name}/backlog": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Backlog Get */
+        get: operations["backlog_get_api_v1_projects__name__backlog_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/projects/{name}/diagnostics": {
         parameters: {
             query?: never;
@@ -287,6 +408,23 @@ export interface paths {
         };
         /** Diagnostics Route */
         get: operations["diagnostics_route_api_v1_projects__name__diagnostics_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{name}/github-releases": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Github Releases Get */
+        get: operations["github_releases_get_api_v1_projects__name__github_releases_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -539,6 +677,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/releases": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Releases Get */
+        get: operations["releases_get_api_v1_releases_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/roles": {
         parameters: {
             query?: never;
@@ -675,6 +830,17 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
+        /** BacklogOut */
+        BacklogOut: {
+            /** Items */
+            items: {
+                [key: string]: unknown;
+            }[];
+            /** Project */
+            project: string;
+        } & {
+            [key: string]: unknown;
+        };
         /** CatalogModelOut */
         CatalogModelOut: {
             /** Alias Of */
@@ -753,6 +919,78 @@ export interface components {
             detail: string;
             /** Error */
             error: string;
+        };
+        /** GithubAttemptOut */
+        GithubAttemptOut: {
+            /** Message */
+            message?: string | null;
+            /** Status */
+            status: string;
+        } & {
+            [key: string]: unknown;
+        };
+        /** GithubConnectOut */
+        GithubConnectOut: {
+            /** Attempt Id */
+            attempt_id?: string | null;
+            /** Code */
+            code?: string | null;
+            /** Expires */
+            expires?: number | null;
+            /** Status */
+            status: string;
+            /** Url */
+            url?: string | null;
+        } & {
+            [key: string]: unknown;
+        };
+        /** GithubProjectsOut */
+        GithubProjectsOut: {
+            /** Owner */
+            owner: string;
+            /** Projects */
+            projects: {
+                [key: string]: unknown;
+            }[];
+        } & {
+            [key: string]: unknown;
+        };
+        /** GithubReleasesOut */
+        GithubReleasesOut: {
+            /** Project */
+            project: string;
+            /** Releases */
+            releases: {
+                [key: string]: unknown;
+            }[];
+        } & {
+            [key: string]: unknown;
+        };
+        /** GithubRepositoriesOut */
+        GithubRepositoriesOut: {
+            /** Repositories */
+            repositories: {
+                [key: string]: unknown;
+            }[];
+        } & {
+            [key: string]: unknown;
+        };
+        /** GithubStatusOut */
+        GithubStatusOut: {
+            /** Logged In */
+            logged_in: boolean;
+            /** Missing Scopes */
+            missing_scopes: string[];
+            /** Ok */
+            ok: boolean;
+            /** Required Scopes */
+            required_scopes: string[];
+            /** Scopes */
+            scopes: string[];
+            /** Token Env */
+            token_env: boolean;
+        } & {
+            [key: string]: unknown;
         };
         /** HealthOut */
         HealthOut: {
@@ -954,6 +1192,40 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
+        /** OnboardingIn */
+        OnboardingIn: {
+            /**
+             * Add Ruleset
+             * @default false
+             */
+            add_ruleset?: boolean;
+            /** Project Number */
+            project_number?: number | null;
+            /** Url */
+            url: string;
+        };
+        /** OnboardingLaunchOut */
+        OnboardingLaunchOut: {
+            /** Started */
+            started: boolean;
+            /** Unit */
+            unit: string;
+        } & {
+            [key: string]: unknown;
+        };
+        /** OnboardingOut */
+        OnboardingOut: {
+            /** Record */
+            record: {
+                [key: string]: unknown;
+            } | null;
+            /** Unit */
+            unit: {
+                [key: string]: unknown;
+            };
+        } & {
+            [key: string]: unknown;
+        };
         /** PasswordIn */
         PasswordIn: {
             /** Current Password */
@@ -967,10 +1239,12 @@ export interface components {
             enabled: boolean;
             /** Name */
             name: string;
+            release?: components["schemas"]["ReleaseSummaryOut"] | null;
             /** Repo */
             repo: string | null;
             /** State */
             state: string;
+            task?: components["schemas"]["TaskSummaryOut"] | null;
         } & {
             [key: string]: unknown;
         };
@@ -1230,6 +1504,30 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
+        /** ReleaseSummaryOut */
+        ReleaseSummaryOut: {
+            /** Number */
+            number?: number | null;
+            /** Phase */
+            phase?: string | null;
+            /** Tag */
+            tag?: string | null;
+            /** Type */
+            type?: string | null;
+        } & {
+            [key: string]: unknown;
+        };
+        /** ReleasesOut */
+        ReleasesOut: {
+            /** Available */
+            available: boolean;
+            /** Releases */
+            releases: {
+                [key: string]: unknown;
+            }[];
+        } & {
+            [key: string]: unknown;
+        };
         /** RoleIn */
         RoleIn: {
             /** Model */
@@ -1352,6 +1650,21 @@ export interface components {
             /** Version */
             version: string;
             web: components["schemas"]["WebUnitOut"];
+        } & {
+            [key: string]: unknown;
+        };
+        /** TaskSummaryOut */
+        TaskSummaryOut: {
+            /** Kind */
+            kind?: string | null;
+            /** Number */
+            number?: number | null;
+            /** Phase */
+            phase?: string | null;
+            /** Pr Number */
+            pr_number?: number | null;
+            /** Url */
+            url?: string | null;
         } & {
             [key: string]: unknown;
         };
@@ -1507,6 +1820,312 @@ export interface operations {
             };
             /** @description No valid session cookie (`unauthenticated`). */
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+        };
+    };
+    github_get_api_v1_github_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GithubStatusOut"];
+                };
+            };
+            /** @description No valid session cookie (`unauthenticated`). */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `runtime_unavailable` or `auth_unavailable`. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+        };
+    };
+    github_connect_post_api_v1_github_connect_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GithubConnectOut"];
+                };
+            };
+            /** @description No valid session cookie (`unauthenticated`). */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `csrf_failed` (missing or wrong X-CSRF-Token) or `bad_origin`. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `conflict`, `busy` or `refused`: the management layer refused the change. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `json_required`: mutations need application/json. */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `runtime_unavailable` or `auth_unavailable`. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+        };
+    };
+    github_connect_get_api_v1_github_connect__attempt__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                attempt: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GithubAttemptOut"];
+                };
+            };
+            /** @description No valid session cookie (`unauthenticated`). */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `not_found`: unknown project, role or log. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `invalid_request` (a body or path field failed validation; `detail` names the fields only) or `invalid_settings`. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+        };
+    };
+    github_connect_delete_api_v1_github_connect__attempt__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                attempt: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GithubAttemptOut"];
+                };
+            };
+            /** @description No valid session cookie (`unauthenticated`). */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `csrf_failed` (missing or wrong X-CSRF-Token) or `bad_origin`. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `not_found`: unknown project, role or log. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `json_required`: mutations need application/json. */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `invalid_request` (a body or path field failed validation; `detail` names the fields only) or `invalid_settings`. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+        };
+    };
+    github_projects_get_api_v1_github_projects_get: {
+        parameters: {
+            query: {
+                owner: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GithubProjectsOut"];
+                };
+            };
+            /** @description No valid session cookie (`unauthenticated`). */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `invalid_request` (a body or path field failed validation; `detail` names the fields only) or `invalid_settings`. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `runtime_unavailable` or `auth_unavailable`. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+        };
+    };
+    github_repositories_get_api_v1_github_repositories_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GithubRepositoriesOut"];
+                };
+            };
+            /** @description No valid session cookie (`unauthenticated`). */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `runtime_unavailable` or `auth_unavailable`. */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -2163,6 +2782,113 @@ export interface operations {
             };
         };
     };
+    onboarding_get_api_v1_onboarding_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OnboardingOut"];
+                };
+            };
+            /** @description No valid session cookie (`unauthenticated`). */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+        };
+    };
+    onboarding_post_api_v1_onboarding_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OnboardingIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OnboardingLaunchOut"];
+                };
+            };
+            /** @description No valid session cookie (`unauthenticated`). */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `csrf_failed` (missing or wrong X-CSRF-Token) or `bad_origin`. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `conflict`, `busy` or `refused`: the management layer refused the change. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `json_required`: mutations need application/json. */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `invalid_request` (a body or path field failed validation; `detail` names the fields only) or `invalid_settings`. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `runtime_unavailable` or `auth_unavailable`. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+        };
+    };
     openapi_api_v1_openapi_json_get: {
         parameters: {
             query?: never;
@@ -2308,6 +3034,64 @@ export interface operations {
             };
         };
     };
+    backlog_get_api_v1_projects__name__backlog_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BacklogOut"];
+                };
+            };
+            /** @description No valid session cookie (`unauthenticated`). */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `not_found`: unknown project, role or log. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `invalid_request` (a body or path field failed validation; `detail` names the fields only) or `invalid_settings`. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `runtime_unavailable` or `auth_unavailable`. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+        };
+    };
     diagnostics_route_api_v1_projects__name__diagnostics_get: {
         parameters: {
             query?: never;
@@ -2359,6 +3143,64 @@ export interface operations {
             };
             /** @description `invalid_request` (a body or path field failed validation; `detail` names the fields only) or `invalid_settings`. */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+        };
+    };
+    github_releases_get_api_v1_projects__name__github_releases_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GithubReleasesOut"];
+                };
+            };
+            /** @description No valid session cookie (`unauthenticated`). */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `not_found`: unknown project, role or log. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `invalid_request` (a body or path field failed validation; `detail` names the fields only) or `invalid_settings`. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `runtime_unavailable` or `auth_unavailable`. */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -3701,6 +4543,35 @@ export interface operations {
             };
             /** @description `runtime_unavailable` or `auth_unavailable`. */
             503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+        };
+    };
+    releases_get_api_v1_releases_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReleasesOut"];
+                };
+            };
+            /** @description No valid session cookie (`unauthenticated`). */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };

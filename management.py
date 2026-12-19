@@ -550,11 +550,11 @@ def _json_file(path: Path):
     return doc if isinstance(doc, dict) else None
 
 
-def unit_state(unit: str) -> dict | None:
+def unit_state(unit: str, timeout: float = UNIT_TIMEOUT) -> dict | None:
     """lifecycle.unit_state with a bounded wait. None when it cannot be read (the caller reports unknown, never stopped)."""
     import lifecycle
     try:
-        return lifecycle.unit_state(unit, timeout=UNIT_TIMEOUT)
+        return lifecycle.unit_state(unit, timeout=timeout)
     except lifecycle.LifecycleError:
         return None
 
@@ -695,20 +695,26 @@ def projects(install_root: Path, now: float | None = None) -> list[dict]:
         return []
     store, _problem = lifecycle._open_status_store(install_root / 'state' / storage.DB_NAME)
     out = []
-    for entry in entries:
-        if not isinstance(entry, dict) or not isinstance(entry.get('name'), str):
-            continue
-        name = entry['name']
-        disabled = not entry.get('enabled', True)
-        if disabled:
-            state = 'DISABLED'
-        elif store is None:
-            state = 'unknown'
-        else:
-            state = lifecycle.project_state(lifecycle._project_views(store, name), now=now)
-        out.append({'name': name, 'repo': _text(entry.get('repo')), 'enabled': not disabled, 'state': state})
-    if store is not None:
-        store.close()
+    try:
+        for entry in entries:
+            if not isinstance(entry, dict) or not isinstance(entry.get('name'), str):
+                continue
+            name = entry['name']
+            disabled = not entry.get('enabled', True)
+            if disabled:
+                state = 'DISABLED'
+            elif store is None:
+                state = 'unknown'
+            else:
+                state = lifecycle.project_state(lifecycle._project_views(store, name), now=now)
+            task = _store_read(store, 'load_checkpoint', name) if store is not None and not disabled else None
+            release = _store_read(store, 'load_release', name) if store is not None else None
+            out.append({'name': name, 'repo': _text(entry.get('repo')), 'enabled': not disabled, 'state': state,
+                        'task': _task_view(task) if task else None,
+                        'release': _release_summary(release) if release else None})
+    finally:
+        if store is not None:
+            store.close()
     return out
 
 
@@ -2178,14 +2184,45 @@ def _validated(install_root: Path, config) -> None:
         raise SettingsError(f'settings are invalid: {exc.__class__.__name__}') from exc
 
 
-def _deep_merge(base, changes):
-    """Recursive merge for PATCH: objects merge key by key at any depth; lists and scalars are replaced."""
-    if isinstance(changes, dict) and isinstance(base, dict):
-        out = dict(base)
-        for key, value in changes.items():
-            out[key] = _deep_merge(base.get(key), value) if key in base else value
-        return out
-    return changes
+def _refuse_nulls(value, path: str, anywhere: bool = False):
+    """A null inside a list is never stored (the controller would pass None on), so it is refused at any depth.
+
+    anywhere=True (a value a PATCH replaces wholesale) also refuses a null object member at any depth; PUT checks
+    object members against the stored document instead (_refuse_new_nulls)."""
+    if isinstance(value, list):
+        for i, item in enumerate(value):
+            if item is None:
+                raise SettingsError(f'{path}[{i}] cannot be null; remove the item instead')
+            _refuse_nulls(item, f'{path}[{i}]', anywhere)
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            if anywhere and item is None:
+                raise SettingsError(f'{path}.{key} cannot be null; set a value instead')
+            _refuse_nulls(item, f'{path}.{key}', anywhere)
+
+
+def _deep_merge(base, changes, path: str = ''):
+    """PATCH merge (JSON merge-patch shape). Objects merge key by key at any depth; lists and scalars are replaced.
+
+    A null deletes its key only when the stored value is a string, number or list and the key is not under `web`
+    (the controller's default then applies). Anywhere else it is refused (422), because a removed bool or object
+    flips its meaning (enabled, release.enabled), and a removed web.bind widens the listen address."""
+    if not isinstance(changes, dict):
+        _refuse_nulls(changes, path, anywhere=True)
+        return changes
+    out = dict(base) if isinstance(base, dict) else {}
+    for key, value in changes.items():
+        here = f'{path}.{key}' if path else key
+        if value is None:
+            stored = out.get(key)
+            numeric = isinstance(stored, (int, float)) and not isinstance(stored, bool)
+            under_web = here == 'web' or here.startswith('web.')
+            if key not in out or not (isinstance(stored, (str, list)) or numeric) or under_web:
+                raise SettingsError(f'{here} cannot be cleared; set a value instead')
+            out.pop(key)
+        else:
+            out[key] = _deep_merge(out.get(key), value, here)
+    return out
 
 
 def _merge(current: dict, changes: dict) -> dict:
@@ -2195,15 +2232,20 @@ def _merge(current: dict, changes: dict) -> dict:
         if key == 'projects':
             if not isinstance(value, dict):
                 raise SettingsError('form projects must be an object keyed by project name')
-            by_name = {p.get('name'): p for p in merged.get('projects', []) if isinstance(p, dict)}
+            projects = merged.get('projects')
+            if not isinstance(projects, list):
+                raise SettingsError('projects must be a list in the stored config')
+            index = {p.get('name'): i for i, p in enumerate(projects) if isinstance(p, dict)}
             for name, fields in value.items():
-                if name not in by_name:
+                if name not in index:
                     raise SettingsError(f'unknown project {name!r}; projects cannot be added here')
                 if not isinstance(fields, dict):
                     raise SettingsError(f'{name} fields must be an object')
-                by_name[name].update(_deep_merge(by_name[name], fields))
+                # Replaced in place (not updated): a null field must drop its key. Identity fields are refused later by
+                # _check_projects, which sees the dropped key as a change.
+                projects[index[name]] = _deep_merge(projects[index[name]], fields, f'projects.{name}')
         else:
-            merged[key] = _deep_merge(merged.get(key), value) if key in merged else value
+            merged = _deep_merge(merged, {key: value})
     return merged
 
 
@@ -2253,8 +2295,32 @@ def write_settings(install_root: Path, revision: str, build) -> dict:
     return {'revision': config_revision(text.encode('utf-8')), 'config': redact(restored)}
 
 
+def _refuse_new_nulls(incoming, current, path: str = ''):
+    """PUT (Advanced JSON): a null is stored only where the current document already holds a null at that path (a key
+    present with value null). A null inside a list is always refused. Existing nulls round-trip."""
+    if isinstance(incoming, list):
+        # Lists are matched by position (as the controller reads them): a dict element is checked against the stored
+        # element at the same index, and a null element is refused outright.
+        _refuse_nulls(incoming, path)
+        base = current if isinstance(current, list) else []
+        for i, item in enumerate(incoming):
+            _refuse_new_nulls(item, base[i] if i < len(base) else None, f'{path}[{i}]')
+        return
+    if not isinstance(incoming, dict):
+        return
+    base = current if isinstance(current, dict) else {}
+    for key, value in incoming.items():
+        here = f'{path}.{key}' if path else key
+        if value is None and not (key in base and base[key] is None):
+            raise SettingsError(f'{here} cannot be null; set a value instead')
+        _refuse_new_nulls(value, base.get(key), here)
+
+
 def put_settings(install_root: Path, revision: str, document) -> dict:
-    return write_settings(install_root, revision, lambda current: document)
+    def build(current):
+        _refuse_new_nulls(document, current)
+        return document
+    return write_settings(install_root, revision, build)
 
 
 def patch_settings(install_root: Path, revision: str, changes) -> dict:
@@ -2991,38 +3057,515 @@ def roles_clear(install_root: Path, role: str) -> dict:
     return roles_list(install_root)
 
 
+GITHUB_REQUIRED_SCOPES = frozenset({'repo', 'project', 'workflow'})
+
+
+def github_scopes(headers: str) -> set[str]:
+    """Scope names from the header block of `gh api -i user` (x-oauth-scopes). Names only: never the token."""
+    scope_line = next((line for line in headers.splitlines() if line.lower().startswith('x-oauth-scopes:')), '')
+    return {v.strip() for v in scope_line.partition(':')[2].split(',') if v.strip()}
+
+
 APPLY_UNIT = 'autocontroller-apply'
-APPLY_LAUNCH_TIMEOUT = 30
+# The web client gives up at 15 s. Each launch takes one WEB_BUDGET_SECONDS deadline (set by its caller) across its
+# pre-checks, unit reads and systemd-run, so the request's worst case stays under the client budget.
+WEB_BUDGET_SECONDS = 13
 # The system interpreter, not the web venv's: the apply runs stdlib-only, like the controller (the web unit's ExecStart).
 SYSTEM_PYTHON = '/usr/bin/python3'
 
 
-def apply_launch(install_root: Path) -> dict:
-    """POST apply: start `onboarding.py apply --yes` in a transient user unit so it survives a web restart.
+ONBOARDING_RECORD = 'onboarding.json'
+# v1.1.1's rule exactly (onboarding.repo_url used re.I): the scheme and host are case-insensitive, and `.GIT` is a suffix.
+_GITHUB_REPO_URL = re.compile(r'https://github\.com/([A-Za-z0-9][A-Za-z0-9-]*)/([A-Za-z0-9_.-]+?)(?:\.git)?/?', re.I)
 
-    A unit name that is already loaded means an apply is running (SettingsBusy => 409). A missing systemd-run is
-    unavailable (RuntimeUnavailable => 503). The launch itself is bounded by APPLY_LAUNCH_TIMEOUT; the apply's own
-    progress is read from state/apply.json by status.
-    """
-    unit = f'{APPLY_UNIT}.service'
-    existing = unit_state(unit)
-    if existing is not None and existing.get('ActiveState') in ('activating', 'active', 'deactivating', 'reloading'):
-        raise ApplyBusy(f'an apply is already running ({unit} is {existing["ActiveState"]})')
-    argv = ['systemd-run', '--user', f'--unit={APPLY_UNIT}', '--collect', '--quiet', '--',
-            SYSTEM_PYTHON, str(install_root / 'onboarding.py'), 'apply', '--yes']
+
+def repo_url_parts(value) -> str:
+    """The one GitHub repository URL rule (S9; onboarding.repo_url delegates here). Returns 'OWNER/REPO' or raises
+    ManagementError. `.` and `..` are never a repository name."""
+    match = _GITHUB_REPO_URL.fullmatch(value.strip()) if isinstance(value, str) else None
+    if not match or match[2] in ('.', '..'):
+        raise ManagementError('url must be a GitHub repository URL, e.g. https://github.com/owner/repository')
+    return f'{match[1]}/{match[2]}'
+ONBOARDING_UNIT = 'autocontroller-onboarding'
+_LOADED_STATES = ('activating', 'active', 'deactivating', 'reloading')
+
+
+def _transient_launch(unit_base: str, command: list[str], busy_label: str, *, deadline: float,
+                      env_path: str | None = None) -> dict:
+    """Start `command` in a transient user unit (survives a web restart). A loaded unit name is busy (ApplyBusy => 409);
+    a missing or failing systemd-run is unavailable (RuntimeUnavailable => 503). Every bounded step (the unit reads and
+    systemd-run) takes what is left of `deadline` (a time.monotonic() instant), so the caller's whole request is bounded.
+    env_path (onboarding only) is passed as --setenv=PATH so gh, opencode and git resolve as in the web unit."""
+    unit = f'{unit_base}.service'
+    left = lambda: max(0.1, deadline - time.monotonic())
+    existing = unit_state(unit, timeout=min(UNIT_TIMEOUT, left()))
+    if existing is not None and existing.get('ActiveState') in _LOADED_STATES:
+        raise ApplyBusy(f'{busy_label} is already running ({unit} is {existing["ActiveState"]})')
+    setenv = [f'--setenv=PATH={env_path}'] if env_path else []
+    argv = ['systemd-run', '--user', f'--unit={unit_base}', '--collect', '--quiet', *setenv, '--', *command]
+    timeout = left()
     try:
-        proc = subprocess.run(argv, capture_output=True, text=True, timeout=APPLY_LAUNCH_TIMEOUT, check=False)
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False)
     except FileNotFoundError as exc:
-        raise RuntimeUnavailable('systemd-run is not available; run `autocontroller apply` from a terminal') from exc
+        raise RuntimeUnavailable('systemd-run is not available; run the command from a terminal') from exc
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise RuntimeUnavailable(f'systemd-run did not complete: {exc.__class__.__name__}') from exc
     if proc.returncode != 0:
-        # A name collision that appeared between the check and the launch is a busy apply, not a server fault.
-        again = unit_state(unit)
-        if again is not None and again.get('ActiveState') in ('activating', 'active', 'deactivating', 'reloading'):
-            raise ApplyBusy('an apply is already running')
-        raise RuntimeUnavailable(f'systemd-run refused the apply launch (exit {proc.returncode})')
+        # A name collision that appeared between the check and the launch is a busy run, not a server fault.
+        again = unit_state(unit, timeout=min(UNIT_TIMEOUT, left()))
+        if again is not None and again.get('ActiveState') in _LOADED_STATES:
+            raise ApplyBusy(f'{busy_label} is already running')
+        raise RuntimeUnavailable(f'systemd-run refused the {busy_label} launch (exit {proc.returncode})')
     return {'unit': unit, 'started': True}
+
+
+def apply_launch(install_root: Path) -> dict:
+    """POST apply: start `onboarding.py apply --yes` in a transient user unit so it survives a web restart."""
+    return _transient_launch(APPLY_UNIT, [SYSTEM_PYTHON, str(install_root / 'onboarding.py'), 'apply', '--yes'], 'an apply',
+                             deadline=time.monotonic() + WEB_BUDGET_SECONDS)
+
+
+def onboarding_launch(install_root: Path, url: str, add_ruleset: bool = False, project_number: int | None = None) -> dict:
+    """POST onboarding: start `onboarding.py add --yes URL` (plus the consent flags) in a transient user unit.
+
+    The URL is validated here (a GitHub repository URL, never a shell string) and passed as one argv element. Consent is
+    explicit: --yes skips only the intro prompt; --add-ruleset is needed for a ruleset (see onboarding.ensure_required_check).
+    """
+    import lifecycle
+    # One deadline for the whole request: the GitHub status (up to two bounded gh calls), the unit read and systemd-run.
+    deadline = time.monotonic() + WEB_BUDGET_SECONDS
+    repo = repo_url_parts(url)
+    if lifecycle._lifecycle_lock_held(install_root / lifecycle.LIFECYCLE_LOCK):
+        raise SettingsBusy('an update, rollback or uninstall holds lifecycle.lock; retry later')
+    try:
+        # Probe only: take and release onboarding.lock so `add` cannot fail on it after the record is started.
+        with lifecycle.locked(install_root / lifecycle.ONBOARDING_LOCK, blocking=False):
+            pass
+    except lifecycle.LifecycleError as exc:
+        raise SettingsBusy('an onboarding or settings write holds onboarding.lock; retry later') from exc
+    if not github_status()['ok']:
+        raise GitHubRefusal('connect GitHub first (the sign-in must grant repo, project and workflow scopes)')
+    argv = [SYSTEM_PYTHON, str(install_root / 'onboarding.py'), 'add', f'https://github.com/{repo}', '--yes']
+    if add_ruleset:
+        argv.append('--add-ruleset')
+    if project_number is not None:
+        argv += ['--project-number', str(int(project_number))]
+    return _transient_launch(ONBOARDING_UNIT, argv, 'an onboarding', env_path=os.environ.get('PATH', ''),
+                             deadline=deadline)
+
+
+GH_BINARY = 'gh'
+GH_HOST = 'github.com'
+GH_DEVICE_URL = 'https://github.com/login/device'
+GH_CALL_TIMEOUT = 4  # one status read is at most two calls (auth status, api -i user): 8 s
+GH_CODE_DEADLINE = 5  # the connect POST waits at most this long for gh's code and URL
+GH_REAP_SECONDS = 1  # bounded wait after kill; a child that ignores SIGKILL is abandoned
+GH_ATTEMPT_SECONDS = 900
+GH_RETAIN_SECONDS = 600  # a finished attempt keeps its status this long, then is pruned (item 4)
+GH_SCOPES = 'repo,project,workflow'
+# One limit for every owner Project list (github_projects and onboarding.project_for). A list longer than this is
+# refused as truncated, never silently cut short.
+PROJECT_LIST_LIMIT = 1000
+_GH_CODE = re.compile(r'\b([A-Z0-9]{4}-[A-Z0-9]{4})\b')
+_GH_URL = re.compile(r'https?://\S+')
+_GH_ATTEMPTS: dict = {}
+_GH_ATTEMPTS_LOCK = threading.Lock()
+
+
+class GitHubError(ManagementError):
+    """gh could not answer usefully (missing, failing, or unexpected device output): the adapter answers 503."""
+
+
+class GitHubRefusal(ManagementError):
+    """A GitHub sign-in the controller will not start (for example a temporary token in the environment): 409."""
+
+
+def _gh(args: list[str]) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run([GH_BINARY, *args], capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                              timeout=GH_CALL_TIMEOUT, check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise GitHubError(f'gh did not complete: {exc.__class__.__name__}') from exc
+
+
+def _token_in_environment() -> bool:
+    return any(os.environ.get(name) for name in ('GH_TOKEN', 'GITHUB_TOKEN'))
+
+
+def _kill_and_reap(proc: subprocess.Popen):
+    """Kill a gh child and reap it, so no zombie is left. Bounded: a child that ignores SIGKILL is abandoned."""
+    proc.kill()
+    try:
+        proc.wait(timeout=GH_REAP_SECONDS)
+    except subprocess.TimeoutExpired:
+        pass
+    _close_pipe(proc)
+
+
+def github_status() -> dict:
+    """GET github: gh login state for github.com, scope names and the required scopes still missing. Never a token."""
+    required = sorted(GITHUB_REQUIRED_SCOPES)
+    if _token_in_environment() or _gh(['auth', 'status', '--hostname', GH_HOST]).returncode:
+        return {'logged_in': False, 'token_env': _token_in_environment(), 'scopes': [],
+                'required_scopes': required, 'missing_scopes': required, 'ok': False}
+    answer = _gh(['api', '-i', 'user'])
+    if answer.returncode:
+        raise GitHubError('gh could not read the signed-in account')
+    scopes = github_scopes(answer.stdout)
+    missing = sorted(GITHUB_REQUIRED_SCOPES - scopes)
+    return {'logged_in': True, 'token_env': False, 'scopes': sorted(scopes), 'required_scopes': required,
+            'missing_scopes': missing, 'ok': not missing}
+
+
+def _pump_device_output(entry: dict):
+    """Reads gh's output to EOF (so gh never blocks on a full pipe). Keeps only the one-time code and the URL.
+
+    `ready` is set as soon as both are captured, so the POST does not wait for EOF (S1).
+    """
+    try:
+        for line in entry['proc'].stdout:
+            bad = False
+            with _GH_ATTEMPTS_LOCK:
+                if entry['state'] != 'pending':
+                    continue
+                if entry['code'] is None and (match := _GH_CODE.search(line)):
+                    entry['code'] = match.group(1)
+                if entry['url'] is None and (found := _GH_URL.search(line)):
+                    entry['url'] = found.group(0).rstrip('.,')
+                    if entry['url'] != GH_DEVICE_URL:
+                        entry.update(state='failed', finished=time.time(),
+                                     message='gh printed an unexpected verification URL')
+                        bad = True
+                if entry['code'] and entry['url']:
+                    entry['ready'].set()
+            if bad:
+                _kill_and_reap(entry['proc'])
+                return
+    except (OSError, ValueError):
+        pass
+    finally:
+        entry['ready'].set()
+
+
+def _settle(entry: dict):
+    """Move a pending attempt to its end state if gh has exited or its deadline passed. Caller holds the lock.
+
+    Returns the process to kill (outside the lock) for an expired attempt, else None.
+    """
+    if entry['state'] != 'pending':
+        return None
+    rc = entry['proc'].poll()
+    if rc is not None:
+        entry.update(state='completed' if rc == 0 else 'failed', finished=time.time(),
+                     message=None if rc == 0 else 'GitHub sign-in was not completed')
+        return None
+    if time.time() > entry['deadline']:
+        entry.update(state='expired', finished=time.time(), message='the sign-in expired; start it again')
+        return entry['proc']
+    return None
+
+
+def _sweep_attempts() -> list:
+    """Settle every pending attempt, so one nobody polls cannot wedge reconnects (B3), and prune finished attempts
+    older than GH_RETAIN_SECONDS (item 4). Returns processes to kill or close (outside the lock). Caller holds the lock."""
+    doomed = [_settle(entry) for entry in _GH_ATTEMPTS.values()]
+    now = time.time()
+    for key in [k for k, v in _GH_ATTEMPTS.items() if v['state'] != 'pending' and now - v['finished'] > GH_RETAIN_SECONDS]:
+        _close_pipe(_GH_ATTEMPTS.pop(key)['proc'])
+    return [proc for proc in doomed if proc is not None]
+
+
+def _close_pipe(proc: subprocess.Popen):
+    """Close a finished process's stdout pipe, so the descriptor is not held for the life of the service."""
+    if proc.stdout is not None and not proc.stdout.closed:
+        proc.stdout.close()
+
+
+def github_connect_start() -> dict:
+    """POST github/connect: start the gh device flow (`gh auth login --web`, non-interactive) and return its code and URL.
+
+    One sign-in at a time. A temporary GH_TOKEN/GITHUB_TOKEN refuses it, as onboarding does. Only the code and the
+    GitHub device URL are kept from gh's output; nothing is logged.
+    """
+    if _token_in_environment():
+        raise GitHubRefusal('unset GH_TOKEN/GITHUB_TOKEN first: the background service needs the persistent gh login')
+    status = github_status()  # the one status read of this request
+    if status['ok']:
+        return {'status': 'connected'}
+    # Signed in with some scopes: `auth refresh` adds the missing ones through the same device flow as login (B2).
+    args = (['auth', 'refresh', '--hostname', GH_HOST, '--scopes', GH_SCOPES] if status['logged_in']
+            else ['auth', 'login', '--hostname', GH_HOST, '--git-protocol', 'https', '--web', '--scopes', GH_SCOPES])
+    with _GH_ATTEMPTS_LOCK:
+        stale = _sweep_attempts()  # B3: an attempt nobody polls is settled before the busy check
+        busy = any(v['state'] == 'pending' for v in _GH_ATTEMPTS.values())
+        if not busy:
+            entry = _spawn_device_flow(args)
+            attempt = secrets.token_urlsafe(16)
+            _GH_ATTEMPTS[attempt] = entry
+    for proc in stale:
+        _kill_and_reap(proc)
+    if busy:
+        raise SettingsBusy('a GitHub sign-in is already in progress; cancel it or wait for it to finish')
+    threading.Thread(target=_pump_device_output, args=(entry,), daemon=True).start()
+    entry['ready'].wait(GH_CODE_DEADLINE)
+    kill = None
+    with _GH_ATTEMPTS_LOCK:
+        if entry['state'] == 'pending' and (entry['code'] is None or entry['url'] is None):
+            entry.update(state='failed', finished=time.time(), message='gh did not print a device code')
+            kill = entry['proc']
+        failed, message = entry['state'] != 'pending', entry['message']
+    if kill is not None:
+        _kill_and_reap(kill)
+    if failed:
+        raise GitHubError(message or 'gh did not print a device code')
+    return {'status': 'pending', 'attempt_id': attempt, 'code': entry['code'], 'url': entry['url'],
+            'expires': int(entry['deadline'])}
+
+
+def _spawn_device_flow(args: list[str]) -> dict:
+    """Start a gh device command (login or refresh) with its output piped. Caller holds the lock."""
+    try:
+        proc = subprocess.Popen([GH_BINARY, *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True)
+    except OSError as exc:
+        raise GitHubError(f'gh could not start: {exc.__class__.__name__}') from exc
+    return {'proc': proc, 'state': 'pending', 'code': None, 'url': None, 'message': None, 'finished': None,
+            'ready': threading.Event(), 'deadline': time.time() + GH_ATTEMPT_SECONDS}
+
+
+def _gh_attempt(attempt: str) -> dict:
+    if not isinstance(attempt, str) or not OPAQUE_ID.fullmatch(attempt):
+        raise ManagementError('attempt id is malformed')
+    with _GH_ATTEMPTS_LOCK:
+        entry = _GH_ATTEMPTS.get(attempt)
+    if entry is None:
+        raise NotFound('unknown GitHub sign-in attempt')
+    return entry
+
+
+def github_connect_status(attempt: str) -> dict:
+    """GET github/connect/{attempt}: pending, completed, failed, expired or cancelled. The login is verified by github_status."""
+    entry = _gh_attempt(attempt)
+    with _GH_ATTEMPTS_LOCK:
+        kill = _settle(entry)
+        out = {'status': entry['state'], 'message': entry['message']}
+    if kill is not None:
+        _kill_and_reap(kill)  # N1: kill and reap outside the lock
+    return out
+
+
+def github_connect_cancel(attempt: str) -> dict:
+    """DELETE github/connect/{attempt}: stop a pending gh sign-in. A finished attempt keeps its status."""
+    entry = _gh_attempt(attempt)
+    with _GH_ATTEMPTS_LOCK:
+        pending = entry['state'] == 'pending'
+        if pending:
+            entry.update(state='cancelled', finished=time.time(), message='cancelled')
+    if pending:
+        _kill_and_reap(entry['proc'])
+    return {'status': entry['state']}
+
+
+def github_repositories(install_root: Path) -> dict:
+    """GET github/repositories: pushable, unarchived repositories the account reaches (owner, collaborator, org member).
+
+    One page of 100 from `gh api user/repos` (bounded: one call under GH_CALL_TIMEOUT). Accounts with more than 100
+    matching repositories see only the first page; the response does not say so. `configured` is true when config.json
+    already has the repository.
+    """
+    data = _gh_json(['api', 'user/repos?affiliation=owner,collaborator,organization_member&per_page=100'])
+    if not isinstance(data, list):
+        raise GitHubError('gh returned an unexpected repository list')
+    doc = _json_file(install_root / 'config.json')
+    entries = doc.get('projects') if isinstance(doc, dict) and isinstance(doc.get('projects'), list) else []
+    configured = {e['repo'].lower() for e in entries if isinstance(e, dict) and isinstance(e.get('repo'), str)}
+    rows = []
+    for item in data:
+        if not isinstance(item, dict) or item.get('archived'):
+            continue
+        name = item.get('full_name')
+        perms = item.get('permissions') if isinstance(item.get('permissions'), dict) else {}
+        if not isinstance(name, str) or not _GH_REPO.fullmatch(name) or not (perms.get('push') or perms.get('admin')):
+            continue
+        rows.append({'repo': name, 'default_branch': _text(item.get('default_branch')), 'private': bool(item.get('private')),
+                     'admin': bool(perms.get('admin')), 'configured': name.lower() in configured})
+    return {'repositories': rows}
+
+
+_GH_REPO = re.compile(r'[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+')
+_GH_OWNER = re.compile(r'[A-Za-z0-9][A-Za-z0-9-]{0,38}')
+
+
+def github_projects(owner: str) -> dict:
+    """GET github/projects?owner=: the owner's open Projects (number, title, url). Read-only."""
+    if not isinstance(owner, str) or not _GH_OWNER.fullmatch(owner):
+        raise ManagementError('owner must be a GitHub login')
+    data = _gh_json(['project', 'list', '--owner', owner, '--format', 'json', '--limit', str(PROJECT_LIST_LIMIT)])
+    rows = data.get('projects') if isinstance(data, dict) else None
+    if not isinstance(rows, list):
+        raise GitHubError('gh returned an unexpected Project list')
+    if data.get('totalCount', len(rows)) > len(rows):
+        raise GitHubError('the Project list is truncated; refusing an incomplete selection')
+    out = [{'number': p.get('number'), 'title': _text(p.get('title')), 'url': _text(p.get('url'))}
+           for p in rows if isinstance(p, dict) and not p.get('closed') and isinstance(p.get('number'), int)]
+    return {'owner': owner, 'projects': out}
+
+
+def _gh_json(args: list[str]):
+    answer = _gh(args)
+    if answer.returncode:
+        raise GitHubError(f'gh {args[0]} {args[1] if len(args) > 1 else ""} failed (exit {answer.returncode})')
+    try:
+        return json.loads(answer.stdout)
+    except ValueError as exc:
+        raise GitHubError('gh returned invalid JSON') from exc
+
+
+def project_backlog(install_root: Path, name: str) -> dict:
+    """GET projects/{name}/backlog: the controller's view of the project's active items (the Project's item list).
+
+    Read-only; the items come from the same GraphQL-backed reader the controller uses. A GitHub failure is a 503.
+    """
+    entry = _project_entry(install_root, _resolved_name(install_root, name))
+    controller = _controller_module()
+    # active_items needs only the owner and number (no ensure_metadata). Its GraphQL paging calls gh through the
+    # controller's _graphql with the controller's own 240 s timeout, not GH_CALL_TIMEOUT, so this route is NOT bounded
+    # under 15 s and can be slow on a large board (documented in docs/WEB.md; the controller takes no timeout argument).
+    try:
+        project = controller.GitHubProject(entry['repo'], str(entry['project_owner']), int(entry['project_number']))
+        active = project.active_items()
+    except controller.ControllerError as exc:
+        raise GitHubError(f'the project backlog could not be read: {exc}') from exc
+    task = _current_task(install_root, entry['name'])  # one store read for every item
+    items = [{'number': i.get('number'), 'title': _text(i.get('title')), 'url': _text(i.get('url')),
+              'status': _text(i.get('status')),
+              'task': _task_view(task) if task and task.get('number') == i.get('number') else None}
+             for i in active]
+    return {'project': entry['name'], 'items': items}
+
+
+def _task_view(task: dict) -> dict:
+    return {'kind': task.get('kind'), 'number': task.get('number'), 'phase': task.get('phase'),
+            'url': _text(task.get('url')), 'pr_number': task.get('pr_number')}
+
+
+def _current_task(install_root: Path, name: str) -> dict:
+    """The owned unfinished checkpoint of one project ({} when none or no readable store). Read-only."""
+    store, _problem = _open_store(install_root)
+    if store is None:
+        return {}
+    try:
+        return _store_read(store, 'load_checkpoint', name) or {}
+    finally:
+        store.close()
+
+
+def _project_entry(install_root: Path, name: str) -> dict:
+    doc = _json_file(install_root / 'config.json') or {}
+    for entry in doc.get('projects') or []:
+        if isinstance(entry, dict) and entry.get('name') == name:
+            return entry
+    raise NotFound(f'unknown project {name!r}')
+
+
+RELEASE_NOTES_LIMIT = 20000
+
+
+def releases_list(install_root: Path) -> dict:
+    """GET releases: per project, the unfinished release (proposal, evidence, approval state), the release decision
+    and whether releases are enabled. Read-only; nothing here posts an approval."""
+    doc = _json_file(install_root / 'config.json')
+    entries = doc.get('projects') if isinstance(doc, dict) and isinstance(doc.get('projects'), list) else []
+    configs = [e for e in entries if isinstance(e, dict) and isinstance(e.get('name'), str)]
+    store, _problem = _open_store(install_root)
+    if store is None:
+        # No readable controller.db (not activated yet, or unreadable): every project is listed with no release state.
+        return {'releases': [_release_row(e, None, None) for e in configs], 'available': False}
+    try:
+        rows = [_release_row(e, _store_read(store, 'load_release', e['name']),
+                             _store_read(store, 'load_decision', e['name'])) for e in configs]
+    finally:
+        store.close()
+    return {'releases': rows, 'available': True}
+
+
+def _store_read(store, loader: str, *args):
+    """One read through an open Store; None when the value is unreadable (a corrupt row is null, never a 500). S5."""
+    import sqlite3
+    import storage
+    try:
+        return getattr(store, loader)(*args)
+    except (storage.StorageError, sqlite3.Error, ValueError, TypeError, KeyError, AttributeError):
+        return None
+
+
+def _release_row(entry: dict, current: dict | None, decision: dict | None) -> dict:
+    return {'project': entry['name'], 'repo': _text(entry.get('repo')), 'enabled': bool(entry.get('enabled', True)),
+            'release_enabled': _release_enabled(entry), 'release': _release_view(current) if current else None,
+            'decision': decision.get('outcome') if isinstance(decision, dict) else None}
+
+
+def _release_enabled(entry: dict) -> bool:
+    release = entry.get('release')
+    return bool(release.get('enabled', True)) if isinstance(release, dict) else True
+
+
+def _release_summary(coord: dict) -> dict:
+    """The short release view for /status and /projects polling (N2). The full view is in GET releases."""
+    return {'type': coord.get('type'), 'phase': coord.get('phase'), 'tag': coord.get('tag'), 'number': coord.get('number')}
+
+
+def _release_view(coord: dict) -> dict:
+    """One unfinished release: its identity, the qualification and request evidence, the version scope and notes.
+
+    The approval block is display only. It appears for a FEATURE release in the approval phase with a persisted
+    request; the phrase is the one the owner would post, and nothing here posts it.
+    """
+    import release_policy
+    qual = coord.get('qualification') if isinstance(coord.get('qualification'), dict) else {}
+    request = coord.get('request') if isinstance(coord.get('request'), dict) else None
+    tag = _text(coord.get('tag')) or _text(request.get('tag') if request else None)
+    # The controller binds approval to the candidate SHA (autonomy-controller.py). With no candidate there is no phrase
+    # the controller would accept, so approval is null (item 9): the qualification SHA is never used for it.
+    sha = _text(coord.get('candidate'))
+    approval = None
+    if coord.get('type') == 'FEATURE' and coord.get('phase') == 'approval' and request is not None and tag and sha:
+        approval = {'tag': tag, 'sha': sha, 'phrase': f'{release_policy.APPROVAL_RESPONSE} {tag} {sha}'}
+    notes = _text(coord.get('notes')) or ''
+    return {'type': coord.get('type'), 'phase': coord.get('phase'), 'number': coord.get('number'), 'tag': coord.get('tag'),
+            'candidate': coord.get('candidate'), 'baseline': coord.get('baseline'),
+            'qualification': {'sha': qual.get('sha'), 'run_id': qual.get('run_id')},
+            'request': request is not None, 'version_scope': list(coord.get('version_scope') or []),
+            'notes': notes[:RELEASE_NOTES_LIMIT], 'approval': approval}
+
+
+def _open_store(install_root: Path):
+    import lifecycle
+    import storage
+    return lifecycle._open_status_store(install_root / 'state' / storage.DB_NAME)
+
+
+def project_github_releases(install_root: Path, name: str) -> dict:
+    """GET projects/{name}/github-releases: the published GitHub releases of the project's repo (tag, name, date, draft).
+
+    gh only, read-only. The repository comes from config; nothing is fetched for an unknown project.
+    """
+    entry = _project_entry(install_root, _resolved_name(install_root, name))
+    repo = entry.get('repo')
+    if not isinstance(repo, str) or not _GH_REPO.fullmatch(repo):
+        raise ManagementError('the project has no valid repository')
+    data = _gh_json(['release', 'list', '--repo', repo, '--limit', '30', '--json', 'tagName,name,publishedAt,isDraft,isPrerelease'])
+    rows = [{'tag': _text(r.get('tagName')), 'name': _text(r.get('name')), 'published_at': _text(r.get('publishedAt')),
+             'draft': bool(r.get('isDraft')), 'prerelease': bool(r.get('isPrerelease'))}
+            for r in data if isinstance(r, dict)]
+    return {'project': entry['name'], 'releases': rows}
+
+
+def onboarding_status(install_root: Path) -> dict:
+    """GET onboarding: the last add record (state/onboarding.json) and the transient unit's state. Read-only."""
+    record = _json_file(install_root / 'state' / ONBOARDING_RECORD)
+    unit = unit_state(f'{ONBOARDING_UNIT}.service')
+    return {'record': record, 'unit': _unit_summary(unit)}
 
 
 def recovery_submit(install_root: Path, name: str) -> dict:

@@ -186,6 +186,22 @@ class OnboardingTests(unittest.TestCase):
         with patch.object(o,'gh',return_value=data),patch.object(o,'run') as run,self.assertRaises(ValueError):
             o.project_for('org/demo','org',{'projects':[{'project_owner':'ORG','project_number':5}]})
         run.assert_not_called()
+    def test_project_by_number_refuses_closed_and_contaminated_and_links_only_when_clean(self):
+        # S7: a closed Project is refused before any link.
+        with patch.object(o,'gh',return_value={'number':5,'closed':True,'url':'u'}),patch.object(o.c,'command') as cmd,self.assertRaises(ValueError):
+            o.project_for('org/demo','org',{'projects':[]},number=5)
+        cmd.assert_not_called()
+        # S7: contaminated items (another repository's Issue) are refused before the link.
+        foreign={'content':{'type':'Issue','url':'https://github.com/org/other/issues/1'}}
+        with patch.object(o,'gh',return_value={'number':5,'closed':False,'url':'u'}),patch.object(o.c.GitHubProject,'all_items',return_value=[foreign]),patch.object(o.c,'command') as cmd,self.assertRaises(ValueError):
+            o.project_for('org/demo','org',{'projects':[]},number=5)
+        cmd.assert_not_called()
+        # S7: the happy path links once and then ensures metadata.
+        with patch.object(o,'gh',return_value={'number':5,'closed':False,'url':'https://github.com/orgs/org/projects/5'}),patch.object(o.c.GitHubProject,'all_items',return_value=[]),patch.object(o.c,'command') as cmd,patch.object(o.c.GitHubProject,'ensure_metadata') as meta:
+            project,url=o.project_for('org/demo','org',{'projects':[]},number=5)
+        self.assertEqual(project.number,5)
+        cmd.assert_called_once_with(['gh','project','link','5','--owner','org','--repo','org/demo'],timeout=120)
+        meta.assert_called_once()
     def test_project_creation_resumes_by_exact_title(self):
         data={'projects':[{'title':'AutoController · org/demo','number':5,'url':'https://github.com/orgs/org/projects/5'}]}
         with patch.object(o,'gh',side_effect=[data]) as gh,patch.object(o.c.GitHubProject,'all_items',return_value=[]),patch.object(o.c,'command') as run,patch.object(o.c.GitHubProject,'ensure_metadata'):
@@ -630,6 +646,78 @@ class EnsureRequiredCheckTests(unittest.TestCase):
         self.assertIn('adding a protection ruleset',str(caught.exception))
         ask.assert_not_called()
         run.assert_not_called()
+
+    def test_a_second_add_with_onboarding_lock_held_leaves_the_running_record_and_exits_nonzero(self):
+        # Item 3: the second `add` must not overwrite a live `running` record. It raises (non-zero exit) with the
+        # message, never calls add_action, and leaves state/onboarding.json exactly as the first run wrote it.
+        import fcntl
+        root=Path(tempfile.mkdtemp())
+        (root/'state').mkdir(); record=root/'state'/'onboarding.json'
+        running='{"schema": 1, "status": "running", "url": "https://github.com/example-owner/one", "repo": null, "message": null, "at": 1.0}\n'
+        record.write_text(running,encoding='utf-8')
+        holder=root/'onboarding.lock'
+        with holder.open('a') as held:
+            fcntl.flock(held,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            with patch.object(o,'ROOT',root), patch.object(o,'add_action') as add, \
+                 patch.object(o.sys,'argv',['onboarding.py','add','https://github.com/example-owner/two','--yes']), \
+                 patch.dict(o.os.environ,{},clear=False):
+                o.os.environ.pop('OPENCODE_SESSION_ID',None)
+                with self.assertRaises(o.lifecycle.LifecycleError) as caught:
+                    o.main()
+        self.assertIn('another onboarding is running',str(caught.exception))
+        add.assert_not_called()
+        self.assertEqual(record.read_text(encoding='utf-8'),running)
+
+    def test_agent_session_refused_before_any_add_state_write(self):
+        # B1: `add` is refused inside an agent session before the record, the lock file or any gh/systemctl call.
+        root=Path(tempfile.mkdtemp())
+        with patch.object(o,'ROOT',root), patch.object(o,'add_action') as add, patch.object(o,'gh') as gh, \
+             patch.object(o.subprocess,'run') as run, patch.object(o.sys,'argv',['onboarding.py','add','https://github.com/example-owner/one','--yes']), \
+             patch.dict(o.os.environ,{'OPENCODE_SESSION_ID':'ses_test'}):
+            with self.assertRaises(o.lifecycle.LifecycleError) as caught:
+                o.main()
+        self.assertIn('onboarding add refused inside an agent session',str(caught.exception))
+        add.assert_not_called(); gh.assert_not_called(); run.assert_not_called()
+        self.assertFalse((root/'state').exists()); self.assertFalse((root/'onboarding.lock').exists())
+
+
+class AddFlagsAndRecordTests(unittest.TestCase):
+    """`add --yes` needs a URL; --add-ruleset and --project-number are add-only; the record runs -> completed|failed."""
+
+    def run_main(self, argv):
+        with patch('sys.argv',['onboarding.py']+argv), patch.object(o,'ROOT',Path(tempfile.mkdtemp())):
+            o.main()
+
+    def test_add_yes_without_a_url_is_refused_before_any_work(self):
+        with patch.object(o,'onboard') as onboard, patch.object(o,'add_action') as add:
+            with self.assertRaisesRegex(ValueError,'needs a repository URL'):
+                self.run_main(['add','--yes'])
+        onboard.assert_not_called(); add.assert_not_called()
+
+    def test_add_ruleset_and_project_number_are_refused_for_other_actions(self):
+        for argv in (['status','--add-ruleset'],['status','--project-number','3'],['update','--project-number','3']):
+            with self.subTest(argv=argv), patch.object(o,'lifecycle') as lifecycle:
+                with self.assertRaisesRegex(ValueError,'apply only to add'):
+                    self.run_main(argv)
+                lifecycle.update.assert_not_called()
+
+    def test_record_is_running_then_completed_with_the_repo(self):
+        root=Path(tempfile.mkdtemp())
+        args=Mock(url='https://github.com/example-owner/one',yes=True,add_ruleset=False,project_number=None)
+        with patch.object(o,'ROOT',root), patch.object(o,'onboard',return_value='example-owner/one'):
+            o.add_action(args, clock=lambda: 5.0)
+        record=json.loads((root/'state'/'onboarding.json').read_text())
+        self.assertEqual(record['status'],'completed'); self.assertEqual(record['repo'],'example-owner/one')
+        self.assertEqual(record['url'],'https://github.com/example-owner/one')
+
+    def test_a_failed_add_is_recorded_and_reraised(self):
+        root=Path(tempfile.mkdtemp())
+        args=Mock(url='https://github.com/example-owner/one',yes=True,add_ruleset=False,project_number=None)
+        with patch.object(o,'ROOT',root), patch.object(o,'onboard',side_effect=ValueError('owner declined')):
+            with self.assertRaisesRegex(ValueError,'owner declined'):
+                o.add_action(args, clock=lambda: 5.0)
+        record=json.loads((root/'state'/'onboarding.json').read_text())
+        self.assertEqual(record['status'],'failed'); self.assertIn('owner declined',record['message'])
 
 
 if __name__=='__main__':unittest.main()

@@ -139,28 +139,37 @@ future live check would confirm or correct each one.
 1. `gh auth status --hostname github.com` exit codes and the `auth login --web --scopes` argv.
 2. `gh api -i user` returns an `X-OAuth-Scopes` header, and `gh auth refresh --scopes` adds scopes.
 3. `gh auth setup-git` is accepted without side effects on the rest of the environment.
-4. `gh api repos/O/R` fields used by onboarding: `permissions.push`, `permissions.admin`, `has_issues`, `allow_*_merge`, `default_branch`, `owner.login`, `viewer_association`.
-5. Disabled issues on a repository can be enabled by a PATCH with `has_issues=true` for admins, and refused otherwise.
-6. `gh api --method POST repos/O/R/issues` returns the created issue with `author_association` and `user`.
-7. `gh project list --owner … --format json --limit 1000 --closed` shape, and the rule that a personal owner can only create Projects for the authenticated user.
-8. `gh project create` and `link` argument shapes, and the shape of the `repositoryOwner.projectV2.items` GraphQL nodes (`content.url`, `content.type`, `status`, `totalCount`).
-9. `gh project item-add` is idempotent for an Issue already in the Project. The fake treats a repeat as success; live GitHub may instead error.
-10. `gh project item-edit --single-select-option-id` and the status field id.
-11. The `--paginate --slurp` output is a list of pages. The fake returns one page, so pagination truncation is not exercised.
-12. Token environment variables (`GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`) are the only ones the `gh` CLI reads that would bypass the device flow.
-13. `git` insteadOf rewrites apply to clone, fetch and push but not to `remote.origin.url` config reads.
-14. The `opencode api` probe contract (`api GET /api/info`) and the role endpoints.
-15. `systemctl --user enable --now` and `restart` return nonzero on failure, and do not touch any unit other than the two AutoController user units.
-16. The `selector_signature` activity read (`repos/O/R/issues?state=all&sort=updated`) returns comments-independent fields the decider needs.
-17. The GraphQL Project items query returns `content.body` for each Issue node. The controller's board digest (`body_sha256`) depends on it; without it, body edits would not wake the selector.
-18. `POST repos/O/R/issues` returns `user.id` for the authenticated account. Bootstrap re-discovery for a non-trusted viewer depends on it (B-1).
-19. `GET repos/O/R/branches/B` returns `protected` and, when protected, `protection.required_status_checks` with `enforcement_level`, `contexts` and `checks`, readable without admin rights. Its `protected`/`protection` shape and `enforcement_level` values (`off`, `non_admins`, `everyone`) are assumed.
-20. `GET repos/O/R/rules/branches/B` lists only active rulesets, each `required_status_checks` rule carrying `ruleset_id`, and paginates as a list of pages. `GET repos/O/R/rulesets/ID` returns `enforcement` and `current_user_can_bypass` (`always`, `pull_requests_only`, `exempt`, `never`). The fake also treats `current_user_can_bypass` as present for every ruleset; live GitHub may omit it, which onboarding refuses.
-21. `POST repos/O/R/rulesets` with `--input -` and the body onboarding sends (`target: branch`, `bypass_actors: []`, `integration_id: 15368`, GitHub Actions) is accepted for a repository admin and rejected with a readable message on plans without rulesets. The fake returns 403 for non-admins and assigns ids incrementally.
-22. `GET repos/O/R/rulesets?includes_parents=false` lists the repository's own rulesets with `name` and `enforcement`, used to detect an owner-disabled ruleset named `AutoController required check`.
-23. Ref matching for `conditions.ref_name` follows GitHub's documented semantics: `include` and `exclude` patterns are evaluated against the branch; `~ALL` matches every branch; `~DEFAULT_BRANCH` matches only the default branch. The fake implements exactly these three forms. Other patterns (for example `refs/heads/feature/*`) never match in the fake, so a live ruleset using them could be classified differently.
-24. A POST whose `name` already exists in the repository's rulesets is rejected with HTTP 422. The fake returns 422 for this case; live GitHub's exact status and message are assumed, not checked. Onboarding refuses before the POST when a same-named ruleset exists, so this path is a defence, not the main path.
-25. Agent-session detection reuses the controller's `lifecycle.refuse_agent` markers (`OPENCODE_SESSION_ID` and `AUTONOMY_*`); the gate refuses before consent, so an agent cannot consent to a ruleset write.
+4. `gh auth login --web` and `gh auth refresh --scopes` print a one-time code and `https://github.com/login/device`. Both are
+   unverified: the fake prints the same two lines for each, and can hold either open with `state['device_hold_file']`
+   (its file exists while the sign-in is pending). Live refresh output is assumed to match login's.
+5. `gh project list --format json` and `gh release list --repo R --json ...` return the JSON rows the management code
+   reads. `release list` is a fake built from `state['releases']`. `gh project view N --format json` reports `closed`
+   (the fake returns it); that field is assumed, not checked live. These are assumptions to confirm live.
+6. `gh api user/repos?affiliation=owner,collaborator,organization_member&per_page=100` returns a list of repository
+   objects with `full_name`, `archived`, `private`, `default_branch` and `permissions.push`/`permissions.admin`. The
+   fake answers that exact path; live pagination beyond one page is not exercised.
+7. `gh api repos/O/R` fields used by onboarding: `permissions.push`, `permissions.admin`, `has_issues`, `allow_*_merge`, `default_branch`, `owner.login`, `viewer_association`.
+8. Disabled issues on a repository can be enabled by a PATCH with `has_issues=true` for admins, and refused otherwise.
+9. `gh api --method POST repos/O/R/issues` returns the created issue with `author_association` and `user`.
+10. `gh project list --owner … --format json --limit 1000 --closed` shape, and the rule that a personal owner can only create Projects for the authenticated user.
+11. `gh project create` and `link` argument shapes, and the shape of the `repositoryOwner.projectV2.items` GraphQL nodes (`content.url`, `content.type`, `status`, `totalCount`).
+12. `gh project item-add` is idempotent for an Issue already in the Project. The fake treats a repeat as success; live GitHub may instead error.
+13. `gh project item-edit --single-select-option-id` and the status field id.
+14. The `--paginate --slurp` output is a list of pages. The fake returns one page, so pagination truncation is not exercised.
+15. Token environment variables (`GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`) are the only ones the `gh` CLI reads that would bypass the device flow.
+16. `git` insteadOf rewrites apply to clone, fetch and push but not to `remote.origin.url` config reads.
+17. The `opencode api` probe contract (`api GET /api/info`) and the role endpoints.
+18. `systemctl --user enable --now` and `restart` return nonzero on failure, and do not touch any unit other than the two AutoController user units.
+19. The `selector_signature` activity read (`repos/O/R/issues?state=all&sort=updated`) returns comments-independent fields the decider needs.
+20. The GraphQL Project items query returns `content.body` for each Issue node. The controller's board digest (`body_sha256`) depends on it; without it, body edits would not wake the selector.
+21. `POST repos/O/R/issues` returns `user.id` for the authenticated account. Bootstrap re-discovery for a non-trusted viewer depends on it (B-1).
+22. `GET repos/O/R/branches/B` returns `protected` and, when protected, `protection.required_status_checks` with `enforcement_level`, `contexts` and `checks`, readable without admin rights. Its `protected`/`protection` shape and `enforcement_level` values (`off`, `non_admins`, `everyone`) are assumed.
+23. `GET repos/O/R/rules/branches/B` lists only active rulesets, each `required_status_checks` rule carrying `ruleset_id`, and paginates as a list of pages. `GET repos/O/R/rulesets/ID` returns `enforcement` and `current_user_can_bypass` (`always`, `pull_requests_only`, `exempt`, `never`). The fake also treats `current_user_can_bypass` as present for every ruleset; live GitHub may omit it, which onboarding refuses.
+24. `POST repos/O/R/rulesets` with `--input -` and the body onboarding sends (`target: branch`, `bypass_actors: []`, `integration_id: 15368`, GitHub Actions) is accepted for a repository admin and rejected with a readable message on plans without rulesets. The fake returns 403 for non-admins and assigns ids incrementally.
+25. `GET repos/O/R/rulesets?includes_parents=false` lists the repository's own rulesets with `name` and `enforcement`, used to detect an owner-disabled ruleset named `AutoController required check`.
+26. Ref matching for `conditions.ref_name` follows GitHub's documented semantics: `include` and `exclude` patterns are evaluated against the branch; `~ALL` matches every branch; `~DEFAULT_BRANCH` matches only the default branch. The fake implements exactly these three forms. Other patterns (for example `refs/heads/feature/*`) never match in the fake, so a live ruleset using them could be classified differently.
+27. A POST whose `name` already exists in the repository's rulesets is rejected with HTTP 422. The fake returns 422 for this case; live GitHub's exact status and message are assumed, not checked. Onboarding refuses before the POST when a same-named ruleset exists, so this path is a defence, not the main path.
+28. Agent-session detection reuses the controller's `lifecycle.refuse_agent` markers (`OPENCODE_SESSION_ID` and `AUTONOMY_*`); the gate refuses before consent, so an agent cannot consent to a ruleset write.
 
 **Security note.** Once a maintainer admits an outsider-authored Issue to the Project (for example by adding it manually), that author's later title, body and label edits can wake a new selection. Admission is the trust decision; the selector does not re-check the author.
 

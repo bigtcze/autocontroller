@@ -35,10 +35,12 @@ def gh(*args):
 
 
 def repo_url(value):
-    match = re.fullmatch(r'https://github\.com/([A-Za-z0-9][A-Za-z0-9-]*)/([A-Za-z0-9_.-]+?)(?:\.git)?/?',value.strip(),re.I)
-    if not match or match[2] in ('.','..'):
-        raise ValueError('Enter a GitHub repository URL, e.g. https://github.com/owner/repository')
-    return '/'.join(match.groups())
+    # One rule for CLI and web (S9): management.repo_url_parts owns the regex and the `.`/`..` refusal.
+    import management
+    try:
+        return management.repo_url_parts(value)
+    except management.ManagementError as exc:
+        raise ValueError('Enter a GitHub repository URL, e.g. https://github.com/owner/repository') from exc
 
 
 def identifier(repo):
@@ -151,9 +153,8 @@ def authorize():
         run('gh','auth','login','--hostname','github.com','--git-protocol','https','--web','--scopes','project,workflow')
     # Scope header contains only scope names. Never read/print the token.
     headers=c.command(['gh','api','-i','user'],timeout=30)
-    scope_line=next((line for line in headers.splitlines() if line.lower().startswith('x-oauth-scopes:')), '')
-    scopes={v.strip() for v in scope_line.partition(':')[2].split(',')}
-    if not {'repo','project','workflow'}.issubset(scopes):
+    import management
+    if not management.GITHUB_REQUIRED_SCOPES.issubset(management.github_scopes(headers)):
         run('gh','auth','refresh','--hostname','github.com','--scopes','repo,project,workflow')
     c.command(['gh','auth','setup-git','--hostname','github.com'],timeout=30)
     identity=gh('api','user')
@@ -221,14 +222,20 @@ def create_checkout(repo, branch, directory, user):
             raise ValueError('Local checkout is ahead of the remote; refusing to adopt it')
 
 
-def project_for(repo, owner, config):
+def project_for(repo, owner, config, number=None):
+    import management
     title=f'AutoController · {repo}'
-    data=gh('project','list','--owner',owner,'--format','json','--limit','1000','--closed')
-    projects=data.get('projects')
-    if not isinstance(projects,list) or data.get('totalCount',len(projects))>len(projects): raise ValueError('Project list truncated; refusing possible duplicate')
-    matches=[p for p in projects if p.get('title')==title]
-    if len(matches)>1 or (matches and matches[0].get('closed')): raise ValueError('Ambiguous or closed onboarding Project; resolve in GitHub')
-    p=matches[0] if matches else gh('project','create','--owner',owner,'--title',title,'--format','json')
+    if number is not None:
+        # An existing owner Project chosen by number: read it (never create), and refuse a closed or assigned one.
+        p=gh('project','view',str(number),'--owner',owner,'--format','json')
+        if not isinstance(p,dict) or p.get('closed'): raise ValueError('Project is closed or not readable; choose an open Project')
+    else:
+        data=gh('project','list','--owner',owner,'--format','json','--limit',str(management.PROJECT_LIST_LIMIT),'--closed')
+        projects=data.get('projects')
+        if not isinstance(projects,list) or data.get('totalCount',len(projects))>len(projects): raise ValueError('Project list truncated; refusing possible duplicate')
+        matches=[p for p in projects if p.get('title')==title]
+        if len(matches)>1 or (matches and matches[0].get('closed')): raise ValueError('Ambiguous or closed onboarding Project; resolve in GitHub')
+        p=matches[0] if matches else gh('project','create','--owner',owner,'--title',title,'--format','json')
     number=int(p['number'])
     if any(str(x.get('project_owner','')).lower()==owner.lower() and x.get('project_number')==number for x in config['projects']):
         raise ValueError('Project is already assigned to another repository')
@@ -380,7 +387,7 @@ def ensure_release_blocker_label(repo):
     releases.ensure_release_blocker_label(repo, c.gh_api_pages, c.command)
 
 
-def ensure_required_check(repo, branch, check, permissions, ask=input):
+def ensure_required_check(repo, branch, check, permissions, ask=input, add_ruleset=False):
     """Fail closed unless the default branch requires `check`. Adds one ruleset only with explicit consent and admin rights."""
     admin=bool(permissions.get('admin'))
     if protection_state(repo,branch,check,admin)=='enforced':
@@ -402,10 +409,14 @@ def ensure_required_check(repo, branch, check, permissions, ask=input):
     prompt=(f"Default branch '{branch}' does not require status check '{check}'. Onboarding can add a new repository ruleset "
             f"named '{RULESET_NAME}' on refs/heads/{branch} that requires '{check}' from GitHub Actions, with no bypass actors. "
             "Existing branch protection and rulesets stay unchanged. Add it? [y/N] ")
-    try:
-        answer=ask(prompt)
-    except EOFError:
-        answer=''
+    if add_ruleset:
+        # Explicit consent given on the command line (--add-ruleset), so the prompt is not shown.
+        answer='y'
+    else:
+        try:
+            answer=ask(prompt)
+        except EOFError:
+            answer=''
     if str(answer).strip().lower() not in ('y','yes'):
         raise ValueError(f"Default branch '{branch}' is not enforced; owner declined adding protection. Branch protection and rulesets were not changed. Owner action: require status check '{check}' on '{branch}' in GitHub, then rerun onboarding.")
     add_required_check_ruleset(repo,branch,check)
@@ -454,7 +465,7 @@ def import_issues(project):
         c.command(['gh','project','item-add',str(project.number),'--owner',project.owner,'--url',issue['html_url']],timeout=120)
 
 
-def onboard(url=None):
+def onboard(url=None, *, yes=False, add_ruleset=False, project_number=None):
     binary=opencode_binary()
     user=authorize()
     requested=repo_url(url or input('GitHub repository URL: '))
@@ -465,10 +476,10 @@ def onboard(url=None):
         warn_if_not_enforced(existing)
         print('Repository already configured. Resuming service.')
         run('systemctl','--user','enable','--now','autocontroller-runtime.service')
-        run('systemctl','--user','enable','--now','autocontroller.service'); return
+        run('systemctl','--user','enable','--now','autocontroller.service'); return existing['repo']
     # Show the material authorization once, before any remote mutation.
     print(f'AutoController will clone {requested}, create a dedicated GitHub Project, import open issues authored by the owner, members or collaborators, create a bootstrap issue, and autonomously run AI coding sessions and merge reviewed green PRs. Onboarding verifies that the default branch requires the \'required\' status check and adds a ruleset only with separate consent. Onboarding also creates the `release-blocker` label if it is absent. Existing branch protection is never weakened. An empty repository will receive a minimal first commit. AI and CI can incur costs.')
-    if input('Enable autonomous development? [y/N] ').strip().lower() not in ('y','yes'): raise ValueError('Setup cancelled; no repository mutation performed.')
+    if not yes and input('Enable autonomous development? [y/N] ').strip().lower() not in ('y','yes'): raise ValueError('Setup cancelled; no repository mutation performed.')
     # Start the managed runtime only if no server answers (a local user unit, no GitHub mutation), then check
     # its pinned version before repo_details, which may PATCH has_issues, and before any checkout.
     runtime_preflight(binary,info=ensure_runtime(binary))
@@ -479,9 +490,9 @@ def onboard(url=None):
     # The five native roles must match at this checkout's location before anything is enabled.
     runtime_preflight(binary,directory)
     # Controller-owned gate: work is unblocked only once the default branch requires the check.
-    ensure_required_check(repo,branch,REQUIRED_CHECK,info.get('permissions') or {})
+    ensure_required_check(repo,branch,REQUIRED_CHECK,info.get('permissions') or {},add_ruleset=add_ruleset)
     owner=info['owner']['login']
-    project,project_url=project_for(repo,owner,config)
+    project,project_url=project_for(repo,owner,config,number=project_number)
     bootstrap=find_or_create_bootstrap(repo,project.number,user)
     # Onboarding created or verified this issue itself, so it admits it explicitly
     # instead of depending on the author_association import rule. Idempotent on resume.
@@ -507,6 +518,7 @@ def onboard(url=None):
     run('systemctl','--user','enable','autocontroller.service')
     run('systemctl','--user','restart','autocontroller.service')
     print(f'\nOnboarded {repo}. Bootstrap issue: https://github.com/{repo}/issues/{bootstrap}\nBacklog: {project_url}\nEnable Renovate for this repository: https://github.com/apps/renovate\nUse autocontroller status and autocontroller logs to monitor startup. Add future real GitHub Issues to this Project; no manual Ready state is needed.')
+    return repo
 
 
 def install_root_arg(value):
@@ -820,6 +832,40 @@ def _positive_seconds(text: str) -> float:
     return value
 
 
+ONBOARDING_SCHEMA = 1
+
+
+def _write_onboarding(state_dir: Path, status: str, url, repo, message: str, at: float):
+    """state/onboarding.json, atomically, 0600. Written only by `add` (running -> completed|failed); the web reads it."""
+    import management
+    text = json.dumps({'schema': ONBOARDING_SCHEMA, 'status': status, 'url': url, 'repo': repo,
+                       'message': message, 'at': at}, sort_keys=True) + '\n'
+    management._write_private(state_dir / management.ONBOARDING_RECORD, text)
+
+
+def add_action(args, clock=time.time):
+    """`add` under onboarding.lock (taken by the caller): record running, then completed or failed. A failure before
+    this process wrote `running` cannot happen here, so the record is always this run's."""
+    state_dir=ROOT/'state'; state_dir.mkdir(mode=0o700,parents=True,exist_ok=True)
+    _write_onboarding(state_dir,'running',args.url,None,'running',clock())
+    try:
+        repo=onboard(args.url,yes=args.yes,add_ruleset=args.add_ruleset,project_number=args.project_number)
+    except BaseException as exc:
+        try:
+            _write_onboarding(state_dir,'failed',args.url,None,str(exc) or exc.__class__.__name__,clock())
+        except OSError:
+            pass  # the original failure is what the caller must see
+        raise
+    _write_onboarding(state_dir,'completed',args.url,repo,f'onboarded {repo}',clock())
+
+
+def _project_number_arg(text):
+    """argparse type for --project-number: a positive integer (GitHub Project numbers start at 1)."""
+    if not re.fullmatch(r'[1-9][0-9]{0,8}',str(text)):
+        raise argparse.ArgumentTypeError(f'not a Project number: {text!r}')
+    return int(text)
+
+
 def main():
     if len(sys.argv)>1 and sys.argv[1]=='roles':
         os.umask(0o077); roles_action(sys.argv[2:]); return
@@ -831,7 +877,9 @@ def main():
     parser.add_argument('--shared',action='store_true',help='memory inspect: search the shared scope instead')
     parser.add_argument('--force',action='store_true',help='remove: allow removing a project with an in-flight cycle (state files are kept)')
     parser.add_argument('--delete-local-data',action='store_true',help='remove: also delete the clean, fully pushed checkout and its state/projects entry')
-    parser.add_argument('--yes',action='store_true',help='skip the confirmation prompt (update/rollback/uninstall)')
+    parser.add_argument('--yes',action='store_true',help='skip the confirmation prompt (add/update/rollback/uninstall/apply)')
+    parser.add_argument('--add-ruleset',action='store_true',help='add: consent to the required-check ruleset when the default branch does not enforce it')
+    parser.add_argument('--project-number',type=_project_number_arg,default=None,help='add: use this existing owner Project (the onboarding Project is not created)')
     parser.add_argument('--tag',help='update to this stable vX.Y.Z release instead of the latest')
     parser.add_argument('--health-seconds',type=_positive_seconds,default=30,help='seconds the service must stay active after update/rollback (finite, > 0)')
     parser.add_argument('--purge',action='store_true',help='uninstall: also delete config.json and state/ (requires typing "purge")')
@@ -840,6 +888,10 @@ def main():
     parser.add_argument('--drain-timeout',type=_positive_seconds,default=lifecycle.DEFAULT_DRAIN_TIMEOUT,help='update/rollback/remove/uninstall: seconds to wait for workers to drain before stopping (default 3600; finite, > 0)')
     args=parser.parse_args()
     os.umask(0o077)
+    if args.action=='add' and args.yes and args.url is None:
+        raise ValueError('add --yes needs a repository URL: the URL prompt cannot be answered non-interactively')
+    if args.action!='add' and (args.add_ruleset or args.project_number is not None):
+        raise ValueError('--add-ruleset and --project-number apply only to add')
     if args.recover and args.action not in ('update','rollback'):
         raise ValueError('--recover applies to update and rollback only')
     if args.install_root is not None and not (args.recover and args.action in ('update','rollback')):
@@ -872,9 +924,17 @@ def main():
     if args.action=='recover':
         if args.url is None: raise lifecycle.LifecycleError('recover needs a project: autocontroller recover <project>')
         print(recover_action(args.url,yes=args.yes)); return
+    # `add` is the only action left here. Refused inside an agent session before any state write (B1).
+    lifecycle.refuse_agent(os.environ,'onboarding add')
+    state_dir=ROOT/'state'; state_dir.mkdir(mode=0o700,parents=True,exist_ok=True)
     with (ROOT/'onboarding.lock').open('a') as lock:
-        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        onboard(args.url)
+        try:
+            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            # Another onboarding (or a settings write) holds the lock. Leave the record alone: a live `running` record
+            # belongs to that run. The web's pre-check already refuses with 409 before this point (item 3).
+            raise lifecycle.LifecycleError('another onboarding is running (onboarding.lock is held); retry later') from exc
+        add_action(args)
 
 
 if __name__=='__main__':

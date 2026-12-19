@@ -13,7 +13,7 @@ import { useLogout, useSession } from '../api/queries';
 type NavItem = { path: string; labelKey: 'nav.overview' | 'nav.projects' | 'nav.sessions' | 'nav.aiAgents' |
   'nav.aiProviders' | 'nav.models' | 'nav.mcpServers' | 'nav.logs' | 'nav.releases' | 'nav.settings'; icon: LucideIcon };
 
-// The ten sections of the console, in order. Only Overview is implemented in this release; the rest are placeholders.
+// The ten sections of the console, in order. Sessions and Logs are placeholders; the other eight are implemented.
 export const NAV_ITEMS: NavItem[] = [
   { path: '/', labelKey: 'nav.overview', icon: LayoutDashboard },
   { path: '/projects', labelKey: 'nav.projects', icon: FolderKanban },

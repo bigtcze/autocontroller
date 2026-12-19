@@ -3,7 +3,10 @@ import { ApiError, api, csrfHeaders, unwrap, type CsrfResponse, type EngramRespo
   type ProviderConfigResponse, type ProviderOauthStart, type ProviderOauthState, type ProviderWrite,
   type ModelsResponse, type McpConfigResponse, type McpListResponse, type McpTestResponse, type McpToolsResponse,
   type McpWriteResponse, type Provider, type ProvidersResponse, type RolesResponse, type RuntimeResponse, type Schemas,
-  type SessionState, type SetupState, type StatusResponse } from './client';
+  type SessionState, type SetupState, type StatusResponse, type GithubStatus, type GithubConnect, type GithubAttempt,
+  type GithubRepositories, type GithubProjects, type OnboardingState, type OnboardingLaunch, type BacklogResponse,
+  type RecoveryResponse, type ReleasesResponse, type GithubReleasesResponse, type SettingsResponse,
+  type ApplyLaunch, type DiagnosticsResponse, type RecoveryRequestResponse } from './client';
 
 export const queryKeys = {
   setup: ['setup'] as const,
@@ -18,7 +21,14 @@ export const queryKeys = {
   roles: ['roles'] as const,
   mcp: ['mcp'] as const,
   mcpConfig: ['mcp-config'] as const,
+  github: ['github'] as const,
+  onboarding: ['onboarding'] as const,
+  releases: ['releases'] as const,
+  settings: ['settings'] as const,
 };
+
+/** Poll interval for a GitHub connect attempt, onboarding and a recovery request while they are pending. */
+export const LIVE_POLL_MS = 2_000;
 
 /** The first-run state. Setup is needed before login; it never requires a session. */
 export function useSetupState() {
@@ -543,5 +553,220 @@ export function useSaveMcpConfig(csrfToken: string | null) {
     mutationFn: (body: Schemas['McpConfigIn']) =>
       unwrap<McpConfigResponse>(api.PUT('/api/v1/mcp-config', { body, headers: csrfHeaders('PUT', csrfToken) })),
     onSuccess: () => invalidateMcp(queryClient),
+  });
+}
+
+// ---- GitHub connect, onboarding (#124). The connect attempt and onboarding are polled while pending; the GitHub
+// status is refetched when an attempt completes, so the connect panel and the onboarding form see the new state.
+
+export function useGithub() {
+  return useQuery({
+    queryKey: queryKeys.github,
+    queryFn: ({ signal }) => unwrap<GithubStatus>(api.GET('/api/v1/github', { signal })),
+    retry: false,
+  });
+}
+
+/** Starts a connect. Returns `connected` or a device code to show; the caller then polls the attempt. */
+export function useStartGithubConnect(csrfToken: string | null) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: () => unwrap<GithubConnect>(api.POST('/api/v1/github/connect', { headers: csrfHeaders('POST', csrfToken) })),
+    onSuccess: (data) => {
+      if (data.status === 'connected') {
+        void queryClient.invalidateQueries({ queryKey: queryKeys.github });
+      }
+    },
+  });
+}
+
+/** One connect attempt, polled every LIVE_POLL_MS while pending. A completed attempt refetches the GitHub status. */
+export function useGithubAttempt(attemptId: string | null) {
+  return useQuery({
+    queryKey: ['github-attempt', attemptId],
+    queryFn: ({ signal }) => unwrap<GithubAttempt>(api.GET('/api/v1/github/connect/{attempt}', {
+      params: { path: { attempt: attemptId ?? '' } },
+      signal,
+    })),
+    enabled: attemptId !== null,
+    retry: false,
+    refetchInterval: (state) => (state.state.data?.status === 'pending' ? LIVE_POLL_MS : false),
+  });
+}
+
+export function useCancelGithubConnect(attemptId: string, csrfToken: string | null) {
+  return useMutation({
+    mutationFn: () => unwrap<GithubAttempt>(api.DELETE('/api/v1/github/connect/{attempt}', {
+      params: { path: { attempt: attemptId } },
+      headers: csrfHeaders('DELETE', csrfToken),
+    })),
+  });
+}
+
+/** Repositories the signed-in account can onboard. Loaded when the onboarding form opens. */
+export function useGithubRepositories(enabled: boolean) {
+  return useQuery({
+    queryKey: ['github-repositories'],
+    queryFn: ({ signal }) => unwrap<GithubRepositories>(api.GET('/api/v1/github/repositories', { signal })),
+    enabled,
+    retry: false,
+  });
+}
+
+/** Projects of one owner, for the onboarding Project choice. Loaded once an owner is known. */
+export function useGithubProjects(owner: string | null) {
+  return useQuery({
+    queryKey: ['github-projects', owner],
+    queryFn: ({ signal }) => unwrap<GithubProjects>(api.GET('/api/v1/github/projects', {
+      params: { query: { owner: owner ?? '' } },
+      signal,
+    })),
+    enabled: owner !== null,
+    retry: false,
+  });
+}
+
+/** The latest onboarding record and its unit. Polled while a run is running. */
+export function useOnboarding() {
+  return useQuery({
+    queryKey: queryKeys.onboarding,
+    queryFn: ({ signal }) => unwrap<OnboardingState>(api.GET('/api/v1/onboarding', { signal })),
+    refetchInterval: (state) => (state.state.data?.record?.status === 'running' ? LIVE_POLL_MS : false),
+    retry: false,
+  });
+}
+
+/** Starts onboarding for one repository (POST). The caller sends only the explicit consent it collected. */
+export function useStartOnboarding(csrfToken: string | null) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (body: Schemas['OnboardingIn']) =>
+      unwrap<OnboardingLaunch>(api.POST('/api/v1/onboarding', { body, headers: csrfHeaders('POST', csrfToken) })),
+    onSuccess: () => void queryClient.invalidateQueries({ queryKey: queryKeys.onboarding }),
+  });
+}
+
+// ---- project detail, recovery, releases and settings (#124). Diagnostics are read-only; recovery is a POST that the
+// UI polls while pending. Settings writes use revision compare-and-set (409 means reload).
+
+/** Read-only diagnostics for one project (no confirmation: nothing changes). Loaded on demand. */
+export function useDiagnostics(name: string, enabled: boolean) {
+  return useQuery({
+    queryKey: ['diagnostics', name],
+    queryFn: ({ signal }) => unwrap<DiagnosticsResponse>(api.GET('/api/v1/projects/{name}/diagnostics', {
+      params: { path: { name } },
+      signal,
+    })),
+    enabled,
+    retry: false,
+  });
+}
+
+/** Recovery state for one project: the pending request and the latest result. Polled while a request is pending. */
+export function useRecovery(name: string) {
+  return useQuery({
+    queryKey: ['recovery', name],
+    queryFn: ({ signal }) => unwrap<RecoveryResponse>(api.GET('/api/v1/projects/{name}/recovery', {
+      params: { path: { name } },
+      signal,
+    })),
+    refetchInterval: (state) => (state.state.data?.pending ? LIVE_POLL_MS : false),
+    retry: false,
+  });
+}
+
+/** Requests recovery of one project (POST). The caller confirms first; the request is queued for the controller. */
+export function useRequestRecovery(name: string, csrfToken: string | null) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: () => unwrap<RecoveryRequestResponse>(api.POST('/api/v1/projects/{name}/recovery', {
+      params: { path: { name } },
+      headers: csrfHeaders('POST', csrfToken),
+    })),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['recovery', name] });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.status });
+    },
+  });
+}
+
+/** Backlog of one project: a live GitHub read, so it is never cached across visits (503 github_unavailable). */
+export function useBacklog(name: string) {
+  return useQuery({
+    queryKey: ['backlog', name],
+    queryFn: ({ signal }) => unwrap<BacklogResponse>(api.GET('/api/v1/projects/{name}/backlog', {
+      params: { path: { name } },
+      signal,
+    })),
+    gcTime: 0,
+    retry: false,
+  });
+}
+
+/** Releases across projects: the pending proposal per project, read from the coordinator state. */
+export function useReleases() {
+  return useQuery({
+    queryKey: queryKeys.releases,
+    queryFn: ({ signal }) => unwrap<ReleasesResponse>(api.GET('/api/v1/releases', { signal })),
+    retry: false,
+  });
+}
+
+/** Previous GitHub releases of one project. Loaded on demand (a live GitHub read). */
+export function useGithubReleases(name: string, enabled: boolean) {
+  return useQuery({
+    queryKey: ['github-releases', name],
+    queryFn: ({ signal }) => unwrap<GithubReleasesResponse>(api.GET('/api/v1/projects/{name}/github-releases', {
+      params: { path: { name } },
+      signal,
+    })),
+    enabled,
+    gcTime: 0,
+    retry: false,
+  });
+}
+
+export function useSettings() {
+  return useQuery({
+    queryKey: queryKeys.settings,
+    queryFn: ({ signal }) => unwrap<SettingsResponse>(api.GET('/api/v1/settings', { signal })),
+    retry: false,
+  });
+}
+
+/** Partial settings change (PATCH with revision). Refetches settings and the project list on success. */
+export function usePatchSettings(csrfToken: string | null) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (body: Schemas['SettingsPatchIn']) =>
+      unwrap<SettingsResponse>(api.PATCH('/api/v1/settings', { body, headers: csrfHeaders('PATCH', csrfToken) })),
+    onSuccess: (data) => {
+      queryClient.setQueryData<SettingsResponse>(queryKeys.settings, data);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.projects });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.status });
+    },
+  });
+}
+
+/** Full settings replacement (PUT with revision), used by the advanced JSON editor. */
+export function useReplaceSettings(csrfToken: string | null) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (body: Schemas['SettingsPutIn']) =>
+      unwrap<SettingsResponse>(api.PUT('/api/v1/settings', { body, headers: csrfHeaders('PUT', csrfToken) })),
+    onSuccess: (data) => {
+      queryClient.setQueryData<SettingsResponse>(queryKeys.settings, data);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.projects });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.status });
+    },
+  });
+}
+
+/** Starts an apply of pending changes (POST). Progress comes from the status snapshot. */
+export function useApply(csrfToken: string | null) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: () => unwrap<ApplyLaunch>(api.POST('/api/v1/apply', { headers: csrfHeaders('POST', csrfToken) })),
+    onSuccess: () => void queryClient.invalidateQueries({ queryKey: queryKeys.status }),
   });
 }

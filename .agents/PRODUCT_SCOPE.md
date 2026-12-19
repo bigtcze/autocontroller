@@ -41,8 +41,14 @@ Status: stable releases are published on GitHub (see the Releases page). Develop
 - **Web management backend** (`management.py`, `web_app.py`, `autocontroller-web.service`; #119, see
   [docs/WEB.md](../docs/WEB.md)): a local HTTP API for status, project diagnostics, recovery requests, logs, settings,
   native roles, and `apply` at a session boundary. One administrator with password login. The installer enables and
-  starts the web unit (outside `--install-only`). The web GUI (`web/`, #120) is implemented with Overview and account
-  screens only; the other sections are placeholders. Packaging it into releases is #127.
+  starts the web unit (outside `--install-only`). The web GUI (`web/`, #120) has Overview, account, Projects, Releases,
+  Settings, AI provider, agent, model and MCP pages; Sessions and Logs are placeholders. Packaging it into releases is #127.
+- **GUI management** (issue #124, see [docs/WEB.md](../docs/WEB.md)): GitHub connection through the `gh` device flow,
+  onboarding through `onboarding.py add` in a transient unit (`--yes`, `--add-ruleset`, `--project-number`), a Projects
+  view with pause/resume through the settings `enabled` flag and apply, project-detail Diagnose and confirmed Recovery,
+  settings forms plus advanced JSON, a Releases view (proposals, qualification run, the exact owner approval phrase for
+  display only) and the admitted backlog as read-only GitHub links. No approval, admission or gate bypass, no second
+  backlog or state machine.
 - **Bootstrap policy** (`bootstrap_policy.py`, `standards/GOLDEN_STANDARD.md`):
   versioned repository contract verified at the exact merged commit.
 - **Release artifacts** (`release_artifacts.py`, `.github/workflows/release.yml`;

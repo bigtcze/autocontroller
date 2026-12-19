@@ -126,3 +126,22 @@ export type McpWriteResponse = Schemas['McpWriteOut'];
 export type McpToolsResponse = Schemas['McpToolsOut'];
 export type McpTestResponse = Schemas['McpServerTestOut'];
 export type McpConfigResponse = Schemas['McpConfigOut'];
+export type GithubStatus = Schemas['GithubStatusOut'];
+export type GithubConnect = Schemas['GithubConnectOut'];
+export type GithubAttempt = Schemas['GithubAttemptOut'];
+export type GithubRepositories = Schemas['GithubRepositoriesOut'];
+export type GithubProjects = Schemas['GithubProjectsOut'];
+export type OnboardingState = Schemas['OnboardingOut'];
+export type OnboardingLaunch = Schemas['OnboardingLaunchOut'];
+export type BacklogResponse = Schemas['BacklogOut'];
+export type RecoveryResponse = Schemas['RecoveryOut'];
+export type ReleasesResponse = Schemas['ReleasesOut'];
+export type GithubReleasesResponse = Schemas['GithubReleasesOut'];
+export type SettingsResponse = Schemas['SettingsOut'];
+export type ApplyLaunch = Schemas['ApplyLaunchOut'];
+
+// Diagnostics and the recovery request return open objects in the contract (no named schema), so their types come
+// from the generated operation response, not from a handwritten shape.
+type JsonResponse<Op> = Op extends { responses: { 200: { content: { 'application/json': infer B } } } } ? B : never;
+export type DiagnosticsResponse = JsonResponse<paths['/api/v1/projects/{name}/diagnostics']['get']>;
+export type RecoveryRequestResponse = JsonResponse<paths['/api/v1/projects/{name}/recovery']['post']>;

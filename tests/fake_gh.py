@@ -31,7 +31,7 @@ DEFAULT_STATUS = ['Todo', 'In Progress', 'Done']
 VALUE_OPTIONS = {'--method', '-X', '-f', '-F', '-H', '--owner', '--format', '--limit',
                  '--title', '--repo', '--url', '--scopes', '--hostname', '--git-protocol',
                  '--id', '--project-id', '--field-id', '--single-select-option-id',
-                 '--dir', '--pattern', '--input', '--color', '--description'}
+                 '--dir', '--pattern', '--input', '--color', '--description', '--json'}
 BOOL_OPTIONS = {'-i', '--paginate', '--slurp', '--closed', '--web'}
 OWNER_PROJECT_FIELD = re.compile(r'\.\.\.\s*on\s+ProjectV2Owner\s*\{\s*projectV2\(')
 
@@ -141,16 +141,30 @@ def auth(argv: list[str], state: dict) -> str:
             raise Unsupported(' '.join(argv))
         if state.get('login_fail'):
             raise Fail(1, 'Authentication aborted by user during the device flow')
+        # The device flow prints the one-time code and the URL; a test may hold the sign-in open with a flag file.
+        device = state.get('device', {'code': 'ABCD-1234', 'url': 'https://github.com/login/device'})
+        hold = state.get('device_hold_file')
+        if hold and os.path.exists(hold):
+            raise Fail(1, 'device flow held')  # the test keeps the sign-in pending until it removes the flag
+        if hold:
+            Path(hold).write_text('pending', encoding='utf-8')
         state['logged_in'] = True
         state['scopes'] = sorted(split_scopes(opts['--scopes']))
-        return ''
+        return f"First copy your one-time code: {device['code']}\nOpen {device['url']} in your browser\n"
     if sub == 'refresh':
         if not state.get('logged_in'):
             raise Fail(1, 'You are not logged in to any GitHub hosts')
         if state.get('refresh_fail'):
             raise Fail(1, 'Authentication refresh was aborted by the user')
+        # Refresh is a device flow too: it prints the code and URL, and a test may hold it with device_hold_file.
+        device = state.get('device', {'code': 'ABCD-1234', 'url': 'https://github.com/login/device'})
+        hold = state.get('device_hold_file')
+        if hold and os.path.exists(hold):
+            raise Fail(1, 'device flow held')
+        if hold:
+            Path(hold).write_text('pending', encoding='utf-8')
         state['scopes'] = sorted(set(state.get('scopes', [])) | split_scopes(opts.get('--scopes', '')))
-        return ''
+        return f"First copy your one-time code: {device['code']}\nOpen {device['url']} in your browser\n"
     if sub == 'setup-git':
         if not state.get('logged_in'):
             raise Fail(1, 'You are not logged into any GitHub hosts')
@@ -458,6 +472,17 @@ def git_ref_api(path: str, state: dict) -> str:
     return json.dumps({'ref': f'refs/tags/{tag}', 'object': {'type': 'commit', 'sha': sha}}) + '\n'
 
 
+def release_list(args: list[str], state: dict) -> str:
+    """`gh release list --repo R --json ...`: published and draft releases of the fixture repo, as JSON rows."""
+    positional, opts, _, _ = parse(args)
+    if '--repo' not in opts or '--json' not in opts:
+        raise Unsupported('release list ' + ' '.join(args))
+    rows = [{'tagName': tag, 'name': r.get('name', tag), 'publishedAt': r.get('published_at', ''),
+             'isDraft': bool(r.get('draft')), 'isPrerelease': bool(r.get('prerelease'))}
+            for tag, r in state.get('releases', {}).items()]
+    return json.dumps(rows) + '\n'
+
+
 def release_cmd(args: list[str], state: dict) -> str:
     """`gh release download <tag> --repo R --dir D --pattern NAME`: copy the named asset file."""
     if not args or args[0] != 'download':
@@ -501,6 +526,8 @@ def handle(argv: list[str], state: dict, body: str | None = None) -> str:
             raise Fail(1, f'HTTP 422: label {positional[0]!r} already exists')
         repo.setdefault('labels', []).append(positional[0])
         return ''
+    if argv[0] == 'release' and len(argv) > 1 and argv[1] == 'list':
+        return release_list(argv[2:], state)
     if argv[0] == 'release' and len(argv) > 1:
         return release_cmd(argv[1:], state)
     raise Unsupported(' '.join(argv))

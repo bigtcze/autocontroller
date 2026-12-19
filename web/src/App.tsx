@@ -11,9 +11,13 @@ import { ProvidersPage } from './pages/ProvidersPage';
 import { ModelsPage } from './pages/ModelsPage';
 import { AgentsPage } from './pages/AgentsPage';
 import { McpServersPage } from './pages/McpServersPage';
+import { ProjectsPage } from './pages/ProjectsPage';
+import { ProjectDetailPage } from './pages/ProjectDetailPage';
+import { ReleasesPage } from './pages/ReleasesPage';
+import { SettingsPage } from './pages/SettingsPage';
 
 /** Nav paths that have their own route above; every other nav path is a placeholder. */
-const IMPLEMENTED = new Set(['/', '/ai-providers', '/ai-agents', '/models', '/mcp-servers']);
+const IMPLEMENTED = new Set(['/', '/projects', '/ai-providers', '/ai-agents', '/models', '/mcp-servers', '/releases', '/settings']);
 
 /**
  * Gate: first run shows setup, a signed-out user sees login, and only a live session reaches the console.
@@ -53,6 +57,10 @@ export function App() {
         <Route path="ai-agents" element={<AgentsPage />} />
         <Route path="models" element={<ModelsPage />} />
         <Route path="mcp-servers" element={<McpServersPage />} />
+        <Route path="projects" element={<ProjectsPage />} />
+        <Route path="projects/:name" element={<ProjectDetailPage />} />
+        <Route path="releases" element={<ReleasesPage />} />
+        <Route path="settings" element={<SettingsPage />} />
         {NAV_ITEMS.filter((item) => !IMPLEMENTED.has(item.path)).map((item) => (
           <Route key={item.path} path={item.path.slice(1)} element={<PlaceholderPage labelKey={item.labelKey} />} />
         ))}

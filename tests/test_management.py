@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import sqlite3
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -426,6 +427,27 @@ class SettingsTests(unittest.TestCase):
                                 {'projects': {'example-project': {'enabled': False}}})
         self.assertEqual((self.root / 'config.json').read_bytes(), before)
 
+    def test_pause_and_resume_toggle_enabled_and_zero_enabled_is_still_refused(self):
+        # Pause/resume is PATCH settings on `enabled` (the apply step is separate). Two projects: one may pause,
+        # and resuming it restores enabled. The last enabled project can never be paused through settings.
+        second = {**_project(), 'name': 'second-project', 'repo': 'example-owner/second-project', 'project_number': 8,
+                  'directory': str(self.root / 'second-project')}
+        self.write({**self.config, 'projects': [_project(), second]})
+        current = mgmt.read_settings(self.root)
+        paused = mgmt.patch_settings(self.root, current['revision'], {'projects': {'second-project': {'enabled': False}}})
+        by_name = {p['name']: p for p in paused['config']['projects']}
+        self.assertIs(by_name['second-project']['enabled'], False)
+        self.assertIs(by_name['example-project']['enabled'], True)
+        resumed = mgmt.patch_settings(self.root, paused['revision'], {'projects': {'second-project': {'enabled': True}}})
+        by_name = {p['name']: p for p in resumed['config']['projects']}
+        self.assertIs(by_name['second-project']['enabled'], True)
+        # Pausing the only enabled project is refused and leaves config.json byte-identical.
+        before = (self.root / 'config.json').read_bytes()
+        with self.assertRaises(mgmt.SettingsError):
+            mgmt.patch_settings(self.root, resumed['revision'],
+                                {'projects': {'example-project': {'enabled': False}, 'second-project': {'enabled': False}}})
+        self.assertEqual((self.root / 'config.json').read_bytes(), before)
+
     def test_put_removing_a_project_is_refused(self):
         current = mgmt.read_settings(self.root)
         body = json.loads(json.dumps(current['config']))
@@ -473,6 +495,74 @@ class SettingsTests(unittest.TestCase):
             mgmt.patch_settings(self.root, current['revision'], {'poll_seconds': 90})
         self.assertEqual((self.root / 'config.json').read_bytes(), before)
 
+    def test_a_null_in_a_patch_removes_the_key_at_any_depth_and_the_result_validates(self):
+        # Item 1 (RFC 7396): null deletes the key so the controller's default applies; storing null broke pr_ci_state.
+        self.write({**self.config, 'projects': [{**_project(), 'required_check': 'ci',
+                                                'release': {'enabled': True, 'blocker_label': 'blocker'}}]})
+        current = mgmt.read_settings(self.root)
+        mgmt.patch_settings(self.root, current['revision'], {
+            'agent': None,
+            'projects': {'example-project': {'required_check': None, 'release': {'blocker_label': None}}}})
+        disk = self.read_disk()
+        self.assertNotIn('agent', disk)
+        project = disk['projects'][0]
+        self.assertNotIn('required_check', project)
+        self.assertEqual(project['release'], {'enabled': True})
+        mgmt._validated(self.root, disk)  # the result still passes the controller's validation
+
+    def test_a_null_that_would_change_meaning_or_widen_access_is_refused_and_nothing_is_written(self):
+        # Problems 1-3: a null inside a list, web.* keys, a bool or object key, and an absent key are refused (422).
+        self.write({**self.config, 'conflicting_services': ['a.service'],
+                    'projects': [{**_project(), 'release': {'enabled': True}, 'enabled': False}]})
+        current = mgmt.read_settings(self.root)
+        before = (self.root / 'config.json').read_bytes()
+        refused = [
+            {'web': {'bind': None}}, {'web': {'port': None}},                       # web.* is never cleared
+            {'conflicting_services': ['a.service', None]},                          # a null inside a list
+            {'x_list': [{'a': 1, 'b': None}]},                                      # a null in an object in a list
+            {'projects': {'example-project': {'enabled': None}}},                   # a bool: would resume the project
+            {'projects': {'example-project': {'release': {'enabled': None}}}},      # a bool: would re-enable releases
+            {'projects': {'example-project': {'release': None}}},                   # an object: would re-enable releases
+            {'projects': {'example-project': {'base_branch': None}}},               # absent key: nothing to clear
+            {'nonexistent_key': None},                                              # absent top-level key
+        ]
+        for changes in refused:
+            with self.subTest(changes=changes), self.assertRaises(mgmt.SettingsError):
+                mgmt.patch_settings(self.root, current['revision'], changes)
+        self.assertEqual((self.root / 'config.json').read_bytes(), before)
+
+    def test_put_refuses_a_new_null_and_a_null_in_a_list_but_keeps_an_existing_null(self):
+        # Problem 4: PUT stores a null only where the current document already holds one. The controller accepts
+        # release_decision_model: null, so an existing null there round-trips; a new required_check: null does not.
+        self.write({**self.config, 'release_decision_model': None,
+                    'projects': [{**_project(), 'required_check': 'ci', 'conflicting_services': ['a.service']}]})
+        current = mgmt.read_settings(self.root)
+        body = json.loads(json.dumps(current['config']))
+        after_round_trip = mgmt.put_settings(self.root, current['revision'], body)  # existing null: accepted
+        self.assertIsNone(self.read_disk()['release_decision_model'])
+        before = (self.root / 'config.json').read_bytes()
+        new_null = [
+            lambda b: b['projects'][0].__setitem__('required_check', None),
+            lambda b: b['projects'][0].__setitem__('base_branch', None),
+            lambda b: b['projects'][0]['conflicting_services'].append(None),
+        ]
+        for edit in new_null:
+            body = json.loads(json.dumps(after_round_trip['config']))
+            edit(body)
+            with self.subTest(edit=edit), self.assertRaises(mgmt.SettingsError):
+                mgmt.put_settings(self.root, after_round_trip['revision'], body)
+        self.assertEqual((self.root / 'config.json').read_bytes(), before)
+
+    def test_a_null_on_an_identity_field_is_still_refused_and_nothing_is_written(self):
+        current = mgmt.read_settings(self.root)
+        before = (self.root / 'config.json').read_bytes()
+        for changes in ({'projects': {'example-project': {'repo': None}}},
+                        {'projects': {'example-project': {'project_number': None}}},
+                        {'opencode': None}):
+            with self.subTest(changes=changes), self.assertRaises(mgmt.SettingsError):
+                mgmt.patch_settings(self.root, current['revision'], changes)
+        self.assertEqual((self.root / 'config.json').read_bytes(), before)
+
     def test_patch_of_a_nested_release_key_keeps_its_siblings_and_replaces_lists(self):
         release = {'enabled': True, 'workflow': 'release-main.yml', 'required_assets': ['a.tar.gz', 'b.tar.gz']}
         self.write({**self.config, 'projects': [{**_project(), 'release': release}]})
@@ -495,7 +585,7 @@ class SettingsTests(unittest.TestCase):
         current = mgmt.read_settings(self.root)
         before = (self.root / 'config.json').read_bytes()
         release = {'enabled': True}
-        bad = [{'poll_seconds': 'soon'}, {'poll_seconds': True}, {'poll_seconds': None}, {'poll_seconds': 0},
+        bad = [{'poll_seconds': 'soon'}, {'poll_seconds': True}, {'poll_seconds': 0},
                {'retry_max_seconds': -5}, {'drain_timeout_seconds': -1}, {'log_keep_count': 'x'},
                {'poll_seconds': float('inf')}, {'release_decision_timeout_seconds': float('-inf')},
                {'projects': {'example-project': {'release': {**release, 'maintenance_days': 'abc'}}}},
@@ -504,6 +594,9 @@ class SettingsTests(unittest.TestCase):
             with self.subTest(changes=changes), self.assertRaises(mgmt.SettingsError):
                 mgmt.patch_settings(self.root, current['revision'], changes)
         self.assertEqual((self.root / 'config.json').read_bytes(), before)
+        # A null for a numeric setting is not stored: the key is removed, the controller default applies, and it validates.
+        mgmt.patch_settings(self.root, current['revision'], {'poll_seconds': None})
+        self.assertNotIn('poll_seconds', self.read_disk())
 
 
 class ProjectLogTests(unittest.TestCase):
@@ -855,8 +948,31 @@ class ApplyLaunchTests(unittest.TestCase):
              mock.patch.object(mgmt.subprocess, 'run', side_effect=timed_out):
             with self.assertRaises(mgmt.RuntimeUnavailable):
                 mgmt.apply_launch(root)
-        self.assertEqual(seen['timeout'], mgmt.APPLY_LAUNCH_TIMEOUT)
-        self.assertGreater(mgmt.APPLY_LAUNCH_TIMEOUT, 0)
+        self.assertLessEqual(seen['timeout'], mgmt.WEB_BUDGET_SECONDS)
+        self.assertGreater(seen['timeout'], 0)
+
+    def test_the_post_failure_unit_read_uses_the_remaining_deadline_not_a_fresh_ten_seconds(self):
+        # Item 2: after a failed systemd-run, the second unit_state read is bounded by what is left of the one deadline.
+        from unittest import mock
+        import subprocess
+        root = Path(tempfile.mkdtemp(prefix='ac-apply-launch-'))
+        self.addCleanup(shutil.rmtree, root, True)
+        clock = [0.0]
+        reads = []
+
+        def read(unit, timeout):
+            reads.append(timeout)
+            clock[0] += 9.0  # the first read and the failed launch together spend most of the budget
+            return None
+
+        failed = subprocess.CompletedProcess(['systemd-run'], 1, '', 'refused')
+        with mock.patch.object(mgmt, 'unit_state', side_effect=read), \
+             mock.patch.object(mgmt.time, 'monotonic', side_effect=lambda: clock[0]), \
+             mock.patch.object(mgmt.subprocess, 'run', return_value=failed):
+            with self.assertRaises(mgmt.RuntimeUnavailable):
+                mgmt._transient_launch(mgmt.APPLY_UNIT, ['true'], 'an apply', deadline=mgmt.WEB_BUDGET_SECONDS)
+        self.assertEqual(len(reads), 2)
+        self.assertLessEqual(reads[1], mgmt.WEB_BUDGET_SECONDS - 9.0 + 1e-6)
 
     def test_missing_systemd_run_is_unavailable_not_a_crash(self):
         from unittest import mock
@@ -2571,6 +2687,519 @@ class McpServerTests(unittest.TestCase):
         with mock.patch.object(mgmt, 'runtime_call', side_effect=read):
             out = mgmt.providers_list(self.root)
         self.assertEqual([p['id'] for p in out['providers']], ['groq'])
+
+
+FAKE_GH_SCRIPT = r'''#!/usr/bin/env python3
+"""Test stand-in for gh used by GitHub management tests. Behaviour is chosen by $FAKE_GH_MODE."""
+import json, os, sys, time
+args = sys.argv[1:]
+mode = os.environ.get('FAKE_GH_MODE', 'ok')
+if args[:2] == ['auth', 'status']:
+    sys.exit(1 if mode in ('logged_out', 'bad_url', 'no_code') else 0)
+if args[:2] == ['auth', 'refresh']:
+    print('First copy your one-time code: WXYZ-9876')
+    print('Open https://github.com/login/device in your browser')
+    sys.stdout.flush()
+    time.sleep(float(os.environ.get('FAKE_GH_HOLD', '0')))
+    sys.exit(0)
+if args[:2] == ['auth', 'login']:
+    if mode == 'bad_url':
+        print('Open https://evil.example.com/device and enter ABCD-1234')
+    elif mode == 'no_code':
+        print('no device code here')
+    else:
+        print('First copy your one-time code: WXYZ-9876')
+        print('Open https://github.com/login/device in your browser')
+    sys.stdout.flush()
+    time.sleep(float(os.environ.get('FAKE_GH_HOLD', '0')))
+    sys.exit(0)
+if args[:2] == ['api', '-i']:
+    scopes = 'repo' if mode == 'missing_scopes' else 'repo, project, workflow'
+    print(f'HTTP/2.0 200 OK\r\nX-OAuth-Scopes: {scopes}\r\n\r\n{{}}')
+    sys.exit(0)
+if args[:2] == ['api', 'user/repos?affiliation=owner,collaborator,organization_member&per_page=100']:
+    if mode == 'logged_out':
+        sys.stderr.write('HTTP 401: Requires authentication\n')
+        sys.exit(1)
+    print(json.dumps([{'full_name': 'example-owner/one', 'archived': False, 'private': True, 'default_branch': 'main',
+                       'permissions': {'push': True, 'admin': False}},
+                      {'full_name': 'example-owner/old', 'archived': True, 'private': False, 'default_branch': 'main',
+                       'permissions': {'push': True, 'admin': True}},
+                      {'full_name': 'example-owner/readonly', 'archived': False, 'private': False, 'default_branch': 'main',
+                       'permissions': {'push': False, 'admin': False}}]))
+    sys.exit(0)
+if args[:2] == ['project', 'list']:
+    print(json.dumps({'projects': [{'number': 3, 'title': 'Board', 'url': 'https://github.com/orgs/example-owner/projects/3', 'closed': False},
+                                   {'number': 4, 'title': 'Old', 'url': 'x', 'closed': True}],
+                      'totalCount': 500 if mode == 'truncated' else 2}))
+    sys.exit(0)
+if args[:2] == ['release', 'list']:
+    print(json.dumps([{'tagName': 'v1.2.0', 'name': 'v1.2.0', 'publishedAt': '2026-01-02T00:00:00Z',
+                       'isDraft': False, 'isPrerelease': False}]))
+    sys.exit(0)
+sys.stderr.write('fake gh: unsupported ' + ' '.join(args) + '\n')
+sys.exit(4)
+'''
+
+
+class GitHubManagementTests(unittest.TestCase):
+    """GitHub status, device flow, repositories, projects and releases through a fake gh on PATH (never the real CLI)."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix='ac-github-'))
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.bin = self.root / 'bin'
+        self.bin.mkdir()
+        gh = self.bin / 'gh'
+        gh.write_text(FAKE_GH_SCRIPT, encoding='utf-8')
+        gh.chmod(0o755)
+        self.env = mock.patch.dict(os.environ, {'PATH': f'{self.bin}{os.pathsep}/usr/bin:/bin', 'FAKE_GH_MODE': 'ok'})
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        gh_binary = mock.patch.object(mgmt, 'GH_BINARY', str(gh))
+        gh_binary.start()
+        self.addCleanup(gh_binary.stop)
+        for token in ('GH_TOKEN', 'GITHUB_TOKEN'):
+            os.environ.pop(token, None)
+        mgmt._GH_ATTEMPTS.clear()
+        self.addCleanup(mgmt._GH_ATTEMPTS.clear)
+
+    def test_status_reports_scopes_and_missing_scopes_never_a_token(self):
+        status = mgmt.github_status()
+        self.assertTrue(status['logged_in'])
+        self.assertTrue(status['ok'])
+        self.assertEqual(status['missing_scopes'], [])
+        self.assertEqual(sorted(status['scopes']), ['project', 'repo', 'workflow'])
+
+    def test_logged_out_reports_all_required_scopes_missing(self):
+        os.environ['FAKE_GH_MODE'] = 'logged_out'
+        status = mgmt.github_status()
+        self.assertFalse(status['logged_in'])
+        self.assertEqual(status['missing_scopes'], sorted(mgmt.GITHUB_REQUIRED_SCOPES))
+
+    def test_a_temporary_token_is_reported_and_refuses_connect(self):
+        with mock.patch.dict(os.environ, {'GH_TOKEN': 'ghp_example_not_real'}):
+            self.assertTrue(mgmt.github_status()['token_env'])
+            with self.assertRaises(mgmt.GitHubRefusal):
+                mgmt.github_connect_start()
+
+    def test_connect_returns_code_and_the_github_device_url_only(self):
+        os.environ['FAKE_GH_MODE'] = 'logged_out'
+        start = mgmt.github_connect_start()
+        self.assertEqual(start['status'], 'pending')
+        self.assertEqual(start['code'], 'WXYZ-9876')
+        self.assertEqual(start['url'], 'https://github.com/login/device')
+        self.assertIn('attempt_id', start)
+        # ready fires on the code and URL (S1), before gh exits: wait for the exit, then poll.
+        mgmt._GH_ATTEMPTS[start['attempt_id']]['proc'].wait(timeout=10)
+        self.assertEqual(mgmt.github_connect_status(start['attempt_id'])['status'], 'completed')
+
+    def test_an_account_already_signed_in_with_every_scope_is_connected_without_a_sign_in(self):
+        self.assertEqual(mgmt.github_connect_start(), {'status': 'connected'})
+        self.assertEqual(mgmt._GH_ATTEMPTS, {})
+
+    def test_an_account_missing_scopes_is_refreshed_through_a_device_attempt(self):
+        # B2: refresh is a device flow. It returns a pending attempt with the code and URL, and the sign-in is held
+        # open (it is not run through _gh, which would kill it at the call timeout).
+        os.environ['FAKE_GH_MODE'] = 'missing_scopes'
+        os.environ['FAKE_GH_HOLD'] = '30'
+        self.addCleanup(os.environ.pop, 'FAKE_GH_HOLD', None)
+        with mock.patch.object(mgmt, '_gh', wraps=mgmt._gh) as gh:
+            start = mgmt.github_connect_start()
+        self.assertEqual(start['status'], 'pending')
+        self.assertEqual(start['code'], 'WXYZ-9876')
+        self.assertEqual(start['url'], 'https://github.com/login/device')
+        self.assertNotIn(['auth', 'refresh'], [c.args[0][:2] for c in gh.call_args_list])
+        attempt = mgmt._GH_ATTEMPTS[start['attempt_id']]
+        self.assertEqual(attempt['proc'].args, [mgmt.GH_BINARY, 'auth', 'refresh', '--hostname', 'github.com',
+                                                '--scopes', 'repo,project,workflow'])
+        self.assertIsNone(attempt['proc'].poll(), 'the refresh must still be running, not killed at 8 s')
+        self.assertEqual(mgmt.github_connect_cancel(start['attempt_id'])['status'], 'cancelled')
+
+    def test_an_abandoned_attempt_that_exited_or_expired_does_not_wedge_a_reconnect(self):
+        # B3: nobody polls the first attempt. Once gh exits, the next start settles it and succeeds (no 409).
+        os.environ['FAKE_GH_MODE'] = 'logged_out'
+        os.environ['FAKE_GH_HOLD'] = '0'
+        first = mgmt.github_connect_start()
+        mgmt._GH_ATTEMPTS[first['attempt_id']]['proc'].wait(timeout=10)
+        second = mgmt.github_connect_start()
+        self.assertNotEqual(second['attempt_id'], first['attempt_id'])
+        self.assertEqual(mgmt._GH_ATTEMPTS[first['attempt_id']]['state'], 'completed')
+        mgmt.github_connect_cancel(second['attempt_id'])
+        # An attempt past its deadline is expired and killed by the sweep, not left pending.
+        os.environ['FAKE_GH_HOLD'] = '30'
+        held = mgmt.github_connect_start()
+        mgmt._GH_ATTEMPTS[held['attempt_id']]['deadline'] = 0.0
+        third = mgmt.github_connect_start()
+        self.assertEqual(mgmt._GH_ATTEMPTS[held['attempt_id']]['state'], 'expired')
+        self.assertIsNotNone(mgmt._GH_ATTEMPTS[held['attempt_id']]['proc'].poll())
+        mgmt.github_connect_cancel(third['attempt_id'])
+
+    def test_onboarding_launch_shares_one_deadline_so_a_slow_status_leaves_less_for_systemd_run(self):
+        # Item 2: the GitHub pre-check spends part of one WEB_BUDGET_SECONDS deadline; systemd-run gets what remains.
+        root = self.root / 'install-deadline'
+        root.mkdir()
+        seen = {}
+        clock = [100.0]
+
+        def slow_status():
+            clock[0] += 8.0  # the status read takes its full two-call worst case
+            return {'ok': True}
+
+        def record(argv, **kw):
+            seen['timeout'] = kw['timeout']
+            return subprocess.CompletedProcess(argv, 0, '', '')
+
+        with mock.patch.object(mgmt, 'github_status', side_effect=slow_status), \
+             mock.patch.object(mgmt, 'unit_state', return_value=None), \
+             mock.patch.object(mgmt.time, 'monotonic', side_effect=lambda: clock[0]), \
+             mock.patch.object(mgmt.subprocess, 'run', side_effect=record):
+            mgmt.onboarding_launch(root, 'https://github.com/example-owner/one')
+        self.assertLessEqual(seen['timeout'], mgmt.WEB_BUDGET_SECONDS - 8.0 + 1e-6)
+
+    def test_connect_status_calls_are_bounded_so_the_connect_worst_case_is_under_15_seconds(self):
+        # Item 2: the connect path makes at most two bounded gh calls, then waits at most GH_CODE_DEADLINE for the code.
+        self.assertLessEqual(2 * mgmt.GH_CALL_TIMEOUT + mgmt.GH_CODE_DEADLINE + mgmt.GH_REAP_SECONDS, 15)
+        self.assertLessEqual(mgmt.WEB_BUDGET_SECONDS, 15)
+
+    def test_finished_attempts_are_pruned_after_retention_and_their_pipes_closed(self):
+        # Item 4: a finished attempt older than GH_RETAIN_SECONDS is dropped and its stdout pipe closed; a recent one stays.
+        import subprocess as sp
+        import threading
+        import time
+        def finished_entry(age):
+            proc = sp.Popen(['true'], stdout=sp.PIPE, stderr=sp.STDOUT, text=True)
+            proc.wait(timeout=10)
+            return {'proc': proc, 'state': 'completed', 'code': 'A', 'url': 'u', 'message': None,
+                    'finished': time.time() - age, 'ready': threading.Event(), 'deadline': 0.0}
+        old, recent = finished_entry(mgmt.GH_RETAIN_SECONDS + 60), finished_entry(5)
+        mgmt._GH_ATTEMPTS.clear()
+        mgmt._GH_ATTEMPTS.update({'old': old, 'recent': recent})
+        with mgmt._GH_ATTEMPTS_LOCK:
+            mgmt._sweep_attempts()
+        self.assertNotIn('old', mgmt._GH_ATTEMPTS)
+        self.assertIn('recent', mgmt._GH_ATTEMPTS)
+        self.assertTrue(old['proc'].stdout.closed)
+        self.assertFalse(recent['proc'].stdout.closed)
+
+    def test_an_unexpected_verification_url_fails_the_attempt(self):
+        os.environ['FAKE_GH_MODE'] = 'bad_url'
+        with self.assertRaises(mgmt.GitHubError):
+            mgmt.github_connect_start()
+        self.assertEqual([v['state'] for v in mgmt._GH_ATTEMPTS.values()], ['failed'])
+
+    def test_missing_code_is_a_github_error(self):
+        os.environ['FAKE_GH_MODE'] = 'no_code'
+        with self.assertRaises(mgmt.GitHubError):
+            mgmt.github_connect_start()
+
+    def test_a_second_sign_in_while_one_is_pending_is_busy_and_cancel_stops_it(self):
+        os.environ['FAKE_GH_MODE'] = 'logged_out'
+        os.environ['FAKE_GH_HOLD'] = '30'
+        self.addCleanup(os.environ.pop, 'FAKE_GH_HOLD', None)
+        first = mgmt.github_connect_start()
+        with self.assertRaises(mgmt.SettingsBusy):
+            mgmt.github_connect_start()
+        self.assertEqual(mgmt.github_connect_status(first['attempt_id'])['status'], 'pending')
+        self.assertEqual(mgmt.github_connect_cancel(first['attempt_id'])['status'], 'cancelled')
+        self.assertEqual(mgmt.github_connect_status(first['attempt_id'])['status'], 'cancelled')
+
+    def test_unknown_or_malformed_attempt_ids_are_not_found_or_malformed(self):
+        with self.assertRaises(mgmt.NotFound):
+            mgmt.github_connect_status('unknownattempt')
+        with self.assertRaises(mgmt.ManagementError):
+            mgmt.github_connect_status('../escape')
+
+    def test_repositories_keep_pushable_unarchived_repos_and_flag_the_configured_ones(self):
+        root = self.root / 'install'
+        (root / 'state').mkdir(parents=True)
+        (root / 'config.json').write_text(json.dumps({'projects': [
+            {'name': 'example-project', 'repo': 'Example-Owner/One', 'enabled': True}]}), encoding='utf-8')
+        rows = mgmt.github_repositories(root)['repositories']
+        self.assertEqual(rows, [{'repo': 'example-owner/one', 'default_branch': 'main', 'private': True,
+                                 'admin': False, 'configured': True}])
+
+    def test_repo_url_matches_v111_case_rule_and_dot_git_suffix(self):
+        # Item 1: v1.1.1 used re.I, so the host is case-insensitive, and `.GIT` (any case) is a suffix that resolves to o/r.
+        import onboarding
+        self.assertEqual(mgmt.repo_url_parts('https://GitHub.com/o/r'), 'o/r')
+        self.assertEqual(mgmt.repo_url_parts('https://github.com/o/r.GIT'), 'o/r')
+        self.assertEqual(onboarding.repo_url('https://GitHub.com/o/r.GIT'), 'o/r')
+        with self.assertRaises(mgmt.ManagementError):
+            mgmt.repo_url_parts('https://github.com/o/..')
+
+    def test_one_repo_url_rule_refuses_dot_names_in_the_web_and_the_cli(self):
+        # S9: management and onboarding share one rule; `.` and `..` are never a repository name.
+        import onboarding
+        self.assertEqual(mgmt.repo_url_parts('https://github.com/example-owner/one.git'), 'example-owner/one')
+        for url in ('https://github.com/example-owner/.', 'https://github.com/example-owner/..',
+                    'https://github.com/example-owner/../x', 'https://github.com/example-owner/one/extra'):
+            with self.subTest(url=url):
+                with self.assertRaises(mgmt.ManagementError):
+                    mgmt.repo_url_parts(url)
+                with self.assertRaises(ValueError):
+                    onboarding.repo_url(url)
+        with self.assertRaises(mgmt.ManagementError):
+            mgmt.onboarding_launch(self.root / 'install', 'https://github.com/example-owner/..')
+
+    def test_repositories_without_a_config_are_listed_unconfigured(self):
+        rows = mgmt.github_repositories(self.root / 'no-install')['repositories']
+        self.assertFalse(rows[0]['configured'])
+
+    def test_owner_projects_skip_closed_and_validate_the_owner(self):
+        out = mgmt.github_projects('example-owner')
+        self.assertEqual([p['number'] for p in out['projects']], [3])
+        with self.assertRaises(mgmt.ManagementError):
+            mgmt.github_projects('bad owner;rm')
+        os.environ['FAKE_GH_MODE'] = 'truncated'
+        with self.assertRaisesRegex(mgmt.GitHubError, 'truncated'):
+            mgmt.github_projects('example-owner')
+
+    def test_the_project_list_limit_is_one_shared_constant_for_github_and_onboarding(self):
+        # Item 3: github_projects and onboarding.project_for read the same limit (1000), and the truncation check stays.
+        from unittest import mock
+        import onboarding
+        self.assertEqual(mgmt.PROJECT_LIST_LIMIT, 1000)
+        with mock.patch.object(mgmt, '_gh_json', return_value={'projects': [], 'totalCount': 0}) as gh_json:
+            mgmt.github_projects('example-owner')
+        self.assertEqual(gh_json.call_args.args[0][-2:], ['--limit', '1000'])
+        # A list reported longer than the limit is refused as truncated, with the same limit on the call.
+        with mock.patch.object(onboarding, 'gh', return_value={'projects': [], 'totalCount': 1001}) as gh:
+            with self.assertRaisesRegex(ValueError, 'truncated'):
+                onboarding.project_for('example-owner/one', 'example-owner', {'projects': []})
+        self.assertIn('1000', gh.call_args.args)
+
+    def test_gh_failure_on_repositories_is_github_error(self):
+        os.environ['FAKE_GH_MODE'] = 'logged_out'
+        with self.assertRaises(mgmt.GitHubError):
+            mgmt.github_repositories(self.root / 'no-install')
+
+    def test_github_releases_need_a_known_project_and_a_valid_repo(self):
+        root = self.root / 'install'
+        (root / 'state').mkdir(parents=True)
+        (root / 'config.json').write_text(json.dumps({'projects': [
+            {'name': 'example-project', 'repo': 'example-owner/one', 'enabled': True}]}), encoding='utf-8')
+        out = mgmt.project_github_releases(root, 'example-project')
+        self.assertEqual(out['releases'][0]['tag'], 'v1.2.0')
+        with self.assertRaises(mgmt.NotFound):
+            mgmt.project_github_releases(root, 'missing-project')
+
+    def test_onboarding_launch_refuses_a_non_github_url_before_any_unit_starts(self):
+        root = self.root / 'install'
+        root.mkdir()
+        with mock.patch.object(mgmt.subprocess, 'run') as run:
+            with self.assertRaises(mgmt.ManagementError):
+                mgmt.onboarding_launch(root, 'https://evil.example.com/x/y')
+        run.assert_not_called()
+
+    def test_onboarding_launch_passes_only_the_validated_argv_to_systemd_run(self):
+        root = self.root / 'install'
+        root.mkdir()
+        seen = {}
+
+        def record(argv, **kw):
+            seen['argv'] = argv
+            return subprocess.CompletedProcess(argv, 0, '', '')
+
+        with mock.patch.object(mgmt, 'unit_state', return_value=None), \
+             mock.patch.object(mgmt, 'github_status', return_value={'ok': True}), \
+             mock.patch.object(mgmt.subprocess, 'run', side_effect=record):
+            out = mgmt.onboarding_launch(root, 'https://github.com/example-owner/one', add_ruleset=True, project_number=3)
+        self.assertEqual(out, {'unit': 'autocontroller-onboarding.service', 'started': True})
+        argv = seen['argv']
+        self.assertEqual(argv[:7], ['systemd-run', '--user', '--unit=autocontroller-onboarding', '--collect', '--quiet',
+                                    f'--setenv=PATH={os.environ["PATH"]}', '--'])
+        self.assertEqual(argv[7:], [mgmt.SYSTEM_PYTHON, str(root / 'onboarding.py'), 'add',
+                                    'https://github.com/example-owner/one', '--yes', '--add-ruleset',
+                                    '--project-number', '3'])
+
+    def test_apply_launch_keeps_its_argv_without_a_setenv(self):
+        root = self.root / 'install'
+        root.mkdir()
+        seen = {}
+
+        def record(argv, **kw):
+            seen['argv'] = argv
+            return subprocess.CompletedProcess(argv, 0, '', '')
+
+        with mock.patch.object(mgmt, 'unit_state', return_value=None), \
+             mock.patch.object(mgmt.subprocess, 'run', side_effect=record):
+            mgmt.apply_launch(root)
+        self.assertNotIn('--setenv=PATH=' + os.environ['PATH'], seen['argv'])
+        self.assertEqual(seen['argv'][:6], ['systemd-run', '--user', '--unit=autocontroller-apply', '--collect', '--quiet', '--'])
+
+    def test_onboarding_launch_refuses_when_lifecycle_or_onboarding_lock_is_held_or_github_is_not_connected(self):
+        import lifecycle
+        root = self.root / 'install'
+        root.mkdir()
+        with mock.patch.object(lifecycle, '_lifecycle_lock_held', return_value=True), \
+             mock.patch.object(mgmt.subprocess, 'run') as run:
+            with self.assertRaises(mgmt.SettingsBusy):
+                mgmt.onboarding_launch(root, 'https://github.com/example-owner/one')
+        run.assert_not_called()
+        with mock.patch.object(lifecycle, 'locked', side_effect=lifecycle.LifecycleError('held')), \
+             mock.patch.object(mgmt.subprocess, 'run') as run:
+            with self.assertRaises(mgmt.SettingsBusy):
+                mgmt.onboarding_launch(root, 'https://github.com/example-owner/one')
+        run.assert_not_called()
+        os.environ['FAKE_GH_MODE'] = 'logged_out'
+        with mock.patch.object(mgmt, 'unit_state', return_value=None), \
+             mock.patch.object(mgmt.subprocess, 'run') as run:
+            with self.assertRaisesRegex(mgmt.GitHubRefusal, 'connect GitHub first'):
+                mgmt.onboarding_launch(root, 'https://github.com/example-owner/one')
+        self.assertFalse(any('systemd-run' in c.args[0] for c in run.call_args_list if c.args))
+
+    def test_onboarding_status_reads_the_record_and_the_transient_unit(self):
+        root = self.root / 'install'
+        (root / 'state').mkdir(parents=True)
+        (root / 'state' / 'onboarding.json').write_text(json.dumps({'schema': 1, 'status': 'completed'}), encoding='utf-8')
+        with mock.patch.object(mgmt, 'unit_state', return_value=None):
+            out = mgmt.onboarding_status(root)
+        self.assertEqual(out['record']['status'], 'completed')
+        self.assertEqual(out['unit'], {'state': 'unknown'})
+
+    def _store_with_release(self, coord: dict, *, decision: str | None = None) -> Path:
+        import storage
+        install = Path(tempfile.mkdtemp(prefix='ac-rel-', dir=self.root))
+        (install / 'state').mkdir(parents=True)
+        (install / 'config.json').write_text(json.dumps({'projects': [
+            {'name': 'example-project', 'repo': 'example-owner/one', 'enabled': True,
+             'release': {'enabled': False}}]}), encoding='utf-8')
+        db = install / 'state' / storage.DB_NAME
+        storage.create_database(db, origin='fresh', now=1.0)
+        store = storage.Store(db)
+        try:
+            with store.write() as tx:
+                tx.upsert_project({'name': 'example-project', 'repo': 'example-owner/one', 'checkout': '/home/example/one'}, now=1.0)
+                tx.save_release('example-project', coord, scope=[10, 11])
+                if decision:
+                    tx.set_decision('example-project', facts_key='k', outcome=decision, facts={})
+        finally:
+            store.close()
+        return install
+
+    def _feature_coord(self, **overrides) -> dict:
+        base = {'type': 'FEATURE', 'phase': 'approval', 'number': 1, 'nonce': 'n', 'baseline': 'v1.0.0', 'candidate': 'aaa',
+                'tag': None, 'notes': 'AI notes', 'qualification': {'sha': 'aaa', 'run_id': 9, 'dispatched_at': 5.0},
+                'request': {'id': 3, 'created_at': 6.0, 'tag': 'v1.1.0', 'sha': 'aaa'}, 'request_nonce': 'rn'}
+        base.update(overrides)
+        return base
+
+    def test_releases_show_approval_only_for_a_feature_in_approval_with_a_request(self):
+        install = self._store_with_release(self._feature_coord(), decision='FEATURE')
+        row = mgmt.releases_list(install)['releases'][0]
+        self.assertEqual(row['repo'], 'example-owner/one')
+        self.assertTrue(row['enabled'])
+        self.assertFalse(row['release_enabled'])
+        self.assertEqual(row['decision'], 'FEATURE')
+        release = row['release']
+        self.assertEqual(release['qualification'], {'sha': 'aaa', 'run_id': 9})
+        self.assertTrue(release['request'])
+        self.assertEqual(release['version_scope'], [10, 11])
+        self.assertEqual(release['notes'], 'AI notes')
+        self.assertEqual(release['approval'], {'tag': 'v1.1.0', 'sha': 'aaa',
+                                               'phrase': 'APPROVE FEATURE RELEASE v1.1.0 aaa'})
+
+    def test_releases_have_no_approval_block_outside_a_feature_approval_with_a_request(self):
+        for coord in (self._feature_coord(phase='qualify'),
+                      self._feature_coord(type='HOTFIX'),
+                      self._feature_coord(request=None)):
+            with self.subTest(coord=coord):
+                install = self._store_with_release(coord)
+                self.assertIsNone(mgmt.releases_list(install)['releases'][0]['release']['approval'])
+
+    def test_the_approval_phrase_uses_the_candidate_sha_not_the_qualification_sha(self):
+        # S6: the controller binds approval to the candidate, so the phrase carries it even when qualification differs.
+        coord = self._feature_coord(candidate='ccc', qualification={'sha': 'qqq', 'run_id': 9})
+        approval = mgmt._release_view(coord)['approval']
+        self.assertEqual(approval, {'tag': 'v1.1.0', 'sha': 'ccc', 'phrase': 'APPROVE FEATURE RELEASE v1.1.0 ccc'})
+
+    def test_projects_closes_the_store_even_when_a_read_raises(self):
+        # Item 8: the store closes in a finally, so an unexpected error in the loop does not leak the connection.
+        root = self.root / 'install-projects-close'
+        (root / 'state').mkdir(parents=True)
+        (root / 'config.json').write_text(json.dumps({'projects': [
+            {'name': 'example-project', 'repo': 'example-owner/one', 'enabled': True}]}), encoding='utf-8')
+        store = mock.Mock()
+        import lifecycle
+        with mock.patch.object(lifecycle, '_open_status_store', return_value=(store, None)), \
+             mock.patch.object(lifecycle, 'project_state', side_effect=RuntimeError('boom')):
+            with self.assertRaises(RuntimeError):
+                mgmt.projects(root, now=1.0)
+        store.close.assert_called_once()
+
+    def test_no_candidate_means_no_approval_phrase_even_with_a_qualification_sha(self):
+        # Item 9: without a candidate the controller would reject any phrase, so approval is null, not a qualification-SHA phrase.
+        coord = self._feature_coord(candidate=None, qualification={'sha': 'qqq', 'run_id': 9})
+        self.assertIsNone(mgmt._release_view(coord)['approval'])
+
+    def test_the_backlog_attaches_the_task_only_to_the_matching_item(self):
+        # S8: one checkpoint read; only the item whose Issue number matches the owned task carries `task`.
+        root = self.root / 'install-backlog'
+        (root / 'state').mkdir(parents=True)
+        (root / 'config.json').write_text(json.dumps({'projects': [
+            {'name': 'example-project', 'repo': 'example-owner/one', 'project_owner': 'example-owner',
+             'project_number': 3, 'enabled': True}]}), encoding='utf-8')
+        items = [{'number': 7, 'title': 'Seven', 'url': 'https://github.com/example-owner/one/issues/7', 'status': 'Ready'},
+                 {'number': 8, 'title': 'Eight', 'url': 'https://github.com/example-owner/one/issues/8', 'status': 'Ready'}]
+        task = {'kind': 'ISSUE', 'number': 8, 'phase': 'implement', 'url': 'https://github.com/example-owner/one/pull/9',
+                'pr_number': 9}
+        store = mock.Mock()
+        store.load_checkpoint.return_value = task
+        with mock.patch.object(mgmt, '_controller_module') as ctl, \
+             mock.patch.object(mgmt, '_open_store', return_value=(store, None)):
+            ctl.return_value.GitHubProject.return_value.active_items.return_value = items
+            out = mgmt.project_backlog(root, 'example-project')
+        self.assertEqual(store.load_checkpoint.call_count, 1)
+        by_number = {i['number']: i['task'] for i in out['items']}
+        self.assertIsNone(by_number[7])
+        self.assertEqual(by_number[8], {'kind': 'ISSUE', 'number': 8, 'phase': 'implement',
+                                        'url': 'https://github.com/example-owner/one/pull/9', 'pr_number': 9})
+
+    def test_a_corrupt_release_value_is_null_not_a_500_and_the_store_is_closed(self):
+        # S5: a corrupt evidence JSON column makes load_release raise; that project reads null, the rest still list.
+        import sqlite3
+        install = self._store_with_release(self._feature_coord(), decision='FEATURE')
+        db = install / 'state' / 'controller.db'
+        conn = sqlite3.connect(db)
+        conn.execute("INSERT INTO release_evidence (release_id, kind, unattributed) "
+                     "SELECT id, 'attribution_refusal', '{not json' FROM releases LIMIT 1")
+        conn.commit()
+        conn.close()
+        out = mgmt.releases_list(install)
+        self.assertTrue(out['available'])
+        row = out['releases'][0]
+        self.assertIsNone(row['release'])
+        self.assertEqual(row['decision'], 'FEATURE')
+        with mock.patch.object(mgmt, '_open_store') as opened:
+            store = mock.Mock()
+            store.load_release.side_effect = ValueError('corrupt')
+            store.load_decision.return_value = None
+            opened.return_value = (store, None)
+            mgmt.releases_list(install)
+        store.close.assert_called_once()
+
+    def test_releases_are_empty_without_a_readable_database(self):
+        root = self.root / 'install-empty'
+        root.mkdir()
+        (root / 'config.json').write_text(json.dumps({'projects': [{'name': 'example-project', 'repo': 'example-owner/one'}]}),
+                                          encoding='utf-8')
+        out = mgmt.releases_list(root)
+        self.assertFalse(out['available'])
+        self.assertIsNone(out['releases'][0]['release'])
+        self.assertIsNone(out['releases'][0]['decision'])
+
+    def test_projects_report_the_task_and_release_fields(self):
+        root = self.root / 'install'
+        (root / 'state').mkdir(parents=True)
+        (root / 'config.json').write_text(json.dumps({'projects': [
+            {'name': 'example-project', 'repo': 'example-owner/one', 'enabled': True}]}), encoding='utf-8')
+        out = mgmt.projects(root, now=1.0)
+        self.assertEqual(len(out), 1)
+        self.assertIn('task', out[0])
+        self.assertIn('release', out[0])
+        self.assertIsNone(out[0]['task'])
+        self.assertIsNone(out[0]['release'])
 
 
 if __name__ == '__main__':

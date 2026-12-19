@@ -17,8 +17,8 @@ first, searchable, with a connected-only filter) and connects them with an API k
 and offers advanced JSON; see "AI Providers" below. Controller, runtime, web and project
 states come from the status snapshot: they update from the live event stream when it is delivering, and every 15 seconds
 otherwise. Engram state polls every 15 seconds. The project list (names and repositories) and the runtime version load
-once per page view; use Refresh to reload them. **Models**, **AI Agents** and **MCP Servers** are described below. The other five sections
-are honest "not available yet" placeholders; no data is invented. Ordinary users never see raw JSON, package names or CLI syntax. The reusable schema-validated
+once per page view; use Refresh to reload them. **Models**, **AI Agents**, **MCP Servers**, **Projects**, **Project detail**,
+**Releases** and **Settings** are described below. **Sessions** and **Logs** are honest "not available yet" placeholders; no data is invented. Ordinary users never see raw JSON, package names or CLI syntax. The reusable schema-validated
 JSON editor is a component for later settings screens.
 
 Build (developers and CI, not the controller at runtime):
@@ -199,7 +199,66 @@ A stored model that is no longer in the catalog is shown with a warning and kept
 choose another model. **Use runtime default** removes the role's setting (`DELETE /api/v1/roles/{role}`). Changes take
 effect after Apply, the same as other pending changes. The page sets no default model.
 
-Not yet in the GUI: the setup wizard (Issue #126) and command sign-ins.
+### Projects and project detail
+
+**Projects** lists each managed repository with its live state, the current ticket and pull request (links to GitHub), and
+the release phase. **Pause** and **Resume** write the project's `enabled` flag with the settings revision; a 409 reloads
+the settings. After a change the page shows that changes need Apply, and **Apply** starts the controller's apply.
+**Add project** opens the onboarding form (below). Diagnose and recovery are not on this page.
+
+**Project detail** (`/projects/{name}`) has two actions. **Diagnose** reads `GET projects/{name}/diagnostics` and changes
+nothing, so it asks for no confirmation. **Recover project** always opens a confirmation first: the running session is
+interrupted, the unfinished task is recovered safely with its work preserved, and other projects are not affected. It is
+disabled only when the project is disabled, there is no unfinished task, a recovery is already pending, or the controller
+is not running. It stays enabled while the project is RUNNING. The outcome of the last recovery is shown from
+`GET projects/{name}/recovery`, which is polled while a request is pending. The backlog lists the controller's admitted,
+unfinished items from the GitHub Project, read-only, each with a link to GitHub; its status is GitHub's Project status, shown
+as is. It is a live GitHub read; a GitHub outage shows a retry action, not an empty list. The admitted backlog is shown on
+the project detail page, not the Projects list, because it is a live GitHub read that may be slow.
+
+### GitHub connection and onboarding
+
+**Settings → GitHub** shows whether the host's GitHub CLI sign-in is connected and which scopes are missing. **Connect GitHub**
+starts the device flow: the code is shown with copy and an "Open GitHub" link, and the attempt is polled every two seconds
+until GitHub finishes or the attempt expires or is cancelled. A token set in the runtime environment is reported, not changed.
+
+Onboarding (`POST /api/v1/onboarding`) adds one repository. The repository list marks repositories that are already
+managed. The Project is either a new dedicated Project or an existing one of the owner. **Add the required-check ruleset**
+is optional and needs admin rights; it adds a ruleset and removes nothing. Setup needs an explicit confirmation that covers
+the clone, the Project, the issue import, the bootstrap issue, autonomous AI sessions that open and may merge pull requests,
+and the AI costs. The run is polled until it completes or fails. Both the connection panel and the onboarding form are
+standalone components, reused by the setup wizard (Issue #126).
+
+### Releases
+
+**Releases** shows each project's pending release proposal: its type (Maintenance, Hotfix or Feature), phase, coordinator
+issue, qualification run, version scope and the AI-drafted notes as plain text. For a Feature release that waits for
+approval, the page shows the exact approval phrase with a copy button and a link to the coordinator issue. **The owner
+approves on GitHub** by posting that phrase; the console has no approve button and never posts it. Previous GitHub releases
+of one project load on demand from GitHub, and the first one that is neither a draft nor a pre-release is shown as the
+latest release.
+
+Release evidence is the qualification CI run plus the request and approval comments on the coordinator Issue. Oracle
+review evidence belongs to pull requests, not releases, so the release page does not show it.
+
+### Settings
+
+**Settings** has friendly forms for the global keys, the web service and each project's keys and release settings. Each form
+saves only the fields that changed (`PATCH /api/v1/settings` with the revision). In a PATCH, a `null` deletes its key only
+when the stored value is a string, number or list, the key exists, and it is not under `web`; the controller's default
+then applies. Any other `null` is refused (422, "<path> cannot be cleared"): a bool or object (it would flip `enabled` or
+`release.enabled`), an absent key, anything under `web` (a cleared `web.bind` would widen the listen address), and
+`projects.<name>: null`. A `null` inside a list is always refused, at any depth. Identity fields cannot be removed or
+changed (422). In the GUI, `web.bind` and `web.port` cannot be emptied: the form reports it and sends nothing. An emptied
+list field is sent as `null`, which removes a non-empty stored list; an emptied `web.trusted_proxies` is sent as `[]`, its
+default. A PUT (Advanced JSON) stores a `null` only where the
+stored document already holds `null` at that same path, so existing nulls round-trip and a new one is refused (422); a
+`null` inside a list is always refused. A 409 reloads the settings,
+a 422 shows the controller's message on the form, and changes take effect after Apply. Identity fields are read-only. The help text follows
+[CONFIGURATION.md](CONFIGURATION.md). The advanced JSON edits the whole configuration (`PUT`, with the revision) and keeps
+stored secrets hidden.
+
+Not yet in the GUI: the setup wizard (Issue #126) and command sign-ins. Sessions and Logs are not in the GUI yet.
 
 Scope limits: one administrator, password login, no OIDC, no multi-user or RBAC, and no second controller.
 
@@ -353,6 +412,44 @@ Base path `/api/v1`. Responses are JSON; the event stream is `text/event-stream`
 | Providers | `GET providers`, `GET`/`PUT`/`DELETE providers/{id}`, `POST providers/{id}/key`, `POST providers/{id}/oauth`, `GET`/`DELETE providers/{id}/oauth/{attempt}`, `POST providers/{id}/oauth/{attempt}/complete`, `POST providers/{id}/external`, `DELETE providers/{id}/connections/{credential}`, `POST providers/{id}/models/discover`, `GET`/`PUT provider-config` |
 | MCP servers | `GET mcp`, `PUT`/`DELETE mcp/{name}`, `GET mcp/{name}/tools`, `POST mcp/{name}/test`, `GET`/`PUT mcp-config` |
 | Apply | `POST apply` |
+| GitHub onboarding | `GET github` (gh login and scopes, never a token), `POST github/connect` (202: a device sign-in `{status: 'pending', attempt_id, code, url, expires}`, which is `gh auth login` when signed out or `gh auth refresh` when signed in with some scopes; or `{status: 'connected'}` when every scope is present), `GET`/`DELETE github/connect/{attempt}` (`{status, message}`), `GET github/repositories` (`{repositories: [{repo, default_branch, private, admin, configured}]}`), `GET github/projects?owner=`, `POST onboarding` (`{url, add_ruleset, project_number}`, 202, 409 when GitHub is not connected or a lock is held), `GET onboarding` (last `state/onboarding.json` record and unit state) |
+| Work | `GET releases` (per project: `enabled`, `release_enabled`, `decision`, and the unfinished `release` with qualification, request, version scope, notes and display-only `approval`), `GET projects/{name}/backlog` (active items with the owned `task`), `GET projects/{name}/github-releases` |
+
+GitHub routes call `gh` on the host. Each `gh` call is bounded to 4 s (`GH_CALL_TIMEOUT`). `POST github/connect` makes at
+most two of those calls (one status read) and then waits at most 5 s for gh's code and URL (`GH_CODE_DEADLINE`), so its
+worst case is 13 s, plus at most 1 s to reap a killed gh (`GH_REAP_SECONDS`): 14 s, under the 15 s client budget. The device flow is one sign-in at a
+time: `gh auth login` (or `gh auth refresh` for an account already signed in with some scopes) runs through the same
+attempt machinery, requests `repo,project,workflow`, and returns a pending attempt with the code and URL. An attempt
+nobody polls is settled before the next one starts, so it cannot wedge reconnects. A temporary `GH_TOKEN`/`GITHUB_TOKEN`
+refuses it (409). Only the code and the GitHub device URL are read from gh's output; any other verification URL fails
+the attempt. Killed gh children are reaped.
+
+`GET github/repositories` lists one page of 100 from `gh api user/repos` (owner, collaborator and organization
+member affiliations). Accounts with more repositories than that see only the first page, and the response does not say
+so. Only repositories the account can push to, and that are not archived, are listed.
+
+`POST onboarding` refuses with 409 while lifecycle.lock is held, while onboarding.lock is held, or while GitHub is not
+connected with every scope. It starts `onboarding.py add --yes URL` as a transient unit with the web process `PATH`;
+the URL must be `https://github.com/OWNER/REPO` (one validator, shared with the CLI), and `add_ruleset`/`project_number`
+are passed only as explicit consent. `--yes` skips the CLI's authorization text, so the GUI shows that text itself
+before it posts. A killed `add` can leave the record `running`; the GUI combines it with the unit state to tell a
+stuck run from a live one. When onboarding.lock is held, the web refuses with 409 before launching and writes nothing. A
+second `add` that loses the lock race exits non-zero with "another onboarding is running" and leaves the existing record
+untouched.
+Apply does not get the PATH override. Both launches (apply and onboarding) share one 13 s deadline (`WEB_BUDGET_SECONDS`)
+across their pre-checks, unit reads and `systemd-run`, including the second unit read after a failed launch, so each
+launch request stays under the 15 s client budget.
+
+`GET projects/{name}/backlog` is the one route with a longer bound. Its active items come from the controller's GraphQL
+paging, which runs each `gh` call with the controller's own 240 s timeout (not the 8 s used elsewhere), so a large
+board can exceed the 15 s client budget. This is documented, not bounded: the controller's `active_items` takes no
+timeout argument. The client should expect this read to be slower than the others. Each item's `task` comes from one
+store read and is attached only to the item whose number matches. Pause and resume use `PATCH settings` on each
+project's `enabled` field; the last enabled project cannot be paused there (422).
+
+`approval` is display only: it appears for a FEATURE release in the approval phase with a persisted request, and it
+carries the phrase the owner would post (`APPROVE FEATURE RELEASE <tag> <sha>`). Nothing in the GUI posts it.
+`notes` is the AI-authored text, bounded to 20000 characters.
 
 ### MCP servers (API and the MCP Servers page)
 
@@ -531,7 +628,7 @@ at once, and a successful reload clears `pending.providers`.
 - The default `bind` is `0.0.0.0` (all interfaces). For a reverse proxy on the same host, bind loopback
   (`127.0.0.1`); for one on another host, bind the private interface and list only that proxy in `trusted_proxies`
   (see Reverse proxy). Otherwise firewall the port.
-- The GUI covers Overview, AI Providers, Models, AI Agents, MCP Servers and the account screens in this release; the other five sections are placeholders. `web/dist`
+- The GUI covers Overview, Projects, Project detail, AI Providers, Models, AI Agents, MCP Servers, Releases, Settings and the account screens in this release; Sessions and Logs are placeholders. `web/dist`
   is served same-origin only when present, and the not-installed page is shown otherwise (packaging is Issue #127).
   No OIDC, multi-user accounts, RBAC or second controller.
 - Not verified against live systemd: the web unit, `systemd-run` launch of the apply unit, the `apply` restart path

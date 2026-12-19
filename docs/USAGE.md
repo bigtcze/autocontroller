@@ -35,6 +35,9 @@ Command reference for the `autocontroller` CLI. Run these from a normal terminal
 | `--delete-local-data` | remove | Also deletes the repository's checkout, under the safety rules in [OPERATIONS.md](OPERATIONS.md). |
 | `--purge` | uninstall | Also deletes `config.json` and `state/`. You must type `purge` at the prompt. |
 | `--recover` | rollback | Resolves an interrupted rollback. |
+| `--yes` | add | Skips the intro confirmation. It needs a repository URL argument (the URL prompt cannot be answered non-interactively). It does not grant the ruleset. |
+| `--add-ruleset` | add | Consents to adding the required-check ruleset when the default branch does not enforce it. Refused for other actions. |
+| `--project-number N` | add | Uses this existing Project owned by the repository's owner instead of creating one. A closed Project is refused. Refused for other actions. |
 
 ## Daily checks
 

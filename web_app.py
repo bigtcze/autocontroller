@@ -203,11 +203,28 @@ class StatusOut(_Out):
     projects: dict[str, str]
 
 
+class TaskSummaryOut(_Out):
+    kind: str | None = None
+    number: int | None = None
+    url: str | None = None
+    phase: str | None = None
+    pr_number: int | None = None
+
+
+class ReleaseSummaryOut(_Out):
+    type: str | None = None
+    phase: str | None = None
+    tag: str | None = None
+    number: int | None = None
+
+
 class ProjectOut(_Out):
     name: str
     repo: str | None
     enabled: bool
     state: str
+    task: TaskSummaryOut | None = None
+    release: ReleaseSummaryOut | None = None
 
 
 class ProjectsOut(_Out):
@@ -257,6 +274,68 @@ class SettingsOut(_Out):
 class ApplyLaunchOut(_Out):
     unit: str
     started: bool
+
+
+class OnboardingIn(BaseModel):
+    url: str = Field(min_length=1, max_length=300)
+    add_ruleset: bool = False
+    project_number: int | None = Field(default=None, ge=1, le=999999999)
+
+
+class OnboardingLaunchOut(_Out):
+    unit: str
+    started: bool
+
+
+class OnboardingOut(_Out):
+    record: dict[str, Any] | None
+    unit: dict[str, Any]
+
+
+class GithubStatusOut(_Out):
+    logged_in: bool
+    token_env: bool
+    scopes: list[str]
+    required_scopes: list[str]
+    missing_scopes: list[str]
+    ok: bool
+
+
+class GithubConnectOut(_Out):
+    status: str
+    attempt_id: str | None = None
+    code: str | None = None
+    url: str | None = None
+    expires: int | None = None
+
+
+class GithubAttemptOut(_Out):
+    status: str
+    message: str | None = None
+
+
+class GithubRepositoriesOut(_Out):
+    repositories: list[dict[str, Any]]
+
+
+class GithubProjectsOut(_Out):
+    owner: str
+    projects: list[dict[str, Any]]
+
+
+class BacklogOut(_Out):
+    project: str
+    items: list[dict[str, Any]]
+
+
+class ReleasesOut(_Out):
+    releases: list[dict[str, Any]]
+    available: bool
+
+
+class GithubReleasesOut(_Out):
+    project: str
+    releases: list[dict[str, Any]]
 
 
 class RecoveryPendingOut(_Out):
@@ -677,6 +756,10 @@ def create_app(install_root: Path, web: dict) -> FastAPI:
             raise _HttpError(409, 'refused', str(exc)) from exc
         except mgmt.SettingsError as exc:
             raise _HttpError(422, 'invalid_settings', str(exc)) from exc
+        except mgmt.GitHubRefusal as exc:
+            raise _HttpError(409, 'refused', str(exc)) from exc
+        except mgmt.GitHubError as exc:
+            raise _HttpError(503, 'github_unavailable', str(exc)) from exc
         except LifecycleRefusal as exc:
             raise _HttpError(409, 'refused', str(exc)) from exc
 
@@ -752,6 +835,61 @@ def create_app(install_root: Path, web: dict) -> FastAPI:
               responses={**ERR_UNAUTH, **ERR_MUTATION, **ERR_BUSY, **ERR_RUNTIME})
     def apply_post(session: Annotated[dict, Depends(_require_csrf)]):
         return _call(mgmt.apply_launch, root)
+
+    @app.post(f'{API_PREFIX}/onboarding', status_code=202, response_model=OnboardingLaunchOut,
+              responses={**ERR_UNAUTH, **ERR_MUTATION, **ERR_BUSY, **ERR_RUNTIME, **ERR_BODY})
+    def onboarding_post(body: OnboardingIn, session: Annotated[dict, Depends(_require_csrf)]):
+        return _call(mgmt.onboarding_launch, root, body.url, body.add_ruleset, body.project_number)
+
+    @app.get(f'{API_PREFIX}/onboarding', dependencies=[Depends(_require_session)], response_model=OnboardingOut,
+             responses={**ERR_UNAUTH})
+    def onboarding_get():
+        return _call(mgmt.onboarding_status, root)
+
+    @app.get(f'{API_PREFIX}/github', dependencies=[Depends(_require_session)], response_model=GithubStatusOut,
+             responses={**ERR_UNAUTH, **ERR_RUNTIME})
+    def github_get():
+        return _call(mgmt.github_status)
+
+    @app.post(f'{API_PREFIX}/github/connect', status_code=202, response_model=GithubConnectOut,
+              responses={**ERR_UNAUTH, **ERR_MUTATION, **ERR_BUSY, **ERR_RUNTIME})
+    def github_connect_post(session: Annotated[dict, Depends(_require_csrf)]):
+        return _call(mgmt.github_connect_start)
+
+    @app.get(f'{API_PREFIX}/github/connect/{{attempt}}', dependencies=[Depends(_require_session)],
+             response_model=GithubAttemptOut, responses={**ERR_UNAUTH, **ERR_NOT_FOUND, **ERR_BODY})
+    def github_connect_get(attempt: str):
+        return _call(mgmt.github_connect_status, attempt)
+
+    @app.delete(f'{API_PREFIX}/github/connect/{{attempt}}', dependencies=[Depends(_require_csrf)],
+                response_model=GithubAttemptOut, responses={**ERR_UNAUTH, **ERR_MUTATION, **ERR_NOT_FOUND, **ERR_BODY})
+    def github_connect_delete(attempt: str):
+        return _call(mgmt.github_connect_cancel, attempt)
+
+    @app.get(f'{API_PREFIX}/github/repositories', dependencies=[Depends(_require_session)],
+             response_model=GithubRepositoriesOut, responses={**ERR_UNAUTH, **ERR_RUNTIME})
+    def github_repositories_get():
+        return _call(mgmt.github_repositories, root)
+
+    @app.get(f'{API_PREFIX}/github/projects', dependencies=[Depends(_require_session)],
+             response_model=GithubProjectsOut, responses={**ERR_UNAUTH, **ERR_RUNTIME, **ERR_BODY})
+    def github_projects_get(owner: str):
+        return _call(mgmt.github_projects, owner)
+
+    @app.get(f'{API_PREFIX}/releases', dependencies=[Depends(_require_session)], response_model=ReleasesOut,
+             responses={**ERR_UNAUTH})
+    def releases_get():
+        return _call(mgmt.releases_list, root)
+
+    @app.get(f'{API_PREFIX}/projects/{{name}}/backlog', dependencies=[Depends(_require_session)],
+             response_model=BacklogOut, responses={**ERR_UNAUTH, **ERR_NOT_FOUND, **ERR_RUNTIME, **ERR_BODY})
+    def backlog_get(name: str):
+        return _call(mgmt.project_backlog, root, name)
+
+    @app.get(f'{API_PREFIX}/projects/{{name}}/github-releases', dependencies=[Depends(_require_session)],
+             response_model=GithubReleasesOut, responses={**ERR_UNAUTH, **ERR_NOT_FOUND, **ERR_RUNTIME, **ERR_BODY})
+    def github_releases_get(name: str):
+        return _call(mgmt.project_github_releases, root, name)
 
     @app.put(f'{API_PREFIX}/roles/{{role}}', response_model=RolesOut,
              responses={**ERR_UNAUTH, **ERR_MUTATION, **ERR_BUSY, **ERR_BODY})
