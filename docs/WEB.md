@@ -17,8 +17,8 @@ first, searchable, with a connected-only filter) and connects them with an API k
 and offers advanced JSON; see "AI Providers" below. Controller, runtime, web and project
 states come from the status snapshot: they update from the live event stream when it is delivering, and every 15 seconds
 otherwise. Engram state polls every 15 seconds. The project list (names and repositories) and the runtime version load
-once per page view; use Refresh to reload them. **Models**, **AI Agents** and **MCP Servers** are described below. The other five sections
-are honest "not available yet" placeholders; no data is invented. Ordinary users never see raw JSON, package names or CLI syntax. The reusable schema-validated
+once per page view; use Refresh to reload them. **Models**, **AI Agents**, **MCP Servers**, **Projects**, **Project detail**,
+**Releases** and **Settings** are described below. **Sessions** and **Logs** are honest "not available yet" placeholders; no data is invented. Ordinary users never see raw JSON, package names or CLI syntax. The reusable schema-validated
 JSON editor is a component for later settings screens.
 
 Build (developers and CI, not the controller at runtime):
@@ -199,7 +199,51 @@ A stored model that is no longer in the catalog is shown with a warning and kept
 choose another model. **Use runtime default** removes the role's setting (`DELETE /api/v1/roles/{role}`). Changes take
 effect after Apply, the same as other pending changes. The page sets no default model.
 
-Not yet in the GUI: the setup wizard (Issue #126) and command sign-ins.
+### Projects and project detail
+
+**Projects** lists each managed repository with its live state, the current ticket and pull request (links to GitHub), and
+the release phase. **Pause** and **Resume** write the project's `enabled` flag with the settings revision; a 409 reloads
+the settings. After a change the page shows that changes need Apply, and **Apply** starts the controller's apply.
+**Add project** opens the onboarding form (below). Diagnose and recovery are not on this page.
+
+**Project detail** (`/projects/{name}`) has two actions. **Diagnose** reads `GET projects/{name}/diagnostics` and changes
+nothing, so it asks for no confirmation. **Recover project** always opens a confirmation first: the running session is
+interrupted, the unfinished task is recovered safely with its work preserved, and other projects are not affected. It is
+disabled only when the project is disabled, there is no unfinished task, a recovery is already pending, or the controller
+is not running. It stays enabled while the project is RUNNING. The outcome of the last recovery is shown from
+`GET projects/{name}/recovery`, which is polled while a request is pending. The backlog is a live GitHub read; a GitHub
+outage shows a retry action, not an empty list.
+
+### GitHub connection and onboarding
+
+**Settings → GitHub** shows whether the host's GitHub CLI sign-in is connected and which scopes are missing. **Connect GitHub**
+starts the device flow: the code is shown with copy and an "Open GitHub" link, and the attempt is polled every two seconds
+until GitHub finishes or the attempt expires or is cancelled. A token set in the runtime environment is reported, not changed.
+
+Onboarding (`POST /api/v1/onboarding`) adds one repository. The repository list marks repositories that are already
+managed. The Project is either a new dedicated Project or an existing one of the owner. **Add the required-check ruleset**
+is optional and needs admin rights; it adds a ruleset and removes nothing. Setup needs an explicit confirmation that covers
+the clone, the Project, the issue import, the bootstrap issue, autonomous AI sessions that open and may merge pull requests,
+and the AI costs. The run is polled until it completes or fails. Both the connection panel and the onboarding form are
+standalone components, reused by the setup wizard (Issue #126).
+
+### Releases
+
+**Releases** shows each project's pending release proposal: its type (Maintenance, Hotfix or Feature), phase, coordinator
+issue, qualification run, version scope and the AI-drafted notes as plain text. For a Feature release that waits for
+approval, the page shows the exact approval phrase with a copy button and a link to the coordinator issue. **The owner
+approves on GitHub** by posting that phrase; the console has no approve button and never posts it. Previous GitHub releases
+of one project load on demand from GitHub.
+
+### Settings
+
+**Settings** has friendly forms for the global keys, the web service and each project's keys and release settings. Each form
+saves only the fields that changed (`PATCH /api/v1/settings` with the revision). A 409 reloads the settings, a 422 shows the
+controller's message on the form, and changes take effect after Apply. Identity fields are read-only. The help text follows
+[CONFIGURATION.md](CONFIGURATION.md). The advanced JSON edits the whole configuration (`PUT`, with the revision) and keeps
+stored secrets hidden.
+
+Not yet in the GUI: the setup wizard (Issue #126) and command sign-ins. Sessions and Logs are not in the GUI yet.
 
 Scope limits: one administrator, password login, no OIDC, no multi-user or RBAC, and no second controller.
 
@@ -557,7 +601,7 @@ at once, and a successful reload clears `pending.providers`.
 - The default `bind` is `0.0.0.0` (all interfaces). For a reverse proxy on the same host, bind loopback
   (`127.0.0.1`); for one on another host, bind the private interface and list only that proxy in `trusted_proxies`
   (see Reverse proxy). Otherwise firewall the port.
-- The GUI covers Overview, AI Providers, Models, AI Agents, MCP Servers and the account screens in this release; the other five sections are placeholders. `web/dist`
+- The GUI covers Overview, Projects, Project detail, AI Providers, Models, AI Agents, MCP Servers, Releases, Settings and the account screens in this release; Sessions and Logs are placeholders. `web/dist`
   is served same-origin only when present, and the not-installed page is shown otherwise (packaging is Issue #127).
   No OIDC, multi-user accounts, RBAC or second controller.
 - Not verified against live systemd: the web unit, `systemd-run` launch of the apply unit, the `apply` restart path
