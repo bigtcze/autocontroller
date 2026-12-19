@@ -183,9 +183,9 @@ export function LogsPage() {
   latestLoaded.current = loaded;
   const latestShown = useRef<Entry[]>([]);
   latestShown.current = newer.length > 0 ? newer : loaded;
-  // Follow starts only once a row is shown (the cursor, else the newest entry shown). With no row there is nothing to
-  // tail from, and a cursorless poll would be a full walk, so Follow waits.
-  // With no row shown (a filter with no matches yet), the first page's `newest` is still the examined position.
+  // Follow starts from the follow cursor, else the newest entry shown, else the first page's `newest` (the examined
+  // position, so a filter with no matches yet still follows). With none of these a cursorless poll would be a full walk,
+  // so Follow waits.
   const followStart = followCursor.current ?? latestShown.current[0]?.cursor ?? firstNewest(firstPage) ?? null;
   const follower = useLogFollow(applied, {
     enabled: follow && followStart !== null,
