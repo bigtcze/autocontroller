@@ -63,12 +63,23 @@ class ArgumentRoutingTest(Base):
         self.assertIsNone(exc)
         self.assertEqual(recover.call_args.args[0], self.world.install.resolve())
 
-    def test_install_root_without_recover_is_refused_before_any_lifecycle_call(self):
-        with self.mocked_recover() as recover:
-            _, exc = run_main('update', '--yes', '--install-root', str(self.world.install))
-        self.assertIsInstance(exc, ValueError)
-        self.assertIn('--install-root applies only', str(exc))
-        recover.assert_not_called()
+    def test_update_install_root_targets_that_install_and_enforces_the_v2_floor(self):
+        # #127 V2: `update --install-root DIR` is a valid route; the target is DIR and the floor is enforced.
+        with mock.patch.object(lc, 'update', return_value='updated v1.1.0 -> v1.2.0') as update, \
+                mock.patch.object(onboarding, 'unit_and_bin_dirs',
+                                  lambda: (Path('/nonexistent/unit'), Path('/nonexistent/bin'))):
+            out, exc = run_main('update', '--yes', '--install-root', str(self.world.install))
+        self.assertIsNone(exc)
+        self.assertEqual(update.call_args.args[0], self.world.install.resolve())
+        self.assertTrue(update.call_args.kwargs['enforce_v2_floor'])
+        self.assertIn('updated v1.1.0 -> v1.2.0', out)
+
+    def test_plain_update_keeps_the_library_default_and_does_not_enforce_the_floor(self):
+        with mock.patch.object(lc, 'update', return_value='updated') as update, \
+                mock.patch.object(onboarding, 'unit_and_bin_dirs',
+                                  lambda: (Path('/nonexistent/unit'), Path('/nonexistent/bin'))):
+            run_main('update', '--yes')
+        self.assertIs(update.call_args.kwargs['enforce_v2_floor'], False)
 
     def test_install_root_with_a_non_transition_action_is_refused(self):
         with self.mocked_recover() as recover:

@@ -179,10 +179,13 @@ def program_lists_from_source(text: bytes | str, origin: str = 'release_artifact
     return found
 
 
+PROGRAM_JSON_SCHEMA = 2  # 2 (#127 V2): a v1.0.0/v1.1.1 updater refuses it before any stop; schema 1 is never written
+
+
 def program_json(lists: dict[str, tuple[str, ...]]) -> bytes:
     """Canonical PROGRAM.json bytes: sorted keys, the schema number, and the three lists by kind."""
     doc = {
-        'schema': 1,
+        'schema': PROGRAM_JSON_SCHEMA,
         'executable': list(lists['EXECUTABLE_PROGRAM_FILES']),
         'data': list(lists['DATA_PROGRAM_FILES']),
         'dirs': list(lists['DATA_PROGRAM_DIRS']),

@@ -553,7 +553,7 @@ def onboard(url=None, *, yes=False, add_ruleset=False, project_number=None):
 
 
 def install_root_arg(value):
-    """--install-root DIR (recovery only): an existing directory with config.json and VERSION or rollback/."""
+    """--install-root DIR (update/rollback --recover, and update): an existing directory with config.json and VERSION or rollback/."""
     path=Path(value).expanduser().resolve()
     if not path.is_dir() or not (path/'config.json').is_file() or not ((path/'VERSION').exists() or (path/'rollback').is_dir()):
         raise ValueError('--install-root must name an existing install directory (config.json and VERSION or rollback/)')
@@ -574,13 +574,17 @@ def lifecycle_action(action, args):
                                   drain_timeout=args.drain_timeout)
     tag=args.tag
     if tag is not None and not releases.version(tag): raise ValueError('--tag must be a stable vX.Y.Z release')
-    config=c.json_read(CONFIG,c.json_read(ROOT/'config.example.json'))
+    # #127 V2: `update --install-root DIR` targets DIR (validated by install_root_arg). Without it, the release this
+    # command belongs to (ROOT) is the target, as before. Every target-relative path is read from the target.
+    target=args.install_root or ROOT
+    config=c.json_read(target/'config.json',c.json_read(ROOT/'config.example.json'))
     repo=config.get('update_repository','bigtcze/autocontroller')
     if not isinstance(repo,str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*',repo):
         raise ValueError('update_repository must be OWNER/REPOSITORY')
     unit_dir,_bin_dir=unit_and_bin_dirs()
-    return lifecycle.update(ROOT,repo,gh=lifecycle.LiveGitHub(),tag=tag,yes=args.yes,environ=os.environ,
-                            health_seconds=args.health_seconds,drain_timeout=args.drain_timeout,unit_dir=unit_dir)
+    return lifecycle.update(target,repo,gh=lifecycle.LiveGitHub(),tag=tag,yes=args.yes,environ=os.environ,
+                            health_seconds=args.health_seconds,drain_timeout=args.drain_timeout,unit_dir=unit_dir,
+                            enforce_v2_floor=args.install_root is not None)  # plain `update` is unchanged
 
 
 def unit_and_bin_dirs():
@@ -914,7 +918,7 @@ def main():
     parser.add_argument('--tag',help='update to this stable vX.Y.Z release instead of the latest')
     parser.add_argument('--health-seconds',type=_positive_seconds,default=30,help='seconds the service must stay active after update/rollback (finite, > 0)')
     parser.add_argument('--purge',action='store_true',help='uninstall: also delete config.json and state/ (requires typing "purge")')
-    parser.add_argument('--install-root',type=install_root_arg,default=None,help='update/rollback --recover only: run recovery against this install directory (default: the release this command belongs to)')
+    parser.add_argument('--install-root',type=install_root_arg,default=None,help='update (with or without --recover) or rollback --recover: target this install directory (default: the release this command belongs to)')
     parser.add_argument('--recover',action='store_true',help='update/rollback: finish or undo an interrupted version transition (updates/transition.json)')
     parser.add_argument('--drain-timeout',type=_positive_seconds,default=lifecycle.DEFAULT_DRAIN_TIMEOUT,help='update/rollback/remove/uninstall: seconds to wait for workers to drain before stopping (default 3600; finite, > 0)')
     args=parser.parse_args()
@@ -925,8 +929,10 @@ def main():
         raise ValueError('--add-ruleset and --project-number apply only to add')
     if args.recover and args.action not in ('update','rollback'):
         raise ValueError('--recover applies to update and rollback only')
-    if args.install_root is not None and not (args.recover and args.action in ('update','rollback')):
-        raise ValueError('--install-root applies only to update or rollback with --recover')
+    # #127 V2: --install-root also targets a plain `update` (not rollback, which keeps its own target).
+    if args.install_root is not None and not ((args.recover and args.action in ('update','rollback'))
+                                              or (args.action=='update' and not args.recover)):
+        raise ValueError('--install-root applies only to update (with or without --recover) or rollback --recover')
     if args.action in ('update','rollback'):
         print(lifecycle_action(args.action,args)); return
     if args.action=='uninstall':

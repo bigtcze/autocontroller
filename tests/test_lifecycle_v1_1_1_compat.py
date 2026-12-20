@@ -87,22 +87,32 @@ class WebArchiveFixture(unittest.TestCase):
 
 
 class OldUpdaterCompatTests(WebArchiveFixture):
-    def test_v1_1_1_program_set_and_verify_extracted_accept_the_archive_before_any_stop(self):
+    """#127 V2 (slice 2a): the archive now carries PROGRAM.json schema 2. Both old updaters must refuse it pre-stop.
+
+    The old code reads PROGRAM.json only through its own program_set/staged_program, which accept schema 1. Their
+    refusal is observed in a subprocess, so no old state is touched. Their verify step still checks the archive.
+    """
+
+    def test_v1_1_1_refuses_the_schema_2_program_json_before_any_stop(self):
         # stage_release's own steps in v1.1.1: verify the archive, extract it, re-verify the extracted tree,
-        # then read the release's OWN PROGRAM.json. Nothing is stopped or installed here.
+        # then read the release's OWN PROGRAM.json. The schema check refuses it. Nothing is stopped or installed here.
         proc = run_old('v1.1.1', 'stage', str(self.out), TAG, self.commit)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         result = json.loads(proc.stdout.strip().splitlines()[-1])
-        self.assertNotIn('refused', result, result)
-        self.assertTrue(result['verified'], result)
-        self.assertTrue(result['program_set_ok'], result)
-        self.assertIn('web', result['program_dirs'])
-        # The old code does not know BUNDLE.json or web/dist (they are not in its lists); it still accepts the archive.
-        self.assertIn('BUNDLE.json', result['archive_members'])
-        self.assertIn('BUNDLE.json', result['unknown_to_old_code'])
-        self.assertIn('web/dist/index.html', result['archive_members'])
+        self.assertIn('refused', result, result)
+        self.assertIn('PROGRAM.json is not schema 1 with exactly executable/data/dirs', result['refused'])
+        self.assertNotIn('program_set_ok', result)
 
-    def test_v1_0_0_verify_accepts_the_archive_before_any_stop(self):
+    def test_v1_0_0_refuses_the_schema_2_program_json_before_any_stop(self):
+        proc = run_old('v1.0.0', 'stage', str(self.out), TAG, self.commit)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        result = json.loads(proc.stdout.strip().splitlines()[-1])
+        self.assertIn('refused', result, result)
+        self.assertIn('PROGRAM.json is not schema 1 with exactly executable/data/dirs', result['refused'])
+        self.assertNotIn('program_set_ok', result)
+
+    def test_v1_0_0_verify_still_accepts_the_archive_bytes_before_any_stop(self):
+        # The archive itself is intact for the old checker: only its PROGRAM.json reader refuses schema 2.
         proc = run_old('v1.0.0', 'verify', str(self.out), TAG, self.commit)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         result = json.loads(proc.stdout.strip().splitlines()[-1])

@@ -34,11 +34,13 @@ A failed activation while the service is running is fatal: the controller exits 
 
 ## Release updates with `update`
 
-`autocontroller update` installs the latest stable release from `update_repository` (see [CONFIGURATION.md](CONFIGURATION.md)), or the release given by `--tag vX.Y.Z`.
+`autocontroller update` installs the latest stable release from `update_repository` (see [CONFIGURATION.md](CONFIGURATION.md)), or the release given by `--tag vX.Y.Z`. `autocontroller update --install-root DIR [--tag vX.Y.Z] [--yes]` runs the same update against the install in `DIR` instead of the release this command belongs to. `DIR` is validated the same way as for `--recover` (it must contain `config.json` and `VERSION` or `rollback/`). The repository is read from `DIR/config.json`.
+
+Every release's `PROGRAM.json` is schema 2 (the same three lists: executable, data and directories). Schema 1 releases (v1.0.0 to v1.1.1) are read as before. The v1.0.0 and v1.1.1 updaters refuse a schema-2 release before they stop anything, so **an installed v1.0.x must first be updated to v1.1.x, and only then to V2**.
 
 1. **Confirm.** It asks for confirmation unless `--yes` is given.
 2. **Verify before stopping anything.** It downloads the archive and `SHA256SUMS`. It checks each against the digest GitHub reports for the asset, and checks the archive's `MANIFEST.sha256`. It then fetches the pinned runtime archives named by the new release's `runtime.lock.json`, checks them and installs them under `runtime/` (see [RUNTIME.md](RUNTIME.md)). A failure here stops the update with nothing changed.
-3. **Refuse downgrades.** An older release is refused.
+3. **Refuse downgrades, old installs and Engram downgrades.** An older release is refused. `update --install-root` refuses an installed release older than v1.1.0 with `update to v1.1.x first`. Plain `update` on the release this command belongs to keeps its previous behaviour. It also refuses when `state/memory/active.json` names an Engram version newer than the `engram` pin in the new release's `runtime.lock.json`; the message names both versions. The check reads the file only and runs before anything is stopped. An unreadable `active.json`, or a pin the gate cannot read, refuses too. A missing `active.json` (no Engram generation yet) is not a conflict.
 4. **Drain workers.** It asks the workers to park at a safe point. The drain timeout is 3600 seconds by default (`--drain-timeout`). If they do not park in time, the service is left running and nothing is replaced.
 5. **Stop and swap.** It stops the service and swaps in the new program files. The config, `state/` and checkouts are not touched.
 6. **Start and check.** It starts the service, then runs the new code's `--check`, then checks health (below). Only an active service is started; an inactive one is only checked.

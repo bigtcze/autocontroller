@@ -334,7 +334,7 @@ class ProgramJsonTests(ArchiveFixture):
         files = ra.verify(self.build()['archive'].parent, TAG, self.commit)
         doc = json.loads(files['PROGRAM.json'])
         self.assertEqual(doc, {
-            'schema': 1,
+            'schema': 2,  # #127 V2: schema 2 is written; v1.0.0/v1.1.1 refuse it before any stop (test_lifecycle_v1_1_1_compat)
             'executable': list(ra.EXECUTABLE_PROGRAM_FILES),
             'data': list(ra.DATA_PROGRAM_FILES),
             'dirs': list(ra.DATA_PROGRAM_DIRS),

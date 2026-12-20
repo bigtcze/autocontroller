@@ -241,10 +241,14 @@ def _safe_program_name(value) -> str:
     return value
 
 
+PROGRAM_JSON_SCHEMAS = (1, 2)  # 1: v1.0.0 to v1.1.1 releases; 2: V2 releases (same three lists)
+
+
 def _program_from_release_json(doc, origin: str) -> dict:
-    """Validate a release's PROGRAM.json document (schema 1, three lists) into a program set."""
-    if not isinstance(doc, dict) or doc.get('schema') != 1 or set(doc) != {'schema', 'executable', 'data', 'dirs'}:
-        raise LifecycleError(f'{origin} PROGRAM.json is not schema 1 with exactly executable/data/dirs')
+    """Validate a release's PROGRAM.json document (schema 1 or 2, three lists) into a program set."""
+    if (not isinstance(doc, dict) or doc.get('schema') not in PROGRAM_JSON_SCHEMAS
+            or set(doc) != {'schema', 'executable', 'data', 'dirs'}):
+        raise LifecycleError(f'{origin} PROGRAM.json is not schema 1 or 2 with exactly executable/data/dirs')
     for kind in ('executable', 'data', 'dirs'):
         if not isinstance(doc[kind], list):
             raise LifecycleError(f'{origin} PROGRAM.json {kind} is not a list')
@@ -1122,6 +1126,62 @@ def refuse_downgrade(target: Path, tag: str):
                              'use `autocontroller rollback` to return to the previous release')
 
 
+def _engram_version_tuple(tag):
+    """(major, minor, patch) of an Engram tag 'vX.Y.Z', or None when it is not that form."""
+    if not isinstance(tag, str) or not re.fullmatch(r'v\d+\.\d+\.\d+', tag):
+        return None
+    return tuple(map(int, tag[1:].split('.')))
+
+
+def engram_pin_gate(target: Path, stage_src: Path, tag: str):
+    """#127 V2 item 4: refuse before any stop when the active Engram is newer than the target release's pin.
+
+    The active generation is state/memory/active.json (its `version`); the target pin is the STAGED release's
+    runtime.lock.json. Both are read as plain JSON, nothing is imported or run. No active.json (a fresh or
+    never-started install) is not a conflict. An unreadable active.json or lock refuses, fail closed: the
+    installed Engram cannot be compared with the pin it would be replaced by.
+    """
+    active_path = target / 'state' / 'memory' / 'active.json'
+    if not _present(active_path):
+        return
+    active_doc = _read_json(active_path)
+    active_tag = active_doc.get('version') if isinstance(active_doc, dict) else None
+    active = _engram_version_tuple(active_tag)
+    if active is None:
+        raise LifecycleError(f'state/memory/active.json names no readable Engram version ({active_tag!r}); '
+                             'refusing to update until it is inspected')
+    lock = _read_json(stage_src / RUNTIME_LOCK) if _present(stage_src / RUNTIME_LOCK) else None
+    try:
+        pinned_tag = lock['components']['engram']['tag']
+    except (KeyError, TypeError):
+        pinned_tag = None
+    pin = _engram_version_tuple(pinned_tag)
+    if pin is None:
+        raise LifecycleError(f'{tag} runtime.lock.json has no readable Engram pin; refusing to update')
+    if active > pin:
+        raise LifecycleError(f'Engram {active_tag} is active but {tag} pins Engram {pinned_tag}; '
+                             'the update would downgrade Engram, which the state may not read. Update to a '
+                             'release that pins Engram >= ' + active_tag + ' instead')
+
+
+def _refuse_below_v2_floor(target: Path, tag: str):
+    """#127 V2: an installed release older than V2_FLOOR_TAG cannot take a V2 update; it must go through v1.1.x.
+
+    No VERSION file is a source checkout and is not refused here (refuse_downgrade already decided). A VERSION that
+    exists but has no readable tag (missing from installed_version, which returns None for both) refuses too: fail
+    closed. Runs before any stop.
+    """
+    if not (target / 'VERSION').exists() and not (target / 'VERSION').is_symlink():
+        return
+    installed = installed_version(target)
+    current = releases.version(installed) if installed else None
+    if current is None:
+        raise LifecycleError('installed VERSION is unreadable; refusing to update until it is inspected')
+    if current < releases.version(V2_FLOOR_TAG):
+        raise LifecycleError(f'installed {installed} is older than {V2_FLOOR_TAG}; update to v1.1.x first '
+                             f'(then to {tag})')
+
+
 def healthy(*, check, seconds: int, sleep=time.sleep, clock=time.monotonic, ready=None,
             ready_timeout: float = DEFAULT_READY_TIMEOUT, reasons: list | None = None) -> bool:
     """Run `--check`, then require the SAME controller process to stay up for `seconds`.
@@ -1389,10 +1449,16 @@ def _transition(target: Path, action: str, source_tree: Path, source_program: di
     raise LifecycleError(f'rollback to {to_tag} failed its health check ({reason}); {outcome}')
 
 
+V2_FLOOR_TAG = 'v1.1.0'  # #127 V2: the first release that can take a V2 update; v1.0.x must go through v1.1.x first
+
+
 def update(target: Path, repo: str, *, gh, tag: str | None = None, yes: bool = False, environ,
            ask=input, drain_timeout: float = DEFAULT_DRAIN_TIMEOUT, health_seconds: int = 30,
            check=None, sleep=time.sleep, clock=time.monotonic, ready_timeout: float = DEFAULT_READY_TIMEOUT,
-           runtime_download=None, web_venv=provision_web_venv, unit_dir: Path | None = None) -> str:
+           runtime_download=None, web_venv=provision_web_venv, unit_dir: Path | None = None,
+           enforce_v2_floor: bool = False) -> str:
+    """Update target to a release. `enforce_v2_floor` (the CLI's `update --install-root`) refuses an installed release
+    older than V2_FLOOR_TAG before anything is stopped; the library default keeps the existing behaviour."""
     refuse_agent(environ, 'update')
     confirm('Update AutoController from the latest release' if tag is None else f'Update AutoController to {tag}',
             yes=yes, ask=ask)
@@ -1406,6 +1472,10 @@ def update(target: Path, repo: str, *, gh, tag: str | None = None, yes: bool = F
         before = installed_version(target)
         try:
             refuse_downgrade(target, stage['tag'])
+            if enforce_v2_floor:
+                _refuse_below_v2_floor(target, stage['tag'])
+            if before != stage['tag']:  # an identical release is a no-op below, never a pin conflict
+                engram_pin_gate(target, stage['src'], stage['tag'])  # every update, before any stop (item 4)
         except LifecycleError:
             _remove(staging)
             raise

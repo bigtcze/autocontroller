@@ -641,6 +641,88 @@ class UpdateTest(Base):
         self.assertEqual(self.world.tag(), 'v1.0.0')
 
 
+class V2FloorTest(Base):
+    """#127 V2 item 2: `update --install-root` (enforce_v2_floor) refuses an installed release older than v1.1.0
+    before any stop. The library default (enforce_v2_floor False) keeps the existing v1.0.0 -> v1.1.0 path."""
+
+    def test_v1_0_0_install_is_refused_before_any_stop_and_changes_nothing(self):
+        with self.assertRaisesRegex(lc.LifecycleError, 'older than v1.1.0; update to v1.1.x first'):
+            self.update(tag='v1.1.0', enforce_v2_floor=True)
+        self.assertEqual(self.service.verbs, [])
+        self.assertEqual(self.world.tag(), 'v1.0.0')
+        self.assertFalse((self.world.install / 'updates' / 'history.json').exists())
+        self.assertFalse((self.world.install / 'rollback' / 'previous').exists())
+        self.assertFalse((self.world.install / 'rollback' / 'incoming').exists())
+        self.assertFalse((self.world.install / 'updates' / 'transition.json').exists())
+
+    def test_library_default_still_updates_v1_0_0_to_v1_1_0(self):
+        self.assertIn('v1.0.0 -> v1.1.0', self.update(tag='v1.1.0'))
+        self.assertEqual(self.world.tag(), 'v1.1.0')
+
+    def test_v1_1_0_install_passes_the_floor_and_updates(self):
+        self.world.install_version('v1.1.0', self.world.commits['v1.1.0'])
+        self.world.gh.publish('v1.2.0', self.world.commits['v1.1.0'])
+        self.assertIn('v1.1.0 -> v1.2.0', self.update(tag='v1.2.0', enforce_v2_floor=True))
+        self.assertEqual(self.world.tag(), 'v1.2.0')
+
+    def test_unreadable_installed_version_refuses_before_any_stop(self):
+        self.world.install_version('v1.1.0', self.world.commits['v1.1.0'])
+        (self.world.install / 'VERSION').write_text('{not json')
+        with self.assertRaisesRegex(lc.LifecycleError, 'installed VERSION is unreadable'):
+            self.update(tag='v1.1.0', enforce_v2_floor=True)
+        self.assertEqual(self.service.verbs, [])
+
+
+class EngramPinGateTest(Base):
+    """#127 V2 item 4: refuse before any stop when state/memory/active.json names an Engram newer than the target
+    release's runtime.lock.json pin. The World's releases pin Engram v3.7.2 (release_fixture.VERSIONS)."""
+
+    def set_active(self, version):
+        path = self.world.install / 'state' / 'memory' / 'active.json'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({'generation': 'gen-0123456789abcdef', 'version': version}))
+
+    def test_active_engram_newer_than_the_target_pin_refuses_before_any_stop(self):
+        self.set_active('v3.8.0')
+        with self.assertRaisesRegex(lc.LifecycleError, 'Engram v3.8.0 is active but v1.1.0 pins Engram v3.7.2'):
+            self.update(tag='v1.1.0')
+        self.assertEqual(self.service.verbs, [])
+        self.assertEqual(self.world.tag(), 'v1.0.0')
+        self.assertFalse((self.world.install / 'updates' / 'history.json').exists())
+        self.assertFalse((self.world.install / 'rollback' / 'incoming').exists())
+
+    def test_the_comparison_is_numeric_not_textual(self):
+        for version in ('v3.10.0', 'v3.7.10'):  # textually smaller than v3.7.2, numerically newer
+            with self.subTest(version=version):
+                self.set_active(version)
+                with self.assertRaisesRegex(lc.LifecycleError, f'Engram {version} is active'):
+                    self.update(tag='v1.1.0')
+                self.assertEqual(self.service.verbs, [])
+
+    def test_active_engram_equal_to_or_older_than_the_pin_is_allowed(self):
+        stage_dir = tempfile.TemporaryDirectory(prefix='engram-gate-')  # the gate reads only the staged lock
+        self.addCleanup(stage_dir.cleanup)
+        stage_src = Path(stage_dir.name)
+        (stage_src / 'runtime.lock.json').write_text(json.dumps({'components': {'engram': {'tag': 'v3.7.2'}}}))
+        for version in ('v3.7.2', 'v3.6.9'):
+            with self.subTest(version=version):
+                self.set_active(version)
+                lc.engram_pin_gate(self.world.install, stage_src, 'v1.1.0')  # no raise: allowed
+        self.assertIn('v1.0.0 -> v1.1.0', self.update(tag='v1.1.0'))  # and the real update path too
+
+    def test_unreadable_active_json_refuses_before_any_stop(self):
+        path = self.world.install / 'state' / 'memory' / 'active.json'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('{not json')
+        with self.assertRaisesRegex(lc.LifecycleError, 'names no readable Engram version'):
+            self.update(tag='v1.1.0')
+        self.assertEqual(self.service.verbs, [])
+        self.assertEqual(self.world.tag(), 'v1.0.0')
+
+    def test_no_active_json_is_not_a_conflict(self):
+        self.assertIn('v1.0.0 -> v1.1.0', self.update(tag='v1.1.0'))
+
+
 class DowngradeTest(Base):
     def setUp(self):
         super().setUp()
