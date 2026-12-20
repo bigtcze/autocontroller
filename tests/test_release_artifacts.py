@@ -631,6 +631,34 @@ class WebDistTests(ArchiveFixture):
         self.assertEqual(first, second)
 
 
+class UndeclaredWebTreeTests(ArchiveFixture):
+    """A commit that does not declare web must never archive a git web/ tree (its sources would leak)."""
+
+    def test_non_declaring_commit_with_a_web_tree_is_refused_not_archived(self):
+        text = (ROOT / 'release_artifacts.py').read_text(encoding='utf-8')
+        text = text.replace("DATA_PROGRAM_DIRS = ('skills', 'standards', 'tests', 'licenses', 'web')",
+                            "DATA_PROGRAM_DIRS = ('skills', 'standards', 'tests', 'licenses')")
+        (self.repo / 'release_artifacts.py').write_text(text, encoding='utf-8')
+        (self.repo / 'web' / 'src').mkdir(parents=True)
+        (self.repo / 'web' / 'src' / 'main.tsx').write_text('// source\n', encoding='utf-8')
+        git(self.repo, 'add', '-A')
+        git(self.repo, 'commit', '-q', '-m', 'undeclared web tree')
+        commit = git(self.repo, 'rev-parse', 'HEAD')
+        with self.assertRaisesRegex(ra.ArtifactError, 'refusing to archive its sources'):
+            ra.build(self.repo, TAG, commit, self.root / 'undeclared')
+
+    def test_declaring_commit_never_archives_the_git_web_tree(self):
+        # Control for the refusal above: with web declared and a dist supplied, the git web/ sources stay out.
+        (self.repo / 'web' / 'src').mkdir(parents=True)
+        (self.repo / 'web' / 'src' / 'main.tsx').write_text('// source\n', encoding='utf-8')
+        git(self.repo, 'add', '-A')
+        git(self.repo, 'commit', '-q', '-m', 'declared web tree')
+        commit = git(self.repo, 'rev-parse', 'HEAD')
+        out = ra.build(self.repo, TAG, commit, self.root / 'declared', release_fixture.web_dist(self.root / 'dd'))
+        files = ra.verify(out['archive'].parent, TAG, commit)
+        self.assertFalse(any(n.startswith('web/src/') for n in files))
+
+
 class BundleTests(ArchiveFixture):
     def built(self, name='b'):
         out = self.root / name
@@ -700,6 +728,118 @@ class BundleRefusalTests(ArchiveFixture):
         out = ra.build(self.repo, TAG, commit, self.root / 'prelock', release_fixture.web_dist(self.root / 'pl'))['archive']
         files = ra.verify(out.parent, TAG, commit)
         self.assertEqual(json.loads(files['BUNDLE.json'])['runtime'], [])
+
+
+def _forged_archive(fixture, out_name, mutate):
+    """Rebuild the archive after `mutate(members)`, then regenerate MANIFEST.sha256 and SHA256SUMS to match.
+
+    Every digest check passes, so only a content recompute (BUNDLE.json) can refuse the forged bytes.
+    """
+    out = fixture.root / out_name
+    out.mkdir(parents=True)
+    source = fixture.build('forge-source')['archive']
+    members = []
+    with tarfile.open(source, 'r:gz') as src:
+        for member in src.getmembers():
+            data = src.extractfile(member).read() if member.isreg() else None
+            members.append((member, data))
+    mutate(members)
+    files = {}
+    prefix = f'autocontroller-{TAG}/'
+    for member, data in members:
+        if member.isreg():
+            files[member.name[len(prefix):]] = data
+    files.pop('MANIFEST.sha256', None)
+    manifest = ''.join(f'{hashlib.sha256(files[n]).hexdigest()}  {n}\n' for n in sorted(files)).encode()
+    _set_member_data(members, 'MANIFEST.sha256', manifest)
+    raw = io.BytesIO()
+    with tarfile.open(fileobj=raw, mode='w') as tar:
+        for member, data in members:
+            tar.addfile(member, io.BytesIO(data) if data is not None else None)
+    archive = out / f'autocontroller-{TAG}.tar.gz'
+    archive.write_bytes(gzip.compress(raw.getvalue(), mtime=0))
+    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    (out / 'SHA256SUMS').write_text(f'{digest}  {archive.name}\n', encoding='utf-8')
+    return out
+
+
+class BundleRecomputeTests(ArchiveFixture):
+    """verify must recompute BUNDLE.json from the archive's bytes, not trust a manifest-consistent copy.
+
+    Each forgery keeps MANIFEST.sha256 and SHA256SUMS correct, so only the recompute in verify_bundle can refuse.
+    These tests fail on a verify that does not recompute BUNDLE.json.
+    """
+
+    def test_forged_bundle_with_a_regenerated_manifest_is_refused_by_the_recompute(self):
+        def forge(members):
+            bundle = json.loads(next(d for m, d in members if m.name.endswith('/BUNDLE.json')))
+            bundle['web_dist']['files'] = 99
+            _set_member_data(members, 'BUNDLE.json', (json.dumps(bundle, sort_keys=True, indent=2) + '\n').encode())
+        out = _forged_archive(self, 'forge-bundle', forge)
+        with self.assertRaisesRegex(ra.ArtifactError, 'BUNDLE.json does not describe'):
+            ra.verify(out, TAG, self.commit)
+
+    def test_forged_web_dist_with_a_regenerated_manifest_is_refused_by_the_recompute(self):
+        # The web/dist bytes change, but BUNDLE.json still describes the original dist: the recompute refuses it.
+        def forge(members):
+            _set_member_data(members, 'index.html', b'<!doctype html>\n<title>forged</title>\n')
+        out = _forged_archive(self, 'forge-dist', forge)
+        with self.assertRaisesRegex(ra.ArtifactError, 'BUNDLE.json does not describe'):
+            ra.verify(out, TAG, self.commit)
+
+    def test_forged_runtime_lock_with_a_regenerated_manifest_is_refused_by_the_recompute(self):
+        def forge(members):
+            lock = json.loads(next(d for m, d in members if m.name.endswith('/runtime.lock.json')))
+            lock['components']['opencode']['version'] = '9.9.9'
+            _set_member_data(members, 'runtime.lock.json', (json.dumps(lock, sort_keys=True) + '\n').encode())
+        out = _forged_archive(self, 'forge-lock', forge)
+        with self.assertRaisesRegex(ra.ArtifactError, 'BUNDLE.json does not describe'):
+            ra.verify(out, TAG, self.commit)
+
+    def test_an_unforged_archive_passes_the_same_rebuild_path(self):
+        # Control: the helper itself does not break a valid archive, so the refusals above come from the forgery.
+        out = _forged_archive(self, 'forge-control', lambda members: None)
+        files = ra.verify(out, TAG, self.commit)
+        self.assertIn('BUNDLE.json', files)
+
+
+class DistHygieneTests(ArchiveFixture):
+    """Hidden names and byte bounds are refused at build time, before any archive is written."""
+
+    def test_hidden_file_inside_dist_is_refused(self):
+        bad = release_fixture.web_dist(self.root / 'hidden')
+        (bad / '.env').write_text('SECRET=1\n', encoding='utf-8')
+        with self.assertRaisesRegex(ra.ArtifactError, 'hidden name'):
+            ra.build(self.repo, TAG, self.commit, self.root / 'x', bad)
+
+    def test_hidden_directory_inside_dist_is_refused(self):
+        bad = release_fixture.web_dist(self.root / 'hidden-dir')
+        (bad / '.cache').mkdir()
+        (bad / '.cache' / 'blob.js').write_text('x\n', encoding='utf-8')
+        with self.assertRaisesRegex(ra.ArtifactError, 'hidden name'):
+            ra.build(self.repo, TAG, self.commit, self.root / 'x', bad)
+
+    def test_file_over_the_per_file_bound_is_refused(self):
+        big = release_fixture.web_dist(self.root / 'big-file')
+        with mock.patch.object(ra, 'MAX_WEB_FILE_BYTES', 8):
+            with self.assertRaisesRegex(ra.ArtifactError, 'larger than 8 bytes'):
+                ra.web_dist_files(big)
+
+    def test_dist_over_the_total_bound_is_refused(self):
+        big = release_fixture.web_dist(self.root / 'big-total')
+        with mock.patch.object(ra, 'MAX_WEB_DIST_BYTES', 8):
+            with self.assertRaisesRegex(ra.ArtifactError, 'in total'):
+                ra.web_dist_files(big)
+
+
+class WebRequirementsDecodeTests(ArchiveFixture):
+    def test_non_utf8_web_requirements_raise_an_artifact_error(self):
+        with self.assertRaisesRegex(ra.ArtifactError, 'not UTF-8'):
+            ra._web_requirement_pins(b'fastapi==0.168.3\xff\n')
+
+    def test_valid_web_requirements_are_still_parsed(self):
+        pins = ra._web_requirement_pins(b'fastapi==0.168.3 \\\n    --hash=sha256:' + b'a' * 64 + b'\n')
+        self.assertEqual(pins, [{'name': 'fastapi', 'version': '0.168.3'}])
 
 
 if __name__ == '__main__':

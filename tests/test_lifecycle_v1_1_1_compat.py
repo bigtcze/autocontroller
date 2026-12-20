@@ -96,6 +96,10 @@ class OldUpdaterCompatTests(WebArchiveFixture):
     def test_v1_1_1_refuses_the_schema_2_program_json_before_any_stop(self):
         # stage_release's own steps in v1.1.1: verify the archive, extract it, re-verify the extracted tree,
         # then read the release's OWN PROGRAM.json. The schema check refuses it. Nothing is stopped or installed here.
+        # Finding 3 (record only): v1.1.1's install_program_files would not copy BUNDLE.json, and its GENERATED_FILES
+        # lacks it. That never happens: its program_set refuses schema 2 above, before any stop or copy. The refusal
+        # is the guarantee; the copy gap is documented here so a future schema-1 release carrying BUNDLE.json is
+        # reviewed against it.
         proc = run_old('v1.1.1', 'stage', str(self.out), TAG, self.commit)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         result = json.loads(proc.stdout.strip().splitlines()[-1])

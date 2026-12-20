@@ -65,7 +65,9 @@ This file is the release contract. The implemented flow is described in
     requires a completed, successful `required.yml` push run on the exact tag
     commit and, for feature releases, a successful `vm-lifecycle.yml` run on that
     commit with all four `vm (<distro>)` jobs. It reads no Issues.
-  - `artifacts` first builds the compiled GUI once with the mise-pinned Node (`npm ci`, `npm run build`), then passes
+  - `artifacts` first builds the compiled GUI once with the mise-pinned Node (`npm ci --ignore-scripts`, `npm run build`;
+    the lockfile's only install script is the darwin-only `fsevents`, and the Linux build with `--ignore-scripts` gave a
+    byte-identical `web/dist`), then passes
     it read-only into each container as `--web-dist`. The archive carries `web/dist/` and `BUNDLE.json`; a commit that
     declares the `web` program dir fails closed without the dist. `artifacts` builds `autocontroller-<tag>.tar.gz` and `SHA256SUMS` in
     `debian:12`, `debian:13`, `ubuntu:24.04` and `ubuntu:26.04` containers, all

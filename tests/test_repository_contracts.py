@@ -569,5 +569,21 @@ class ReleaseFixtureContractTests(unittest.TestCase):
             self.assertEqual((fixture / name).read_bytes(), proc.stdout, f'{name} differs from v1.0.0')
 
 
+class V1_1_1FixtureContractTests(unittest.TestCase):
+    """tests/fixtures/release_v1_1_1 must be the v1.1.1 updater, byte for byte (#127 slice 1, old-updater evidence)."""
+    FILES = ('lifecycle.py', 'release_artifacts.py', 'release_policy.py', 'storage.py', 'ai_quota.py', 'github_api.py')
+
+    def test_v1_1_1_updater_fixture_matches_the_tag(self):
+        probe = subprocess.run(['git', '-C', str(ROOT), 'rev-parse', '--verify', '-q', 'v1.1.1^{commit}'],
+                               capture_output=True, text=True)
+        if probe.returncode != 0:
+            self.skipTest('tag v1.1.1 is not available in this clone; the fixture cannot be verified')
+        fixture = ROOT / 'tests' / 'fixtures' / 'release_v1_1_1'
+        for name in self.FILES:
+            proc = subprocess.run(['git', '-C', str(ROOT), 'show', f'v1.1.1:{name}'],
+                                  capture_output=True, check=True)
+            self.assertEqual((fixture / name).read_bytes(), proc.stdout, f'{name} differs from v1.1.1')
+
+
 if __name__ == '__main__':
     unittest.main()

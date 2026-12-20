@@ -89,7 +89,7 @@ jobs:
         working-directory: web
         run: |
           set -euo pipefail
-          npm ci --no-audit --no-fund
+          npm ci --no-audit --no-fund --ignore-scripts
           npm run build
       - name: Build archives in each distribution container
         env:
@@ -188,10 +188,13 @@ jobs:
       - name: Rebuild the compiled GUI
         # Rebuilt here rather than downloaded: no artifact is trusted across jobs. Two local builds of the same lock
         # gave identical dist trees; the archive digest comparison below fails closed if a runner's output differs.
+        # This job holds contents: write, so it runs no package install scripts (--ignore-scripts). The lockfile's only
+        # install script is fsevents (darwin-only, optional); the Linux build with --ignore-scripts gave a byte-identical
+        # web/dist to the default install.
         working-directory: web
         run: |
           set -euo pipefail
-          npm ci --no-audit --no-fund
+          npm ci --no-audit --no-fund --ignore-scripts
           npm run build
       - name: Rebuild with runner Python and compare with artifacts
         env:

@@ -207,6 +207,19 @@ def _remove(path: Path):
         path.unlink(missing_ok=True)
 
 
+def refuse_checkout(target: Path, action: str):
+    """Refuse update, rollback or uninstall when the target is a git working tree (install.sh run in place).
+
+    A checkout keeps its own web/ sources and node_modules beside the program files. Those operations replace or
+    remove the whole declared program dirs, so on a checkout they would delete or overwrite the source tree.
+    Refused before the confirmation and before any stop; a release install goes to its own install root.
+    """
+    if _present(target / '.git'):
+        raise LifecycleError(f'{action} refused: {target} is a git checkout (.git is present), and {action} replaces '
+                             'the program dirs including web/. Install a release into a separate install root with '
+                             'install.sh, then run it there; nothing was changed')
+
+
 # ---- program sets ------------------------------------------------------------------
 # A tree's program set comes from its OWN PROGRAM.json (or, for a source install without one, its own
 # release_artifacts.py lists), and a snapshot's from its SNAPSHOT.json; never the running code's.
@@ -1460,6 +1473,7 @@ def update(target: Path, repo: str, *, gh, tag: str | None = None, yes: bool = F
     """Update target to a release. `enforce_v2_floor` (the CLI's `update --install-root`) refuses an installed release
     older than V2_FLOOR_TAG before anything is stopped; the library default keeps the existing behaviour."""
     refuse_agent(environ, 'update')
+    refuse_checkout(target, 'update')
     confirm('Update AutoController from the latest release' if tag is None else f'Update AutoController to {tag}',
             yes=yes, ask=ask)
     with operation(target):
@@ -1515,6 +1529,7 @@ def rollback(target: Path, *, yes: bool = False, environ, ask=input, drain_timeo
              health_seconds: int = 30, check=None, sleep=time.sleep, clock=time.monotonic,
              ready_timeout: float = DEFAULT_READY_TIMEOUT) -> str:
     refuse_agent(environ, 'rollback')
+    refuse_checkout(target, 'rollback')
     confirm('Roll back AutoController to the previous installed release', yes=yes, ask=ask)
     previous = target / 'rollback' / 'previous'
     if not previous.is_dir():
@@ -1563,6 +1578,7 @@ def recover(target: Path, *, yes: bool = False, environ, ask=input, drain_timeou
     Each step is idempotent: a crash at any point is finished by the next call.
     """
     refuse_agent(environ, 'recover')
+    refuse_checkout(target, 'recover')
     confirm('Recover the interrupted version transition', yes=yes, ask=ask)
     record_path = target / storage.TRANSITION_RECORD
     incoming = target / storage.ROLLBACK_INCOMING
@@ -1680,6 +1696,7 @@ def uninstall(target: Path, *, unit_dir: Path, bin_dir: Path, environ, yes: bool
               ask=input, drain_timeout: float = DEFAULT_DRAIN_TIMEOUT, sleep=time.sleep,
               clock=time.monotonic) -> str:
     refuse_agent(environ, 'uninstall')
+    refuse_checkout(target, 'uninstall')
     if purge:
         # --yes never bypasses this: the operator must type the word, or nothing changes.
         try:

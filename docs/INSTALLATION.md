@@ -107,6 +107,8 @@ autocontroller start
 
 Release archives are updated with `autocontroller update`, not with `--install-only`. Existing in-flight projects are not automatically re-bootstrapped. See [OPERATIONS.md](OPERATIONS.md).
 
+`update`, `rollback`, `recover` and `uninstall` refuse a target that is a git checkout (its root holds `.git`), because they replace or remove the program dirs, including `web/`. Keep the install root separate from any checkout: run `install.sh` from the checkout, which copies into `~/scripts/autocontroller`, and manage that install root with those commands.
+
 ## Adding repositories later
 
 Run `autocontroller add`, or `autocontroller add URL`, from a normal terminal. Each repository gets its own Project, checkout, checkpoint, retry state and local memory. Adding a repository restarts the service gracefully to load configuration. See [USAGE.md](USAGE.md).

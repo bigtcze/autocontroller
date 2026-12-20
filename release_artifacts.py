@@ -54,6 +54,10 @@ CREATE_LIST_ATTEMPTS = 3
 CREATE_LIST_PAUSE_SECONDS = 2.0
 MAX_MEMBERS = 5000
 MAX_TOTAL_BYTES = 256 * 1024 * 1024
+# The compiled GUI is bounded at build time: each file and the whole web/dist stay well below the archive bound, so a
+# build can never produce an archive that read_archive refuses.
+MAX_WEB_FILE_BYTES = 16 * 1024 * 1024
+MAX_WEB_DIST_BYTES = 64 * 1024 * 1024
 HEX40 = re.compile(r'[0-9a-f]{40}')
 HEX64 = re.compile(r'[0-9a-f]{64}')
 SAFE_COMPONENT = re.compile(r'[A-Za-z0-9._+@-][A-Za-z0-9._+@ -]*')
@@ -223,6 +227,7 @@ def web_dist_files(web_dist: str | Path) -> dict[str, tuple[int, bytes]]:
     if root.is_symlink() or not root.is_dir():
         raise ArtifactError(f'web dist must be a real directory: {web_dist}')
     found: dict[str, tuple[int, bytes]] = {}
+    total = 0
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         for name in dirnames:
             if (Path(dirpath) / name).is_symlink():
@@ -234,6 +239,15 @@ def web_dist_files(web_dist: str | Path) -> dict[str, tuple[int, bytes]]:
             rel = f'{WEB_DIST_PREFIX}{path.relative_to(root).as_posix()}'
             if not _safe_name(rel):
                 raise ArtifactError(f'unsafe web dist name: {rel!r}')
+            # Hidden names (.env, .cache/...) never belong in a served bundle; refused here, not left to the archive.
+            if any(part.startswith('.') for part in rel[len(WEB_DIST_PREFIX):].split('/')):
+                raise ArtifactError(f'web dist has a hidden name: {rel!r}')
+            size = path.stat().st_size
+            if size > MAX_WEB_FILE_BYTES:
+                raise ArtifactError(f'web dist file is larger than {MAX_WEB_FILE_BYTES} bytes: {rel!r}')
+            total += size
+            if total > MAX_WEB_DIST_BYTES:
+                raise ArtifactError(f'web dist is larger than {MAX_WEB_DIST_BYTES} bytes in total')
             found[rel] = (0o644, path.read_bytes())
     if not found:
         raise ArtifactError(f'web dist is empty: {web_dist}')
@@ -248,7 +262,11 @@ def _is_web_tree_entry(name: str) -> bool:
 
 def _web_requirement_pins(text: bytes) -> list[dict[str, str]]:
     """name==version pins of web-requirements.txt (hash continuation lines are not pins)."""
-    pins = re.findall(r'^([A-Za-z0-9][A-Za-z0-9._-]*)==([^\s\\]+)', text.decode('utf-8'), re.MULTILINE)
+    try:
+        decoded = text.decode('utf-8')
+    except UnicodeDecodeError as exc:
+        raise ArtifactError(f'{WEB_REQUIREMENTS} is not UTF-8; cannot describe its pins') from exc
+    pins = re.findall(r'^([A-Za-z0-9][A-Za-z0-9._-]*)==([^\s\\]+)', decoded, re.MULTILINE)
     return [{'name': name, 'version': version} for name, version in sorted(pins)]
 
 
@@ -309,8 +327,15 @@ def release_files(repo: Path, tag: str, commit: str,
     for mode, obj, name in tree_entries(repo, commit):
         if name in GENERATED_FILES:
             raise ArtifactError(f'commit must not contain generated file {name}')
-        if declares_web and _is_web_tree_entry(name):
-            continue  # never the git tree's web/: its sources and package files are not part of the release
+        if _is_web_tree_entry(name):
+            # The git tree's web/ (sources, package files, node_modules when present) is never archived. A commit that
+            # declares web takes its web/dist from --web-dist. A commit that does not declare web is refused rather than
+            # archived: no published tag carries a web/ tree (v1.0.0 to v1.1.1), so refusing changes no shipped bytes,
+            # and archiving its sources into a release would be the leak this slice exists to prevent.
+            if not declares_web:
+                raise ArtifactError(f'{commit} has a {WEB_PROGRAM_DIR}/ tree but does not declare the '
+                                    f'{WEB_PROGRAM_DIR} program dir: refusing to archive its sources')
+            continue
         files[name] = (0o755 if mode == '100755' else 0o644, _git(repo, 'cat-file', 'blob', obj))
     if declares_web:
         files.update(web_dist_files(web_dist))

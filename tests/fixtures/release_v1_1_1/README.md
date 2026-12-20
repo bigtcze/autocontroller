@@ -8,6 +8,7 @@ updates itself. `lifecycle.py` imports `ai_quota`, `release_artifacts`, `release
 
 Tests load them in a subprocess with this directory first on `sys.path`
 (`tests/test_lifecycle_v1_1_1_compat.py`). Do not edit them; each file must equal
-`git show v1.1.1:<file>` (the test that uses this fixture checks that when the tag is present).
+`git show v1.1.1:<file>`. `tests/test_repository_contracts.py` (`ReleaseFixtureContractTests`) checks this
+byte for byte when the tag is present in the clone, and skips with a message when it is not.
 These copies are the evidence for how an installed v1.1.1 updater treats a newly published archive; the
 v1.1.1 upgrade semantics themselves are owned by slice 2 (lifecycle/migration).
