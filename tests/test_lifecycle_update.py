@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -123,11 +124,12 @@ class FakeService:
             return {'ActiveState': 'active', 'SubState': 'running', 'MainPID': self.pid, 'NRestarts': self.restarts}
         return {'ActiveState': 'inactive', 'SubState': 'dead', 'MainPID': 0, 'NRestarts': self.restarts}
 
-    def stop(self):
+    def stop(self, units=None):
+        # `units` is the unit set of the tree being stopped (#127 2b). The fake models only the controller's state.
         self.verbs.append('stop')
         self.active = False
 
-    def start(self) -> bool:
+    def start(self, units=None) -> bool:
         self.verbs.append('start')
         if self.installed_tag() in self.fail_start_for:
             return False
@@ -260,7 +262,8 @@ class World:
         self._tmp.cleanup()
 
     def _commit(self, text: str, *, storage_text: str | None = None, drop_storage: bool = False,
-                runtime_lock: dict | None = None, v1_runtime: bool = False) -> str:
+                runtime_lock: dict | None = None, v1_runtime: bool = False,
+                controller_only_units: bool = False) -> str:
         """Commit the program set. storage_text replaces storage.py; drop_storage removes it (a JSON-only tree).
 
         By default a release ships a runtime lock of fake archives (runtime_packages(text)). Every archive the World
@@ -279,6 +282,14 @@ class World:
                     text = text.replace("'runtime.lock.json', 'LICENSE'", "'LICENSE'")
                     if text == before_lock:
                         raise AssertionError('v1_runtime did not find runtime.lock.json in the committed lists')
+                if controller_only_units:  # the v1.1.x shape (#127 2b): no runtime or web unit in the program set
+                    before_units = text
+                    # The list wraps across lines, so each unit name is removed with its separator wherever it sits.
+                    for unit in ('autocontroller-runtime.service', 'autocontroller-web.service'):
+                        text = re.sub(rf"'{re.escape(unit)}',\s*", '', text)
+                    if text == before_units or "'autocontroller-runtime.service'" in text \
+                            or "'autocontroller-web.service'" in text:
+                        raise AssertionError('controller_only_units did not find the runtime and web units')
                 (self.src_repo / name).write_text(text)
                 continue
             if name == 'storage.py' and drop_storage:
@@ -292,6 +303,8 @@ class World:
         for name in ra.DATA_PROGRAM_FILES:
             if name == 'runtime.lock.json':
                 continue  # a lock is JSON and only present when runtime_lock is given (below)
+            if controller_only_units and name in ('autocontroller-runtime.service', 'autocontroller-web.service'):
+                continue  # the v1.1.x shape ships no runtime or web unit file (#127 2b)
             (self.src_repo / name).write_text(f'{name} {text}\n')
         for name in ra.DATA_PROGRAM_DIRS:
             if name == ra.WEB_PROGRAM_DIR:
@@ -385,7 +398,8 @@ class Base(unittest.TestCase):
         self.addCleanup(self.world.cleanup)
         self.service = self.world.service
         saved = {n: getattr(lc, n) for n in ('service_active', 'unit_state', 'stop_service', 'start_service',
-                                             'process_start_ticks', '_try_restart_web', '_enable_new_web_unit')}
+                                             'process_start_ticks', '_try_restart_web', '_enable_new_web_unit',
+                                             '_daemon_reload')}
         self.addCleanup(lambda: [setattr(lc, n, v) for n, v in saved.items()])
         lc.service_active = self.service.is_active
         lc.unit_state = self.service.unit_state  # N1: no fixture may reach the real systemctl show
@@ -394,6 +408,20 @@ class Base(unittest.TestCase):
         lc.process_start_ticks = fake_start_ticks  # startup readiness: no fixture reads the real /proc
         lc._try_restart_web = lambda: None  # NB2: no fixture reaches the real systemctl try-restart
         lc._enable_new_web_unit = lambda: []  # item 3: no fixture reaches the real daemon-reload or enable
+        lc._daemon_reload = lambda: None  # 2b: no fixture reaches the real `systemctl --user daemon-reload`
+        self.enabled_units: list[str] = []  # 2b: runtime enables are recorded, never run; web keeps its own stub
+        real_enable_units = lc._enable_new_units
+
+        def record_enable(names):
+            warnings = []
+            for name in names:
+                if name == lc.WEB_UNIT:
+                    warnings.extend(lc._enable_new_web_unit())
+                else:
+                    self.enabled_units.append(name)
+            return warnings
+        lc._enable_new_units = record_enable
+        self.addCleanup(setattr, lc, '_enable_new_units', real_enable_units)
 
     def update(self, **kw):
         return lc.update(self.world.install, REPO, **self.world.update_kw(**kw))
@@ -431,9 +459,9 @@ class UpdateTest(Base):
         seen = {}
         original = self.service.start
 
-        def spy():
+        def spy(units=None):
             seen['request'] = (self.world.state_dir / lc.DRAIN_REQUEST).exists()
-            return original()
+            return original(units)
         lc.start_service = spy
         self.update()
         self.assertFalse(seen['request'], 'drain.request must be gone before start')
@@ -815,8 +843,8 @@ class HealthAndRollbackTest(Base):
                 self.service.show_override = unreadable
         original_stop = lc.stop_service
 
-        def stop_and_clear():
-            original_stop()
+        def stop_and_clear(units=None):
+            original_stop(units)
             self.service.show_override = None  # the rollback's stop ends the scripted failure
         lc.stop_service = stop_and_clear
         self.addCleanup(setattr, lc, 'stop_service', original_stop)
@@ -839,14 +867,14 @@ class HealthAndRollbackTest(Base):
         def unreadable(_service):
             raise lc.LifecycleError('systemctl show returned unreadable output')
 
-        def start_then_garbage():
-            started = original_start()
+        def start_then_garbage(units=None):
+            started = original_start(units)
             if self.service.installed_tag() == 'v1.1.0':
                 self.service.show_override = unreadable
             return started
 
-        def stop_and_clear():
-            original_stop()
+        def stop_and_clear(units=None):
+            original_stop(units)
             self.service.show_override = None
         lc.start_service, lc.stop_service = start_then_garbage, stop_and_clear
         with self.assertRaisesRegex(lc.LifecycleError, 'failed its health check'):
@@ -879,8 +907,8 @@ class HealthAndRollbackTest(Base):
         self.world.on_sleep = crash_once
         original_stop = lc.stop_service
 
-        def stop_and_clear():
-            original_stop()
+        def stop_and_clear(units=None):
+            original_stop(units)
             self.service.show_override = None  # the rollback's stop ends the scripted crash
         lc.stop_service = stop_and_clear
         self.addCleanup(setattr, lc, 'stop_service', original_stop)

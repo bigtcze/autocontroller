@@ -566,12 +566,13 @@ def lifecycle_action(action, args):
     if args.recover:
         if args.tag: raise ValueError('--tag does not apply to --recover')
         root=args.install_root or ROOT
+        # #127 V2 (item 3): the real per-user unit dir, so an interrupted transition's links are handled.
         return lifecycle.recover(root,yes=args.yes,environ=os.environ,drain_timeout=args.drain_timeout,
-                                 health_seconds=args.health_seconds)
+                                 health_seconds=args.health_seconds,unit_dir=unit_and_bin_dirs()[0])
     if action=='rollback':
         if args.tag: raise ValueError('--tag applies to update only')
         return lifecycle.rollback(ROOT,yes=args.yes,environ=os.environ,health_seconds=args.health_seconds,
-                                  drain_timeout=args.drain_timeout)
+                                  drain_timeout=args.drain_timeout,unit_dir=unit_and_bin_dirs()[0])
     tag=args.tag
     if tag is not None and not releases.version(tag): raise ValueError('--tag must be a stable vX.Y.Z release')
     # #127 V2: `update --install-root DIR` targets DIR (validated by install_root_arg). Without it, the release this

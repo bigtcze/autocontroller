@@ -238,9 +238,9 @@ class ConfigAndServiceTest(RemoveBase):
         seen = {}
         original = self.service.stop
 
-        def spy():
+        def spy(units=None):
             seen['request_existed_at_stop'] = (self.world.state_dir / lc.DRAIN_REQUEST).exists()
-            original()
+            original(units)
         lc.stop_service = spy
         self.remove()
         self.assertTrue(seen['request_existed_at_stop'])

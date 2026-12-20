@@ -117,7 +117,7 @@ class DrainDecisionTest(unittest.TestCase):
         self.drain_entered = 0
         self.saved = {n: getattr(lc, n) for n in ('stop_service', 'drain')}
         self.addCleanup(lambda: [setattr(lc, n, v) for n, v in self.saved.items()])
-        lc.stop_service = lambda: self.calls.append('stop')
+        lc.stop_service = lambda units=None: self.calls.append('stop')
 
         class FakeDrain:
             def __init__(outer, *a, **k):

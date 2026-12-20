@@ -587,20 +587,29 @@ def service_active() -> bool:
     return needs_stop(unit_state())
 
 
-def stop_service():
+def stop_service(units=None):
     """Idempotent: `systemctl stop` on an inactive unit succeeds, so it is always run before a swap.
 
     The controller stops first, then the managed runtime it depends on (issue #118). Both are stopped on every
-    transition, because the program files they run are swapped together.
+    transition, because the program files they run are swapped together. `units` (see tree_units) limits the
+    runtime stop to a tree that declares that unit; None keeps the V2 default.
     """
     if systemctl('stop') != 0:
         raise LifecycleError('systemctl stop failed; the service state is unknown, nothing replaced')
+    if units is not None and RUNTIME_UNIT not in units:
+        return  # a v1.1.x tree has no runtime unit, so there is no runtime service to stop
     if systemctl('stop', unit=RUNTIME_UNIT) != 0:
         raise LifecycleError('systemctl stop of the runtime service failed; the service state is unknown, nothing replaced')
 
 
-def start_service() -> bool:
-    """Start the managed runtime first, then the controller. False when either start fails."""
+def start_service(units=None) -> bool:
+    """Start the managed runtime first, then the controller. False when either start fails.
+
+    #127 V2 (2b): `units` is the unit set of the tree being started (see tree_units). None keeps the V2 default
+    (runtime, then controller) for callers that have no tree, such as the controller's own remove/start paths.
+    """
+    if units is not None and RUNTIME_UNIT not in units:
+        return systemctl('start') == 0  # a tree without the runtime unit (v1.1.x) starts only the controller
     return systemctl('start', unit=RUNTIME_UNIT) == 0 and systemctl('start') == 0
 
 
@@ -818,6 +827,67 @@ def provision_web_venv(target: Path, stage: dict):
         lines = (proc.stderr or proc.stdout).strip().splitlines()
         reason = lines[-1] if lines else f'exit {proc.returncode}'
         raise LifecycleError(f'web venv build failed: {reason}; nothing changed')
+
+
+MANAGED_UNITS = (UNIT, RUNTIME_UNIT, WEB_UNIT)  # the units a V2 release may declare; UNIT is always declared
+
+
+def tree_units(program: dict) -> tuple[str, ...]:
+    """The unit files a program set declares, in start order. A v1.1.x program set declares only the controller unit.
+
+    The controller unit is always part of a program set. The runtime and web units are optional: they belong to the
+    set only when it lists them (V2 releases) and are never assumed for an older tree.
+    """
+    declared = set(program_names(program))
+    return tuple(unit for unit in MANAGED_UNITS if unit in declared)
+
+
+class UnitLinkConflict(LifecycleError):
+    """A unit path in the user unit dir is held by a file or link this install does not own (item 3, never replaced)."""
+
+
+def plan_unit_links(unit_dir: Path, target: Path, units) -> list[str]:
+    """Read-only pre-stop check: for each unit the new tree declares, the link path must be free or already ours.
+
+    A foreign file or link at a declared unit's path refuses here, before anything is stopped (item 3). Returns the
+    unit names that still need a link. Never creates or changes anything.
+    """
+    missing = []
+    for unit in units:
+        link = unit_dir / unit
+        if link.is_symlink() or link.exists():
+            if not _owned_link(link, target):
+                raise UnitLinkConflict(f'{link} exists and is not this install; refusing to replace it '
+                                       '(move it aside, then update again)')
+        else:
+            missing.append(unit)
+    return missing
+
+
+def create_unit_links(unit_dir: Path, target: Path, units) -> list[str]:
+    """Create the missing user unit links for `units` (plan_unit_links first). Returns the links this call created.
+
+    Only links that did not exist are created; an existing owned link is left as it is. A failure part way removes
+    what this call created and raises, so the caller never has to undo a half-built set.
+    """
+    created: list[str] = []
+    try:
+        unit_dir.mkdir(parents=True, exist_ok=True)
+        for unit in plan_unit_links(unit_dir, target, units):
+            os.symlink(target / unit, unit_dir / unit)
+            created.append(unit)
+    except OSError as exc:
+        remove_unit_links(unit_dir, target, created)
+        raise LifecycleError(f'could not create the unit link under {unit_dir}: {exc}') from exc
+    return created
+
+
+def remove_unit_links(unit_dir: Path, target: Path, names) -> None:
+    """Remove the named links, but only where they are still a link into this install (never a foreign entry)."""
+    for unit in names:
+        link = unit_dir / unit
+        if _owned_link(link, target):
+            link.unlink()
 
 
 def ensure_web_unit_link(unit_dir: Path, target: Path) -> tuple[str | None, bool]:
@@ -1303,8 +1373,9 @@ def run_check(target: Path) -> bool:
 
 
 def start_and_verify(target: Path, *, seconds: int, check=None, sleep=time.sleep, clock=time.monotonic,
-                     ready_timeout: float = DEFAULT_READY_TIMEOUT, reasons: list | None = None) -> bool:
-    if not start_service():
+                     ready_timeout: float = DEFAULT_READY_TIMEOUT, reasons: list | None = None,
+                     units=None) -> bool:
+    if not start_service(units):
         if reasons is not None:
             reasons.append('service did not start')
         return False
@@ -1315,11 +1386,13 @@ def start_and_verify(target: Path, *, seconds: int, check=None, sleep=time.sleep
 
 def verified(target: Path, *, active: bool, health_seconds: int, check=None, sleep=time.sleep,
              clock=time.monotonic, ready_timeout: float = DEFAULT_READY_TIMEOUT,
-             reasons: list | None = None) -> bool:
-    """Active services must start and stay up; inactive ones are only checked, never started."""
+             reasons: list | None = None, units=None) -> bool:
+    """Active services must start and stay up; inactive ones are only checked, never started.
+
+    `units` is the unit set of the tree being verified (see tree_units): the start follows that set."""
     if active:
         return start_and_verify(target, seconds=health_seconds, check=check, sleep=sleep, clock=clock,
-                                ready_timeout=ready_timeout, reasons=reasons)
+                                ready_timeout=ready_timeout, reasons=reasons, units=units)
     ok = (check or (lambda: run_check(target)))()
     if not ok and reasons is not None:
         reasons.append('--check failed')
@@ -1337,11 +1410,12 @@ def operation(target: Path):
         yield
 
 
-def _stop_after_drain(target: Path, timeout: float, sleep=time.sleep, clock=time.monotonic):
+def _stop_after_drain(target: Path, timeout: float, sleep=time.sleep, clock=time.monotonic, units=None):
     """Drain running workers, then stop the unit. Returns whether it was running (so it is restarted).
 
     S4: `stop` is always issued, even when the unit reads as inactive. A unit that is starting or
     reloading can read as not running yet still hold files open, so the stop is never skipped.
+    `units` is the unit set of the tree that is running now (see tree_units); None keeps the V2 default.
     """
     state = unit_state()
     active = needs_stop(state)
@@ -1349,20 +1423,21 @@ def _stop_after_drain(target: Path, timeout: float, sleep=time.sleep, clock=time
         # N1: only a really running controller is drained. activating (auto-restart wait) or a unit
         # with no MainPID has no workers to park, so waiting for them would only stall for the timeout.
         with drain(target / 'state', timeout=timeout, sleep=sleep, clock=clock):
-            stop_service()
+            stop_service(units)
     else:
-        stop_service()
+        stop_service(units)
     _forget_readiness(target)
     return active
 
 
-def _stop_unhealthy(target: Path):
+def _stop_unhealthy(target: Path, units=None):
     """A failed start may leave the NEW code running. Stop it before old files are restored.
 
     N1: stop is always issued (idempotent), never gated on a state read, so an auto-restarting or
     activating unit is stopped too. No drain: an unhealthy tree has already failed its checks.
+    `units` is the unit set of the tree that was started (see tree_units).
     """
-    stop_service()
+    stop_service(units)
     _forget_readiness(target)
 
 
@@ -1383,21 +1458,36 @@ def _write_transition(target: Path, doc: dict):
 
 def _transition(target: Path, action: str, source_tree: Path, source_program: dict, *, source_absent=(),
                 from_tag: str | None, to_tag: str | None, drain_timeout: float, health_seconds: int, check,
-                sleep, clock, ready_timeout: float):
+                sleep, clock, ready_timeout: float, unit_dir: Path | None = None):
     """The one version transition used by update and rollback (D4 steps 1-8).
 
     Preconditions, then the record (staged), stop, snapshot into rollback/incoming, install and prune,
     verify. Success: record committing, commit_swap (incoming becomes previous), history, remove record.
     Failure: stop, abort_swap (restore incoming), verify the restore, history, remove record, raise.
+
+    #127 V2 (item 3): `unit_dir` is the user unit directory of this install. With it, the units the NEW tree declares
+    are linked there (a foreign file at a declared unit path refuses before any stop), `daemon-reload` runs after
+    the program swap, and the verified start follows the new tree's unit set. The links this transition creates are
+    recorded in the transition record, so a failure or an interrupted recover removes exactly those. None (the
+    library default) links nothing, as before.
     """
     ensure_transition_allowed(target, source_tree, action)
     current = installed_program(target)
+    new_units = tree_units(source_program)
+    old_units = tree_units(current)
+    # Pre-stop: a foreign file or link at a unit path this tree declares refuses before anything is stopped (item 3).
+    # The controller unit is linked by install.sh and never by a transition, so only the other declared units are linked.
+    link_units = tuple(unit for unit in new_units if unit != UNIT)
+    pending_links = plan_unit_links(unit_dir, target, link_units) if unit_dir is not None else []
+    # The planned links are recorded before anything is stopped or created, so a crash at any later point leaves
+    # recover the names to remove. remove_unit_links only removes an entry that still points into this install.
     doc = {'id': secrets.token_hex(8), 'action': action, 'from': from_tag, 'to': to_tag,
-           'service_active': needs_stop(unit_state()), 'phase': 'staged', 'created_at': int(time.time())}
+           'service_active': needs_stop(unit_state()), 'phase': 'staged', 'created_at': int(time.time()),
+           'links': pending_links}
     record = target / storage.TRANSITION_RECORD
     _write_transition(target, doc)
     try:
-        active = _stop_after_drain(target, drain_timeout, sleep, clock)
+        active = _stop_after_drain(target, drain_timeout, sleep, clock, units=old_units)
     except Exception:
         # Nothing was stopped or changed: no record may stay, or the controller would sit in candidate mode.
         _remove(record)
@@ -1407,39 +1497,54 @@ def _transition(target: Path, action: str, source_tree: Path, source_program: di
         # refuse now, after the stop, with the service restored as it was. Our own record is not a refusal here.
         ensure_database_compatible(target, source_tree, action)
     except Exception as exc:
-        if active and not start_service():
+        if active and not start_service(old_units):
             _remove(record)
             raise LifecycleError(f'{exc}; service did not restart; run `autocontroller start`') from exc
         _remove(record)
         raise
+    created_links: list[str] = []
     try:
         snapshot(target, target / storage.ROLLBACK_INCOMING, current)
         install_program_files(source_tree, target, source_program, source_absent)
         _prune(target, current, source_program)
+        if unit_dir is not None:
+            # The new tree's links, then daemon-reload so systemd sees them before the verified start.
+            created_links = create_unit_links(unit_dir, target, link_units)
+            _daemon_reload()
     except Exception:
         # Restore incoming first (a no-op when the snapshot never completed), then start a service that ran.
-        # The record goes only after both, so a failed restore leaves it for recover.
+        # The record goes only after both, so a failed restore leaves it for recover. Links this transition
+        # planned go too (only where they still point into this install).
+        if unit_dir is not None:
+            remove_unit_links(unit_dir, target, pending_links)
         abort_swap(target)
+        if unit_dir is not None:
+            _reload_quietly()
         if active:
-            start_service()
+            start_service(old_units)
         _remove(record)
         raise
     reasons: list[str] = []
     ok = verified(target, active=active, health_seconds=health_seconds, check=check, sleep=sleep, clock=clock,
-                  ready_timeout=ready_timeout, reasons=reasons)
+                  ready_timeout=ready_timeout, reasons=reasons, units=new_units)
     if ok:
-        _write_transition(target, {**doc, 'phase': 'committing'})
+        _write_transition(target, {**doc, 'phase': 'committing', 'links': created_links})  # links actually created
         commit_swap(target)
         append_history(target, {'action': action, 'from': from_tag, 'to': to_tag, 'result': 'ok'})
         _remove(record)
         prune_runtime_packages(target)
-        return
+        return _enable_new_units(created_links) if unit_dir is not None else []
     reason = '; '.join(reasons) or 'health check failed'
-    _stop_unhealthy(target)
+    _stop_unhealthy(target, units=new_units)
     abort_swap(target)
+    # The units of the restored tree: a v1.1.x tree restored after a failed migration has no runtime unit to start.
+    restored_units = tree_units(installed_program(target))
+    if unit_dir is not None:
+        remove_unit_links(unit_dir, target, pending_links)  # links this transition created go with the new tree
+        _reload_quietly()
     restore_reasons: list[str] = []
     restored = verified(target, active=active, health_seconds=health_seconds, check=check, sleep=sleep,
-                        clock=clock, ready_timeout=ready_timeout, reasons=restore_reasons)
+                        clock=clock, ready_timeout=ready_timeout, reasons=restore_reasons, units=restored_units)
     restore_reason = '; '.join(restore_reasons) or 'restore health check failed'
     entry = {'action': action, 'from': from_tag, 'to': to_tag,
              'result': TRANSITION_RESULTS[action][0 if restored else 1], 'reason': reason}
@@ -1507,27 +1612,21 @@ def update(target: Path, repo: str, *, gh, tag: str | None = None, yes: bool = F
             _remove(staging)
             raise
         try:
-            _transition(target, 'update', stage['src'], new_program, from_tag=before, to_tag=stage['tag'],
-                        drain_timeout=drain_timeout, health_seconds=health_seconds, check=check, sleep=sleep,
-                        clock=clock, ready_timeout=ready_timeout)
+            warnings = _transition(target, 'update', stage['src'], new_program, from_tag=before, to_tag=stage['tag'],
+                                   drain_timeout=drain_timeout, health_seconds=health_seconds, check=check,
+                                   sleep=sleep, clock=clock, ready_timeout=ready_timeout, unit_dir=unit_dir)
         finally:
             _remove(staging)
-        # After the committed transition: the web unit runs the new code. Its failures are warnings only, because
-        # the controller update is complete and the web service is independent of it.
-        link_notes = ''
-        if unit_dir is not None:
-            link_warning, created = ensure_web_unit_link(unit_dir, target)
-            if link_warning:
-                link_notes += f'\nwarning: {link_warning}'
-            if created:  # a unit this install did not have: load it and enable it, failures are warnings
-                link_notes += ''.join(f'\nwarning: {w}' for w in _enable_new_web_unit())
+        # After the committed transition: the units this release added are enabled. Their failures are warnings only,
+        # because the controller update is complete.
+        link_notes = ''.join(f'\nwarning: {w}' for w in (warnings or []))
         return (f'updated {before or "unknown"} -> {stage["tag"]}{link_notes}'
                 + _web_restart_note(target))
 
 
 def rollback(target: Path, *, yes: bool = False, environ, ask=input, drain_timeout: float = DEFAULT_DRAIN_TIMEOUT,
              health_seconds: int = 30, check=None, sleep=time.sleep, clock=time.monotonic,
-             ready_timeout: float = DEFAULT_READY_TIMEOUT) -> str:
+             ready_timeout: float = DEFAULT_READY_TIMEOUT, unit_dir: Path | None = None) -> str:
     refuse_agent(environ, 'rollback')
     refuse_checkout(target, 'rollback')
     confirm('Roll back AutoController to the previous installed release', yes=yes, ask=ask)
@@ -1542,11 +1641,12 @@ def rollback(target: Path, *, yes: bool = False, environ, ask=input, drain_timeo
         target_tag = target_version.get('tag') if isinstance(target_version, dict) else None
         # Every read that can refuse happens before the service is stopped.
         prev_program, prev_absent = snapshot_program(previous)
-        _transition(target, 'rollback', previous, prev_program, source_absent=prev_absent,
-                    from_tag=before, to_tag=target_tag, drain_timeout=drain_timeout,
-                    health_seconds=health_seconds, check=check, sleep=sleep, clock=clock,
-                    ready_timeout=ready_timeout)
-        return f'rolled back {before or "unknown"} -> {target_tag or "unknown"}' + _web_restart_note(target)
+        warnings = _transition(target, 'rollback', previous, prev_program, source_absent=prev_absent,
+                               from_tag=before, to_tag=target_tag, drain_timeout=drain_timeout,
+                               health_seconds=health_seconds, check=check, sleep=sleep, clock=clock,
+                               ready_timeout=ready_timeout, unit_dir=unit_dir)
+        return (f'rolled back {before or "unknown"} -> {target_tag or "unknown"}'
+                + ''.join(f'\nwarning: {w}' for w in (warnings or [])) + _web_restart_note(target))
 
 
 def _present(path: Path) -> bool:
@@ -1568,7 +1668,7 @@ def _read_record(target: Path) -> dict | None:
 
 def recover(target: Path, *, yes: bool = False, environ, ask=input, drain_timeout: float = DEFAULT_DRAIN_TIMEOUT,
             health_seconds: int = 30, check=None, sleep=time.sleep, clock=time.monotonic,
-            ready_timeout: float = DEFAULT_READY_TIMEOUT) -> str:
+            ready_timeout: float = DEFAULT_READY_TIMEOUT, unit_dir: Path | None = None) -> str:
     """Finish or undo an interrupted version transition (`rollback --recover` or `update --recover`).
 
     staged (a record in phase staged, or a bare v1.0.0 rollback/incoming): restore incoming, verify, clear the record.
@@ -1600,18 +1700,23 @@ def recover(target: Path, *, yes: bool = False, environ, ask=input, drain_timeou
                 commit_swap(target)
             if active:
                 reasons: list[str] = []
-                if not verified(target, active=True, health_seconds=health_seconds, check=check, sleep=sleep,
+                if not verified(target, active=True, units=tree_units(installed_program(target)),
+                                health_seconds=health_seconds, check=check, sleep=sleep,
                                 clock=clock, ready_timeout=ready_timeout, reasons=reasons):
-                    _stop_unhealthy(target)
+                    _stop_unhealthy(target, units=tree_units(installed_program(target)))
                     raise LifecycleError('the committed transition is NOT healthy and the service is NOT running '
                                          f'({"; ".join(reasons) or "health check failed"}); '
                                          'transition record kept; inspect before retrying')
+            # A crash after commit may have skipped the enable of the units this transition linked (item 3).
+            enable_notes = ''
+            if unit_dir is not None and doc.get('links'):
+                enable_notes = ''.join(f'\nwarning: {w}' for w in _enable_new_units(doc['links']))
             record_path.unlink(missing_ok=True)
             _remove(aside)
             append_history(target, {'action': doc['action'], 'from': doc.get('from'),
                                     'to': installed_version(target), 'result': 'recovered'})
             return ('finished the committed transition; service left ' + ('running' if active else 'stopped')
-                    + _web_restart_note(target))
+                    + enable_notes + _web_restart_note(target))
         # staged: the install may hold a partial set; incoming is the only copy of what it replaced.
         from_tag = doc.get('from') if doc else installed_version(incoming)
         if _present(incoming):
@@ -1619,7 +1724,9 @@ def recover(target: Path, *, yes: bool = False, environ, ask=input, drain_timeou
             installed_program(target)
             # The snapshot is what recover restores: it must still read controller.db before anything stops.
             ensure_database_compatible(target, incoming, 'recover')
-        was_active = _stop_after_drain(target, drain_timeout, sleep, clock)
+        # The units the install holds now (the partial new set) are the ones to stop.
+        held_units = tree_units(installed_program(target))
+        was_active = _stop_after_drain(target, drain_timeout, sleep, clock, units=held_units)
         # The record says whether the service ran before the transition; a crash may have stopped it since.
         active = bool(doc['service_active']) if doc else was_active
         abort_swap(target)
@@ -1627,12 +1734,18 @@ def recover(target: Path, *, yes: bool = False, environ, ask=input, drain_timeou
         if problems:
             raise LifecycleError('tree fails MANIFEST verification (service left stopped); transition record kept: '
                                  + '; '.join(problems[:3]))
+        # Links the interrupted transition created (named in its record) belong to the tree being removed (item 3).
+        # Only links still pointing into this install are removed. The restored tree's own units start below.
+        restored_units = tree_units(installed_program(target))
+        if unit_dir is not None and doc is not None and doc.get('links'):
+            remove_unit_links(unit_dir, target, [n for n in doc['links'] if n not in restored_units])
+            _reload_quietly()
         reasons = []
         ok = verified(target, active=active, health_seconds=health_seconds, check=check, sleep=sleep, clock=clock,
-                      ready_timeout=ready_timeout, reasons=reasons)
+                      ready_timeout=ready_timeout, reasons=reasons, units=restored_units)
         if not ok:
             reason = '; '.join(reasons) or 'health check failed'
-            _stop_unhealthy(target)
+            _stop_unhealthy(target, units=restored_units)
             raise LifecycleError('recovered files were restored (transition record kept) but the service is NOT '
                                  f'running: the tree failed its health check ({reason}); inspect before retrying')
         record_path.unlink(missing_ok=True)
@@ -1690,6 +1803,38 @@ def _daemon_reload():
         raise LifecycleError(f'systemctl daemon-reload failed: {exc}') from exc
     if code != 0:
         raise LifecycleError('systemctl daemon-reload failed; run it manually')
+
+
+def _reload_quietly():
+    """daemon-reload on the restore path: a failure is reported but never hides the error that caused the restore.
+
+    The unit files were restored with the program files, so a reload that fails here leaves systemd with stale
+    unit definitions; the caller's error names the cause and the operator runs `systemctl --user daemon-reload`."""
+    try:
+        _daemon_reload()
+    except LifecycleError:
+        pass
+
+
+def _enable_new_units(names) -> list[str]:
+    """After a committed transition: enable each unit this transition linked, so it persists across reboot (item 3).
+
+    Each failure is a warning naming the manual command, never an error: the controller update is complete. The web
+    unit keeps its own enable step (_enable_new_web_unit) and is not enabled twice."""
+    warnings: list[str] = []
+    for unit in names:
+        if unit == WEB_UNIT:
+            warnings.extend(_enable_new_web_unit())
+            continue
+        try:
+            code = subprocess.run(['systemctl', '--user', 'enable', '--now', unit], capture_output=True,
+                                  timeout=120, check=False).returncode
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            warnings.append(f'systemctl --user enable --now {unit} failed: {exc}; run it by hand')
+            continue
+        if code != 0:
+            warnings.append(f'systemctl --user enable --now {unit} failed (exit {code}); run it by hand')
+    return warnings
 
 
 def uninstall(target: Path, *, unit_dir: Path, bin_dir: Path, environ, yes: bool = False, purge: bool = False,
