@@ -10,7 +10,7 @@ thin client over it.
 ## The GUI
 
 The GUI is a React + TypeScript single-page app in `web/` (Mantine, TanStack Query, React Router, i18next). It has a
-login and first-run setup screen, a password change, and an authenticated shell with twelve sections in a collapsible,
+login and first-run setup screen, a password change, and an authenticated shell with thirteen sections in a collapsible,
 keyboard-accessible sidebar. Light, dark and system colour schemes are available. **Overview** shows real controller,
 runtime, web and project state from the management API. **AI Providers** lists the runtime's providers (connected
 first, searchable, with a connected-only filter) and connects them with an API key or a sign-in, adds custom providers,
@@ -18,7 +18,7 @@ and offers advanced JSON; see "AI Providers" below. Controller, runtime, web and
 states come from the status snapshot: they update from the live event stream when it is delivering, and every 15 seconds
 otherwise. Engram state polls every 15 seconds. The project list (names and repositories) and the runtime version load
 once per page view; use Refresh to reload them. **Models**, **AI Agents**, **MCP Servers**, **Projects**, **Project detail**,
-**Releases** and **Settings** are described below. **Sessions**, **Troubleshooting** and **Logs** are described in their own sections below; no data is invented. Ordinary users never see raw JSON, package names or CLI syntax. The reusable schema-validated
+**Releases** and **Settings** are described below. **Sessions**, **Logs**, **Memory** and **Troubleshooting** are described in their own sections below; no data is invented. Ordinary users never see raw JSON, package names or CLI syntax. The reusable schema-validated
 JSON editor is a component for later settings screens.
 
 Build (developers and CI, not the controller at runtime):
@@ -283,6 +283,58 @@ page before the oldest row the walk examined (the response's `older`). **Follow 
 cannot be read the page shows the reason; it does not show an error page. Messages are plain text in a monospace block
 and are never rendered as HTML.
 
+### Memory page
+
+**Memory** (`/memory`) browses the knowledge records the agents can search (issue #137): the repository scopes and the
+shared scope. Each row shows its title, project, status (candidate, confirmed, shared or retired), and updated and
+created times. Opening a row shows the full record: trigger, lesson, proof (repository records only), evidence, origins,
+confirmations, key, times and revision. Only https links on github.com are rendered as links (in a new tab, without an
+opener); every other value, including the title and the record text, is plain text.
+
+- **Filters** are project (every scope the list reports; a removed project is marked "(removed)", and a scope whose
+  repository is unknown is shown as "Unknown repository"), status, and a search (literal, case-insensitive, at most 200 bytes) that matches the title, trigger, lesson and proof
+  only; origins, evidence and confirmations are not searched. Changing any filter returns to page 1.
+- **Paging is server-side.** Page size is 10, 25, 50 or 100. The total is the real count of the filtered records, and
+  the page can move to any page of it. The order is the server's (newest first, then id).
+- **Edit** changes the title, trigger and lesson, and the proof of a repository record. Shared records have no proof.
+  The browser checks the length limits as a convenience (title 120, trigger 150, lesson 300, proof 250 bytes); the server
+  checks them again and also refuses control characters and text that looks like a URL, a path or a credential. A
+  server refusal (422) shows the server's message. The edit sends the revision the record was loaded at.
+- **Revision conflicts.** A record changed elsewhere since it was loaded answers 409: the edit (or delete) is not
+  applied, the page says the record changed, and **Reload** fetches the current version. The page never replays the
+  change.
+- **Delete** asks for confirmation first: the dialog shows the record title and its project. It is a soft delete. The
+  record is hidden here and agents no longer receive it. Other records are not affected, and there is no bulk delete
+  and no create.
+- **Empty and unavailable.** No records shows an empty state. A `memory_unavailable` (503) answer shows a message with
+  Retry, and the rest of the console keeps working.
+
+The page reads through a read-only adapter over the Engram store that the controller owns. The pinned Engram 3.7.2
+list and search have no offset or cursor, so the page cannot page through Engram's own API; the adapter reads the
+active generation's database with a read-only connection, and never creates, migrates or repairs it. Writes go through
+Engram's own `PATCH` and `DELETE` with an `expected_project` check, so a record of another project is refused. Each
+write holds the adapter lock (`state/memory/adapter.lock`) and is refused while the memory failure marker
+(`state/memory/failure`) exists: recover Engram from the Engram section of the Troubleshooting page first. The web service never starts Engram.
+When the store is missing, unreadable, being migrated, or Engram is down, the page shows the unavailable state. Before
+each write the adapter reads the record back from Engram and refuses it unless it belongs to the requested project,
+scope and type, so a record outside the scope is never edited or deleted. The real-Engram tests
+(`MemoryBrowserEngramTests` in `tests/test_real_runtime_e2e.py`) cover pagination, scope isolation, validation, locked
+edit and delete, and the failure marker.
+
+Endpoints (session required; mutations need the CSRF header):
+
+| Route | Purpose |
+| --- | --- |
+| `GET memory` | One page: `scope`, `status`, `q`, `page` (≥1), `page_size` (1 to 100, default 25); returns `items`, `total`, `page`, `page_size`, `scopes` |
+| `GET memory/{scope}/{ident}` | One record in full |
+| `PATCH memory/{scope}/{ident}` | Edit title, trigger, lesson and (repository records) proof; body carries `revision` |
+| `DELETE memory/{scope}/{ident}` | Soft delete; body carries `revision` |
+
+Error answers: 503 `memory_unavailable` when the store is missing or unreadable, Engram is unreachable, or the failure
+marker exists; 409 `conflict` when the record's revision is stale; 422 `invalid_request` for a validation refusal (the
+message is the server's); 404 `not_found` for an unknown scope, or a record that does not exist in that scope. Scope ids are
+`autocontroller-shared` or `autocontroller-repo-<32 hex>`.
+
 ### Projects and project detail
 
 **Projects** lists each managed repository with its live state, the current ticket and pull request (links to GitHub), and
@@ -492,6 +544,7 @@ Base path `/api/v1`. Responses are JSON; the event stream is `text/event-stream`
 | Projects | `GET projects`, `GET projects/{name}/diagnostics`, `GET`/`POST projects/{name}/recovery`, `GET projects/{name}/logs`, `GET projects/{name}/logs/{file}` |
 | Services | `GET engram`, `GET runtime` |
 | Sessions (issue #125, read-only) | `GET sessions` (`project`, `cursor`, `limit` ≤200), `GET sessions/{id}` (envelope, bounded child tree, PR, ticket and `association`: `controller`, `other` or `unknown`), `GET sessions/{id}/messages` (`cursor`, `limit` ≤500, `truncated`), `GET sessions/{id}/diff`, `GET sessions/events` (SSE `session` events `{type, sessionID}` only, plus `connected`/`unavailable`, and `: keepalive` on each runtime heartbeat; `429 too_many_streams` with `Retry-After: 5` when the stream cap is full) |
+| Memory (issue #137) | `GET memory` (`scope`, `status`, `q`, `page`, `page_size` ≤100), `GET`/`PATCH`/`DELETE memory/{scope}/{ident}`; see "Memory page" |
 | Troubleshooting (issue #125, read-only) | `GET troubleshooting` (200 even when the controller, runtime or Engram is down; each section is fault-isolated, with `unknown`/`unavailable` markers) |
 | Logs (issue #125, read-only) | `GET logs` (`sources`, `project`, `severity`, `since`, `until` (epoch seconds, integers; `since` is a bound, sent to journalctl only on a batch with no cursor), `older`, `after`, `limit` ≤500; always newest first, with `older` (the oldest row the walk examined, page back) and `newest` (the newest row examined, the `after` cursor for a live tail); `severity` is applied in Python: the `LEVEL` word in the message (`CRITICAL`, `ERROR`, ...) wins, else journald `PRIORITY`, because units write plain stdout (an `ERROR` line is stored at `PRIORITY=6`); it filters over a bounded walk of up to 5 journalctl batches of at least 200 rows, within one 12 s deadline (each journalctl call at most 10 s); if the deadline passes after a good batch the rows read so far are returned with `truncated: true`; `GET troubleshooting` gives its logs section the time left of its 12 s budget (the budget bounds section starts and the journal/runtime calls, not each unit-state read); `available: false` when journalctl is missing, times out before any batch succeeds, or is unreadable) |
 | Config | `GET`/`PUT`/`PATCH settings`, `GET roles`, `PUT`/`DELETE roles/{role}` |
@@ -724,7 +777,7 @@ at once, and a successful reload clears `pending.providers`.
 - The default `bind` is `0.0.0.0` (all interfaces). For a reverse proxy on the same host, bind loopback
   (`127.0.0.1`); for one on another host, bind the private interface and list only that proxy in `trusted_proxies`
   (see Reverse proxy). Otherwise firewall the port.
-- The GUI covers Overview, Projects, Project detail, Sessions, Troubleshooting, Logs, AI Providers, Models, AI Agents, MCP Servers, Releases, Settings and the account screens in this release. `web/dist`
+- The GUI covers Overview, Projects, Project detail, Sessions, Troubleshooting, Logs, Memory, AI Providers, Models, AI Agents, MCP Servers, Releases, Settings and the account screens in this release. `web/dist`
   is served same-origin only when present, and the not-installed page is shown otherwise (packaging is Issue #127).
   No OIDC, multi-user accounts, RBAC or second controller.
 - Not verified against live systemd: the web unit, `systemd-run` launch of the apply unit, the `apply` restart path

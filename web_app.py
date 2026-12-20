@@ -17,7 +17,8 @@ import time
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
-from fastapi import Depends, FastAPI, Request
+from fastapi import Depends, FastAPI, Query, Request
+from fastapi import Path as ApiPath
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
@@ -294,6 +295,71 @@ class EngramOut(_Out):
     next_step: str | None = None
     evidence: str
     phase: str | None = None
+
+
+class MemoryItemOut(_Out):
+    """One knowledge record in the list. `title` comes from the stored entry; text is plain data, never interpreted."""
+    id: int
+    scope: str
+    repo: str
+    title: str | None = None
+    status: str
+    created_at: Any = None
+    updated_at: Any = None
+    revision: int
+
+
+class MemoryScopeOut(_Out):
+    id: str
+    label: str
+    repo: str | None = None
+    removed: bool
+
+
+class MemoryListOut(_Out):
+    items: list[MemoryItemOut]
+    total: int
+    page: int
+    page_size: int
+    scopes: list[MemoryScopeOut]
+
+
+class MemoryDetailOut(_Out):
+    id: int
+    scope: str
+    key: str | None = None
+    title: str | None = None
+    status: str
+    trigger: str | None = None
+    lesson: str | None = None
+    proof: str | None = None
+    evidence: list[Any]
+    origins: list[Any]
+    confirmations: list[Any]
+    created_at: Any = None
+    updated_at: Any = None
+    revision: int
+
+
+class MemoryEditIn(BaseModel):
+    """Editable fields only. `revision` is the revision the client loaded; a stale one is a 409. Unknown keys are refused."""
+    model_config = ConfigDict(extra='forbid')
+    revision: int = Field(ge=0)
+    title: str
+    trigger: str
+    lesson: str
+    proof: str | None = None
+
+
+class MemoryDeleteIn(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    revision: int = Field(ge=0)
+
+
+class MemoryDeletedOut(_Out):
+    id: int
+    scope: str
+    deleted: bool
 
 
 class RuntimeOut(_Out):
@@ -628,6 +694,8 @@ ERR_MUTATION = {415: {**_E, 'description': '`json_required`: mutations need appl
 ERR_BUSY = {409: {**_E, 'description': '`conflict`, `busy` or `refused`: the management layer refused the change.'}}
 ERR_NOT_FOUND = {404: {**_E, 'description': '`not_found`: unknown project, role or log.'}}
 ERR_RUNTIME = {503: {**_E, 'description': '`runtime_unavailable` or `auth_unavailable`.'}}
+ERR_MEMORY = {503: {**_E, 'description': '`memory_unavailable`: the memory store is missing or unreadable, Engram is '
+                                         'unreachable, or a mutation is refused while the adapter failure marker exists.'}}
 ERR_SETTINGS = {422: {**_E, 'description': '`invalid_settings` or `invalid_request`.'}}
 # Routes with a body or path parameter: a validation failure or a management refusal is ErrorOut (`invalid_request`,
 # or `invalid_settings` for settings). Declaring 422 here also stops FastAPI adding its own HTTPValidationError.
@@ -857,6 +925,10 @@ def create_app(install_root: Path, web: dict) -> FastAPI:
             return fn(*args, **kwargs)
         except mgmt.NotFound as exc:
             raise _HttpError(404, 'not_found', str(exc)) from exc
+        except mgmt.MemoryUnavailable as exc:
+            raise _HttpError(503, 'memory_unavailable', str(exc)) from exc
+        except mgmt.MemoryConflict as exc:
+            raise _HttpError(409, 'conflict', str(exc)) from exc
         except mgmt.SettingsConflict as exc:
             raise _HttpError(409, 'conflict', str(exc)) from exc
         except mgmt.SettingsBusy as exc:
@@ -918,6 +990,32 @@ def create_app(install_root: Path, web: dict) -> FastAPI:
              responses={**ERR_UNAUTH, **ERR_BUSY})
     def engram_route():
         return _call(mgmt.engram, root)
+
+    # Knowledge browser (issue #137). Reads never start Engram; mutations hold adapter.lock inside memory.py.
+    @app.get(f'{API_PREFIX}/memory', dependencies=[Depends(_require_session)], response_model=MemoryListOut,
+             responses={**ERR_UNAUTH, **ERR_NOT_FOUND, **ERR_MEMORY, **ERR_BODY})
+    def memory_list_route(scope: str | None = None,
+                          status: Literal['candidate', 'confirmed', 'shared', 'retired'] | None = None,
+                          q: str | None = None, page: Annotated[int, Query(ge=1, le=10**6)] = 1,
+                          page_size: Annotated[int, Query(ge=1, le=100)] = 25):
+        return _call(mgmt.memory_browse, root, scope=scope, status=status, q=q, page=page, page_size=page_size)
+
+    @app.get(f'{API_PREFIX}/memory/{{scope}}/{{ident}}', dependencies=[Depends(_require_session)],
+             response_model=MemoryDetailOut, responses={**ERR_UNAUTH, **ERR_NOT_FOUND, **ERR_MEMORY, **ERR_BODY})
+    def memory_detail_route(scope: str, ident: Annotated[int, ApiPath(ge=1, le=2**63 - 1)]):
+        return _call(mgmt.memory_detail, root, scope, ident)
+
+    @app.patch(f'{API_PREFIX}/memory/{{scope}}/{{ident}}', dependencies=[Depends(_require_csrf)],
+               response_model=MemoryDetailOut,
+               responses={**ERR_UNAUTH, **ERR_MUTATION, **ERR_NOT_FOUND, **ERR_BUSY, **ERR_MEMORY, **ERR_BODY})
+    def memory_update_route(scope: str, ident: Annotated[int, ApiPath(ge=1, le=2**63 - 1)], body: MemoryEditIn):
+        return _call(mgmt.memory_update, root, scope, ident, body.model_dump(exclude_none=True))
+
+    @app.delete(f'{API_PREFIX}/memory/{{scope}}/{{ident}}', dependencies=[Depends(_require_csrf)],
+                response_model=MemoryDeletedOut,
+                responses={**ERR_UNAUTH, **ERR_MUTATION, **ERR_NOT_FOUND, **ERR_BUSY, **ERR_MEMORY, **ERR_BODY})
+    def memory_delete_route(scope: str, ident: Annotated[int, ApiPath(ge=1, le=2**63 - 1)], body: MemoryDeleteIn):
+        return _call(mgmt.memory_delete, root, scope, ident, body.revision)
 
     @app.get(f'{API_PREFIX}/runtime', dependencies=[Depends(_require_session)], response_model=RuntimeOut,
              responses={**ERR_UNAUTH, **ERR_RUNTIME})

@@ -296,6 +296,42 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/memory": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Memory List Route */
+        get: operations["memory_list_route_api_v1_memory_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/memory/{scope}/{ident}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Memory Detail Route */
+        get: operations["memory_detail_route_api_v1_memory__scope___ident__get"];
+        put?: never;
+        post?: never;
+        /** Memory Delete Route */
+        delete: operations["memory_delete_route_api_v1_memory__scope___ident__delete"];
+        options?: never;
+        head?: never;
+        /** Memory Update Route */
+        patch: operations["memory_update_route_api_v1_memory__scope___ident__patch"];
+        trace?: never;
+    };
     "/api/v1/models": {
         parameters: {
             query?: never;
@@ -1243,6 +1279,123 @@ export interface components {
             integration_id?: string | null;
             /** Name */
             name: string;
+        } & {
+            [key: string]: unknown;
+        };
+        /** MemoryDeleteIn */
+        MemoryDeleteIn: {
+            /** Revision */
+            revision: number;
+        };
+        /** MemoryDeletedOut */
+        MemoryDeletedOut: {
+            /** Deleted */
+            deleted: boolean;
+            /** Id */
+            id: number;
+            /** Scope */
+            scope: string;
+        } & {
+            [key: string]: unknown;
+        };
+        /** MemoryDetailOut */
+        MemoryDetailOut: {
+            /** Confirmations */
+            confirmations: unknown[];
+            /** Created At */
+            created_at?: unknown;
+            /** Evidence */
+            evidence: unknown[];
+            /** Id */
+            id: number;
+            /** Key */
+            key?: string | null;
+            /** Lesson */
+            lesson?: string | null;
+            /** Origins */
+            origins: unknown[];
+            /** Proof */
+            proof?: string | null;
+            /** Revision */
+            revision: number;
+            /** Scope */
+            scope: string;
+            /** Status */
+            status: string;
+            /** Title */
+            title?: string | null;
+            /** Trigger */
+            trigger?: string | null;
+            /** Updated At */
+            updated_at?: unknown;
+        } & {
+            [key: string]: unknown;
+        };
+        /**
+         * MemoryEditIn
+         * @description Editable fields only. `revision` is the revision the client loaded; a stale one is a 409. Unknown keys are refused.
+         */
+        MemoryEditIn: {
+            /** Lesson */
+            lesson: string;
+            /** Proof */
+            proof?: string | null;
+            /** Revision */
+            revision: number;
+            /** Title */
+            title: string;
+            /** Trigger */
+            trigger: string;
+        };
+        /**
+         * MemoryItemOut
+         * @description One knowledge record in the list. `title` comes from the stored entry; text is plain data, never interpreted.
+         */
+        MemoryItemOut: {
+            /** Created At */
+            created_at?: unknown;
+            /** Id */
+            id: number;
+            /** Repo */
+            repo: string;
+            /** Revision */
+            revision: number;
+            /** Scope */
+            scope: string;
+            /** Status */
+            status: string;
+            /** Title */
+            title?: string | null;
+            /** Updated At */
+            updated_at?: unknown;
+        } & {
+            [key: string]: unknown;
+        };
+        /** MemoryListOut */
+        MemoryListOut: {
+            /** Items */
+            items: components["schemas"]["MemoryItemOut"][];
+            /** Page */
+            page: number;
+            /** Page Size */
+            page_size: number;
+            /** Scopes */
+            scopes: components["schemas"]["MemoryScopeOut"][];
+            /** Total */
+            total: number;
+        } & {
+            [key: string]: unknown;
+        };
+        /** MemoryScopeOut */
+        MemoryScopeOut: {
+            /** Id */
+            id: string;
+            /** Label */
+            label: string;
+            /** Removed */
+            removed: boolean;
+            /** Repo */
+            repo?: string | null;
         } & {
             [key: string]: unknown;
         };
@@ -2996,6 +3149,307 @@ export interface operations {
                 };
             };
             /** @description `runtime_unavailable` or `auth_unavailable`. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+        };
+    };
+    memory_list_route_api_v1_memory_get: {
+        parameters: {
+            query?: {
+                scope?: string | null;
+                status?: ("candidate" | "confirmed" | "shared" | "retired") | null;
+                q?: string | null;
+                page?: number;
+                page_size?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryListOut"];
+                };
+            };
+            /** @description No valid session cookie (`unauthenticated`). */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `not_found`: unknown project, role or log. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `invalid_request` (a body or path field failed validation; `detail` names the fields only) or `invalid_settings`. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `memory_unavailable`: the memory store is missing or unreadable, Engram is unreachable, or a mutation is refused while the adapter failure marker exists. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+        };
+    };
+    memory_detail_route_api_v1_memory__scope___ident__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                scope: string;
+                ident: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryDetailOut"];
+                };
+            };
+            /** @description No valid session cookie (`unauthenticated`). */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `not_found`: unknown project, role or log. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `invalid_request` (a body or path field failed validation; `detail` names the fields only) or `invalid_settings`. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `memory_unavailable`: the memory store is missing or unreadable, Engram is unreachable, or a mutation is refused while the adapter failure marker exists. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+        };
+    };
+    memory_delete_route_api_v1_memory__scope___ident__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                scope: string;
+                ident: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MemoryDeleteIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryDeletedOut"];
+                };
+            };
+            /** @description No valid session cookie (`unauthenticated`). */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `csrf_failed` (missing or wrong X-CSRF-Token) or `bad_origin`. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `not_found`: unknown project, role or log. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `conflict`, `busy` or `refused`: the management layer refused the change. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `json_required`: mutations need application/json. */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `invalid_request` (a body or path field failed validation; `detail` names the fields only) or `invalid_settings`. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `memory_unavailable`: the memory store is missing or unreadable, Engram is unreachable, or a mutation is refused while the adapter failure marker exists. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+        };
+    };
+    memory_update_route_api_v1_memory__scope___ident__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                scope: string;
+                ident: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MemoryEditIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryDetailOut"];
+                };
+            };
+            /** @description No valid session cookie (`unauthenticated`). */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `csrf_failed` (missing or wrong X-CSRF-Token) or `bad_origin`. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `not_found`: unknown project, role or log. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `conflict`, `busy` or `refused`: the management layer refused the change. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `json_required`: mutations need application/json. */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `invalid_request` (a body or path field failed validation; `detail` names the fields only) or `invalid_settings`. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `memory_unavailable`: the memory store is missing or unreadable, Engram is unreachable, or a mutation is refused while the adapter failure marker exists. */
             503: {
                 headers: {
                     [name: string]: unknown;

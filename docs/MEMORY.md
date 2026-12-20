@@ -50,6 +50,16 @@ Evidence is provided by the agent. Deterministic policy checks structure, limits
 - `autocontroller memory inspect OWNER/REPO [--query TEXT] [--shared]` is a read-only view of one repository's memory. Use `--shared` to search the shared scope instead. The output includes the Engram version.
 - `autocontroller status` and `autocontroller doctor` show a short Engram section (state, cause, last functional probe, last failure). Both are read-only. They never run the functional probe and never start, repair or write to Engram; they make only a bounded socket connect and `GET /health`.
 
+### Web memory browser
+
+The web console has a **Memory** page (issue #137, see [WEB.md](WEB.md#memory-page)) that lists the records of every
+repository and the shared scope, with server-side paging and filters, and lets an operator view, edit or delete one
+record. Edits and deletes use the revision the record was loaded at; a changed record is refused, never overwritten. The
+page's text search matches the title, trigger, lesson and proof only.
+Deleting is a soft delete: the record is hidden from the browser and no longer returned to agents by `search`. Writes
+are refused while the memory failure marker exists, and the page never creates records. The page reads the store through
+a read-only adapter, because Engram 3.7.2 offers no offset or cursor for listing.
+
 ### Diagnostics record
 
 The controller writes a sanitized record to `state/memory/health.json` (atomic, private) when Engram starts, when a functional probe passes or fails, during a transient retry, when recovery succeeds or fails, and at clean shutdown. It holds only process ids and start times, the phase (`starting`, `running`, `retrying`, `stopped`, `failed`), the active version, the last probe result and the last failure: its time, a kind (`startup`, `transient`, `non-transient`) and a bounded message. It never holds secrets, observations, queries or request bodies. A later start keeps the previous failure as history. A write failure is logged and never changes controller or recovery behaviour.

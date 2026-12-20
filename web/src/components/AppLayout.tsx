@@ -2,7 +2,7 @@ import { ActionIcon, Alert, AppShell, Box, Burger, Group, Menu, NavLink, ScrollA
   useMantineColorScheme } from '@mantine/core';
 import { useDisclosure } from '@mantine/hooks';
 import {
-  Activity, Bot, Boxes, Cable, Cpu, FolderKanban, KeyRound, LayoutDashboard, LogOut, Monitor, Moon, Package,
+  Activity, Bot, Boxes, Brain, Cable, Cpu, FolderKanban, KeyRound, LayoutDashboard, LogOut, Monitor, Moon, Package,
   Rocket, ScrollText, Settings, Stethoscope, Sun, UserRound, type LucideIcon,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
@@ -11,10 +11,10 @@ import { errorText } from '../api/errors';
 import { useLogout, useSession } from '../api/queries';
 
 type NavItem = { path: string; labelKey: 'nav.overview' | 'nav.setup' | 'nav.projects' | 'nav.sessions' | 'nav.aiAgents' |
-  'nav.aiProviders' | 'nav.models' | 'nav.mcpServers' | 'nav.logs' | 'nav.troubleshooting' | 'nav.releases' |
-  'nav.settings'; icon: LucideIcon };
+  'nav.aiProviders' | 'nav.models' | 'nav.mcpServers' | 'nav.logs' | 'nav.memory' | 'nav.troubleshooting' |
+  'nav.releases' | 'nav.settings'; icon: LucideIcon };
 
-// The twelve sections of the console, in order. Every entry has its own page; Setup can always be reopened.
+// The thirteen sections of the console, in order. Every entry has its own page; Setup can always be reopened.
 export const NAV_ITEMS: NavItem[] = [
   { path: '/', labelKey: 'nav.overview', icon: LayoutDashboard },
   { path: '/setup', labelKey: 'nav.setup', icon: Rocket },
@@ -25,6 +25,7 @@ export const NAV_ITEMS: NavItem[] = [
   { path: '/models', labelKey: 'nav.models', icon: Cpu },
   { path: '/mcp-servers', labelKey: 'nav.mcpServers', icon: Boxes },
   { path: '/logs', labelKey: 'nav.logs', icon: ScrollText },
+  { path: '/memory', labelKey: 'nav.memory', icon: Brain },
   { path: '/troubleshooting', labelKey: 'nav.troubleshooting', icon: Stethoscope },
   { path: '/releases', labelKey: 'nav.releases', icon: Package },
   { path: '/settings', labelKey: 'nav.settings', icon: Settings },

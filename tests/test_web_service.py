@@ -512,11 +512,45 @@ class OpenApiContractTests(unittest.TestCase):
             self.assertNotIn(forbidden, runs[0], f'the schema must not contain {forbidden!r}')
 
 
+class MemoryRouteTests(WebTestBase):
+    """The memory browser's HTTP contract only: session, CSRF, scope validation and 503 without a store. Behaviour
+    (pagination, isolation, edit, delete) is proven against the real Engram in test_real_runtime_e2e."""
+
+    def test_mutations_need_the_csrf_header(self):
+        root, server = self.fixture_install()
+        headers, csrf = self.admin(root, server)
+        body = {'revision': 0, 'title': 'T', 'trigger': 'T', 'lesson': 'L'}
+        status, _, raw = server.request('PATCH', '/api/v1/memory/shared/1', body, headers=headers)
+        self.assertEqual(status, 403, raw)
+        self.assertEqual(json.loads(raw)['error'], 'csrf_failed')
+        status, _, raw = server.request('DELETE', '/api/v1/memory/shared/1', {'revision': 0}, headers=headers)
+        self.assertEqual(status, 403, raw)
+        self.assertEqual(json.loads(raw)['error'], 'csrf_failed')
+
+    def test_unknown_or_malformed_scope_is_404_and_missing_store_is_503(self):
+        root, server = self.fixture_install()
+        headers, csrf = self.admin(root, server)
+        for path in ('/api/v1/memory/autocontroller-health/1', '/api/v1/memory/..%2Fetc/1',
+                     '/api/v1/memory/autocontroller-repo-XYZ/1'):
+            with self.subTest(path=path):
+                status, _, raw = server.request('GET', path, headers=headers)
+                self.assertEqual(status, 404, raw)
+        status, _, raw = server.request('GET', '/api/v1/memory?scope=autocontroller-health', headers=headers)
+        self.assertEqual(status, 404, raw)
+        for path in ('/api/v1/memory?page=1000001', '/api/v1/memory/shared/9223372036854775808'):
+            with self.subTest(path=path):
+                status, _, raw = server.request('GET', path, headers=headers)
+                self.assertEqual(status, 422, raw)
+        status, _, raw = server.request('GET', '/api/v1/memory', headers=headers)
+        self.assertEqual(status, 503, raw)
+        self.assertEqual(json.loads(raw)['error'], 'memory_unavailable')
+
+
 def _concrete(path: str) -> str:
     """Fill route parameters with safe sample values so the request reaches the auth check."""
     return (path.replace('{name}', 'example-project').replace('{file_name}', 'cycle.log').replace('{role}', 'oracle')
             .replace('{provider_id}', 'example-provider').replace('{attempt}', 'attempt-1')
-            .replace('{credential}', 'cred-1'))
+            .replace('{credential}', 'cred-1').replace('{scope}', 'shared').replace('{ident}', '1'))
 
 
 class SlicePlusWebTests(WebTestBase):

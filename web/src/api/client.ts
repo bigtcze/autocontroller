@@ -146,6 +146,13 @@ export type SessionMessagesResponse = Schemas['SessionMessagesOut'];
 export type SessionDiffResponse = Schemas['SessionDiffOut'];
 export type TroubleshootingResponse = Schemas['TroubleshootingOut'];
 export type LogsResponse = Schemas['UnifiedLogsOut'];
+export type MemoryListResponse = Schemas['MemoryListOut'];
+export type MemoryScope = Schemas['MemoryScopeOut'];
+export type MemoryDetailResponse = Schemas['MemoryDetailOut'];
+export type MemoryEdit = Schemas['MemoryEditIn'];
+export type MemoryDeletedResponse = Schemas['MemoryDeletedOut'];
+/** The status filter values the list accepts (the generated query type without null). */
+export type MemoryStatus = NonNullable<NonNullable<paths['/api/v1/memory']['get']['parameters']['query']>['status']>;
 
 // Diagnostics and the recovery request return open objects in the contract (no named schema), so their types come
 // from the generated operation response, not from a handwritten shape.
