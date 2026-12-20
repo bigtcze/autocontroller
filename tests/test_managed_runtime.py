@@ -576,7 +576,8 @@ class ManagedEnvTests(unittest.TestCase):
         self.assertEqual(json.loads(config.read_text(encoding='utf-8')), {
             '$schema': 'https://opencode.ai/config.json',
             'mcp': {'servers': {'exa': {'type': 'remote', 'url': 'https://mcp.exa.ai/mcp'},
-                                'context7': {'type': 'remote', 'url': 'https://mcp.context7.com/mcp'}}}})
+                                'context7': {'type': 'remote', 'url': 'https://mcp.context7.com/mcp'},
+                                'gh_grep': {'type': 'remote', 'url': 'https://mcp.grep.app'}}}})
 
     def test_providers_digest_ignores_mcp_edits_but_not_provider_edits(self):
         mr.managed_env({}, self.root)

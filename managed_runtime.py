@@ -50,11 +50,12 @@ TASK_TOOLS_NAME = 'task_tools.py'
 AST_GREP_TOOLS_NAME = 'ast_grep_tools.py'
 # MCP server names the managed config owns. An operator entry under any of them is refused (single source).
 MANAGED_MCP_NAMES = frozenset({'task', 'ast_grep'})
-# Remote MCP servers written into a new managed config (issue #123). Remote servers run no local process. Existing
-# managed configs are never rewritten, so an administrator's edits and removals persist.
+# Remote MCP servers written into a new managed config (issue #123; gh_grep is issue #141). Remote servers run no local
+# process. Existing managed configs are never rewritten, so an administrator's edits and removals persist.
 DEFAULT_MCP_SERVERS = {
     'exa': {'type': 'remote', 'url': 'https://mcp.exa.ai/mcp'},
     'context7': {'type': 'remote', 'url': 'https://mcp.context7.com/mcp'},
+    'gh_grep': {'type': 'remote', 'url': 'https://mcp.grep.app'},
 }
 SHELL_NAME = 'managed-runtime-shell'
 PASSTHROUGH_REFUSED = frozenset({'serve', 'web', 'service', 'upgrade', 'uninstall'})

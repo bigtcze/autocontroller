@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { draftFromEntry, entryFromDraft, toggledEntry, stripToolPrefix, type McpDraft } from './mcpForm';
+import { draftFromEntry, draftProblems, entryFromDraft, toggledEntry, stripToolPrefix, type McpDraft } from './mcpForm';
 
 const REMOTE: McpDraft = {
   name: 'context7', type: 'remote', commandText: '', environment: [], url: 'https://mcp.context7.com/mcp',
@@ -49,6 +49,16 @@ describe('OAuth switch', () => {
     expect(entryFromDraft('docs', { ...REMOTE, useOauth: true }, { ...stored, oauth: object }).oauth).toEqual(object);
     expect(entryFromDraft('docs', { ...REMOTE, useOauth: false }, { ...stored, oauth: object }).oauth).toBe(false);
     expect(entryFromDraft('docs', { ...REMOTE, useOauth: false }, stored).oauth).toBe(false);
+  });
+});
+
+describe('new server name', () => {
+  it('accepts an underscore name (gh_grep), refuses the reserved names and a leading underscore', () => {
+    const named = (name: string) => draftProblems({ ...REMOTE, name, type: 'local', commandText: 'node' }, true);
+    expect(named('gh_grep')).toEqual([]);
+    expect(named('task')).toEqual(['task']);
+    expect(named('ast_grep')).toEqual(['task']);
+    expect(named('_leading')).toEqual(['name']);
   });
 });
 

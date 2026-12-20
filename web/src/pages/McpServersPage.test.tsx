@@ -95,8 +95,12 @@ describe('MCP add form', () => {
     });
     await userEvent.click(await screen.findByRole('button', { name: 'Add server' }));
     const name = await screen.findByRole('textbox', { name: /Name/ });
-    // "task" is refused: the save is disabled and nothing is sent.
+    // "task" and "ast_grep" are refused: the save is disabled and nothing is sent.
     await userEvent.type(name, 'task');
+    expect((screen.getByRole('button', { name: 'Save server' }) as HTMLButtonElement).disabled).toBe(true);
+    expect(calls.some((c) => c.key.startsWith('PUT'))).toBe(false);
+    await userEvent.clear(name);
+    await userEvent.type(name, 'ast_grep');
     expect((screen.getByRole('button', { name: 'Save server' }) as HTMLButtonElement).disabled).toBe(true);
     expect(calls.some((c) => c.key.startsWith('PUT'))).toBe(false);
 

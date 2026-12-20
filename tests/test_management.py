@@ -2856,6 +2856,15 @@ class McpServerTests(unittest.TestCase):
                     with self.assertRaisesRegex(mgmt.SettingsError, message):
                         mgmt.mcp_put(self.root, name, body)
 
+    def test_gh_grep_can_be_disabled_and_re_added_under_its_default_name(self):
+        # Issue #141: the underscore name is valid, so an operator who deleted gh_grep can add it back. A disable keeps the url.
+        path = self.write_config({})
+        with mock.patch.object(mgmt, 'runtime_call', side_effect=self.stub):
+            mgmt.mcp_put(self.root, 'gh_grep', {'type': 'remote', 'url': 'https://mcp.grep.app'})
+            mgmt.mcp_put(self.root, 'gh_grep', {'type': 'remote', 'url': 'https://mcp.grep.app', 'disabled': True})
+        stored = json.loads(path.read_text(encoding='utf-8'))
+        self.assertEqual(stored['mcp']['servers']['gh_grep'], {'type': 'remote', 'url': 'https://mcp.grep.app', 'disabled': True})
+
     def test_put_refuses_a_legacy_name_and_delete_refuses_legacy_or_absent(self):
         self.write_config({'mcp': {'legacy-tool': {'type': 'local', 'command': ['x']}}})
         with mock.patch.object(mgmt, 'runtime_call', side_effect=self.stub):
@@ -3116,13 +3125,14 @@ class McpServerTests(unittest.TestCase):
         self.assertFalse(path.exists())
         with mock.patch.object(mgmt, 'runtime_call', side_effect=mgmt.RuntimeUnavailable('down')):
             listed = mgmt.mcp_list(self.root)
-            self.assertEqual([s['name'] for s in listed['servers']], ['context7', 'exa'])
+            self.assertEqual([s['name'] for s in listed['servers']], ['context7', 'exa', 'gh_grep'])
             self.assertIsNotNone(listed['runtime_error'])
             mgmt.mcp_put(self.root, 'local-tool', {'type': 'local', 'command': ['echo', 'x']})
         stored = json.loads(path.read_text(encoding='utf-8'))
         self.assertEqual(stored['mcp']['servers'], {
             'exa': {'type': 'remote', 'url': 'https://mcp.exa.ai/mcp'},
             'context7': {'type': 'remote', 'url': 'https://mcp.context7.com/mcp'},
+            'gh_grep': {'type': 'remote', 'url': 'https://mcp.grep.app'},
             'local-tool': {'type': 'local', 'command': ['echo', 'x']}})
 
     def test_accepts_the_runtime_keys_cwd_identity_and_oauth_extras_and_types_them(self):

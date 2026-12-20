@@ -1323,6 +1323,8 @@ class McpServerTests(_Base):
             'unreachable-remote': {'type': 'remote', 'url': 'http://127.0.0.1:9/mcp'},
             'missing-command': {'type': 'local', 'command': [str(self.rt.base / 'no-such-mcp-binary')]},
             'turned-off': {'type': 'local', 'command': [sys.executable, str(self.fixture_path)], 'disabled': True},
+            # Issue #141: an unreachable optional Grep.app-shaped remote, switched off, must report disabled and not fail.
+            'gh_grep': {'type': 'remote', 'url': 'http://127.0.0.1:9/mcp', 'disabled': True},
         }}
         config.write_text(json.dumps(doc), encoding='utf-8')
         # The management functions read the state path from this process's environment: point them at this run.
@@ -1355,6 +1357,7 @@ class McpServerTests(_Base):
         self.assertEqual((statuses.get('unreachable-remote') or {}).get('status'), 'failed', out)
         self.assertEqual((statuses.get('missing-command') or {}).get('status'), 'failed', out)
         self.assertEqual((statuses.get('turned-off') or {}).get('status'), 'disabled', out)
+        self.assertEqual((statuses.get('gh_grep') or {}).get('status'), 'disabled', out)
         self.assertTrue((statuses.get('unreachable-remote') or {}).get('error'), out)
         tools = mgmt.mcp_tools(self.mgmt_root, 'stdio-fixture')
         self.assertEqual(tools['tools'], ['stdio-fixture_echo_fixture'], tools)

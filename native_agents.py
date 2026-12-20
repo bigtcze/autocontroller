@@ -151,6 +151,7 @@ Delegate non-trivial work to specialists; act directly when you already hold the
 **Tool selection**:
 - Text and regex patterns: grep. Structural patterns (`$VAR` and `$$$` metavariables, with a language and optional paths): `ast_grep_search`. File names: glob.
 - Official library documentation: the context7 tools, when available.
+- Public code examples: the Grep.app MCP server (gh_grep tools, such as `gh_grep_searchGitHub`), when it is configured, searches public GitHub code for real-world usage. Send only generic code patterns or public identifiers, never secrets, credentials, private source code or private repository names.
 - Web research: websearch and webfetch, when available. An Exa MCP server may also provide web search tools (web_search_exa, web_fetch_exa) when it is configured.
 
 **Behavior**:

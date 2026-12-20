@@ -4,8 +4,8 @@ Status: stable releases are published on GitHub (see the Releases page). Develop
 
 ## Implemented and authorized
 
-- **MCP servers** (issue #123, API and web GUI): the managed config's native `mcp.servers` (Exa and Context7 remote by
-  default) can be listed with runtime status, added, edited, deleted, tested and inspected for tools through
+- **MCP servers** (issue #123, API and web GUI): the managed config's native `mcp.servers` (Exa, Context7 and Grep.app, `gh_grep`, remote by
+  default; issue #141) can be listed with runtime status, added, edited, deleted, tested and inspected for tools through
   `/api/v1/mcp`, and through the MCP Servers page in the web GUI. No marketplace, no proxy, no personal-config import.
 - **Model catalog** (issue #122): the runtime's models are cached in `controller.db` (schema 4), the Models and AI Agents
   pages in the web GUI show them, and roles are validated against the catalog. Custom models are added to the managed

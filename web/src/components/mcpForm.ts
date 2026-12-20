@@ -1,8 +1,9 @@
 // Pure helpers for the MCP server form: the draft, its validation and the whole entry the form sends. No React here,
 // so the rules (name, command lines, kept unknown keys, placeholders, the key header) are unit-testable.
 
-export const MCP_NAME_PATTERN = /^[a-z0-9][a-z0-9-]{0,62}$/;
-export const MCP_RESERVED = 'task';
+export const MCP_NAME_PATTERN = /^[a-z0-9][a-z0-9_-]{0,62}$/;
+// The names the managed runtime owns (managed_runtime.MANAGED_MCP_NAMES): the API refuses them too.
+export const MCP_RESERVED: ReadonlySet<string> = new Set(['task', 'ast_grep']);
 export const REDACTED = '********';
 
 /** Keys the form owns. Every other key of a stored entry (protocol, pool, oauth object, ...) is carried over as is. */
@@ -182,7 +183,7 @@ function timeoutFor(draft: McpDraft, base: Record<string, unknown> | null): unkn
 export function draftProblems(draft: McpDraft, isNew: boolean): McpProblem[] {
   const found: McpProblem[] = [];
   if (isNew) {
-    if (draft.name === MCP_RESERVED) {
+    if (MCP_RESERVED.has(draft.name)) {
       found.push('task');
     } else if (!MCP_NAME_PATTERN.test(draft.name)) {
       found.push('name');

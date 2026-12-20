@@ -3194,7 +3194,7 @@ def patch_settings(install_root: Path, revision: str, changes) -> dict:
 # Native `mcp.servers.<name>` entries of the managed config. The runtime watches the file and reconnects a changed
 # server without a restart, so MCP writes never call /api/location/reload and never change providers_digest.
 
-MCP_NAME = re.compile(r'[a-z0-9][a-z0-9-]{0,62}')
+MCP_NAME = re.compile(r'[a-z0-9][a-z0-9_-]{0,62}')
 def _mcp_reserved() -> frozenset:
     """The MCP server names the managed runtime owns (managed_runtime.MANAGED_MCP_NAMES, single-sourced)."""
     import managed_runtime
@@ -3315,7 +3315,7 @@ def _mcp_name(value) -> str:
     if value in _mcp_reserved():
         raise McpError(f'the name "{value}" is reserved for a managed MCP server')
     if not isinstance(value, str) or not MCP_NAME.fullmatch(value):
-        raise McpError('a server name is 1-63 characters of a-z, 0-9 and hyphens')
+        raise McpError('a server name is 1-63 characters of a-z, 0-9, hyphens and underscores')
     return value
 
 

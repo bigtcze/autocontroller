@@ -125,7 +125,7 @@ export function McpServerForm({ existing, csrfToken, onSaved, onDeleted }: Props
           onChange={(event) => set('disabled', event.currentTarget.checked)} />
 
         <Group justify="space-between">
-          <Button type="submit" loading={save.isPending} disabled={draft.name === MCP_RESERVED && isNew}>
+          <Button type="submit" loading={save.isPending} disabled={MCP_RESERVED.has(draft.name) && isNew}>
             {t('mcp.save')}
           </Button>
           {existing && existing.source === 'native' ? (
