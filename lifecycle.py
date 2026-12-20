@@ -119,7 +119,11 @@ def open_current_store(target: Path, *, what: str = 'roles') -> storage.Store:
     """The one schema gate for controller.db writes made from this checkout (roles, the model catalog). Never upgrades:
     only the controller's locked activation does. A missing database is created here for a fresh install (see
     _create_fresh_database); a schema other than the release's is refused with the user-facing message. The caller owns
-    the returned store and closes it."""
+    the returned store and closes it. Refuses while lifecycle.lock is held (an update, rollback, recover, uninstall or
+    remove is changing the install): a write made then would race the transition's state copy or restore (decision 1)."""
+    if _lifecycle_lock_held(target / LIFECYCLE_LOCK):
+        raise LifecycleError(f'{what} cannot be changed while an update, rollback or uninstall holds lifecycle.lock; '
+                             'retry later')
     db = target / 'state' / storage.DB_NAME
     if not db.exists():
         _create_fresh_database(target)
@@ -830,6 +834,12 @@ def provision_web_venv(target: Path, stage: dict):
 
 
 MANAGED_UNITS = (UNIT, RUNTIME_UNIT, WEB_UNIT)  # the units a V2 release may declare; UNIT is always declared
+# Transient user units the web service launches (management.py). A loaded one is a running apply or onboarding, which
+# writes state under the install root, so a transition must refuse before it stops anything (decision 1).
+APPLY_UNIT = 'autocontroller-apply'
+ONBOARDING_UNIT = 'autocontroller-onboarding'
+TRANSIENT_UNITS = (APPLY_UNIT, ONBOARDING_UNIT)
+LOADED_UNIT_STATES = ('activating', 'active', 'deactivating', 'reloading')
 
 
 def tree_units(program: dict) -> tuple[str, ...]:
@@ -1143,7 +1153,21 @@ def ensure_transition_allowed(target: Path, tree: Path, verb: str):
     ensure_no_incoming(target)
     ensure_no_swap(target)
     ensure_no_record(target)
+    ensure_no_transient_unit(verb)
     ensure_database_compatible(target, tree, verb)
+
+
+def ensure_no_transient_unit(verb: str):
+    """Refuse before any stop while an apply or onboarding run is loaded (decision 1).
+
+    Both write under the install root, so stopping the controller under them would leave a half-written state and a
+    copy taken mid-write. An unreadable unit state refuses too (fail closed): it cannot be shown idle.
+    """
+    for unit in TRANSIENT_UNITS:
+        state = unit_state(f'{unit}.service')
+        if state['ActiveState'] in LOADED_UNIT_STATES:
+            raise LifecycleError(f'{verb} refused: {unit}.service is {state["ActiveState"]} (a web-started apply or '
+                                 'onboarding is writing state); wait for it to finish, then retry; nothing was stopped')
 
 
 def ensure_database_compatible(target: Path, tree: Path, verb: str):

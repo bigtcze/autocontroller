@@ -247,6 +247,7 @@ class World:
         self.state_dir.mkdir(mode=0o700)
         self.clock = FakeClock()
         self.service = FakeService(self.install)
+        self.transient_states: dict[str, str] = {}  # decision 1: per-transient-unit ActiveState (default inactive)
         self.on_sleep = None  # optional test hook, called on every virtual sleep
         git(self.src_repo, 'init', '-q', '-b', 'main')
         self.commits = {}
@@ -260,6 +261,14 @@ class World:
 
     def cleanup(self):
         self._tmp.cleanup()
+
+    def transient_aware_unit_state(self, unit: str = lc.UNIT, timeout: float = 120) -> dict:
+        """lc.unit_state stand-in: the controller unit follows FakeService; a transient unit reads as inactive unless a
+        test sets self.transient_states[unit] (decision 1: an apply or onboarding unit that is loaded refuses)."""
+        if unit == lc.UNIT:
+            return self.service.unit_state()
+        state = self.transient_states.get(unit, 'inactive')
+        return {'ActiveState': state, 'SubState': 'dead', 'MainPID': 0, 'NRestarts': 0}
 
     def _commit(self, text: str, *, storage_text: str | None = None, drop_storage: bool = False,
                 runtime_lock: dict | None = None, v1_runtime: bool = False,
@@ -402,7 +411,7 @@ class Base(unittest.TestCase):
                                              '_daemon_reload')}
         self.addCleanup(lambda: [setattr(lc, n, v) for n, v in saved.items()])
         lc.service_active = self.service.is_active
-        lc.unit_state = self.service.unit_state  # N1: no fixture may reach the real systemctl show
+        lc.unit_state = self.world.transient_aware_unit_state  # N1: no fixture may reach the real systemctl show
         lc.stop_service = self.service.stop
         lc.start_service = self.service.start
         lc.process_start_ticks = fake_start_ticks  # startup readiness: no fixture reads the real /proc

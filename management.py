@@ -28,6 +28,8 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+import lifecycle
+
 PROGRAM_ROOT = Path(__file__).resolve().parent
 REQUIREMENTS = PROGRAM_ROOT / 'web-requirements.txt'
 PIP_TIMEOUT = 900
@@ -4115,7 +4117,7 @@ def github_scopes(headers: str) -> set[str]:
     return {v.strip() for v in scope_line.partition(':')[2].split(',') if v.strip()}
 
 
-APPLY_UNIT = 'autocontroller-apply'
+APPLY_UNIT = lifecycle.APPLY_UNIT
 # The web client gives up at 15 s. Each launch takes one WEB_BUDGET_SECONDS deadline (set by its caller) across its
 # pre-checks, unit reads and systemd-run, so the request's worst case stays under the client budget.
 WEB_BUDGET_SECONDS = 13
@@ -4135,8 +4137,8 @@ def repo_url_parts(value) -> str:
     if not match or match[2] in ('.', '..'):
         raise ManagementError('url must be a GitHub repository URL, e.g. https://github.com/owner/repository')
     return f'{match[1]}/{match[2]}'
-ONBOARDING_UNIT = 'autocontroller-onboarding'
-_LOADED_STATES = ('activating', 'active', 'deactivating', 'reloading')
+ONBOARDING_UNIT = lifecycle.ONBOARDING_UNIT
+_LOADED_STATES = lifecycle.LOADED_UNIT_STATES
 
 
 def _transient_launch(unit_base: str, command: list[str], busy_label: str, *, deadline: float,
