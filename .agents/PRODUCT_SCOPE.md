@@ -37,7 +37,9 @@ Status: stable releases are published on GitHub (see the Releases page). Develop
   `autocontroller-runtime.service` (enabled and started by install and add), `runtime.lock.json`,
   real OpenCode E2E suite in `tests/test_real_runtime_e2e.py`): ships a pinned,
   unmodified OpenCode and Engram in the release, isolated from the operator's
-  OpenCode. All agent sessions use it (#118). See `docs/RUNTIME.md`.
+  OpenCode. All agent sessions use it (#118). See `docs/RUNTIME.md`. The pinned
+  ast-grep (0.51.4) backs a read-only `ast_grep_search` structural-search tool for
+  every agent role (#141, slice 1; no rewrite).
 - **Web management backend** (`management.py`, `web_app.py`, `autocontroller-web.service`; #119, see
   [docs/WEB.md](../docs/WEB.md)): a local HTTP API for status, project diagnostics, recovery requests, logs, settings,
   native roles, and `apply` at a session boundary. One administrator with password login. The installer enables and

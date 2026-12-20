@@ -54,6 +54,8 @@ license texts are in `licenses/`, and each installed package carries its
 - Engram 3.7.2 (https://github.com/Gentleman-Programming/engram, tag
   `v3.7.2`): MIT License, Copyright (c) 2026 Alan Buscaglia. See
   `licenses/engram.txt`.
+- ast-grep 0.51.4 (https://github.com/ast-grep/ast-grep, tag `0.51.4`): MIT
+  License, Copyright (c) 2022 Herrington Darkholme. See `licenses/ast-grep.txt`.
 
 No third-party binaries are committed to this repository.
 

@@ -880,8 +880,8 @@ def prune_runtime_packages(target: Path):
 
     Keeps what the install's runtime.lock.json names and, when the rollback snapshot carries a lock, what that names
     (a snapshot without one needs no packages). Fails closed: a missing, unreadable or invalid lock where one is
-    required removes nothing. Only real directories named opencode-* or engram-* are candidates; anything else under
-    runtime/ is left alone. Called after a committed transition, so any failure here is skipped, never raised.
+    required removes nothing. Only real directories named opencode-*, engram-* or ast-grep-* are candidates; anything
+    else under runtime/ is left alone. Called after a committed transition, so any failure here is skipped, never raised.
     """
     try:
         keep = _package_names(_read_json(target / RUNTIME_LOCK))
@@ -892,7 +892,7 @@ def prune_runtime_packages(target: Path):
         if not runtime.is_dir() or runtime.is_symlink():
             return
         for entry in runtime.iterdir():
-            if entry.name.startswith(('opencode-', 'engram-')) and entry.name not in keep \
+            if entry.name.startswith(('opencode-', 'engram-', 'ast-grep-')) and entry.name not in keep \
                     and entry.is_dir() and not entry.is_symlink():
                 shutil.rmtree(entry)
     except (OSError, ValueError):

@@ -2837,6 +2837,7 @@ class McpServerTests(unittest.TestCase):
         self.write_config({})
         bad = [
             ('task', {'type': 'local', 'command': ['x']}, 'reserved'),
+            ('ast_grep', {'type': 'local', 'command': ['x']}, 'reserved'),
             ('Bad_Name', {'type': 'local', 'command': ['x']}, 'a server name'),
             ('exa', {'type': 'remote', 'url': 'https://u:p@mcp.example/mcp'}, 'credentials'),
             ('exa', {'type': 'remote', 'url': 'ftp://mcp.example/mcp'}, 'http or https'),

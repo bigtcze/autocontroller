@@ -8,10 +8,12 @@ import io
 import json
 import os
 import shutil
+import stat
 import subprocess
 import tarfile
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from unittest import mock
 
@@ -22,8 +24,10 @@ ROOT = Path(__file__).resolve().parents[1]
 SHELL = ROOT / 'managed-runtime-shell'
 OC_ASSET = 'opencode-linux-x64.tar.gz'
 EG_ASSET = 'engram_3.7.2_linux_amd64.tar.gz'
+AG_ASSET = 'app-x86_64-unknown-linux-gnu.zip'
 OC_BIN = b'#!/bin/sh\necho fake-opencode\n' + b'x' * 64
 EG_BIN = b'#!/bin/sh\necho fake-engram\n' + b'y' * 64
+AG_BIN = b'#!/bin/sh\necho fake-ast-grep\n' + b'z' * 64
 
 
 def _tgz(files=(), links=()):
@@ -43,6 +47,21 @@ def _tgz(files=(), links=()):
     return buf.getvalue()
 
 
+def _zip(files=(), symlinks=()):
+    """A zip with regular files (name, bytes) and symlinks (name, target), as a release zip archive carries them."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, 'w', zipfile.ZIP_DEFLATED) as zf:
+        for name, data in files:
+            info = zipfile.ZipInfo(name)
+            info.external_attr = (stat.S_IFREG | 0o755) << 16
+            zf.writestr(info, data)
+        for name, target in symlinks:
+            info = zipfile.ZipInfo(name)
+            info.external_attr = (stat.S_IFLNK | 0o777) << 16
+            zf.writestr(info, target)
+    return buf.getvalue()
+
+
 def _entry(name, version, asset, member, archive, binary, license_file):
     return {
         'version': version, 'tag': f'v{version}', 'source': f'https://github.com/example-owner/{name}',
@@ -54,7 +73,7 @@ def _entry(name, version, asset, member, archive, binary, license_file):
     }
 
 
-def make_root(base, *, oc_archive=None, eg_archive=None, written=None, lock_edit=None):
+def make_root(base, *, oc_archive=None, eg_archive=None, ag_archive=None, written=None, lock_edit=None):
     """A checkout-like root with a test lock whose digests match the fake archives.
 
     Returns (root, archives). `written` overrides the bytes stored under archives/<asset>.
@@ -65,17 +84,20 @@ def make_root(base, *, oc_archive=None, eg_archive=None, written=None, lock_edit
     (root / 'licenses').mkdir(parents=True)
     (root / 'licenses' / 'opencode.txt').write_text('MIT opencode\n', encoding='utf-8')
     (root / 'licenses' / 'engram.txt').write_text('MIT engram\n', encoding='utf-8')
+    (root / 'licenses' / 'ast-grep.txt').write_text('MIT ast-grep\n', encoding='utf-8')
     oc = oc_archive if oc_archive is not None else _tgz([('tools/extra', b'x'), ('opencode', OC_BIN)])
     eg = eg_archive if eg_archive is not None else _tgz([('tools/extra', b'z'), ('engram', EG_BIN)])
+    ag = ag_archive if ag_archive is not None else _zip([('LICENSE', b'x'), ('ast-grep', AG_BIN)])
     lock = {'schema': 1, 'platform': 'linux-amd64', 'components': {
         'opencode': _entry('opencode', '2.5.1', OC_ASSET, 'opencode', oc, OC_BIN, 'licenses/opencode.txt'),
         'engram': _entry('engram', '3.7.2', EG_ASSET, 'engram', eg, EG_BIN, 'licenses/engram.txt'),
+        'ast-grep': _entry('ast-grep', '0.51.4', AG_ASSET, 'ast-grep', ag, AG_BIN, 'licenses/ast-grep.txt'),
     }}
     if lock_edit is not None:
         lock_edit(lock)
     (root / 'runtime.lock.json').write_text(json.dumps(lock), encoding='utf-8')
     archives.mkdir()
-    files = {OC_ASSET: oc, EG_ASSET: eg}
+    files = {OC_ASSET: oc, EG_ASSET: eg, AG_ASSET: ag}
     files.update(written or {})
     for asset, data in files.items():
         (archives / asset).write_bytes(data)
@@ -120,7 +142,13 @@ class LockValidationTests(unittest.TestCase):
 
     def test_refuses_version_and_tag_mismatch(self):
         self._refused(lambda lock: lock['components']['opencode'].update(tag='v2.5.2'), 'tag')
+        self._refused(lambda lock: lock['components']['opencode'].update(tag='2.5.2'), 'tag')
         self._refused(lambda lock: lock['components']['opencode'].update(version='2.5'), 'X.Y.Z')
+
+    def test_tag_may_be_the_bare_version_or_its_v_prefix(self):
+        # ast-grep is tagged without the v prefix (0.51.4); the lock may carry either form, never another.
+        root, _ = make_root(self.base, lock_edit=lambda lock: lock['components']['ast-grep'].update(tag='0.51.4'))
+        self.assertEqual(mr.load_lock(root)['components']['ast-grep']['tag'], '0.51.4')
 
     def test_refuses_malformed_digests_and_sizes(self):
         self._refused(lambda lock: lock['components']['opencode'].update(archive_sha256='A' * 64), 'sha256')
@@ -166,15 +194,17 @@ class InstallTests(unittest.TestCase):
 
     def test_installs_only_the_pinned_member_from_archives_dir(self):
         root, archives = make_root(self.base)
-        self.assertEqual(mr.install(root, archives, download=_no_download), ['opencode', 'engram'])
-        for name, data in (('opencode', OC_BIN), ('engram', EG_BIN)):
+        self.assertEqual(mr.install(root, archives, download=_no_download), ['opencode', 'engram', 'ast-grep'])
+        for name, data in (('opencode', OC_BIN), ('engram', EG_BIN), ('ast-grep', AG_BIN)):
             path = mr.binary(name, root, verify=True)
             self.assertEqual(path.read_bytes(), data)
             self.assertEqual(path.stat().st_mode & 0o777, 0o700)
             self.assertEqual((path.parent / 'LICENSE').read_text(encoding='utf-8'),
                              (root / 'licenses' / f'{name}.txt').read_text(encoding='utf-8'))
         for package in (root / 'runtime').iterdir():
-            self.assertEqual(sorted(p.name for p in package.iterdir()), ['LICENSE', package.name.split('-')[0]])
+            member = next(c['member'] for c in _lock(root)['components'].values()
+                          if package.name.startswith(f'{c["member"]}-'))
+            self.assertEqual(sorted(p.name for p in package.iterdir()), ['LICENSE', member])
 
     def test_second_install_skips_verified_packages(self):
         root, archives = make_root(self.base)
@@ -223,6 +253,22 @@ class InstallTests(unittest.TestCase):
         # Archive digests are rebuilt by make_root from the archive bytes, so only the binary check can fail.
         with self.assertRaisesRegex(mr.ManagedRuntimeError, 'SHA256'):
             mr.install(root, archives, components=('opencode',), download=_no_download)
+
+    def test_zip_member_is_installed_and_bad_zip_members_are_refused(self):
+        root, archives = make_root(self.base)
+        self.assertEqual(mr.install(root, archives, components=('ast-grep',), download=_no_download), ['ast-grep'])
+        self.assertEqual(mr.binary('ast-grep', root, verify=True).read_bytes(), AG_BIN)
+        cases = {
+            'symlink': (_zip(symlinks=[('ast-grep', '/etc/passwd')]), 'regular file'),
+            'duplicate': (_zip([('ast-grep', AG_BIN), ('ast-grep', AG_BIN)]), 'duplicate'),
+            'missing': (_zip([('other', AG_BIN)]), 'no member'),
+            'wrong size': (_zip([('ast-grep', AG_BIN + b'!')]), 'size'),
+        }
+        for label, (archive, message) in cases.items():
+            with self.subTest(label):
+                bad_root, bad_archives = make_root(tempfile.mkdtemp(dir=self.base), ag_archive=archive)
+                with self.assertRaisesRegex(mr.ManagedRuntimeError, message):
+                    mr.install(bad_root, bad_archives, components=('ast-grep',), download=_no_download)
 
     def test_without_archives_dir_downloads_the_pinned_url(self):
         root, archives = make_root(self.base)
@@ -431,7 +477,9 @@ class ManagedEnvTests(unittest.TestCase):
         self.assertEqual(config['agents'], {**release_policy.DECISION_AGENT_CONFIG['agents'],
                                             **opencode_probe.PROBE_AGENT_CONFIG})
         self.assertEqual(set(config['agents']), {release_policy.DECISION_AGENT, opencode_probe.PROBE_AGENT})
-        self.assertEqual(config['mcp'], {'task': {'type': 'local', 'codemode': False,
+        self.assertEqual(config['mcp'], {'ast_grep': {'type': 'local', 'codemode': False,
+                                                      'command': [mr.sys.executable, str(self.root / 'ast_grep_tools.py')]},
+                                         'task': {'type': 'local', 'codemode': False,
                                                   'command': [mr.sys.executable, str(self.root / 'task_tools.py')]}})
         self.assertEqual(set(config['agent']), {'orchestrator', 'fixer', 'oracle', 'designer', 'explorer',
                                                 'build', 'general', 'explore', 'plan'})
@@ -509,12 +557,13 @@ class ManagedEnvTests(unittest.TestCase):
                     mr.managed_env({}, self.root)
         (config / 'opencode.json').write_text('{"agent": {"custom": {}}}', encoding='utf-8')
         mr.managed_env({}, self.root)
-        for body in ('{"mcp": {"task": {"type": "local", "command": ["x"]}}}',
-                     '{"mcp": {"servers": {"task": {"type": "local", "command": ["x"]}}}}'):
-            with self.subTest(body=body):
-                (config / 'opencode.json').write_text(body, encoding='utf-8')
-                with self.assertRaisesRegex(mr.ManagedRuntimeError, 'mcp "task"'):
-                    mr.managed_env({}, self.root)
+        for name in ('task', 'ast_grep'):
+            for body in (f'{{"mcp": {{"{name}": {{"type": "local", "command": ["x"]}}}}}}',
+                         f'{{"mcp": {{"servers": {{"{name}": {{"type": "local", "command": ["x"]}}}}}}}}'):
+                with self.subTest(body=body):
+                    (config / 'opencode.json').write_text(body, encoding='utf-8')
+                    with self.assertRaisesRegex(mr.ManagedRuntimeError, f'mcp entries {name} in'):
+                        mr.managed_env({}, self.root)
 
     def test_creates_default_config_and_private_secret(self):
         mr.managed_env({}, self.root)

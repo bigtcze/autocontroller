@@ -538,6 +538,30 @@ class ToolTests(_Base):
         self.assertFalse(any('"error"' in str(r) for r in results), results)
         self.rt.assert_fixture_paths_only(self)
 
+    def test_g_ast_grep_search_finds_structure_read_only_in_the_real_runtime(self):
+        # Issue #141: the pinned ast-grep behind the managed `ast_grep_search` tool matches code by structure and
+        # never writes into the project (the repository stays clean).
+        self.rt.start()
+        repo = self.rt.repo
+        (repo / 'calc.py').write_text('def total(items):\n    return sum(items)\n\nprint(total([1, 2]))\n',
+                                      encoding='utf-8')
+        rr.git(['add', '.'], repo)
+        rr.git(['commit', '-qm', 'sample'], repo)
+        self.rt.fixture.script(
+            {'tool': 'ast_grep_search', 'args': {'pattern': 'sum($$$A)', 'lang': 'python', 'paths': ['calc.py']}},
+            {'text': 'DONE'})
+        result, _ = self.rt.run_json('find sum calls', title='G')
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+        last = self.rt.fixture.agent_requests()[-1]
+        results = [m.get('content') for m in last['body']['messages'] if m.get('role') == 'tool']
+        self.assertEqual(len(results), 1, results)
+        self.assertIn('calc.py:2: return sum(items)', results[0])
+        self.assertIn('1 match in 1 file', results[0])
+        self.assertEqual(rr.git(['status', '--porcelain'], repo).stdout.strip(), '',
+                         'the search left the project unchanged')
+        self.rt.assert_fixture_paths_only(self)
+
 
 class EventTests(_Base):
     def test_f_sse_orders_the_session_lifecycle(self):

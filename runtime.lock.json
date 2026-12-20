@@ -31,6 +31,21 @@
       "binary_size": 22569122,
       "license": "MIT",
       "license_file": "licenses/engram.txt"
+    },
+    "ast-grep": {
+      "version": "0.51.4",
+      "tag": "0.51.4",
+      "source": "https://github.com/ast-grep/ast-grep",
+      "commit": "b4e26d34ab208745f5af446b287c6939d6c59b9c",
+      "asset": "app-x86_64-unknown-linux-gnu.zip",
+      "url": "https://github.com/ast-grep/ast-grep/releases/download/0.51.4/app-x86_64-unknown-linux-gnu.zip",
+      "archive_sha256": "d45e3e09868fe7feda84a8d3ea507529c651b5a251e4a39b628a4030180b02e1",
+      "archive_size": 9141194,
+      "member": "ast-grep",
+      "binary_sha256": "5ceda19837666c23f196d802402e17d13ce5b1bc9af3a9fb0d6e5cb8f96568b4",
+      "binary_size": 58187544,
+      "license": "MIT",
+      "license_file": "licenses/ast-grep.txt"
     }
   }
 }
