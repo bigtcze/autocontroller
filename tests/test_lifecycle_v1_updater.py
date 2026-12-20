@@ -22,6 +22,7 @@ ROOT = Path(__file__).resolve().parent.parent
 TESTS = ROOT / 'tests'
 sys.path.insert(0, str(ROOT))
 import release_artifacts as ra  # noqa: E402  (this release's packaging)
+import release_fixture as rf  # noqa: E402
 
 DRIVER = TESTS / 'v1_updater_driver.py'
 FIXTURE = TESTS / 'fixtures' / 'release_v1_0_0'
@@ -81,7 +82,7 @@ class V1UpdaterTest(unittest.TestCase):
         self.dist = base / 'dist'
         self.release = self._release_tree(base / 'release')
         self.release_commit = git(self.release, 'rev-parse', 'HEAD')
-        ra.build(self.release, RELEASE_TAG, self.release_commit, self.dist)
+        rf.build_release(self.release, RELEASE_TAG, self.release_commit, self.dist, base / 'web-dist')
         self._install_v1(base)
 
     def _release_tree(self, path: Path) -> Path:

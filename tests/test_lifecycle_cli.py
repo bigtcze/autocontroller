@@ -97,6 +97,8 @@ class CliWorld(World):
             for name in ra.DATA_PROGRAM_DIRS:
                 if (self.src / name).exists():
                     shutil.rmtree(self.src / name)
+                if name == ra.WEB_PROGRAM_DIR:
+                    continue  # the compiled GUI is supplied to the build below, never copied from the checkout
                 shutil.copytree(ROOT / name, self.src / name)
                 (self.src / name / 'marker.txt').write_text(f'{name} {text}\n')
             git(self.src, 'add', '-A')
@@ -107,7 +109,7 @@ class CliWorld(World):
             out.mkdir(parents=True)
             for name, data in self.runtime_assets[tag].items():
                 (out / name).write_bytes(data)
-            ra.build(self.src, tag, commit, out)
+            rf.build_release(self.src, tag, commit, out, self.asset_dir / f'web-dist-{tag}', marker=text)
         self.mutate_gh(self._publish_all)
 
     def _publish_all(self, state: dict):

@@ -65,10 +65,13 @@ This file is the release contract. The implemented flow is described in
     requires a completed, successful `required.yml` push run on the exact tag
     commit and, for feature releases, a successful `vm-lifecycle.yml` run on that
     commit with all four `vm (<distro>)` jobs. It reads no Issues.
-  - `artifacts` builds `autocontroller-<tag>.tar.gz` and `SHA256SUMS` in
+  - `artifacts` first builds the compiled GUI once with the mise-pinned Node (`npm ci`, `npm run build`), then passes
+    it read-only into each container as `--web-dist`. The archive carries `web/dist/` and `BUNDLE.json`; a commit that
+    declares the `web` program dir fails closed without the dist. `artifacts` builds `autocontroller-<tag>.tar.gz` and `SHA256SUMS` in
     `debian:12`, `debian:13`, `ubuntu:24.04` and `ubuntu:26.04` containers, all
     digest-pinned. The four builds must be byte-identical.
-  - `publish` rebuilds on the runner, must match the artifact digest, creates a
+  - `publish` rebuilds the GUI on the runner (no artifact is trusted across jobs; the archive digest comparison
+    fails closed if its output differs) and rebuilds the archive, must match the artifact digest, creates a
     draft with the annotated-tag notes and the source archive, `SHA256SUMS`
     and the lock-pinned runtime archives, checks each asset's GitHub digest
     against the local SHA256 values and only then publishes by release ID. It

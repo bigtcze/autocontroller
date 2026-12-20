@@ -29,6 +29,7 @@ import lifecycle as lc  # noqa: E402
 import memory  # noqa: E402
 import onboarding  # noqa: E402
 import release_artifacts as ra  # noqa: E402
+import release_fixture as rf  # noqa: E402
 from test_lifecycle_update import World  # noqa: E402
 import storage  # noqa: E402
 import controller_db as cdb  # noqa: E402
@@ -256,10 +257,14 @@ class RealArchiveInstallTest(unittest.TestCase):
                       'autocontroller.service': '[Unit]\n', 'install.sh': '#!/usr/bin/env bash\n'}
         for name in ra.EXECUTABLE_PROGRAM_FILES + ra.DATA_PROGRAM_FILES:
             repo_files.setdefault(name, f'# {name}\n')
+        # BUNDLE.json describes the runtime lock, so the lock must be a real document (not the placeholder above).
+        _, lock = rf.runtime_packages('status')
+        repo_files['runtime.lock.json'] = json.dumps(lock, sort_keys=True, indent=2) + '\n'
         # N6: a release must declare its program lists as literals; build reads them from this file.
         repo_files['release_artifacts.py'] = (ROOT / 'release_artifacts.py').read_text(encoding='utf-8')
         for name in ra.DATA_PROGRAM_DIRS:
-            repo_files[f'{name}/marker.txt'] = f'{name}\n'
+            if name != ra.WEB_PROGRAM_DIR:  # web/ is supplied to the build as a dist, never from the tree
+                repo_files[f'{name}/marker.txt'] = f'{name}\n'
         repo_files['docs/VALIDATION.md'] = 'docs\n'
         repo_files['vmtest/harness.py'] = '# harness\n'
         for rel, text in repo_files.items():
@@ -270,7 +275,7 @@ class RealArchiveInstallTest(unittest.TestCase):
         self.git(src, 'commit', '-q', '-m', 'release')
         commit = self.git(src, 'rev-parse', 'HEAD')
         dist = base / 'dist'
-        ra.build(src, 'v9.9.9', commit, dist)
+        ra.build(src, 'v9.9.9', commit, dist, rf.web_dist(base / 'web-dist'))
         self.install = base / 'install'
         self.install.mkdir(mode=0o700)
         extracted = base / 'extracted'

@@ -1,0 +1,1906 @@
+#!/usr/bin/env python3
+"""Installed-controller lifecycle primitives: agent guard, locks, program-file swap.
+
+Safety invariants (logical guards, not a sandbox):
+- Controller-spawned agent sessions carry AUTONOMY_* markers. Refuse lifecycle
+  changes while any is present so an agent cannot upgrade or remove its controller.
+- Only names in a validated program set (the release's PROGRAM.json, a snapshot record, or the
+  installed tree's own lists) are ever written or removed.
+- Writes are staged next to the destination and atomically replaced.
+"""
+from __future__ import annotations
+
+import ast
+import fcntl
+import hashlib
+import importlib.util
+import json
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+import ai_quota
+import release_artifacts as ra
+import release_policy as releases
+import sqlite3
+
+import storage
+
+ROOT = Path(__file__).resolve().parent
+AGENT_ENV_PREFIX = 'AUTONOMY_'
+AGENT_ENV_NAMES = ('AUTOCONTROLLER_LEARNING_INSTRUCTIONS',)
+LIFECYCLE_LOCK = 'lifecycle.lock'
+ONBOARDING_LOCK = 'onboarding.lock'
+
+
+class LifecycleError(Exception):
+    """One clear refusal line; the CLI exits nonzero."""
+
+
+# OPENCODE_SESSION_ID is set in every OpenCode session, including ones an agent runs in, so its
+# presence refuses even without an AUTONOMY_* marker. Operators run these commands from a plain
+# terminal (no OpenCode session), never from inside one.
+AGENT_SESSION_VAR = 'OPENCODE_SESSION_ID'
+
+
+def agent_markers(environ) -> list[str]:
+    names = [k for k in environ if k.startswith(AGENT_ENV_PREFIX) or k in AGENT_ENV_NAMES]
+    if AGENT_SESSION_VAR in environ:
+        names.append(AGENT_SESSION_VAR)
+    return sorted(names)
+
+
+def refuse_agent(environ, action: str):
+    markers = agent_markers(environ)
+    if markers:
+        raise LifecycleError(f'{action} refused inside an agent session ({", ".join(markers)} set); '
+                             'run it from a normal terminal, not inside an OpenCode session')
+
+
+def confirm(action: str, *, yes: bool, ask=input):
+    """Interactive confirmation; --yes skips it. Anything but y/yes cancels with no change."""
+    if yes:
+        return
+    try:
+        answer = ask(f'{action}? [y/N] ')
+    except EOFError:  # no terminal input: never assume consent
+        answer = ''
+    if answer.strip().lower() not in ('y', 'yes'):
+        raise LifecycleError(f'{action} cancelled; nothing changed')
+
+
+@contextmanager
+def locked(path: Path, *, blocking: bool):
+    """flock on a sidecar file. Non-blocking callers fail at once if another operation holds it."""
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with path.open('a') as handle:
+        flags = fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB)
+        try:
+            fcntl.flock(handle, flags)
+        except BlockingIOError as exc:
+            raise LifecycleError(f'{path.name} is held by another operation; retry later') from exc
+        yield
+
+
+def _copy(source: Path, dest: Path, mode: int):
+    tmp = dest.with_name(f'.{dest.name}.tmp')
+    shutil.copyfile(source, tmp)
+    os.chmod(tmp, mode)
+    os.replace(tmp, dest)
+
+
+def _remove(path: Path):
+    if path.is_dir() and not path.is_symlink():
+        shutil.rmtree(path)
+    else:
+        path.unlink(missing_ok=True)
+
+
+# ---- program sets ------------------------------------------------------------------
+# A tree's program set comes from its OWN PROGRAM.json (or, for a source install without one, its own
+# release_artifacts.py lists), and a snapshot's from its SNAPSHOT.json; never the running code's.
+# An update installs exactly what the verified release declares; a rollback restores exactly
+# the set its snapshot held (names a newer release added are removed, dropped ones restored).
+PROTECTED_NAMES = frozenset({'config.json', 'state', 'updates', 'rollback', 'VERSION', 'MANIFEST.sha256',
+                             'PROGRAM.json', 'SNAPSHOT.json', LIFECYCLE_LOCK, ONBOARDING_LOCK})
+
+
+def current_program() -> dict:
+    return {'executable': tuple(ra.EXECUTABLE_PROGRAM_FILES), 'data': tuple(ra.DATA_PROGRAM_FILES),
+            'dirs': tuple(ra.DATA_PROGRAM_DIRS)}
+
+
+def program_names(program: dict) -> list[str]:
+    return [*program['executable'], *program['data'], *program['dirs']]
+
+
+def _safe_program_name(value) -> str:
+    """A plain single path component: no absolute, backslash, empty or traversal part, no '/', not a protected name.
+
+    N6: a program name is one entry directly in the tree, never a nested path, so '/' is refused outright.
+    """
+    if not isinstance(value, str) or not value or '\\' in value or '/' in value or value.startswith('/'):
+        raise LifecycleError(f'release declares an unsafe program name: {value!r}')
+    if any(part in ('', '.', '..') for part in value.split('/')):
+        raise LifecycleError(f'release declares an unsafe program name: {value!r}')
+    if value.split('/')[0] in PROTECTED_NAMES:
+        raise LifecycleError(f'release declares a protected name: {value}')
+    return value
+
+
+def _program_from_release_json(doc, origin: str) -> dict:
+    """Validate a release's PROGRAM.json document (schema 1, three lists) into a program set."""
+    if not isinstance(doc, dict) or doc.get('schema') != 1 or set(doc) != {'schema', 'executable', 'data', 'dirs'}:
+        raise LifecycleError(f'{origin} PROGRAM.json is not schema 1 with exactly executable/data/dirs')
+    for kind in ('executable', 'data', 'dirs'):
+        if not isinstance(doc[kind], list):
+            raise LifecycleError(f'{origin} PROGRAM.json {kind} is not a list')
+    return {kind: tuple(_safe_program_name(n) for n in doc[kind]) for kind in ('executable', 'data', 'dirs')}
+
+
+def _program_from_lists(lists: dict) -> dict:
+    """Validate the three program lists parsed from a source file (never from an imported module)."""
+    return {kind: tuple(_safe_program_name(n) for n in lists[key]) for key, kind in ra.PROGRAM_KINDS.items()}
+
+
+def _check_program(program: dict, origin: str) -> dict:
+    names = program_names(program)
+    if len(set(names)) != len(names):
+        raise LifecycleError(f'{origin} program lists repeat a name')
+    if 'release_artifacts.py' not in program['executable']:
+        raise LifecycleError(f'{origin} program lists must include release_artifacts.py')
+    return program
+
+
+def _read_program_json(path: Path, origin: str) -> dict:
+    """Read and validate an existing regular PROGRAM.json (already checked by the caller) into a program set.
+
+    Read with json; nothing is imported or executed. `origin` ('release' or 'installed') labels every refusal.
+    """
+    try:
+        doc = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        raise LifecycleError(f'{origin} PROGRAM.json is unreadable: {type(exc).__name__}') from exc
+    return _check_program(_program_from_release_json(doc, origin), origin)
+
+
+def staged_program(tree: Path) -> dict:
+    """N6: the program set of a STAGED (incoming) release: its PROGRAM.json is required and must be valid.
+
+    Read with json from the verified tree. No code is imported or executed. Refuses if missing or invalid.
+    """
+    path = tree / 'PROGRAM.json'
+    if path.is_symlink() or not path.is_file():
+        raise LifecycleError('release has no PROGRAM.json; refusing it')
+    return _read_program_json(path, 'release')
+
+
+def installed_program(tree: Path) -> dict:
+    """N6 hybrid rule for the INSTALLED tree (the code already running as this user).
+
+    Use PROGRAM.json if present. Otherwise parse the installed release_artifacts.py with ast (literal lists
+    only; nothing is imported or executed). If neither gives a valid set, refuse. Presence of the declared
+    files is not checked here; program_set does that for an incoming release.
+    """
+    path = tree / 'PROGRAM.json'
+    if path.exists() or path.is_symlink():
+        if path.is_symlink() or not path.is_file():
+            raise LifecycleError('installed PROGRAM.json is not a regular file; refusing')
+        return _read_program_json(path, 'installed')
+    source = tree / 'release_artifacts.py'
+    if source.is_symlink() or not source.is_file():
+        raise LifecycleError('installed tree has no PROGRAM.json and no release_artifacts.py; refusing')
+    try:
+        lists = ra.program_lists_from_source(source.read_bytes(), source.name)
+    except (OSError, ValueError) as exc:
+        raise LifecycleError(f'cannot read program lists from the installed {source.name}: {exc}') from exc
+    return _check_program(_program_from_lists(lists), 'installed')
+
+
+def program_set(tree: Path) -> dict:
+    """The program set of an incoming (staged) release, plus its presence checks.
+
+    The release must carry a valid PROGRAM.json (staged_program). Every declared name must be present in
+    the tree (files as regular files, directories as real directories). Anything else refuses before any
+    change is made. The installed tree uses installed_program directly and has no presence requirement.
+    """
+    program = staged_program(tree)
+    for name in program['executable'] + program['data']:
+        if (tree / name).is_symlink() or not (tree / name).is_file():
+            raise LifecycleError(f'release is missing program file: {name}')
+    for name in program['dirs']:
+        if (tree / name).is_symlink() or not (tree / name).is_dir():
+            raise LifecycleError(f'release is missing program directory: {name}')
+    return program
+
+
+def install_program_files(source: Path, target: Path, program: dict | None = None, absent=()):
+    """Copy the program set (default: this code's own) from source into target with install.sh's modes.
+
+    Names in `absent` (recorded as missing by a snapshot) are removed from target instead of copied.
+    Generated VERSION/MANIFEST.sha256 follow the source: copied when present, removed when
+    absent, so a source checkout never keeps a stale release version.
+    """
+    program = program or current_program()
+    absent = set(absent)
+    target.mkdir(mode=0o700, parents=True, exist_ok=True)
+    for name in program['executable']:
+        if name in absent:
+            _remove(target / name)
+        else:
+            _copy(source / name, target / name, 0o700)
+    for name in program['data']:
+        if name in absent:
+            _remove(target / name)
+        else:
+            _copy(source / name, target / name, 0o600)
+    # Generated files (VERSION, MANIFEST.sha256, PROGRAM.json) follow the source byte-for-byte.
+    for name in ra.GENERATED_FILES:
+        if (source / name).is_file():
+            _copy(source / name, target / name, 0o600)
+        else:
+            (target / name).unlink(missing_ok=True)
+    for name in program['dirs']:
+        if name in absent:
+            _remove(target / name)
+            continue
+        staged = target / f'.{name}.new'
+        if staged.exists() or staged.is_symlink():
+            _remove(staged)
+        shutil.copytree(source / name, staged, symlinks=False)
+        if (target / name).exists() or (target / name).is_symlink():
+            _remove(target / name)
+        os.replace(staged, target / name)
+
+
+# ---- graceful drain and service control ---------------------------------------
+# Same file names as autonomy-controller.py (DRAIN_REQUEST/DRAIN_READY/CONTROLLER_READY); tests pin them.
+DRAIN_REQUEST = 'drain.request'
+DRAIN_READY = 'drain.ready'
+CONTROLLER_READY = 'ready.json'
+DRAIN_POLL_SECONDS = 1.0
+DEFAULT_DRAIN_TIMEOUT = 3600
+DEFAULT_READY_TIMEOUT = 180
+UNIT = 'autocontroller.service'
+
+
+def _write_json(path: Path, value):
+    tmp = path.with_name(f'.{path.name}.tmp')
+    tmp.write_text(json.dumps(value, sort_keys=True) + '\n', encoding='utf-8')
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def _read_json(path: Path):
+    try:
+        return json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+
+
+def pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True  # exists but owned by someone else: still alive
+    return True
+
+
+def _lifecycle_lock_held(lock: Path) -> bool:
+    """Read-only probe: True only while an operation holds lifecycle.lock. Never creates the file.
+
+    Mirrors autonomy-controller.lifecycle_lock_held: a missing file is not held.
+    """
+    try:
+        fd = os.open(lock, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
+
+
+def drain_ready(state_dir: Path, nonce: str, *, alive=pid_alive) -> bool:
+    """True only when drain.ready echoes OUR nonce and names a live positive integer pid.
+
+    A ready file from an earlier drain carries another nonce; a dead pid is a leftover
+    from a crashed controller. Neither proves the current controller has parked.
+    """
+    doc = _read_json(state_dir / DRAIN_READY)
+    if not isinstance(doc, dict) or doc.get('nonce') != nonce:
+        return False
+    pid = doc.get('pid')
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    return alive(pid)
+
+
+def process_start_ticks(pid: int) -> int | None:
+    """Field 22 (starttime, clock ticks since boot) of /proc/<pid>/stat. None when unreadable.
+
+    comm (field 2) is wrapped in parentheses and may contain spaces or parentheses, so fields are
+    counted from after the LAST ')'.
+    """
+    try:
+        stat = Path(f'/proc/{pid}/stat').read_text(encoding='utf-8', errors='replace')
+        fields = stat[stat.rindex(')') + 2:].split()
+        return int(fields[19])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def controller_ready(state_dir: Path, pid: int) -> bool:
+    """True only when ready.json names THIS pid and the start ticks of its current process.
+
+    A marker from an earlier process (other pid, or same pid reused after a restart, which changes
+    starttime) is stale. Missing, unreadable or unknown-schema markers are not ready. Fail closed: any
+    exception while reading the marker (for example RecursionError on a deeply nested document) is not ready.
+    """
+    try:
+        return _marker_matches(state_dir, pid)
+    except Exception:
+        return False
+
+
+def _marker_matches(state_dir: Path, pid: int) -> bool:
+    doc = _read_json(state_dir / CONTROLLER_READY)
+    if not isinstance(doc, dict) or doc.get('schema') != 1:
+        return False
+    marker_pid = doc.get('pid')
+    started = doc.get('started')
+    if not isinstance(marker_pid, int) or isinstance(marker_pid, bool) or marker_pid <= 0 or marker_pid != pid:
+        return False
+    if not isinstance(started, int) or isinstance(started, bool):
+        return False
+    current = process_start_ticks(pid)
+    return current is not None and started == current
+
+
+def wait_drained(state_dir: Path, nonce: str, *, timeout: float, alive=pid_alive,
+                 sleep=time.sleep, clock=time.monotonic, poll: float = DRAIN_POLL_SECONDS):
+    deadline = clock() + timeout
+    while not drain_ready(state_dir, nonce, alive=alive):
+        if clock() >= deadline:
+            raise LifecycleError(f'controller did not drain within {timeout:g}s; service left running, nothing replaced')
+        sleep(poll)
+
+
+@contextmanager
+def drain(state_dir: Path, *, timeout: float = DEFAULT_DRAIN_TIMEOUT, **kwargs):
+    """Request a graceful drain and yield once every worker has parked.
+
+    The request is withdrawn on every exit path (success, timeout, error in the body),
+    so a failed update can never leave workers parked by a stale request.
+    """
+    nonce = secrets.token_hex(16)
+    state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    request = state_dir / DRAIN_REQUEST
+    try:
+        _write_json(request, {'nonce': nonce, 'requested_at': time.time()})
+        wait_drained(state_dir, nonce, timeout=timeout, **kwargs)
+        yield nonce
+    finally:
+        request.unlink(missing_ok=True)
+        (state_dir / DRAIN_READY).unlink(missing_ok=True)
+
+
+def systemctl(*verb: str, timeout: int = 120) -> int:
+    """Run `systemctl --user <verb> autocontroller.service`; returns the exit code."""
+    try:
+        return subprocess.run(['systemctl', '--user', *verb, UNIT], capture_output=True,
+                              timeout=timeout, check=False).returncode
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise LifecycleError(f'systemctl {" ".join(verb)} failed: {exc}') from exc
+
+
+# N1: the unit is read with `show`, not `is-active`. `activating` is also systemd's auto-restart wait
+# after a crash (Restart=on-failure), so a state word alone cannot say the controller is up. Each
+# decision uses the full property set, parsed once per call. Unreadable output raises; it never
+# reads as healthy or as stopped.
+SHOW_PROPERTIES = ('ActiveState', 'SubState', 'MainPID', 'NRestarts')
+UNIT_ACTIVE_STATES = frozenset({'active', 'activating', 'reloading', 'deactivating', 'inactive', 'failed',
+                                'maintenance', 'refreshing'})
+
+
+def unit_state() -> dict:
+    """Parse `systemctl --user show` for the unit. Raises LifecycleError on any unreadable or unknown value."""
+    argv = ['systemctl', '--user', 'show', UNIT, *(f'-p{p}' for p in SHOW_PROPERTIES)]
+    try:
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=120, check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise LifecycleError(f'systemctl show failed: {exc}') from exc
+    if proc.returncode != 0:
+        raise LifecycleError(f'systemctl show exited {proc.returncode}; the unit state is unknown')
+    values: dict[str, str] = {}
+    for line in proc.stdout.splitlines():
+        key, sep, value = line.partition('=')
+        if not sep or key not in SHOW_PROPERTIES or key in values:
+            raise LifecycleError('systemctl show returned an unexpected line; the unit state is unknown')
+        values[key] = value
+    if set(values) != set(SHOW_PROPERTIES):
+        raise LifecycleError('systemctl show did not return every expected property; the unit state is unknown')
+    if values['ActiveState'] not in UNIT_ACTIVE_STATES or not values['SubState']:
+        raise LifecycleError(f'unknown unit ActiveState {values["ActiveState"]!r}; the unit state is unknown')
+    try:
+        pid, restarts = int(values['MainPID']), int(values['NRestarts'])
+    except ValueError as exc:
+        raise LifecycleError('systemctl show returned a non-numeric MainPID or NRestarts') from exc
+    if pid < 0 or restarts < 0:
+        raise LifecycleError('systemctl show returned a negative MainPID or NRestarts')
+    return {'ActiveState': values['ActiveState'], 'SubState': values['SubState'], 'MainPID': pid,
+            'NRestarts': restarts}
+
+
+def needs_stop(state: dict) -> bool:
+    """Anything but a clean inactive/failed unit must be stopped, including activating (auto-restart wait)."""
+    return state['ActiveState'] not in ('inactive', 'failed')
+
+
+def can_drain(state: dict) -> bool:
+    """Drain only a unit that is really running a controller process. Otherwise stop it without waiting."""
+    return state['ActiveState'] == 'active' and state['SubState'] == 'running' and state['MainPID'] > 0
+
+
+def service_active() -> bool:
+    """Whether the unit must be stopped. Unreadable state raises, so callers never guess."""
+    return needs_stop(unit_state())
+
+
+def stop_service():
+    """Idempotent: `systemctl stop` on an inactive unit succeeds, so it is always run before a swap."""
+    if systemctl('stop') != 0:
+        raise LifecycleError('systemctl stop failed; the service state is unknown, nothing replaced')
+
+
+def start_service() -> bool:
+    return systemctl('start') == 0
+
+
+# ---- release download, verification and staging ---------------------------------
+# Trust chain: each asset's GitHub API digest -> SHA256SUMS -> archive -> MANIFEST.
+# The tag commit resolved from GitHub must equal the archive's VERSION commit.
+GH_TIMEOUT = 240
+_CONTROLLER = None
+
+
+def controller():
+    """The installed controller module, loaded once: tag_target and gh_json live there."""
+    global _CONTROLLER
+    if _CONTROLLER is None:
+        spec = importlib.util.spec_from_file_location('controller', ROOT / 'autonomy-controller.py')
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _CONTROLLER = module
+    return _CONTROLLER
+
+
+def _artifact(call, *args):
+    try:
+        return call(*args)
+    except ra.ArtifactError as exc:
+        raise LifecycleError(str(exc)) from exc
+
+
+class LiveGitHub:
+    """Real gh calls. Tests pass a stand-in with the same three methods, so no network is used."""
+
+    def release(self, repo: str, tag: str | None = None) -> dict:
+        """Published stable release: latest unless a tag is named. Drafts and prereleases refuse."""
+        path = f'repos/{repo}/releases/tags/{tag}' if tag else f'repos/{repo}/releases/latest'
+        data = controller().gh_json('api', '--method', 'GET', path)
+        if not isinstance(data, dict) or data.get('draft') or data.get('prerelease') or not data.get('published_at'):
+            raise LifecycleError('update source is not a published stable release')
+        if not isinstance(data.get('tag_name'), str) or not releases.version(data['tag_name']):
+            raise LifecycleError('update source has no stable vX.Y.Z tag')
+        return data
+
+    def download(self, repo: str, tag: str, name: str, dest: Path):
+        controller().command(['gh', 'release', 'download', tag, '--repo', repo, '--dir', str(dest),
+                              '--pattern', name], timeout=GH_TIMEOUT)
+
+    def tag_target(self, repo: str, tag: str) -> str | None:
+        return controller().tag_target(repo, tag)
+
+
+def _asset_sha256(asset: dict) -> str:
+    digest = str(asset.get('digest') or '')
+    if not re.fullmatch(r'sha256:[0-9a-f]{64}', digest):
+        raise LifecycleError(f'release asset {asset.get("name")!r} has no sha256 digest')
+    return digest[len('sha256:'):]
+
+
+def download_release(gh, repo: str, release: dict, staging: Path) -> Path:
+    """Fetch the archive and SHA256SUMS into staging/dist; each must match its API digest."""
+    tag = release['tag_name']
+    archive = ra.ARCHIVE_NAME.format(tag=tag)
+    assets = {a.get('name'): a for a in release.get('assets') or [] if isinstance(a, dict)}
+    dist = staging / 'dist'
+    dist.mkdir(mode=0o700, parents=True, exist_ok=True)
+    for name in (archive, 'SHA256SUMS'):
+        if name not in assets:
+            raise LifecycleError(f'release {tag} has no {name} asset')
+        expected = _asset_sha256(assets[name])
+        gh.download(repo, tag, name, dist)
+        path = dist / name
+        if path.is_symlink() or not path.is_file():
+            raise LifecycleError(f'{name} was not downloaded as a regular file')
+        if hashlib.sha256(path.read_bytes()).hexdigest() != expected:
+            raise LifecycleError(f'{name} does not match its release digest')
+    return dist
+
+
+def verify_extracted(src: Path, tag: str, commit: str):
+    """Re-verify the extracted tree on disk: no links, manifest over every file, VERSION, required files."""
+    files: dict[str, bytes] = {}
+    for path in sorted(src.rglob('*')):
+        if path.is_symlink():
+            raise LifecycleError(f'extracted tree contains a link: {path.name}')
+        if path.is_file():
+            files[path.relative_to(src).as_posix()] = path.read_bytes()
+    # N3: presence of the program files is checked by program_set against the release's OWN list
+    # (update reads it after this). This code's list is not the release's list, so no check here.
+    _artifact(ra.verify_manifest, files)
+    if _read_json(src / 'VERSION') != {'commit': commit, 'tag': tag}:
+        raise LifecycleError('extracted VERSION does not match the tag commit')
+
+
+def stage_release(gh, repo: str, staging: Path, tag: str | None = None) -> dict:
+    """Download, verify and extract the update source into staging/src. Returns tag, commit, src."""
+    release = gh.release(repo, tag)
+    name = release['tag_name']
+    dist = download_release(gh, repo, release, staging)
+    commit = gh.tag_target(repo, name)
+    if not commit:
+        raise LifecycleError(f'tag {name} does not exist in {repo}')
+    _artifact(ra.verify, dist, name, commit)
+    src = staging / 'src'
+    _artifact(ra.safe_extract, dist / ra.ARCHIVE_NAME.format(tag=name), src)
+    verify_extracted(src, name, commit)
+    return {'tag': name, 'commit': commit, 'src': src}
+
+
+def fresh_staging(target: Path) -> Path:
+    """A new 0700 staging directory under the install's updates/ area, emptied first."""
+    staging = target / 'updates' / 'staging'
+    _remove(staging)
+    staging.mkdir(mode=0o700, parents=True)
+    return staging
+
+
+# ---- snapshot (rollback store) and history ----------------------------------------
+
+SNAPSHOT_RECORD = 'SNAPSHOT.json'
+
+
+def snapshot(target: Path, dest: Path, program: dict | None = None):
+    """Copy the installed program set into dest, replacing any older snapshot.
+
+    `program` is the set the install was built from (default: this code's own). Files the set
+    names but the install lacks are recorded as absent, so a rollback can restore that absence
+    instead of refusing. SNAPSHOT.json records the set and the absent names; it is the only
+    authority a rollback uses to decide what to restore and what to remove. The release's own
+    PROGRAM.json (generated, MANIFEST-covered) is copied unchanged, like VERSION and MANIFEST.sha256.
+    """
+    program = program or current_program()
+    dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    tmp = dest.with_name(dest.name + '.new')
+    _remove(tmp)
+    tmp.mkdir(mode=0o700)
+    absent = []
+    for name in program['executable'] + program['data'] + program['dirs']:
+        src = target / name
+        if not (src.exists() or src.is_symlink()):
+            absent.append(name)
+            continue
+        if name in program['dirs']:
+            shutil.copytree(src, tmp / name, symlinks=False)
+        else:
+            _copy(src, tmp / name, 0o700 if name in program['executable'] else 0o600)
+    # The release's own generated files (VERSION, MANIFEST.sha256, PROGRAM.json) are kept unchanged.
+    for name in ra.GENERATED_FILES:
+        if (target / name).is_file():
+            _copy(target / name, tmp / name, 0o600)
+    write_program_record(tmp, program, absent)
+    _remove(dest)
+    os.replace(tmp, dest)
+
+
+def write_program_record(snap: Path, program: dict, absent) -> None:
+    """The one writer of SNAPSHOT.json: the set a snapshot holds and the names it recorded as absent."""
+    _write_json(snap / SNAPSHOT_RECORD, {'absent': sorted(absent), 'program': {k: list(v) for k, v in program.items()}})
+
+
+def snapshot_program(snap: Path) -> tuple[dict, list[str]]:
+    """Read the program set and absent names recorded in a snapshot's SNAPSHOT.json.
+
+    The recorded set is the authority; the snapshot's own release_artifacts.py is not re-imported.
+    Unreadable, malformed or unsafe records refuse before anything is restored.
+    """
+    doc = _read_json(snap / SNAPSHOT_RECORD)
+    if not isinstance(doc, dict) or not isinstance(doc.get('program'), dict) or not isinstance(doc.get('absent'), list):
+        raise LifecycleError(f'{snap.name} has no readable {SNAPSHOT_RECORD}; refusing to restore it')
+    raw = doc['program']
+    if set(raw) != {'executable', 'data', 'dirs'} or not all(isinstance(raw[k], list) for k in raw):
+        raise LifecycleError(f'{snap.name} {SNAPSHOT_RECORD} has a malformed program set')
+    program = {k: tuple(_safe_program_name(n) for n in raw[k]) for k in ('executable', 'data', 'dirs')}
+    names = program_names(program)
+    if len(set(names)) != len(names):
+        raise LifecycleError(f'{snap.name} {SNAPSHOT_RECORD} repeats a program name')
+    absent = [_safe_program_name(n) for n in doc['absent']]
+    if not set(absent) <= set(names):
+        raise LifecycleError(f'{snap.name} records an absent name outside its program set')
+    return program, absent
+
+
+def _prune(target: Path, old: dict, keep: dict):
+    """Remove names the old set installed but the kept set no longer declares (never a kept name)."""
+    keep_names = set(program_names(keep))
+    for name in program_names(old):
+        if name not in keep_names:
+            _remove(target / name)
+
+
+# Two-phase swap used by _transition. The pre-swap files go to rollback/incoming; only commit_swap
+# (after health passes) moves them to rollback/previous. abort_swap restores incoming.
+
+def ensure_no_incoming(target: Path):
+    """Refuse before anything is stopped: a leftover incoming snapshot is not ours to restore."""
+    incoming = target / 'rollback' / 'incoming'
+    if incoming.exists() or incoming.is_symlink():
+        raise LifecycleError('rollback/incoming exists: an earlier transition did not finish; '
+                             'run `autocontroller update --recover` first')
+
+
+def ensure_no_swap(target: Path):
+    """A leftover v1.0.0 rollback/swap is the only copy of the release that rollback replaced. Refuse, never overwrite."""
+    swap = target / 'rollback' / 'swap'
+    if swap.exists() or swap.is_symlink():
+        raise LifecycleError('rollback/swap exists: a v1.0.0 rollback did not finish; resolve it with the installed '
+                             "release's `autocontroller rollback --recover` before updating or rolling back")
+
+
+def ensure_no_record(target: Path):
+    """An unfinished transition (updates/transition.json) is refused before anything is stopped."""
+    if _present(target / storage.TRANSITION_RECORD):
+        raise LifecycleError('an earlier transition did not finish; run `autocontroller update --recover` first')
+
+
+def target_schema_read_write(tree: Path) -> tuple[int, ...] | None:
+    """The SCHEMA_READ_WRITE literal of a tree's storage.py, read with ast (never imported). None: JSON-only tree."""
+    path = tree / 'storage.py'
+    if not path.is_file():
+        return None
+    try:
+        module = ast.parse(path.read_text(encoding='utf-8'), filename=str(path))
+    except (OSError, UnicodeDecodeError, SyntaxError, ValueError, TypeError, RecursionError, MemoryError) as exc:
+        raise LifecycleError(f'target storage.py is unreadable; refusing before any stop: {exc}') from exc
+    for node in module.body:
+        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == 'SCHEMA_READ_WRITE'
+                                                for t in node.targets):
+            try:
+                value = ast.literal_eval(node.value)
+            except (ValueError, TypeError, SyntaxError, RecursionError, MemoryError) as exc:
+                raise LifecycleError('target SCHEMA_READ_WRITE is not a literal; refusing before any stop') from exc
+            if not (isinstance(value, tuple) and all(type(v) is int for v in value)):
+                raise LifecycleError('target SCHEMA_READ_WRITE is not a tuple of integers; refusing before any stop')
+            return value
+    raise LifecycleError('target storage.py declares no SCHEMA_READ_WRITE; refusing before any stop')
+
+
+def current_schema_version(target: Path) -> int | None:
+    """user_version of state/controller.db, read-only. None when no database exists yet."""
+    db = target / 'state' / storage.DB_NAME
+    if not db.exists():
+        return None
+    # Raw read-only open: storage.connect would refuse a version this code cannot read, and the
+    # refusal must name the target's range instead.
+    try:
+        conn = sqlite3.connect(f'{db.resolve().as_uri()}?mode=ro', uri=True,
+                               timeout=storage.BUSY_TIMEOUT_MS / 1000)
+    except sqlite3.Error as exc:
+        raise LifecycleError(f'controller.db unreadable ({exc}); refusing before any stop') from exc
+    try:
+        return int(conn.execute('PRAGMA user_version').fetchone()[0])
+    except (sqlite3.Error, storage.StorageError, TypeError, ValueError) as exc:
+        raise LifecycleError(f'controller.db unreadable ({exc}); refusing before any stop') from exc
+    finally:
+        conn.close()
+
+
+def ensure_transition_allowed(target: Path, tree: Path, verb: str):
+    """Every refusal that can be decided before the service is stopped (D4, D6 items 9 and 14).
+
+    `verb` is 'update' or 'rollback', used in the JSON-only refusal wording. Reads only; never writes.
+    """
+    ensure_no_incoming(target)
+    ensure_no_swap(target)
+    ensure_no_record(target)
+    ensure_database_compatible(target, tree, verb)
+
+
+def ensure_database_compatible(target: Path, tree: Path, verb: str):
+    """The controller.db part of the gate: a JSON-only target or an unreadable schema refuses (D6 items 9, 14).
+
+    Run before the stop and again after the drain (the drain can take minutes, and activation can publish a database).
+    """
+    if not (target / 'state' / storage.DB_NAME).exists():
+        return  # no SQLite state yet: a JSON-only target is allowed (D6 item 14)
+    allowed = target_schema_read_write(tree)
+    if allowed is None:
+        raise LifecycleError(f'{verb} to a JSON-only release is unsupported once SQLite state is authoritative')
+    version = current_schema_version(target)
+    if version not in allowed:
+        raise LifecycleError(f'{verb} refused: controller.db schema {version} is not readable/writable by the target '
+                             f'(supports {list(allowed)}); nothing was stopped')
+
+
+def commit_swap(target: Path):
+    rollback = target / 'rollback'
+    _remove(rollback / 'previous')
+    os.replace(rollback / 'incoming', rollback / 'previous')
+
+
+def abort_swap(target: Path):
+    incoming = target / 'rollback' / 'incoming'
+    if not incoming.exists():
+        return
+    old, absent = snapshot_program(incoming)
+    # The set the failed attempt installed is read from the tree as it now stands. If that is
+    # unreadable, refuse: restoring without knowing what to remove could leave new-only files.
+    attempted = installed_program(target)
+    install_program_files(incoming, target, old, absent)
+    _prune(target, attempted, old)
+    _remove(incoming)
+
+
+def installed_version(tree: Path) -> str | None:
+    """The tag recorded in a tree's VERSION file (installed, snapshot or previous store)."""
+    doc = _read_json(tree / 'VERSION')
+    return doc.get('tag') if isinstance(doc, dict) else None
+
+
+def refuse_downgrade(target: Path, tag: str):
+    """Refuse a release older than the installed one; rollback is the supported way back.
+
+    No VERSION file means a source checkout, which may take any release. A VERSION that
+    exists but cannot be parsed is unknown, not absent, so it refuses too (fail closed).
+    """
+    if not (target / 'VERSION').exists() and not (target / 'VERSION').is_symlink():
+        return
+    installed = installed_version(target)
+    if installed is None:
+        raise LifecycleError('installed VERSION is unreadable; refusing to update until it is inspected')
+    current = releases.version(installed)
+    wanted = releases.version(tag)
+    if current is None:
+        raise LifecycleError(f'installed VERSION tag {installed!r} is not vX.Y.Z; refusing to update until it is inspected')
+    if wanted is None:
+        raise LifecycleError(f'{tag} is not a stable vX.Y.Z release')
+    if wanted < current:
+        raise LifecycleError(f'downgrade refused: {tag} is older than installed {installed}; '
+                             'use `autocontroller rollback` to return to the previous release')
+
+
+def healthy(*, check, seconds: int, sleep=time.sleep, clock=time.monotonic, ready=None,
+            ready_timeout: float = DEFAULT_READY_TIMEOUT, reasons: list | None = None) -> bool:
+    """Run `--check`, then require the SAME controller process to stay up for `seconds`.
+
+    N1: every poll must read active/running with the same nonzero MainPID and the same NRestarts as
+    the first poll after start. An auto-restart (a new PID, a higher counter, or a state flip to
+    activating) fails the window. Polling is 1s so a crash is seen quickly.
+    R1: any unreadable state, including the first read, is a failed check, not an exception. The caller
+    then stops the new code and restores the previous release; a raise would skip abort_swap.
+    Readiness: the controller process must also publish state/ready.json for its own pid and start
+    ticks (see controller_ready). That is startup readiness only, not proof of continuous task progress.
+    It passes once readiness was observed AND `seconds` elapsed; it fails when readiness is not observed
+    within max(seconds, ready_timeout). Readiness must persist: once observed, every later poll (including
+    the final one before returning True) must still see it, so a marker withdrawn during the window fails
+    it. A probe that raises counts as not ready. The reason for a failure is appended to `reasons`.
+    """
+    def fail(reason: str) -> bool:
+        if reasons is not None:
+            reasons.append(reason)
+        return False
+
+    if not check():
+        return fail('--check failed')
+    ready = ready or (lambda pid: False)
+    try:
+        first = unit_state()
+        if not can_drain(first):
+            return fail('service not running after start')
+        pid = first['MainPID']
+
+        def ready_now() -> bool:
+            try:
+                return bool(ready(pid))
+            except Exception:
+                return False
+        start = clock()
+        window_end = start + seconds
+        bound = start + max(seconds, ready_timeout)
+        is_ready = False
+        while True:
+            now_t = clock()
+            if is_ready:
+                if not ready_now():
+                    return fail(f'controller pid {pid} withdrew startup readiness during the health window')
+            elif ready_now():
+                is_ready = True
+            if is_ready and now_t >= window_end:
+                return True
+            if not is_ready and now_t >= bound:
+                return fail(f'controller pid {pid} did not publish startup readiness (state/ready.json) '
+                            f'within {max(seconds, ready_timeout):g}s')
+            sleep(1.0)
+            now = unit_state()
+            if not can_drain(now) or now['MainPID'] != first['MainPID'] or now['NRestarts'] != first['NRestarts']:
+                return fail('controller process changed during the health window (MainPID/NRestarts)')
+    except LifecycleError:
+        return fail('systemctl state unreadable')
+
+
+def enabled_project_count(target: Path) -> int | None:
+    """Projects the controller would run (enabled defaults to true, as in the controller). None: unreadable."""
+    doc = _read_json(target / 'config.json')
+    if not isinstance(doc, dict) or not isinstance(doc.get('projects'), list):
+        return None
+    return sum(1 for p in doc['projects'] if isinstance(p, dict) and p.get('enabled', True))
+
+
+def _py_compile_installed(target: Path) -> bool:
+    """Compile every installed executable .py file (the installed set). Any failure, or an unreadable set, is False."""
+    try:
+        program = installed_program(target)
+    except LifecycleError:
+        return False
+    for name in program['executable']:
+        if not name.endswith('.py'):
+            continue
+        path = target / name
+        if path.is_symlink() or not path.is_file():
+            return False
+        try:
+            proc = subprocess.run([sys.executable, '-m', 'py_compile', str(path)],
+                                  capture_output=True, timeout=120, check=False, cwd=str(target))
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        if proc.returncode != 0:
+            return False
+    return True
+
+
+def run_check(target: Path) -> bool:
+    """`autonomy-controller.py --check` of the installed copy, against that install's own config.
+
+    S7: with zero enabled projects the controller's --check refuses by design (there is nothing to
+    check). The minimal check then is `py_compile` of each installed executable .py file, run with
+    the installed set. An unreadable config still runs the full check, which fails closed.
+    """
+    if enabled_project_count(target) == 0:
+        return _py_compile_installed(target)
+    try:
+        proc = subprocess.run([sys.executable, str(target / 'autonomy-controller.py'), '--check',
+                               '--config', str(target / 'config.json')],
+                              capture_output=True, timeout=300, check=False, cwd=str(target))
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return proc.returncode == 0
+
+
+def start_and_verify(target: Path, *, seconds: int, check=None, sleep=time.sleep, clock=time.monotonic,
+                     ready_timeout: float = DEFAULT_READY_TIMEOUT, reasons: list | None = None) -> bool:
+    if not start_service():
+        if reasons is not None:
+            reasons.append('service did not start')
+        return False
+    return healthy(check=check or (lambda: run_check(target)), seconds=seconds, sleep=sleep, clock=clock,
+                   ready=lambda pid: controller_ready(target / 'state', pid), ready_timeout=ready_timeout,
+                   reasons=reasons)
+
+
+def verified(target: Path, *, active: bool, health_seconds: int, check=None, sleep=time.sleep,
+             clock=time.monotonic, ready_timeout: float = DEFAULT_READY_TIMEOUT,
+             reasons: list | None = None) -> bool:
+    """Active services must start and stay up; inactive ones are only checked, never started."""
+    if active:
+        return start_and_verify(target, seconds=health_seconds, check=check, sleep=sleep, clock=clock,
+                                ready_timeout=ready_timeout, reasons=reasons)
+    ok = (check or (lambda: run_check(target)))()
+    if not ok and reasons is not None:
+        reasons.append('--check failed')
+    return ok
+
+
+# ---- orchestration ------------------------------------------------------------------
+# Drain covers only the stop: the request is withdrawn before the new service starts,
+# otherwise the new workers would see the request and park at boot.
+
+@contextmanager
+def operation(target: Path):
+    """lifecycle.lock waits for another update/rollback; onboarding.lock fails fast if onboarding runs."""
+    with locked(target / LIFECYCLE_LOCK, blocking=True), locked(target / ONBOARDING_LOCK, blocking=False):
+        yield
+
+
+def _stop_after_drain(target: Path, timeout: float, sleep=time.sleep, clock=time.monotonic):
+    """Drain running workers, then stop the unit. Returns whether it was running (so it is restarted).
+
+    S4: `stop` is always issued, even when the unit reads as inactive. A unit that is starting or
+    reloading can read as not running yet still hold files open, so the stop is never skipped.
+    """
+    state = unit_state()
+    active = needs_stop(state)
+    if can_drain(state):
+        # N1: only a really running controller is drained. activating (auto-restart wait) or a unit
+        # with no MainPID has no workers to park, so waiting for them would only stall for the timeout.
+        with drain(target / 'state', timeout=timeout, sleep=sleep, clock=clock):
+            stop_service()
+    else:
+        stop_service()
+    _forget_readiness(target)
+    return active
+
+
+def _stop_unhealthy(target: Path):
+    """A failed start may leave the NEW code running. Stop it before old files are restored.
+
+    N1: stop is always issued (idempotent), never gated on a state read, so an auto-restarting or
+    activating unit is stopped too. No drain: an unhealthy tree has already failed its checks.
+    """
+    stop_service()
+    _forget_readiness(target)
+
+
+def _forget_readiness(target: Path):
+    """Stale invalidation: a stopped controller can never be ready. Harmless if the marker is absent."""
+    (target / 'state' / CONTROLLER_READY).unlink(missing_ok=True)
+
+
+TRANSITION_RESULTS = {'update': ('rolled_back', 'rollback_unhealthy'),
+                      'rollback': ('failed_restored', 'failed_unhealthy')}
+
+
+def _write_transition(target: Path, doc: dict):
+    path = target / storage.TRANSITION_RECORD
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _write_json(path, doc)
+
+
+def _transition(target: Path, action: str, source_tree: Path, source_program: dict, *, source_absent=(),
+                from_tag: str | None, to_tag: str | None, drain_timeout: float, health_seconds: int, check,
+                sleep, clock, ready_timeout: float):
+    """The one version transition used by update and rollback (D4 steps 1-8).
+
+    Preconditions, then the record (staged), stop, snapshot into rollback/incoming, install and prune,
+    verify. Success: record committing, commit_swap (incoming becomes previous), history, remove record.
+    Failure: stop, abort_swap (restore incoming), verify the restore, history, remove record, raise.
+    """
+    ensure_transition_allowed(target, source_tree, action)
+    current = installed_program(target)
+    doc = {'id': secrets.token_hex(8), 'action': action, 'from': from_tag, 'to': to_tag,
+           'service_active': needs_stop(unit_state()), 'phase': 'staged', 'created_at': int(time.time())}
+    record = target / storage.TRANSITION_RECORD
+    _write_transition(target, doc)
+    try:
+        active = _stop_after_drain(target, drain_timeout, sleep, clock)
+    except Exception:
+        # Nothing was stopped or changed: no record may stay, or the controller would sit in candidate mode.
+        _remove(record)
+        raise
+    try:
+        # The drain can take minutes: a controller.db or a JSON-only/schema change that appeared meanwhile must
+        # refuse now, after the stop, with the service restored as it was. Our own record is not a refusal here.
+        ensure_database_compatible(target, source_tree, action)
+    except Exception as exc:
+        if active and not start_service():
+            _remove(record)
+            raise LifecycleError(f'{exc}; service did not restart; run `autocontroller start`') from exc
+        _remove(record)
+        raise
+    try:
+        snapshot(target, target / storage.ROLLBACK_INCOMING, current)
+        install_program_files(source_tree, target, source_program, source_absent)
+        _prune(target, current, source_program)
+    except Exception:
+        # Restore incoming first (a no-op when the snapshot never completed), then start a service that ran.
+        # The record goes only after both, so a failed restore leaves it for recover.
+        abort_swap(target)
+        if active:
+            start_service()
+        _remove(record)
+        raise
+    reasons: list[str] = []
+    ok = verified(target, active=active, health_seconds=health_seconds, check=check, sleep=sleep, clock=clock,
+                  ready_timeout=ready_timeout, reasons=reasons)
+    if ok:
+        _write_transition(target, {**doc, 'phase': 'committing'})
+        commit_swap(target)
+        append_history(target, {'action': action, 'from': from_tag, 'to': to_tag, 'result': 'ok'})
+        _remove(record)
+        return
+    reason = '; '.join(reasons) or 'health check failed'
+    _stop_unhealthy(target)
+    abort_swap(target)
+    restore_reasons: list[str] = []
+    restored = verified(target, active=active, health_seconds=health_seconds, check=check, sleep=sleep,
+                        clock=clock, ready_timeout=ready_timeout, reasons=restore_reasons)
+    restore_reason = '; '.join(restore_reasons) or 'restore health check failed'
+    entry = {'action': action, 'from': from_tag, 'to': to_tag,
+             'result': TRANSITION_RESULTS[action][0 if restored else 1], 'reason': reason}
+    if not restored:
+        entry['restore_reason'] = restore_reason
+    append_history(target, entry)
+    _remove(record)
+    if action == 'update':
+        if active:
+            state = 'restored and running' if restored else 'restored but NOT healthy; inspect the service'
+        else:
+            state = ('restored (service was stopped and is not started; its check passes)' if restored
+                     else 'restored but its check FAILS; inspect the install')
+        if not restored:
+            state += f' ({restore_reason})'
+        raise LifecycleError(f'update to {to_tag} failed its health check ({reason}); '
+                             f'previous {from_tag or "version"} {state}')
+    outcome = ('the current release was restored' if restored else
+               f'the current release was restored but NOT healthy ({restore_reason})')
+    raise LifecycleError(f'rollback to {to_tag} failed its health check ({reason}); {outcome}')
+
+
+def update(target: Path, repo: str, *, gh, tag: str | None = None, yes: bool = False, environ,
+           ask=input, drain_timeout: float = DEFAULT_DRAIN_TIMEOUT, health_seconds: int = 30,
+           check=None, sleep=time.sleep, clock=time.monotonic, ready_timeout: float = DEFAULT_READY_TIMEOUT) -> str:
+    refuse_agent(environ, 'update')
+    confirm('Update AutoController from the latest release' if tag is None else f'Update AutoController to {tag}',
+            yes=yes, ask=ask)
+    with operation(target):
+        check_history(target)
+        ensure_no_incoming(target)
+        ensure_no_swap(target)
+        ensure_no_record(target)
+        staging = fresh_staging(target)
+        stage = stage_release(gh, repo, staging, tag)
+        before = installed_version(target)
+        try:
+            refuse_downgrade(target, stage['tag'])
+        except LifecycleError:
+            _remove(staging)
+            raise
+        if before == stage['tag']:
+            _remove(staging)
+            return f'already at {before}; nothing to do'
+        # The new release's own list decides what is installed; read and validated before any stop.
+        try:
+            new_program = program_set(stage['src'])
+        except LifecycleError:
+            _remove(staging)
+            raise
+        try:
+            _transition(target, 'update', stage['src'], new_program, from_tag=before, to_tag=stage['tag'],
+                        drain_timeout=drain_timeout, health_seconds=health_seconds, check=check, sleep=sleep,
+                        clock=clock, ready_timeout=ready_timeout)
+        finally:
+            _remove(staging)
+        return f'updated {before or "unknown"} -> {stage["tag"]}'
+
+
+def rollback(target: Path, *, yes: bool = False, environ, ask=input, drain_timeout: float = DEFAULT_DRAIN_TIMEOUT,
+             health_seconds: int = 30, check=None, sleep=time.sleep, clock=time.monotonic,
+             ready_timeout: float = DEFAULT_READY_TIMEOUT) -> str:
+    refuse_agent(environ, 'rollback')
+    confirm('Roll back AutoController to the previous installed release', yes=yes, ask=ask)
+    previous = target / 'rollback' / 'previous'
+    if not previous.is_dir():
+        raise LifecycleError('no previous release is kept; nothing to roll back to')
+    with operation(target):
+        check_history(target)
+        ensure_no_swap(target)
+        before = installed_version(target)
+        target_version = _read_json(previous / 'VERSION')
+        target_tag = target_version.get('tag') if isinstance(target_version, dict) else None
+        # Every read that can refuse happens before the service is stopped.
+        prev_program, prev_absent = snapshot_program(previous)
+        _transition(target, 'rollback', previous, prev_program, source_absent=prev_absent,
+                    from_tag=before, to_tag=target_tag, drain_timeout=drain_timeout,
+                    health_seconds=health_seconds, check=check, sleep=sleep, clock=clock,
+                    ready_timeout=ready_timeout)
+        return f'rolled back {before or "unknown"} -> {target_tag or "unknown"}'
+
+
+def _present(path: Path) -> bool:
+    return path.exists() or path.is_symlink()
+
+
+def _read_record(target: Path) -> dict | None:
+    """The transition record, or None when absent. A present but unreadable record refuses (fail closed)."""
+    path = target / storage.TRANSITION_RECORD
+    if not _present(path):
+        return None
+    doc = _read_json(path)
+    if (not isinstance(doc, dict) or doc.get('action') not in TRANSITION_RESULTS
+            or doc.get('phase') not in ('staged', 'committing')):
+        raise LifecycleError('updates/transition.json is unreadable or has an unknown action/phase; '
+                             'inspect it before recovering')
+    return doc
+
+
+def recover(target: Path, *, yes: bool = False, environ, ask=input, drain_timeout: float = DEFAULT_DRAIN_TIMEOUT,
+            health_seconds: int = 30, check=None, sleep=time.sleep, clock=time.monotonic,
+            ready_timeout: float = DEFAULT_READY_TIMEOUT) -> str:
+    """Finish or undo an interrupted version transition (`rollback --recover` or `update --recover`).
+
+    staged (a record in phase staged, or a bare v1.0.0 rollback/incoming): restore incoming, verify, clear the record.
+    committing: the install already is the target. Finish the store move (incoming -> previous) if it is still
+    pending, verify only when the service was active, then clear the record.
+    A leftover v1.0.0 previous.old is deleted. A leftover rollback/swap is refused (v1.0.0 shape).
+    Each step is idempotent: a crash at any point is finished by the next call.
+    """
+    refuse_agent(environ, 'recover')
+    confirm('Recover the interrupted version transition', yes=yes, ask=ask)
+    record_path = target / storage.TRANSITION_RECORD
+    incoming = target / storage.ROLLBACK_INCOMING
+    aside = target / 'rollback' / 'previous.old'
+    with operation(target):
+        ensure_no_swap(target)
+        doc = _read_record(target)
+        if doc is None and not _present(incoming):
+            if not _present(aside):
+                raise LifecycleError('nothing to recover: no transition record, rollback/incoming or previous.old')
+            version = installed_version(target)
+            _remove(aside)
+            append_history(target, {'action': 'rollback', 'from': version, 'to': version, 'result': 'recovered'})
+            return 'removed the leftover previous.old; the transition had already completed'
+        if doc is not None and doc['phase'] == 'committing':
+            # Changes no program file. Verification and any start happen only for a service that was active.
+            active = bool(doc.get('service_active'))
+            if _present(incoming):
+                commit_swap(target)
+            if active:
+                reasons: list[str] = []
+                if not verified(target, active=True, health_seconds=health_seconds, check=check, sleep=sleep,
+                                clock=clock, ready_timeout=ready_timeout, reasons=reasons):
+                    _stop_unhealthy(target)
+                    raise LifecycleError('the committed transition is NOT healthy and the service is NOT running '
+                                         f'({"; ".join(reasons) or "health check failed"}); '
+                                         'transition record kept; inspect before retrying')
+            record_path.unlink(missing_ok=True)
+            _remove(aside)
+            append_history(target, {'action': doc['action'], 'from': doc.get('from'),
+                                    'to': installed_version(target), 'result': 'recovered'})
+            return 'finished the committed transition; service left ' + ('running' if active else 'stopped')
+        # staged: the install may hold a partial set; incoming is the only copy of what it replaced.
+        from_tag = doc.get('from') if doc else installed_version(incoming)
+        if _present(incoming):
+            snapshot_program(incoming)  # every read that can refuse happens before the service is stopped
+            installed_program(target)
+            # The snapshot is what recover restores: it must still read controller.db before anything stops.
+            ensure_database_compatible(target, incoming, 'recover')
+        was_active = _stop_after_drain(target, drain_timeout, sleep, clock)
+        # The record says whether the service ran before the transition; a crash may have stopped it since.
+        active = bool(doc['service_active']) if doc else was_active
+        abort_swap(target)
+        problems = manifest_problems(target)
+        if problems:
+            raise LifecycleError('tree fails MANIFEST verification (service left stopped); transition record kept: '
+                                 + '; '.join(problems[:3]))
+        reasons = []
+        ok = verified(target, active=active, health_seconds=health_seconds, check=check, sleep=sleep, clock=clock,
+                      ready_timeout=ready_timeout, reasons=reasons)
+        if not ok:
+            reason = '; '.join(reasons) or 'health check failed'
+            _stop_unhealthy(target)
+            raise LifecycleError('recovered files were restored (transition record kept) but the service is NOT '
+                                 f'running: the tree failed its health check ({reason}); inspect before retrying')
+        record_path.unlink(missing_ok=True)
+        _remove(aside)
+        # The record names the interrupted transition (from -> to); a bare incoming has only its snapshot's version.
+        append_history(target, {'action': doc['action'] if doc else 'update', 'from': from_tag,
+                                'to': doc.get('to') if doc else installed_version(target), 'result': 'recovered'})
+    return 'recovered the interrupted transition; service left ' + ('running' if active else 'stopped')
+
+
+def check_history(target: Path):
+    """Refuse before any change when history is unreadable: a record must never be lost after a swap."""
+    path = target / 'updates' / 'history.json'
+    if path.exists() and not isinstance(_read_json(path), list):
+        raise LifecycleError('updates/history.json is unreadable; refusing to overwrite it')
+
+
+def append_history(target: Path, entry: dict):
+    """Append one record to updates/history.json."""
+    path = target / 'updates' / 'history.json'
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    check_history(target)
+    history = _read_json(path) if path.exists() else []
+    history.append({**entry, 'at': int(time.time())})
+    _write_json(path, history)
+
+
+# ---- uninstall ----------------------------------------------------------------------
+# Removes only what install.sh and the lifecycle commands create: program files, the unit
+# and CLI links when they point into this install, updates/, rollback/ and lifecycle.lock.
+# config.json, state/ and checkouts are kept unless --purge (which never skips its typed word).
+
+PURGE_WORD = 'purge'
+
+
+def _owned_link(link: Path, target: Path) -> bool:
+    """True only for a symlink whose destination lies inside the install root."""
+    if not link.is_symlink():
+        return False
+    try:
+        dest = Path(os.readlink(link))
+    except OSError:
+        return False
+    if not dest.is_absolute():
+        dest = link.parent / dest
+    return dest.resolve().is_relative_to(target.resolve())
+
+
+def _daemon_reload():
+    try:
+        code = subprocess.run(['systemctl', '--user', 'daemon-reload'], capture_output=True,
+                              timeout=120, check=False).returncode
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise LifecycleError(f'systemctl daemon-reload failed: {exc}') from exc
+    if code != 0:
+        raise LifecycleError('systemctl daemon-reload failed; run it manually')
+
+
+def uninstall(target: Path, *, unit_dir: Path, bin_dir: Path, environ, yes: bool = False, purge: bool = False,
+              ask=input, drain_timeout: float = DEFAULT_DRAIN_TIMEOUT, sleep=time.sleep,
+              clock=time.monotonic) -> str:
+    refuse_agent(environ, 'uninstall')
+    if purge:
+        # --yes never bypasses this: the operator must type the word, or nothing changes.
+        try:
+            typed = ask(f'Type {PURGE_WORD} to also delete config.json and state/: ')
+        except EOFError:
+            typed = ''
+        if typed.strip() != PURGE_WORD:
+            raise LifecycleError('purge not confirmed; nothing changed')
+    confirm('Uninstall AutoController program files', yes=yes, ask=ask)
+    with operation(target):
+        _stop_after_drain(target, drain_timeout, sleep, clock)
+        if systemctl('disable') != 0:
+            raise LifecycleError('systemctl disable failed; program files left in place')
+        for link in (unit_dir / UNIT, bin_dir / 'autocontroller'):
+            if _owned_link(link, target):
+                link.unlink()
+        for name in ra.EXECUTABLE_PROGRAM_FILES + ra.DATA_PROGRAM_FILES + ra.GENERATED_FILES:
+            (target / name).unlink(missing_ok=True)
+        for name in ra.DATA_PROGRAM_DIRS + ('updates', 'rollback'):
+            _remove(target / name)
+        if purge:
+            (target / 'config.json').unlink(missing_ok=True)
+            _remove(target / 'state')
+        _daemon_reload()
+    # Removed last: lifecycle.lock is only meaningful while the operation above holds it.
+    (target / LIFECYCLE_LOCK).unlink(missing_ok=True)
+    kept = ['checkouts under ~/repositories'] if purge else ['config.json', 'state/', 'checkouts under ~/repositories']
+    return ('uninstalled program files; kept: ' + ', '.join(kept) +
+            '. To reinstall: bash install.sh from a checkout, then autocontroller add')
+
+
+# ---- install integrity, status and doctor (read-only) ----------------------------------
+# Nothing here creates, locks or writes a file. updates/, rollback/ and lifecycle.lock are
+# managed install-root entries: status reports them, doctor flags only interrupted leftovers.
+
+def _digest(path: Path) -> str | None:
+    if path.is_symlink() or not path.is_file():
+        return None
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def manifest_problems(target: Path) -> list[str]:
+    """Release installs: every file in MANIFEST.sha256 must still match. Extra files are ignored.
+
+    A source checkout has no MANIFEST.sha256 and yields no problems here.
+    """
+    manifest = target / 'MANIFEST.sha256'
+    if not manifest.exists() and not manifest.is_symlink():
+        return []
+    if manifest.is_symlink() or not manifest.is_file():
+        return ['MANIFEST.sha256 is not a regular file']
+    try:
+        text = manifest.read_text(encoding='utf-8')
+    except (OSError, UnicodeDecodeError):
+        return ['MANIFEST.sha256 is unreadable']
+    listed: dict[str, str] = {}
+    for line in text.splitlines():
+        match = re.fullmatch(r'([0-9a-f]{64})  (.+)', line)
+        if not match:
+            return ['MANIFEST.sha256 has a malformed line']
+        listed[match.group(2)] = match.group(1)
+    problems = []
+    # The verified tree's OWN program set (N6): never this running release's lists. Unreadable is a problem and
+    # fails closed for the coverage and directory checks, but the digest checks still run over the manifest.
+    try:
+        own_program = installed_program(target)
+    except LifecycleError as exc:
+        problems.append(str(exc))
+        own_program = {'executable': (), 'data': (), 'dirs': ()}
+    installed = _installed_names(target, listed, own_program)
+    for name, digest in sorted(listed.items()):
+        if Path(name).is_absolute() or '..' in Path(name).parts:
+            problems.append(f'manifest names an unsafe path: {name}')
+        elif name in installed and _digest(target / name) != digest:
+            problems.append(f'modified or missing: {name}')
+    # Files only: program directories are covered by the manifest entries inside them (see _installed_names).
+    for name in own_program['executable'] + own_program['data']:
+        if name not in listed:
+            problems.append(f'program file not covered by manifest: {name}')
+    for name in sorted(_dir_files(target) - set(listed)):
+        problems.append(f'unexpected file in installed program directory: {name}')
+    return problems
+
+
+def _dir_files(target: Path) -> set[str]:
+    """Every file or link under the installed program directories (skills/, standards/, tests/)."""
+    found: set[str] = set()
+    for name in ra.DATA_PROGRAM_DIRS:
+        base = target / name
+        if base.is_symlink():
+            found.add(name)  # a link where a program directory belongs is never expected
+            continue
+        if not base.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+            links = [d for d in dirnames if (Path(dirpath) / d).is_symlink()]
+            for leaf in filenames + links:
+                found.add((Path(dirpath) / leaf).relative_to(target).as_posix())
+    return found
+
+
+def _installed_names(target: Path, listed: dict[str, str], own: dict) -> set[str]:
+    """The installed set: program files, manifest entries inside program directories, and files found there."""
+    names = set(own['executable'] + own['data'])
+    names |= {n for n in listed if n.split('/', 1)[0] in own['dirs']}
+    names |= _dir_files(target)
+    # Generated release files (VERSION, PROGRAM.json) are installed too: a listed one must still match.
+    names |= {n for n in listed if n in ra.GENERATED_FILES}
+    return names
+
+
+def diagnose(target: Path, *, unit_dir: Path, bin_dir: Path) -> tuple[list[str], list[str]]:
+    """Return (failures, warnings) for the installed copy. Read-only.
+
+    Failures: modified program files, a dangling link into this install, an interrupted
+    rollback/incoming (updates are refused until it is inspected).
+    Warnings: missing or foreign links, interrupted staged directories, a leftover drain
+    request (workers park while it exists), a recorded memory failure.
+    """
+    failures = manifest_problems(target)
+    warnings: list[str] = []
+    for label, link in (('unit link', unit_dir / UNIT), ('CLI link', bin_dir / 'autocontroller')):
+        if link.is_symlink() and not link.exists():
+            (failures if _owned_link(link, target) else warnings).append(f'{label} is dangling: {link}')
+        elif link.is_symlink() and not _owned_link(link, target):
+            warnings.append(f'{label} points outside this install (left alone): {link}')
+        elif not link.is_symlink():
+            warnings.append(f'{label} is missing: {link}')
+    for name in ra.DATA_PROGRAM_DIRS:
+        if (target / f'.{name}.new').exists():
+            warnings.append(f'interrupted install left .{name}.new; reinstall or remove it')
+    if (target / 'rollback' / 'incoming').exists() or (target / 'rollback' / 'incoming').is_symlink():
+        failures.append('rollback/incoming exists: an earlier transition did not finish; '
+                        'run `autocontroller update --recover`')
+    if (target / 'rollback' / 'swap').exists() or (target / 'rollback' / 'swap').is_symlink():
+        failures.append('rollback/swap exists (v1.0.0 leftover): resolve it with the installed release\'s '
+                        '`autocontroller rollback --recover` before updating or rolling back')
+    aside = target / 'rollback' / 'previous.old'
+    if aside.exists() or aside.is_symlink():
+        # A leftover aside copy with no swap: the rollback finished, only the old store was not removed.
+        # `rollback --recover` deletes it; it changes no program file, so it is a warning.
+        warnings.append('rollback/previous.old is left over from an interrupted rollback; '
+                        'run `autocontroller rollback --recover` to remove it')
+    request = target / 'state' / DRAIN_REQUEST
+    if os.path.lexists(request):
+        # S2: a request counts only while its updater holds lifecycle.lock. Without the lock it is
+        # stale: the controller ignores it, and a human must remove it.
+        if _lifecycle_lock_held(target / LIFECYCLE_LOCK):
+            warnings.append('state/drain.request exists and an update holds lifecycle.lock: workers are draining')
+        else:
+            failures.append(f'stale state/drain.request (no operation holds lifecycle.lock): '
+                            f'remove it with: rm {request}')
+    if (target / 'state' / 'memory' / 'failure').exists():
+        warnings.append('memory failure marker recorded (state/memory/failure); memory is blocked')
+    db_failures, db_warnings = _db_problems(target)
+    failures.extend(db_failures)
+    warnings.extend(db_warnings)
+    reason = storage.transition_pending(target)
+    if reason:
+        warnings.append(f'transition: awaiting commit/recovery ({reason})')
+    return failures, warnings
+
+
+def _db_problems(target: Path) -> tuple[list[str], list[str]]:
+    """controller.db checks for doctor: read-only quick_check and schema gate. Never writes or creates the file."""
+    db = target / 'state' / storage.DB_NAME
+    if not db.is_file():
+        return [], ['controller.db not activated yet']
+    try:
+        store = storage.Store(db, readonly=True)
+    except (storage.StorageError, sqlite3.Error, OSError) as exc:
+        return [f'controller.db cannot be opened read-only: {exc}'], []
+    try:
+        conn = store.read()
+        check = conn.execute('PRAGMA quick_check').fetchone()
+        version = storage.user_version(conn)
+    except sqlite3.Error as exc:
+        return [f'controller.db quick_check failed: {exc}'], []
+    finally:
+        store.close()
+    failures = []
+    if not (check and check[0] == 'ok'):
+        failures.append(f'controller.db quick_check failed: {check[0] if check else "no result"}')
+    if version not in storage.SCHEMA_READ_WRITE:
+        failures.append(f'controller.db schema {version} is not in this release\'s readable set '
+                        f'{list(storage.SCHEMA_READ_WRITE)}')
+    return failures, []
+
+
+GITHUB_API_STALE_SECONDS = 900
+
+
+def _iso_utc(stamp: float) -> str:
+    return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(stamp))
+
+
+def _store_view(store: storage.Store, loader: str, *args):
+    """One status view read through an open read-only Store; None when unreadable."""
+    try:
+        return getattr(store, loader)(*args)
+    except (storage.StorageError, sqlite3.Error, ValueError, TypeError, KeyError):
+        return None
+
+
+def _status_store_load(db_path: Path, loader: str):
+    """Read one status view from controller.db with a read-only connection; None when missing or unreadable.
+
+    Never creates, migrates or writes the database: status readers must not change state.
+    """
+    try:
+        store = storage.Store(db_path, readonly=True)
+    except (storage.StorageError, sqlite3.Error, OSError):
+        return None
+    try:
+        return _store_view(store, loader)
+    finally:
+        store.close()
+
+
+def github_api_lines(db_path: Path, now: float | None = None) -> list[str]:
+    """Read-only GitHub budget view from controller.db. No API call; stale or missing data is said so."""
+    return budget_lines(_status_store_load(Path(db_path), 'load_budget'), now)
+
+
+def budget_lines(data, now: float | None = None) -> list[str]:
+    """Format a loaded GitHub budget snapshot (None when unreadable) for status."""
+    if not isinstance(data, dict):
+        return ['github api: unknown (no state recorded yet)']
+    now = time.time() if now is None else now
+    saved = data.get('saved_at')
+    age = now - float(saved) if isinstance(saved, (int, float)) else None
+    freshness = 'unknown' if age is None else ('stale' if age > GITHUB_API_STALE_SECONDS else 'fresh')
+    lines = [f'github api state: {freshness}' + (f' (saved {int(age)}s ago)' if age is not None else '')]
+    resources = data.get('resources') if isinstance(data.get('resources'), dict) else {}
+    for name in ('core', 'graphql', 'search'):
+        obs = resources.get(name) if isinstance(resources.get(name), dict) else {}
+        reset = obs.get('reset')
+        # controller.db stores epoch times as REAL; show whole seconds as before (1900, not 1900.0).
+        if isinstance(reset, float) and reset.is_integer():
+            reset = int(reset)
+        observed = obs.get('observed_at')
+        seen = _iso_utc(float(observed)) if isinstance(observed, (int, float)) else 'unknown'
+        resource_age = now - float(observed) if isinstance(observed, (int, float)) else None
+        note = ' (unknown freshness)' if resource_age is None else (
+            ' (stale)' if resource_age > GITHUB_API_STALE_SECONDS else '')
+        lines.append(f'github {name}{note}: remaining {obs.get("remaining", "unknown")}/{obs.get("limit", "unknown")}'
+                     f', reset {reset if reset is not None else "unknown"}, observed {seen}')
+    cooldowns = data.get('cooldowns') if isinstance(data.get('cooldowns'), dict) else {}
+    for name, entry in sorted(cooldowns.items()):
+        until = float(entry.get('until', 0)) if isinstance(entry, dict) else 0
+        if until > now:
+            lines.append(f'github cooldown {name}: until {time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(until))}')
+    hour = int(now // 3600)
+    counters = data.get('counters') if isinstance(data.get('counters'), dict) else {}
+    for project, buckets in sorted(counters.items()):
+        if not isinstance(buckets, dict):
+            continue
+        cur = [b for b in (buckets.get(str(h)) for h in (hour - 1, hour)) if isinstance(b, dict)]
+        totals = {k: sum(int(b.get(k, 0)) for b in cur) for k in ('cli', 'http', 'no_headers')}
+        # A zero point count is only meaningful once GraphQL points were recorded; before that it is unmeasured.
+        points = ('not measured' if not any('points' in b for b in cur)
+                  else str(sum(int(b.get('points', 0)) for b in cur)))
+        note = '' if freshness == 'fresh' else ' (stale)'
+        lines.append(f'project {project} current and previous UTC hour{note}: gh CLI invocations {totals["cli"]}; '
+                     f'HTTP requests (measured) {totals["http"]} (partial); invocations without headers {totals["no_headers"]}; '
+                     f'GraphQL points (reported by GitHub for controller queries) {points} (partial)')
+    return lines
+
+
+STATUS_REASON_LIMIT = 120
+VERIFY_PHASES = ('ci', 'merge', 'postmerge')
+RECOVERY_STATUS_PHASES = ('code', 'repair')
+# Fixed, secret-free reason for a checkpoint held only by the shared quota (no quota detail is exposed).
+QUOTA_WAIT_REASON = 'quota probe pending'
+
+
+def _disabled_projects(target: Path) -> set[str]:
+    """Names of projects whose config entry says `enabled: false`. Unreadable config disables nothing here."""
+    doc = _read_json(target / 'config.json')
+    if not isinstance(doc, dict) or not isinstance(doc.get('projects'), list):
+        return set()
+    # Any falsy value disables, exactly as the controller's worker gate (`if not p.get("enabled", True)`) does.
+    return {p['name'] for p in doc['projects']
+            if isinstance(p, dict) and not p.get('enabled', True) and isinstance(p.get('name'), str)}
+
+
+def _quota_blocked(store: storage.Store) -> bool:
+    """Read-only mirror of the controller's shared AI quota gate: True when controller.db blocks paid work.
+
+    Reuses ai_quota's own predicate, so the rule is not duplicated. Unreadable state is not a block
+    here (status reads never fail the command); the controller itself stays the authority.
+    """
+    raw = _store_view(store, 'load_quota')
+    if raw is None:
+        return False
+    try:
+        return bool(ai_quota.is_blocked(ai_quota.validate_state(raw)))
+    except Exception:
+        return False
+
+
+def _project_views(store: storage.Store, name: str) -> dict:
+    """The per-project inputs of project_state, all read through the one status Store."""
+    return {'checkpoint': store.load_checkpoint(name), 'marker': store.load_marker(name),
+            'retries': store.load_retries(name), 'recovery': store.load_recovery(name)}
+
+
+def _open_status_store(db_path: Path):
+    """(Store, None) for a readable controller.db, else (None, 'not activated yet' | 'unreadable')."""
+    if not db_path.is_file():
+        return None, 'not activated yet'
+    try:
+        store = storage.Store(db_path, readonly=True)
+    except (storage.StorageError, sqlite3.Error, OSError):
+        return None, 'unreadable'
+    if _store_view(store, 'load_projects') is None:
+        store.close()
+        return None, 'unreadable'
+    return store, None
+
+
+def _db_status_lines(target: Path, disabled: set[str]) -> list[str]:
+    """Project and GitHub budget lines from ONE read-only Store. Legacy JSON is never read here."""
+    store, problem = _open_status_store(target / 'state' / storage.DB_NAME)
+    if store is None:
+        return [f'project state: controller.db {problem}', *budget_lines(None)]
+    try:
+        names = [p['name'] for p in _store_view(store, 'load_projects') if p['removed_at'] is None]
+        quota_blocked = _quota_blocked(store)
+        lines = []
+        for name in names:
+            views = _project_views(store, name)
+            checkpoint = views['checkpoint']
+            phase = checkpoint.get('phase', 'unknown') if checkpoint else 'idle'
+            pending = ' (wrapper execution pending)' if views['marker'] is not None else ''
+            lines.append(f'project {name}: phase {phase}{pending}')
+            lines.append(f'project {name}: state '
+                         f'{project_state(views, disabled=name in disabled, quota_blocked=quota_blocked)}')
+        if not names:
+            lines.append('projects: none with state')
+        lines.extend(budget_lines(_store_view(store, 'load_budget')))
+        return lines
+    except (storage.StorageError, sqlite3.Error, ValueError, TypeError, KeyError):
+        return ['project state: controller.db unreadable', *budget_lines(None)]
+    finally:
+        store.close()
+
+
+def project_state(views: dict, *, disabled: bool = False, quota_blocked: bool = False, now: float | None = None) -> str:
+    """One derived execution state per project, computed from existing files only (no persisted state machine).
+
+    Decision order: DISABLED, then RUNNING (a present wrapper marker: an admitted run whose settlement the controller
+    has not yet reconciled; the marker is not proof that OpenCode is live), then WAITING (a retry in the future), then
+    VERIFYING (ci/merge/postmerge), then WAITING for the shared AI quota (code/repair only), then RECOVERING
+    (code/repair with recovery evidence), then DUE (code/repair with no retry, block or marker: the next pass
+    reconciles it), else IDLE. The retry reason is bounded and secret-free; the quota reason is a fixed string.
+    """
+    if disabled:
+        return 'DISABLED'
+    now = time.time() if now is None else now
+    checkpoint = views.get('checkpoint') if isinstance(views.get('checkpoint'), dict) else {}
+    phase = checkpoint.get('phase')
+    if views.get('marker') is not None:
+        # The wrapper's unreleased execution: settlement is not reconciled yet.
+        return 'RUNNING'
+    retries = views.get('retries') if isinstance(views.get('retries'), dict) else {}
+    key = f"{checkpoint.get('kind')}:{checkpoint.get('number')}" if checkpoint else 'selection:0'
+    entry = retries.get(key) if isinstance(retries.get(key), dict) else None
+    if entry is not None:
+        try:
+            until = float(entry.get('until', 0))
+        except (TypeError, ValueError):
+            until = 0.0
+        if until > now:
+            reason = str(entry.get('reason') or 'retry scheduled')[:STATUS_REASON_LIMIT]
+            when = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(until))
+            return f'WAITING until {when} ({reason})'
+    if phase in VERIFY_PHASES:
+        # ci/merge/postmerge reconcile through a block: no agent session starts there.
+        return 'VERIFYING'
+    if quota_blocked and phase in RECOVERY_STATUS_PHASES:
+        # code/repair never start a paid run while the shared quota is blocked.
+        return f'WAITING for the shared AI quota ({QUOTA_WAIT_REASON})'
+    if phase in RECOVERY_STATUS_PHASES and (entry is not None or views.get('recovery')):
+        return 'RECOVERING'
+    if phase is None:
+        return 'IDLE'
+    if phase in RECOVERY_STATUS_PHASES and entry is None:
+        # Due: no retry, no block and no marker. The next controller pass reconciles it; nothing is in flight.
+        return 'DUE'
+    return 'RUNNING'
+
+
+def status_lines(target: Path, *, active: bool | None) -> list[str]:
+    """Human-readable status. Read-only: takes the service state from the caller.
+
+    `active` is None when the unit state could not be read: the service line then says unknown.
+    """
+    service = 'unknown' if active is None else ('active' if active else 'not active')
+    lines = [f'version: {installed_version(target) or "unknown"}',
+             f'service: {service}']
+    rollback = _read_json(target / 'rollback' / 'previous' / 'VERSION')
+    kept = rollback.get('tag') if isinstance(rollback, dict) else None
+    lines.append(f'previous kept for rollback: {kept or "none"}')
+    if (target / 'rollback' / 'incoming').exists():
+        lines.append('rollback/incoming: present (an earlier transition did not finish; run `autocontroller update --recover`)')
+    reason = storage.transition_pending(target)
+    if reason:
+        lines.append(f'transition: awaiting commit/recovery ({reason})')
+        doc = _read_json(target / storage.TRANSITION_RECORD)
+        if isinstance(doc, dict):
+            lines.append(f'transition record: action={doc.get("action")} phase={doc.get("phase")} '
+                         f'from={doc.get("from")} to={doc.get("to")}')
+    lines.extend(_db_status_lines(target, _disabled_projects(target)))
+    drain = [n for n in (DRAIN_REQUEST, DRAIN_READY) if (target / 'state' / n).exists()]
+    lines.append(f'drain files: {", ".join(drain) or "none"}')
+    failure = target / 'state' / 'memory' / 'failure'
+    lines.append(f'memory failure marker: {"present" if failure.exists() else "none"}')
+    history = _read_json(target / 'updates' / 'history.json')
+    last = history[-1] if isinstance(history, list) and history else None
+    if isinstance(last, dict):
+        lines.append(f'last update: {last.get("action")} {last.get("from")} -> {last.get("to")} ({last.get("result")})')
+    else:
+        lines.append('last update: none recorded')
+    return lines
+
+
+# ---- remove one project -------------------------------------------------------------------
+# Removes one entry from config.json. Memory, GitHub state and the checkout are kept unless
+# --delete-local-data, which deletes only a clean, fully pushed managed clone directly under
+# ~/repositories plus state/projects/<name>. state/memory is never touched.
+
+REMOVE_REPO = re.compile(r'(?:https://github\.com/)?([A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+?)(?:\.git)?/?', re.I)
+PROJECT_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}')
+LOCAL_GIT_TIMEOUT = 120
+
+
+def canonical_repo(value) -> str:
+    """OWNER/REPOSITORY from a GitHub URL or the short form. Anything else refuses."""
+    match = REMOVE_REPO.fullmatch(str(value).strip())
+    if not match or match.group(1).split('/')[1] in ('.', '..'):
+        raise LifecycleError('expected a GitHub repository URL or OWNER/REPOSITORY')
+    return match.group(1)
+
+
+def _same_repo(url: str, repo: str) -> bool:
+    try:
+        return canonical_repo(url).lower() == repo.lower()
+    except LifecycleError:
+        return False
+
+
+def _config(target: Path) -> dict:
+    doc = _read_json(target / 'config.json')
+    if not isinstance(doc, dict) or not isinstance(doc.get('projects'), list):
+        raise LifecycleError('config.json is unreadable; refusing to change it')
+    return doc
+
+
+def _project(doc: dict, repo: str) -> dict:
+    found = [p for p in doc['projects'] if isinstance(p, dict) and str(p.get('repo', '')).lower() == repo.lower()]
+    if not found:
+        raise LifecycleError(f'{repo} is not configured')
+    if len(found) > 1:
+        raise LifecycleError(f'{repo} is configured more than once; refusing to guess which to remove')
+    name = found[0].get('name')
+    if not isinstance(name, str) or not PROJECT_NAME.fullmatch(name) or '..' in name:
+        raise LifecycleError('configured project name is unsafe; refusing to touch its state')
+    return found[0]
+
+
+def in_flight(state: Path, name: str) -> list[str]:
+    """Unfinished work that removal would strand: an owned unfinished task or an unreleased execution.
+
+    Without controller.db the legacy cycle files are still authoritative (fail-closed guard, nothing is persisted).
+    """
+    db = state / storage.DB_NAME
+    if not db.exists() and not db.is_symlink():
+        pdir = state / 'projects' / name
+        # Pre-activation only: the legacy files stay authoritative until controller.db exists.
+        return [n for n in ('cycle.json', 'cycle.pending') if (pdir / n).exists() or (pdir / n).is_symlink()]
+    try:
+        store = storage.Store(db, readonly=True)
+    except (storage.StorageError, sqlite3.Error, OSError):
+        return ['controller.db unreadable']
+    try:
+        busy = []
+        if store.load_checkpoint(name):
+            busy.append('unfinished task')
+        if store.load_marker(name) is not None:
+            busy.append('wrapper execution')
+        return busy
+    except (storage.StorageError, sqlite3.Error, ValueError, TypeError, KeyError):
+        return ['controller.db unreadable']
+    finally:
+        store.close()
+
+
+def _git_out(checkout: Path, *args: str) -> str:
+    try:
+        proc = subprocess.run(['git', '-C', str(checkout), *args], capture_output=True, text=True,
+                              timeout=LOCAL_GIT_TIMEOUT, check=False,
+                              env={**os.environ, 'GIT_TERMINAL_PROMPT': '0'})
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise LifecycleError(f'git {args[0]} failed: {exc}') from exc
+    if proc.returncode != 0:
+        raise LifecycleError(f'git {args[0]} failed in checkout; refusing to delete it')
+    return proc.stdout
+
+
+def check_deletable(directory, repo: str, repositories: Path):
+    """Refuse unless the checkout is a clean, fully pushed, managed clone directly under repositories.
+
+    Runs before any change. Upstream state comes from the last fetch, so it is only as current
+    as the local remote-tracking ref; no network is used.
+    """
+    if not isinstance(directory, str) or not Path(directory).is_absolute():
+        raise LifecycleError('configured checkout path is not absolute; refusing to delete it')
+    path = Path(directory)
+    if path.is_symlink() or not path.is_dir():
+        raise LifecycleError(f'checkout {path} is missing or a link; refusing to delete it')
+    if path.parent.resolve() != repositories.resolve():
+        raise LifecycleError(f'checkout is not directly under {repositories}; refusing to delete it')
+    if (path / '.git').is_symlink() or not (path / '.git').is_dir():
+        raise LifecycleError('checkout is not a git repository; refusing to delete it')
+    origins = [v.strip() for v in _git_out(path, 'config', '--get-all', 'remote.origin.url').splitlines() if v.strip()]
+    if len(origins) != 1 or not _same_repo(origins[0], repo):
+        raise LifecycleError('checkout origin does not match the configured repository; refusing to delete it')
+    if _git_out(path, 'status', '--porcelain', '--ignored').strip():
+        raise LifecycleError('checkout has uncommitted, untracked or ignored files; refusing to delete it')
+    if _git_out(path, 'stash', 'list').strip():
+        raise LifecycleError('checkout has stashed changes; refusing to delete it')
+    try:
+        _git_out(path, 'rev-parse', '--abbrev-ref', '@{u}')
+    except LifecycleError as exc:
+        raise LifecycleError('checkout has no upstream branch; refusing to delete it') from exc
+    if _git_out(path, 'rev-list', '--count', '@{u}..HEAD').strip() != '0':
+        raise LifecycleError('checkout has commits not pushed to its upstream; refusing to delete it')
+    # Every local branch, not only HEAD: a branch without upstream, or with commits no remote has,
+    # would be destroyed with the checkout.
+    branches = _git_out(path, 'for-each-ref', '--format=%(refname:short)%09%(upstream)', 'refs/heads/')
+    for line in branches.splitlines():
+        name, _, upstream = line.partition('\t')
+        if not upstream.strip():
+            raise LifecycleError(f'local branch {name} has no upstream; refusing to delete it')
+    if _git_out(path, 'log', '--branches', '--not', '--remotes', '--oneline').strip():
+        raise LifecycleError('a local branch has commits no remote has; refusing to delete it')
+    # Linked worktrees live outside this checkout and would be left dangling when it is deleted.
+    worktrees = [l[len('worktree '):] for l in _git_out(path, 'worktree', 'list', '--porcelain').splitlines()
+                 if l.startswith('worktree ')]
+    if [Path(w).resolve() for w in worktrees] != [path.resolve()]:
+        raise LifecycleError('checkout has linked worktrees; refusing to delete it')
+
+
+def _mark_project_removed(db: Path, name: str) -> float:
+    """Set removed_at on the project's active row. Returns the stamp so a later failure can undo exactly this write."""
+    stamp = time.time()
+    store = storage.Store(db)
+    try:
+        with store.write() as tx:
+            tx.conn.execute("UPDATE projects SET removed_at = ? WHERE name = ? AND removed_at IS NULL", (stamp, name))
+    finally:
+        store.close()
+    return stamp
+
+
+def _unmark_project_removed(db: Path, name: str, stamp: float):
+    """Undo _mark_project_removed (only the row carrying that stamp)."""
+    store = storage.Store(db)
+    try:
+        with store.write() as tx:
+            tx.conn.execute("UPDATE projects SET removed_at = NULL WHERE name = ? AND removed_at = ?", (name, stamp))
+    finally:
+        store.close()
+
+
+def remove(target: Path, repo_arg: str, *, environ, yes: bool = False, force: bool = False,
+           delete_local_data: bool = False, ask=input, repositories: Path | None = None,
+           drain_timeout: float = DEFAULT_DRAIN_TIMEOUT, sleep=time.sleep, clock=time.monotonic) -> str:
+    refuse_agent(environ, 'remove')
+    repo = canonical_repo(repo_arg)
+    root = repositories if repositories is not None else Path.home() / 'repositories'
+    with operation(target):
+        doc = _config(target)
+        entry = _project(doc, repo)
+        name = entry['name']
+        busy = in_flight(target / 'state', name)
+        if busy and not force:
+            raise LifecycleError(f'{repo} has an in-flight cycle ({", ".join(busy)}); let it finish or use --force')
+        if busy and delete_local_data:
+            # Deleting state/projects/<name> would destroy the cycle files that --force keeps.
+            raise LifecycleError('--delete-local-data cannot run while a cycle is in flight')
+        directory = entry.get('directory')
+        if delete_local_data:
+            check_deletable(directory, repo, root)
+        confirm(f'Remove {repo} from AutoController' + (' and delete its local checkout' if delete_local_data else ''),
+                yes=yes, ask=ask)
+        was_active = _stop_after_drain(target, drain_timeout, sleep, clock)
+        # B5: the drain may have taken minutes. A cycle or an unpushed commit that appeared after
+        # confirmation must refuse now, before any config write, and the service comes back.
+        try:
+            # --force keeps a cycle's files, but never lets --delete-local-data remove the checkout under one:
+            # the post-drain re-check therefore runs whenever local data would be deleted, even with --force.
+            if (not force or delete_local_data) and in_flight(target / 'state', name):
+                raise LifecycleError(f'{repo} started an in-flight cycle while draining; nothing was changed')
+            if delete_local_data:
+                check_deletable(directory, repo, root)
+        except LifecycleError as exc:
+            if was_active and not start_service():
+                raise LifecycleError(f'{exc}; the service did not restart, run autocontroller start') from exc
+            raise
+        db = target / 'state' / storage.DB_NAME
+        marked = None
+        try:
+            if delete_local_data and db.is_file():  # never create controller.db here: an un-activated install has no rows
+                # Marked before any deletion: if this write fails, the checkout and state directory are still intact.
+                marked = _mark_project_removed(db, name)
+            doc['projects'] = [p for p in doc['projects'] if p is not entry]
+            _write_json(target / 'config.json', doc)
+        except BaseException:
+            # The old config is still in place: undo the row mark, bring the service back as it was, then raise.
+            if marked is not None:
+                _unmark_project_removed(db, name, marked)
+            if was_active:
+                start_service()
+            raise
+        if doc['projects']:
+            if was_active and not start_service():
+                raise LifecycleError(f'{repo} removed from config, but the service did not restart; run autocontroller start')
+        elif systemctl('disable', '--now') != 0:
+            raise LifecycleError(f'{repo} removed from config, but systemctl disable --now failed')
+        if delete_local_data:
+            shutil.rmtree(Path(directory))
+            _remove(target / 'state' / 'projects' / name)
+    if delete_local_data:
+        return (f'removed {repo}; deleted checkout {directory}, state/projects/{name} and its controller.db rows '
+                f'(marked removed); memory and GitHub state kept')
+    return (f'removed {repo}; kept checkout {directory}, state/projects/{name} and controller.db rows; '
+            f'memory and GitHub state kept')

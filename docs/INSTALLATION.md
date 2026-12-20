@@ -21,7 +21,7 @@ The controller does not modify or upgrade any OpenCode installation of your own.
 
 ## Install from a published release (recommended)
 
-Stable releases are published on the [Releases page](https://github.com/bigtcze/autocontroller/releases/latest). Each one has `autocontroller-<tag>.tar.gz`, `SHA256SUMS`, and the pinned OpenCode, Engram and ast-grep runtime archives named in `runtime.lock.json`. `SHA256SUMS` lists only the source archive. These commands always fetch the latest stable release and need `curl` beforehand:
+Stable releases are published on the [Releases page](https://github.com/bigtcze/autocontroller/releases/latest). Each one has `autocontroller-<tag>.tar.gz`, `SHA256SUMS`, and the pinned OpenCode, Engram and ast-grep runtime archives named in `runtime.lock.json`. The archive is the complete native bundle: the program files, the compiled web GUI (`web/dist/`), `BUNDLE.json` (the bundled runtime versions, the web requirement pins and a digest of `web/dist`) and `THIRD_PARTY_LICENSES.md` inside `web/dist/`. `SHA256SUMS` lists only the source archive. These commands always fetch the latest stable release and need `curl` beforehand:
 
 ```sh
 base=https://github.com/bigtcze/autocontroller/releases/latest/download
@@ -60,7 +60,7 @@ What `install.sh` does:
 
 The installer also installs the pinned OpenCode, Engram and ast-grep runtime packages under `~/scripts/autocontroller/runtime/`, checksum-verified against `runtime.lock.json`. It enables and starts `autocontroller-runtime.service`. When a repository is already configured, it also enables and starts `autocontroller.service`, which requires the runtime unit. Engram is staged from that package on the first service start. See [RUNTIME.md](RUNTIME.md).
 
-A fresh install finishes in the browser. Open the web GUI on port 8790 (`http://<this host>:8790/`, or through your reverse proxy) and complete the setup wizard. The one-time setup token is in `~/scripts/autocontroller/state/web/setup-token`; it is removed once the admin account exists. The controller does not start until onboarding completes. The wizard needs the built GUI (`web/dist`); until release archives include it (issue #127), a release install shows a "GUI not installed" page, so use `autocontroller add` from a normal terminal instead.
+A fresh install finishes in the browser. Open the web GUI on port 8790 (`http://<this host>:8790/`, or through your reverse proxy) and complete the setup wizard. The one-time setup token is in `~/scripts/autocontroller/state/web/setup-token`; it is removed once the admin account exists. The controller does not start until onboarding completes. The wizard needs the built GUI (`web/dist`), which release archives include. A source checkout without a built `web/dist` shows a "GUI not installed" page, so use `autocontroller add` from a normal terminal instead.
 
 ## Onboarding
 

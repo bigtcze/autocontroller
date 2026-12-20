@@ -171,7 +171,7 @@ class FakeGitHub:
             runtime = self._runtime_for(commit)
         out = self.dist / tag
         out.mkdir(parents=True, exist_ok=True)
-        ra.build(self.repo_dir, tag, commit, out)
+        ra.build(self.repo_dir, tag, commit, out, rf.web_dist(self.dist / f'web-dist-{tag}'))
         assets = []
         for name in (ra.ARCHIVE_NAME.format(tag=tag), 'SHA256SUMS'):
             digest = hashlib.sha256((out / name).read_bytes()).hexdigest()
@@ -294,6 +294,8 @@ class World:
                 continue  # a lock is JSON and only present when runtime_lock is given (below)
             (self.src_repo / name).write_text(f'{name} {text}\n')
         for name in ra.DATA_PROGRAM_DIRS:
+            if name == ra.WEB_PROGRAM_DIR:
+                continue  # the compiled GUI is supplied to the build (rf.web_dist), never the source tree's web/
             (self.src_repo / name).mkdir(exist_ok=True)
             (self.src_repo / name / 'marker.txt').write_text(f'{name} {text}\n')
         # Git keeps files from earlier commits, so every release removes or writes its own lock explicitly.
@@ -329,7 +331,7 @@ class World:
         """
         dist = self.dist / tag
         dist.mkdir(parents=True, exist_ok=True)
-        ra.build(self.src_repo, tag, commit, dist)
+        ra.build(self.src_repo, tag, commit, dist, rf.web_dist(self.dist / f'web-dist-{tag}'))
         ra.verify(dist, tag, commit)
         seed = self.install / '.seed'
         shutil.rmtree(seed, ignore_errors=True)

@@ -30,6 +30,28 @@ def _sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def web_dist(dest: Path, marker: str = '') -> Path:
+    """A minimal compiled GUI (index.html plus one asset) for a release build; returns dest.
+
+    A release commit that declares the web program dir must be built with a dist (release_artifacts refuses
+    otherwise). `marker` changes the asset bytes so two releases in one test have different web/dist trees.
+    """
+    (dest / 'assets').mkdir(parents=True, exist_ok=True)
+    (dest / 'index.html').write_text('<!doctype html>\n<title>fixture</title>\n', encoding='utf-8')
+    (dest / 'assets' / 'app.js').write_text(f'// fixture bundle {marker}\n', encoding='utf-8')
+    return dest
+
+
+def build_release(repo, tag: str, commit: str, out, scratch: Path, marker: str = ''):
+    """ra.build for a fixture commit whose declaration may vary: a dist is supplied exactly when it declares web.
+
+    Production refusals (declared without a dist, a dist for a commit that does not declare web) are tested in
+    tests/test_release_artifacts.py; fixtures must not hide them, so this helper only chooses the right argument.
+    """
+    declares = 'web' in ra._committed_program_lists(Path(repo), commit)['DATA_PROGRAM_DIRS']
+    return ra.build(repo, tag, commit, out, web_dist(scratch, marker) if declares else None)
+
+
 def _tar_gz(member: str, body: bytes) -> bytes:
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode='w:gz') as tar:

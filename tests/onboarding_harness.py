@@ -87,6 +87,10 @@ class World:
             if not (self.install / name).exists():
                 shutil.copy2(ROOT / name, self.install / name)
         for name in ra.DATA_PROGRAM_DIRS:
+            # web/ is never copied from the checkout (sources and node_modules); it is the built dist only,
+            # and this harness has none, so the install has no GUI, as a source checkout does.
+            if name == ra.WEB_PROGRAM_DIR:
+                continue
             if not (self.install / name).exists():
                 shutil.copytree(ROOT / name, self.install / name)
 

@@ -63,8 +63,10 @@ Node is pinned in `mise.toml` for this purpose only. The release output is stati
 never a runtime dependency of the controller or the web service. Fonts (Inter, JetBrains Mono, both SIL OFL 1.1) are
 self-hosted from `@fontsource` packages and bundled into `web/dist`.
 
-Packaging: the GUI is not yet part of the release artifacts. An installed controller serves `web/dist` only if it is
-present under the install root, and until Issue #127 packages it an installed controller shows the not-installed page.
+Packaging: each release archive carries the compiled GUI as `web/dist/` (built once by `release.yml` with the
+mise-pinned Node, see [RELEASE_QUALITY](../.agents/RELEASE_QUALITY.md)), and `install.sh` installs it from the archive.
+An installed controller serves `web/dist` when it is present under the install root. A source checkout has no
+`web/dist` until `npm run build` runs, so its installed controller shows the not-installed page.
 
 Content Security Policy: `default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'`.
 Scripts are limited to same-origin files (no inline scripts, no `eval`, which is why the colour scheme is applied by the
@@ -778,7 +780,7 @@ at once, and a successful reload clears `pending.providers`.
   (`127.0.0.1`); for one on another host, bind the private interface and list only that proxy in `trusted_proxies`
   (see Reverse proxy). Otherwise firewall the port.
 - The GUI covers Overview, Projects, Project detail, Sessions, Troubleshooting, Logs, Memory, AI Providers, Models, AI Agents, MCP Servers, Releases, Settings and the account screens in this release. `web/dist`
-  is served same-origin only when present, and the not-installed page is shown otherwise (packaging is Issue #127).
+  is served same-origin only when present, and the not-installed page is shown otherwise (a release archive includes it; a source checkout does not).
   No OIDC, multi-user accounts, RBAC or second controller.
 - Not verified against live systemd: the web unit, `systemd-run` launch of the apply unit, the `apply` restart path
   on a real unit, and `systemctl`-based status. These are covered only by fake-systemctl tests and the offline

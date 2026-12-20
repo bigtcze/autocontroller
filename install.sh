@@ -64,7 +64,7 @@ for file in README.md config.example.json autocontroller.service autocontroller-
 done
 # Release archives carry VERSION and MANIFEST.sha256; source checkouts do not. A source
 # install must never keep a stale release version from an earlier archive install.
-for file in VERSION MANIFEST.sha256 PROGRAM.json; do
+for file in VERSION MANIFEST.sha256 PROGRAM.json BUNDLE.json; do
  if [[ -f "$SOURCE/$file" ]]; then
   [[ "$SOURCE/$file" == "$TARGET/$file" ]] || install -m 600 "$SOURCE/$file" "$TARGET/$file"
  else
@@ -75,6 +75,19 @@ for dir in skills standards tests licenses; do
  mkdir -p "$TARGET/$dir"
  if [[ "$SOURCE" != "$TARGET" ]]; then cp -R "$SOURCE/$dir/." "$TARGET/$dir/"; fi
 done
+# web: only the compiled frontend (web/dist) is installed, never the source checkout's web/ (sources, node_modules).
+# A release archive carries web/dist; a source checkout gets it only after `npm run build`. Neither makes it a failure:
+# without web/dist the GUI shows its not-installed page and the CLI setup still works.
+if [[ "$SOURCE" != "$TARGET" ]]; then
+ if [[ -f "$SOURCE/web/dist/index.html" ]]; then
+  rm -rf "$TARGET/web/dist"
+  mkdir -p "$TARGET/web"
+  cp -R "$SOURCE/web/dist" "$TARGET/web/dist"
+ else
+  # No stale GUI from an earlier install: without a built web/dist the installed copy must not keep one.
+  rm -rf "$TARGET/web/dist"
+ fi
+fi
 if [[ ! -e "$TARGET/config.json" ]]; then
  install -m 600 "$SOURCE/config.example.json" "$TARGET/config.json"
 else
