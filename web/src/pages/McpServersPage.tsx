@@ -18,7 +18,7 @@ import { toggledEntry } from '../components/mcpForm';
  * form, tools and test, and advanced JSON for the whole object. A runtime outage still shows the configuration, with
  * a warning. Changes reach the runtime within a few seconds, so the list refetches after each write.
  */
-export function McpServersPage() {
+export function McpServersPage({ embedded = false }: { embedded?: boolean }) {
   const { t } = useTranslation();
   const session = useSession();
   const csrfToken = session.data?.csrf_token ?? null;
@@ -81,8 +81,8 @@ export function McpServersPage() {
 
   const listPane = (
     <Stack gap="md">
-      <Group justify="space-between">
-        <Title order={2}>{t('mcp.title')}</Title>
+      <Group justify={embedded ? 'flex-end' : 'space-between'}>
+        {embedded ? null : <Title order={2}>{t('mcp.title')}</Title>}
         <Group gap="xs">
           <Button size="xs" variant="default" onClick={() => { void mcp.refetch(); }} loading={mcp.isRefetching}>
             {t('mcp.refresh')}

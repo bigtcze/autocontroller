@@ -43,6 +43,10 @@ Status: stable releases are published on GitHub (see the Releases page). Develop
   native roles, and `apply` at a session boundary. One administrator with password login. The installer enables and
   starts the web unit (outside `--install-only`). The web GUI (`web/`, #120) has Overview, account, Projects, Releases,
   Settings, AI provider, agent, model and MCP pages; Sessions and Logs are placeholders. Packaging it into releases is #127.
+- **Setup wizard** (issue #126, see [docs/WEB.md](../docs/WEB.md)): a first-run `/setup` stepper (GitHub, AI providers,
+  models, agents, optional MCP servers, first project, finish) that reuses the existing pages and onboarding, derives its
+  step from server state only, and blocks the project step until the required steps are done. An install with a configured
+  project is not forced through the earlier steps: the wizard opens on Finish.
 - **GUI management** (issue #124, see [docs/WEB.md](../docs/WEB.md)): GitHub connection through the `gh` device flow,
   onboarding through `onboarding.py add` in a transient unit (`--yes`, `--add-ruleset`, `--project-number`), a Projects
   view with pause/resume through the settings `enabled` flag and apply, project-detail Diagnose and confirmed Recovery,

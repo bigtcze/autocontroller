@@ -3,20 +3,21 @@ import { ActionIcon, Alert, AppShell, Box, Burger, Group, Menu, NavLink, ScrollA
 import { useDisclosure } from '@mantine/hooks';
 import {
   Activity, Bot, Boxes, Cable, Cpu, FolderKanban, KeyRound, LayoutDashboard, LogOut, Monitor, Moon, Package,
-  ScrollText, Settings, Stethoscope, Sun, UserRound, type LucideIcon,
+  Rocket, ScrollText, Settings, Stethoscope, Sun, UserRound, type LucideIcon,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { Link, Outlet, useLocation } from 'react-router';
 import { errorText } from '../api/errors';
 import { useLogout, useSession } from '../api/queries';
 
-type NavItem = { path: string; labelKey: 'nav.overview' | 'nav.projects' | 'nav.sessions' | 'nav.aiAgents' |
+type NavItem = { path: string; labelKey: 'nav.overview' | 'nav.setup' | 'nav.projects' | 'nav.sessions' | 'nav.aiAgents' |
   'nav.aiProviders' | 'nav.models' | 'nav.mcpServers' | 'nav.logs' | 'nav.troubleshooting' | 'nav.releases' |
   'nav.settings'; icon: LucideIcon };
 
-// The eleven sections of the console, in order. Every entry has its own page.
+// The twelve sections of the console, in order. Every entry has its own page; Setup can always be reopened.
 export const NAV_ITEMS: NavItem[] = [
   { path: '/', labelKey: 'nav.overview', icon: LayoutDashboard },
+  { path: '/setup', labelKey: 'nav.setup', icon: Rocket },
   { path: '/projects', labelKey: 'nav.projects', icon: FolderKanban },
   { path: '/sessions', labelKey: 'nav.sessions', icon: Activity },
   { path: '/ai-agents', labelKey: 'nav.aiAgents', icon: Bot },

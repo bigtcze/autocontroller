@@ -14,7 +14,7 @@ This page describes how AutoController is put together and which behaviours are 
 - **Memory (`memory.py`).** Starts and talks to the Engram backend, using only the pinned Engram binary. See [MEMORY.md](MEMORY.md).
 - **Managed runtime (`managed_runtime.py`, `managed-runtime-shell`, `autocontroller-runtime.service`).** Installs and verifies the pinned OpenCode and Engram packages from `runtime.lock.json`, and runs the pinned OpenCode server isolated from personal installs. It runs every agent session (issue #118). See [RUNTIME.md](RUNTIME.md).
 - **Release tooling (`release_artifacts.py`, `release_policy.py`).** Builds and verifies release archives, and applies the release approval and qualification rules.
-- **Installer (`install.sh`).** Checks the OS, installs prerequisites, links the unit and CLI, and starts onboarding.
+- **Installer (`install.sh`).** Checks the OS, installs prerequisites, links the units and CLI. A fresh install starts only the managed runtime and leaves onboarding to the web setup wizard (or `autocontroller add`); an install with a configured repository starts the controller too.
 - **Managed OpenCode runtime.** The controller runs the pinned OpenCode through `managed_runtime.py` and `autocontroller-runtime.service`. It provides the five native agents (`orchestrator`, `fixer`, `oracle`, `designer`, `explorer`) from the controller's role settings. Providers are configured by the operator (see [RUNTIME.md](RUNTIME.md)).
 - **GitHub (external).** Issues, one Project per repository, pull requests, checks, rulesets and releases.
 

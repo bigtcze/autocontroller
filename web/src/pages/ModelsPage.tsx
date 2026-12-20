@@ -21,7 +21,7 @@ function runtimeDown(error: unknown): boolean {
  * shows the providers error and no table. A refresh that finds the runtime down or not ready says so and keeps the
  * stored catalog. Custom models of custom providers can be added, edited and removed from here.
  */
-export function ModelsPage() {
+export function ModelsPage({ embedded = false }: { embedded?: boolean }) {
   const { t } = useTranslation();
   const session = useSession();
   const csrfToken = session.data?.csrf_token ?? null;
@@ -54,7 +54,7 @@ export function ModelsPage() {
     <Stack gap="lg">
       <Group justify="space-between" align="flex-start">
         <Stack gap={2}>
-          <Title order={2}>{t('models.title')}</Title>
+          {embedded ? null : <Title order={2}>{t('models.title')}</Title>}
           <Text size="sm" c="dimmed">{t('models.intro')}</Text>
         </Stack>
         <Stack gap={4} align="flex-end">

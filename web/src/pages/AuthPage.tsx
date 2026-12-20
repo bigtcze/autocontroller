@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from 'react';
 import { Alert, Button, Card, Center, Stack, Text, TextInput, PasswordInput, Title } from '@mantine/core';
 import { useTranslation } from 'react-i18next';
+import { useNavigate } from 'react-router';
 import { useLogin, useSetup } from '../api/queries';
 import { errorText } from '../api/errors';
 import { MIN_PASSWORD } from '../api/limits';
@@ -50,6 +51,7 @@ function LoginForm() {
 
 function SetupForm() {
   const { t } = useTranslation();
+  const navigate = useNavigate();
   const setup = useSetup();
   const [token, setToken] = useState('');
   const [password, setPassword] = useState('');
@@ -71,9 +73,13 @@ function SetupForm() {
       return;
     }
     setError(null);
-    setup.mutate({ token: token.trim(), password }, {
-      onError: (failure) => setError(errorText(failure, t)),
-    });
+    // mutateAsync, not mutate: the success of setup unmounts this form, which drops per-call mutate callbacks. The
+    // first-run landing is the wizard (#126). An install that already has projects but no web admin also reaches this
+    // form and is sent to the wizard, which then opens on Finish.
+    setup.mutateAsync({ token: token.trim(), password }).then(
+      () => navigate('/setup'),
+      (failure: unknown) => setError(errorText(failure, t)),
+    );
   };
 
   return (

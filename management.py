@@ -4050,11 +4050,32 @@ def apply_launch(install_root: Path) -> dict:
                              deadline=time.monotonic() + WEB_BUDGET_SECONDS)
 
 
+def _onboarding_agents_gate(install_root: Path) -> None:
+    """Refuse while a native role has no model and the managed config names no default model.
+
+    An unset role falls back to the managed config's top-level `model` (RUNTIME.md). With neither, a role has no model,
+    and onboarding (which restarts the runtime and then the controller) must not start autonomous work. Reads only.
+    """
+    import native_agents
+    import storage
+    rows = storage.read_role_models(install_root / 'state' / storage.DB_NAME)
+    _raw, doc = _read_managed(install_root)
+    if isinstance(doc.get('model'), str) and doc['model'].strip():
+        return
+    unassigned = [role for role in native_agents.ROLES if not rows.get(role, {}).get('model')]
+    if unassigned:
+        raise LifecycleRefusal(
+            f'AI agents are not assigned: no model for {", ".join(unassigned)}. Assign each of these roles in the '
+            'setup wizard (Agents step) or with `autocontroller roles set ROLE MODEL`, or set a default "model" in '
+            'state/runtime/config/opencode.json; then retry.')
+
+
 def onboarding_launch(install_root: Path, url: str, add_ruleset: bool = False, project_number: int | None = None) -> dict:
     """POST onboarding: start `onboarding.py add --yes URL` (plus the consent flags) in a transient user unit.
 
     The URL is validated here (a GitHub repository URL, never a shell string) and passed as one argv element. Consent is
     explicit: --yes skips only the intro prompt; --add-ruleset is needed for a ruleset (see onboarding.ensure_required_check).
+    Refused (409) before any unit starts while the native agents are unassigned (see _onboarding_agents_gate).
     """
     import lifecycle
     # One deadline for the whole request: the GitHub status (up to two bounded gh calls), the unit read and systemd-run.
@@ -4068,6 +4089,7 @@ def onboarding_launch(install_root: Path, url: str, add_ruleset: bool = False, p
             pass
     except lifecycle.LifecycleError as exc:
         raise SettingsBusy('an onboarding or settings write holds onboarding.lock; retry later') from exc
+    _onboarding_agents_gate(install_root)
     if not github_status()['ok']:
         raise GitHubRefusal('connect GitHub first (the sign-in must grant repo, project and workflow scopes)')
     argv = [SYSTEM_PYTHON, str(install_root / 'onboarding.py'), 'add', f'https://github.com/{repo}', '--yes']

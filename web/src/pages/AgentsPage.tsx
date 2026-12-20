@@ -13,7 +13,7 @@ const ROLES: RoleName[] = ['orchestrator', 'oracle', 'fixer', 'designer', 'explo
  * AI Agents: the model and reasoning effort for each native role, chosen from the catalog. Each role is saved on its
  * own. Changes take effect after Apply (or a runtime restart), the same pending notice the Overview shows.
  */
-export function AgentsPage() {
+export function AgentsPage({ embedded = false }: { embedded?: boolean }) {
   const { t } = useTranslation();
   const session = useSession();
   const csrfToken = session.data?.csrf_token ?? null;
@@ -42,7 +42,7 @@ export function AgentsPage() {
   return (
     <Stack gap="lg">
       <Stack gap={2}>
-        <Title order={2}>{t('agents.title')}</Title>
+        {embedded ? null : <Title order={2}>{t('agents.title')}</Title>}
         <Text size="sm" c="dimmed">{t('agents.intro')}</Text>
       </Stack>
 

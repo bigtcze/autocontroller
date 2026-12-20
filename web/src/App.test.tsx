@@ -38,6 +38,16 @@ describe('authentication gate', () => {
       'GET /api/v1/setup': () => json({ required: true }),
       'GET /api/v1/session': () => json({ error: 'unauthenticated', detail: '' }, 401),
       'POST /api/v1/setup': () => json({ csrf_token: 'csrf-1' }),
+      // The first-run landing is the wizard, which reads these; an empty install answers with nothing configured.
+      'GET /api/v1/github': () => json({ logged_in: false, token_env: false, scopes: [], required_scopes: ['repo'], missing_scopes: ['repo'], ok: false }),
+      'GET /api/v1/providers': () => json({ providers: [] }),
+      'GET /api/v1/models': () => json({ models: [], source: 'cache' }),
+      'GET /api/v1/roles': () => json({ roles: {}, restart_hint: '' }),
+      'GET /api/v1/projects': () => json({ projects: [] }),
+      'GET /api/v1/status': () => json({ version: '1.2.3', controller: { running: false, unit: { state: 'inactive' } },
+        runtime: { live: false, unit: { state: 'inactive' } }, web: { unit: { state: 'active' } }, drain: { requested: false },
+        pending: { config: false, roles: false, providers: false }, apply: { record: null, unit: { state: 'inactive' } }, projects: {} }),
+      'GET /api/v1/onboarding': () => json({ record: null, unit: { state: 'inactive' } }),
     });
     renderApp(<App />);
     await userEvent.type(await screen.findByLabelText(/setup token/i), 'token-0123456789abcdef');
@@ -47,6 +57,8 @@ describe('authentication gate', () => {
     await waitFor(() => expect(calls.some((c) => c.key === 'POST /api/v1/setup')).toBe(true));
     const body = JSON.parse(calls.find((c) => c.key === 'POST /api/v1/setup')!.body);
     expect(body).toEqual({ token: 'token-0123456789abcdef', password: PASSWORD });
+    // The first-run landing is the setup wizard, reached through the authenticated shell.
+    expect(await screen.findByRole('heading', { name: 'Setup' })).toBeTruthy();
   });
 
   it('shows the login error for a wrong password and maps rate limiting to a wait message', async () => {
@@ -119,6 +131,18 @@ describe('overview and navigation', () => {
     expect(screen.queryByText('Idle')).toBeNull();
   });
 
+  it('offers Finish setup on Overview only while no project is configured', async () => {
+    mockApi({ ...SIGNED_IN, 'GET /api/v1/projects': () => json({ projects: [] }) });
+    const { unmount } = renderApp(<App />);
+    expect(await screen.findByRole('link', { name: 'Finish setup' })).toBeTruthy();
+    unmount();
+
+    mockApi(SIGNED_IN);
+    renderApp(<App />);
+    expect(await screen.findByText('example-project')).toBeTruthy();
+    expect(screen.queryByRole('link', { name: 'Finish setup' })).toBeNull();
+  });
+
   it('shows an actionable message for 503 runtime_unavailable, with the rest of the page still usable', async () => {
     mockApi({ ...SIGNED_IN, 'GET /api/v1/runtime': () => apiError(503, 'runtime_unavailable') });
     renderApp(<App />);
@@ -166,14 +190,14 @@ describe('overview and navigation', () => {
     expect(screen.queryByText('Not available yet')).toBeNull();
   });
 
-  it('exposes all eleven navigation entries with accessible names', async () => {
+  it('exposes all twelve navigation entries, Setup included, with accessible names', async () => {
     mockApi(SIGNED_IN);
     renderApp(<App />);
     const nav = await screen.findByRole('navigation', { name: /main navigation/i });
     const names = within(nav).getAllByRole('link').map((link) => link.textContent);
     expect(names).toEqual([
-      'Overview', 'Projects', 'Sessions', 'AI Agents', 'AI Providers', 'Models', 'MCP Servers', 'Logs', 'Troubleshooting',
-      'Releases', 'Settings',
+      'Overview', 'Setup', 'Projects', 'Sessions', 'AI Agents', 'AI Providers', 'Models', 'MCP Servers', 'Logs',
+      'Troubleshooting', 'Releases', 'Settings',
     ]);
   });
 

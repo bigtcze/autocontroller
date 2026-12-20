@@ -137,13 +137,21 @@ def step_no_opencode_stand_in(ctx) -> str:
 
 
 def step_clean_install(ctx) -> str:
-    env = 'GH_TOKEN=vmtest-placeholder-not-a-credential'
-    proc = ctx.ssh.run('tester', ['sh', '-c', f'cd {REPO_SRC} && {env} bash install.sh </dev/null'],
+    # A fresh install starts only the runtime and points at the web setup wizard (exit 0). The CLI `add` is the
+    # alternative path; with a GH_TOKEN it must still refuse before any GitHub contact (exit 1).
+    proc = ctx.ssh.run('tester', ['sh', '-c', f'cd {REPO_SRC} && bash install.sh </dev/null'],
                        timeout=1500, check=False)
     save(ctx, 'install-clean.stdout.txt', proc.stdout.decode('utf-8', 'replace'))
     save(ctx, 'install-clean.stderr.txt', proc.stderr.decode('utf-8', 'replace'))
-    require(proc.returncode == 1, f'clean install exited {proc.returncode}, expected 1 (fail-closed GH_TOKEN refusal)')
-    require(b'Unset temporary GH_TOKEN' in proc.stderr, 'missing GH_TOKEN refusal message')
+    require(proc.returncode == 0, f'clean install exited {proc.returncode}, expected 0 (setup continues in the web GUI)')
+    require(b'Finish setup in the web GUI' in proc.stdout, 'missing web setup message')
+    env = 'GH_TOKEN=vmtest-placeholder-not-a-credential'
+    add = ctx.ssh.run('tester', ['sh', '-c', f'{env} {GUEST_HOME}/.local/bin/autocontroller add </dev/null'],
+                      timeout=120, check=False)
+    save(ctx, 'add-clean.stdout.txt', add.stdout.decode('utf-8', 'replace'))
+    save(ctx, 'add-clean.stderr.txt', add.stderr.decode('utf-8', 'replace'))
+    require(add.returncode == 1, f'autocontroller add exited {add.returncode}, expected 1 (fail-closed GH_TOKEN refusal)')
+    require(b'Unset temporary GH_TOKEN' in add.stderr, 'missing GH_TOKEN refusal message')
     for pkg in ('git', 'gh', 'mise'):
         require(ctx.ssh.run('vmadmin', ['dpkg', '-s', pkg], timeout=30, check=False).returncode == 0,
                 f'{pkg} not installed from packages')
@@ -156,4 +164,13 @@ def step_clean_install(ctx) -> str:
     require(cfg_mode == '600', f'config.json mode {cfg_mode}, expected 600')
     dir_modes = sudo_out(ctx, ['stat', '-c', '%a', f'{INSTALL}', f'{INSTALL}/state']).split()
     require(dir_modes == ['700', '700'], f'runtime dirs modes {dir_modes}, expected 700')
-    return 'APT git/gh/mise installed; linger yes; unit linked; GH_TOKEN refusal exit 1 before GitHub contact'
+    require(user_unit_state(ctx, RUNTIME_SERVICE) == 'active', f'{RUNTIME_SERVICE} not active after install')
+    require(user_unit_state(ctx, SERVICE) != 'active', f'{SERVICE} started before onboarding')
+    return ('APT git/gh/mise installed; linger yes; unit linked; runtime active, controller not started; '
+            'setup message exit 0; add GH_TOKEN refusal exit 1 before GitHub contact')
+
+
+def user_unit_state(ctx, unit: str, timeout: float = 30) -> str:
+    """ActiveState of a user unit read as tester via systemctl --user (no login session needed)."""
+    return ctx.ssh.run('tester', ['systemctl', '--user', 'show', unit, '-p', 'ActiveState', '--value'],
+                       timeout=timeout, check=False).stdout.decode('utf-8', 'replace').strip()

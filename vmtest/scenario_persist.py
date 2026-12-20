@@ -9,7 +9,7 @@ import time
 
 from . import vm
 from .scenario import (BOOT_ID_CMD, GUEST_HOME, INSTALL, PROJECT_DIR, REPO_SRC, RUNTIME_SERVICE, SERVICE,
-                       require, root_run, save, ssh_out, sudo_out)
+                       require, root_run, save, ssh_out, sudo_out, user_unit_state)
 
 STATE = f'{INSTALL}/state'
 MEMORY = f'{STATE}/memory'
@@ -268,10 +268,7 @@ def _no_model_session(ctx) -> None:
 
 
 def _user_active(ctx, unit: str) -> bool:
-    """ActiveState of a user unit read as tester via systemctl --user (no login session needed)."""
-    out = ctx.ssh.run('tester', ['systemctl', '--user', 'show', unit, '-p', 'ActiveState', '--value'],
-                      timeout=60, check=False).stdout.decode().strip()
-    return out == 'active'
+    return user_unit_state(ctx, unit, timeout=60) == 'active'
 
 
 def step_logout_persistence(ctx) -> str:

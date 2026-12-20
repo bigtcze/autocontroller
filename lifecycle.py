@@ -58,16 +58,74 @@ def agent_markers(environ) -> list[str]:
     return sorted(names)
 
 
+NO_DATABASE_YET = 'no controller.db yet; run autocontroller once to activate it'
+
+
+def _create_fresh_database(target: Path) -> None:
+    """Build controller.db for a fresh install from the web or CLI, before the controller's first start (#126 B1).
+
+    Uses the controller's activation build (storage.activate: the same atomic publish and integrity checks, origin
+    'fresh'). The one-time OMO role import is skipped: the roles are set explicitly here. Refuses, with the reason, when
+    a database is not what a fresh install looks like: legacy v1 JSON state (the controller must import it), WAL/SHM
+    leftovers, or a pending update/rollback. Takes lifecycle.lock exclusively and never waits for it.
+    """
+    state = target / 'state'
+    state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # Take lifecycle.lock first and run every check under it: an updater or rollback cannot start between a check and
+    # the build. The lock is taken without waiting; the checks use lock_held_by_caller because this process holds it.
+    with locked(target / LIFECYCLE_LOCK, blocking=False):
+        if (state / storage.DB_NAME).exists():
+            return  # another writer published it before this one took the lock
+        if storage._legacy_present(state):
+            raise LifecycleError(NO_DATABASE_YET)
+        pending = storage.transition_pending(target, lock_held_by_caller=True)
+        if pending is not None:
+            raise LifecycleError(f'controller.db cannot be created while {pending}; retry after it finishes')
+        if (state / (storage.DB_NAME + '-wal')).exists() or (state / (storage.DB_NAME + '-shm')).exists():
+            raise LifecycleError('controller.db-wal/-shm exist without controller.db; start autocontroller to recover')
+        config = _fresh_config(target)
+        try:
+            built = storage.activate(state, config, install_root=target, lock_held_by_caller=True)
+        except storage.StorageError as exc:
+            raise LifecycleError(f'controller.db could not be created: {exc}') from exc
+        if built is not None:
+            # Same as the controller's activation: register the config projects after the build. activate imports only
+            # legacy JSON, so a fresh build has no config project rows yet. A failure is a refusal, not a traceback.
+            store = storage.Store(state / storage.DB_NAME)
+            try:
+                with store.write() as tx:
+                    storage.sync_projects(tx, config)
+            except storage.StorageError as exc:
+                raise LifecycleError(f'controller.db was created but its projects could not be registered: {exc}') from exc
+            finally:
+                store.close()
+
+
+def _fresh_config(target: Path) -> dict:
+    """The config.json the controller would load (a JSON object), or {} when the file is absent. Refuses otherwise."""
+    config_path = target / 'config.json'
+    if not config_path.is_file() or config_path.is_symlink():
+        return {}
+    try:
+        config = json.loads(config_path.read_text(encoding='utf-8'))
+    except (OSError, ValueError) as exc:
+        raise LifecycleError(f'config.json cannot be read: {exc.__class__.__name__}') from exc
+    if not isinstance(config, dict):
+        raise LifecycleError('config.json must contain a JSON object')
+    return config
+
+
 def open_current_store(target: Path, *, what: str = 'roles') -> storage.Store:
     """The one schema gate for controller.db writes made from this checkout (roles, the model catalog). Never upgrades:
-    only the controller's locked activation does. Refuses a missing database or any schema other than the release's
-    with the user-facing message. The caller owns the returned store and closes it."""
+    only the controller's locked activation does. A missing database is created here for a fresh install (see
+    _create_fresh_database); a schema other than the release's is refused with the user-facing message. The caller owns
+    the returned store and closes it."""
     db = target / 'state' / storage.DB_NAME
     if not db.exists():
-        raise LifecycleError('no controller.db yet; run autocontroller once to activate it')
+        _create_fresh_database(target)
     found = current_schema_version(target)
     if found is None:
-        raise LifecycleError('no controller.db yet; run autocontroller once to activate it')
+        raise LifecycleError(NO_DATABASE_YET)
     if found > storage.SCHEMA_VERSION:
         raise LifecycleError(f'controller.db is at schema {found}; this release supports {storage.SCHEMA_VERSION}')
     if found < storage.SCHEMA_VERSION:
@@ -79,8 +137,9 @@ def open_current_store(target: Path, *, what: str = 'roles') -> storage.Store:
 def write_role(target: Path, role: str, model, variant=None, check=None) -> None:
     """The single role write gate, shared by `autocontroller roles` and the web API. model None clears the role.
 
-    Refuses a missing database, a schema other than the release's (never upgrades here: only the controller's locked
-    activation upgrades it and imports the OMO roles, issue #118), an unknown role, or a malformed model/variant.
+    Creates a missing database for a fresh install (see _create_fresh_database). Refuses a schema other than the
+    release's: it never upgrades here, since only the controller's locked activation upgrades it and imports the OMO
+    roles (issue #118). Also refuses an unknown role or a malformed model/variant.
     check(tx), when given, runs inside the same write transaction before the row is set. A ValueError it raises refuses
     the write as LifecycleError; any other exception it raises (e.g. a ProviderRefusal) also rolls the transaction back
     and propagates unchanged to the caller.

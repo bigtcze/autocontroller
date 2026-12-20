@@ -10,7 +10,7 @@ thin client over it.
 ## The GUI
 
 The GUI is a React + TypeScript single-page app in `web/` (Mantine, TanStack Query, React Router, i18next). It has a
-login and first-run setup screen, a password change, and an authenticated shell with eleven sections in a collapsible,
+login and first-run setup screen, a password change, and an authenticated shell with twelve sections in a collapsible,
 keyboard-accessible sidebar. Light, dark and system colour schemes are available. **Overview** shows real controller,
 runtime, web and project state from the management API. **AI Providers** lists the runtime's providers (connected
 first, searchable, with a connected-only filter) and connects them with an API key or a sign-in, adds custom providers,
@@ -157,7 +157,46 @@ A fresh install has two remote defaults, **Exa** (`exa`) and **Context7** (`cont
   start or reconnect, in every live runtime location (see [SECURITY.md](SECURITY.md) for the web admin access
   boundary). Add a local server only if you would run that command yourself.
 
-Not in this page: the setup wizard (Issue #126).
+### Setup wizard
+
+**Setup** (`/setup`, also in the sidebar) takes a fresh install from the admin password to a running controller. It is a
+Mantine stepper; each step renders the page or panel that owns it, so the wizard adds no logic of its own:
+
+1. **GitHub**: the GitHub connection panel. Done when the account has every required scope.
+2. **AI providers**: the AI Providers page. Done when at least one provider is offered (configured, or connected).
+3. **Models**: the Models page. Done when the catalog has a model of an offered provider.
+4. **AI agents**: the AI Agents page. Done when all five roles have a model.
+5. **MCP servers** (optional, never blocks): the MCP Servers page. Exa and Context7 are preconfigured.
+6. **First project**: the onboarding form. Until steps 1 to 4 are done, the step shows a message that names the
+   incomplete required steps in place of the form. The server still decides: a refusal (409) is shown with its own message.
+7. **Finish**: the configured project count, the last onboarding outcome, whether the controller is running, and links
+   to Overview and Projects.
+
+The wizard stores nothing. The step it opens is the first incomplete required step, derived from server state on every
+load, so an interrupted setup resumes where it stopped without losing settings or creating duplicates. Any step can be
+reopened from the stepper. Optional services are not required. The wizard itself makes no AI call; adding the first
+project starts the same onboarding as the Projects page, which then runs AI sessions and may incur costs.
+
+A fresh install lands on the wizard after the admin account is created. An install that already has a configured project is
+not forced through the earlier steps: the wizard opens on Finish, and the Overview does not show the "Finish setup" card.
+This includes a migrated v1.x install that has projects but no web admin yet: it reaches `/setup` only after the admin is
+created, and then opens on Finish.
+
+**Fresh-install database (issue #126).** A fresh install has no `state/controller.db` until the controller starts. The first
+catalog refresh or role write from the wizard, the GUI or `autocontroller roles set` creates it, through the same atomic
+build the controller uses (origin `fresh`). That path refuses while legacy v1 JSON state is present, while an update or
+rollback is pending, while `lifecycle.lock` is held (it never waits for the lock), or while WAL/SHM leftovers exist; the
+controller then imports or recovers as before. The one-time import of OMO role settings is skipped in that case, because
+the database already exists when the controller starts. This is acceptable on a fresh install, where the roles are set
+explicitly.
+
+**Runtime reload (issue #126).** The managed runtime reads the five roles only when it starts, and a role write does not
+reload it. When onboarding starts while no controller runs and the live runtime serves older roles, it restarts the runtime
+once and waits for it to answer, before any repository change. A controller that is running is never restarted by onboarding;
+the apply step reloads roles for it.
+
+The stepper is vertical on narrow screens. It works through the same reverse-proxy setup as the rest of the GUI, with the
+one-time setup token; no SSH tunnel is needed.
 
 ### Models page
 
@@ -269,8 +308,8 @@ Onboarding (`POST /api/v1/onboarding`) adds one repository. The repository list 
 managed. The Project is either a new dedicated Project or an existing one of the owner. **Add the required-check ruleset**
 is optional and needs admin rights; it adds a ruleset and removes nothing. Setup needs an explicit confirmation that covers
 the clone, the Project, the issue import, the bootstrap issue, autonomous AI sessions that open and may merge pull requests,
-and the AI costs. The run is polled until it completes or fails. Both the connection panel and the onboarding form are
-standalone components, reused by the setup wizard (Issue #126).
+and the AI costs. The run is polled until it completes or fails. The connection panel and the onboarding form are
+standalone components; the setup wizard (below) reuses them.
 
 ### Releases
 
@@ -301,7 +340,7 @@ a 422 shows the controller's message on the form, and changes take effect after 
 [CONFIGURATION.md](CONFIGURATION.md). The advanced JSON edits the whole configuration (`PUT`, with the revision) and keeps
 stored secrets hidden.
 
-Not yet in the GUI: the setup wizard (Issue #126) and command sign-ins.
+Not yet in the GUI: command sign-ins.
 
 Scope limits: one administrator, password login, no OIDC, no multi-user or RBAC, and no second controller.
 
@@ -458,7 +497,7 @@ Base path `/api/v1`. Responses are JSON; the event stream is `text/event-stream`
 | Providers | `GET providers`, `GET`/`PUT`/`DELETE providers/{id}`, `POST providers/{id}/key`, `POST providers/{id}/oauth`, `GET`/`DELETE providers/{id}/oauth/{attempt}`, `POST providers/{id}/oauth/{attempt}/complete`, `POST providers/{id}/external`, `DELETE providers/{id}/connections/{credential}`, `POST providers/{id}/models/discover`, `GET`/`PUT provider-config` |
 | MCP servers | `GET mcp`, `PUT`/`DELETE mcp/{name}`, `GET mcp/{name}/tools`, `POST mcp/{name}/test`, `GET`/`PUT mcp-config` |
 | Apply | `POST apply` |
-| GitHub onboarding | `GET github` (gh login and scopes, never a token), `POST github/connect` (202: a device sign-in `{status: 'pending', attempt_id, code, url, expires}`, which is `gh auth login` when signed out or `gh auth refresh` when signed in with some scopes; or `{status: 'connected'}` when every scope is present), `GET`/`DELETE github/connect/{attempt}` (`{status, message}`), `GET github/repositories` (`{repositories: [{repo, default_branch, private, admin, configured}]}`), `GET github/projects?owner=`, `POST onboarding` (`{url, add_ruleset, project_number}`, 202, 409 when GitHub is not connected or a lock is held), `GET onboarding` (last `state/onboarding.json` record and unit state) |
+| GitHub onboarding | `GET github` (gh login and scopes, never a token), `POST github/connect` (202: a device sign-in `{status: 'pending', attempt_id, code, url, expires}`, which is `gh auth login` when signed out or `gh auth refresh` when signed in with some scopes; or `{status: 'connected'}` when every scope is present), `GET`/`DELETE github/connect/{attempt}` (`{status, message}`), `GET github/repositories` (`{repositories: [{repo, default_branch, private, admin, configured}]}`), `GET github/projects?owner=`, `POST onboarding` (`{url, add_ruleset, project_number}`, 202, 409 when GitHub is not connected, a lock is held, or an agent role has no model), `GET onboarding` (last `state/onboarding.json` record and unit state) |
 | Work | `GET releases` (per project: `enabled`, `release_enabled`, `decision`, and the unfinished `release` with qualification, request, version scope, notes and display-only `approval`), `GET projects/{name}/backlog` (active items with the owned `task`), `GET projects/{name}/github-releases` |
 
 Session routes return 404 for any session whose directory is outside every configured project, the same as an
@@ -479,8 +518,11 @@ the attempt. Killed gh children are reaped.
 member affiliations). Accounts with more repositories than that see only the first page, and the response does not say
 so. Only repositories the account can push to, and that are not archived, are listed.
 
-`POST onboarding` refuses with 409 while lifecycle.lock is held, while onboarding.lock is held, or while GitHub is not
-connected with every scope. It starts `onboarding.py add --yes URL` as a transient unit with the web process `PATH`;
+`POST onboarding` refuses with 409 while lifecycle.lock is held, while onboarding.lock is held, while a native agent role has
+no model, or while GitHub is not connected with every scope. The agents check only asks whether each of the five
+roles has a model stored (not whether the catalog is fresh); a default `model` in the managed config satisfies it for every
+role. The CLI `autocontroller add` does not apply this check. The 409 for unassigned agents has `error` `refused` and names
+the unassigned roles. It starts `onboarding.py add --yes URL` as a transient unit with the web process `PATH`;
 the URL must be `https://github.com/OWNER/REPO` (one validator, shared with the CLI), and `add_ruleset`/`project_number`
 are passed only as explicit consent. `--yes` skips the CLI's authorization text, so the GUI shows that text itself
 before it posts. A killed `add` can leave the record `running`; the GUI combines it with the unit state to tell a

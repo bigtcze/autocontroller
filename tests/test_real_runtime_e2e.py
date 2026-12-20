@@ -1027,7 +1027,9 @@ class WebRuntimeTests(unittest.TestCase):
         # role read both use <install_root>/state/controller.db, so no AUTOCONTROLLER_DB override is needed.
         root = self.rt.install_root
         db = root / 'state' / storage.DB_NAME
-        storage.create_database(db, origin='fresh')
+        # No database is created here: a fresh install has none until the first catalog or role write (#126 B1), so the
+        # refresh below is the first write that creates controller.db.
+        self.assertFalse(db.exists(), 'the fresh path starts without controller.db')
         self.rt.start()
         server = tws.WebServer(root, tws.free_port())
         server.__enter__()
@@ -1064,6 +1066,19 @@ class WebRuntimeTests(unittest.TestCase):
         self.assertIn('supported: high, low', json.loads(raw)['detail'])
         self.assertEqual(db.read_bytes(), before, 'a refused variant writes nothing to controller.db')
 
+        # Onboarding is refused while the native agents are unassigned. The fixture's managed config names a default
+        # `model`, which would satisfy the gate, so this phase removes it (restored below, before the launch check).
+        config = self.rt.state / 'config' / 'opencode.json'
+        fixture_doc = json.loads(config.read_text(encoding='utf-8'))
+        del fixture_doc['model']
+        config.write_text(json.dumps(fixture_doc), encoding='utf-8')
+        onboard = {'url': 'https://github.com/example-owner/one', 'add_ruleset': False, 'project_number': None}
+        status, _, raw = server.request('POST', '/api/v1/onboarding', onboard, headers=write)
+        self.assertEqual(status, 409, raw)
+        self.assertEqual(json.loads(raw)['error'], 'refused')
+        self.assertIn('explorer', json.loads(raw)['detail'])
+        self.assertFalse((root / 'systemd-run.log').exists(), 'a refused onboarding must not start a unit')
+
         status, _, raw = server.request('PUT', '/api/v1/roles/orchestrator',
                                         {'model': 'fixture/fixture-alt', 'variant': 'high'}, headers=write)
         self.assertEqual(status, 200, raw)
@@ -1079,6 +1094,15 @@ class WebRuntimeTests(unittest.TestCase):
             body = {'model': model} if variant is None else {'model': model, 'variant': variant}
             status, _, raw = server.request('PUT', f'/api/v1/roles/{role}', body, headers=write)
             self.assertEqual(status, 200, raw)
+        # All five roles are assigned: the onboarding launch is allowed now, and the fixture's default model is restored.
+        fixture_doc['model'] = 'fixture/fixture'
+        config.write_text(json.dumps(fixture_doc), encoding='utf-8')
+        status, _, raw = server.request('POST', '/api/v1/onboarding', onboard, headers=write)
+        self.assertEqual(status, 202, raw)
+        argv = json.loads((root / 'systemd-run.log').read_text(encoding='utf-8').splitlines()[0])
+        i = argv.index(str(root / 'onboarding.py'))
+        self.assertEqual(argv[i:], [str(root / 'onboarding.py'), 'add', 'https://github.com/example-owner/one', '--yes'])
+
         # The runtime reads the rows at start, so it restarts with the roles the web service just wrote.
         self.rt.stop()
         self.rt.start()

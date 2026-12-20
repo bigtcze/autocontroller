@@ -53,9 +53,19 @@ class InstallContract(unittest.TestCase):
         # B5: enabled and started before the onboarding exec or the controller enable, and a failure only warns.
         enable = self.script.index('enable --now autocontroller-web.service')
         self.assertIn('|| echo', self.script[enable:enable + 200])
-        self.assertLess(enable, self.script.index('exec python3 "$TARGET/onboarding.py" add'))
         self.assertLess(enable, self.script.index('enable --now autocontroller.service'))
         self.assertLess(self.script.index('--install-only'), enable)
+
+    def test_fresh_install_starts_only_the_runtime_and_leaves_onboarding_to_the_web_wizard(self):
+        # Fresh install (no projects): the runtime starts; the controller unit and onboarding.py are not started here.
+        fresh = self.script[self.script.rindex('\nelse\n'):]
+        self.assertIn('systemctl --user enable --now autocontroller-runtime.service', fresh)
+        self.assertNotIn('enable --now autocontroller.service', fresh)
+        self.assertNotIn('onboarding.py', fresh)
+        self.assertNotIn('exec ', fresh)
+        self.assertIn('8790', fresh)
+        self.assertIn('setup-token', fresh)
+        self.assertIn('exit 0', fresh)
 
     def test_install_only_try_restarts_the_web_unit_without_enabling_it(self):
         install_only = self.script.index('if [[ "$MODE" == --install-only ]]; then')
