@@ -779,11 +779,20 @@ def _status(entry):
     value=(entry or {}).get('status')
     return value if value in STATUSES else 'unknown'
 
+TIMESTAMP=re.compile(r'(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}(?:\.\d+)?)')
+
+def _utc(value):
+    """Engram stores SQLite-style UTC without a zone ('YYYY-MM-DD HH:MM:SS[.frac]'). Return it as ISO-8601 UTC with a
+    trailing Z so a browser never reads it as local time. Anything else (already ISO, None) passes through unchanged."""
+    if not isinstance(value,str): return value
+    match=TIMESTAMP.fullmatch(value)
+    return f'{match[1]}T{match[2]}Z' if match else value
+
 def _summary(row):
     entry=_entry(row['content']) or {}
     title=entry.get('title')
     return {'id':row['id'],'scope':row['project'],'title':title if isinstance(title,str) else row['title'],
-            'status':_status(entry),'created_at':row.get('created_at'),'updated_at':row.get('updated_at'),
+            'status':_status(entry),'created_at':_utc(row.get('created_at')),'updated_at':_utc(row.get('updated_at')),
             'revision':row['revision_count']}
 
 def _detail(row):
@@ -797,7 +806,7 @@ def _detail(row):
             'title':title if title is not None else row.get('title'),'status':_status(entry),
             'trigger':text('trigger'),'lesson':text('lesson'),'proof':text('proof'),
             'evidence':items('evidence'),'origins':items('origins'),'confirmations':items('confirmations'),
-            'created_at':row.get('created_at'),'updated_at':row.get('updated_at'),'revision':row['revision_count']}
+            'created_at':_utc(row.get('created_at')),'updated_at':_utc(row.get('updated_at')),'revision':row['revision_count']}
 
 def _query(value):
     if not isinstance(value,str) or len(value.encode())>BROWSE_QUERY_MAX or any(ord(c)<32 or ord(c)==127 for c in value):

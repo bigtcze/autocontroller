@@ -8,6 +8,7 @@ them (the failure message names the fetch/install commands).
 import base64
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -1536,6 +1537,11 @@ class MemoryBrowserEngramTests(unittest.TestCase):
         alpha = memory.scope(REPO_A)
         victim = self.by_key['alpha-01']
         detail = mgmt.memory_detail(self.install, alpha, victim)
+        # Engram stores SQLite-style UTC without a zone; the API must return an unambiguous ISO-8601 UTC string.
+        iso_utc = re.compile(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z')
+        listed = mgmt.memory_browse(self.install, scope=alpha, page_size=100)['items']
+        for value in (detail['created_at'], detail['updated_at'], listed[0]['created_at'], listed[0]['updated_at']):
+            self.assertRegex(value, iso_utc)
         self.assertEqual((detail['key'], detail['status'], detail['trigger'], detail['proof']),
                          ('alpha-01', 'confirmed', 'Trigger alpha-01', 'Proof for alpha-01'))
         self.assertEqual(len(detail['confirmations']), 1)

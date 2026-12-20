@@ -59,6 +59,7 @@ page's text search matches the title, trigger, lesson and proof only.
 Deleting is a soft delete: the record is hidden from the browser and no longer returned to agents by `search`. Writes
 are refused while the memory failure marker exists, and the page never creates records. The page reads the store through
 a read-only adapter, because Engram 3.7.2 offers no offset or cursor for listing.
+An edit keeps the record's key, which was derived from the trigger and lesson when the record was made. A later agent `record` of the edited lesson therefore does not match it by key and may create a new candidate. Shared-scope edits use the same field rules (cleaning and length limits) but not the record-time check that shared text must not name its source repository: the operator is responsible for that wording.
 
 ### Diagnostics record
 

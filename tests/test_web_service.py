@@ -518,7 +518,7 @@ class MemoryRouteTests(WebTestBase):
 
     def test_mutations_need_the_csrf_header(self):
         root, server = self.fixture_install()
-        headers, csrf = self.admin(root, server)
+        headers, _ = self.admin(root, server)
         body = {'revision': 0, 'title': 'T', 'trigger': 'T', 'lesson': 'L'}
         status, _, raw = server.request('PATCH', '/api/v1/memory/shared/1', body, headers=headers)
         self.assertEqual(status, 403, raw)
@@ -529,7 +529,7 @@ class MemoryRouteTests(WebTestBase):
 
     def test_unknown_or_malformed_scope_is_404_and_missing_store_is_503(self):
         root, server = self.fixture_install()
-        headers, csrf = self.admin(root, server)
+        headers, _ = self.admin(root, server)
         for path in ('/api/v1/memory/autocontroller-health/1', '/api/v1/memory/..%2Fetc/1',
                      '/api/v1/memory/autocontroller-repo-XYZ/1'):
             with self.subTest(path=path):
