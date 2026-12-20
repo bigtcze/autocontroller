@@ -3685,7 +3685,8 @@ def _mcp_owner(label: str, names) -> str | None:
     """The server a tool label belongs to: the longest server name whose runtime prefix the label starts with.
 
     The runtime prefixes a tool with its server name after replacing every character outside a-z, A-Z, 0-9, _ and -
-    with an underscore. Labels with no known prefix belong to no server."""
+    with an underscore. Labels with no known prefix belong to no server.
+    Overlapping names are attributed to the longest match: with `gh` and `gh_grep`, `gh_grep_searchGitHub` is `gh_grep`'s."""
     best = None
     for name in names:
         prefix = MCP_TOOL_PREFIX.sub('_', name) + '_'

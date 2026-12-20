@@ -2747,6 +2747,7 @@ class McpServerTests(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
         self.rows = []  # GET /api/mcp rows (the runtime's status per server)
+        self.labels = ['context7_resolve_library_id', 'exa_web_search_exa', 'bash']  # the throwaway session's tool labels
         self.calls = []
         self.session_deleted = []
 
@@ -2765,9 +2766,7 @@ class McpServerTests(unittest.TestCase):
         if path == '/api/session' and method == 'POST':
             return {'data': body}
         if path.startswith('/api/experimental/session/') and path.endswith('/context/usage'):
-            return {'data': {'prompt': {'tools': [{'label': 'context7_resolve_library_id'},
-                                                  {'label': 'exa_web_search_exa'},
-                                                  {'label': 'bash'}]}}}
+            return {'data': {'prompt': {'tools': [{'label': label} for label in self.labels]}}}
         raise mgmt.RuntimeUnavailable('stub has no answer for ' + path)
 
     def test_list_always_shows_the_config_and_marks_a_down_runtime(self):
@@ -2923,6 +2922,17 @@ class McpServerTests(unittest.TestCase):
         self.assertEqual(len(queries), 1, queries)
         self.assertIn('location%5Bdirectory%5D=', next(iter(queries)))
         self.assertTrue(next(iter(queries)))
+
+    def test_an_overlapping_server_name_owns_its_own_tools(self):
+        # L1: `gh` is a prefix of `gh_grep`; the longest server name owns the label, so `gh` lists none of gh_grep's tools.
+        self.write_config({'mcp': {'servers': {'gh': {'type': 'remote', 'url': 'https://example.test/gh'},
+                                               'gh_grep': {'type': 'remote', 'url': 'https://mcp.grep.app'}}}})
+        self.rows = [{'name': 'gh_grep', 'status': {'status': 'connected'}}]
+        self.labels = ['gh_grep_searchGitHub', 'gh_other']
+        with mock.patch.object(mgmt, 'runtime_call', side_effect=self.stub):
+            self.assertEqual(mgmt.mcp_tools(self.root, 'gh_grep')['tools'], ['gh_grep_searchGitHub'])
+            self.rows = [{'name': 'gh', 'status': {'status': 'connected'}}]
+            self.assertEqual(mgmt.mcp_tools(self.root, 'gh')['tools'], ['gh_other'])
 
     def test_test_polls_through_pending_until_the_runtime_settles(self):
         # The runtime reports `pending` while a connect is in flight. A test that returns on the first answer (pending)

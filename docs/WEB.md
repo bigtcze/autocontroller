@@ -168,7 +168,7 @@ Mantine stepper; each step renders the page or panel that owns it, so the wizard
 2. **AI providers**: the AI Providers page. Done when at least one provider is offered (configured, or connected).
 3. **Models**: the Models page. Done when the catalog has a model of an offered provider.
 4. **AI agents**: the AI Agents page. Done when all five roles have a model.
-5. **MCP servers** (optional, never blocks): the MCP Servers page. Exa, Context7 and Grep.app are preconfigured.
+5. **MCP servers** (optional, never blocks): the MCP Servers page. A new install comes with Exa, Context7 and Grep.app; an upgraded install keeps its own list (see "MCP Servers page" above).
 6. **First project**: the onboarding form. Until steps 1 to 4 are done, the step shows a message that names the
    incomplete required steps in place of the form. The server still decides: a refusal (409) is shown with its own message.
 7. **Finish**: the configured project count, the last onboarding outcome, whether the controller is running, and links

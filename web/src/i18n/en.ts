@@ -116,7 +116,7 @@ export const en = {
     done: 'Done',
     toDo: 'To do',
     optional: 'Optional',
-    mcpIntro: 'Exa, Context7 and Grep.app are preconfigured. Exa and Context7 work without a key, and Grep.app needs none. Skip this step if you do not need more tools.',
+    mcpIntro: 'New installs come with Exa, Context7 and Grep.app; none needs a key. Skip this step if you do not need more tools.',
     projectBlocked: 'Finish the required steps first: {{steps}}.',
     finishProjects: 'Configured projects: {{count}}.',
     finishOnboarding: 'Last repository setup: {{outcome}}.',

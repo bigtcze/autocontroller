@@ -24,7 +24,8 @@ Therefore:
   (`'*': 'allow'`), so an administrator should add only servers whose tools are acceptable to every role.
 - **Default remote MCP servers send queries to third-party public services.** Exa (`exa`), Context7 (`context7`) and Grep.app
   (`gh_grep`, public GitHub code search) are remote defaults of a new managed config. Each query an agent sends to them
-  leaves the host, so agents must not put secrets, credentials or private source code into those queries (the explorer prompt says so).
+  leaves the host, so agents must not put secrets, credentials or private source code into those queries. Every role's prompt
+  says so (`AGENTS_RULE` in `native_agents.py`), and the explorer prompt adds the Grep.app specifics.
 - Do not expose production credentials, cloud keys or deployment secrets to agents or the controller user.
 - Review the GitHub CLI account's organization policies. GitHub CLI's OAuth credentials are persistent, so use an appropriately restricted account.
 
