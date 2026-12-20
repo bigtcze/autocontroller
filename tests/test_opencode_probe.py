@@ -274,10 +274,12 @@ class ProbeAdapterTests(unittest.TestCase):
             self.ensure()
 
     def test_operator_mcp_servers_beside_the_managed_task_server_are_allowed(self):
-        # Issue #123: Exa and Context7 (and custom servers) may be configured; the probe still runs.
+        # Issue #123: Exa and Context7 (and custom servers) may be configured; issue #141: an unreachable Grep.app
+        # (failed) beside them does not refuse the probe either.
         self.mcp = [{'name': 'task', 'status': {'status': 'connected'}},
                     {'name': 'exa', 'status': {'status': 'failed'}},
-                    {'name': 'context7', 'status': {'status': 'connected'}}]
+                    {'name': 'context7', 'status': {'status': 'connected'}},
+                    {'name': 'gh_grep', 'status': {'status': 'failed'}}]
         self.ensure()
 
     def _omo_slim_global(self):

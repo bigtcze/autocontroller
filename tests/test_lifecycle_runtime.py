@@ -85,7 +85,7 @@ class InstallOnUpdateTest(RuntimeBase):
         names = self.package_names()
         self.assertTrue(any(n.startswith('opencode-2.5.1-') for n in names), names)
         self.assertTrue(any(n.startswith('engram-3.7.2-') for n in names), names)
-        for prefix in ('opencode-', 'engram-'):
+        for prefix in ('opencode-', 'engram-', 'ast-grep-'):
             pkg = next(self.world.install / 'runtime' / n for n in names if n.startswith(prefix))
             self.assertTrue((pkg / prefix.rstrip('-')).is_file())
             self.assertTrue((pkg / 'LICENSE').is_file())

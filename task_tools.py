@@ -27,7 +27,6 @@ PROTOCOL_VERSION = '2025-11-25'
 SERVER_NAME = 'autocontroller-task'
 CALLER_META = 'ai.opencode/sessionID'
 SESSION_ID_RE = re.compile(r'ses[A-Za-z0-9_]{1,128}')
-TOOL_NAMES = ('status', 'cancel')
 HTTP_TIMEOUT = 5
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 MESSAGE_PAGE = 20
@@ -258,8 +257,11 @@ def _rpc_error(mid, code, message):
     return {'jsonrpc': '2.0', 'id': mid, 'error': {'code': code, 'message': message}}
 
 
-def handle(message):
-    """The JSON-RPC response to one message, or None for a notification (no id, no reply)."""
+def handle(message, *, tools=TOOLS, call=_call, server_name=SERVER_NAME):
+    """The JSON-RPC response to one message, or None for a notification (no id, no reply).
+
+    tools and call (and the server name) let another stdio tool server reuse this protocol layer.
+    """
     # Notifications carry no id. A message without a method is a client's reply to a request this server never
     # sends, so it is not answered either.
     if 'id' not in message or 'method' not in message:
@@ -273,22 +275,22 @@ def handle(message):
         requested = params.get('protocolVersion')
         result = {'protocolVersion': requested if isinstance(requested, str) else PROTOCOL_VERSION,
                   'capabilities': {'tools': {}},
-                  'serverInfo': {'name': SERVER_NAME, 'version': '1'}}
+                  'serverInfo': {'name': server_name, 'version': '1'}}
     elif method == 'ping':
         result = {}
     elif method == 'tools/list':
-        result = {'tools': TOOLS}
+        result = {'tools': tools}
     elif method == 'tools/call':
-        if params.get('name') not in TOOL_NAMES:
+        if params.get('name') not in {tool['name'] for tool in tools}:
             return _rpc_error(mid, -32602, 'unknown tool')
-        result = _call(params)
+        result = call(params)
     else:
         return _rpc_error(mid, -32601, f'method not found: {method}')
     return {'jsonrpc': '2.0', 'id': mid, 'result': result}
 
 
-def serve(lines, out):
-    """Newline-delimited JSON-RPC over stdio; stdout carries only protocol messages."""
+def serve(lines, out, respond=handle):
+    """Newline-delimited JSON-RPC over stdio; stdout carries only protocol messages. respond answers one message."""
     for line in lines:
         if not line.strip():
             continue
@@ -297,7 +299,7 @@ def serve(lines, out):
         except ValueError:
             response = {'jsonrpc': '2.0', 'id': None, 'error': {'code': -32700, 'message': 'parse error'}}
         else:
-            response = handle(message) if isinstance(message, dict) else _rpc_error(None, -32600, 'invalid request')
+            response = respond(message) if isinstance(message, dict) else _rpc_error(None, -32600, 'invalid request')
         if response is not None:
             out.write(json.dumps(response) + '\n')
             out.flush()

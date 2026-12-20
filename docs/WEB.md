@@ -118,7 +118,8 @@ error, not an empty list.
 ### MCP Servers page
 
 The page lists the MCP servers in the managed config (`GET /api/v1/mcp`) with the runtime's own status, and edits them.
-A fresh install has two remote defaults, **Exa** (`exa`) and **Context7** (`context7`), marked **Default**.
+A fresh install has three remote defaults, **Exa** (`exa`), **Context7** (`context7`) and **Grep.app** (`gh_grep`), marked **Default**.
+An existing managed config is never rewritten, so a config from an earlier release does not gain `gh_grep` by itself: add it on this page with the name `gh_grep` and the URL `https://mcp.grep.app`.
 
 - **List.** Each server shows its type (local or remote), its status (Connected, Pending, Disabled, Failed, Needs sign-in,
   or Unknown when the runtime reports none) and the runtime's error text for a failed server. A runtime that is down
@@ -126,7 +127,7 @@ A fresh install has two remote defaults, **Exa** (`exa`) and **Context7** (`cont
   only, and are edited in advanced JSON. Refresh reloads the list.
 - **Enable switch.** Each native server has a switch. It writes the server's displayed entry with `disabled` flipped, so
   masked values come back as placeholders and the server restores the stored values.
-- **Add and edit.** A new name is 1 to 63 characters of a-z, 0-9 and hyphens; `task` is reserved. A local server takes
+- **Add and edit.** A new name is 1 to 63 characters of a-z, 0-9, hyphens and underscores, starting with a letter or digit; `task` and `ast_grep` are reserved. A local server takes
   its command one argument per line (no shell: a line is never split on spaces or quotes) and environment variables as
   key/value rows. A remote server takes its URL and header rows, a timeout in milliseconds (optional), and a "use OAuth
   sign-in" switch. OAuth is automatic unless turned off: a server with no `oauth` key keeps it absent, and the runtime
@@ -134,7 +135,8 @@ A fresh install has two remote defaults, **Exa** (`exa`) and **Context7** (`cont
   Code mode is on by default. Keys the form does not show (for example `protocol`, `pool`, `cwd`, `identity`, or an
   OAuth object set in advanced JSON) are kept on save. Every header and environment value shows only as the
   placeholder, whatever its name (`X-Custom-Pat` and `GITHUB_PAT` included), never as the real value.
-- **Exa and Context7 key (optional).** Both servers work without a key, with rate limits. For `exa` the key is sent in
+- **Exa and Context7 key (optional).** Both servers work without a key, with rate limits. Grep.app (`gh_grep`) has no key and
+  no key field. For `exa` the key is sent in
   the `x-api-key` header; for `context7` it is sent as `Authorization: Bearer <key>`. The key is stored in the private
   managed config. The page never shows it again: it says a key is stored and leaves the field empty. Typing a new key
   replaces it; **Remove key** deletes the header when you save.
@@ -166,7 +168,7 @@ Mantine stepper; each step renders the page or panel that owns it, so the wizard
 2. **AI providers**: the AI Providers page. Done when at least one provider is offered (configured, or connected).
 3. **Models**: the Models page. Done when the catalog has a model of an offered provider.
 4. **AI agents**: the AI Agents page. Done when all five roles have a model.
-5. **MCP servers** (optional, never blocks): the MCP Servers page. Exa and Context7 are preconfigured.
+5. **MCP servers** (optional, never blocks): the MCP Servers page. A new install comes with Exa, Context7 and Grep.app; an upgraded install keeps its own list (see "MCP Servers page" above).
 6. **First project**: the onboarding form. Until steps 1 to 4 are done, the step shows a message that names the
    incomplete required steps in place of the form. The server still decides: a refusal (409) is shown with its own message.
 7. **Finish**: the configured project count, the last onboarding outcome, whether the controller is running, and links
@@ -546,8 +548,8 @@ carries the phrase the owner would post (`APPROVE FEATURE RELEASE <tag> <sha>`).
 
 ### MCP servers (API and the MCP Servers page)
 
-`mcp.servers` in the managed `opencode.json` holds the MCP servers the runtime connects. A fresh install has two remote
-defaults, Exa (`exa`) and Context7 (`context7`); an operator can add a local command or a remote URL here, edit or delete
+`mcp.servers` in the managed `opencode.json` holds the MCP servers the runtime connects. A fresh install has three remote
+defaults, Exa (`exa`), Context7 (`context7`) and Grep.app (`gh_grep`); an operator can add a local command or a remote URL here, edit or delete
 any native server, and see each server's real status from the runtime.
 
 - `GET mcp` lists the managed servers. Native servers come first, then legacy flat `mcp.<name>` entries (read only: edit
@@ -555,8 +557,9 @@ any native server, and see each server's real status from the runtime.
   text, scrubbed of stored values. A runtime that is down still lists the config, with `status` null and `runtime_error`.
   A cold runtime location is polled for up to 10 s; if it stays empty, `runtime_error` says the list is not ready yet
   and `status` is null, so the config still shows.
-- `PUT mcp/{name}` validates one native entry and writes it. A name is 1 to 63 characters of a-z, 0-9 and hyphens, and
-  `task` is reserved. Only the server's own keys are accepted; `enabled` is refused (use `disabled`). Local servers need
+- `PUT mcp/{name}` validates one native entry and writes it. A name is 1 to 63 characters of a-z, 0-9, hyphens and
+  underscores, starting with a letter or digit, and `task` and `ast_grep` are reserved. Only the server's own keys are
+  accepted; `enabled` is refused (use `disabled`). Local servers need
   a non-empty `command` and may set `cwd` (text) and `environment`; remote servers need an absolute http(s) `url` with
   no userinfo and may set `identity` (the text id of an `identities` entry). An `oauth` object takes `client_id`,
   `client_secret`, `scope`, `redirect_uri`, `callback_port` (an integer from 1 to 65535) and
@@ -576,10 +579,10 @@ any native server, and see each server's real status from the runtime.
   The wait is at most about 10 s; a server still connecting shows Pending.
   A disabled server is refused (`invalid_settings`).
 - `GET`/`PUT mcp-config` edit the whole `mcp` object (advanced JSON). A stale `revision` is a conflict (409), and `task`
-  is refused. Legacy flat entries are validated only as objects; a masked URL or placeholder in them restores the
+  and `ast_grep` are refused. Legacy flat entries are validated only as objects; a masked URL or placeholder in them restores the
   stored value, as for native entries. An unchanged read-then-write keeps the stored bytes semantically equal.
 - With no managed file yet (a fresh install before its first start), the API shows and writes on the defaults, so
-  `exa` and `context7` are kept.
+  `exa`, `context7` and `gh_grep` are kept.
 
 A write never reloads the runtime: it watches the file and reconnects a changed server. MCP edits do not change the
 providers digest, so they never mark providers as pending. Remote servers register integrations `mcp_<16 hex>`; they are

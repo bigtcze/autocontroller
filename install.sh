@@ -42,7 +42,7 @@ fi
 python3 -c 'import sys; assert sys.version_info >= (3,11), "Python 3.11+ is required"'
 mkdir -p "$TARGET" "$TARGET/state" "$UNIT_DIR" "$HOME/.local/bin"
 chmod 700 "$TARGET" "$TARGET/state"
-# Pinned OpenCode and Engram packages under $TARGET/runtime, installed BEFORE any program file is copied:
+# Pinned OpenCode, Engram and ast-grep packages under $TARGET/runtime, installed BEFORE any program file is copied:
 # a failed download leaves the running install unchanged (the old program files and their packages stay).
 # Offline archives are used only when supplied explicitly or when every locked asset is present next to the
 # checkout; otherwise the pinned URLs are downloaded and verified against runtime.lock.json.
@@ -56,7 +56,7 @@ fi
 # Web service venv (hash-pinned, private to runtime/web-<sha12>): built before any program file is copied, with the
 # same failure semantics as the runtime. The web service is independent of the controller and runtime units.
 python3 "$SOURCE/management.py" web-env install --target "$TARGET"
-for file in autonomy-controller.py opencode-project-safe.py opencode_probe.py ai_quota.py release_policy.py release_artifacts.py memory.py bootstrap_policy.py github_api.py onboarding.py lifecycle.py storage.py install.sh managed_runtime.py managed-runtime-shell native_agents.py task_tools.py management.py web_app.py; do
+for file in autonomy-controller.py opencode-project-safe.py opencode_probe.py ai_quota.py release_policy.py release_artifacts.py memory.py bootstrap_policy.py github_api.py onboarding.py lifecycle.py storage.py install.sh managed_runtime.py managed-runtime-shell native_agents.py task_tools.py ast_grep_tools.py management.py web_app.py; do
  [[ "$SOURCE/$file" == "$TARGET/$file" ]] || install -m 700 "$SOURCE/$file" "$TARGET/$file"
 done
 for file in README.md config.example.json autocontroller.service autocontroller-runtime.service autocontroller-web.service web-requirements.txt runtime.lock.json LICENSE THIRD_PARTY.md; do

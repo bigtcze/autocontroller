@@ -59,7 +59,7 @@ The `required` GitHub check is the aggregate of the regression jobs. See `.githu
 | Config keys and defaults | [CONFIGURATION.md](CONFIGURATION.md) |
 | Components, gates and review protocol | [ARCHITECTURE.md](ARCHITECTURE.md) |
 | Engram memory | [MEMORY.md](MEMORY.md) |
-| Pinned OpenCode/Engram runtime, version updates | [RUNTIME.md](RUNTIME.md) |
+| Pinned OpenCode/Engram/ast-grep runtime, version updates | [RUNTIME.md](RUNTIME.md) |
 | Threat model and trust boundaries | [SECURITY.md](SECURITY.md) |
 | Update, rollback, removal and recovery | [OPERATIONS.md](OPERATIONS.md) |
 | Symptoms and fixes | [TROUBLESHOOTING.md](TROUBLESHOOTING.md) |

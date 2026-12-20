@@ -307,7 +307,7 @@ class World:
             (self.src_repo / 'runtime.lock.json').write_text(json.dumps(runtime_lock, sort_keys=True) + '\n')
             (self.src_repo / 'managed_runtime.py').write_text((ROOT / 'managed_runtime.py').read_text(encoding='utf-8'))
             (self.src_repo / 'licenses').mkdir(exist_ok=True)
-            for name in ('opencode', 'engram'):
+            for name in runtime_lock['components']:
                 (self.src_repo / 'licenses' / f'{name}.txt').write_text(f'MIT {name}\n')
         git(self.src_repo, 'add', '-A')
         git(self.src_repo, 'commit', '-q', '-m', text)

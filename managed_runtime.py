@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Managed OpenCode/Engram runtime launcher (issue #117).
 
-Runs the pinned OpenCode and Engram packages from ``runtime/`` under the checkout or
+Runs the pinned OpenCode, Engram and ast-grep packages from ``runtime/`` under the checkout or
 install root, isolated from personal OpenCode installs: a dedicated HOME/XDG tree under
 the runtime state directory, an inline config with no floating plugins and no auto-update,
 and a per-runtime server password. Stdlib only.
@@ -24,6 +24,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import zipfile
 import threading
 import time
 import urllib.request
@@ -31,7 +32,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 LOCK_NAME = 'runtime.lock.json'
-COMPONENTS = ('opencode', 'engram')
+COMPONENTS = ('opencode', 'engram', 'ast-grep')
 PLATFORM = 'linux-amd64'
 SCHEMA = 1
 HEX64 = re.compile(r'[0-9a-f]{64}')
@@ -46,11 +47,15 @@ ENV_STATE = 'AUTOCONTROLLER_RUNTIME_STATE'
 ENV_PORT = 'AUTOCONTROLLER_RUNTIME_PORT'
 ENV_DB = 'AUTOCONTROLLER_DB'
 TASK_TOOLS_NAME = 'task_tools.py'
-# Remote MCP servers written into a new managed config (issue #123). Remote servers run no local process. Existing
-# managed configs are never rewritten, so an administrator's edits and removals persist.
+AST_GREP_TOOLS_NAME = 'ast_grep_tools.py'
+# MCP server names the managed config owns. An operator entry under any of them is refused (single source).
+MANAGED_MCP_NAMES = frozenset({'task', 'ast_grep'})
+# Remote MCP servers written into a new managed config (issue #123; gh_grep is issue #141). Remote servers run no local
+# process. Existing managed configs are never rewritten, so an administrator's edits and removals persist.
 DEFAULT_MCP_SERVERS = {
     'exa': {'type': 'remote', 'url': 'https://mcp.exa.ai/mcp'},
     'context7': {'type': 'remote', 'url': 'https://mcp.context7.com/mcp'},
+    'gh_grep': {'type': 'remote', 'url': 'https://mcp.grep.app'},
 }
 SHELL_NAME = 'managed-runtime-shell'
 PASSTHROUGH_REFUSED = frozenset({'serve', 'web', 'service', 'upgrade', 'uninstall'})
@@ -123,8 +128,11 @@ def _check_component(name: str, comp, root: Path | None) -> dict:
     version, tag = comp['version'], comp['tag']
     if not isinstance(version, str) or not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', version):
         _fail(f'{origin}: version must be X.Y.Z')
-    if tag != f'v{version}':
-        _fail(f'{origin}: tag must equal v{version}')
+    # A bare version tag is allowed only where the url names it (ast-grep is tagged 0.51.4); every other component
+    # uses v{version}.
+    bare_ok = isinstance(comp.get('url'), str) and f'/releases/download/{version}/' in comp['url']
+    if tag != f'v{version}' and not (bare_ok and tag == version):
+        _fail(f'{origin}: tag must equal v{version}, or the bare {version} when its url names that tag')
     for key in ('archive_sha256', 'binary_sha256'):
         if not isinstance(comp[key], str) or not HEX64.fullmatch(comp[key]):
             _fail(f'{origin}: {key} must be 64 lowercase hex digits')
@@ -166,7 +174,7 @@ def validate_lock_doc(doc, root: Path | None = None) -> dict:
 
 
 def load_lock(root: Path = ROOT) -> dict:
-    """Strictly validate runtime.lock.json (schema 1, linux-amd64, exactly the two pinned components)."""
+    """Strictly validate runtime.lock.json (schema 1, linux-amd64, exactly the pinned COMPONENTS)."""
     path = Path(root) / LOCK_NAME
     try:
         doc = json.loads(path.read_text(encoding='utf-8'))
@@ -238,7 +246,10 @@ def _archive_bytes(comp: dict, archives: Path | None, download) -> bytes:
 
 
 def _extract_member(data: bytes, comp: dict, dest: Path) -> None:
-    """Write only the regular file named `member` from the tar.gz; other members are ignored."""
+    """Write only the regular file named `member` from the release archive (tar.gz or zip)."""
+    if comp['asset'].endswith('.zip'):
+        _extract_zip_member(data, comp, dest)
+        return
     import io
     found = None
     try:
@@ -262,6 +273,28 @@ def _extract_member(data: bytes, comp: dict, dest: Path) -> None:
             with open(dest, 'wb') as out:
                 shutil.copyfileobj(handle, out, 1024 * 1024)
     except (tarfile.TarError, EOFError) as exc:
+        raise ManagedRuntimeError(f'cannot read {comp["asset"]}: {exc}') from exc
+
+
+def _extract_zip_member(data: bytes, comp: dict, dest: Path) -> None:
+    """Write only the regular file named `member` from the zip; other members are ignored (same rules as tar)."""
+    import io
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as zf:
+            matches = [info for info in zf.infolist() if info.filename == comp['member']]
+            if not matches:
+                _fail(f'archive has no member {comp["member"]}')
+            if len(matches) > 1:
+                _fail(f'duplicate archive member: {comp["member"]}')
+            info = matches[0]
+            mode = info.external_attr >> 16
+            if info.is_dir() or (mode and not stat.S_ISREG(mode)):
+                _fail(f'archive member is not a regular file: {comp["member"]}')
+            if info.file_size != comp['binary_size'] or info.file_size > MAX_MEMBER_BYTES:
+                _fail(f'archive member has the wrong size: {comp["member"]}')
+            with zf.open(info) as handle, open(dest, 'wb') as out:
+                shutil.copyfileobj(handle, out, 1024 * 1024)
+    except (zipfile.BadZipFile, EOFError, NotImplementedError) as exc:
         raise ManagedRuntimeError(f'cannot read {comp["asset"]}: {exc}') from exc
 
 
@@ -502,8 +535,13 @@ def check_config_doc(doc, name: str) -> None:
             _fail(f'managed runtime refuses {key} entries for native roles in {name}: '
                   f'{", ".join(clash)} (the managed definitions are authoritative)')
     mcp = doc.get('mcp')
-    if isinstance(mcp, dict) and ('task' in mcp or (isinstance(mcp.get('servers'), dict) and 'task' in mcp['servers'])):
-        _fail(f'managed runtime refuses an mcp "task" entry in {name}: the managed task server is authoritative')
+    if isinstance(mcp, dict):
+        servers = mcp.get('servers') if isinstance(mcp.get('servers'), dict) else {}
+        clash = sorted(MANAGED_MCP_NAMES & (set(mcp) | set(servers)))
+        if clash:
+            _fail(f'managed runtime refuses mcp entries {", ".join(clash)} in {name}: '
+                  'the managed servers are authoritative; rename or remove the operator entry '
+                  '(see docs/RUNTIME.md "Upgrading from a hand-edited mcp.ast_grep entry")')
     if 'update' in doc and doc['update'] != 'disable':
         _fail(f'managed runtime requires update "disable" in {name}')
 
@@ -545,7 +583,10 @@ def managed_env(base_env, root: Path = ROOT, *, write_tool_env: bool = False, ro
         'agents': _controller_agents(),
         # Read-only status and interrupt-only cancel for the orchestrator's own child sessions (task_tools.py).
         'mcp': {'task': {'type': 'local', 'command': [sys.executable, str(Path(root) / TASK_TOOLS_NAME)],
-                         'codemode': False}},
+                         'codemode': False},
+                # Read-only structural search with the pinned ast-grep binary (ast_grep_tools.py, issue #141).
+                'ast_grep': {'type': 'local', 'command': [sys.executable, str(Path(root) / AST_GREP_TOOLS_NAME)],
+                             'codemode': False}},
     }
     env.update({
         # Always set, so managed-runtime-shell finds tool-env on the default state path too.

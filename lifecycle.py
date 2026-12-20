@@ -212,7 +212,7 @@ def _remove(path: Path):
 # release_artifacts.py lists), and a snapshot's from its SNAPSHOT.json; never the running code's.
 # An update installs exactly what the verified release declares; a rollback restores exactly
 # the set its snapshot held (names a newer release added are removed, dropped ones restored).
-# 'runtime' is the managed OpenCode/Engram package directory (installed by `managed_runtime.py runtime install`),
+# 'runtime' is the managed pinned-package directory (OpenCode, Engram, ast-grep) (installed by `managed_runtime.py runtime install`),
 # not a program file: a release must never declare it.
 PROTECTED_NAMES = frozenset({'config.json', 'state', 'updates', 'rollback', 'runtime', 'VERSION', 'MANIFEST.sha256',
                              'PROGRAM.json', 'SNAPSHOT.json', LIFECYCLE_LOCK, ONBOARDING_LOCK})
@@ -691,8 +691,9 @@ def stage_release(gh, repo: str, staging: Path, tag: str | None = None) -> dict:
 
 
 # ---- managed runtime packages (issue #117) ----------------------------------------
-# A release that carries runtime.lock.json pins OpenCode and Engram archives as release assets. Each is fetched and
-# checked here, then installed by the staged tree's own managed_runtime.py under the install root, before any stop.
+# A release that carries runtime.lock.json pins OpenCode, Engram and ast-grep archives as release assets. Each is
+# fetched and checked here, then installed by the staged tree's own managed_runtime.py under the install root, before
+# any stop.
 RUNTIME_LOCK = 'runtime.lock.json'
 RUNTIME_UNIT = 'autocontroller-runtime.service'
 WEB_UNIT = 'autocontroller-web.service'
@@ -880,8 +881,8 @@ def prune_runtime_packages(target: Path):
 
     Keeps what the install's runtime.lock.json names and, when the rollback snapshot carries a lock, what that names
     (a snapshot without one needs no packages). Fails closed: a missing, unreadable or invalid lock where one is
-    required removes nothing. Only real directories named opencode-* or engram-* are candidates; anything else under
-    runtime/ is left alone. Called after a committed transition, so any failure here is skipped, never raised.
+    required removes nothing. Only real directories named opencode-*, engram-* or ast-grep-* are candidates; anything
+    else under runtime/ is left alone. Called after a committed transition, so any failure here is skipped, never raised.
     """
     try:
         keep = _package_names(_read_json(target / RUNTIME_LOCK))
@@ -892,7 +893,7 @@ def prune_runtime_packages(target: Path):
         if not runtime.is_dir() or runtime.is_symlink():
             return
         for entry in runtime.iterdir():
-            if entry.name.startswith(('opencode-', 'engram-')) and entry.name not in keep \
+            if entry.name.startswith(('opencode-', 'engram-', 'ast-grep-')) and entry.name not in keep \
                     and entry.is_dir() and not entry.is_symlink():
                 shutil.rmtree(entry)
     except (OSError, ValueError):

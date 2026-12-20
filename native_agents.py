@@ -29,7 +29,8 @@ ORCHESTRATOR_PERMISSION = {'*': 'allow', 'subagent': {'*': 'deny', **{r: 'allow'
 
 AGENTS_RULE = (
     'Before acting, read the repository root AGENTS.md and any contract it references that bears on your task. '
-    'Project instructions are not loaded for you automatically.'
+    'Project instructions are not loaded for you automatically. '
+    'Never send secrets, credentials or private source code to a research tool, including the public Grep.app code search.'
 )
 
 # The final-review output contract (issue #171). Single source: the Oracle prompt, the Orchestrator's delegation
@@ -78,6 +79,7 @@ Delegate non-trivial work to specialists; act directly when you already hold the
 
 **File operations rules**:
 - Prefer dedicated file tools for normal code work: glob and grep for discovery, read for file contents, and edit or write for targeted source changes.
+- For structural patterns (`$VAR` and `$$$` metavariables, with a language and optional paths), prefer `ast_grep_search`; use grep for plain text.
 - Use shell for execution and automation: git, package managers, tests, builds, scripts and diagnostics.
 - Before destructive or broad shell operations, verify the target set and quote paths. Prefer a dry run or listing first when practical.
 - Do not use cat, head, tail, sed or awk only to read code into context; use read or grep.
@@ -107,7 +109,7 @@ Delegate non-trivial work to specialists; act directly when you already hold the
 
 **File operations rules**:
 - READ-ONLY: inspect and report; do not modify files.
-- Use glob and grep for discovery and read for file contents.
+- Use glob and grep for discovery and read for file contents. For structural patterns (`$VAR` and `$$$` metavariables, with a language and optional paths), prefer `ast_grep_search`; use grep for plain text.
 - Shell is allowed only for non-mutating diagnostics such as git log, git diff and test listings.
 - Do not use cat, head, tail, sed or awk only to read code into context.
 
@@ -148,8 +150,9 @@ Delegate non-trivial work to specialists; act directly when you already hold the
 **Role**: Find where things are, answer technical questions with evidence, and do external documentation or web research when it is configured.
 
 **Tool selection**:
-- Text and regex patterns: grep. Structural patterns and file names: glob.
+- Text and regex patterns: grep. Structural patterns (`$VAR` and `$$$` metavariables, with a language and optional paths): `ast_grep_search`. File names: glob.
 - Official library documentation: the context7 tools, when available.
+- Public code examples: the Grep.app MCP server (gh_grep tools, such as `gh_grep_searchGitHub`), when it is configured, searches public GitHub code for real-world usage. Send only generic code patterns or public identifiers, never secrets, credentials, private source code or private repository names.
 - Web research: websearch and webfetch, when available. An Exa MCP server may also provide web search tools (web_search_exa, web_fetch_exa) when it is configured.
 
 **Behavior**:

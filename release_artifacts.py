@@ -31,7 +31,7 @@ EXECUTABLE_PROGRAM_FILES = ('autonomy-controller.py', 'opencode-project-safe.py'
                             'release_policy.py', 'release_artifacts.py', 'memory.py', 'bootstrap_policy.py',
                             'github_api.py', 'onboarding.py', 'lifecycle.py', 'storage.py', 'install.sh',
                             'managed_runtime.py', 'managed-runtime-shell', 'native_agents.py', 'task_tools.py',
-                            'management.py', 'web_app.py')
+                            'ast_grep_tools.py', 'management.py', 'web_app.py')
 DATA_PROGRAM_FILES = ('README.md', 'config.example.json', 'autocontroller.service', 'autocontroller-runtime.service',
                       'autocontroller-web.service', 'web-requirements.txt', 'runtime.lock.json', 'LICENSE',
                       'THIRD_PARTY.md')

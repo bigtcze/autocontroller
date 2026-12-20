@@ -9,7 +9,9 @@ import gzip
 import hashlib
 import io
 import json
+import stat
 import tarfile
+import zipfile
 from pathlib import Path
 
 import release_artifacts as ra
@@ -18,8 +20,9 @@ import release_artifacts as ra
 LOCK_ASSETS = {
     'opencode': ('opencode-linux-x64.tar.gz', 'opencode', 'licenses/opencode.txt'),
     'engram': ('engram_3.7.2_linux_amd64.tar.gz', 'engram', 'licenses/engram.txt'),
+    'ast-grep': ('app-x86_64-unknown-linux-gnu.zip', 'ast-grep', 'licenses/ast-grep.txt'),
 }
-VERSIONS = {'opencode': '2.5.1', 'engram': '3.7.2'}
+VERSIONS = {'opencode': '2.5.1', 'engram': '3.7.2', 'ast-grep': '0.51.4'}
 COMMIT = 'a' * 40
 
 
@@ -37,6 +40,15 @@ def _tar_gz(member: str, body: bytes) -> bytes:
     return buf.getvalue()
 
 
+def _zip(member: str, body: bytes) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, 'w', zipfile.ZIP_DEFLATED) as zf:
+        info = zipfile.ZipInfo(member)
+        info.external_attr = (stat.S_IFREG | 0o755) << 16
+        zf.writestr(info, body)
+    return buf.getvalue()
+
+
 def runtime_packages(text: str = '') -> tuple[dict[str, bytes], dict]:
     """(component -> fake archive bytes, lock document pinning them). `text` changes every binary's bytes."""
     archives: dict[str, bytes] = {}
@@ -44,12 +56,13 @@ def runtime_packages(text: str = '') -> tuple[dict[str, bytes], dict]:
     for name, (asset, member, license_file) in LOCK_ASSETS.items():
         version = VERSIONS[name]
         body = f'{name} {version} fake binary {text}\n'.encode()
-        data = _tar_gz(member, body)
+        data = _zip(member, body) if asset.endswith('.zip') else _tar_gz(member, body)
         archives[name] = data
+        tag = version if name == 'ast-grep' else f'v{version}'
         components[name] = {
-            'version': version, 'tag': f'v{version}', 'source': f'https://github.com/example-owner/{name}',
+            'version': version, 'tag': tag, 'source': f'https://github.com/example-owner/{name}',
             'commit': 'b' * 40, 'asset': asset,
-            'url': f'https://github.com/example-owner/{name}/releases/download/v{version}/{asset}',
+            'url': f'https://github.com/example-owner/{name}/releases/download/{tag}/{asset}',
             'archive_sha256': _sha(data), 'archive_size': len(data),
             'member': member, 'binary_sha256': _sha(body), 'binary_size': len(body),
             'license': 'MIT', 'license_file': license_file,

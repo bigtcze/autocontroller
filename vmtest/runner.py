@@ -23,6 +23,7 @@ INTEGRATION = {
         'systemd user manager with lingering, logout and reboot',
         'Engram from the pinned runtime bundle (runtime.lock.json, SHA256 verified; installed by managed_runtime)',
         'OpenCode from the pinned runtime bundle, run by autocontroller-runtime.service; no provider, no model session',
+        'ast-grep from the pinned runtime bundle (runtime.lock.json, SHA256 verified; installed by managed_runtime)',
     ],
     'stand_in': [
         'GitHub CLI for controller runtime: deterministic fake, no GitHub API calls',

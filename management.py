@@ -3194,8 +3194,11 @@ def patch_settings(install_root: Path, revision: str, changes) -> dict:
 # Native `mcp.servers.<name>` entries of the managed config. The runtime watches the file and reconnects a changed
 # server without a restart, so MCP writes never call /api/location/reload and never change providers_digest.
 
-MCP_NAME = re.compile(r'[a-z0-9][a-z0-9-]{0,62}')
-MCP_RESERVED = 'task'
+MCP_NAME = re.compile(r'[a-z0-9][a-z0-9_-]{0,62}')
+def _mcp_reserved() -> frozenset:
+    """The MCP server names the managed runtime owns (managed_runtime.MANAGED_MCP_NAMES, single-sourced)."""
+    import managed_runtime
+    return managed_runtime.MANAGED_MCP_NAMES
 MCP_KEYS = frozenset({'type', 'command', 'cwd', 'environment', 'url', 'headers', 'identity', 'oauth', 'timeout',
                       'disabled', 'codemode', 'pool', 'protocol'})
 MCP_OAUTH_KEYS = frozenset({'client_id', 'client_secret', 'scope', 'redirect_uri', 'callback_port',
@@ -3309,10 +3312,10 @@ def _mcp_entry(name: str, entry) -> dict:
 
 
 def _mcp_name(value) -> str:
-    if value == MCP_RESERVED:
-        raise McpError('the name "task" is reserved for the managed task server')
+    if value in _mcp_reserved():
+        raise McpError(f'the name "{value}" is reserved for a managed MCP server')
     if not isinstance(value, str) or not MCP_NAME.fullmatch(value):
-        raise McpError('a server name is 1-63 characters of a-z, 0-9 and hyphens')
+        raise McpError('a server name is 1-63 characters of a-z, 0-9, hyphens and underscores')
     return value
 
 
@@ -3522,7 +3525,7 @@ def mcp_list(install_root: Path) -> dict:
         rows, runtime_error = {}, str(exc)
     servers = []
     for name in sorted(native):
-        if name == MCP_RESERVED:
+        if name in _mcp_reserved():
             continue
         servers.append(_mcp_view(name, native[name], _mcp_status_of(rows.get(name), native[name])))
     for name in sorted(legacy):
@@ -3583,8 +3586,8 @@ def _mcp_display_config(mcp: dict) -> dict:
 
 def mcp_put(install_root: Path, name: str, body) -> dict:
     """PUT mcp/{name}: create or replace one native server. Every other key and every legacy entry survives."""
-    if name == MCP_RESERVED:
-        raise McpError('the name "task" is reserved for the managed task server')
+    if name in _mcp_reserved():
+        raise McpError(f'the name "{name}" is reserved for a managed MCP server')
     with _provider_write_lock():
         raw, doc = _read_managed(install_root)
         servers = dict(_mcp_servers(doc))
@@ -3605,7 +3608,7 @@ def mcp_delete(install_root: Path, name: str) -> dict:
     with _provider_write_lock():
         raw, doc = _read_managed(install_root)
         servers = dict(_mcp_servers(doc))
-        if name == MCP_RESERVED or name not in servers:
+        if name in _mcp_reserved() or name not in servers:
             raise NotFound(f'no MCP server named {name}')
         del servers[name]
         _write_managed(install_root, {**doc, 'mcp': {**(doc.get('mcp') or {}), 'servers': servers}}, expected_raw=raw)
@@ -3637,8 +3640,9 @@ def mcp_config_write(install_root: Path, revision: str, mcp) -> dict:
         servers = mcp.get('servers', {})
         if not isinstance(servers, dict):
             raise SettingsError('mcp.servers must be a JSON object')
-        if MCP_RESERVED in servers or MCP_RESERVED in mcp:
-            raise SettingsError('mcp "task" is reserved for the managed task server')
+        reserved = _mcp_reserved()
+        if reserved & (set(servers) | set(mcp)):
+            raise SettingsError(f'mcp names {" and ".join(sorted(reserved))} are reserved for managed MCP servers')
         current_servers = current.get('servers') if isinstance(current.get('servers'), dict) else {}
         restored_servers = {}
         for name, entry in servers.items():
@@ -3681,7 +3685,8 @@ def _mcp_owner(label: str, names) -> str | None:
     """The server a tool label belongs to: the longest server name whose runtime prefix the label starts with.
 
     The runtime prefixes a tool with its server name after replacing every character outside a-z, A-Z, 0-9, _ and -
-    with an underscore. Labels with no known prefix belong to no server."""
+    with an underscore. Labels with no known prefix belong to no server.
+    Overlapping names are attributed to the longest match: with `gh` and `gh_grep`, `gh_grep_searchGitHub` is `gh_grep`'s."""
     best = None
     for name in names:
         prefix = MCP_TOOL_PREFIX.sub('_', name) + '_'
@@ -3692,7 +3697,7 @@ def _mcp_owner(label: str, names) -> str | None:
 
 def _mcp_legacy_names(mcp: dict) -> set:
     """The flat `mcp.<name>` server entries: every key except the runtime settings and the reserved task server."""
-    return {k for k in mcp if k not in MCP_SETTING_KEYS and k != MCP_RESERVED}
+    return {k for k in mcp if k not in MCP_SETTING_KEYS and k not in _mcp_reserved()}
 
 
 def _mcp_entry_of(doc: dict, name: str):
@@ -3710,7 +3715,7 @@ def _mcp_entry_of(doc: dict, name: str):
 def _mcp_known_names(doc: dict) -> set:
     """Every configured server name: native servers and legacy entries (the reserved task server is excluded)."""
     mcp = doc.get('mcp') if isinstance(doc.get('mcp'), dict) else {}
-    return (set(_mcp_servers(doc)) | _mcp_legacy_names(mcp)) - {MCP_RESERVED}
+    return (set(_mcp_servers(doc)) | _mcp_legacy_names(mcp)) - _mcp_reserved()
 
 
 def _mcp_tool_labels(install_root: Path, session_id: str, location_query: str) -> list:
@@ -3767,7 +3772,7 @@ def mcp_test(install_root: Path, name: str) -> dict:
     connection) is left to the status poll below. A runtime that is down still fails the poll with a 503."""
     raw, doc = _read_managed(install_root)
     servers = _mcp_servers(doc)
-    if name not in servers or name == MCP_RESERVED:
+    if name not in servers or name in _mcp_reserved():
         raise NotFound(f'no MCP server named {name}')
     entry = _mcp_entry_of(doc, name)
     if entry.get('disabled') is True:

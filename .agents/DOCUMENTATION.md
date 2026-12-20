@@ -9,7 +9,7 @@
   page: `INSTALLATION.md`, `USAGE.md`, `CONFIGURATION.md` (owns the config
   reference), `ARCHITECTURE.md` (components, operating model, enforced versus
   prompt-directed behaviour, review protocol), `MEMORY.md`, `RUNTIME.md`
-  (pinned OpenCode/Engram runtime and its version update procedure), `SECURITY.md`,
+  (pinned OpenCode/Engram/ast-grep runtime and its version update procedure), `SECURITY.md`,
   `OPERATIONS.md`, `TROUBLESHOOTING.md`, `DEVELOPMENT.md`, `VALIDATION.md`
   (release-readiness evidence and limitations), and `WEB.md` (the optional web
   service: install, `web` keys, security model, API, apply). `E2E_TESTING.md`,
