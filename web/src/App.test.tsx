@@ -190,14 +190,14 @@ describe('overview and navigation', () => {
     expect(screen.queryByText('Not available yet')).toBeNull();
   });
 
-  it('exposes all twelve navigation entries, Setup included, with accessible names', async () => {
+  it('exposes all thirteen navigation entries, Setup and Memory included, with accessible names', async () => {
     mockApi(SIGNED_IN);
     renderApp(<App />);
     const nav = await screen.findByRole('navigation', { name: /main navigation/i });
     const names = within(nav).getAllByRole('link').map((link) => link.textContent);
     expect(names).toEqual([
       'Overview', 'Setup', 'Projects', 'Sessions', 'AI Agents', 'AI Providers', 'Models', 'MCP Servers', 'Logs',
-      'Troubleshooting', 'Releases', 'Settings',
+      'Memory', 'Troubleshooting', 'Releases', 'Settings',
     ]);
   });
 

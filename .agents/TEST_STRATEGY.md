@@ -35,7 +35,13 @@ Git config, removes GitHub/provider tokens, and puts failing shims for `gh`,
   apply launch timeout) and `tests/test_web_service.py` (HTTP against the real
   `web_app.py` process, with fake `systemctl` and `systemd-run` shims first on
   PATH). `tests/test_real_runtime_e2e.py` (`WebRuntimeTests`) runs the API
-  against the pinned OpenCode offline. The web tests need the private venv
+  against the pinned OpenCode offline. The memory browser (#137) has two layers:
+  `tests/test_web_service.py` (`MemoryRouteTests`: the HTTP contract, CSRF on mutations, bounds (422), and 503 without
+  a store; 401 comes from the generic every-route session test) and `tests/test_real_runtime_e2e.py`
+  (`MemoryBrowserEngramTests` against the pinned Engram: pagination, isolation, removed-project labels, validation,
+  identity-preserving edits including shared, stale-revision conflict, delete excluded from agent search, feedback and
+  search on a deleted learning, and failure-marker or outage refusal). The GUI page has a focused Vitest suite
+  (`web/src/pages/MemoryPage.test.tsx`). The web tests need the private venv
   (`python3 management.py web-env install`) and fail with that command when it
   is missing.
 - **Repository contracts**: `tests/test_repository_contracts.py` checks this

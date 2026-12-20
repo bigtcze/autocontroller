@@ -16,6 +16,7 @@ import os
 import re
 import secrets
 import shutil
+import sqlite3
 import stat as stat_module
 import subprocess
 import sys
@@ -765,6 +766,124 @@ def engram(install_root: Path) -> dict:
     # `phase` is copied from the health file, which lifecycle does not type-check: a non-string reads as unknown.
     doc = {**doc, 'phase': _text(doc.get('phase'))}
     return _scrub_value(doc, _runtime_secrets(install_root))
+
+
+class MemoryUnavailable(ManagementError):
+    """The memory store or Engram cannot serve the request now: the adapter answers 503 memory_unavailable."""
+
+
+class MemoryConflict(ManagementError):
+    """The learning changed since it was loaded, or Engram refused the write as a conflict: the adapter answers 409."""
+
+
+def _memory_scope(scope: str) -> str:
+    import memory
+    if not memory.valid_scope(scope):
+        raise NotFound('unknown memory scope')
+    return scope
+
+
+def _memory_call(fn, *args, **kwargs):
+    """Run one memory operation and map its failures. Engram's 4xx answers stay refusals; outages and integrity
+    failures fail closed as memory_unavailable. Nothing here starts Engram or writes outside the memory layer."""
+    import memory
+    try:
+        return fn(*args, **kwargs)
+    except memory.Refused as exc:
+        if exc.status == 404:
+            raise NotFound('no such learning in this scope') from exc
+        if exc.status == 409:
+            raise MemoryConflict('learning changed since it was loaded; reload and retry') from exc
+        raise ManagementError(str(exc)) from exc
+    except memory.StoreUnavailable as exc:
+        raise MemoryUnavailable(str(exc)) from exc
+    except memory.MemoryError as exc:
+        raise MemoryUnavailable('Engram is unavailable or refused the memory request; retry later or check the Engram section on the Troubleshooting page') from exc
+
+
+def _scope_labels(install_root: Path) -> dict:
+    """scope id -> {repo, removed} for every repository in config.json and controller.db (removed projects included).
+    Read-only; an unreadable config or database leaves the labels unknown rather than failing the page."""
+    import memory
+    import storage
+    labels: dict = {}
+    doc = _json_file(install_root / 'config.json')
+    for entry in (doc.get('projects') if isinstance(doc, dict) else None) or []:
+        if isinstance(entry, dict) and isinstance(entry.get('repo'), str):
+            labels.setdefault(memory.scope(entry['repo']), {'repo': entry['repo'], 'removed': False})
+    try:
+        store = storage.Store(install_root / 'state' / storage.DB_NAME, readonly=True)
+        try:
+            for row in store.load_projects():
+                if isinstance(row.get('repo'), str):
+                    labels.setdefault(memory.scope(row['repo']),
+                                      {'repo': row['repo'], 'removed': row.get('removed_at') is not None})
+        finally:
+            store.close()
+    except (storage.StorageError, sqlite3.Error):
+        pass
+    return labels
+
+
+def _scope_views(labels: dict, scopes: list) -> list[dict]:
+    import memory
+    views = []
+    for scope in scopes:
+        if scope == memory.SHARED:
+            views.append({'id': scope, 'label': 'shared', 'repo': None, 'removed': False})
+            continue
+        known = labels.get(scope)
+        views.append({'id': scope, 'label': known['repo'] if known else 'unknown repository',
+                      'repo': known['repo'] if known else None, 'removed': known['removed'] if known else False})
+    return views
+
+
+def memory_browse(install_root: Path, *, scope=None, status=None, q=None, page=1, page_size=25) -> dict:
+    """One page of knowledge records (read-only). `scope` None means every present scope."""
+    import memory
+    if scope is not None:
+        scope = _memory_scope(scope)
+    try:
+        result = _memory_call(memory.browse, install_root / 'state', scope=scope, status=status, query=q,
+                              page=page, page_size=page_size)
+    except ValueError as exc:
+        raise ManagementError(str(exc)) from exc
+    labels = _scope_labels(install_root)
+    by_scope = {view['id']: view['label'] for view in _scope_views(labels, result['scopes'])}
+    for item in result['items']:
+        item['repo'] = by_scope[item['scope']]
+    result['scopes'] = _scope_views(labels, result['scopes'])
+    return result
+
+
+def memory_detail(install_root: Path, scope: str, ident: int) -> dict:
+    import memory
+    scope = _memory_scope(scope)
+    try:
+        found = _memory_call(memory.detail, install_root / 'state', scope, ident)
+    except ValueError as exc:
+        raise ManagementError(str(exc)) from exc
+    if found is None:
+        raise NotFound('no such learning in this scope')
+    return found
+
+
+def memory_update(install_root: Path, scope: str, ident: int, body: dict) -> dict:
+    import memory
+    scope = _memory_scope(scope)
+    try:
+        return _memory_call(memory.update, install_root / 'state', scope, ident, body)
+    except ValueError as exc:
+        raise ManagementError(str(exc)) from exc
+
+
+def memory_delete(install_root: Path, scope: str, ident: int, revision: int) -> dict:
+    import memory
+    scope = _memory_scope(scope)
+    try:
+        return _memory_call(memory.delete, install_root / 'state', scope, ident, revision)
+    except ValueError as exc:
+        raise ManagementError(str(exc)) from exc
 
 
 def _log_folder(install_root: Path, name: str) -> Path | None:

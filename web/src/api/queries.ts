@@ -1,4 +1,4 @@
-import { useInfiniteQuery, useMutation, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
+import { keepPreviousData, useInfiniteQuery, useMutation, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { ApiError, api, csrfHeaders, unwrap, type CsrfResponse, type EngramResponse, type ProjectsResponse,
   type ProviderConfigResponse, type ProviderOauthStart, type ProviderOauthState, type ProviderWrite,
   type ModelsResponse, type McpConfigResponse, type McpListResponse, type McpTestResponse, type McpToolsResponse,
@@ -8,7 +8,8 @@ import { ApiError, api, csrfHeaders, unwrap, type CsrfResponse, type EngramRespo
   type RecoveryResponse, type ReleasesResponse, type GithubReleasesResponse, type SettingsResponse,
   type ApplyLaunch, type DiagnosticsResponse, type RecoveryRequestResponse, type SessionListResponse,
   type SessionDetailResponse, type SessionMessagesResponse, type SessionDiffResponse, type TroubleshootingResponse,
-  type LogsResponse } from './client';
+  type LogsResponse, type MemoryDeletedResponse, type MemoryDetailResponse, type MemoryEdit, type MemoryListResponse,
+  type MemoryStatus } from './client';
 
 export const queryKeys = {
   setup: ['setup'] as const,
@@ -903,5 +904,77 @@ export function useLogFollow(
     refetchInterval: options.pace,
     refetchIntervalInBackground: false,
     retry: false,
+  });
+}
+
+// ---- memory browser (issue #137). Reads are server-side paged; a mutation refreshes the list and the open record.
+// A 409 means the record changed since it was loaded, so the caller reloads it (the write is never replayed).
+
+/** The filters of one list page. Undefined values are omitted from the request. */
+export type MemoryQuery = {
+  scope?: string;
+  status?: MemoryStatus;
+  q?: string;
+  page: number;
+  pageSize: number;
+};
+
+export const MEMORY_QUERY_ROOT = ['memory'] as const;
+
+/** One page of knowledge records, paged and filtered on the server. */
+export function useMemoryList(query: MemoryQuery) {
+  return useQuery({
+    queryKey: [...MEMORY_QUERY_ROOT, 'list', query],
+    queryFn: ({ signal }) => unwrap<MemoryListResponse>(api.GET('/api/v1/memory', {
+      params: { query: { scope: query.scope, status: query.status, q: query.q, page: query.page,
+        page_size: query.pageSize } },
+      signal,
+    })),
+    // The previous page stays on screen while the next one loads, so paging does not flash empty.
+    placeholderData: keepPreviousData,
+    retry: false,
+  });
+}
+
+/** One record in full. The drawer mounts it only while a record is selected. */
+export function useMemoryDetail(scope: string, ident: number) {
+  return useQuery({
+    queryKey: [...MEMORY_QUERY_ROOT, 'detail', scope, ident],
+    queryFn: ({ signal }) => unwrap<MemoryDetailResponse>(api.GET('/api/v1/memory/{scope}/{ident}', {
+      params: { path: { scope, ident } },
+      signal,
+    })),
+    retry: false,
+  });
+}
+
+/** Saves the editable fields with the revision the record was loaded at (PATCH). Refreshes the list and the record. */
+export function useUpdateMemory(scope: string, ident: number, csrfToken: string | null) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (body: MemoryEdit) => unwrap<MemoryDetailResponse>(api.PATCH('/api/v1/memory/{scope}/{ident}', {
+      params: { path: { scope, ident } },
+      body,
+      headers: csrfHeaders('PATCH', csrfToken),
+    })),
+    onSuccess: (data) => {
+      queryClient.setQueryData<MemoryDetailResponse>([...MEMORY_QUERY_ROOT, 'detail', scope, ident], data);
+      void queryClient.invalidateQueries({ queryKey: [...MEMORY_QUERY_ROOT, 'list'] });
+    },
+  });
+}
+
+/** Soft-deletes one record with the revision it was loaded at (DELETE). Refreshes the list; the caller closes the record. */
+export function useDeleteMemory(scope: string, ident: number, csrfToken: string | null) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (revision: number) => unwrap<MemoryDeletedResponse>(api.DELETE('/api/v1/memory/{scope}/{ident}', {
+      params: { path: { scope, ident } },
+      body: { revision },
+      headers: csrfHeaders('DELETE', csrfToken),
+    })),
+    // The record's detail is not removed from the cache here: the drawer is still observing it, and a refetch of a
+    // deleted record would answer 404. The drawer closes and the next open loads it fresh.
+    onSuccess: () => void queryClient.invalidateQueries({ queryKey: [...MEMORY_QUERY_ROOT, 'list'] }),
   });
 }

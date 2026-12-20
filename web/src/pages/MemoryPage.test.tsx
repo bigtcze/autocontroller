@@ -1,0 +1,179 @@
+import { describe, expect, it } from 'vitest';
+import { screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { MemoryPage } from './MemoryPage';
+import { apiError, json, mockApi, pickOption, renderApp, type RecordedCall } from '../test/render';
+
+const SESSION = { authenticated: true, csrf_token: 'csrf-1' };
+const REPO = `autocontroller-repo-${'0'.repeat(32)}`;
+const SCOPES = [
+  { id: REPO, label: 'example-owner/example-repo', repo: 'example-owner/example-repo', removed: false },
+  { id: 'autocontroller-shared', label: 'shared', repo: null, removed: false },
+];
+
+/** One page of list items for any page number; `total` is the whole filtered count. */
+function listPage(page: number, pageSize: number, total: number) {
+  const start = (page - 1) * pageSize;
+  const count = Math.max(0, Math.min(pageSize, total - start));
+  const items = Array.from({ length: count }, (_, index) => ({
+    id: start + index + 1, scope: REPO, repo: 'example-owner/example-repo', title: `Record ${start + index + 1}`,
+    status: 'confirmed', created_at: '2026-12-18T10:00:00Z', updated_at: '2026-12-19T10:00:00Z', revision: 1,
+  }));
+  return { items, total, page, page_size: pageSize, scopes: SCOPES };
+}
+
+/** A full record as the detail endpoint returns it. Evidence mixes a GitHub link with a value that must stay text. */
+function detail(overrides: Record<string, unknown> = {}) {
+  return {
+    id: 1, scope: REPO, key: 'lock-check', title: 'Check the lock', status: 'candidate',
+    trigger: 'Lock held', lesson: 'Wait for the lock', proof: 'Observed in CI',
+    evidence: ['https://github.com/example-owner/example-repo/pull/7', 'javascript:alert(1)'],
+    origins: ['example-owner/example-repo:issue#4'],
+    confirmations: [{ task: 'pr#9', result: 'confirmed', evidence: 'https://github.com/example-owner/example-repo/pull/9', reason: 'Fixed' }],
+    created_at: '2026-12-18T10:00:00Z', updated_at: '2026-12-19T10:00:00Z', revision: 2,
+    ...overrides,
+  };
+}
+
+/**
+ * Routes for the page. The list handler answers the page named by the last list request's URL, so a test can check
+ * that a page change reaches the server. Every request is recorded in `calls`.
+ */
+function memoryRoutes(extra: Record<string, () => Response> = {}) {
+  const mock = mockApi({
+    'GET /api/v1/session': () => json(SESSION),
+    'GET /api/v1/memory': () => {
+      const url = new URL(lastListUrl());
+      const page = Number(url.searchParams.get('page') ?? 1);
+      const pageSize = Number(url.searchParams.get('page_size') ?? 25);
+      return json(listPage(page, pageSize, 60));
+    },
+    [`GET /api/v1/memory/${REPO}/1`]: () => json(detail()),
+    ...extra,
+  });
+  const lastListUrl = () => mock.calls.filter((call) => call.key === 'GET /api/v1/memory').at(-1)?.url ?? 'http://x/api/v1/memory';
+  return mock;
+}
+
+/** The request record for one method and path, in order. */
+function requests(calls: RecordedCall[], key: string) {
+  return calls.filter((call) => call.key === key);
+}
+
+describe('Memory page', () => {
+  it('pages on the server with the filters, shows the real total, and resets to page 1 when a filter changes', async () => {
+    const { calls } = memoryRoutes();
+    renderApp(<MemoryPage />, '/memory');
+    expect(await screen.findByText('Showing 1 to 25 of 60')).toBeTruthy();
+
+    await userEvent.click(screen.getByRole('button', { name: '2' }));
+    expect(await screen.findByText('Showing 26 to 50 of 60')).toBeTruthy();
+    const second = requests(calls, 'GET /api/v1/memory').at(-1)?.url ?? '';
+    expect(new URL(second).searchParams.get('page')).toBe('2');
+    expect(new URL(second).searchParams.get('page_size')).toBe('25');
+
+    // Changing the status filter restarts at page 1 with the filter sent to the server.
+    await pickOption(screen.getByRole('combobox', { name: 'Status' }), 'Confirmed');
+    await waitFor(() => expect(new URL(requests(calls, 'GET /api/v1/memory').at(-1)?.url ?? '').searchParams.get('status')).toBe('confirmed'));
+    expect(new URL(requests(calls, 'GET /api/v1/memory').at(-1)?.url ?? '').searchParams.get('page')).toBe('1');
+    expect(await screen.findByText('Showing 1 to 25 of 60')).toBeTruthy();
+  });
+
+  it('renders untrusted title and evidence as plain text, and links only GitHub https evidence', async () => {
+    const hostile = '<img src=x onerror="alert(1)"> Check the lock';
+    memoryRoutes({
+      [`GET /api/v1/memory/${REPO}/1`]: () => json(detail({ title: hostile })),
+      'GET /api/v1/memory': () => json({ ...listPage(1, 25, 1), items: [{ ...listPage(1, 25, 1).items[0], id: 1, title: hostile }] }),
+    });
+    renderApp(<MemoryPage />, '/memory');
+    await userEvent.click(await screen.findByRole('button', { name: hostile }));
+
+    const drawer = await screen.findByRole('dialog', { name: 'Learning' });
+    expect(within(drawer).getByText(hostile)).toBeTruthy();
+    expect(document.querySelector('img')).toBeNull();
+    // The javascript: value is text; only the GitHub URL is a link, and it opens in a new tab without an opener.
+    expect(document.querySelector('a[href^="javascript"]')).toBeNull();
+    expect(within(drawer).getByText('javascript:alert(1)')).toBeTruthy();
+    const link = within(drawer).getByRole('link', { name: 'https://github.com/example-owner/example-repo/pull/7' });
+    expect(link.getAttribute('target')).toBe('_blank');
+    expect(link.getAttribute('rel')).toBe('noopener noreferrer');
+  });
+
+  it('sends the loaded revision with an edit, shows the server message on 422 and a conflict with reload on 409, and has no proof field for shared knowledge', async () => {
+    let attempt = 0;
+    const { calls } = memoryRoutes({
+      [`PATCH /api/v1/memory/${REPO}/1`]: () => {
+        attempt += 1;
+        return attempt === 1
+          ? json({ error: 'invalid_request', detail: 'Potentially sensitive or project-specific field' }, 422)
+          : apiError(409, 'conflict');
+      },
+    });
+    renderApp(<MemoryPage />, '/memory');
+    await userEvent.click(await screen.findByRole('button', { name: 'Record 1' }));
+    const drawer = await screen.findByRole('dialog', { name: 'Learning' });
+
+    await userEvent.click(within(drawer).getByRole('button', { name: 'Edit' }));
+    const title = within(drawer).getByRole('textbox', { name: 'Title' });
+    await userEvent.clear(title);
+    await userEvent.type(title, 'Check the lock first');
+    await userEvent.click(within(drawer).getByRole('button', { name: 'Save changes' }));
+    expect(await within(drawer).findByText('Potentially sensitive or project-specific field')).toBeTruthy();
+
+    await userEvent.click(within(drawer).getByRole('button', { name: 'Save changes' }));
+    expect(await within(drawer).findByText(/This learning changed since you opened it/)).toBeTruthy();
+    expect(within(drawer).getByRole('button', { name: 'Reload' })).toBeTruthy();
+    const patch = requests(calls, `PATCH /api/v1/memory/${REPO}/1`)[0];
+    expect(JSON.parse(patch.body)).toEqual({
+      revision: 2, title: 'Check the lock first', trigger: 'Lock held', lesson: 'Wait for the lock', proof: 'Observed in CI',
+    });
+  });
+
+  it('shows no proof field in the edit form for a shared-scope record', async () => {
+    const shared = 'autocontroller-shared';
+    const sharedItem = { id: 1, scope: shared, repo: null, title: 'Shared rule', status: 'shared',
+      created_at: '2026-12-18T10:00:00Z', updated_at: '2026-12-19T10:00:00Z', revision: 1 };
+    memoryRoutes({
+      'GET /api/v1/memory': () => json({ ...listPage(1, 25, 1), items: [sharedItem] }),
+      [`GET /api/v1/memory/${shared}/1`]: () => json(detail({ id: 1, scope: shared, title: 'Shared rule', proof: null })),
+    });
+    renderApp(<MemoryPage />, '/memory');
+    await userEvent.click(await screen.findByRole('button', { name: 'Shared rule' }));
+    const drawer = await screen.findByRole('dialog', { name: 'Learning' });
+    await userEvent.click(within(drawer).getByRole('button', { name: 'Edit' }));
+
+    expect(within(drawer).getByRole('textbox', { name: 'Title' })).toBeTruthy();
+    expect(within(drawer).queryByRole('textbox', { name: 'Proof' })).toBeNull();
+  });
+
+  it('requires the confirmation dialog, showing the record and its scope, before the DELETE is sent', async () => {
+    const { calls } = memoryRoutes({
+      [`DELETE /api/v1/memory/${REPO}/1`]: () => json({ id: 1, scope: REPO, deleted: true }),
+    });
+    renderApp(<MemoryPage />, '/memory');
+    await userEvent.click(await screen.findByRole('button', { name: 'Record 1' }));
+    const drawer = await screen.findByRole('dialog', { name: 'Learning' });
+
+    await userEvent.click(within(drawer).getByRole('button', { name: 'Delete' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Delete this learning?' });
+    expect(within(dialog).getByText('Check the lock')).toBeTruthy();
+    expect(within(dialog).getByText('example-owner/example-repo')).toBeTruthy();
+    expect(requests(calls, `DELETE /api/v1/memory/${REPO}/1`)).toHaveLength(0);
+
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Delete learning' }));
+    await waitFor(() => expect(requests(calls, `DELETE /api/v1/memory/${REPO}/1`)).toHaveLength(1));
+    expect(JSON.parse(requests(calls, `DELETE /api/v1/memory/${REPO}/1`)[0].body)).toEqual({ revision: 2 });
+    expect(await screen.findByText('Learning deleted. Agents no longer receive it.')).toBeTruthy();
+  });
+
+  it('shows the unavailable state with retry while the filters and heading stay on screen', async () => {
+    memoryRoutes({
+      'GET /api/v1/memory': () => apiError(503, 'memory_unavailable'),
+    });
+    renderApp(<MemoryPage />, '/memory');
+    expect(await screen.findByText('The memory store is unavailable. Check the Engram section on the Troubleshooting page, then retry.')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Retry' })).toBeTruthy();
+    expect(screen.getByRole('heading', { name: 'Memory' })).toBeTruthy();
+    expect(screen.getByRole('combobox', { name: 'Status' })).toBeTruthy();
+  });
+});

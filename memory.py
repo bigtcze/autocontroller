@@ -7,6 +7,7 @@ may download the locked Engram archive once (managed_runtime.install, bounded to
 no independent upgrade job, no LLM calls and no global OpenCode configuration.
 """
 import argparse
+import contextlib
 import fcntl
 import hashlib
 import http.client
@@ -47,6 +48,11 @@ class Unavailable(MemoryError):
     Only this class gets bounded recovery. A 4xx answer is the server refusing the request (an ownership or isolation
     conflict, a bad request, not found), and ownership, integrity, protocol and health failures stay plain MemoryError.
     """
+
+class Refused(MemoryError):
+    """A 4xx answer: Engram refused this request (conflict, not found, bad request). Never transient."""
+    def __init__(self, message, status):
+        super().__init__(message); self.status=status
 
 # Failure marker content for a communication failure. Any other failure writes an empty marker (fail closed).
 TRANSIENT='transient'
@@ -154,7 +160,7 @@ class Backend:
             if resp.status not in (200,201):
                 # Only 5xx is an outage. A 4xx is a deliberate refusal of this request: never transient.
                 if 500<=resp.status<=599: raise Unavailable(f'Engram {method} {path} unavailable (HTTP {resp.status})')
-                raise MemoryError(f'Engram {method} {path}: HTTP {resp.status}')
+                raise Refused(f'Engram {method} {path}: HTTP {resp.status}',resp.status)
             # An oversized or unparseable success body is a protocol/integrity problem, not an outage: the server
             # answered, so retrying cannot prove the write did not apply. It fails closed at once.
             if len(raw)>2_000_000: raise MemoryError(f'Engram {method} {path}: response too large')
@@ -566,6 +572,9 @@ def operation(backend,g,action,arg):
             for r in backend.search(project,q):
                 try: _,e=backend.get(project,r['id']); item=visible(e,r['id'],which)
                 except (KeyError,ValueError,TypeError): continue
+                except Refused as exc:
+                    if exc.status==404: continue # deleted between search and get: skip, never a MemoryError
+                    raise
                 if e['status'] not in ('candidate','confirmed','shared') or e['key'] in seen or [which,r['id']] in returned: continue
                 if len(out)>=3: break
                 proposed=out+[item]; size=len(json.dumps(proposed,ensure_ascii=False).encode())
@@ -600,7 +609,12 @@ def operation(backend,g,action,arg):
         ref=evidence(arg['evidence'],g['repo']); reason=clean(arg['reason'],250)
         if type(arg['id']) is not int or [arg['scope'],arg['id']] not in g.get('returned',[]): raise ValueError('Feedback requires a result returned in this session')
         project=local if arg['scope']=='local' else SHARED
-        r,e=backend.get(project,arg['id'])
+        try: r,e=backend.get(project,arg['id'])
+        except Refused as exc:
+            # A learning deleted since it was returned is a refusal of this feedback, not a failing Engram: it must not
+            # reach cli, which would write the failure marker for any MemoryError.
+            if exc.status==404: raise ValueError('learning no longer available') from exc
+            raise
         if e['status']=='retired': raise ValueError('Retired learning cannot be revived by feedback')
         if task in e['origins'] or any(x['task']==task for x in e['confirmations']): raise ValueError('Independent task evidence required')
         e['confirmations'].append({'task':task,'result':arg['result'],'evidence':ref,'reason':reason if project==local else 'Evidence reported by independent task'})
@@ -684,6 +698,247 @@ def inspect(state, repo, *, query=None, shared=False, backend=None):
         lines.append(f'- {r.get("title","")!s} | topic_key={r.get("topic_key","")!s} | status={status!s}')
     if not result: lines.append('no matching observations')
     return lines
+
+# ---- Operator browser (issue #137), used only by the web service. Reads open the active database read-only and
+# never call Engram. The two mutations hold adapter.lock like memory.cli and check the observation identity on every
+# Engram request. Nothing here starts Engram, registers a session, writes controller.db or writes the failure marker.
+BROWSE_PAGE_DEFAULT = 25
+BROWSE_PAGE_MAX = 100
+BROWSE_QUERY_MAX = 200
+STATUSES = ('candidate', 'confirmed', 'shared', 'retired')
+EDIT_LIMITS = {'title': 120, 'trigger': 150, 'lesson': 300, 'proof': 250}
+REPO_SCOPE = re.compile(r'autocontroller-repo-[0-9a-f]{32}')
+GENERATION = re.compile(r'gen-[a-f0-9]{16}')
+SUMMARY_COLUMNS = ('id', 'project', 'title', 'content', 'created_at', 'updated_at', 'revision_count')
+DETAIL_COLUMNS = ('id', 'project', 'title', 'content', 'topic_key', 'created_at', 'updated_at', 'revision_count')
+SUMMARY_SQL = ', '.join(SUMMARY_COLUMNS)
+DETAIL_SQL = ', '.join(DETAIL_COLUMNS)
+MIGRATING = ('memory store unavailable: the controller database is missing or a state migration is in progress; '
+             'start the controller once or retry after the update finishes')
+FAILED = ('memory writes are refused while state/memory/failure exists; recover Engram from the Engram section of '
+          'the Troubleshooting page before editing or deleting learning')
+
+class StoreUnavailable(MemoryError):
+    """The memory store cannot be read or written from the web path: missing, unreadable, migrating or failure-marked."""
+
+def valid_scope(value):
+    return isinstance(value,str) and (value==SHARED or bool(REPO_SCOPE.fullmatch(value)))
+
+def _check_scope(scope):
+    if not valid_scope(scope): raise ValueError('invalid memory scope')
+
+MAX_PAGE=10**6 # offset (page-1)*page_size stays far inside int64
+MAX_IDENT=2**63-1 # SQLite integer bound; larger ids would overflow when bound
+
+def _ident(value):
+    if type(value) is not int or not 1<=value<=MAX_IDENT: raise ValueError('observation id must be a positive whole number')
+    return value
+
+def _revision(value):
+    if type(value) is not int or value<0: raise ValueError('revision must be a whole number of 0 or more')
+    return value
+
+def _casefold(value):
+    return value.casefold() if isinstance(value,str) else value
+
+def _active_db(state):
+    """The active generation's database file. Missing or invalid state is a typed refusal; nothing is created or repaired."""
+    root=Path(state)/'memory'
+    try: name=read(root/'active.json')['generation']
+    except (OSError,ValueError,KeyError,TypeError) as exc:
+        raise StoreUnavailable('memory store unavailable: state/memory/active.json is missing or unreadable; start the controller once so Engram can initialise its store') from exc
+    if not isinstance(name,str) or not GENERATION.fullmatch(name):
+        raise StoreUnavailable('memory store unavailable: the active memory generation is invalid')
+    db=root/name/'data'/'engram.db'
+    if not db.is_file() or db.stat().st_size==0:
+        raise StoreUnavailable('memory store unavailable: the active Engram database is missing; start the controller so Engram can repair its store')
+    return db
+
+def _store_connection(state):
+    """A read-only connection to the active generation's database. Never creates, migrates or repairs anything."""
+    state=Path(state)
+    if migration_pending(state): raise StoreUnavailable(MIGRATING)
+    db=_active_db(state)
+    try:
+        conn=sqlite3.connect(db.resolve().as_uri()+'?mode=ro',uri=True,timeout=5,isolation_level=None)
+    except sqlite3.Error as exc: raise StoreUnavailable('memory store unavailable: the Engram database cannot be opened') from exc
+    try:
+        conn.execute('PRAGMA query_only = 1')
+        conn.create_function('casefold',1,_casefold,deterministic=True)
+    except sqlite3.Error as exc:
+        conn.close(); raise StoreUnavailable('memory store unavailable: the Engram database cannot be read') from exc
+    return conn
+
+def _entry(content):
+    """The record's JSON object, or None when the stored content is not one. Unreadable content is shown, never raised."""
+    try: doc=json.loads(content)
+    except (TypeError,ValueError): return None
+    return doc if isinstance(doc,dict) else None
+
+def _status(entry):
+    value=(entry or {}).get('status')
+    return value if value in STATUSES else 'unknown'
+
+TIMESTAMP=re.compile(r'(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}(?:\.\d+)?)')
+
+def _utc(value):
+    """Engram stores SQLite-style UTC without a zone ('YYYY-MM-DD HH:MM:SS[.frac]'). Return it as ISO-8601 UTC with a
+    trailing Z so a browser never reads it as local time. Anything else (already ISO, None) passes through unchanged."""
+    if not isinstance(value,str): return value
+    match=TIMESTAMP.fullmatch(value)
+    return f'{match[1]}T{match[2]}Z' if match else value
+
+def _summary(row):
+    entry=_entry(row['content']) or {}
+    title=entry.get('title')
+    return {'id':row['id'],'scope':row['project'],'title':title if isinstance(title,str) else row['title'],
+            'status':_status(entry),'created_at':_utc(row.get('created_at')),'updated_at':_utc(row.get('updated_at')),
+            'revision':row['revision_count']}
+
+def _detail(row):
+    entry=_entry(row.get('content')) or {}
+    def text(name):
+        value=entry.get(name); return value if isinstance(value,str) else None
+    def items(name):
+        value=entry.get(name); return value if isinstance(value,list) else []
+    title=text('title')
+    return {'id':row['id'],'scope':row['project'],'key':text('key') or row.get('topic_key'),
+            'title':title if title is not None else row.get('title'),'status':_status(entry),
+            'trigger':text('trigger'),'lesson':text('lesson'),'proof':text('proof'),
+            'evidence':items('evidence'),'origins':items('origins'),'confirmations':items('confirmations'),
+            'created_at':_utc(row.get('created_at')),'updated_at':_utc(row.get('updated_at')),'revision':row['revision_count']}
+
+def _query(value):
+    if not isinstance(value,str) or len(value.encode())>BROWSE_QUERY_MAX or any(ord(c)<32 or ord(c)==127 for c in value):
+        raise ValueError(f'search must be text of at most {BROWSE_QUERY_MAX} bytes without control characters')
+    return value.strip() or None
+
+def _like(text):
+    escaped=text.replace('\\','\\\\').replace('%','\\%').replace('_','\\_')
+    return '%'+escaped+'%'
+
+def _present_scopes(conn):
+    """Shared plus every repository scope with live knowledge. The probe project never matches the repository pattern."""
+    rows=conn.execute("SELECT DISTINCT project FROM observations WHERE type=? AND scope='project' AND deleted_at IS NULL "
+                      "AND project GLOB 'autocontroller-repo-*'",(TYPE,)).fetchall()
+    return [SHARED,*sorted(p for (p,) in rows if REPO_SCOPE.fullmatch(p))]
+
+def _where(projects,status,query):
+    clauses=["type=?","scope='project'","deleted_at IS NULL",f"project IN ({','.join('?'*len(projects))})"]
+    args=[TYPE,*projects]
+    if status is not None:
+        # CASE guarantees json_extract is not evaluated on unparseable content (SQLite would raise on it).
+        clauses.append("CASE WHEN json_valid(content) THEN json_extract(content,'$.status') END = ?"); args.append(status)
+    if query is not None:
+        # Matches the title column and the entry's own text fields only, never the JSON structure (keys, status words).
+        pattern=_like(query.casefold())
+        fields=' OR '.join(f"casefold(json_extract(content,'$.{name}')) LIKE ? ESCAPE '\\'" for name in ('title','trigger','lesson','proof'))
+        clauses.append(f"(casefold(title) LIKE ? ESCAPE '\\' OR CASE WHEN json_valid(content) THEN ({fields}) END)")
+        args+=[pattern,pattern,pattern,pattern,pattern]
+    return ' AND '.join(clauses),args
+
+def browse(state,*,scope=None,status=None,query=None,page=1,page_size=BROWSE_PAGE_DEFAULT):
+    """One page of live learning, newest first, with the present scopes. A well-formed scope with no live records is an
+    empty page; the project filter bounds every query to the allowed scopes, so no foreign project can be listed.
+
+    Server-side pagination: COUNT and LIMIT/OFFSET run in one read snapshot, so the total matches the page.
+    """
+    if scope is not None: _check_scope(scope)
+    if status is not None and status not in STATUSES: raise ValueError('status must be candidate, confirmed, shared or retired')
+    if query is not None: query=_query(query)
+    if type(page) is not int or not 1<=page<=MAX_PAGE: raise ValueError(f'page must be a whole number from 1 to {MAX_PAGE}')
+    if type(page_size) is not int or not 1<=page_size<=BROWSE_PAGE_MAX: raise ValueError(f'page_size must be 1..{BROWSE_PAGE_MAX}')
+    conn=_store_connection(state)
+    try:
+        conn.execute('BEGIN')
+        try:
+            scopes=_present_scopes(conn)
+            projects=scopes if scope is None else [scope]
+            where,args=_where(projects,status,query)
+            total=conn.execute(f'SELECT COUNT(*) FROM observations WHERE {where}',args).fetchone()[0]
+            rows=conn.execute(f'SELECT {SUMMARY_SQL} FROM observations WHERE {where} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?',
+                              [*args,page_size,(page-1)*page_size]).fetchall()
+        finally:
+            conn.execute('ROLLBACK')  # read-only snapshot: nothing to commit
+    except sqlite3.Error as exc: raise StoreUnavailable('memory store unavailable: the Engram database cannot be read') from exc
+    finally: conn.close()
+    return {'items':[_summary(dict(zip(SUMMARY_COLUMNS,r,strict=True))) for r in rows],'total':total,'page':page,'page_size':page_size,'scopes':scopes}
+
+def detail(state,scope,ident):
+    """One live learning record of this scope, or None (unknown, deleted, another scope or another type)."""
+    _check_scope(scope); ident=_ident(ident)
+    conn=_store_connection(state)
+    try:
+        row=conn.execute(f"SELECT {DETAIL_SQL} FROM observations WHERE id=? AND project=? AND type=? AND scope='project' AND deleted_at IS NULL",
+                         (ident,scope,TYPE)).fetchone()
+    except sqlite3.Error as exc: raise StoreUnavailable('memory store unavailable: the Engram database cannot be read') from exc
+    finally: conn.close()
+    return None if row is None else _detail(dict(zip(DETAIL_COLUMNS,row,strict=True)))
+
+@contextlib.contextmanager
+def _write_session(state):
+    """adapter.lock (the flock memory.cli holds across an operation), then the failure and migration gates.
+
+    The lock is opened with 'a', as memory.cli does, so a fresh install gets it created here. The store must already
+    exist (checked first by _active_db), so this never creates a store.
+    """
+    state=Path(state); root=state/'memory'
+    if migration_pending(state): raise StoreUnavailable(MIGRATING)
+    _active_db(state)
+    try: lock=(root/'adapter.lock').open('a')
+    except OSError as exc: raise StoreUnavailable('memory store unavailable: state/memory/adapter.lock cannot be opened; start the controller once') from exc
+    with lock:
+        fcntl.flock(lock,fcntl.LOCK_EX)
+        if (root/'failure').exists(): raise StoreUnavailable(FAILED)
+        yield Backend(socket_path())
+
+def _observation(backend,scope,ident,revision=None):
+    """GET one observation and check its project, Engram scope and type. A deleted row answers 404 from Engram."""
+    doc=backend.request('GET',f'/observations/{ident}')
+    if not isinstance(doc,dict) or doc.get('project')!=scope or doc.get('scope')!='project' or doc.get('type')!=TYPE:
+        raise Refused('learning is outside this memory scope',404)
+    if revision is not None and doc.get('revision_count')!=revision:
+        raise Refused('learning changed since it was loaded; reload and retry',409)
+    return doc
+
+def _editable(doc):
+    entry=_entry(doc.get('content'))
+    if entry is None or _status(entry)=='unknown' or not isinstance(entry.get('key'),str):
+        raise ValueError('this learning cannot be edited: its stored content is unreadable')
+    return entry
+
+def _edit_fields(scope,body):
+    if not isinstance(body,dict): raise ValueError('edit body must be a JSON object')
+    if set(body)-{'revision','title','trigger','lesson','proof'} or not {'revision','title','trigger','lesson'}<=set(body):
+        raise ValueError('edit needs revision, title, trigger and lesson; proof is optional and only for local learning')
+    _revision(body['revision'])
+    if scope==SHARED and 'proof' in body: raise ValueError('shared learning has no proof to edit')
+    fields={name:clean(body[name],EDIT_LIMITS[name]) for name in ('title','trigger','lesson')}
+    if 'proof' in body: fields['proof']=clean(body['proof'],EDIT_LIMITS['proof'])
+    return fields
+
+def update(state,scope,ident,body):
+    """Edit the title, trigger, lesson (and local proof) of one learning record. Preserves key, status, origins,
+    evidence, confirmations, scope and project. Returns the record after the write."""
+    _check_scope(scope); ident=_ident(ident)
+    fields=_edit_fields(scope,body)
+    with _write_session(state) as backend:
+        doc=_observation(backend,scope,ident,body['revision'])
+        entry=_editable(doc)
+        entry.update(fields)
+        # Engram keeps project, scope and type on PATCH; expected_project refuses a write to another project (409).
+        backend.request('PATCH',f'/observations/{ident}',
+                        {'title':f"{entry['title']} {entry['key']}",'content':json.dumps(entry,ensure_ascii=False,sort_keys=True)},
+                        expected_project=scope)
+        return _detail(_observation(backend,scope,ident))
+
+def delete(state,scope,ident,revision):
+    """Soft-delete one learning record after the identity and revision checks. Agents stop seeing it at once."""
+    _check_scope(scope); ident=_ident(ident); revision=_revision(revision)
+    with _write_session(state) as backend:
+        _observation(backend,scope,ident,revision)
+        backend.request('DELETE',f'/observations/{ident}',expected_project=scope)
+    return {'id':ident,'scope':scope,'deleted':True}
 
 if __name__=='__main__':
     try:

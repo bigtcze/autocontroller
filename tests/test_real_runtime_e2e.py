@@ -8,12 +8,17 @@ them (the failure message names the fetch/install commands).
 import base64
 import json
 import os
+import re
+import shutil
+import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
 import urllib.request
+from pathlib import Path
 from unittest import mock
 
 import real_runtime as rr
@@ -21,6 +26,9 @@ from llm_fixture import QUOTA_BODY
 import ai_quota
 import controller_db as cdb
 import e2e_github
+import management as mgmt
+import memory
+import storage
 
 LOCK = rr.mr.load_lock(rr.ROOT)
 OPENCODE_VERSION = LOCK['components']['opencode']['version']
@@ -1397,6 +1405,246 @@ class McpServerTests(_Base):
         self.assertEqual((next(s for s in out['servers'] if s['name'] == 'watched-fixture')['status'] or {})
                          .get('status'), 'connected', out)
         self.assertEqual([c for c in spy.call_args_list if c.args[2] == '/api/location/reload'], [])
+
+
+BROWSE_STATUSES = ('candidate', 'confirmed', 'shared', 'retired')
+REPO_A = 'example-owner/alpha'
+REPO_B = 'example-owner/beta'
+
+
+class MemoryBrowserEngramTests(unittest.TestCase):
+    """The operator memory browser (issue #137) against the pinned Engram 3.7.2 serving a real store: server-side
+    pagination, scope isolation, validation, locked edit and delete, and the agent-facing search after a delete."""
+
+    def setUp(self):
+        rr.require_real_runtime(self)
+        base = rr.base_dir()
+        self.addCleanup(shutil.rmtree, base, True)
+        self.install = base / 'install'
+        self.state = self.install / 'state'
+        self.state.mkdir(mode=0o700, parents=True)
+        # The socket guard refuses a writable ancestor, so the private socket directory lives under the sticky /tmp
+        # (as tests/test_memory.py does), not under the shared /tmp/opencode.
+        sock_dir = Path(tempfile.mkdtemp(prefix='engram-browser-', dir='/tmp'))
+        self.addCleanup(shutil.rmtree, sock_dir, True)
+        sock_dir.chmod(0o700)
+        self.sock = sock_dir / 'engram.sock'
+        socket_patch = mock.patch.object(memory, 'socket_path', return_value=self.sock)
+        socket_patch.start()
+        self.addCleanup(socket_patch.stop)
+        cdb.ensure_db(self.state / storage.DB_NAME)
+        cdb.register_project(self.state, 'alpha', REPO_A, base / 'alpha')
+        cdb.register_project(self.state, 'beta', REPO_B, base / 'beta')
+        # The production generation path: the pinned binary is copied, verified, started and probed, then committed.
+        self.runtime = memory.Runtime(self.state)
+        self.addCleanup(self.runtime.close)
+        self.runtime.stage(None, memory.pinned_binary())
+        # Only after staging: the pinned lock lives in the checkout. Reads and writes then use the isolated install.
+        root_patch = mock.patch.object(memory, 'ROOT', self.install)
+        root_patch.start()
+        self.addCleanup(root_patch.stop)
+        self.backend = memory.Backend(self.sock)
+        self.records, self.by_key = {}, {}
+        self.seed()
+
+    def save(self, project, key, title, status, lesson, proof=True):
+        doc = {'key': key, 'title': title, 'trigger': f'Trigger {key}', 'lesson': lesson, 'status': status,
+               'origins': [f'{REPO_A}:issue:1'], 'evidence': [f'https://github.com/{REPO_A}/issues/1'],
+               'confirmations': []}
+        if proof:
+            doc['proof'] = f'Proof for {key}'
+        if status == 'confirmed':
+            doc['confirmations'] = [{'task': f'{REPO_B}:issue:2', 'result': 'confirmed',
+                                     'evidence': f'https://github.com/{REPO_B}/issues/2', 'reason': 'Reproduced'}]
+        ident = self.backend.save(project, key, f'{title} {key}', doc)
+        self.records[ident] = {'scope': project, 'status': status, 'title': title}
+        self.by_key[key] = ident
+        return ident
+
+    def seed(self):
+        alpha, beta = memory.scope(REPO_A), memory.scope(REPO_B)
+        for i in range(30):
+            title = 'Ratio 100% done' if i == 3 else ('Needle ' if i < 20 else '') + f'Lesson {i}'
+            self.save(alpha, f'alpha-{i:02d}', title, BROWSE_STATUSES[i % 4], f'Lesson text {i}')
+        self.save(alpha, 'alpha-zebra', 'Zebra lesson', 'candidate', 'Verify the zebrawidget fixture')
+        for i in range(8):
+            self.save(beta, f'beta-{i:02d}', f'Beta lesson {i}', BROWSE_STATUSES[i % 4], f'Beta text {i}')
+        for i in range(6):
+            self.save(memory.SHARED, f'shared-{i:02d}', f'Shared lesson {i}', BROWSE_STATUSES[i % 4],
+                      f'Shared text {i}', proof=False)
+
+    def walk(self, page_size, **filters):
+        """Every item of every page, in order, until an empty page: proves the server pages the whole store."""
+        ids, page = [], 1
+        while True:
+            out = mgmt.memory_browse(self.install, page=page, page_size=page_size, **filters)
+            if not out['items']:
+                return ids, out['total']
+            ids += [item['id'] for item in out['items']]
+            page += 1
+
+    def test_pagination_reaches_records_beyond_the_first_page(self):
+        ids, total = self.walk(7)
+        self.assertEqual(total, len(self.records))
+        self.assertEqual(len(ids), len(set(ids)))
+        self.assertEqual(set(ids), set(self.records))
+        expected = {i for i, r in self.records.items() if r['status'] == 'confirmed' and 'needle' in r['title'].casefold()}
+        self.assertGreater(len(expected), 2, 'the filtered walk must span several pages')
+        ids, total = self.walk(2, status='confirmed', q='needle')
+        self.assertEqual(total, len(expected))
+        self.assertEqual(set(ids), expected)
+        # Search text is a literal substring: % and _ match only themselves.
+        self.assertEqual([i['id'] for i in mgmt.memory_browse(self.install, q='%')['items']], [self.by_key['alpha-03']])
+        self.assertEqual(mgmt.memory_browse(self.install, q='_')['total'], 0)
+        # Search covers the title and the entry's text fields only: structural words never match every record.
+        self.assertEqual(mgmt.memory_browse(self.install, q='origins')['total'], 0)
+        self.assertEqual(mgmt.memory_browse(self.install, q='candidate')['total'], 0)
+
+    def test_scope_filter_isolates_repositories_and_the_probe_is_never_listed(self):
+        alpha, beta = memory.scope(REPO_A), memory.scope(REPO_B)
+        listed = mgmt.memory_browse(self.install, scope=alpha, page_size=100)
+        self.assertEqual({item['scope'] for item in listed['items']}, {alpha})
+        self.assertEqual(listed['total'], sum(1 for r in self.records.values() if r['scope'] == alpha))
+        scopes = {s['id']: s for s in mgmt.memory_browse(self.install)['scopes']}
+        self.assertEqual(set(scopes), {memory.SHARED, alpha, beta})
+        self.assertEqual(scopes[alpha]['label'], REPO_A)
+        self.assertEqual((scopes[beta]['label'], scopes[beta]['removed']), (REPO_B, False))
+        conn = sqlite3.connect(self.state / storage.DB_NAME)
+        conn.execute("UPDATE projects SET removed_at=1.0 WHERE name='beta'")
+        conn.commit()
+        conn.close()
+        removed = {s['id']: s for s in mgmt.memory_browse(self.install)['scopes']}
+        self.assertEqual((removed[beta]['label'], removed[beta]['removed']), (REPO_B, True))
+        everything = mgmt.memory_browse(self.install, page_size=100)
+        self.assertNotIn(memory.PROBE, {item['scope'] for item in everything['items']})
+        probe_id = self.backend.search(memory.PROBE, 'autocontrollerhealthprobe')[0]['id']
+        with self.assertRaises(mgmt.NotFound):
+            mgmt.memory_detail(self.install, memory.PROBE, probe_id)
+        with self.assertRaises(mgmt.NotFound):
+            mgmt.memory_browse(self.install, scope=memory.PROBE)
+        victim = self.by_key['alpha-01']
+        before = mgmt.memory_detail(self.install, alpha, victim)
+        with self.assertRaises(mgmt.NotFound):
+            mgmt.memory_detail(self.install, beta, victim)
+        with self.assertRaises(mgmt.NotFound):
+            mgmt.memory_update(self.install, beta, victim,
+                               {'revision': before['revision'], 'title': 'x', 'trigger': 'x', 'lesson': 'x'})
+        with self.assertRaises(mgmt.NotFound):
+            mgmt.memory_delete(self.install, beta, victim, before['revision'])
+        self.assertEqual(mgmt.memory_detail(self.install, alpha, victim), before)
+
+    def test_detail_is_structured_and_invalid_edits_are_refused_before_any_write(self):
+        alpha = memory.scope(REPO_A)
+        victim = self.by_key['alpha-01']
+        detail = mgmt.memory_detail(self.install, alpha, victim)
+        # Engram stores SQLite-style UTC without a zone; the API must return an unambiguous ISO-8601 UTC string.
+        iso_utc = re.compile(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z')
+        listed = mgmt.memory_browse(self.install, scope=alpha, page_size=100)['items']
+        for value in (detail['created_at'], detail['updated_at'], listed[0]['created_at'], listed[0]['updated_at']):
+            self.assertRegex(value, iso_utc)
+        self.assertEqual((detail['key'], detail['status'], detail['trigger'], detail['proof']),
+                         ('alpha-01', 'confirmed', 'Trigger alpha-01', 'Proof for alpha-01'))
+        self.assertEqual(len(detail['confirmations']), 1)
+        body = {'revision': detail['revision'], 'title': 'Valid title', 'trigger': 'Valid trigger',
+                'lesson': 'Valid lesson', 'proof': 'Valid proof'}
+        refusals = [{'title': 'x' * 121}, {'lesson': 'see https://example.invalid/x'},
+                    {'trigger': 'password=hunter2'}, {'proof': ''}, {'status': 'retired'}]
+        for change in refusals:
+            with self.subTest(change=change):
+                with self.assertRaises(mgmt.ManagementError) as ctx:
+                    mgmt.memory_update(self.install, alpha, victim, {**body, **change})
+                self.assertIs(type(ctx.exception), mgmt.ManagementError)
+        shared = self.by_key['shared-00']
+        shared_detail = mgmt.memory_detail(self.install, memory.SHARED, shared)
+        with self.assertRaises(mgmt.ManagementError):
+            mgmt.memory_update(self.install, memory.SHARED, shared,
+                               {**body, 'revision': shared_detail['revision']})
+        self.assertEqual(mgmt.memory_detail(self.install, alpha, victim)['revision'], detail['revision'])
+
+    def test_edit_preserves_identity_and_a_stale_revision_conflicts(self):
+        alpha = memory.scope(REPO_A)
+        victim = self.by_key['alpha-01']
+        before = mgmt.memory_detail(self.install, alpha, victim)
+        after = mgmt.memory_update(self.install, alpha, victim, {'revision': before['revision'], 'title': 'Edited title',
+                                                                 'trigger': 'Edited trigger', 'lesson': 'Edited lesson',
+                                                                 'proof': 'Edited proof'})
+        self.assertEqual((after['title'], after['trigger'], after['lesson'], after['proof']),
+                         ('Edited title', 'Edited trigger', 'Edited lesson', 'Edited proof'))
+        for field in ('scope', 'key', 'status', 'origins', 'evidence', 'confirmations'):
+            self.assertEqual(after[field], before[field], field)
+        self.assertGreater(after['revision'], before['revision'])
+        raw, _ = self.backend.get(alpha, victim)
+        self.assertEqual((raw['topic_key'], raw['title']), ('alpha-01', 'Edited title alpha-01'))
+        with self.assertRaises(mgmt.MemoryConflict):
+            mgmt.memory_update(self.install, alpha, victim, {'revision': before['revision'], 'title': 'Late',
+                                                             'trigger': 'Late', 'lesson': 'Late'})
+        with self.assertRaises(mgmt.MemoryConflict):
+            mgmt.memory_delete(self.install, alpha, victim, before['revision'])
+        self.assertEqual(mgmt.memory_detail(self.install, alpha, victim)['title'], 'Edited title')
+
+    def test_a_valid_shared_edit_without_proof_succeeds_and_preserves_fields(self):
+        shared = self.by_key['shared-00']
+        before = mgmt.memory_detail(self.install, memory.SHARED, shared)
+        after = mgmt.memory_update(self.install, memory.SHARED, shared, {'revision': before['revision'],
+                                                                         'title': 'Shared edited', 'trigger': 'Shared trigger',
+                                                                         'lesson': 'Shared lesson edited'})
+        self.assertEqual((after['title'], after['trigger'], after['lesson']),
+                         ('Shared edited', 'Shared trigger', 'Shared lesson edited'))
+        self.assertIsNone(after['proof'])
+        for field in ('scope', 'key', 'status', 'origins', 'evidence', 'confirmations'):
+            self.assertEqual(after[field], before[field], field)
+        self.assertGreater(after['revision'], before['revision'])
+
+    def test_delete_removes_the_record_from_browse_detail_and_agent_search(self):
+        alpha = memory.scope(REPO_A)
+        zebra = self.by_key['alpha-zebra']
+        self.assertIn(zebra, [r['id'] for r in self.backend.search(alpha, 'zebrawidget')])
+        total_before = mgmt.memory_browse(self.install)['total']
+        revision = mgmt.memory_detail(self.install, alpha, zebra)['revision']
+        self.assertEqual(mgmt.memory_delete(self.install, alpha, zebra, revision),
+                         {'id': zebra, 'scope': alpha, 'deleted': True})
+        with self.assertRaises(mgmt.NotFound):
+            mgmt.memory_detail(self.install, alpha, zebra)
+        self.assertEqual(mgmt.memory_browse(self.install, q='zebrawidget')['total'], 0)
+        self.assertEqual(mgmt.memory_browse(self.install)['total'], total_before - 1)
+        self.assertNotIn(zebra, [r['id'] for r in self.backend.search(alpha, 'zebrawidget')])
+
+    def test_feedback_and_search_treat_a_learning_deleted_after_it_was_returned_as_gone(self):
+        """Engram answers 404 for a soft-deleted row. Feedback on it is a refusal (ValueError), never a MemoryError:
+        cli writes the failure marker for every MemoryError, which would halt memory. Search skips such a row."""
+        beta = memory.scope(REPO_B)
+        grant = {'repo': REPO_B, 'kind': 'issue', 'number': 9, 'queries': [], 'used': 0, 'records': 0, 'feedback': 0}
+        found = memory.operation(self.backend, grant, 'search', 'Beta')
+        victim = next(item for item in found if item['scope'] == 'local')
+        revision = mgmt.memory_detail(self.install, beta, victim['id'])['revision']
+        mgmt.memory_delete(self.install, beta, victim['id'], revision)
+        feedback = {'id': victim['id'], 'scope': 'local', 'result': 'confirmed',
+                    'evidence': f'https://github.com/{REPO_B}/issues/9', 'reason': 'Reproduced'}
+        with self.assertRaises(ValueError):
+            memory.operation(self.backend, grant, 'feedback', feedback)
+        # The same deleted id still reaches search from a stale hit (search-to-get race): it is skipped, not raised.
+        stale = [{'id': victim['id'], 'project': beta, 'scope': 'project'}]
+        with mock.patch.object(self.backend, 'search', return_value=stale):
+            self.assertEqual(memory.operation(self.backend, {**grant, 'queries': [], 'used': 0}, 'search', 'Beta'), [])
+
+    def test_writes_refuse_while_the_failure_marker_or_engram_is_down_and_reads_still_work(self):
+        alpha = memory.scope(REPO_A)
+        victim = self.by_key['alpha-01']
+        revision = mgmt.memory_detail(self.install, alpha, victim)['revision']
+        edit = {'revision': revision, 'title': 'Blocked', 'trigger': 'Blocked', 'lesson': 'Blocked'}
+        marker = self.runtime.root / 'failure'
+        marker.write_text('')
+        with self.assertRaises(mgmt.MemoryUnavailable):
+            mgmt.memory_update(self.install, alpha, victim, edit)
+        with self.assertRaises(mgmt.MemoryUnavailable):
+            mgmt.memory_delete(self.install, alpha, victim, revision)
+        self.assertGreater(mgmt.memory_browse(self.install)['total'], 0)
+        marker.unlink()
+        with mock.patch.object(memory, 'socket_path', return_value=self.sock.with_name('absent.sock')):
+            with self.assertRaises(mgmt.MemoryUnavailable):
+                mgmt.memory_delete(self.install, alpha, victim, revision)
+            self.assertEqual(mgmt.memory_detail(self.install, alpha, victim)['revision'], revision)
+        self.assertEqual(mgmt.memory_detail(self.install, alpha, victim)['revision'], revision)
 
 
 if __name__ == '__main__':

@@ -37,6 +37,8 @@ export function errorText(error: unknown, t: TFunction): string {
         return t('error.busy');
       case 'github_unavailable':
         return t('error.githubUnavailable');
+      case 'memory_unavailable':
+        return error.detail || t('error.memoryUnavailable');
       // The backend's detail is actionable runtime or policy text (it never contains a secret), so it is shown as is.
       case 'provider_error':
       case 'refused':
