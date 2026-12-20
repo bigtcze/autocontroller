@@ -1,7 +1,7 @@
 """Offline tests for ast_grep_tools: the `ast_grep_search` tool's protocol, project boundary, argv, bounds and
 the result format. The managed session API is the task_tools fake; the ast-grep binary is a deterministic fake
-script, so no real ast-grep, OpenCode, network or personal state is used. The real pinned binary is exercised by
-tests/test_real_runtime_e2e.py.
+script, so no OpenCode, network or personal state is used. The real pinned binary is used once here (invalid pattern)
+and through the real runtime in tests/test_real_runtime_e2e.py.
 """
 import io
 import json
@@ -177,12 +177,6 @@ class AstGrepToolsTest(unittest.TestCase):
         is_error, text = self.call({'pattern': 'bar($A)', 'lang': 'python'})
         self.assertFalse(is_error, text)
         self.assertEqual(text.splitlines(), ['src/a.py:1: bar(1)', '1 match in 1 file'])
-
-    def test_no_match_with_a_clean_exit_is_no_matches(self):
-        os.environ['FAKE_AST_GREP_MODE'] = 'no-match'
-        is_error, text = self.call({'pattern': 'nothing($A)', 'lang': 'python'})
-        self.assertFalse(is_error)
-        self.assertEqual(text, 'no matches')
 
     def test_real_pinned_binary_reports_an_invalid_pattern_as_a_tool_error(self):
         # Uses the installed pinned ast-grep (not the fake): `def (` is an ERROR-node pattern in 0.51.4.

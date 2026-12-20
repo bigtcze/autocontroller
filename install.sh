@@ -42,7 +42,7 @@ fi
 python3 -c 'import sys; assert sys.version_info >= (3,11), "Python 3.11+ is required"'
 mkdir -p "$TARGET" "$TARGET/state" "$UNIT_DIR" "$HOME/.local/bin"
 chmod 700 "$TARGET" "$TARGET/state"
-# Pinned OpenCode and Engram packages under $TARGET/runtime, installed BEFORE any program file is copied:
+# Pinned OpenCode, Engram and ast-grep packages under $TARGET/runtime, installed BEFORE any program file is copied:
 # a failed download leaves the running install unchanged (the old program files and their packages stay).
 # Offline archives are used only when supplied explicitly or when every locked asset is present next to the
 # checkout; otherwise the pinned URLs are downloaded and verified against runtime.lock.json.

@@ -212,7 +212,7 @@ def _remove(path: Path):
 # release_artifacts.py lists), and a snapshot's from its SNAPSHOT.json; never the running code's.
 # An update installs exactly what the verified release declares; a rollback restores exactly
 # the set its snapshot held (names a newer release added are removed, dropped ones restored).
-# 'runtime' is the managed OpenCode/Engram package directory (installed by `managed_runtime.py runtime install`),
+# 'runtime' is the managed pinned-package directory (OpenCode, Engram, ast-grep) (installed by `managed_runtime.py runtime install`),
 # not a program file: a release must never declare it.
 PROTECTED_NAMES = frozenset({'config.json', 'state', 'updates', 'rollback', 'runtime', 'VERSION', 'MANIFEST.sha256',
                              'PROGRAM.json', 'SNAPSHOT.json', LIFECYCLE_LOCK, ONBOARDING_LOCK})

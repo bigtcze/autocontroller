@@ -548,7 +548,7 @@ carries the phrase the owner would post (`APPROVE FEATURE RELEASE <tag> <sha>`).
 
 ### MCP servers (API and the MCP Servers page)
 
-`mcp.servers` in the managed `opencode.json` holds the MCP servers the runtime connects. A fresh install has two remote
+`mcp.servers` in the managed `opencode.json` holds the MCP servers the runtime connects. A fresh install has three remote
 defaults, Exa (`exa`), Context7 (`context7`) and Grep.app (`gh_grep`); an operator can add a local command or a remote URL here, edit or delete
 any native server, and see each server's real status from the runtime.
 
@@ -582,7 +582,7 @@ any native server, and see each server's real status from the runtime.
   and `ast_grep` are refused. Legacy flat entries are validated only as objects; a masked URL or placeholder in them restores the
   stored value, as for native entries. An unchanged read-then-write keeps the stored bytes semantically equal.
 - With no managed file yet (a fresh install before its first start), the API shows and writes on the defaults, so
-  `exa` and `context7` are kept.
+  `exa`, `context7` and `gh_grep` are kept.
 
 A write never reloads the runtime: it watches the file and reconnects a changed server. MCP edits do not change the
 providers digest, so they never mark providers as pending. Remote servers register integrations `mcp_<16 hex>`; they are

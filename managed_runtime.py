@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Managed OpenCode/Engram runtime launcher (issue #117).
 
-Runs the pinned OpenCode and Engram packages from ``runtime/`` under the checkout or
+Runs the pinned OpenCode, Engram and ast-grep packages from ``runtime/`` under the checkout or
 install root, isolated from personal OpenCode installs: a dedicated HOME/XDG tree under
 the runtime state directory, an inline config with no floating plugins and no auto-update,
 and a per-runtime server password. Stdlib only.
@@ -174,7 +174,7 @@ def validate_lock_doc(doc, root: Path | None = None) -> dict:
 
 
 def load_lock(root: Path = ROOT) -> dict:
-    """Strictly validate runtime.lock.json (schema 1, linux-amd64, exactly the two pinned components)."""
+    """Strictly validate runtime.lock.json (schema 1, linux-amd64, exactly the pinned COMPONENTS)."""
     path = Path(root) / LOCK_NAME
     try:
         doc = json.loads(path.read_text(encoding='utf-8'))
