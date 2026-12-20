@@ -45,13 +45,20 @@ elif mode == 'match-warn-exit-1':
     print('Warning: Pattern contains an ERROR node', file=sys.stderr)
     sys.exit(1)
 elif mode == 'invalid-pattern':
-    # The real 0.51.4 shape for `def (`: exit 0, no matches, the ERROR-node warning on stderr.
+    # The ERROR-node warning on stderr with no matches. Real 0.51.4 exits 0 for `def (`; exit 1 must be the same.
     print('Warning: Pattern contains an ERROR node and may cause unexpected results.', file=sys.stderr)
-    sys.exit(0)
+    sys.exit(int(os.environ.get('FAKE_AST_GREP_EXIT', '0')))
 elif mode == 'custom-language-warning':
     # A project sgconfig.yml warning appears on every run and must not turn a search into a failure.
     print('Warning: custom language libraries ignored', file=sys.stderr)
     print(json.dumps({'file': 'src/a.py', 'lines': 'bar(1)\\n', 'range': {'start': {'line': 0}}}))
+    sys.exit(0)
+elif mode == 'eof-then-slow-exit':
+    # Valid match, stdout closed (EOF), then a normal exit 0 a little later: the matches must be kept.
+    print(json.dumps({'file': 'src/a.py', 'lines': 'bar(1)\\n', 'range': {'start': {'line': 0}}}), flush=True)
+    os.close(1)  # EOF for the reader while the process is still running
+    import time
+    time.sleep(0.3)
     sys.exit(0)
 elif mode == 'hang-after-junk':
     print('not json at all')
@@ -136,6 +143,7 @@ class AstGrepToolsTest(unittest.TestCase):
         self.assertIn('--lang=python', argv)
         self.assertIn('--json=stream', argv)
         self.assertIn('--color=never', argv)
+        self.assertIn('--custom-languages=ignore', argv)
         self.assertEqual(argv[-2:], ['--', 'src'])
         for forbidden in ('--rewrite', '--update-all', '--interactive', '--follow', '--inspect'):
             self.assertFalse(any(a.startswith(forbidden) for a in argv), forbidden)
@@ -150,9 +158,12 @@ class AstGrepToolsTest(unittest.TestCase):
 
     def test_invalid_pattern_with_no_matches_is_a_tool_error_quoting_the_warning(self):
         os.environ['FAKE_AST_GREP_MODE'] = 'invalid-pattern'
-        is_error, text = self.call({'pattern': 'def (', 'lang': 'python'})
-        self.assertTrue(is_error)
-        self.assertIn('invalid pattern: Warning: Pattern contains an ERROR node', text)
+        for exit_code in ('0', '1'):
+            with self.subTest(exit_code=exit_code):
+                os.environ['FAKE_AST_GREP_EXIT'] = exit_code
+                is_error, text = self.call({'pattern': 'def (', 'lang': 'python'})
+                self.assertTrue(is_error)
+                self.assertIn('invalid pattern: Warning: Pattern contains an ERROR node', text)
 
     def test_matches_printed_before_an_exit_1_warning_are_kept(self):
         os.environ['FAKE_AST_GREP_MODE'] = 'match-warn-exit-1'
@@ -244,6 +255,12 @@ class AstGrepToolsTest(unittest.TestCase):
         self.assertTrue(is_error)
         self.assertIn('timed out', text)
 
+    def test_matches_survive_eof_followed_by_a_slow_normal_exit(self):
+        os.environ['FAKE_AST_GREP_MODE'] = 'eof-then-slow-exit'
+        is_error, text = self.call({'pattern': 'bar($A)', 'lang': 'python'})
+        self.assertFalse(is_error, text)
+        self.assertEqual(text.splitlines(), ['src/a.py:1: bar(1)', '1 match in 1 file'])
+
     def test_early_exit_after_bad_json_kills_the_child_and_returns_within_the_bound(self):
         # A non-JSON line stops the read loop while the child lingers; the run must still end within the bound.
         os.environ['FAKE_AST_GREP_MODE'] = 'hang-after-junk'
@@ -266,11 +283,17 @@ class AstGrepToolsTest(unittest.TestCase):
 
 class MissingBinaryTest(unittest.TestCase):
     def test_the_real_binary_lookup_names_the_install_command_when_the_package_is_absent(self):
+        # A root with the real lock and its license files, but no installed package: the "not installed" branch.
         root = Path(tempfile.mkdtemp(prefix='ast-grep-root-'))
         self.addCleanup(shutil.rmtree, root, True)
+        shutil.copy(mr.ROOT / mr.LOCK_NAME, root / mr.LOCK_NAME)
+        (root / 'licenses').mkdir()
+        for name in mr.COMPONENTS:
+            shutil.copy(mr.ROOT / 'licenses' / f'{name}.txt', root / 'licenses' / f'{name}.txt')
         with mock.patch.object(mr, 'ROOT', root):
             with self.assertRaises(tt.RuntimeFault) as caught:
                 agt._binary()
+        self.assertIn('ast-grep is not installed', str(caught.exception))
         self.assertIn('python3 managed_runtime.py runtime install', str(caught.exception))
 
 

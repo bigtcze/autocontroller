@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 import managed_runtime as mr
 import task_tools as tt
@@ -111,35 +112,44 @@ def _run(argv, cwd):
 
         timer = threading.Timer(TIMEOUT_SECONDS, expire)
         timer.start()
-        records, stdout_bytes, capped = [], 0, False
+        started = time.monotonic()
+        records, stdout_bytes, capped, early = [], 0, False, False
         try:
             while True:
                 raw = proc.stdout.readline(MAX_STDOUT_BYTES - stdout_bytes + 1)
                 if not raw:
-                    break
+                    break  # EOF: the child may still be exiting normally; its matches are kept (see below)
                 stdout_bytes += len(raw)
                 if stdout_bytes > MAX_STDOUT_BYTES:
-                    capped = True
+                    capped = early = True
                     break
                 try:
                     records.append(json.loads(raw))
                 except ValueError as exc:
                     if expired.is_set():
                         break
+                    early = True
                     raise tt.RuntimeFault('ast-grep produced output that is not JSON') from exc
                 if len(records) > MAX_MATCHES:
-                    capped = True
+                    capped = early = True
                     break
         finally:
-            timer.cancel()
-            # Leaving the loop early (cap, bad JSON, EOF) must not leave the child running or wait unbounded.
-            if proc.poll() is None:
+            # Deliberate early exits (cap, bad JSON) stop the child now. After EOF, wait for a normal exit within
+            # the run's overall budget and kill only if that budget runs out (the timer also kills on expiry).
+            if early and proc.poll() is None:
                 proc.kill()
             proc.stdout.close()
+            remaining = max(0.0, TIMEOUT_SECONDS - (time.monotonic() - started))
             try:
-                code = proc.wait(timeout=KILL_WAIT_SECONDS)
-            except subprocess.TimeoutExpired as exc:
-                raise tt.RuntimeFault('ast-grep did not exit after it was killed') from exc
+                code = proc.wait(timeout=remaining)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                try:
+                    code = proc.wait(timeout=KILL_WAIT_SECONDS)
+                except subprocess.TimeoutExpired as exc:
+                    raise tt.RuntimeFault('ast-grep did not exit after it was killed') from exc
+            finally:
+                timer.cancel()
         if expired.is_set():
             raise tt.RuntimeFault(f'ast-grep timed out after {TIMEOUT_SECONDS} s; narrow the paths or the pattern')
         err.seek(0)
