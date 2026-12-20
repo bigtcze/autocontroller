@@ -97,12 +97,19 @@ class World:
             shim = self.bin / name
             shim.write_text(f'#!/bin/sh\nexec {python} {shlex.quote(str(TESTS / target))} "$@"\n')
             shim.chmod(0o755)
-        # onboarding runs the managed launcher beside its controller (#118); this stand-in forwards the
-        # read-only `api` calls to the fake OpenCode so no real runtime or server is started.
+        # onboarding runs the managed launcher beside its controller (#118), and onboarding and management import
+        # the same file as a module (live_server_record, roles_digest). So the World keeps the real module source and
+        # swaps only its `__main__` entry point for a forwarder of the read-only `api` calls to the fake OpenCode.
+        # No real runtime or server is started. The guard must be present exactly once, or the swap is refused.
         launcher = self.install / 'managed_runtime.py'
-        launcher.write_text('#!/usr/bin/env python3\nimport subprocess, sys\n'
-                            f'sys.exit(subprocess.run([{sys.executable!r}, {str(TESTS / "fake_opencode.py")!r}, '
-                            '*sys.argv[1:]]).returncode)\n')
+        source = launcher.read_text(encoding='utf-8')
+        guard = "if __name__ == '__main__':\n    sys.exit(main())\n"
+        if source.count(guard) != 1:
+            raise RuntimeError('managed_runtime.py must end with exactly one `__main__` guard to be stubbed')
+        forwarder = ("if __name__ == '__main__':\n"
+                     f"    sys.exit(subprocess.run([{sys.executable!r}, {str(TESTS / 'fake_opencode.py')!r}, "
+                     "*sys.argv[1:]]).returncode)\n")
+        launcher.write_text(source.replace(guard, forwarder), encoding='utf-8')
         launcher.chmod(0o755)
 
     def _write_gitconfig(self):
