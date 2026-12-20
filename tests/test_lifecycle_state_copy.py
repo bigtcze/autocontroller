@@ -54,7 +54,7 @@ class TransientUnitAndLockRefusalTest(Base):
 
     def test_open_current_store_refuses_while_lifecycle_lock_is_held(self):
         with lc.locked(self.world.install / lc.LIFECYCLE_LOCK, blocking=True):
-            with self.assertRaisesRegex(lc.LifecycleError, 'holds lifecycle.lock'):
+            with self.assertRaisesRegex(lc.LifecycleError, 'lifecycle.lock is held'):
                 lc.open_current_store(self.world.install, what='roles')
 
     def test_open_current_store_is_not_refused_when_no_lock_is_held(self):
@@ -62,7 +62,7 @@ class TransientUnitAndLockRefusalTest(Base):
         try:
             lc.open_current_store(self.world.install, what='roles')
         except lc.LifecycleError as exc:
-            self.assertNotIn('holds lifecycle.lock', str(exc))
+            self.assertNotIn('lifecycle.lock is held', str(exc))
 
 
 if __name__ == '__main__':

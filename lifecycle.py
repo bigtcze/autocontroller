@@ -122,8 +122,8 @@ def open_current_store(target: Path, *, what: str = 'roles') -> storage.Store:
     the returned store and closes it. Refuses while lifecycle.lock is held (an update, rollback, recover, uninstall or
     remove is changing the install): a write made then would race the transition's state copy or restore (decision 1)."""
     if _lifecycle_lock_held(target / LIFECYCLE_LOCK):
-        raise LifecycleError(f'{what} cannot be changed while an update, rollback or uninstall holds lifecycle.lock; '
-                             'retry later')
+        raise LifecycleError(f'{what} cannot be changed now: lifecycle.lock is held by an update, rollback or '
+                             'uninstall; retry later')
     db = target / 'state' / storage.DB_NAME
     if not db.exists():
         _create_fresh_database(target)
