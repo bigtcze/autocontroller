@@ -1,0 +1,264 @@
+"""#127 V2 sub-slice 2c: the update-safety state copy module (state_copy.py), offline and in isolation.
+
+The copy is planned, written and restored inside a throwaway install root. Free space is an injected stub: nothing
+fills a disk. Nothing here touches systemctl, the network, the real HOME or a real install.
+"""
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+import state_copy as sc  # noqa: E402
+
+
+def write(path: Path, text: str = 'x') -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding='utf-8')
+    return path
+
+
+def make_db(path: Path, rows: list[str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(path))
+    conn.execute('DROP TABLE IF EXISTS t')
+    conn.execute('CREATE TABLE t (v TEXT)')
+    conn.executemany('INSERT INTO t VALUES (?)', [(r,) for r in rows])
+    conn.commit()
+    conn.close()
+
+
+def db_rows(path: Path) -> list[str]:
+    conn = sqlite3.connect(str(path))
+    try:
+        return [r[0] for r in conn.execute('SELECT v FROM t ORDER BY v')]
+    finally:
+        conn.close()
+
+
+def populate(root: Path) -> None:
+    """A realistic install: the state this module must copy, and the state it must leave out."""
+    write(root / 'config.json', '{"v": 1}')
+    make_db(root / 'state' / 'controller.db', ['a', 'b'])
+    write(root / 'state' / 'secrets.json', 'keep')
+    make_db(root / 'state' / 'runtime' / 'data' / 'opencode' / 'opencode.db', ['r1'])
+    write(root / 'state' / 'memory' / 'active.json', json.dumps({'generation': 'gen-0123456789abcdef', 'version': 'v1'}))
+    make_db(root / 'state' / 'memory' / 'gen-0123456789abcdef' / 'data' / 'engram.db', ['m1'])
+    make_db(root / 'state' / 'memory' / 'gen-fedcba9876543210' / 'data' / 'engram.db', ['stale'])
+    # Excluded paths and transient protocol files.
+    write(root / 'state' / 'web' / 'auth.json', 'login')
+    write(root / 'state' / 'logs' / 'controller.log', 'log')
+    write(root / 'state' / 'projects' / 'p' / 'logs' / 'run.log', 'log')
+    write(root / 'state' / 'app.log', 'log')
+    write(root / 'state' / 'updates' / 'transition.json', 'rec')
+    write(root / 'state' / 'ready.json', 'rdy')
+    write(root / 'state' / 'drain.request', 'd')
+    write(root / 'state' / 'drain.ready', 'd')
+    write(root / 'state' / 'controller.lock', '')
+    write(root / 'state' / 'controller.pid', '123')
+    write(root / 'state' / 'runtime' / 'cache' / 'blob', 'c')
+    write(root / 'state' / 'runtime' / 'data' / 'opencode' / 'log' / 'l.txt', 'l')
+    write(root / 'state' / 'controller.db-wal', 'wal')
+    write(root / 'state' / 'controller.db-shm', 'shm')
+
+
+def rel(entries) -> list[str]:
+    return ['/'.join(e.parts) for e in entries]
+
+
+class PlanTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name) / 'install'
+        populate(self.root)
+        self.paths = rel(sc.plan(self.root))
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_includes_state_databases_secrets_and_config(self):
+        for path in ('ROOT/config.json', 'controller.db', 'secrets.json',
+                     'runtime/data/opencode/opencode.db', 'memory/active.json',
+                     'memory/gen-0123456789abcdef/data/engram.db'):
+            self.assertIn(path, self.paths)
+
+    def test_excludes_web_logs_updates_cache_and_transient_files(self):
+        for path in ('web', 'logs', 'updates', 'app.log', 'ready.json', 'drain.request', 'drain.ready',
+                     'controller.lock', 'controller.pid', 'runtime/cache', 'runtime/data/opencode/log'):
+            self.assertFalse(any(p == path or p.startswith(path + '/') for p in self.paths), path)
+        self.assertFalse(any('logs' in p.split('/') for p in self.paths))
+
+    def test_never_copies_sqlite_side_files(self):
+        self.assertFalse(any(p.endswith(('-wal', '-shm', '-journal')) for p in self.paths))
+
+    def test_memory_copies_only_the_active_generation(self):
+        memory = [p for p in self.paths if p.startswith('memory/')]
+        self.assertIn('memory/gen-0123456789abcdef', memory)
+        self.assertFalse(any('gen-fedcba9876543210' in p for p in memory))
+
+    def test_unknown_symlink_refuses_the_plan(self):
+        os.symlink(self.root / 'config.json', self.root / 'state' / 'link')
+        with self.assertRaisesRegex(sc.StateCopyError, 'symlink'):
+            sc.plan(self.root)
+
+    def test_symlink_in_an_excluded_directory_is_not_read(self):
+        os.symlink('/nowhere', self.root / 'state' / 'web' / 'dangling')
+        self.assertFalse(any(p.startswith('web') for p in rel(sc.plan(self.root))))
+
+    def test_reserved_names_refuse_the_plan(self):
+        write(self.root / 'state' / 'COMPLETE', 'x')
+        with self.assertRaisesRegex(sc.StateCopyError, 'reserved'):
+            sc.plan(self.root)
+
+    def test_unreadable_active_pointer_refuses_the_plan(self):
+        write(self.root / 'state' / 'memory' / 'active.json', 'not json')
+        with self.assertRaisesRegex(sc.StateCopyError, 'active.json is unreadable'):
+            sc.plan(self.root)
+
+    def test_invalid_generation_name_refuses_the_plan(self):
+        write(self.root / 'state' / 'memory' / 'active.json', json.dumps({'generation': '../etc'}))
+        with self.assertRaisesRegex(sc.StateCopyError, 'no valid generation'):
+            sc.plan(self.root)
+
+
+class SpaceTest(unittest.TestCase):
+    def test_required_space_is_state_plus_margin(self):
+        entries = [sc.Entry(('controller.db',), Path('/x'), 'db', 1000, 0o600)]
+        need, total = sc.required_space(entries)
+        self.assertEqual(total, 1000)
+        self.assertEqual(need, 1000 + 100 + sc.SPACE_MARGIN_BYTES)
+
+    def test_insufficient_free_space_refuses_naming_both_numbers(self):
+        entries = [sc.Entry(('controller.db',), Path('/x'), 'db', 1000, 0o600)]
+        need, _ = sc.required_space(entries)
+        with self.assertRaisesRegex(sc.StateCopyError, rf'needs {need} bytes.*but 5 bytes are free'):
+            sc.ensure_space(Path('/x'), entries, free_bytes=lambda path: 5)
+
+    def test_sufficient_free_space_passes(self):
+        entries = [sc.Entry(('controller.db',), Path('/x'), 'db', 1000, 0o600)]
+        need, _ = sc.required_space(entries)
+        sc.ensure_space(Path('/x'), entries, free_bytes=lambda path: need)
+
+
+class RoundTripTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self._tmp.name)
+        self.root = self.base / 'install'
+        populate(self.root)
+        self.copy = self.base / 'rollback' / 'incoming' / 'STATE'
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def take(self):
+        sc.write_copy(sc.plan(self.root), self.copy)
+
+    def test_copy_is_complete_and_restores_after_state_changes(self):
+        self.take()
+        self.assertTrue((self.copy / sc.COMPLETE).is_file())
+        make_db(self.root / 'state' / 'controller.db', ['changed'])
+        write(self.root / 'config.json', '{"v": 2}')
+        write(self.root / 'state' / 'secrets.json', 'changed')
+        sc.restore(self.root, self.copy)
+        self.assertEqual(db_rows(self.root / 'state' / 'controller.db'), ['a', 'b'])
+        self.assertEqual((self.root / 'config.json').read_text(encoding='utf-8'), '{"v": 1}')
+        self.assertEqual((self.root / 'state' / 'secrets.json').read_text(encoding='utf-8'), 'keep')
+
+    def test_restore_leaves_excluded_paths_untouched(self):
+        self.take()
+        write(self.root / 'state' / 'web' / 'auth.json', 'new login')
+        write(self.root / 'state' / 'logs' / 'controller.log', 'new log')
+        sc.restore(self.root, self.copy)
+        self.assertEqual((self.root / 'state' / 'web' / 'auth.json').read_text(encoding='utf-8'), 'new login')
+        self.assertEqual((self.root / 'state' / 'logs' / 'controller.log').read_text(encoding='utf-8'), 'new log')
+
+    def test_restore_removes_a_stale_wal_before_replacing_the_database(self):
+        self.take()
+        write(self.root / 'state' / 'controller.db-wal', 'stale wal from a newer run')
+        write(self.root / 'state' / 'controller.db-shm', 'stale shm')
+        sc.restore(self.root, self.copy)
+        self.assertFalse((self.root / 'state' / 'controller.db-wal').exists())
+        self.assertFalse((self.root / 'state' / 'controller.db-shm').exists())
+        self.assertEqual(db_rows(self.root / 'state' / 'controller.db'), ['a', 'b'])
+
+    def test_database_copy_is_consistent_with_its_source(self):
+        self.take()
+        self.assertEqual(db_rows(self.copy / 'controller.db'), ['a', 'b'])
+        self.assertEqual(db_rows(self.copy / 'runtime' / 'data' / 'opencode' / 'opencode.db'), ['r1'])
+
+    def test_restored_file_keeps_its_mode(self):
+        os.chmod(self.root / 'state' / 'secrets.json', 0o640)
+        self.take()
+        os.chmod(self.root / 'state' / 'secrets.json', 0o600)
+        sc.restore(self.root, self.copy)
+        self.assertEqual((self.root / 'state' / 'secrets.json').stat().st_mode & 0o777, 0o640)
+
+    def test_wal_mode_database_copy_includes_uncheckpointed_writes(self):
+        # The controller runs journal_mode=WAL: rows still in the -wal file must reach the copy, not be lost.
+        db = self.root / 'state' / 'controller.db'
+        writer = sqlite3.connect(str(db))
+        writer.execute('PRAGMA journal_mode = WAL')
+        writer.execute('PRAGMA wal_autocheckpoint = 0')
+        writer.execute('INSERT INTO t VALUES (?)', ('in-wal',))
+        writer.commit()
+        self.assertTrue((self.root / 'state' / 'controller.db-wal').stat().st_size > 0)
+        try:
+            self.take()
+        finally:
+            writer.close()
+        self.assertIn('in-wal', db_rows(self.copy / 'controller.db'))
+
+    def test_copy_without_complete_sentinel_is_never_restored(self):
+        self.take()
+        (self.copy / sc.COMPLETE).unlink()
+        write(self.root / 'config.json', 'untouched')
+        with self.assertRaisesRegex(sc.StateCopyError, 'not a complete state copy'):
+            sc.restore(self.root, self.copy)
+        self.assertEqual((self.root / 'config.json').read_text(encoding='utf-8'), 'untouched')
+
+    def test_missing_copied_file_refuses_before_any_write(self):
+        self.take()
+        (self.copy / 'secrets.json').unlink()
+        write(self.root / 'config.json', 'untouched')
+        with self.assertRaisesRegex(sc.StateCopyError, 'missing secrets.json'):
+            sc.restore(self.root, self.copy)
+        self.assertEqual((self.root / 'config.json').read_text(encoding='utf-8'), 'untouched')
+
+    def test_manifest_naming_an_excluded_path_is_refused(self):
+        self.take()
+        doc = json.loads((self.copy / sc.MANIFEST).read_text(encoding='utf-8'))
+        doc['files'].append({'path': 'web/auth.json', 'kind': 'file', 'mode': 0o600})
+        (self.copy / sc.MANIFEST).write_text(json.dumps(doc), encoding='utf-8')
+        with self.assertRaisesRegex(sc.StateCopyError, 'excluded path'):
+            sc.restore(self.root, self.copy)
+
+    def test_read_only_directory_mode_does_not_block_restoring_its_files(self):
+        # A read-only directory in the state must restore with its files, not fail on the first child write.
+        ro = self.root / 'state' / 'readonly-dir'
+        write(ro / 'inner.txt', 'before')
+        os.chmod(ro, 0o500)
+        # unittest runs tearDown (which removes the tree) before cleanups: only restore the mode if the path survives.
+        self.addCleanup(lambda: os.chmod(ro, 0o700) if ro.exists() else None)
+        self.take()
+        os.chmod(ro, 0o700)
+        write(ro / 'inner.txt', 'changed')
+        os.chmod(ro, 0o500)
+        sc.restore(self.root, self.copy)
+        self.assertEqual((ro / 'inner.txt').read_text(encoding='utf-8'), 'before')
+        self.assertEqual(ro.stat().st_mode & 0o777, 0o500)
+
+    def test_existing_copy_is_never_overwritten(self):
+        self.take()
+        with self.assertRaisesRegex(sc.StateCopyError, 'already exists'):
+            self.take()
+
+
+if __name__ == '__main__':
+    unittest.main()

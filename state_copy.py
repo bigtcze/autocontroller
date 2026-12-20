@@ -1,0 +1,298 @@
+"""#127 V2 sub-slice 2c: the update-safety copy of controller state (decisions 2-4).
+
+An update or rollback copies the controller's state before it installs a different program set, so a failed
+qualification (or a rollback to an older release) can put the state back. This module only plans and performs
+that copy and its restore. It never stops, starts or links a unit, and it never imports lifecycle: the caller
+holds lifecycle.lock and sequences the stops.
+
+Copy layout (the directory is rollback/incoming/STATE or rollback/previous/STATE):
+  <path relative to state/>  each included file; every *.db is written by the SQLite backup API
+  ROOT/config.json           the install root's config.json (the only file outside state/)
+  MANIFEST.json              the list of copied files: path, kind (file|db) and mode
+  COMPLETE                   written last and fsynced; a copy without it is never restored
+
+Excluded from the copy, and why: web/ (the web login: never restored), updates/ (transition records and staging),
+logs/ and *.log (logs are not state), runtime/cache/ and runtime/data/opencode/log/ (caches and logs),
+transient protocol files (ready.json, drain.request, drain.ready, *.lock, *.pid, sockets, FIFOs), and SQLite
+-wal/-shm/-journal side files (the backup API writes the whole database instead). memory/ copies only active.json
+and the generation directory it names.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import sqlite3
+import stat
+from pathlib import Path
+from typing import NamedTuple
+
+STATE_COPY = 'STATE'
+MANIFEST = 'MANIFEST.json'
+COMPLETE = 'COMPLETE'
+ROOT_SLOT = 'ROOT'  # the copy's slot for <install root>/config.json
+RESERVED_TOP = frozenset({ROOT_SLOT, MANIFEST, COMPLETE})
+SPACE_MARGIN_PERCENT = 10
+SPACE_MARGIN_BYTES = 64 * 1024 * 1024
+GENERATION = re.compile(r'gen-[a-f0-9]{16}')
+EXCLUDED_TOP = frozenset({'web', 'updates'})
+EXCLUDED_NAMES = frozenset({'logs'})
+EXCLUDED_RUNTIME = (('runtime', 'cache'), ('runtime', 'data', 'opencode', 'log'))
+TRANSIENT_NAMES = frozenset({'ready.json', 'drain.request', 'drain.ready'})
+TRANSIENT_SUFFIXES = ('.lock', '.pid', '.log', '-wal', '-shm', '-journal')
+SIDE_FILES = ('-wal', '-shm', '-journal')
+KINDS = ('file', 'db', 'dir')
+
+
+class StateCopyError(Exception):
+    """A copy cannot be planned, written, read or restored. The caller decides what was already stopped."""
+
+
+class Entry(NamedTuple):
+    parts: tuple[str, ...]  # path inside the copy (relative to STATE/)
+    src: Path  # where it is in the install
+    kind: str  # 'file' | 'db' | 'dir'
+    size: int
+    mode: int
+
+
+def _excluded(parts: tuple[str, ...]) -> bool:
+    name = parts[-1]
+    if parts[0] in EXCLUDED_TOP or name in EXCLUDED_NAMES or name in TRANSIENT_NAMES:
+        return True
+    if any(parts[:len(prefix)] == prefix for prefix in EXCLUDED_RUNTIME):
+        return True
+    return name.endswith(TRANSIENT_SUFFIXES)
+
+
+def _collect(base: Path, rel: tuple[str, ...], out: list[Entry]) -> None:
+    """Append the entries under base (a directory of the install), refusing what cannot be copied safely."""
+    try:
+        children = sorted(base.iterdir())
+    except OSError as exc:
+        raise StateCopyError(f'state/{"/".join(rel) or "."} cannot be listed ({exc})') from exc
+    for child in children:
+        parts = (*rel, child.name)
+        if _excluded(parts):
+            continue
+        st = child.lstat()
+        shown = '/'.join(parts)
+        if stat.S_ISLNK(st.st_mode):
+            raise StateCopyError(f'state/{shown} is a symlink; the state copy refuses unknown links')
+        if stat.S_ISSOCK(st.st_mode) or stat.S_ISFIFO(st.st_mode):
+            continue  # a live protocol endpoint, never state
+        if stat.S_ISDIR(st.st_mode):
+            if parts == ('memory',):
+                out.append(Entry(parts, child, 'dir', 0, stat.S_IMODE(st.st_mode)))
+                out.extend(_memory_entries(child, parts))
+                continue
+            out.append(Entry(parts, child, 'dir', 0, stat.S_IMODE(st.st_mode)))
+            _collect(child, parts, out)
+        elif stat.S_ISREG(st.st_mode):
+            kind = 'db' if child.name.endswith('.db') else 'file'
+            out.append(Entry(parts, child, kind, st.st_size, stat.S_IMODE(st.st_mode)))
+        else:
+            raise StateCopyError(f'state/{shown} is a special file; the state copy refuses it')
+
+
+def _memory_entries(memory: Path, parts: tuple[str, ...]) -> list[Entry]:
+    """memory/ holds the Engram pointer and generations. Only active.json and the generation it names are state."""
+    active = memory / 'active.json'
+    if active.is_symlink() or not active.is_file():
+        return []
+    try:
+        generation = json.loads(active.read_text(encoding='utf-8'))['generation']
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise StateCopyError(f'state/memory/active.json is unreadable ({exc})') from exc
+    if not isinstance(generation, str) or not GENERATION.fullmatch(generation):
+        raise StateCopyError('state/memory/active.json names no valid generation')
+    st = active.lstat()
+    out = [Entry((*parts, 'active.json'), active, 'file', st.st_size, stat.S_IMODE(st.st_mode))]
+    folder = memory / generation
+    if folder.is_dir() and not folder.is_symlink():
+        out.append(Entry((*parts, generation), folder, 'dir', 0, stat.S_IMODE(folder.lstat().st_mode)))
+        _collect(folder, (*parts, generation), out)
+    return out
+
+
+def plan(root: Path) -> list[Entry]:
+    """What a copy of root's state would hold. Reads only; raises StateCopyError before anything is stopped."""
+    state = root / 'state'
+    out: list[Entry] = []
+    if state.exists() or state.is_symlink():
+        if state.is_symlink() or not state.is_dir():
+            raise StateCopyError('state/ is not a plain directory; the state copy refuses it')
+        for name in RESERVED_TOP:
+            if (state / name).exists() or (state / name).is_symlink():
+                raise StateCopyError(f'state/{name} collides with a reserved name of the state copy')
+        _collect(state, (), out)
+    config = root / 'config.json'
+    if config.is_symlink():
+        raise StateCopyError('config.json is a symlink; the state copy refuses it')
+    if config.is_file():
+        st = config.stat()
+        out.append(Entry((ROOT_SLOT, 'config.json'), config, 'file', st.st_size, stat.S_IMODE(st.st_mode)))
+    return out
+
+
+def required_space(entries: list[Entry]) -> tuple[int, int]:
+    """(bytes the copy is expected to need, state bytes alone): the included sizes plus the margin."""
+    total = sum(e.size for e in entries if e.kind != 'dir')
+    return total + total * SPACE_MARGIN_PERCENT // 100 + SPACE_MARGIN_BYTES, total
+
+
+def ensure_space(root: Path, entries: list[Entry], free_bytes=None) -> None:
+    """Refuse before any stop when the install-root filesystem cannot hold the copy (decision 3).
+
+    free_bytes(path) -> int is injectable so tests never fill a disk.
+    """
+    if free_bytes is None:
+        free_bytes = _disk_free
+    need, total = required_space(entries)
+    free = free_bytes(root)
+    if free < need:
+        raise StateCopyError(f'not enough free space for the state copy: it needs {need} bytes (state {total} plus a '
+                             f'{SPACE_MARGIN_PERCENT}% and {SPACE_MARGIN_BYTES} byte margin) but {free} bytes are free '
+                             'on the install-root filesystem; nothing was stopped')
+
+
+def _disk_free(path: Path) -> int:
+    return shutil.disk_usage(path).free
+
+
+def _fsync_path(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _backup_db(src: Path, target: Path) -> None:
+    """A consistent copy of a database through the backup API, from a read-only source (never its -wal/-shm)."""
+    try:
+        source = sqlite3.connect(f'{src.resolve().as_uri()}?mode=ro', uri=True, timeout=5)
+    except sqlite3.Error as exc:
+        raise StateCopyError(f'{src.name} cannot be opened read-only for the copy ({exc})') from exc
+    try:
+        dest = sqlite3.connect(str(target))
+        try:
+            source.backup(dest)
+        finally:
+            dest.close()
+    except sqlite3.Error as exc:
+        raise StateCopyError(f'{src.name} could not be copied ({exc})') from exc
+    finally:
+        source.close()
+
+
+def write_copy(entries: list[Entry], dest: Path) -> None:
+    """Write the copy into dest, which must not exist. MANIFEST.json, then COMPLETE, are the last two writes."""
+    if dest.exists() or dest.is_symlink():
+        raise StateCopyError(f'{dest.name} already exists; refusing to overwrite a copy')
+    dest.mkdir(mode=0o700, parents=True)
+    records = []
+    dirs = []
+    for e in entries:
+        target = dest.joinpath(*e.parts)
+        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        records.append({'path': '/'.join(e.parts), 'kind': e.kind, 'mode': e.mode})
+        if e.kind == 'dir':
+            target.mkdir(mode=0o700, exist_ok=True)
+            dirs.append((target, e.mode))
+            continue
+        if e.kind == 'db':
+            _backup_db(e.src, target)
+        else:
+            shutil.copyfile(e.src, target)
+        os.chmod(target, e.mode)
+        _fsync_path(target)
+    for target, mode in reversed(dirs):  # after the children: a read-only source directory must not block them
+        os.chmod(target, mode)
+    _write_fsynced(dest / MANIFEST, json.dumps({'files': records}, sort_keys=True) + '\n')
+    _write_fsynced(dest / COMPLETE, 'complete\n')
+    _fsync_path(dest)
+
+
+def _write_fsynced(path: Path, text: str) -> None:
+    with open(path, 'w', encoding='utf-8') as handle:
+        handle.write(text)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.chmod(path, 0o600)
+
+
+def read_complete(copy_dir: Path) -> list[dict]:
+    """The manifest of a complete copy. Anything missing, unreadable or malformed refuses (never restored)."""
+    if copy_dir.is_symlink() or not (copy_dir / COMPLETE).is_file():
+        raise StateCopyError(f'{copy_dir.name} is not a complete state copy')
+    try:
+        doc = json.loads((copy_dir / MANIFEST).read_text(encoding='utf-8'))
+    except (OSError, ValueError) as exc:
+        raise StateCopyError(f'{copy_dir.name} manifest is unreadable ({exc})') from exc
+    files = doc.get('files') if isinstance(doc, dict) else None
+    if not isinstance(files, list):
+        raise StateCopyError(f'{copy_dir.name} manifest is malformed')
+    records = []
+    for rec in files:
+        if not isinstance(rec, dict) or not isinstance(rec.get('path'), str) or rec.get('kind') not in KINDS:
+            raise StateCopyError(f'{copy_dir.name} manifest has a malformed entry')
+        mode = rec.get('mode')
+        if type(mode) is not int or not 0 <= mode <= 0o777:
+            raise StateCopyError(f'{copy_dir.name} manifest has a malformed mode')
+        parts = tuple(rec['path'].split('/'))
+        if any(part in ('', '.', '..') for part in parts) or '\\' in rec['path'] or rec['path'].startswith('/'):
+            raise StateCopyError(f'{copy_dir.name} manifest names an unsafe path')
+        if _excluded(parts) and parts[0] != ROOT_SLOT:
+            raise StateCopyError(f'{copy_dir.name} manifest names an excluded path: {rec["path"]}')
+        records.append(rec)
+    return records
+
+
+def _destination(root: Path, parts: tuple[str, ...]) -> Path:
+    if parts[0] == ROOT_SLOT:
+        return root / '/'.join(parts[1:])
+    return root / 'state' / Path(*parts)
+
+
+def restore(root: Path, copy_dir: Path) -> list[str]:
+    """Put back exactly the copied files: each destination is replaced, and a restored database's -wal, -shm and
+    -journal are removed first (a stale journal would roll the restored database back). Anything not in the manifest,
+    including every excluded path, is left alone. Raises StateCopyError before writing if the copy is not complete."""
+    records = read_complete(copy_dir)
+    restored = []
+    dir_modes: list[tuple[Path, int]] = []
+    for rec in records:
+        parts = tuple(rec['path'].split('/'))
+        src = copy_dir.joinpath(*parts)
+        if rec['kind'] == 'dir':
+            if src.is_symlink() or not src.is_dir():
+                raise StateCopyError(f'{copy_dir.name} is missing {rec["path"]}; refusing a partial restore')
+            continue
+        if src.is_symlink() or not src.is_file():
+            raise StateCopyError(f'{copy_dir.name} is missing {rec["path"]}; refusing a partial restore')
+    for rec in records:
+        parts = tuple(rec['path'].split('/'))
+        src = copy_dir.joinpath(*parts)
+        dest = _destination(root, parts)
+        if rec['kind'] == 'dir':
+            dest.mkdir(mode=0o700, parents=True, exist_ok=True)
+            os.chmod(dest, 0o700)  # writable while its files are restored; the recorded mode is applied last
+            dir_modes.append((dest, rec['mode']))
+            continue
+        dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if rec['kind'] == 'db':
+            for suffix in SIDE_FILES:
+                side = dest.with_name(dest.name + suffix)
+                if side.is_symlink() or side.exists():
+                    side.unlink()
+        tmp = dest.with_name(f'.{dest.name}.restore')
+        shutil.copyfile(src, tmp)
+        os.chmod(tmp, rec['mode'])
+        _fsync_path(tmp)
+        os.replace(tmp, dest)
+        restored.append(rec['path'])
+    for dest, mode in reversed(dir_modes):  # last: a read-only directory must not block the files inside it
+        os.chmod(dest, mode)
+    return restored
