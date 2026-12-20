@@ -22,6 +22,8 @@ SERVER_NAME = 'autocontroller-ast-grep'
 TOOL_NAME = 'search'
 ARGUMENT_KEYS = frozenset({'pattern', 'lang', 'paths'})
 TIMEOUT_SECONDS = 30
+KILL_WAIT_SECONDS = 5
+PATTERN_WARNING = 'Pattern contains an ERROR node'
 THREADS = 2
 MAX_MATCHES = 200
 MAX_STDOUT_BYTES = 8 * 1024 * 1024
@@ -88,7 +90,7 @@ def _binary():
 
 def _argv(binary, pattern, lang, paths):
     argv = [str(binary), 'run', f'--pattern={pattern}', f'--lang={lang}', '--json=stream', '--color=never',
-            f'--threads={THREADS}']
+            f'--threads={THREADS}', '--custom-languages=ignore']
     if paths:
         argv += ['--', *paths]
     return argv
@@ -130,27 +132,38 @@ def _run(argv, cwd):
                     break
         finally:
             timer.cancel()
-            if capped and proc.poll() is None:
+            # Leaving the loop early (cap, bad JSON, EOF) must not leave the child running or wait unbounded.
+            if proc.poll() is None:
                 proc.kill()
             proc.stdout.close()
-            code = proc.wait()
+            try:
+                code = proc.wait(timeout=KILL_WAIT_SECONDS)
+            except subprocess.TimeoutExpired as exc:
+                raise tt.RuntimeFault('ast-grep did not exit after it was killed') from exc
         if expired.is_set():
             raise tt.RuntimeFault(f'ast-grep timed out after {TIMEOUT_SECONDS} s; narrow the paths or the pattern')
         err.seek(0)
         stderr = err.read(MAX_STDERR_BYTES).decode('utf-8', 'replace')
     if capped:
-        return records[:MAX_MATCHES], len(records) > MAX_MATCHES or stdout_bytes > MAX_STDOUT_BYTES
+        return records[:MAX_MATCHES], len(records) > MAX_MATCHES or stdout_bytes > MAX_STDOUT_BYTES, None
+    # An invalid pattern parses with an ERROR node: ast-grep warns and matches nothing (exit 0 or 1).
+    # Other warnings (for example a project sgconfig.yml custom-languages notice) are harmless and ignored.
+    warning = next((line.strip() for line in stderr.splitlines() if PATTERN_WARNING in line), None)
+    if warning is not None:
+        if not records:
+            raise tt.RuntimeFault(f'invalid pattern: {warning}')
+        return records, False, warning
     if code == 0:
-        return records, False
+        return records, False, None
     # Exit 1 is "no matches" (any matches already printed are kept) unless ast-grep also reports an error,
     # for example an unreadable path.
     if code == 1 and not any(line.startswith('ERROR') for line in stderr.splitlines()):
-        return records, False
+        return records, False, None
     detail = stderr.strip()[:MAX_LINE_CHARS * 4] or 'no error output'
     raise tt.RuntimeFault(f'ast-grep failed (exit {code}): {detail}')
 
 
-def _format(records, truncated):
+def _format(records, truncated, warning):
     lines, files = [], set()
     for record in records:
         try:
@@ -168,6 +181,8 @@ def _format(records, truncated):
         summary = f'{count} match{"" if count == 1 else "es"} in {len(files)} file{"" if len(files) == 1 else "s"}'
     if truncated:
         summary += f'; truncated at {MAX_MATCHES} matches or {MAX_STDOUT_BYTES} bytes of output'
+    if warning:
+        summary += f'\n{warning}'
     return '\n'.join([*lines, summary])
 
 
@@ -177,8 +192,8 @@ def _call(params):
         pattern, lang, paths = _arguments(params.get('arguments'))
         project = _project_dir(caller_id)
         resolved = _resolve_paths(project, paths)
-        records, truncated = _run(_argv(_binary(), pattern, lang, resolved), project)
-        text = _format(records, truncated)
+        records, truncated, warning = _run(_argv(_binary(), pattern, lang, resolved), project)
+        text = _format(records, truncated, warning)
     except tt.Refused as exc:
         return tt._text(f'refused: {exc}', error=True)
     except tt.RuntimeFault as exc:

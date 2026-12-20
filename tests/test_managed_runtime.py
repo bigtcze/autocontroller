@@ -147,8 +147,13 @@ class LockValidationTests(unittest.TestCase):
 
     def test_tag_may_be_the_bare_version_or_its_v_prefix(self):
         # ast-grep is tagged without the v prefix (0.51.4); the lock may carry either form, never another.
-        root, _ = make_root(self.base, lock_edit=lambda lock: lock['components']['ast-grep'].update(tag='0.51.4'))
+        def bare(lock):
+            ag = lock['components']['ast-grep']
+            ag.update(tag='0.51.4', url=ag['url'].replace('/releases/download/v0.51.4/', '/releases/download/0.51.4/'))
+        root, _ = make_root(self.base, lock_edit=bare)
         self.assertEqual(mr.load_lock(root)['components']['ast-grep']['tag'], '0.51.4')
+        # A bare tag is refused for a component whose url does not name that tag.
+        self._refused(lambda lock: lock['components']['opencode'].update(tag='2.5.1'), 'tag')
 
     def test_refuses_malformed_digests_and_sizes(self):
         self._refused(lambda lock: lock['components']['opencode'].update(archive_sha256='A' * 64), 'sha256')

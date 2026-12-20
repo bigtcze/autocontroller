@@ -123,7 +123,7 @@ Releases are published through native GitHub Actions workflows. Feature release 
 
 - Debian 12 or 13, or Ubuntu 24.04 or 26.04 LTS.
 - amd64 Linux host with systemd.
-- No separate OpenCode installation: the installer provides the pinned OpenCode and Engram runtime. Configure AI providers in the managed runtime (see `docs/RUNTIME.md`).
+- No separate OpenCode installation: the installer provides the pinned OpenCode, Engram and ast-grep runtime. Configure AI providers in the managed runtime (see `docs/RUNTIME.md`).
 - A GitHub account and repository with support for required branch checks.
 
 AutoController runs natively on Linux. No Docker or external database server is required.
@@ -178,7 +178,7 @@ See the [security documentation](docs/SECURITY.md) for details on authorization,
 | [Configuration](docs/CONFIGURATION.md) | Project and release configuration |
 | [Architecture](docs/ARCHITECTURE.md) | Internal design and development workflow |
 | [Memory](docs/MEMORY.md) | Project memory and knowledge sharing |
-| [Managed runtime](docs/RUNTIME.md) | Pinned OpenCode and Engram, isolation and version updates |
+| [Managed runtime](docs/RUNTIME.md) | Pinned OpenCode, Engram and ast-grep, isolation and version updates |
 | [Operations](docs/OPERATIONS.md) | Updates, lifecycle and recovery |
 | [Web service](docs/WEB.md) | Optional local web API: install, configuration, security model, apply |
 | [Security](docs/SECURITY.md) | Security model and trust boundaries |

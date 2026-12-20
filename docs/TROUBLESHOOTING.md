@@ -146,6 +146,7 @@ A persistent isolation or route-check failure is logged as `shared OpenCode quot
 - `Model route identity cannot be verified` or `Integration connection identity cannot be verified`: OpenCode did not provide an unambiguous deployment or connection identity.
 - `Provider route scope is unavailable`: A project still has pending evidence but is no longer enabled or configured. Re-enable it until its evidence clears. Cleared reports from disabled projects do not block later probes.
 - `Probe plugin inventory does not match the allowlist` or `Cannot verify probe configuration source`: Check ambient OpenCode configuration for a plugin, MCP server or agent the probe cannot isolate.
+- `managed runtime refuses mcp entries ast_grep` (or `task`): a hand-edited managed config has an MCP server under a reserved name. Rename it in `mcp.servers` (for example to `ast-grep-local`) or remove it, then restart the runtime. See the "Upgrading from a hand-edited mcp.ast_grep entry" note in [RUNTIME.md](RUNTIME.md).
 
 Do not edit private controller state or submit a manual paid probe. The one exception is the malformed-marker repair described above, which the owner performs while the controller is stopped. No live paid quota validation was performed.
 

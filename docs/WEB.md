@@ -126,7 +126,7 @@ A fresh install has two remote defaults, **Exa** (`exa`) and **Context7** (`cont
   only, and are edited in advanced JSON. Refresh reloads the list.
 - **Enable switch.** Each native server has a switch. It writes the server's displayed entry with `disabled` flipped, so
   masked values come back as placeholders and the server restores the stored values.
-- **Add and edit.** A new name is 1 to 63 characters of a-z, 0-9 and hyphens; `task` is reserved. A local server takes
+- **Add and edit.** A new name is 1 to 63 characters of a-z, 0-9 and hyphens; `task` is reserved (`ast_grep` cannot be entered, since underscores are not allowed). A local server takes
   its command one argument per line (no shell: a line is never split on spaces or quotes) and environment variables as
   key/value rows. A remote server takes its URL and header rows, a timeout in milliseconds (optional), and a "use OAuth
   sign-in" switch. OAuth is automatic unless turned off: a server with no `oauth` key keeps it absent, and the runtime
@@ -556,7 +556,7 @@ any native server, and see each server's real status from the runtime.
   A cold runtime location is polled for up to 10 s; if it stays empty, `runtime_error` says the list is not ready yet
   and `status` is null, so the config still shows.
 - `PUT mcp/{name}` validates one native entry and writes it. A name is 1 to 63 characters of a-z, 0-9 and hyphens, and
-  `task` is reserved. Only the server's own keys are accepted; `enabled` is refused (use `disabled`). Local servers need
+  `task` is reserved (`ast_grep` cannot be entered, since underscores are not allowed). Only the server's own keys are accepted; `enabled` is refused (use `disabled`). Local servers need
   a non-empty `command` and may set `cwd` (text) and `environment`; remote servers need an absolute http(s) `url` with
   no userinfo and may set `identity` (the text id of an `identities` entry). An `oauth` object takes `client_id`,
   `client_secret`, `scope`, `redirect_uri`, `callback_port` (an integer from 1 to 65535) and

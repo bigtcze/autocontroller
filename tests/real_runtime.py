@@ -36,10 +36,11 @@ PROXY_URL = 'http://127.0.0.1:9'
 
 
 def real_runtime_status():
-    """(available, reason). Available means the pinned OpenCode and Engram packages verify."""
+    """(available, reason). Available means the pinned OpenCode, Engram and ast-grep packages verify."""
     try:
         mr.binary('opencode', ROOT, verify=True)
         mr.binary('engram', ROOT, verify=True)
+        mr.binary('ast-grep', ROOT, verify=True)
     except mr.ManagedRuntimeError as exc:
         return False, str(exc)
     return True, ''
@@ -49,7 +50,7 @@ def require_real_runtime(test):
     """Fail, never skip, when the pinned packages are missing or do not match runtime.lock.json."""
     ok, reason = real_runtime_status()
     if not ok:
-        test.fail(f'pinned OpenCode/Engram runtime is not installed or does not verify ({reason}). '
+        test.fail(f'pinned OpenCode/Engram/ast-grep runtime is not installed or does not verify ({reason}). '
                   f'Fix with: {FIX_COMMAND}')
 
 

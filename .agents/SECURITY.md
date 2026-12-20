@@ -40,7 +40,7 @@ repositories. Relevant threats:
   full commit SHAs (Renovate maintains digests). CI and release container
   images are pinned to image digests, which Renovate also maintains.
 - Runtime files 0600/0700, `UMask=0077`, `NoNewPrivileges=true`; the memory
-  socket directory must be private; the pinned OpenCode and Engram packages
+  socket directory must be private; the pinned OpenCode, Engram and ast-grep packages
   (`runtime.lock.json`) are checksum-verified and size-bounded, and there is no
   floating version lookup or independent upgrade.
 - The regression suite (locally and in PR/push CI) runs offline: no tokens, no

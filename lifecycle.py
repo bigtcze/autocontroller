@@ -691,8 +691,9 @@ def stage_release(gh, repo: str, staging: Path, tag: str | None = None) -> dict:
 
 
 # ---- managed runtime packages (issue #117) ----------------------------------------
-# A release that carries runtime.lock.json pins OpenCode and Engram archives as release assets. Each is fetched and
-# checked here, then installed by the staged tree's own managed_runtime.py under the install root, before any stop.
+# A release that carries runtime.lock.json pins OpenCode, Engram and ast-grep archives as release assets. Each is
+# fetched and checked here, then installed by the staged tree's own managed_runtime.py under the install root, before
+# any stop.
 RUNTIME_LOCK = 'runtime.lock.json'
 RUNTIME_UNIT = 'autocontroller-runtime.service'
 WEB_UNIT = 'autocontroller-web.service'

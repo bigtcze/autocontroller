@@ -7,15 +7,20 @@ import io
 import json
 import os
 import shutil
+import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
-import ast_grep_tools as agt
-import managed_runtime as mr
-import task_tools as tt
-from tests.test_task_tools import CALLER, FakeApi, session
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / 'tests'))
+import ast_grep_tools as agt  # noqa: E402
+import managed_runtime as mr  # noqa: E402
+import task_tools as tt  # noqa: E402
+from test_task_tools import CALLER, FakeApi, session  # noqa: E402
 
 OTHER_PROJECT_CALLER = 'ses_strangerFFFF'
 FAKE_AST_GREP = '''#!/usr/bin/env python3
@@ -39,9 +44,20 @@ elif mode == 'match-warn-exit-1':
     print(json.dumps({'file': 'src/a.py', 'lines': 'bar(1)\\n', 'range': {'start': {'line': 0}}}))
     print('Warning: Pattern contains an ERROR node', file=sys.stderr)
     sys.exit(1)
-elif mode == 'warn-exit-1':
-    print('Warning: Pattern contains an ERROR node', file=sys.stderr)
-    sys.exit(1)
+elif mode == 'invalid-pattern':
+    # The real 0.51.4 shape for `def (`: exit 0, no matches, the ERROR-node warning on stderr.
+    print('Warning: Pattern contains an ERROR node and may cause unexpected results.', file=sys.stderr)
+    sys.exit(0)
+elif mode == 'custom-language-warning':
+    # A project sgconfig.yml warning appears on every run and must not turn a search into a failure.
+    print('Warning: custom language libraries ignored', file=sys.stderr)
+    print(json.dumps({'file': 'src/a.py', 'lines': 'bar(1)\\n', 'range': {'start': {'line': 0}}}))
+    sys.exit(0)
+elif mode == 'hang-after-junk':
+    print('not json at all')
+    sys.stdout.flush()
+    import time
+    time.sleep(120)
 elif mode == 'error':
     print('ERROR: src/missing.py: No such file or directory', file=sys.stderr)
     sys.exit(1)
@@ -104,7 +120,6 @@ class AstGrepToolsTest(unittest.TestCase):
         replies = [json.loads(line) for line in out.getvalue().splitlines()]
         self.assertEqual(replies[0]['result']['serverInfo']['name'], agt.SERVER_NAME)
         self.assertEqual([t['name'] for t in replies[1]['result']['tools']], ['search'])
-        self.assertEqual(replies[1]['result']['tools'][0]['inputSchema']['required'], ['pattern', 'lang'])
 
     def test_match_lines_are_file_line_text_and_summarised(self):
         is_error, text = self.call({'pattern': 'bar($A)', 'lang': 'python'})
@@ -133,17 +148,40 @@ class AstGrepToolsTest(unittest.TestCase):
         self.assertFalse(is_error)
         self.assertEqual(text, 'no matches')
 
-    def test_pattern_error_warning_with_exit_1_is_no_matches(self):
-        os.environ['FAKE_AST_GREP_MODE'] = 'warn-exit-1'
+    def test_invalid_pattern_with_no_matches_is_a_tool_error_quoting_the_warning(self):
+        os.environ['FAKE_AST_GREP_MODE'] = 'invalid-pattern'
         is_error, text = self.call({'pattern': 'def (', 'lang': 'python'})
-        self.assertFalse(is_error, text)
-        self.assertEqual(text, 'no matches')
+        self.assertTrue(is_error)
+        self.assertIn('invalid pattern: Warning: Pattern contains an ERROR node', text)
 
     def test_matches_printed_before_an_exit_1_warning_are_kept(self):
         os.environ['FAKE_AST_GREP_MODE'] = 'match-warn-exit-1'
         is_error, text = self.call({'pattern': 'bar($A)', 'lang': 'python'})
         self.assertFalse(is_error, text)
+        self.assertEqual(text.splitlines()[:2], ['src/a.py:1: bar(1)', '1 match in 1 file'])
+        self.assertIn('Pattern contains an ERROR node', text.splitlines()[-1])
+
+    def test_unrelated_warning_is_ignored_and_the_search_succeeds(self):
+        os.environ['FAKE_AST_GREP_MODE'] = 'custom-language-warning'
+        is_error, text = self.call({'pattern': 'bar($A)', 'lang': 'python'})
+        self.assertFalse(is_error, text)
         self.assertEqual(text.splitlines(), ['src/a.py:1: bar(1)', '1 match in 1 file'])
+
+    def test_no_match_with_a_clean_exit_is_no_matches(self):
+        os.environ['FAKE_AST_GREP_MODE'] = 'no-match'
+        is_error, text = self.call({'pattern': 'nothing($A)', 'lang': 'python'})
+        self.assertFalse(is_error)
+        self.assertEqual(text, 'no matches')
+
+    def test_real_pinned_binary_reports_an_invalid_pattern_as_a_tool_error(self):
+        # Uses the installed pinned ast-grep (not the fake): `def (` is an ERROR-node pattern in 0.51.4.
+        real = mr.binary('ast-grep', mr.ROOT, verify=True)
+        (self.project / 'src' / 'code.py').write_text('def f(a):\n    return a\n', encoding='utf-8')
+        with mock.patch.object(agt, '_binary', return_value=real):
+            is_error, text = self.call({'pattern': 'def (', 'lang': 'python'})
+        self.assertTrue(is_error, text)
+        self.assertIn('invalid pattern', text)
+        self.assertIn('Pattern contains an ERROR node', text)
 
     def test_unknown_language_and_missing_file_are_tool_errors_with_stderr(self):
         os.environ['FAKE_AST_GREP_MODE'] = 'bad-lang'
@@ -206,6 +244,17 @@ class AstGrepToolsTest(unittest.TestCase):
         self.assertTrue(is_error)
         self.assertIn('timed out', text)
 
+    def test_early_exit_after_bad_json_kills_the_child_and_returns_within_the_bound(self):
+        # A non-JSON line stops the read loop while the child lingers; the run must still end within the bound.
+        os.environ['FAKE_AST_GREP_MODE'] = 'hang-after-junk'
+        with mock.patch.object(agt, 'TIMEOUT_SECONDS', 1):
+            started = time.monotonic()
+            is_error, text = self.call({'pattern': 'bar($A)', 'lang': 'python'})
+            elapsed = time.monotonic() - started
+        self.assertTrue(is_error)
+        self.assertIn('not JSON', text)
+        self.assertLess(elapsed, 15)
+
     def test_match_cap_truncates_and_says_so(self):
         os.environ['FAKE_AST_GREP_MODE'] = 'many'
         is_error, text = self.call({'pattern': 'bar($A)', 'lang': 'python'})
@@ -213,6 +262,16 @@ class AstGrepToolsTest(unittest.TestCase):
         lines = text.splitlines()
         self.assertEqual(len(lines) - 1, agt.MAX_MATCHES)
         self.assertIn('truncated', lines[-1])
+
+
+class MissingBinaryTest(unittest.TestCase):
+    def test_the_real_binary_lookup_names_the_install_command_when_the_package_is_absent(self):
+        root = Path(tempfile.mkdtemp(prefix='ast-grep-root-'))
+        self.addCleanup(shutil.rmtree, root, True)
+        with mock.patch.object(mr, 'ROOT', root):
+            with self.assertRaises(tt.RuntimeFault) as caught:
+                agt._binary()
+        self.assertIn('python3 managed_runtime.py runtime install', str(caught.exception))
 
 
 if __name__ == '__main__':

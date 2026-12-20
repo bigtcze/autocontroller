@@ -3640,8 +3640,9 @@ def mcp_config_write(install_root: Path, revision: str, mcp) -> dict:
         servers = mcp.get('servers', {})
         if not isinstance(servers, dict):
             raise SettingsError('mcp.servers must be a JSON object')
-        if _mcp_reserved() & (set(servers) | set(mcp)):
-            raise SettingsError('mcp names task and ast_grep are reserved for managed MCP servers')
+        reserved = _mcp_reserved()
+        if reserved & (set(servers) | set(mcp)):
+            raise SettingsError(f'mcp names {" and ".join(sorted(reserved))} are reserved for managed MCP servers')
         current_servers = current.get('servers') if isinstance(current.get('servers'), dict) else {}
         restored_servers = {}
         for name, entry in servers.items():

@@ -127,8 +127,11 @@ def _check_component(name: str, comp, root: Path | None) -> dict:
     version, tag = comp['version'], comp['tag']
     if not isinstance(version, str) or not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', version):
         _fail(f'{origin}: version must be X.Y.Z')
-    if tag not in (f'v{version}', version):
-        _fail(f'{origin}: tag must equal v{version} or {version}')
+    # A bare version tag is allowed only where the url names it (ast-grep is tagged 0.51.4); every other component
+    # uses v{version}.
+    bare_ok = isinstance(comp.get('url'), str) and f'/releases/download/{version}/' in comp['url']
+    if tag != f'v{version}' and not (bare_ok and tag == version):
+        _fail(f'{origin}: tag must equal v{version}, or the bare {version} when its url names that tag')
     for key in ('archive_sha256', 'binary_sha256'):
         if not isinstance(comp[key], str) or not HEX64.fullmatch(comp[key]):
             _fail(f'{origin}: {key} must be 64 lowercase hex digits')
@@ -536,7 +539,8 @@ def check_config_doc(doc, name: str) -> None:
         clash = sorted(MANAGED_MCP_NAMES & (set(mcp) | set(servers)))
         if clash:
             _fail(f'managed runtime refuses mcp entries {", ".join(clash)} in {name}: '
-                  'the managed servers are authoritative')
+                  'the managed servers are authoritative; rename or remove the operator entry '
+                  '(see docs/RUNTIME.md "Upgrading from a hand-edited mcp.ast_grep entry")')
     if 'update' in doc and doc['update'] != 'disable':
         _fail(f'managed runtime requires update "disable" in {name}')
 

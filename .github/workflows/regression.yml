@@ -12,7 +12,7 @@
 # Those are release-gated through the VM lifecycle workflow evidence (a successful
 # run of the VM lifecycle workflow on the exact candidate: push to main, schedule or
 # dispatch; see .agents/RELEASE_QUALITY.md).
-# Real OpenCode runtime coverage: the exact pinned OpenCode and Engram packages (runtime.lock.json) are
+# Real OpenCode runtime coverage: the exact pinned OpenCode, Engram and ast-grep packages (runtime.lock.json) are
 # fetched from their release URLs, SHA256-verified and installed before the suite runs. The hosted runner
 # does this before `mise run ci`; with `full: true` each distro container does it as the unprivileged user.
 # tests/test_real_runtime_e2e.py drives the real OpenCode through the managed launcher against a local
