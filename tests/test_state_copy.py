@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sqlite3
 import sys
 import tempfile
@@ -105,6 +106,28 @@ class PlanTest(unittest.TestCase):
     def test_unknown_symlink_refuses_the_plan(self):
         os.symlink(self.root / 'config.json', self.root / 'state' / 'link')
         with self.assertRaisesRegex(sc.StateCopyError, 'symlink'):
+            sc.plan(self.root)
+
+    def test_symlinked_memory_pointer_refuses_the_plan(self):
+        # Dropping a symlinked active.json silently would leave a copy that looks complete but has no memory state.
+        active = self.root / 'state' / 'memory' / 'active.json'
+        active.unlink()
+        os.symlink(self.root / 'config.json', active)
+        with self.assertRaisesRegex(sc.StateCopyError, 'symlink'):
+            sc.plan(self.root)
+
+    def test_symlinked_generation_refuses_the_plan(self):
+        gen = self.root / 'state' / 'memory' / 'gen-0123456789abcdef'
+        moved = self.root / 'state' / 'memory' / 'gen-moved'
+        gen.rename(moved)
+        os.symlink(moved, gen)
+        with self.assertRaisesRegex(sc.StateCopyError, 'symlink'):
+            sc.plan(self.root)
+
+    def test_fifo_under_state_refuses_the_plan(self):
+        # A live endpoint is never state; skipping it would leave a copy that looks complete but is silently incomplete.
+        os.mkfifo(self.root / 'state' / 'pipe')
+        with self.assertRaisesRegex(sc.StateCopyError, 'special file'):
             sc.plan(self.root)
 
     def test_symlink_in_an_excluded_directory_is_not_read(self):
@@ -253,6 +276,60 @@ class RoundTripTest(unittest.TestCase):
         sc.restore(self.root, self.copy)
         self.assertEqual((ro / 'inner.txt').read_text(encoding='utf-8'), 'before')
         self.assertEqual(ro.stat().st_mode & 0o777, 0o500)
+
+    def test_database_created_after_the_copy_is_removed_on_restore(self):
+        # A failed release's run creates a database the copy never held: it must not survive the restore, with its
+        # side files. An excluded database is out of scope and stays.
+        self.take()
+        created = self.root / 'state' / 'newer.db'
+        make_db(created, ['after'])
+        write(self.root / 'state' / 'newer.db-wal', 'wal')
+        make_db(self.root / 'state' / 'web' / 'login.db', ['login'])
+        sc.restore(self.root, self.copy)
+        self.assertFalse(created.exists())
+        self.assertFalse((self.root / 'state' / 'newer.db-wal').exists())
+        self.assertEqual(db_rows(self.root / 'state' / 'web' / 'login.db'), ['login'])
+        self.assertEqual(db_rows(self.root / 'state' / 'controller.db'), ['a', 'b'])
+
+    def test_malformed_manifests_are_refused_before_any_write(self):
+        # Each record would reach outside the state or the config: refused before the first write.
+        cases = {
+            'ROOT as a directory': {'path': 'ROOT', 'kind': 'dir', 'mode': 0o700},
+            'ROOT/other program file': {'path': 'ROOT/autonomy-controller.py', 'kind': 'file', 'mode': 0o600},
+            'ROOT/config.json as dir': {'path': 'ROOT/config.json', 'kind': 'dir', 'mode': 0o700},
+            'kind outside the set': {'path': 'secrets.json', 'kind': 'symlink', 'mode': 0o600},
+            'mode out of range': {'path': 'secrets.json', 'kind': 'file', 'mode': 0o10000},
+            'parent escape': {'path': 'a/../../x', 'kind': 'file', 'mode': 0o600},
+        }
+        for label, record in cases.items():
+            with self.subTest(label):
+                self.take()
+                doc = json.loads((self.copy / sc.MANIFEST).read_text(encoding='utf-8'))
+                doc['files'].append(record)
+                (self.copy / sc.MANIFEST).write_text(json.dumps(doc), encoding='utf-8')
+                write(self.root / 'config.json', 'untouched')
+                with self.assertRaises(sc.StateCopyError):
+                    sc.restore(self.root, self.copy)
+                self.assertEqual((self.root / 'config.json').read_text(encoding='utf-8'), 'untouched')
+                shutil.rmtree(self.copy)
+
+    def test_symlinked_manifest_is_refused(self):
+        self.take()
+        real = self.copy / 'real-manifest.json'
+        (self.copy / sc.MANIFEST).rename(real)
+        os.symlink(real, self.copy / sc.MANIFEST)
+        with self.assertRaisesRegex(sc.StateCopyError, 'manifest is a symlink'):
+            sc.restore(self.root, self.copy)
+
+    def test_destination_through_a_symlinked_ancestor_is_refused(self):
+        self.take()
+        outside = self.base / 'outside'
+        outside.mkdir()
+        shutil.rmtree(self.root / 'state' / 'memory')
+        os.symlink(outside, self.root / 'state' / 'memory')
+        with self.assertRaisesRegex(sc.StateCopyError, 'symlink'):
+            sc.restore(self.root, self.copy)
+        self.assertEqual(list(outside.iterdir()), [], 'nothing is written through the link')
 
     def test_existing_copy_is_never_overwritten(self):
         self.take()

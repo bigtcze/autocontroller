@@ -80,8 +80,6 @@ def _collect(base: Path, rel: tuple[str, ...], out: list[Entry]) -> None:
         shown = '/'.join(parts)
         if stat.S_ISLNK(st.st_mode):
             raise StateCopyError(f'state/{shown} is a symlink; the state copy refuses unknown links')
-        if stat.S_ISSOCK(st.st_mode) or stat.S_ISFIFO(st.st_mode):
-            continue  # a live protocol endpoint, never state
         if stat.S_ISDIR(st.st_mode):
             if parts == ('memory',):
                 out.append(Entry(parts, child, 'dir', 0, stat.S_IMODE(st.st_mode)))
@@ -99,7 +97,9 @@ def _collect(base: Path, rel: tuple[str, ...], out: list[Entry]) -> None:
 def _memory_entries(memory: Path, parts: tuple[str, ...]) -> list[Entry]:
     """memory/ holds the Engram pointer and generations. Only active.json and the generation it names are state."""
     active = memory / 'active.json'
-    if active.is_symlink() or not active.is_file():
+    if active.is_symlink():
+        raise StateCopyError('state/memory/active.json is a symlink; the state copy refuses unknown links')
+    if not active.is_file():
         return []
     try:
         generation = json.loads(active.read_text(encoding='utf-8'))['generation']
@@ -110,7 +110,9 @@ def _memory_entries(memory: Path, parts: tuple[str, ...]) -> list[Entry]:
     st = active.lstat()
     out = [Entry((*parts, 'active.json'), active, 'file', st.st_size, stat.S_IMODE(st.st_mode))]
     folder = memory / generation
-    if folder.is_dir() and not folder.is_symlink():
+    if folder.is_symlink():
+        raise StateCopyError(f'state/memory/{generation} is a symlink; the state copy refuses unknown links')
+    if folder.is_dir():
         out.append(Entry((*parts, generation), folder, 'dir', 0, stat.S_IMODE(folder.lstat().st_mode)))
         _collect(folder, (*parts, generation), out)
     return out
@@ -210,9 +212,16 @@ def write_copy(entries: list[Entry], dest: Path) -> None:
         _fsync_path(target)
     for target, mode in reversed(dirs):  # after the children: a read-only source directory must not block them
         os.chmod(target, mode)
-    _write_fsynced(dest / MANIFEST, json.dumps({'files': records}, sort_keys=True) + '\n')
+    # The databases that existed when the copy was taken: a restore removes any other database in scope (created by the
+    # failed run after the copy), so the restored state never runs next to a database the old program never made.
+    dbs = sorted('/'.join(e.parts) for e in entries if e.kind == 'db' and e.parts[0] != ROOT_SLOT)
+    _write_fsynced(dest / MANIFEST, json.dumps({'files': records, 'dbs': dbs}, sort_keys=True) + '\n')
     _write_fsynced(dest / COMPLETE, 'complete\n')
-    _fsync_path(dest)
+    # Every directory this copy created (including nested ones) must reach the disk before COMPLETE is trusted.
+    for directory in sorted({dest, *(p for e in entries for p in dest.joinpath(*e.parts).parents if p != dest.parent)},
+                            key=lambda p: len(p.parts), reverse=True):
+        if directory.is_dir() and not directory.is_symlink():
+            _fsync_path(directory)
 
 
 def _write_fsynced(path: Path, text: str) -> None:
@@ -225,14 +234,17 @@ def _write_fsynced(path: Path, text: str) -> None:
 
 def read_complete(copy_dir: Path) -> list[dict]:
     """The manifest of a complete copy. Anything missing, unreadable or malformed refuses (never restored)."""
-    if copy_dir.is_symlink() or not (copy_dir / COMPLETE).is_file():
+    if copy_dir.is_symlink() or not (copy_dir / COMPLETE).is_file() or (copy_dir / COMPLETE).is_symlink():
         raise StateCopyError(f'{copy_dir.name} is not a complete state copy')
+    if (copy_dir / MANIFEST).is_symlink():
+        raise StateCopyError(f'{copy_dir.name} manifest is a symlink; refusing to read it')
     try:
         doc = json.loads((copy_dir / MANIFEST).read_text(encoding='utf-8'))
     except (OSError, ValueError) as exc:
         raise StateCopyError(f'{copy_dir.name} manifest is unreadable ({exc})') from exc
     files = doc.get('files') if isinstance(doc, dict) else None
-    if not isinstance(files, list):
+    dbs = doc.get('dbs') if isinstance(doc, dict) else None
+    if not isinstance(files, list) or not isinstance(dbs, list) or not all(isinstance(d, str) for d in dbs):
         raise StateCopyError(f'{copy_dir.name} manifest is malformed')
     records = []
     for rec in files:
@@ -244,16 +256,55 @@ def read_complete(copy_dir: Path) -> list[dict]:
         parts = tuple(rec['path'].split('/'))
         if any(part in ('', '.', '..') for part in parts) or '\\' in rec['path'] or rec['path'].startswith('/'):
             raise StateCopyError(f'{copy_dir.name} manifest names an unsafe path')
-        if _excluded(parts) and parts[0] != ROOT_SLOT:
+        if parts[0] == ROOT_SLOT:
+            # The install root is reachable only as its config.json, a regular file. Nothing else may name ROOT.
+            if parts != (ROOT_SLOT, 'config.json') or rec['kind'] != 'file':
+                raise StateCopyError(f'{copy_dir.name} manifest names a root path other than ROOT/config.json: '
+                                     f'{rec["path"]}')
+        elif parts[0] in RESERVED_TOP:
+            raise StateCopyError(f'{copy_dir.name} manifest names a reserved path: {rec["path"]}')
+        if _excluded(parts):
             raise StateCopyError(f'{copy_dir.name} manifest names an excluded path: {rec["path"]}')
         records.append(rec)
     return records
+
+
+def read_dbs(copy_dir: Path) -> set[str]:
+    """The database paths (relative to state/) that existed when the copy was taken. Read after read_complete."""
+    doc = json.loads((copy_dir / MANIFEST).read_text(encoding='utf-8'))
+    return set(doc['dbs'])
+
+
+def _remove_databases_created_after_copy(root: Path, known: set[str]) -> None:
+    """Remove each database in the restore scope (what plan(root) holds now) that the copy does not hold, with its
+    -wal/-shm/-journal. A database created after the copy by a failed release must not survive the restore next to the
+    older program. The scope is plan()'s, so excluded paths and memory generations the copy never took stay untouched."""
+    for entry in plan(root):
+        if entry.kind != 'db' or '/'.join(entry.parts) in known:
+            continue
+        entry.src.unlink()
+        for suffix in SIDE_FILES:
+            side = entry.src.with_name(entry.src.name + suffix)
+            if side.is_symlink() or side.exists():
+                side.unlink()
 
 
 def _destination(root: Path, parts: tuple[str, ...]) -> Path:
     if parts[0] == ROOT_SLOT:
         return root / '/'.join(parts[1:])
     return root / 'state' / Path(*parts)
+
+
+def _check_destination(root: Path, dest: Path) -> None:
+    """Refuse before any write when a component of dest, below the install root, is a symlink (a write would go
+    through it and land outside the install). Missing components are fine: they are created as real directories."""
+    rel = dest.relative_to(root)
+    current = root
+    for part in rel.parts:
+        current = current / part
+        if current.is_symlink():
+            raise StateCopyError(f'restore refused: {current.relative_to(root)} is a symlink in the install; '
+                                 'nothing was written')
 
 
 def restore(root: Path, copy_dir: Path) -> list[str]:
@@ -272,6 +323,11 @@ def restore(root: Path, copy_dir: Path) -> list[str]:
             continue
         if src.is_symlink() or not src.is_file():
             raise StateCopyError(f'{copy_dir.name} is missing {rec["path"]}; refusing a partial restore')
+        _check_destination(root, _destination(root, parts))
+    for rec in records:
+        if rec['kind'] == 'dir':
+            _check_destination(root, _destination(root, tuple(rec['path'].split('/'))))
+    _remove_databases_created_after_copy(root, read_dbs(copy_dir))
     for rec in records:
         parts = tuple(rec['path'].split('/'))
         src = copy_dir.joinpath(*parts)
