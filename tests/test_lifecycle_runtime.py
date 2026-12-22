@@ -42,7 +42,7 @@ class RuntimeBase(Base):
                                              'process_start_ticks')}
         self.addCleanup(lambda: [setattr(lc, n, v) for n, v in saved.items()])
         lc.service_active = self.service.is_active
-        lc.unit_state = self.service.unit_state
+        lc.unit_state = self.world.transient_aware_unit_state  # the transient apply/onboarding units read inactive
         lc.stop_service = self.service.stop
         lc.start_service = self.service.start
         lc.process_start_ticks = fake_start_ticks
