@@ -194,6 +194,14 @@ def quota_coordinator(state_home: Path, lock: threading.Lock,
                                      release_model_resolver=release_model_resolver)
 
 
+def _split_model_ref(value) -> tuple[str,str] | None:
+    """provider/model as (provider, model) split at the first slash, or None when either part is empty."""
+    if not isinstance(value,str):
+        return None
+    provider_id,_,model_id=value.partition("/")
+    return (provider_id,model_id) if provider_id and model_id else None
+
+
 def _configured_release_model(config: dict) -> tuple[str,str,str] | None:
     """The configured provider/model as an explicit (provider, model, default variant), or None when unset or malformed."""
     value=config.get("release_decision_model")
@@ -3513,7 +3521,7 @@ class ProjectWorker:
         if isinstance(cached, dict) and cached.get("key") == key and cached.get("outcome") in releases.RELEASE_TYPES:
             return cached["outcome"]
         backoff = float(self.retry_map().get("release:0", {}).get("until", 0))
-        if not ai_allowed or self.quota_blocked() or backoff > time.time():
+        if not ai_allowed or self.quota_blocked() or backoff > time.time() or self.release_ai_pause():
             return None
         try:
             outcome = self.release_decision(facts)
@@ -3844,7 +3852,7 @@ class ProjectWorker:
         `release:0`; nothing is persisted, so no placeholder or title list is ever published.
         """
         backoff = float(self.retry_map().get("release:0", {}).get("until", 0))
-        if not ai_allowed or self.quota_blocked() or backoff > time.time():
+        if not ai_allowed or self.quota_blocked() or backoff > time.time() or self.release_ai_pause():
             self.save_release_state(state)
             return None
         try:
@@ -4384,7 +4392,8 @@ class ProjectWorker:
         if coord.get("tag") and coord.get("version_scope") == scope:
             return coord["tag"]
         if not ai_allowed or self.quota_blocked() \
-           or float(self.retry_map().get("release:0", {}).get("until", 0)) > time.time():
+           or float(self.retry_map().get("release:0", {}).get("until", 0)) > time.time() \
+           or self.release_ai_pause():
             return None
         titles = [str(p.get("title") or "") for p in prs]
         try:
@@ -4404,19 +4413,57 @@ class ProjectWorker:
     def release_latest(self) -> dict | None:
         return releases.latest_release(self.repo,gh_api_pages)
 
+    def decision_model_ref(self) -> str | None:
+        """The provider/model every release AI call runs on, or None when no usable model exists.
+
+        release_decision_model when the operator set it; otherwise the orchestrator role's model in controller.db;
+        otherwise the managed config's default model. The call never falls back to OpenCode's own default, which
+        the operator did not choose.
+        """
+        configured=self.global_cfg.get("release_decision_model")
+        if configured:
+            return str(configured) if _split_model_ref(str(configured)) else None
+        role=storage.read_role_models(self.state_home/storage.DB_NAME).get("orchestrator") or {}
+        if _split_model_ref(role.get("model")):
+            return str(role["model"])
+        try:
+            _raw,managed=managed_runtime.read_managed_config(self.state_home.parent)
+        except (managed_runtime.ManagedRuntimeError,OSError,ValueError,TypeError):
+            return None
+        default=managed.get("model")
+        return str(default) if _split_model_ref(default) else None
+
+    def release_ai_pause(self) -> bool:
+        """#127 slice 2 item 3: release AI calls (decision, version, notes) wait while no paid run may start.
+
+        An unassigned native role pauses them through roles_unassigned_reason (one notice per hour). So does a release
+        model that is not usable. No call is made and no retry or failure is recorded. Deterministic release work
+        (verify) is not affected, because the callers only ask this when AI is allowed.
+        """
+        if self.roles_unassigned_reason() is not None:
+            return True
+        if self.decision_model_ref() is None:
+            self.notice("release-ai-model","release AI calls paused: no usable model (set release_decision_model, "
+                        "assign the orchestrator role, or set a default model in the managed config); "
+                        "work resumes on the next cycle.")
+            return True
+        return False
+
     def ai_text(self, prompt: str, title: str) -> str:
         """Run the tool-less release decision call and consume OpenCode's structured JSONL output.
 
         New paid calls take the same cross-process admission lock as coordinator writes, through Popen only.
         Quota classification requires a typed CLI error and current-session native evidence; prose and stderr
-        are never interpreted as failures.
+        are never interpreted as failures. Callers check release_ai_pause first, so a missing model here is a
+        refusal (a failure counted by the caller), never a call without --model.
         """
         timeout=int(self.global_cfg.get("release_decision_timeout_seconds",300))
         argv=[self.openc,"run","--standalone","--archived","--format","json",
               "--agent",releases.DECISION_AGENT]
-        configured_model=self.global_cfg.get("release_decision_model")
-        if configured_model:
-            argv+=["--model",str(configured_model)]
+        configured_model=self.decision_model_ref()
+        if configured_model is None:
+            raise ControllerError("release AI model is not usable")
+        argv+=["--model",configured_model]
         argv+=["--title",f"{self.name} {title}",prompt]
         with self.decision_scratch() as scratch:
             gh_config=scratch/"gh-config"
@@ -4443,6 +4490,7 @@ class ProjectWorker:
                 if quota_error:
                     session_id=quota_error["session_id"]
                     evidence=self._decision_native_quota(scratch,session_id,quota_error["error_type"],configured_model)
+                    # configured_model is the effective pin (release_decision_model, else the orchestrator or managed model).
                     source_id=f"release-decision:{self.name}"
                     if evidence is _MALFORMED_RELEASE_VARIANT:
                         # A present but malformed native variant is never attributable: fail closed under
@@ -4508,8 +4556,11 @@ class ProjectWorker:
         return errors[-1] if len(identities)==1 and errors else None
 
     def _decision_native_quota(self, scratch: Path, session_id: str, error_type: str,
-                               configured_model: str | None) -> tuple[str,str,str] | None:
-        """Verify exact standalone scratch/session and retrieve the failed turn's native model evidence."""
+                               pinned_model: str | None) -> tuple[str,str,str] | None:
+        """Verify exact standalone scratch/session and retrieve the failed turn's native model evidence.
+
+        `pinned_model` is the provider/model ai_text passed with --model for this call (decision_model_ref).
+        """
         try:
             quoted=urllib.parse.quote(session_id,safe="")
             response=self._decision_api(scratch,f"/api/session/{quoted}")
@@ -4553,11 +4604,10 @@ class ProjectWorker:
                     # A valid non-default session variant is never attributed to the configured default model.
                     return _MALFORMED_RELEASE_VARIANT
                 # Explicit --model pins this run, but only accept it after native session ownership is proven.
-                if not isinstance(configured_model,str) or configured_model.count("/")!=1:
+                pinned=_split_model_ref(pinned_model)
+                if pinned is None:
                     return None
-                provider_id,model_id=configured_model.split("/",1)
-                if not provider_id or not model_id:
-                    return None
+                provider_id,model_id=pinned
                 if (session_model.get("providerID"),session_model.get("id")) != (provider_id,model_id):
                     return None
                 identity=(provider_id,model_id,ai_quota.DEFAULT_VARIANT)

@@ -2595,6 +2595,112 @@ class DecisionQuotaEvidence(DecisionCallIsToolless):
         self.assertTrue(self.worker.quota_blocked())
 
 
+class ReleaseAiModelAndRoleGate(DecisionCallIsToolless):
+    """#127 slice 2 item 3: release AI calls pause without a paid call when no model may run them, never count a
+    retry or failure, and always pass an operator-chosen model (never OpenCode's own default)."""
+
+    def _argv(self) -> list:
+        return self._record()['argv']
+
+    def _model_arg(self):
+        argv = self._argv()
+        return argv[argv.index('--model') + 1] if '--model' in argv else None
+
+    def _no_managed_model(self):
+        # The managed config a fresh install writes has no default model (default_config_doc).
+        return mock.patch.object(ctl.managed_runtime, 'read_managed_config',
+                                 return_value=(None, {'mcp': {'servers': {}}}))
+
+    def _managed_model(self, model):
+        return mock.patch.object(ctl.managed_runtime, 'read_managed_config', return_value=(None, {'model': model}))
+
+    def test_release_decision_model_is_passed_when_configured(self):
+        self.glob['release_decision_model'] = 'acme/decider'
+        self.assertEqual(self._run().strip(), 'NO_RELEASE')
+        self.assertEqual(self._model_arg(), 'acme/decider')
+
+    def test_unset_release_model_uses_the_orchestrator_role_model(self):
+        self.glob.pop('release_decision_model', None)
+        cdb.clear_roles(self.state / storage.DB_NAME)
+        cdb.assign_roles(self.state / storage.DB_NAME, model='example-provider/orchestrator-pick',
+                         roles=['orchestrator'])
+        with self._no_managed_model():
+            self.assertEqual(self._run().strip(), 'NO_RELEASE')
+        self.assertEqual(self._model_arg(), 'example-provider/orchestrator-pick')
+
+    def test_unset_release_model_falls_back_to_the_managed_default_without_an_orchestrator_row(self):
+        self.glob.pop('release_decision_model', None)
+        cdb.clear_roles(self.state / storage.DB_NAME)  # no orchestrator row: the managed default is the choice
+        with self._managed_model('example-provider/managed-default'):
+            self.assertEqual(self._run().strip(), 'NO_RELEASE')
+        self.assertEqual(self._model_arg(), 'example-provider/managed-default')
+
+    def test_no_usable_model_pauses_without_a_call_or_failure(self):
+        self.glob.pop('release_decision_model', None)
+        cdb.clear_roles(self.state / storage.DB_NAME)
+        cdb.assign_roles(self.state / storage.DB_NAME, model='example-provider/big', roles=['fixer'])
+        with self._no_managed_model():
+            self.assertIsNone(self.worker.decision_model_ref())
+        self.assertFalse(self.record.exists(), 'no decision call was made')
+        self.assertFalse(self.worker.retry_map().get('release:0'), 'no retry or failure was counted')
+
+    def test_unassigned_roles_pause_release_ai_without_a_call_or_failure(self):
+        self.glob.pop('release_decision_model', None)
+        cdb.clear_roles(self.state / storage.DB_NAME)
+        self.assertTrue(self.worker.release_ai_pause())
+        self.assertFalse(self.record.exists(), 'no decision call was made')
+        self.assertFalse(self.worker.retry_map().get('release:0'), 'no retry or failure was counted')
+
+    def test_assigned_roles_do_not_pause_release_ai(self):
+        self.glob['release_decision_model'] = 'acme/decider'
+        cdb.assign_roles(self.state / storage.DB_NAME)
+        self.assertFalse(self.worker.release_ai_pause())
+
+    def test_the_decision_caller_pauses_without_a_call_or_failure(self):
+        # Caller 1 of 3: release_decision_for (the decision). Unassigned roles: no call, no retry, no failure.
+        self.glob.pop('release_decision_model', None)
+        cdb.clear_roles(self.state / storage.DB_NAME)
+        facts = {'baseline': 'v1.2.3', 'unreleased': [], 'commits_ahead': 1}
+        with mock.patch.object(ctl.ProjectWorker, 'ai_text', side_effect=AssertionError('no paid call')) as ai:
+            self.assertIsNone(self.worker.release_decision_for({}, facts, True))
+        ai.assert_not_called()
+        self.assertFalse(self.worker.retry_map().get('release:0'))
+
+    def test_the_version_caller_pauses_without_a_call_or_failure(self):
+        # Caller 2 of 3: choose_tag for a FEATURE with no configured target asks for a version proposal.
+        self.glob.pop('release_decision_model', None)
+        cdb.clear_roles(self.state / storage.DB_NAME)
+        state = {'coordinator': {'type': 'FEATURE', 'number': None, 'tag': None, 'version_scope': []}}
+        baseline = {'tag_name': 'v1.2.3'}
+        prs = [{'number': 7, 'title': 'feat: x', 'author': {'login': 'example-owner'}, 'labels': []}]
+        with mock.patch.object(ctl.ProjectWorker, 'ai_text', side_effect=AssertionError('no paid call')) as ai:
+            self.assertIsNone(self.worker.choose_tag(state, baseline, True, prs=prs))
+        ai.assert_not_called()
+        self.assertFalse(self.worker.retry_map().get('release:0'))
+
+    def test_the_notes_caller_pauses_without_a_call_or_failure(self):
+        # Caller 3 of 3: generate_release_notes. The gate runs before the skill read and the evidence read.
+        self.glob.pop('release_decision_model', None)
+        cdb.clear_roles(self.state / storage.DB_NAME)
+        coord = {'type': 'FEATURE', 'number': None, 'nonce': 'a' * 32, 'phase': 'create', 'baseline': 'v1.2.3',
+                 'candidate': 'b' * 40, 'tag': 'v1.3.0', 'version_scope': [],
+                 'qualification': {'sha': None, 'run_id': None, 'dispatched_at': None}, 'request': None}
+        state = {'coordinator': coord}
+        with mock.patch.object(ctl.ProjectWorker, 'ai_text', side_effect=AssertionError('no paid call')) as ai, \
+                mock.patch.object(ctl.ProjectWorker, 'release_notes_evidence', side_effect=AssertionError('read')):
+            self.assertIsNone(self.worker.generate_release_notes(state, 'v1.3.0', 'v1.2.3', [], True))
+        ai.assert_not_called()
+        self.assertFalse(self.worker.retry_map().get('release:0'))
+
+    def test_verify_only_work_is_not_gated_by_release_ai_pause(self):
+        # ai_allowed=False is the verify-only path: the callers return before the pause is even consulted.
+        self.glob.pop('release_decision_model', None)
+        cdb.clear_roles(self.state / storage.DB_NAME)
+        with mock.patch.object(ctl.ProjectWorker, 'release_ai_pause', side_effect=AssertionError('not consulted')):
+            self.assertIsNone(self.worker.release_decision_for({}, {'baseline': 'v1', 'unreleased': [],
+                                                                   'commits_ahead': 0}, False))
+
+
 class DecisionAgentMode(unittest.TestCase):
     """The decision agent is run with `opencode run --agent`, so it must be a primary agent, hidden from pickers."""
 
