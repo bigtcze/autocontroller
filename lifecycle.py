@@ -1010,7 +1010,7 @@ def fresh_staging(target: Path) -> Path:
 SNAPSHOT_RECORD = 'SNAPSHOT.json'
 
 
-def snapshot(target: Path, dest: Path, program: dict | None = None):
+def snapshot(target: Path, dest: Path, program: dict | None = None, state_entries=None):
     """Copy the installed program set into dest, replacing any older snapshot.
 
     `program` is the set the install was built from (default: this code's own). Files the set
@@ -1018,34 +1018,83 @@ def snapshot(target: Path, dest: Path, program: dict | None = None):
     instead of refusing. SNAPSHOT.json records the set and the absent names; it is the only
     authority a rollback uses to decide what to restore and what to remove. The release's own
     PROGRAM.json (generated, MANIFEST-covered) is copied unchanged, like VERSION and MANIFEST.sha256.
+
+    `state_entries` (state_copy.plan output, decision 2c-2) adds the controller state copy as STATE/ inside the
+    snapshot. It is written before SNAPSHOT.json, so a snapshot that holds a state copy is never half-written.
     """
     program = program or current_program()
     dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     tmp = dest.with_name(dest.name + '.new')
     _remove(tmp)
     tmp.mkdir(mode=0o700)
-    absent = []
-    for name in program['executable'] + program['data'] + program['dirs']:
-        src = target / name
-        if not (src.exists() or src.is_symlink()):
-            absent.append(name)
-            continue
-        if name in program['dirs']:
-            shutil.copytree(src, tmp / name, symlinks=False)
-        else:
-            _copy(src, tmp / name, 0o700 if name in program['executable'] else 0o600)
-    # The release's own generated files (VERSION, MANIFEST.sha256, PROGRAM.json) are kept unchanged.
-    for name in ra.GENERATED_FILES:
-        if (target / name).is_file():
-            _copy(target / name, tmp / name, 0o600)
-    write_program_record(tmp, program, absent)
+    try:
+        absent = []
+        for name in program['executable'] + program['data'] + program['dirs']:
+            src = target / name
+            if not (src.exists() or src.is_symlink()):
+                absent.append(name)
+                continue
+            if name in program['dirs']:
+                shutil.copytree(src, tmp / name, symlinks=False)
+            else:
+                _copy(src, tmp / name, 0o700 if name in program['executable'] else 0o600)
+        # The release's own generated files (VERSION, MANIFEST.sha256, PROGRAM.json) are kept unchanged.
+        for name in ra.GENERATED_FILES:
+            if (target / name).is_file():
+                _copy(target / name, tmp / name, 0o600)
+        state = None
+        if state_entries is not None:
+            sc = _state_copy_module()
+            try:
+                sc.write_copy(state_entries, tmp / sc.STATE_COPY)
+            except sc.StateCopyError as exc:
+                raise LifecycleError(f'state copy failed: {exc}') from exc
+            state = {'state_copy': True, 'state_created_at': int(time.time()),
+                     'state_db_schema': current_schema_version(target)}
+        write_program_record(tmp, program, absent, state)
+    except BaseException:
+        _remove(tmp)
+        raise
     _remove(dest)
     os.replace(tmp, dest)
 
 
-def write_program_record(snap: Path, program: dict, absent) -> None:
-    """The one writer of SNAPSHOT.json: the set a snapshot holds and the names it recorded as absent."""
-    _write_json(snap / SNAPSHOT_RECORD, {'absent': sorted(absent), 'program': {k: list(v) for k, v in program.items()}})
+def write_program_record(snap: Path, program: dict, absent, state: dict | None = None) -> None:
+    """The one writer of SNAPSHOT.json: the set a snapshot holds, the names it recorded as absent, and whether it
+    holds a state copy (decision 2c-5). A record without the state fields (older snapshots) means no state copy."""
+    doc = {'absent': sorted(absent), 'program': {k: list(v) for k, v in program.items()},
+           'state_copy': False, 'state_created_at': None, 'state_db_schema': None}
+    doc.update(state or {})
+    _write_json(snap / SNAPSHOT_RECORD, doc)
+
+
+def _state_copy_module():
+    """The state_copy module, imported only where a state copy is taken or restored (crash safety, decision 2c-7).
+
+    It is imported lazily on purpose: a tree whose lifecycle.py is new but whose state_copy.py is missing or stale
+    (an interrupted install_program_files) must still run recover's program-file restore. Only a state restore
+    needs it, and when it cannot be imported that restore refuses, before any service is started.
+    """
+    try:
+        import state_copy as module
+    except ImportError as exc:
+        raise LifecycleError('state_copy.py is missing or unreadable in this install, so the controller state copy '
+                             f'cannot be taken or restored ({exc}); program files were not changed by this step') from exc
+    return module
+
+
+def snapshot_state(snap: Path) -> dict:
+    """The state fields of a snapshot's SNAPSHOT.json. Older records have none: state_copy False. Malformed refuses."""
+    doc = _read_json(snap / SNAPSHOT_RECORD)
+    if not isinstance(doc, dict):
+        raise LifecycleError(f'{snap.name} has no readable {SNAPSHOT_RECORD}')
+    flag = doc.get('state_copy', False)
+    schema = doc.get('state_db_schema')
+    if type(flag) is not bool or not (schema is None or type(schema) is int):
+        raise LifecycleError(f'{snap.name} {SNAPSHOT_RECORD} has malformed state fields; refusing to restore it')
+    if flag and not (snap / _state_copy_module().STATE_COPY).is_dir():
+        raise LifecycleError(f'{snap.name} records a state copy but holds none; refusing to restore it')
+    return {'state_copy': flag, 'state_db_schema': schema, 'state_created_at': doc.get('state_created_at')}
 
 
 def snapshot_program(snap: Path) -> tuple[dict, list[str]]:
@@ -1190,6 +1239,30 @@ def commit_swap(target: Path):
     rollback = target / 'rollback'
     _remove(rollback / 'previous')
     os.replace(rollback / 'incoming', rollback / 'previous')
+
+
+def _incoming_has_state_copy(target: Path) -> bool:
+    """True when rollback/incoming holds a state copy (a snapshot taken by this code). Older snapshots: False."""
+    incoming = target / 'rollback' / 'incoming'
+    if not (incoming / SNAPSHOT_RECORD).is_file():
+        return False
+    return bool(snapshot_state(incoming)['state_copy'])
+
+
+def restore_state_from_incoming(target: Path, reason: str):
+    """Restore the controller state from the incoming copy, after a failed qualification (decision 2c-4).
+
+    Refuses (raising) without changing anything when the copy is unreadable or incomplete, or when state_copy cannot
+    be imported. The caller then leaves incoming and the record in place for recover, and does not start the service.
+    """
+    incoming = target / 'rollback' / 'incoming'
+    sc = _state_copy_module()
+    try:
+        sc.restore(target, incoming / sc.STATE_COPY)
+    except sc.StateCopyError as exc:
+        raise LifecycleError(f'failed update ({reason}) and its state could not be restored from the copy ({exc}); '
+                             'the service was left stopped and the transition record kept; run `autocontroller update '
+                             '--recover` after fixing the copy') from exc
 
 
 def abort_swap(target: Path):
@@ -1497,6 +1570,13 @@ def _transition(target: Path, action: str, source_tree: Path, source_program: di
     """
     ensure_transition_allowed(target, source_tree, action)
     current = installed_program(target)
+    # Decision 2c-3: the copy's size and the free space are checked before anything is stopped. Reads only.
+    sc = _state_copy_module()
+    try:
+        state_plan = sc.plan(target)
+        sc.ensure_space(target, state_plan)
+    except sc.StateCopyError as exc:
+        raise LifecycleError(f'{action} refused before any stop: {exc}') from exc
     new_units = tree_units(source_program)
     old_units = tree_units(current)
     # Pre-stop: a foreign file or link at a unit path this tree declares refuses before anything is stopped (item 3).
@@ -1528,7 +1608,10 @@ def _transition(target: Path, action: str, source_tree: Path, source_program: di
         raise
     created_links: list[str] = []
     try:
-        snapshot(target, target / storage.ROLLBACK_INCOMING, current)
+        # Decision 2c-2: taken after the drain and stop, so the databases are quiescent. A plan that fails now (a
+        # special file, an unknown link) refuses before install, and the service is restored by the except below.
+        post_stop = sc.plan(target)
+        snapshot(target, target / storage.ROLLBACK_INCOMING, current, state_entries=post_stop)
         install_program_files(source_tree, target, source_program, source_absent)
         _prune(target, current, source_program)
         if unit_dir is not None:
@@ -1560,6 +1643,11 @@ def _transition(target: Path, action: str, source_tree: Path, source_program: di
         return _enable_new_units(created_links) if unit_dir is not None else []
     reason = '; '.join(reasons) or 'health check failed'
     _stop_unhealthy(target, units=new_units)
+    if _incoming_has_state_copy(target):
+        # Decision 2c-4: the controller state is put back from the copy before the program files are. The copy lives
+        # in rollback/incoming, which abort_swap deletes, so this runs first. A failure keeps incoming and the record
+        # for recover, and the service stays stopped: a migrated database must never run with the old program files.
+        restore_state_from_incoming(target, reason)
     abort_swap(target)
     # The units of the restored tree: a v1.1.x tree restored after a failed migration has no runtime unit to start.
     restored_units = tree_units(installed_program(target))
