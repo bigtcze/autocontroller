@@ -1162,8 +1162,13 @@ class SlicePlusWebTests(WebTestBase):
         self.assertEqual(status, 200, raw)
         apply = json.loads(raw)['apply']
         self.assertEqual(apply['record']['status'], 'failed')
-        # NB5: the apply transient unit's own state is reported next to the record (fake shim: not loaded here).
-        self.assertEqual(apply['unit'], {'state': 'unknown'})
+        # NB5: the apply transient unit's own state is reported next to the record. An absent state file is a unit that
+        # is not loaded (the shim answers inactive, as the real manager does); an unreadable one reads as unknown.
+        self.assertEqual(apply['unit'], {'state': 'inactive', 'sub': 'dead', 'restarts': 0})
+        (root / 'apply-unit.json').write_text('{not json', encoding='utf-8')
+        status, _, raw = server.request('GET', '/api/v1/status', headers=headers)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(json.loads(raw)['apply']['unit'], {'state': 'unknown'})
         # Loaded and running: the shim answers `show` for the apply unit from apply-unit.json.
         (root / 'apply-unit.json').write_text(json.dumps({'ActiveState': 'active', 'SubState': 'running',
                                                           'MainPID': 4242, 'NRestarts': 0}), encoding='utf-8')
