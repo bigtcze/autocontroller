@@ -63,6 +63,12 @@ class Entry(NamedTuple):
     mode: int
 
 
+def _permission_bits(st: os.stat_result) -> int:
+    """The nine permission bits only. setuid, setgid and sticky are not copied: read_complete refuses a mode above
+    0o777, so keeping them would make a copy of a setgid directory unrestorable (#127 R1)."""
+    return stat.S_IMODE(st.st_mode) & 0o777
+
+
 def _excluded(parts: tuple[str, ...]) -> bool:
     name = parts[-1]
     if parts[0] in EXCLUDED_TOP or name in EXCLUDED_NAMES or name in TRANSIENT_NAMES:
@@ -88,14 +94,14 @@ def _collect(base: Path, rel: tuple[str, ...], out: list[Entry]) -> None:
             raise StateCopyError(f'state/{shown} is a symlink; the state copy refuses unknown links')
         if stat.S_ISDIR(st.st_mode):
             if parts == ('memory',):
-                out.append(Entry(parts, child, 'dir', 0, stat.S_IMODE(st.st_mode)))
+                out.append(Entry(parts, child, 'dir', 0, _permission_bits(st)))
                 out.extend(_memory_entries(child, parts))
                 continue
-            out.append(Entry(parts, child, 'dir', 0, stat.S_IMODE(st.st_mode)))
+            out.append(Entry(parts, child, 'dir', 0, _permission_bits(st)))
             _collect(child, parts, out)
         elif stat.S_ISREG(st.st_mode):
             kind = 'db' if child.name.endswith('.db') else 'file'
-            out.append(Entry(parts, child, kind, st.st_size, stat.S_IMODE(st.st_mode)))
+            out.append(Entry(parts, child, kind, st.st_size, _permission_bits(st)))
         else:
             raise StateCopyError(f'state/{shown} is a special file; the state copy refuses it')
 
@@ -114,12 +120,12 @@ def _memory_entries(memory: Path, parts: tuple[str, ...]) -> list[Entry]:
     if not isinstance(generation, str) or not GENERATION.fullmatch(generation):
         raise StateCopyError('state/memory/active.json names no valid generation')
     st = active.lstat()
-    out = [Entry((*parts, 'active.json'), active, 'file', st.st_size, stat.S_IMODE(st.st_mode))]
+    out = [Entry((*parts, 'active.json'), active, 'file', st.st_size, _permission_bits(st))]
     folder = memory / generation
     if folder.is_symlink():
         raise StateCopyError(f'state/memory/{generation} is a symlink; the state copy refuses unknown links')
     if folder.is_dir():
-        out.append(Entry((*parts, generation), folder, 'dir', 0, stat.S_IMODE(folder.lstat().st_mode)))
+        out.append(Entry((*parts, generation), folder, 'dir', 0, _permission_bits(folder.lstat())))
         _collect(folder, (*parts, generation), out)
     return out
 
@@ -140,7 +146,7 @@ def plan(root: Path) -> list[Entry]:
         raise StateCopyError('config.json is a symlink; the state copy refuses it')
     if config.is_file():
         st = config.stat()
-        out.append(Entry((ROOT_SLOT, 'config.json'), config, 'file', st.st_size, stat.S_IMODE(st.st_mode)))
+        out.append(Entry((ROOT_SLOT, 'config.json'), config, 'file', st.st_size, _permission_bits(st)))
     return out
 
 

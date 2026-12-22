@@ -287,14 +287,20 @@ class RecoverStateRulesTest(StateBase):
         self.assertFalse(self.incoming.exists())
         self.assertFalse(self.record.exists())
 
-    def test_staged_with_incomplete_copy_discards_it_and_leaves_state_alone(self):
+    def test_staged_with_incomplete_copy_refuses_before_any_stop(self):
+        # #127 R1: a flagged snapshot whose copy is incomplete is refused, never discarded. Nothing is stopped or changed.
         self.interrupt_rollback_after_install()
         (self.incoming / 'STATE' / 'COMPLETE').unlink()
         (self.world.install / 'state' / 'marker.json').write_text('{"half_written": true}\n', encoding='utf-8')
-        self.assertIn('recovered', self.recover())
-        self.assertEqual(self.world.tag(), 'v1.1.0')
-        self.assertEqual(self.marker(), '{"half_written": true}\n', 'an incomplete copy is never restored')
-        self.assertFalse(self.incoming.exists())
+        with self.assertRaisesRegex(lc.LifecycleError, 'records a state copy but the copy at .* is not complete') as ctx:
+            self.recover()
+        self.assertIn('nothing was stopped or changed', str(ctx.exception))
+        self.assertIn(str(self.incoming / 'STATE'), str(ctx.exception), 'the message names the copy path')
+        self.assertEqual(self.service.verbs, [], 'nothing may be stopped')
+        self.assertEqual(self.world.tag(), 'v1.0.0', 'the install still holds the interrupted rollback')
+        self.assertEqual(self.marker(), '{"half_written": true}\n', 'the state is untouched')
+        self.assertTrue(self.incoming.exists(), 'incoming is kept for the operator')
+        self.assertTrue(self.record.exists(), 'the transition record is kept')
 
     def test_cross_schema_complete_copy_is_restored_by_recover_not_refused(self):
         # H2: the copy holds schema 1 (taken before the migration). The live DB is at a schema no release reads, so a
@@ -365,6 +371,85 @@ class RecoverStateRulesTest(StateBase):
         self.assertEqual(self.world.tag(), 'v1.1.0')
         self.assertEqual(self.marker(), '{"after_update": true}\n', 'a committed transition keeps the state it produced')
         self.assertFalse(self.record.exists())
+
+
+class IncomingDeletionCrashTest(StateBase):
+    """#127 R2: abort_swap renames incoming to rollback/incoming.done before it deletes it. A crash during that deletion
+    leaves a half-deleted incoming.done with the record still staged; the next recover finishes it, and a second
+    recover reports nothing to recover. A leftover incoming.done alone is not a pending transition."""
+
+    def setUp(self):
+        super().setUp()
+        self.set_schema(1)
+        self.update()  # v1.0.0 -> v1.1.0: the previous release (v1.0.0) keeps a state copy of schema 1
+        self.set_schema(2)
+        self.write_previous_storage((1,))
+        self.service.verbs.clear()
+        self.record = self.world.install / storage.TRANSITION_RECORD
+        self.incoming = self.world.install / storage.ROLLBACK_INCOMING
+        self.done = self.world.install / 'rollback' / 'incoming.done'  # the literal path the fix must use
+
+    def recover(self):
+        return lc.recover(self.world.install, environ={}, yes=True, ask=lambda prompt: 'y', drain_timeout=60,
+                          sleep=self.world.answering_sleep, clock=self.world.clock, check=lambda: True)
+
+    def failed_restore_state_rollback_crashing_in_deletion(self, damage):
+        """rollback --restore-state whose restored release fails its check. The restore runs, then abort_swap's
+        deletion of incoming.done crashes after `damage` has removed something from it (crash injected)."""
+        real_rmtree = lc.shutil.rmtree
+
+        def rmtree(path, *args, **kwargs):
+            if Path(path).name == 'incoming.done':
+                damage(Path(path))
+                raise OSError('injected crash while deleting rollback/incoming.done')
+            return real_rmtree(path, *args, **kwargs)
+
+        def check():
+            return self.world.tag() != 'v1.0.0'  # the rolled-back release fails its check
+
+        with unittest.mock.patch.object(lc.shutil, 'rmtree', side_effect=rmtree):
+            with self.assertRaises(OSError):
+                self.rollback(restore_state=True, check=check)
+        self.assertTrue(self.record.exists(), 'the record is kept by the crash')
+        self.assertFalse(self.incoming.exists(), 'incoming was renamed before its deletion')
+        self.assertTrue(self.done.exists(), 'the half-deleted incoming.done is left for recover')
+
+    def test_snapshot_gone_during_deletion_recovers_and_second_recover_reports_nothing(self):
+        def drop_snapshot_record(done: Path):
+            (done / lc.SNAPSHOT_RECORD).unlink()
+
+        self.failed_restore_state_rollback_crashing_in_deletion(drop_snapshot_record)
+        self.assertIn('recovered', self.recover())
+        self.assertEqual(self.world.tag(), 'v1.1.0', 'the tree is the one the interrupted rollback was undoing')
+        self.assertFalse(self.done.exists(), 'recover removes the leftover incoming.done')
+        self.assertFalse(self.record.exists())
+        with self.assertRaisesRegex(lc.LifecycleError, 'nothing to recover'):
+            self.recover()
+
+    def test_program_file_gone_during_deletion_recovers_and_second_recover_reports_nothing(self):
+        def drop_program_file(done: Path):
+            (done / 'storage.py').unlink()
+
+        self.failed_restore_state_rollback_crashing_in_deletion(drop_program_file)
+        self.assertIn('recovered', self.recover())
+        self.assertEqual(self.world.tag(), 'v1.1.0')
+        self.assertFalse(self.done.exists())
+        self.assertFalse(self.record.exists())
+        with self.assertRaisesRegex(lc.LifecycleError, 'nothing to recover'):
+            self.recover()
+
+    def test_leftover_incoming_done_is_not_pending_and_next_update_removes_it(self):
+        self.done.mkdir(parents=True)
+        (self.done / 'leftover').write_text('x', encoding='utf-8')
+        self.assertIsNone(storage.transition_pending(self.world.install),
+                          'incoming.done alone is not a pending transition')
+        # Under the lock, before anything else, the next rollback discards the leftover. The rollback itself is allowed
+        # to proceed or refuse; only the discard is asserted here.
+        try:
+            self.rollback()
+        except lc.LifecycleError:
+            pass
+        self.assertFalse(self.done.exists(), 'the next rollback removes a leftover incoming.done')
 
 
 if __name__ == '__main__':

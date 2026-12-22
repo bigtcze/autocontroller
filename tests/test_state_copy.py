@@ -9,6 +9,7 @@ import json
 import os
 import shutil
 import sqlite3
+import stat
 import sys
 import tempfile
 import unittest
@@ -210,6 +211,22 @@ class RoundTripTest(unittest.TestCase):
         self.assertFalse((self.root / 'state' / 'controller.db-wal').exists())
         self.assertFalse((self.root / 'state' / 'controller.db-shm').exists())
         self.assertEqual(db_rows(self.root / 'state' / 'controller.db'), ['a', 'b'])
+
+    def test_setgid_directory_round_trips_and_restores(self):
+        # #127 R1: a setgid state directory (a normal shared-group layout) used to be recorded as 0o2xxx, which
+        # read_complete refuses, so the copy could never be restored. Only the nine permission bits are recorded.
+        state_dir = self.root / 'state' / 'shared'
+        write(state_dir / 'note.txt', 'kept')
+        os.chmod(state_dir, 0o2775)
+        self.take()
+        manifest = json.loads((self.copy / sc.MANIFEST).read_text(encoding='utf-8'))
+        modes = {rec['path']: rec['mode'] for rec in manifest['files']}
+        self.assertEqual(modes['shared'], 0o775, 'the setgid bit is not recorded')
+        self.assertTrue(sc.read_complete(self.copy), 'a setgid copy is complete and readable')
+        write(state_dir / 'note.txt', 'changed')
+        sc.restore(self.root, self.copy)
+        self.assertEqual((state_dir / 'note.txt').read_text(encoding='utf-8'), 'kept')
+        self.assertEqual(stat.S_IMODE(os.stat(state_dir).st_mode), 0o775)
 
     def test_database_copy_is_consistent_with_its_source(self):
         self.take()

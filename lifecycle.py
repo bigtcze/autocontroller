@@ -1336,41 +1336,47 @@ def _restore_state_hint(previous: Path) -> str:
     return ' (the previous release kept no controller state copy, so --restore-state cannot apply)'
 
 
-def _previous_state_copy(previous: Path) -> Path:
-    """The previous release's state copy for rollback --restore-state. Refused unless complete; nothing is stopped."""
-    doc = _read_json(previous / SNAPSHOT_RECORD)
-    if not isinstance(doc, dict) or doc.get('state_copy') is not True:
-        raise LifecycleError('rollback --restore-state refused: the previous release kept no controller state copy; '
-                             'nothing was stopped')
-    sc = _state_copy_module()
-    copy = previous / sc.STATE_COPY
-    try:
-        sc.read_complete(copy)
-    except sc.StateCopyError as exc:
-        raise LifecycleError(f'rollback --restore-state refused: the previous release\'s state copy is not complete '
-                             f'({exc}); nothing was stopped') from exc
-    return copy
+def _checked_state_copy(snap: Path, refusal: str) -> Path | None:
+    """The one presence check for a snapshot's state copy (#127 R1), shared by recover and rollback --restore-state.
 
-
-def _complete_state_copy(snap: Path) -> Path | None:
-    """The state copy a snapshot holds when it is complete, else None (decision 7). A missing or incomplete copy is not
-    restored: recover discards it and leaves the state alone. Malformed state fields refuse. state_copy is imported only
-    for a flagged record."""
+    Returns None when the snapshot took no copy (state_copy false or absent). A flagged snapshot must hold a complete
+    copy: a missing or incomplete one refuses, naming the copy path, before anything is stopped. An unreadable
+    SNAPSHOT.json or malformed state fields refuse too. `refusal` prefixes every message (the command that refused).
+    """
     doc = _read_json(snap / SNAPSHOT_RECORD)
     if not isinstance(doc, dict):
-        return None
+        raise LifecycleError(f'{refusal}: {snap.name} has no readable {SNAPSHOT_RECORD}; nothing was stopped or changed')
     flag = doc.get('state_copy', False)
     if type(flag) is not bool:
-        raise LifecycleError(f'{snap.name} {SNAPSHOT_RECORD} has malformed state fields; refusing to restore it')
+        raise LifecycleError(f'{refusal}: {snap.name} {SNAPSHOT_RECORD} has malformed state fields; nothing was stopped '
+                             'or changed')
     if not flag:
         return None
     sc = _state_copy_module()
     copy = snap / sc.STATE_COPY
     try:
         sc.read_complete(copy)
-    except sc.StateCopyError:
-        return None
+    except sc.StateCopyError as exc:
+        raise LifecycleError(f'{refusal}: {snap.name} records a state copy but the copy at {copy} is not complete '
+                             f'({exc}); nothing was stopped or changed') from exc
     return copy
+
+
+def _previous_state_copy(previous: Path) -> Path:
+    """The previous release's state copy for rollback --restore-state. Refused unless complete; nothing is stopped."""
+    refusal = 'rollback --restore-state refused'
+    copy = _checked_state_copy(previous, refusal)
+    if copy is None:
+        raise LifecycleError(f'{refusal}: the previous release kept no controller state copy; nothing was stopped or '
+                             'changed')
+    return copy
+
+
+def _complete_state_copy(snap: Path) -> Path | None:
+    """The state copy a snapshot holds when it is complete, else None (no copy was taken). A flagged snapshot whose copy
+    is missing or incomplete refuses (#127 R1): recover must not discard the copy and leave the state alone, so the
+    refusal happens before anything is stopped. Malformed state fields and an unreadable record refuse too."""
+    return _checked_state_copy(snap, 'recover refused')
 
 
 def commit_swap(target: Path):
@@ -1422,7 +1428,18 @@ def abort_swap(target: Path, attempted: dict):
     attempted_names = _union_program(attempted, installed_program(target))
     install_program_files(incoming, target, old, absent)
     _prune(target, attempted_names, old)
-    _remove(incoming)
+    # #127 R2: incoming is renamed before it is deleted. A crash mid-deletion then leaves a whole incoming.done, which
+    # is not a pending transition: _discard_done removes it at the next update, rollback or recover, under the lock.
+    done = target / storage.ROLLBACK_INCOMING_DONE
+    _remove(done)
+    os.replace(incoming, done)
+    _remove(done)
+
+
+def _discard_done(target: Path):
+    """Remove a leftover rollback/incoming.done (#127 R2). Called under lifecycle.lock, before any free-space check or
+    refusal that reads the rollback area. The live incoming is never touched here."""
+    _remove(target / storage.ROLLBACK_INCOMING_DONE)
 
 
 def _union_program(*programs: dict) -> dict:
@@ -1975,6 +1992,7 @@ def _update_locked(target: Path, repo: str, *, gh, tag, drain_timeout, health_se
                    ready_timeout, runtime_download, web_venv, unit_dir, enforce_v2_floor, retire_legacy_sessions) -> str:
     """The update under lifecycle.lock (taken by update). Returns the result line."""
     check_history(target)
+    _discard_done(target)
     ensure_no_incoming(target)
     ensure_no_swap(target)
     ensure_no_record(target)
@@ -2084,6 +2102,7 @@ def _rollback_locked(target: Path, previous: Path, *, drain_timeout, health_seco
                      ready_timeout, unit_dir, restore_state) -> str:
     """The rollback under lifecycle.lock (taken by rollback). Returns the result line."""
     check_history(target)
+    _discard_done(target)
     ensure_no_swap(target)
     before = installed_version(target)
     target_version = _read_json(previous / 'VERSION')
@@ -2186,6 +2205,7 @@ def recover(target: Path, *, yes: bool = False, environ, ask=input, drain_timeou
     incoming = target / storage.ROLLBACK_INCOMING
     aside = target / 'rollback' / 'previous.old'
     with operation(target):
+        _discard_done(target)
         ensure_no_swap(target)
         doc = _read_record(target)
         if doc is None and not _present(incoming):

@@ -2451,6 +2451,9 @@ def read_model_catalog(path) -> dict:
 LIFECYCLE_LOCK_NAME = "lifecycle.lock"
 TRANSITION_RECORD = Path("updates") / "transition.json"
 ROLLBACK_INCOMING = Path("rollback") / "incoming"
+# #127 R2: abort_swap renames incoming here before it deletes it, so a crash mid-deletion leaves no half-removed
+# incoming. Leftover *done* is never a pending transition (transition_pending ignores it); lifecycle removes it.
+ROLLBACK_INCOMING_DONE = Path("rollback") / "incoming.done"
 
 
 def _lock_held(lock_path: Path) -> bool:
