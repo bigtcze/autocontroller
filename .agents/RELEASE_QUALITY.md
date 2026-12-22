@@ -127,10 +127,12 @@ This file is the release contract. The implemented flow is described in
   - Restart risk (not tested live): onboarding enables `autocontroller.service`.
     A swap stops the unit first, but if the machine reboots while a swap is in
     progress, the enabled unit can start on a partly replaced tree. `doctor`
-    reports a leftover transition record or `rollback/incoming`, and
-    `update --recover` finishes or undoes it. A leftover v1.0.0 `rollback/swap` is
-    resolved by the installed release's `rollback --recover`. Nothing here prevents
-    a boot-time start.
+    reports a leftover transition record or `rollback/incoming`. Recover it with
+    `onboarding.py update --recover --install-root <install>` run from the extracted,
+    verified archive of the newer of the two releases named in the record, not with
+    the installed command (see [docs/OPERATIONS.md](../docs/OPERATIONS.md#recovering-an-interrupted-update)).
+    A leftover v1.0.0 `rollback/swap` is resolved by the installed release's
+    `rollback --recover`. Nothing here prevents a boot-time start.
 - `required_assets` entries may use the `{tag}` placeholder.
 
 Known limitation: `update` and `rollback` have not yet been exercised between two
