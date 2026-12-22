@@ -151,6 +151,96 @@ class BudgetFlushStorageErrorTests(unittest.TestCase):
         self.assertTrue(any("Cannot persist GitHub API state" in line for line in logs.output), logs.output)
 
 
+class LegacyHoldTests(unittest.TestCase):
+    """#127 V2 2d item 2: a V1.1 marker named by the pending retirement request is never observed or interrupted.
+
+    The hold matches the request entry by identity (row id, session id, start), never by project name, so a renamed
+    project stays held. Nothing here reaches the managed runtime: observe_pending is mocked and must not be called.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location("ac_hold", str(ROOT / "autonomy-controller.py"))
+        cls.ctl = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.ctl)
+
+    def setUp(self):
+        self.base = _tmp_state("gate-hold-")
+        self.addCleanup(shutil.rmtree, self.base, True)
+        self.state = self.base / "state"
+        self.state.mkdir(mode=0o700)
+        cfg = {"name": "app", "repo": "example-owner/app", "directory": str(self.base / "checkout"),
+               "project_owner": "example-owner", "project_number": 7}
+        glob = {"state_dir": str(self.state), "wrapper": str(self.base / "wrapper"),
+                "opencode": str(self.base / "oc"), "poll_seconds": 300}
+        cdb.register_project(self.state, "app", "example-owner/app", self.base / "checkout")
+        cdb.seed_marker(self.state, "app", {"title": "app cycle", "session_id": "ses_app", "status": "running",
+                                            "started": 1000.0, "pid": 99999999})
+        self.worker = self.ctl.ProjectWorker(cfg, glob, threading.Event(), threading.Lock())
+        self.addCleanup(self.worker.close)
+        self.worker.pdir.mkdir(parents=True, exist_ok=True)
+        ensure_db(self.state / storage.DB_NAME)
+
+    def identity(self, name="app"):
+        store = storage.Store(self.state / storage.DB_NAME, readonly=True)
+        try:
+            row = store.load_execution(name)
+        finally:
+            store.close()
+        return {"name": name, "execution_id": row["id"], "session_id": row["session_id"],
+                "started_at": row["started_at"]}
+
+    def request(self, entries):
+        lc.write_legacy_request(self.base, "a1b2c3d4e5f60718", entries)
+
+    def test_a_named_marker_is_never_observed_interrupted_or_cleared(self):
+        self.request([self.identity()])
+        with mock.patch.object(self.worker, "observe_pending") as observe, \
+             mock.patch.object(self.worker, "clear_verified_unstarted_marker") as clear, \
+             mock.patch.object(self.worker, "memory_gate") as gate, \
+             mock.patch.object(self.worker, "interrupt_memory_session") as interrupt, \
+             mock.patch.object(self.worker, "ensure_unsafe_group_gone"), \
+             mock.patch.object(self.worker, "reconcile_legacy_workflow_issues"), \
+             mock.patch.object(self.worker, "_cycle", side_effect=AssertionError("cycle ran for a held project")) as cycle:
+            self.assertEqual(self.worker.one_iteration(), self.ctl.QUOTA_POLL_SECONDS)
+            self.assertTrue(self.worker.wrapper_failed(), "a held project defers; it is not a clean failure")
+        cycle.assert_not_called()
+        observe.assert_not_called()
+        clear.assert_not_called()
+        gate.assert_not_called()
+        interrupt.assert_not_called()
+
+    def test_the_hold_follows_identity_so_a_renamed_project_stays_held(self):
+        self.request([self.identity()])
+        store = storage.Store(self.state / storage.DB_NAME)
+        try:
+            with store.write() as tx:
+                tx.conn.execute("UPDATE projects SET name = 'app-renamed' WHERE name = 'app'")
+        finally:
+            store.close()
+        # The renamed row is still the request's identity: the hold names it under its new name.
+        self.assertIsNotNone(self._held_under('app-renamed'))
+        # Under the old name no row remains, so the worker (which looks up its own name) has nothing to hold.
+        self.assertIsNone(self._held_under('app'))
+
+    def _held_under(self, name):
+        store = storage.Store(self.state / storage.DB_NAME, readonly=True)
+        try:
+            return lc.legacy_hold(self.base, store, name)
+        finally:
+            store.close()
+
+    def test_a_marker_the_request_does_not_name_is_not_held(self):
+        self.request([{**self.identity(), "execution_id": 999999}])  # a different identity: the normal path runs
+        self.assertIsNone(self.worker.legacy_hold_reason())
+        with mock.patch.object(self.worker, "observe_pending", return_value={"state": "settled"}) as observe:
+            self.worker.wrapper_failed()
+        observe.assert_called()
+
+    def test_without_a_request_nothing_is_held(self):
+        self.assertIsNone(self.worker.legacy_hold_reason())
+
+
 class BusyStoreDoesNotStopControllerTests(unittest.TestCase):
     """A busy or failing controller.db must not stop the controller: the checkpoint is retained and the loop continues.
 

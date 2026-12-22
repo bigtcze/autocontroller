@@ -3494,6 +3494,30 @@ def process_legacy_request(state_dir: Path) -> list[str]:
     return lines
 
 
+def legacy_hold(target: Path, store: storage.Store, project: str) -> str | None:
+    """Why a project's worker must not run the normal pending path (#127 V2 2d), or None.
+
+    A V1.1 marker is held while the request names its identity (row id, session id, start). The match is by identity,
+    never by name, so a renamed project is still held. A request that cannot be read is held too (fail closed): the
+    V2 controller refuses to start with it present, and the managed runtime must not observe a V1.1 root meanwhile.
+    """
+    request, problem = read_legacy_request(target)
+    if problem is not None:
+        return f'legacy retire request unusable ({problem}); project {project} waits'
+    if request is None:
+        return None
+    row = store.read().execute(
+        "SELECT e.id, e.session_id, e.started_at FROM executions e JOIN projects p ON p.id = e.project_id "
+        "WHERE p.name = ? AND p.removed_at IS NULL AND e.released_at IS NULL "
+        f"AND e.purpose IN {storage.MARKER_PURPOSES}", (project,)).fetchone()
+    if row is None:
+        return None
+    for entry in request['projects']:
+        if (entry['execution_id'], entry['session_id'], entry['started_at']) == row:
+            return f'legacy V1.1 session of {project} is named by the pending retirement request; project waits'
+    return None
+
+
 def legacy_request_lines(target: Path) -> list[str]:
     """Status lines for a pending legacy-retire request: read-only, empty when none. The V2 controller processes it."""
     request, problem = read_legacy_request(target)

@@ -2058,6 +2058,8 @@ class ProjectWorker:
     def wrapper_failed(self) -> bool:
         """Return whether failure handling must defer to the already-owned execution."""
         try:
+            if self.legacy_hold_reason():
+                return True  # defer to the held V1.1 session: never observed here, and not a clean failure
             if not self.has_marker():
                 return self.quota_blocked() or drain_requested(self.state_home,self.lock_path)
             observation=self.observe_pending()
@@ -2337,6 +2339,10 @@ class ProjectWorker:
         rejection=self.recovery_binding_matches(request)
         if rejection:
             self.write_recovery_result(nonce,"rejected",f"request rejected: {rejection}; nothing was interrupted or changed")
+            return
+        if self.legacy_hold_reason():
+            self.write_recovery_result(nonce,"rejected","request rejected: the project's V1.1 session is named by the "
+                                       "pending retirement request; nothing was interrupted or changed")
             return
         marker=self.marker()
         if marker is not None:
@@ -5843,7 +5849,32 @@ class ProjectWorker:
             return max(30,int(self.global_cfg.get("ci_poll_seconds",90)))
         return int(self.global_cfg.get("post_cycle_seconds",15))
 
+    def legacy_hold_reason(self) -> str | None:
+        """#127 V2 2d: a V1.1 marker named by the pending retirement request is never observed or interrupted here.
+
+        The request is authoritative until the V2 controller releases the marker at its start. Logs the hold (once per
+        hour, through notice) and returns its reason; None when nothing holds the project. Fails closed: if the
+        request or the database cannot be read, the project waits too.
+        """
+        try:
+            store = storage.Store(self.state_home / storage.DB_NAME, readonly=True)
+        except (storage.StorageError, sqlite3.Error, OSError) as exc:
+            self.notice("legacy-hold-store", f"legacy retirement state unreadable; project waits: {str(exc)[:160]}")
+            return "store unreadable"
+        try:
+            reason = lifecycle.legacy_hold(self.state_home.parent, store, self.name)
+        except (storage.StorageError, sqlite3.Error, lifecycle.LifecycleError, KeyError, TypeError, ValueError) as exc:
+            self.notice("legacy-hold-read", f"legacy retirement state unreadable; project waits: {str(exc)[:160]}")
+            return "state unreadable"
+        finally:
+            store.close()
+        if reason:
+            self.notice("legacy-hold:" + self.name, reason)
+        return reason
+
     def one_iteration(self):
+        if self.legacy_hold_reason():
+            return QUOTA_POLL_SECONDS  # a V1.1 marker the request names: no memory gate, no observe, no interrupt
         self.memory_gate()
         if self.db.load_runtime(self.name).get("memory_interrupt_pending"):
             self.interrupt_memory_session()
