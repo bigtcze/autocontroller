@@ -10,6 +10,7 @@ Nothing touches systemctl, gh, the network or real HOME.
 from __future__ import annotations
 
 import json
+import os
 from types import SimpleNamespace
 from unittest import mock
 import shutil
@@ -229,12 +230,14 @@ class RecoverTest(Base):
                                install_root=self.world.install)
         real = lc.recover
         seen = []
+        # PATH and HOME are kept, so the suite's shims and temporary HOME still apply.
+        env = {k: os.environ[k] for k in ('PATH', 'HOME') if k in os.environ}
 
         def spy(target, **kw):
             seen.append(target)
             return real(target, **kw, sleep=self.world.answering_sleep, clock=self.world.clock, check=lambda: True)
         with mock.patch.object(lc, 'recover', side_effect=spy), \
-                mock.patch.dict(onboarding.os.environ, {}, clear=True):
+                mock.patch.dict(onboarding.os.environ, env, clear=True):
             self.assertIn('recovered', onboarding.lifecycle_action('update', args))
         self.assertEqual(seen, [self.world.install])
         self.assertEqual(self.world.tag(), 'v1.1.0')

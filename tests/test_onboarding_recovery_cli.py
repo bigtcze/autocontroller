@@ -7,6 +7,7 @@ that the fixed target, not the checkout, is changed. Nothing touches systemctl, 
 from __future__ import annotations
 
 import io
+import os
 import sys
 import unittest
 from contextlib import redirect_stdout
@@ -24,10 +25,15 @@ from test_lifecycle_update import Base  # noqa: E402
 
 
 def run_main(*argv: str):
-    """Run onboarding.main with argv and an empty agent-free environment; returns (stdout, exception or None)."""
+    """Run onboarding.main with argv and an agent-free environment; returns (stdout, exception or None).
+
+    PATH and HOME are kept: without them a subprocess finds the host systemctl through the default path, and
+    Path.home() is the real home, so the suite's shims and temporary HOME would not apply.
+    """
     out = io.StringIO()
+    env = {k: os.environ[k] for k in ('PATH', 'HOME') if k in os.environ}
     with mock.patch.object(sys, 'argv', ['autocontroller', *argv]), \
-            mock.patch.dict(onboarding.os.environ, {}, clear=True), redirect_stdout(out):
+            mock.patch.dict(onboarding.os.environ, env, clear=True), redirect_stdout(out):
         try:
             onboarding.main()
         except SystemExit as exc:
