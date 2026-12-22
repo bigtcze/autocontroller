@@ -28,7 +28,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(TESTS))
 import lifecycle as lc  # noqa: E402
 import storage  # noqa: E402
-from test_lifecycle_update import Base  # noqa: E402
+from test_lifecycle_update import Base, RESTART_HELPER  # noqa: E402
 
 RUNTIME = lc.RUNTIME_UNIT
 WEB = lc.WEB_UNIT
@@ -465,6 +465,27 @@ class CommittedRollbackTest(UnitLinkBase):
             self.assertEqual(units, (CONTROLLER,), 'only the controller unit is started')
         self.assertFalse([e for e in self.events if e[0] == 'systemctl' and e[1] == 'start'])
         self.assertEqual(self.history()[-1]['result'], 'ok')
+
+    def test_committed_rollback_to_v1_1_x_does_not_try_restart_the_retired_web_unit(self):
+        # #127 R11: the web unit is retired by this rollback, so the web restart note must neither restart it nor warn
+        # about it. The fixture stubs _try_restart_web; this test restores the real helper and records every systemctl
+        # call it makes, so a try-restart of the retired unit would be seen.
+        self.migrate_to_v2()
+        lc._try_restart_web = RESTART_HELPER
+        argv_calls: list[list[str]] = []
+
+        def fake_run(argv, **kw):
+            argv_calls.append(list(argv))
+            return subprocess.CompletedProcess(argv, 0, stdout='', stderr='')
+
+        with mock.patch.object(subprocess, 'run', side_effect=fake_run):
+            result = self.roll_back()
+        self.assertEqual(self.world.tag(), 'v1.0.0')
+        self.assert_retired()
+        restarts = [argv for argv in argv_calls if argv[1:3] == ['--user', 'try-restart']]
+        self.assertEqual(restarts, [], 'no web try-restart after a rollback that retired the web unit')
+        self.assertNotIn('web service restart failed', result)
+        self.assertNotIn('try-restart', result)
 
     def test_v2_to_v2_rollback_keeps_both_units_linked_and_stops_neither(self):
         self.update()  # the World's v1.0.0 (both units declared) to v1.1.0 (both declared): links created
