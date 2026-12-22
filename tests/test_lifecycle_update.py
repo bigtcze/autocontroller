@@ -1107,5 +1107,78 @@ class DrainCleanupTest(Base):
         self.assertFalse((self.world.state_dir / lc.DRAIN_READY).exists())
 
 
+class LegacyRequestStepTest(unittest.TestCase):
+    """#127 V2 2d step 1: the legacy-retire request (identity per project) and its read-only detection."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix='legacy-request-')
+        self.addCleanup(temp.cleanup)
+        self.target = Path(temp.name) / 'install'
+        (self.target / 'state').mkdir(mode=0o700, parents=True)
+        self.db = self.target / 'state' / 'controller.db'
+
+    def seed(self, name, *, session='ses_legacy1', started=1000.0):
+        import controller_db as cdb
+        cdb.register_project(self.target / 'state', name, f'example-owner/{name}', Path(temp_checkout(self, name)))
+        cdb.seed_marker(self.target / 'state', name, {'title': f'{name} cycle', 'session_id': session, 'status': 'running',
+                                                       'started': started, 'pid': 99999999})
+
+    def test_no_database_or_no_pending_marker_means_no_candidates(self):
+        self.assertEqual(lc.legacy_marker_candidates(self.target), [])
+        import controller_db as cdb
+        cdb.register_project(self.target / 'state', 'alpha', 'example-owner/alpha', Path(temp_checkout(self, 'alpha')))
+        self.assertEqual(lc.legacy_marker_candidates(self.target), [])
+
+    def test_detection_names_each_pending_marker_with_its_identity_enabled_or_not(self):
+        self.seed('alpha', session='ses_a', started=1000.0)
+        self.seed('beta', session='ses_b', started=2000.0)
+        found = {c['name']: c for c in lc.legacy_marker_candidates(self.target)}
+        self.assertEqual(set(found), {'alpha', 'beta'})
+        self.assertEqual(found['alpha']['session_id'], 'ses_a')
+        self.assertEqual(found['beta']['started_at'], 2000.0)
+        self.assertIsInstance(found['alpha']['execution_id'], int)
+
+    def test_unreadable_database_refuses_instead_of_guessing(self):
+        self.db.write_bytes(b'not a sqlite database at all')
+        with self.assertRaisesRegex(lc.LifecycleError, 'cannot tell whether a V1.1 session is pending'):
+            lc.legacy_marker_candidates(self.target)
+
+    def test_request_round_trips_and_is_private(self):
+        candidates = [{'name': 'alpha', 'execution_id': 7, 'session_id': 'ses_a', 'started_at': 1000.0}]
+        lc.write_legacy_request(self.target, 'a1b2c3d4e5f60718', candidates)
+        path = lc.legacy_request_path(self.target)
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        request, reason = lc.read_legacy_request(self.target)
+        self.assertIsNone(reason)
+        self.assertEqual(request['transition_id'], 'a1b2c3d4e5f60718')
+        self.assertEqual(request['projects'], candidates)
+
+    def test_request_is_never_overwritten_and_a_symlink_is_refused(self):
+        candidates = [{'name': 'alpha', 'execution_id': 7, 'session_id': 'ses_a', 'started_at': 1000.0}]
+        lc.write_legacy_request(self.target, 'a1b2c3d4e5f60718', candidates)
+        with self.assertRaises(FileExistsError):
+            lc.write_legacy_request(self.target, 'a1b2c3d4e5f60718', candidates)
+        path = lc.legacy_request_path(self.target)
+        path.unlink()
+        path.symlink_to(Path(temp_checkout(self, 'elsewhere')) / 'x')
+        with self.assertRaisesRegex(lc.LifecycleError, 'not a regular file'):
+            lc.write_legacy_request(self.target, 'a1b2c3d4e5f60718', candidates)
+        request, reason = lc.read_legacy_request(self.target)
+        self.assertIsNone(request)
+        self.assertEqual(reason, 'request is not a regular file')
+
+    def test_malformed_request_is_reported_not_trusted(self):
+        lc.legacy_request_path(self.target).write_text('{"schema": 1, "transition_id": "x", "projects": []}')
+        request, reason = lc.read_legacy_request(self.target)
+        self.assertIsNone(request)
+        self.assertIsNotNone(reason)
+
+
+def temp_checkout(test, name):
+    path = Path(tempfile.mkdtemp(prefix=f'checkout-{name}-'))
+    test.addCleanup(shutil.rmtree, path, True)
+    return path
+
+
 if __name__ == '__main__':
     unittest.main()

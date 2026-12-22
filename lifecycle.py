@@ -3283,6 +3283,115 @@ def controller_running(target: Path) -> bool:
     return controller_ready(target / 'state', pid)
 
 
+# ---- V1.1 legacy session retirement (#127 V2, sub-slice 2d) ------------------------------------
+# A pending marker written by a V1.1.x controller runs its session in the operator's personal OpenCode. The V2 managed
+# runtime cannot see that session, so it can neither observe nor interrupt it. The update therefore names each such
+# marker in a request file (identity recorded at detection). The V2 controller releases only a marker that still has
+# exactly that identity, and only when its guard process is not live. Nothing contacts the personal OpenCode.
+LEGACY_RETIRE_REQUEST = 'legacy-retire.request'
+LEGACY_RETIRE_MAX_BYTES = 65536
+LEGACY_RETIRE_REASON = 'legacy V1.1 session retired at V2 migration; task restarts in a new session'
+LEGACY_RETIRE_KEYS = ('schema', 'transition_id', 'projects')
+LEGACY_RETIRE_PROJECT_KEYS = ('name', 'execution_id', 'session_id', 'started_at')
+
+
+def legacy_marker_candidates(target: Path) -> list[dict]:
+    """Projects whose unreleased execution is a pre-V2 marker, read-only from controller.db. Empty when none.
+
+    Every unreleased row counts, enabled or not: a legacy session is retired whether or not its project runs. An
+    unreadable database is not guessed at: it raises LifecycleError so the caller refuses before any stop.
+    """
+    db = target / 'state' / storage.DB_NAME
+    if not db.is_file():
+        return []
+    store, problem = _open_status_store(db)
+    if store is None:
+        raise LifecycleError(f'controller.db is {problem}; cannot tell whether a V1.1 session is pending (refusing)')
+    try:
+        names = [p['name'] for p in _store_view(store, 'load_projects') if p['removed_at'] is None]
+        found = []
+        for name in names:
+            row = store.load_execution(name)
+            if row is None:
+                continue
+            found.append({'name': name, 'execution_id': row.get('id'), 'session_id': row.get('session_id'),
+                          'started_at': row.get('started_at')})
+        return found
+    except (storage.StorageError, sqlite3.Error, ValueError, TypeError, KeyError) as exc:
+        raise LifecycleError(f'controller.db is unreadable ({exc}); cannot tell whether a V1.1 session is pending') from exc
+    finally:
+        store.close()
+
+
+def legacy_request_path(target: Path) -> Path:
+    return target / 'state' / LEGACY_RETIRE_REQUEST
+
+
+def validate_legacy_request(raw: bytes) -> dict:
+    """Strict shape of a legacy-retire request. LifecycleError with a bounded, secret-free reason otherwise."""
+    if not raw or len(raw) > LEGACY_RETIRE_MAX_BYTES:
+        raise LifecycleError('legacy retire request has an invalid size')
+    try:
+        doc = json.loads(raw.decode('utf-8'))
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+        raise LifecycleError('legacy retire request is not valid JSON') from exc
+    if not isinstance(doc, dict) or set(doc) != set(LEGACY_RETIRE_KEYS) or doc.get('schema') != 1:
+        raise LifecycleError('legacy retire request has an unexpected shape')
+    if not isinstance(doc['transition_id'], str) or not re.fullmatch(r'[0-9a-f]{16}', doc['transition_id']):
+        raise LifecycleError('legacy retire request transition id is malformed')
+    projects = doc['projects']
+    if not isinstance(projects, list) or not projects:
+        raise LifecycleError('legacy retire request names no project')
+    for entry in projects:
+        if not isinstance(entry, dict) or set(entry) != set(LEGACY_RETIRE_PROJECT_KEYS):
+            raise LifecycleError('legacy retire request project entry is malformed')
+        if not isinstance(entry['name'], str) or not PROJECT_NAME.fullmatch(entry['name']):
+            raise LifecycleError('legacy retire request project name is unsafe')
+        if not isinstance(entry['execution_id'], int) or isinstance(entry['execution_id'], bool):
+            raise LifecycleError('legacy retire request execution id is malformed')
+        if not isinstance(entry['session_id'], (str, type(None))):
+            raise LifecycleError('legacy retire request session id is malformed')
+        started = entry['started_at']
+        if not isinstance(started, (int, float)) or isinstance(started, bool):
+            raise LifecycleError('legacy retire request start time is malformed')
+    return doc
+
+
+def write_legacy_request(target: Path, transition_id: str, candidates: list[dict]) -> None:
+    """Create the request file exclusively, mode 0600, refusing a symlink or an existing file (never overwritten)."""
+    if not candidates:
+        return
+    doc = {'schema': 1, 'transition_id': transition_id, 'projects': candidates}
+    validate_legacy_request((json.dumps(doc, sort_keys=True) + '\n').encode('utf-8'))
+    path = legacy_request_path(target)
+    if not _no_symlink_file(path):
+        raise LifecycleError('state/legacy-retire.request is not a regular file; refusing to use it')
+    _write_exclusive(path, doc)
+
+
+def read_legacy_request(target: Path) -> tuple[dict | None, str | None]:
+    """(request, None), (None, None) when absent, or (None, reason) when present but not valid. Never follows a link."""
+    path = legacy_request_path(target)
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None, None
+    except OSError:
+        return None, 'request unreadable'
+    if not stat.S_ISREG(st.st_mode):
+        return None, 'request is not a regular file'
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd, 'rb') as handle:
+            raw = handle.read(LEGACY_RETIRE_MAX_BYTES + 1)
+    except OSError:
+        return None, 'request unreadable'
+    try:
+        return validate_legacy_request(raw), None
+    except LifecycleError as exc:
+        return None, str(exc)
+
+
 def submit_project_recovery(target: Path, project: str, *, now: float | None = None) -> dict:
     """Submit one project-scoped recovery request. The running controller alone executes it.
 
