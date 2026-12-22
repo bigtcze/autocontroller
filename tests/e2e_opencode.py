@@ -72,6 +72,7 @@ sys.path.insert(0, str(HERE))
 import e2e_agent as agent  # noqa: E402  (shared step engine and invocation log)
 sys.path.insert(0, str(HERE.parent))
 import native_agents  # noqa: E402  (the role definitions the real wrapper verifies)
+import storage  # noqa: E402  (the role rows the wrapper verifies against)
 
 VERSION = json.loads((HERE.parent / 'runtime.lock.json').read_text(encoding='utf-8'))['components']['opencode']['version']
 
@@ -157,6 +158,20 @@ def _active_poll(root: Path) -> dict:
     return active
 
 
+def role_rows() -> dict:
+    """The role rows the wrapper verifies against: the controller database it runs with (AUTONOMY_CONTROLLER_DB)."""
+    db = os.environ.get('AUTONOMY_CONTROLLER_DB')
+    return storage.read_role_models(db) if db else {}
+
+
+def served_model(want: dict) -> dict:
+    """The `model` OpenCode serves for a role definition: provider, model and variant; {} when no model is assigned."""
+    if want.get('model') is None:
+        return {}
+    provider, _, model_id = want['model'].partition('/')
+    return {'providerID': provider, 'id': model_id, 'variant': want.get('variant')}
+
+
 def api(root: Path, args: list[str]) -> int:
     if len(args) < 3:
         raise Unmodelled(f'api form {args}')
@@ -182,8 +197,8 @@ def api(root: Path, args: list[str]) -> int:
         return emit([])
     match = re.fullmatch(r'/api/agent/([a-z]+)(?:\?\S*)?', path)
     if method == 'GET' and match and match.group(1) in native_agents.ROLES:
-        want = native_agents.derived_agents({})[match.group(1)]
-        return emit({'id': match.group(1), 'mode': want['mode'], 'system': want['prompt'], 'model': {}})
+        want = native_agents.derived_agents(role_rows())[match.group(1)]
+        return emit({'id': match.group(1), 'mode': want['mode'], 'system': want['prompt'], 'model': served_model(want)})
     if (method, path) == ('GET', '/api/session/active'):
         return emit(_active_poll(root))
     if (method, path) == ('GET', '/api/session'):

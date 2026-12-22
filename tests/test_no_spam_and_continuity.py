@@ -23,7 +23,7 @@ class Continuity(unittest.TestCase):
                   'project_owner':'org','project_number':1}
         self.gl={'state_dir':str(self.base/'state'),'wrapper':str(self.base/'wrapper.py'),
                  'opencode':str(self.base/'opencode'),'poll_seconds':300}
-        cdb.register_project(Path(self.gl['state_dir']),'app','org/app',self.cfg['directory'])
+        cdb.assign_roles(cdb.register_project(Path(self.gl['state_dir']),'app','org/app',self.cfg['directory']))
         self.w=self.make_worker()
 
     def make_worker(self):

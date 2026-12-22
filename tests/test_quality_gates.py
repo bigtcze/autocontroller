@@ -35,7 +35,7 @@ class Gates(unittest.TestCase):
         (root/'checkout').mkdir()
         self.w=m.ProjectWorker(cfg,{'state_dir':str(root/'state'),'opencode':'oc','wrapper':'wrapper'},
                                threading.Event(),threading.Lock())
-        cdb.register_project(root/'state','demo','org/demo',root/'checkout')
+        cdb.assign_roles(cdb.register_project(root/'state','demo','org/demo',root/'checkout'))
         self.addCleanup(lambda: self.w._db and self.w._db.close())
         self.pr={'number':21,'state':'open','merged_at':None,'draft':False,
                  'head':{'sha':SHA,'repo':{'full_name':'org/demo'}},

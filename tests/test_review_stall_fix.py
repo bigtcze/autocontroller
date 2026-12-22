@@ -25,7 +25,7 @@ class ReviewTransition(unittest.TestCase):
                                {'state_dir':str(root/'state'),'opencode':'oc','wrapper':'wrapper'},
                                threading.Event(),threading.Lock())
         self.w.pdir.mkdir(parents=True)
-        cdb.register_project(root/'state','demo','org/demo',root/'repo')  # production activates controller.db first
+        cdb.assign_roles(cdb.register_project(root/'state','demo','org/demo',root/'repo'))  # production activates controller.db first
         self.addCleanup(self.w.close)
         # The one-time legacy reconciliation has its own offline tests (test_release_coordinator.py).
         self.w.reconcile_legacy_workflow_issues=lambda: None

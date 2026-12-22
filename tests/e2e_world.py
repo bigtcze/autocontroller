@@ -21,6 +21,7 @@ from unittest.mock import patch
 TESTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(TESTS))
 import storage  # noqa: E402
+import controller_db as cdb  # noqa: E402
 import e2e_github as eg  # noqa: E402  (loads autonomy-controller as eg.ctl)
 import e2e_opencode  # noqa: E402  (the fake's store format: _locked, _new_session)
 
@@ -229,6 +230,9 @@ class World:
         self.e2e.mkdir(parents=True, mode=0o700)
         # Production activates controller.db (first-run path) before any worker runs; workers fail closed without it.
         storage.activate(self.state, {'projects': []}, install_root=tmp)
+        # An installed controller has every native role assigned (the paid-work gate, #127 slice 2). Worlds start
+        # assigned; a test that covers the unassigned pause clears the rows itself.
+        cdb.assign_roles(self.state / storage.DB_NAME)
         self.gh = eg.FakeGitHub(self.e2e / 'github.json')
         (self.e2e / 'script.json').write_text('{}', encoding='utf-8')
         self.real_wrapper = real_wrapper

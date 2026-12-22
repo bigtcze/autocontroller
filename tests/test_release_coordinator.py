@@ -86,7 +86,7 @@ class CoordinatorHarness(unittest.TestCase):
                 'opencode': str(tmp / 'oc'), 'poll_seconds': 300, 'ci_poll_seconds': 90,
                 'update_repository': 'example-owner/controller'}
         self.worker = ctl.ProjectWorker(cfg, glob, threading.Event(), threading.Lock())
-        cdb.register_project(tmp / 'state', 'app', REPO, self.checkout)  # production activates controller.db first
+        cdb.assign_roles(cdb.register_project(tmp / 'state', 'app', REPO, self.checkout))  # production activates controller.db first
         self.addCleanup(_close_worker, self.worker)
         self.worker.project.project_id = 'PVT_7'
         self.worker.project.status_field_id = 'FLD_7'
@@ -632,7 +632,7 @@ sys.stdout.write(json.dumps({"type":"text", "sessionID":"ses_1",
                      'opencode': str(self.fake), 'poll_seconds': 300, 'update_repository': 'example-owner/controller',
                      'release_decision_timeout_seconds': 30}
         self.worker = ctl.ProjectWorker(self.cfg, self.glob, threading.Event(), threading.Lock())
-        cdb.register_project(self.state, 'app', REPO, self.cfg['directory'])  # production activates controller.db first
+        cdb.assign_roles(cdb.register_project(self.state, 'app', REPO, self.cfg['directory']))  # production activates controller.db first
         self.addCleanup(_close_worker, self.worker)
         env = {'GH_TOKEN': 'ghp_secret', 'GITHUB_TOKEN': 'ghs_secret', 'GH_ENTERPRISE_TOKEN': 'x',
                'FAKE_RECORD': str(self.record), 'FAKE_AGENTS': str(self.agents_out),

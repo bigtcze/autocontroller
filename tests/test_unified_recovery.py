@@ -48,7 +48,7 @@ class UnifiedRecoveryBase(unittest.TestCase):
                         'commit', '-q', '--allow-empty', '-m', 'init'], check=True)
         self.config = {'projects': [{'name': 'alpha', 'repo': REPO, 'directory': checkout,
                                      'project_owner': 'example-owner', 'project_number': 1}]}
-        self.db_path = cdb.register_project(Path(temp.name), 'alpha', REPO, checkout)
+        self.db_path = cdb.assign_roles(cdb.register_project(Path(temp.name), 'alpha', REPO, checkout))
         self.worker = m.ProjectWorker({'name': 'alpha', 'repo': REPO, 'directory': checkout,
                                        'project_owner': 'example-owner', 'project_number': 1},
                                       {'state_dir': temp.name, 'poll_seconds': 300,

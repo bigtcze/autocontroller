@@ -47,7 +47,7 @@ class RecoveryBase(unittest.TestCase):
             {'name': NAME, 'repo': REPO, 'enabled': True, 'directory': str(self.checkout)},
             {'name': 'beta', 'repo': 'example-owner/beta', 'enabled': True, 'directory': str(self.base / 'beta')},
         ]}), encoding='utf-8')
-        cdb.register_project(self.state, NAME, REPO, self.checkout)
+        cdb.assign_roles(cdb.register_project(self.state, NAME, REPO, self.checkout))
         cdb.register_project(self.state, 'beta', 'example-owner/beta', self.base / 'beta')
         self.worker = m.ProjectWorker({'name': NAME, 'repo': REPO, 'directory': str(self.checkout),
                                        'project_owner': 'example-owner', 'project_number': 1},

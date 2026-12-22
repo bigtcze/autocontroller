@@ -44,7 +44,7 @@ class RenovateCycleRefusalTests(unittest.TestCase):
                                threading.Event(),threading.Lock())
         # The one-time legacy reconciliation has its own offline tests (test_release_coordinator.py).
         self.w.reconcile_legacy_workflow_issues=lambda: None
-        cdb.register_project(root/'state','demo',REPO,checkout)  # production activates controller.db first
+        cdb.assign_roles(cdb.register_project(root/'state','demo',REPO,checkout))  # production activates controller.db first
         self.addCleanup(self.w.close)
 
     def test_unverified_renovate_pr_refused_without_agent_call(self):

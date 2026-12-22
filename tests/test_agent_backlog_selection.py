@@ -32,7 +32,7 @@ class AgentBacklogSelection(unittest.TestCase):
                     {'state_dir':temp.name,'poll_seconds':300,
                      'wrapper':'/tmp/guard','opencode':'/tmp/opencode'},
                      threading.Event(),threading.Lock())
-        cdb.register_project(temp.name,'demo','org/repo','/home/example/repositories/repo')
+        cdb.assign_roles(cdb.register_project(temp.name,'demo','org/repo','/home/example/repositories/repo'))
         self.addCleanup(lambda: self.worker._db and self.worker._db.close())
         w=self.worker
         # The one-time legacy reconciliation has its own offline tests (test_release_coordinator.py).
@@ -231,7 +231,7 @@ class OutsiderCommentWake(unittest.TestCase):
                     'project_number':2,'release':{'enabled':False}},
                     {'state_dir':temp.name,'poll_seconds':300,'wrapper':'/tmp/guard','opencode':'/tmp/opencode'},
                     threading.Event(),threading.Lock())
-        cdb.register_project(temp.name,'demo','org/repo','/home/example/repositories/repo')
+        cdb.assign_roles(cdb.register_project(temp.name,'demo','org/repo','/home/example/repositories/repo'))
         self.addCleanup(lambda: self.worker._db and self.worker._db.close())
         w=self.worker
         # The one-time legacy reconciliation has its own offline tests (test_release_coordinator.py).
@@ -340,7 +340,7 @@ class SelectionReconcile(unittest.TestCase):
                 'directory':'/home/example/repositories/repo','project_owner':'org','project_number':2},
                 {'state_dir':temp.name,'wrapper':'/tmp/guard','opencode':'/tmp/opencode'},
                 threading.Event(),threading.Lock())
-        cdb.register_project(temp.name,'demo','org/repo','/home/example/repositories/repo')
+        cdb.assign_roles(cdb.register_project(temp.name,'demo','org/repo','/home/example/repositories/repo'))
         self.addCleanup(lambda: self.w._db and self.w._db.close())
 
     def test_selected_issue_retries_github_without_new_ai_call(self):
