@@ -1147,7 +1147,7 @@ class MainPidTests(TempDirTest):
 
 
 class ControllerReadyTests(TempDirTest):
-    """R4: readiness is active + no failure marker + memory status ok, not an absent marker alone."""
+    """R4: readiness is active + no failure marker + ready.json for this PID + memory ok, not an absent marker alone."""
 
     def _ready(self, answers):
         from vmtest import scenario_fresh
@@ -1160,6 +1160,12 @@ class ControllerReadyTests(TempDirTest):
 
     def test_absent_marker_alone_is_not_readiness(self):
         self.assertFalse(self._ready({'active': False, 'marker': False, 'memory': (0, b'{"status": "ok"}')}))
+
+    def test_missing_or_stale_ready_file_is_not_ready(self):
+        for ready in (b'', b'{"schema": 1, "pid": 41}'):  # not published yet; published by an earlier process
+            with self.subTest(ready=ready):
+                self.assertFalse(self._ready({'active': True, 'marker': False, 'ready': ready,
+                                              'memory': (0, b'{"status": "ok"}')}))
 
     def test_failure_marker_present_is_not_ready(self):
         self.assertFalse(self._ready({'active': True, 'marker': True, 'memory': (0, b'{"status": "ok"}')}))
@@ -1177,6 +1183,11 @@ class _ReadySsh:
 
     def run(self, user, remote, *, timeout, check=True, stdin=None):
         argv = list(remote)
+        if 'MainPID' in argv:
+            return subprocess.CompletedProcess(argv, 0, stdout=b'42\n', stderr=b'')
+        if 'ready.json' in ' '.join(argv):
+            return subprocess.CompletedProcess(argv, 0, stdout=self.answers.get('ready', b'{"schema": 1, "pid": 42}'),
+                                               stderr=b'')
         if argv[:3] == ['systemctl', '--user', 'show']:
             return subprocess.CompletedProcess(argv, 0, stdout=b'active\n' if self.answers['active'] else b'failed\n',
                                                stderr=b'')
@@ -1185,6 +1196,58 @@ class _ReadySsh:
                                                stderr=b'')
         rc, out = self.answers['memory']
         return subprocess.CompletedProcess(argv, rc, stdout=out, stderr=b'')
+
+
+class _LaunchSsh:
+    """A guest whose clock advances on every call and whose run starts at once on the POST, as a fast guest does.
+    The transient unit stays loaded for one read after the terminal record."""
+
+    def __init__(self):
+        self.now = 1000
+        self.started = None
+        self.unit_reads = [b'deactivating\n', b'inactive\n']
+        self.poll_argv = None
+
+    def run(self, user, remote, *, timeout, check=True, stdin=None):
+        argv, text = list(remote), ' '.join(remote)
+        self.now += 1
+        out = b''
+        if argv[0] == 'date':
+            out = b'%d\n' % self.now
+        elif argv[0] == 'python3' and argv[2] == 'rollback':
+            self.started = self.now + 0.5
+            out = b'{"http": 202}'
+        elif argv[0] == 'python3' and argv[2] == 'poll':
+            self.poll_argv = argv
+            out = b'{"terminal": true, "record": "completed", "installed": {"tag": "v2.0.0"}}'
+        elif 'action.json' in text:
+            out = json.dumps({'schema': 1, 'action': 'rollback', 'started': self.started}).encode()
+        elif 'VERSION' in text:
+            out = b'{"tag": "v2.0.0"}'
+        elif 'autocontroller-update.service' in argv:
+            out = self.unit_reads.pop(0)
+        elif argv[:3] == ['systemctl', '--user', 'show']:
+            out = b'active\n'
+        elif 'test -e' in text:
+            out = b'no\n'
+        return subprocess.CompletedProcess(argv, 0, stdout=out, stderr=b'')
+
+
+class LaunchAndWaitTests(TempDirTest):
+    """The step itself: the guest clock is read before the POST, and the unload check waits (R1, R2)."""
+
+    def test_run_that_starts_with_the_post_is_accepted_and_the_unload_is_awaited(self):
+        from vmtest import scenario_fresh
+        ctx = runner.Context(distro='debian-13', repo_root=ROOT, artifacts=self.dir)
+        ctx.ssh = _LaunchSsh()
+        ctx.data.update(wait_factor=1, web_password='x' * 16)
+        clock = iter(range(0, 100000, 50))  # each host clock read is 50 s later: a missed start hits the bound at once
+        with mock.patch.object(scenario_fresh.time, 'sleep'), \
+                mock.patch.object(scenario_fresh.time, 'monotonic', lambda: next(clock)):
+            scenario_fresh._launch_and_wait(ctx, ('rollback',), 'v2.0.0', action='rollback')
+        since = float(ctx.ssh.poll_argv[ctx.ssh.poll_argv.index('--since') + 1])
+        self.assertLess(since, ctx.ssh.started)
+        self.assertEqual(ctx.ssh.unit_reads, [])
 
 
 class PollLaunchTests(unittest.TestCase):

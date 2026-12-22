@@ -25,6 +25,7 @@ NEXT_TAG = 'v2.0.1'
 CONFIG_KEY = 'update_repository'
 TOKEN_FILE = f'{INSTALL}/state/web/setup-token'
 ACTION_RECORD = f'{INSTALL}/updates/action.json'   # lifecycle.ACTION_RECORD
+READY_FILE = f'{INSTALL}/state/ready.json'         # lifecycle.CONTROLLER_READY
 LOADED = ('activating', 'active', 'deactivating', 'reloading')
 
 
@@ -87,12 +88,19 @@ def _no_personal_setup(ctx) -> str:
 
 
 def _ready(ctx) -> bool:
-    """The readiness that scenario_persist.step_engram_recovered_and_healthy establishes: the controller is active,
-    no startup failure marker exists, and `autocontroller memory` reports status ok. A marker that is absent right
-    after a start proves nothing about readiness, so it is not used alone."""
+    """The controller is active, no startup failure marker exists, state/ready.json names the current MainPID (the
+    product's own readiness, lifecycle.controller_ready; the controller removes the file when it starts), and
+    `autocontroller memory` reports status ok. An absent failure marker alone proves nothing right after a start."""
     if user_unit_state(ctx, SERVICE, timeout=60) != 'active':
         return False
     if scenario_persist._marker_exists(ctx):
+        return False
+    raw = ssh_out(ctx, 'tester', ['sh', '-c', f'cat {READY_FILE} 2>/dev/null || true'], timeout=60)
+    try:
+        doc = json.loads(raw)
+    except ValueError:
+        return False
+    if not isinstance(doc, dict) or doc.get('pid') != _main_pid(ctx, SERVICE):
         return False
     proc = ctx.ssh.run('tester', ['sh', '-c', f'{GUEST_HOME}/.local/bin/autocontroller memory'], timeout=120,
                        check=False)
@@ -122,7 +130,7 @@ def step_independence(ctx) -> str:
     ctx.ssh.run('tester', ['systemctl', '--user', 'reset-failed', controller], timeout=60, check=False)
     _start(ctx, controller)
     _wait(ctx, lambda: _unit_active(ctx, controller), 300, 'controller active again')
-    _wait(ctx, lambda: _ready(ctx), 900, 'controller ready (active, no failure marker, memory ok)')
+    _wait(ctx, lambda: _ready(ctx), 900, 'controller ready (ready.json for this PID, no failure marker, memory ok)')
     return ('web restart kept controller and runtime PIDs and changed the web PID; controller stop kept web and runtime '
             'active with the same PIDs; controller started again and ready')
 
@@ -207,14 +215,17 @@ def _record(ctx) -> dict | None:
     return doc if isinstance(doc, dict) and doc.get('schema') == 1 else None
 
 
-def _launch_and_wait(ctx, launch: dict, expect_tag: str, what: str, action: str) -> None:
-    """The transient unit outlives the web restart; a bounded poll then reads this launch's terminal record through
-    the API. The guest clock is read BEFORE the POST, and that time is the lower bound for this launch's record:
+def _launch_and_wait(ctx, post: tuple[str, ...], expect_tag: str, action: str) -> None:
+    """Send the POST (`post` is the client argv) and wait for its result. The transient unit outlives the web restart;
+    a bounded poll then reads this launch's terminal record through the API. The guest clock is read here, before
+    the POST is sent, and that time is the lower bound for this launch's record:
     an earlier `completed` record (or a loaded unit from it) is never evidence of this run.
 
     The wait for the unit to start is satisfied only by a record for `action` whose start time is at or after the
     pre-POST guest time. A loaded unit alone is not enough."""
+    what, password = action, ctx.data['web_password']
     launched_at = float(ssh_out(ctx, 'tester', ['date', '+%s'], timeout=60).strip())
+    launch = _client(ctx, *post, password=password)
     require(launch.get('http') == 202, f'{what} POST HTTP {launch.get("http")}, expected 202')
 
     def started() -> bool:
@@ -223,7 +234,6 @@ def _launch_and_wait(ctx, launch: dict, expect_tag: str, what: str, action: str)
                     and doc.get('started') >= launched_at)
 
     _wait(ctx, started, 120, f'{what} record started')
-    password = ctx.data['web_password']
     result = _client(ctx, 'poll', '--deadline', str(_budget(ctx, 900)), '--action', action,
                      '--since', str(launched_at), password=password, timeout=_budget(ctx, 900) + 120)
     require(result.get('terminal') is True,
@@ -250,15 +260,13 @@ def step_update_to_next(ctx) -> str:
     require(available.get('http') == 200, f'updates/available HTTP {available.get("http")}')
     tag = ((available.get('body') or {}).get('available') or {}).get('tag')
     require(tag == NEXT_TAG, f'updates/available reports {tag!r}, expected {NEXT_TAG}')
-    launch = _client(ctx, 'update', '--tag', NEXT_TAG, password=password)
-    _launch_and_wait(ctx, launch, NEXT_TAG, 'update', action='update')
+    _launch_and_wait(ctx, ('update', '--tag', NEXT_TAG), NEXT_TAG, action='update')
     _no_personal_setup(ctx)
     return f'updates/available reports {NEXT_TAG}; update POST 202; completed; installed {NEXT_TAG}; units active'
 
 
 def step_rollback_to_previous(ctx) -> str:
     """POST updates/rollback with restore_state false returns the install to v2.0.0 through the same bounded path."""
-    launch = _client(ctx, 'rollback', password=ctx.data['web_password'])
-    _launch_and_wait(ctx, launch, CANDIDATE_TAG, 'rollback', action='rollback')
+    _launch_and_wait(ctx, ('rollback',), CANDIDATE_TAG, action='rollback')
     _no_personal_setup(ctx)
     return f'rollback POST 202 with restore_state false; completed; installed {CANDIDATE_TAG}; units active'
