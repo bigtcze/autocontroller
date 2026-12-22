@@ -974,9 +974,14 @@ class ApplyLaunchTests(unittest.TestCase):
         clock = [0.0]
         reads = []
 
+        # Each read advances the fake clock by 9 s, so every read's timeout must be bounded by what was left when it was
+        # made (never a fresh budget), with the 0.1 s floor in left() as the only allowance.
+        budget_at_read = []
+
         def read(unit, timeout):
+            budget_at_read.append(mgmt.WEB_BUDGET_SECONDS - clock[0])
             reads.append(timeout)
-            clock[0] += 9.0  # the first read and the failed launch together spend most of the budget
+            clock[0] += 9.0
             if unit == 'autocontroller-update.service':  # #127 slice 3: the update unit is read too, and reads inactive
                 return {'ActiveState': 'inactive', 'SubState': 'dead', 'MainPID': 0, 'NRestarts': 0}
             return None
@@ -987,10 +992,17 @@ class ApplyLaunchTests(unittest.TestCase):
              mock.patch.object(mgmt.subprocess, 'run', return_value=failed):
             with self.assertRaises(mgmt.RuntimeUnavailable):
                 mgmt._transient_launch(mgmt.APPLY_UNIT, ['true'], 'an apply', deadline=mgmt.WEB_BUDGET_SECONDS)
-        # The apply-unit read, the update-unit read (#127 slice 3) and the post-failure read: the last one is what the
-        # deadline must bound, so it is checked rather than a fixed count of reads.
+        # The apply-unit read, the update-unit read (#127 slice 3) and the post-failure read.
         self.assertEqual(len(reads), 3)
-        self.assertLessEqual(reads[-1], mgmt.WEB_BUDGET_SECONDS - 9.0 + 1e-6)
+        # The timeline (budget 13 s, 9 s per read): read 1 at t=0 with 13 s left, its timeout is capped by UNIT_TIMEOUT
+        # (10 s). Read 2 at t=9 with 4 s left. The failed systemd-run then runs at t=18, where nothing is left, so the
+        # post-failure read gets the 0.1 s floor. Each read is checked against the budget left when it was made.
+        for index, (timeout, left_then) in enumerate(zip(reads, budget_at_read, strict=True)):
+            self.assertLessEqual(timeout, max(0.1, left_then) + 1e-6, f'read {index + 1} exceeded its remaining budget')
+            self.assertGreater(timeout, 0, f'read {index + 1} has no time')
+        self.assertAlmostEqual(reads[0], min(mgmt.UNIT_TIMEOUT, mgmt.WEB_BUDGET_SECONDS), places=6)
+        self.assertAlmostEqual(reads[1], mgmt.WEB_BUDGET_SECONDS - 9.0, places=6)
+        self.assertAlmostEqual(reads[2], 0.1, places=6)
 
     def test_missing_systemd_run_is_unavailable_not_a_crash(self):
         from unittest import mock
@@ -3467,13 +3479,38 @@ class UpdateLaunchTests(unittest.TestCase):
         self.assertEqual(self.launched(), [])
 
     def test_a_held_onboarding_lock_refuses_both_launches_and_starts_nothing(self):
+        # #127 F3: a real flock held by another process-equivalent fd, so the preflight's probe is what refuses.
+        import fcntl
         import lifecycle
-        with mock.patch.object(lifecycle, 'locked', side_effect=lifecycle.LifecycleError('held')):
+        lock = self.install / lifecycle.ONBOARDING_LOCK
+        with lock.open('a') as holder:
+            fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
             with self.assertRaises(mgmt.SettingsBusy):
                 mgmt.update_launch(self.install, 'v1.2.3')
             with self.assertRaises(mgmt.SettingsBusy):
                 mgmt.rollback_launch(self.install, True)
+            fcntl.flock(holder, fcntl.LOCK_UN)
         self.assertEqual(self.launched(), [])
+
+    def test_the_preflight_probe_never_creates_the_onboarding_lock_or_its_directory(self):
+        # #127 F3: "reads only". A missing lock file is not held, and the probe must not create it (or a parent dir).
+        import lifecycle
+        missing_root = self.root / 'fresh' / 'install'
+        self.assertFalse(missing_root.exists())
+        mgmt._update_preflight(missing_root)
+        self.assertFalse((missing_root / lifecycle.ONBOARDING_LOCK).exists(), 'the probe created onboarding.lock')
+        self.assertFalse(missing_root.exists(), 'the probe created the install directory')
+
+    def test_a_held_lifecycle_lock_refuses_the_preflight_without_creating_anything(self):
+        # The lifecycle probe is the same non-creating read; a held lock refuses with the same SettingsBusy.
+        import fcntl
+        import lifecycle
+        lock = self.install / lifecycle.LIFECYCLE_LOCK
+        with lock.open('a') as holder:
+            fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with self.assertRaises(mgmt.SettingsBusy):
+                mgmt._update_preflight(self.install)
+            fcntl.flock(holder, fcntl.LOCK_UN)
 
     def test_a_leftover_transition_record_refuses_with_the_recover_hint(self):
         import storage
@@ -3546,6 +3583,41 @@ class UpdateLaunchTests(unittest.TestCase):
         doc = mgmt.updates_status(self.install)
         self.assertEqual(doc['record']['status'], 'interrupted')
         self.assertIsNotNone(doc['recovery'])
+        self.assertIn('could not be confirmed', doc['recovery'])
+        self.assertNotIn('stopped before', doc['recovery'])
+
+    def test_a_running_record_with_an_unreadable_unit_is_unknown_not_interrupted(self):
+        # #127 F2: an unreadable unit proves nothing. The record is unknown, and no interrupted recovery text is shown.
+        lc = __import__('lifecycle')
+        lc.write_action_record(self.install, 'update', 'running', from_tag='v1.0.0', to_tag='v1.1.0',
+                               message='update is running', started=1.0)
+        self.states['autocontroller-update.service'] = None
+        doc = mgmt.updates_status(self.install)
+        self.assertEqual(doc['record']['status'], 'unknown')
+        self.assertEqual(doc['update_unit'], {'state': 'unknown'})
+        self.assertIsNone(doc['recovery'])
+
+    def test_a_running_record_with_an_inactive_unit_and_no_lock_is_still_interrupted(self):
+        # The readable side of F2: a unit that was read and is not loaded still ends the run as interrupted.
+        lc = __import__('lifecycle')
+        lc.write_action_record(self.install, 'update', 'running', from_tag='v1.0.0', to_tag='v1.1.0',
+                               message='update is running', started=1.0)
+        self.states['autocontroller-update.service'] = {'ActiveState': 'inactive', 'SubState': 'dead', 'MainPID': 0,
+                                                       'NRestarts': 0}
+        doc = mgmt.updates_status(self.install)
+        self.assertEqual(doc['record']['status'], 'interrupted')
+        self.assertIn('could not be confirmed', doc['recovery'])
+        self.assertNotIn('stopped before', doc['recovery'])
+
+    def test_a_pending_transition_says_the_recovery_runs_on_the_server(self):
+        # #127 F7: the GUI does not run the command, so the text says where it runs. RECOVER_HINT itself is unchanged.
+        import storage
+        import lifecycle
+        (self.install / storage.TRANSITION_RECORD).parent.mkdir(parents=True)
+        (self.install / storage.TRANSITION_RECORD).write_text('{}', encoding='utf-8')
+        doc = mgmt.updates_status(self.install)
+        self.assertTrue(doc['recovery'].startswith('on the server, '), doc['recovery'])
+        self.assertIn(lifecycle.RECOVER_HINT, doc['recovery'])
 
     def test_a_running_record_with_the_update_unit_loaded_stays_running(self):
         lc = __import__('lifecycle')

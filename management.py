@@ -4191,15 +4191,13 @@ def _update_preflight(install_root: Path) -> None:
     """Refuse (409) before any update or rollback unit starts. Reads only: the operation's own locks are taken by the
     CLI, so this is the fast refusal the operator sees in the GUI. Covers the lifecycle and onboarding locks and a
     leftover transition record (updates/transition.json). The transient units are checked by _transient_launch, which
-    is bounded by its own deadline. Non-blocking probes only, so nothing here can wait."""
+    is bounded by its own deadline. Non-blocking probes only, so nothing here can wait, and nothing is created: the
+    lock probes never make a lock file (a missing file is not held)."""
     import storage
     if lifecycle._lifecycle_lock_held(install_root / lifecycle.LIFECYCLE_LOCK):
         raise SettingsBusy('an update, rollback or uninstall holds lifecycle.lock; retry later')
-    try:
-        with lifecycle.locked(install_root / lifecycle.ONBOARDING_LOCK, blocking=False):
-            pass
-    except lifecycle.LifecycleError as exc:
-        raise SettingsBusy('an onboarding or settings write holds onboarding.lock; retry later') from exc
+    if lifecycle._lifecycle_lock_held(install_root / lifecycle.ONBOARDING_LOCK):
+        raise SettingsBusy('an onboarding or settings write holds onboarding.lock; retry later')
     if (install_root / storage.TRANSITION_RECORD).exists() or (install_root / storage.TRANSITION_RECORD).is_symlink():
         raise LifecycleRefusal('an earlier update or rollback did not finish; ' + lifecycle.RECOVER_HINT)
 
@@ -4266,11 +4264,12 @@ def _redacted_record(install_root: Path, record: dict) -> dict:
 
 
 def _update_record_view(install_root: Path, unit: dict | None, locked: bool, transition: bool) -> dict | None:
-    """The last progress record, with a `running` record that cannot still be running shown as `interrupted`.
+    """The last progress record as the browser sees it. Only the CLI writes the record, so this never changes it.
 
-    A record at `running` is live only while the update unit is loaded (or a lock is held, which covers the short
-    window before the unit reports). With neither, the run was killed or its unit was reaped: the record is stale and
-    says so, rather than showing as running forever. Only the CLI writes the record, so this never changes it."""
+    A record at `running` is live while the update unit is loaded, a lock is held (the short window before the unit
+    reports) or a transition is pending. Otherwise it depends on the unit read: a unit that was read and is not loaded
+    means the run is over without a final record, so the record shows as `interrupted`. A unit that could not be read
+    (`unit` is None) proves nothing either way, so the record shows as `unknown`, never as `interrupted`."""
     import lifecycle
     raw = lifecycle.read_action_record(install_root)
     if raw is None:
@@ -4281,7 +4280,7 @@ def _update_record_view(install_root: Path, unit: dict | None, locked: bool, tra
     if view['status'] == 'running':
         loaded = unit is not None and unit.get('ActiveState') in _LOADED_STATES
         if not loaded and not locked and not transition:
-            view['status'] = 'interrupted'
+            view['status'] = 'unknown' if unit is None else 'interrupted'
     return view
 
 
@@ -4306,10 +4305,12 @@ def updates_status(install_root: Path, now: float | None = None) -> dict:
     record = _update_record_view(install_root, unit, locked, transition)
     interrupted = record is not None and record.get('status') == 'interrupted'
     if transition:
-        # #127: the shared recovery text; the GUI never runs it.
-        recovery = lifecycle.RECOVER_HINT + '; the GUI does not run it'
+        # #127: the shared recovery text; the GUI never runs it. The command is run on the server, not in the browser.
+        recovery = 'on the server, ' + lifecycle.RECOVER_HINT + '; the GUI does not run it'
     elif interrupted:
-        recovery = 'the last update or rollback stopped before it finished; check the service and the version above'
+        # The final record was not written, so the outcome is unknown: the run may have succeeded or failed.
+        recovery = ('the outcome of the last update or rollback could not be confirmed; check the installed version '
+                    'shown above and the service')
     else:
         recovery = None
     return {
