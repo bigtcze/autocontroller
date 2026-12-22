@@ -116,6 +116,25 @@ class UnrestorableCopyTest(StateBase):
         self.assertFalse(self.service.active, 'the service stays stopped')
         self.assertTrue((self.world.install / storage.TRANSITION_RECORD).exists(), 'the record is kept for recover')
 
+    def test_unreadable_snapshot_after_failed_qualification_names_the_reason_and_keeps_the_record(self):
+        # L3: the failed-health path reads the incoming snapshot's state fields. A malformed record must raise a
+        # LifecycleError that names the failed update and its reason, and says the service stayed stopped.
+        def check():
+            if self.world.tag() == 'v1.1.0':
+                record = self.world.install / storage.ROLLBACK_INCOMING / lc.SNAPSHOT_RECORD
+                doc = json.loads(record.read_text(encoding='utf-8'))
+                doc['state_copy'] = 'yes'  # not a bool: snapshot_state refuses it
+                record.write_text(json.dumps(doc), encoding='utf-8')
+                return False
+            return True
+
+        with self.assertRaisesRegex(lc.LifecycleError, r'failed update \(--check failed\), and its snapshot could not be '
+                                                      r'read') as ctx:
+            self.update(check=check)
+        self.assertIn('service was left stopped', str(ctx.exception))
+        self.assertFalse(self.service.active)
+        self.assertTrue((self.world.install / storage.TRANSITION_RECORD).exists(), 'the record is kept for recover')
+
     def test_rollback_restore_state_refused_pre_stop_when_snapshot_claims_a_copy_it_lacks(self):
         self.set_schema(1)
         self.update()
