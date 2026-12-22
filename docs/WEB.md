@@ -376,6 +376,16 @@ approves on GitHub** by posting that phrase; the console has no approve button a
 of one project load on demand from GitHub, and the first one that is neither a draft nor a pre-release is shown as the
 latest release.
 
+**AutoController** (on the same page) shows the installed controller release, the latest published stable release and its
+notes as plain text, and the rollback candidate. An update is offered only when GitHub reports the latest release as
+newer; if the check cannot be made, the page says so with the reason and never shows "up to date". The update
+confirmation names the exact tag it starts, and that same tag is sent. A rollback confirmation offers the explicit
+`restore_state` choice only when the server reports it possible; it is off by default. Both actions run on the server in a
+transient unit, and the page reads their progress back from the server's record of this launch. An older record is never
+shown as the result of a new launch. Both actions are disabled while another lifecycle action holds the lock or a
+transition is pending. Progress polling survives a short web outage or restart, and a reload while an update is running
+resumes it.
+
 Release evidence is the qualification CI run plus the request and approval comments on the coordinator Issue. Oracle
 review evidence belongs to pull requests, not releases, so the release page does not show it.
 

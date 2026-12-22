@@ -118,6 +118,11 @@ An update or rollback with zero enabled projects does not start a service that v
 
 `autocontroller rollback --restore-state` also puts the previous release's own controller state back, from the copy it kept. It asks for confirmation first, because **everything local since the update is lost**: the controller database, the memory, the managed session history and the config. GitHub-side effects (issues, pull requests, comments and labels) are not undone, and the web login is never restored. The flag is refused before anything is stopped when the previous release kept no complete copy. If the restored release fails its health check, the state the rollback replaced is put back from the copy taken before it.
 
+The web GUI's Releases page can start an update or a rollback too (AutoController panel). It runs the same command in the
+same transient unit, names the exact tag it updates to, and offers the `restore_state` choice only when the previous release
+has a complete state copy. The data-loss statement above applies to that choice as it does to the command line. The GUI
+does not run `--recover`.
+
 `--restore-state` applies to `rollback` only; it does not apply to `--recover`. It needs a state copy taken by this release's code: a previous release whose record has no copy is refused, as above.
 
 **Compatibility.** A rollback to a release that predates `state/ready.json` cannot pass the readiness check. It times out, the current release is restored, and the reason is named. Reinstall that release instead. An update started from a pre-readiness install is verified by that install's older lifecycle, which does not require readiness.
