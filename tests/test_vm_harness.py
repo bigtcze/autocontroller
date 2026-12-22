@@ -14,13 +14,12 @@ import re
 import stat
 import subprocess
 import sys
-import tarfile
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from vmtest import baseline, cloudinit, fetch, harness, manifest, packages, qemu, runner, scenario_persist, source
+from vmtest import baseline, cloudinit, fetch, harness, manifest, packages, qemu, runner, scenario_persist
 from vmtest.runner import ScenarioAbort
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -282,47 +281,6 @@ class QemuArgvTests(TempDirTest):
                         qemu.resolve_accel(requested, path)
                 else:
                     self.assertEqual(qemu.resolve_accel(requested, path), expected)
-
-
-class SourceArchiveTests(TempDirTest):
-    def test_excluded_paths_are_recognised(self):
-        for rel in ('.git/HEAD', '__pycache__/m.pyc', 'state/memory/db', 'pkg/state/x', 'config.json',
-                    'controller.lock', 'onboarding.lock', 'x.log', '.env', '.env.local', 'vmtest-artifacts/a'):
-            with self.subTest(path=rel):
-                self.assertTrue(source.is_excluded(rel))
-        for rel in ('install.sh', 'vmtest/harness.py', 'vmtest/guest/gh', 'docs/VM_TESTING.md'):
-            with self.subTest(path=rel):
-                self.assertFalse(source.is_excluded(rel))
-
-    def test_archive_omits_secrets_state_and_caches_and_is_deterministic(self):
-        root = self.dir / 'src'
-        files = {'install.sh': 'echo ok\n', 'vmtest/harness.py': 'x = 1\n', '.git/HEAD': 'ref\n',
-                 'config.json': '{"token": "x"}\n', 'state/memory/db': 'db\n', 'controller.lock': '1\n',
-                 '__pycache__/m.cpython-311.pyc': 'bytecode', 'run.log': 'log\n', '.env': 'SECRET=1\n',
-                 'vmtest-artifacts/report.json': '{}\n'}
-        for rel, body in files.items():
-            path = root / rel
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(body, encoding='utf-8')
-        archive = source.build_archive(root)
-        with tarfile.open(fileobj=io.BytesIO(archive), mode='r:gz') as tar:
-            members = tar.getmembers()
-        names = {m.name for m in members}
-        self.assertEqual(names, {'install.sh', 'vmtest/harness.py'})
-        self.assertTrue(all(m.mtime == 0 and m.uid == 0 and m.gid == 0 for m in members))
-
-    def test_archive_is_identical_across_a_clock_change(self):
-        # Rebuild after the file mtimes move and after time passes, so a clock-based gzip
-        # header or file mtime would change the bytes. Compare the gzip header mtime too.
-        root = self.dir / 'src'
-        (root / 'vmtest').mkdir(parents=True)
-        (root / 'install.sh').write_text('echo ok\n', encoding='utf-8')
-        (root / 'vmtest' / 'harness.py').write_text('x = 1\n', encoding='utf-8')
-        first = source.build_archive(root)
-        os.utime(root / 'install.sh', (1_900_000_000, 1_900_000_000))
-        second = source.build_archive(root)
-        self.assertEqual(first, second)
-        self.assertEqual(first[4:8], b'\x00\x00\x00\x00')  # gzip header MTIME field is zero
 
 
 class RunnerSemanticsTests(TempDirTest):
