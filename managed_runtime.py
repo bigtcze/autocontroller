@@ -957,16 +957,36 @@ TRANSITION_GATED_SUBCOMMANDS = {
 }
 
 
+def _gated_command(argv: list[str]) -> str | None:
+    """The gated 'head subcommand' that argv names, or None. #127 H: when argv[0] is a global flag (starts with '-') or
+    a gated head, a gated head found anywhere in argv with one of its gated subcommands after it is gated (so
+    `--print-logs auth login` and `auth --print-logs login` refuse). Any other argv[0] (such as `run auth login`) is
+    not examined. Accepted trade-off: a harmless read whose arguments contain such a word (for example
+    `--print-logs auth login` used to read) is refused while a transition is pending."""
+    if not argv:
+        return None
+    if not (argv[0].startswith('-') or argv[0] in TRANSITION_GATED_SUBCOMMANDS):
+        head = argv[0]
+        sub = argv[1] if len(argv) > 1 else ''
+        return f'{head} {sub}' if sub in TRANSITION_GATED_SUBCOMMANDS.get(head, frozenset()) else None
+    for index, arg in enumerate(argv):
+        if arg not in TRANSITION_GATED_SUBCOMMANDS:
+            continue
+        for later in argv[index + 1:]:
+            if later in TRANSITION_GATED_SUBCOMMANDS[arg]:
+                return f'{arg} {later}'
+    return None
+
+
 def _refuse_while_transition_pending(argv: list[str], root: Path) -> None:
     """#127 R4 (G4): refuse a credential or config write through the passthrough while a version transition is pending.
     Imports the lifecycle lazily (lifecycle does not import this module at load, so there is no cycle)."""
-    head = argv[0] if argv else ''
-    sub = argv[1] if len(argv) > 1 else ''
-    if sub not in TRANSITION_GATED_SUBCOMMANDS.get(head, frozenset()):
+    gated = _gated_command(argv)
+    if gated is None:
         return
     import lifecycle  # lazy: lifecycle does not import managed_runtime at load
     try:
-        lifecycle.refuse_while_transition_pending(root, f'{head} {sub}')
+        lifecycle.refuse_while_transition_pending(root, gated)
     except lifecycle.LifecycleError as exc:
         raise ManagedRuntimeError(str(exc)) from exc
 

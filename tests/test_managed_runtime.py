@@ -860,11 +860,29 @@ class ClientInjectionTests(unittest.TestCase):
                 self.assertIn('rollback/incoming exists', stderr.getvalue())
                 self.assertIn('--recover', stderr.getvalue())
 
+    def test_a_global_flag_before_a_gated_write_is_refused_while_a_transition_is_pending(self):
+        # #127 H: a global flag in front of the head, or a flag between the head and its subcommand, does not hide the
+        # write. The refusal names the matched head and subcommand.
+        self._server()
+        self._pending_transition()
+        for argv, named in ((['--print-logs', 'auth', 'login'], 'auth login'),
+                            (['--log-level', 'DEBUG', 'auth', 'login'], 'auth login'),
+                            (['auth', '--print-logs', 'login'], 'auth login')):
+            with self.subTest(argv=' '.join(argv)):
+                stderr = io.StringIO()
+                with mock.patch.object(mr.os, 'execve') as execve, contextlib.redirect_stderr(stderr):
+                    code = mr.main(argv, root=self.root)
+                execve.assert_not_called()
+                self.assertEqual(code, 1)
+                self.assertIn(named, stderr.getvalue())
+                self.assertIn('rollback/incoming exists', stderr.getvalue())
+
     def test_reads_and_other_passthroughs_still_exec_while_a_transition_is_pending(self):
         # The gate is narrow: a read (auth list, auth export) and `run` are not credential or config writes.
         self._server()
         self._pending_transition()
-        for argv in (['auth', 'list'], ['auth', 'export'], ['run', 'prompt'], ['session', 'list']):
+        for argv in (['auth', 'list'], ['auth', 'export'], ['run', 'prompt'], ['session', 'list'],
+                     ['run', 'auth', 'login'], ['--print-logs', 'auth', 'list'], ['--print-logs', 'session', 'list']):
             with self.subTest(argv=' '.join(argv)):
                 code, call = self._run(argv)
                 self.assertIsNone(code)
