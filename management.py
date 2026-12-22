@@ -4188,7 +4188,7 @@ def _onboarding_agents_gate(install_root: Path) -> None:
     _raw, doc = _read_managed(install_root)
     if isinstance(doc.get('model'), str) and doc['model'].strip():
         return
-    unassigned = [role for role in native_agents.ROLES if not rows.get(role, {}).get('model')]
+    unassigned = native_agents.unassigned_roles(rows, doc)
     if unassigned:
         raise LifecycleRefusal(
             f'AI agents are not assigned: no model for {", ".join(unassigned)}. Assign each of these roles in the '

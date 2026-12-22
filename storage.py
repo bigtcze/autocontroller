@@ -2388,6 +2388,29 @@ def read_role_models(path) -> dict:
     return {role: {"model": model, "variant": variant} for role, model, variant in rows}
 
 
+def read_role_models_checked(path) -> dict | None:
+    """Like read_role_models, but None when the rows cannot be known: the database is missing, unreadable, or still
+    schema 1 (no role_models table, so the import has not run). An empty dict means the table exists and has no rows.
+    Read-only; used by status, which must not report every role unassigned for a database it could not read."""
+    path = Path(path)
+    if not path.is_file():
+        return None
+    try:
+        conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=BUSY_TIMEOUT_MS / 1000)
+    except sqlite3.Error:
+        return None
+    try:
+        present = conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'role_models'").fetchone()
+        if present is None:
+            return None
+        rows = conn.execute("SELECT role, model, variant FROM role_models").fetchall()
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
+    return {role: {"model": model, "variant": variant} for role, model, variant in rows}
+
+
 def read_model_catalog(path) -> dict:
     """{(provider, model): normalized metadata + "refreshed_at"} from a read-only open. {} when the database is missing,
     below schema 4 (no table) or unreadable: the catalog is empty until the runtime has been refreshed."""

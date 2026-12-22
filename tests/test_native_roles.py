@@ -266,6 +266,36 @@ class OpencodeExecutableRule(unittest.TestCase):
                 mod.resolve_opencode({'opencode': bad})
 
 
+class UnassignedRolesRule(unittest.TestCase):
+    """#127 slice 2 step 3: the one rule the onboarding gate and `status` share (native_agents.unassigned_roles)."""
+
+    ROWS_ALL = {role: {'model': 'example-provider/m', 'variant': None} for role in ('orchestrator', 'fixer', 'oracle', 'designer', 'explorer')}
+
+    def setUp(self):
+        import native_agents
+        self.na = native_agents
+
+    def test_a_non_empty_default_model_covers_every_role(self):
+        self.assertEqual(self.na.unassigned_roles({}, {'model': 'example-provider/default'}), [])
+
+    def test_a_blank_default_model_does_not_cover_any_role(self):
+        self.assertEqual(self.na.unassigned_roles({}, {'model': '  '}), list(self.na.ROLES))
+
+    def test_no_rows_and_no_default_leaves_every_role_unassigned(self):
+        self.assertEqual(self.na.unassigned_roles({}, {}), list(self.na.ROLES))
+
+    def test_only_the_roles_without_a_model_are_listed_in_role_order(self):
+        rows = {'oracle': {'model': 'example-provider/o', 'variant': None}, 'fixer': {'model': None, 'variant': None}}
+        expected = [r for r in self.na.ROLES if r not in ('oracle',)]
+        self.assertEqual(self.na.unassigned_roles(rows, {}), expected)
+
+    def test_every_assigned_role_leaves_nothing_unassigned(self):
+        self.assertEqual(self.na.unassigned_roles(self.ROWS_ALL, {}), [])
+
+    def test_a_non_string_default_model_does_not_cover_the_roles(self):
+        self.assertEqual(self.na.unassigned_roles({}, {'model': 3}), list(self.na.ROLES))
+
+
 class ReleaseDecisionModelRegex(unittest.TestCase):
     """The configured model is provider/model; a variant is never part of it (validate_config and the message agree)."""
 

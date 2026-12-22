@@ -28,6 +28,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import ai_quota
+import native_agents
 import release_artifacts as ra
 import release_policy as releases
 import sqlite3
@@ -2553,6 +2554,27 @@ def project_state(views: dict, *, disabled: bool = False, quota_blocked: bool = 
     return 'RUNNING'
 
 
+def _agents_status_line(target: Path) -> str:
+    """One line for the native roles that have no model, or '' when every role is assigned.
+
+    Read-only, and it never raises: an unreadable managed config or database, or a database still at schema 1
+    (the import has not run), says unknown instead of listing every role as unassigned.
+    """
+    try:
+        import management  # lazy: management imports lifecycle at module level
+        rows = storage.read_role_models_checked(target / 'state' / storage.DB_NAME)
+        _raw, doc = management._read_managed(target)
+        if rows is None:
+            return 'native agents: unknown (controller.db is missing, unreadable or not yet upgraded)'
+        missing = native_agents.unassigned_roles(rows, doc)
+    except Exception:  # status reports; it never fails on a source it cannot read
+        return 'native agents: unknown (the managed config or controller.db could not be read)'
+    if not missing:
+        return ''
+    return (f'native agents without a model: {", ".join(missing)} '
+            '(assign with `autocontroller roles set ROLE MODEL`, or set a default "model" in the managed config)')
+
+
 def status_lines(target: Path, *, active: bool | None, unit: dict | None = None) -> list[str]:
     """Human-readable status. Read-only: takes the service state from the caller.
 
@@ -2576,6 +2598,9 @@ def status_lines(target: Path, *, active: bool | None, unit: dict | None = None)
                          f'from={doc.get("from")} to={doc.get("to")}')
     lines.extend(legacy_request_lines(target))
     lines.extend(_db_status_lines(target, _disabled_projects(target)))
+    agents = _agents_status_line(target)
+    if agents:
+        lines.append(agents)
     drain = [n for n in (DRAIN_REQUEST, DRAIN_READY) if (target / 'state' / n).exists()]
     lines.append(f'drain files: {", ".join(drain) or "none"}')
     failure = target / 'state' / 'memory' / 'failure'

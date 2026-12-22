@@ -461,6 +461,82 @@ class StatusTest(unittest.TestCase):
         self.assertIn('project state: controller.db not activated yet', lines)
         self.assertFalse(any(line.startswith('project legacy-1') for line in lines), lines)
 
+    def _clear_roles(self):
+        """A fresh controller.db (the disposable install has none) with the role table present and no rows."""
+        path = cdb.ensure_db(self.target / 'state' / storage.DB_NAME)
+        store = storage.Store(path)
+        try:
+            with store.write() as tx:
+                for role in storage.ROLES:
+                    tx.set_role_model(role, None)
+        finally:
+            store.close()
+
+    def _managed(self, doc):
+        path = self.target / 'state' / 'runtime' / 'config' / 'opencode.json'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(doc), encoding='utf-8')
+
+    def _agents(self, lines):
+        return [line for line in lines if line.startswith('native agents')]
+
+    def test_status_names_every_unassigned_role_and_the_remedy(self):
+        # #127 slice 2 step 3: no role rows and no managed default -> one line naming the roles and the fix.
+        self._clear_roles()
+        self._managed({})
+        agents = self._agents(self.lines())
+        self.assertEqual(len(agents), 1, agents)
+        self.assertIn('native agents without a model: orchestrator, fixer, oracle, designer, explorer', agents[0])
+        self.assertIn('autocontroller roles set ROLE MODEL', agents[0])
+
+    def test_status_prints_nothing_for_agents_when_every_role_is_assigned(self):
+        cdb.assign_roles(self.target / 'state' / storage.DB_NAME)
+        self._managed({})
+        self.assertEqual(self._agents(self.lines()), [])
+
+    def test_a_default_model_in_the_managed_config_means_nothing_is_unassigned(self):
+        self._clear_roles()
+        self._managed({'model': 'example-provider/default'})
+        self.assertEqual(self._agents(self.lines()), [])
+
+    def test_status_says_unknown_when_controller_db_is_missing_not_all_roles(self):
+        # A missing database is not "every role unassigned": the rows cannot be known.
+        self._managed({})
+        agents = self._agents(self.lines())
+        self.assertEqual(len(agents), 1, agents)
+        self.assertIn('native agents: unknown', agents[0])
+        self.assertNotIn('without a model', agents[0])
+
+    def test_status_says_unknown_for_a_schema_one_database_not_all_roles(self):
+        # Before the import runs (schema 1), the table is absent: unknown, not "every role unassigned".
+        path = self.target / 'state' / storage.DB_NAME
+        import sqlite3 as _sqlite3
+        conn = _sqlite3.connect(path)
+        conn.execute('DROP TABLE IF EXISTS role_models')
+        conn.commit()
+        conn.close()
+        self._managed({})
+        agents = self._agents(self.lines())
+        self.assertEqual(len(agents), 1, agents)
+        self.assertIn('native agents: unknown', agents[0])
+
+    def test_an_unreadable_managed_config_says_unknown_and_status_still_returns(self):
+        self._clear_roles()
+        path = self.target / 'state' / 'runtime' / 'config' / 'opencode.json'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('{not json', encoding='utf-8')
+        agents = self._agents(self.lines())
+        self.assertEqual(len(agents), 1, agents)
+        self.assertIn('native agents: unknown', agents[0])
+
+    def test_status_read_of_controller_db_is_read_only_for_roles(self):
+        path = self.target / 'state' / storage.DB_NAME
+        cdb.assign_roles(path, roles=[])
+        before = path.read_bytes()
+        self._managed({})
+        self.lines()
+        self.assertEqual(path.read_bytes(), before, 'status never writes controller.db')
+
     def test_pending_transition_is_reported_in_status_and_doctor(self):
         (self.target / 'updates').mkdir(exist_ok=True)
         (self.target / 'updates' / 'transition.json').write_text('{}')

@@ -199,6 +199,18 @@ _MODEL_RE = re.compile(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.:/-]+')
 _VARIANT_RE = re.compile(r'[A-Za-z0-9_.-]{1,32}')
 
 
+def unassigned_roles(role_models: dict, managed_doc: dict) -> list:
+    """The native roles that have no model: the ones a session would start without one.
+
+    A non-empty top-level `model` in the managed config is the default every role falls back to, so nothing is
+    unassigned. Otherwise a role is assigned only by a row with a model. Pure: the caller reads both sources.
+    """
+    default = managed_doc.get('model')
+    if isinstance(default, str) and default.strip():
+        return []
+    return [role for role in ROLES if not (role_models.get(role) or {}).get('model')]
+
+
 def derived_agents(role_models: dict) -> dict:
     """The inline `agent` config from the controller database rows ({role: {model, variant}}).
 
