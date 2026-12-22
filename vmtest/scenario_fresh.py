@@ -181,13 +181,15 @@ def _launch_and_wait(ctx, launch: dict, expect_tag: str, what: str, action: str)
     A record left by an earlier run is not evidence of this one: the wait starts only once the unit is loaded or a
     record for `action` with a start time after the launch exists (the unit may finish before the first poll)."""
     require(launch.get('http') == 202, f'{what} POST HTTP {launch.get("http")}, expected 202')
-    launched_at = time.time()
+    # Both times come from the guest clock (the CLI's record time.time() and this read), so host and guest skew
+    # cannot make a leftover record look new.
+    launched_at = float(ssh_out(ctx, 'tester', ['date', '+%s'], timeout=60).strip())
 
     def started() -> bool:
         if _transient_loaded(ctx):
             return True
         doc = _record(ctx)
-        return bool(doc and doc.get('action') == action and (doc.get('started') or 0) >= launched_at - 5)
+        return bool(doc and doc.get('action') == action and float(doc.get('started') or 0) >= launched_at - 5)
 
     _wait(ctx, started, 120, f'{what} unit started')
     password = ctx.data['web_password']
