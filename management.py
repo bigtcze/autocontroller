@@ -4109,6 +4109,9 @@ def github_scopes(headers: str) -> set[str]:
 
 
 APPLY_UNIT = lifecycle.APPLY_UNIT
+# #127 slice 3: one web-started write at a time. Every transient launch checks the others before it starts.
+_EXCLUSIVE_TRANSIENT_UNITS = (lifecycle.APPLY_UNIT, lifecycle.ONBOARDING_UNIT, lifecycle.UPDATE_UNIT)
+UPDATE_UNIT = lifecycle.UPDATE_UNIT
 # The web client gives up at 15 s. Each launch takes one WEB_BUDGET_SECONDS deadline (set by its caller) across its
 # pre-checks, unit reads and systemd-run, so the request's worst case stays under the client budget.
 WEB_BUDGET_SECONDS = 13
@@ -4143,6 +4146,19 @@ def _transient_launch(unit_base: str, command: list[str], busy_label: str, *, de
     existing = unit_state(unit, timeout=min(UNIT_TIMEOUT, left()))
     if existing is not None and existing.get('ActiveState') in _LOADED_STATES:
         raise ApplyBusy(f'{busy_label} is already running ({unit} is {existing["ActiveState"]})')
+    # #127 slice 3: the web-started update or rollback unit excludes apply and onboarding, in both directions. A launch
+    # of either one refuses while the update unit is loaded; the update launch refuses while apply or onboarding is
+    # loaded. An unreadable state refuses (fail closed). Apply and onboarding keep their own exclusion as before.
+    for other in _EXCLUSIVE_TRANSIENT_UNITS:
+        if other == unit_base:  # bare names on both sides: a unit is never refused by its own check
+            continue
+        if unit_base != UPDATE_UNIT and other != UPDATE_UNIT:
+            continue
+        state = unit_state(f'{other}.service', timeout=min(UNIT_TIMEOUT, left()))
+        if state is None:
+            raise ApplyBusy(f'{busy_label} refused: the state of {other}.service cannot be read')
+        if state.get('ActiveState') in _LOADED_STATES:
+            raise ApplyBusy(f'{busy_label} refused: {other}.service is {state["ActiveState"]}; retry when it has finished')
     setenv = [f'--setenv=PATH={env_path}'] if env_path else []
     argv = ['systemd-run', '--user', f'--unit={unit_base}', '--collect', '--quiet', *setenv, '--', *command]
     timeout = left()
@@ -4165,6 +4181,174 @@ def apply_launch(install_root: Path) -> dict:
     """POST apply: start `onboarding.py apply --yes` in a transient user unit so it survives a web restart."""
     return _transient_launch(APPLY_UNIT, [SYSTEM_PYTHON, str(install_root / 'onboarding.py'), 'apply', '--yes'], 'an apply',
                              deadline=time.monotonic() + WEB_BUDGET_SECONDS)
+
+
+# A stable release tag, the only tag the web may ask for. It is validated here and passed as one argv element.
+_STABLE_TAG = re.compile(r'v(\d+)\.(\d+)\.(\d+)')
+
+
+def _update_preflight(install_root: Path) -> None:
+    """Refuse (409) before any update or rollback unit starts. Reads only: the operation's own locks are taken by the
+    CLI, so this is the fast refusal the operator sees in the GUI. Covers the lifecycle and onboarding locks and a
+    leftover transition record (updates/transition.json). The transient units are checked by _transient_launch, which
+    is bounded by its own deadline. Non-blocking probes only, so nothing here can wait."""
+    import storage
+    if lifecycle._lifecycle_lock_held(install_root / lifecycle.LIFECYCLE_LOCK):
+        raise SettingsBusy('an update, rollback or uninstall holds lifecycle.lock; retry later')
+    try:
+        with lifecycle.locked(install_root / lifecycle.ONBOARDING_LOCK, blocking=False):
+            pass
+    except lifecycle.LifecycleError as exc:
+        raise SettingsBusy('an onboarding or settings write holds onboarding.lock; retry later') from exc
+    if (install_root / storage.TRANSITION_RECORD).exists() or (install_root / storage.TRANSITION_RECORD).is_symlink():
+        raise LifecycleRefusal('an earlier update or rollback did not finish; run `autocontroller update --recover` '
+                               'on the server first')
+
+
+def update_launch(install_root: Path, tag: str | None) -> dict:
+    """POST update: start `onboarding.py update --yes [--tag TAG]` in the transient update unit (#127 slice 3).
+
+    `tag` is the exact stable vX.Y.Z release the user saw and confirmed; it is validated here and passed as one argv
+    element. None is refused: the GUI always names the tag it showed, so the installed tag is never guessed."""
+    if not isinstance(tag, str) or not _STABLE_TAG.fullmatch(tag):
+        raise ManagementError('tag must be a stable vX.Y.Z release')
+    deadline = time.monotonic() + WEB_BUDGET_SECONDS
+    _update_preflight(install_root)
+    argv = [SYSTEM_PYTHON, str(install_root / 'onboarding.py'), 'update', '--tag', tag, '--yes']
+    return _transient_launch(UPDATE_UNIT, argv, 'an update', env_path=os.environ.get('PATH', ''), deadline=deadline)
+
+
+def rollback_launch(install_root: Path, restore_state: bool) -> dict:
+    """POST rollback: start `onboarding.py rollback --yes [--restore-state]` in the transient update unit (#127 slice 3).
+
+    `restore_state` is an explicit boolean from the confirmed dialog; it is never inferred."""
+    if restore_state is not True and restore_state is not False:
+        raise ManagementError('restore_state must be a boolean')
+    deadline = time.monotonic() + WEB_BUDGET_SECONDS
+    _update_preflight(install_root)
+    argv = [SYSTEM_PYTHON, str(install_root / 'onboarding.py'), 'rollback', '--yes']
+    if restore_state:
+        argv.append('--restore-state')
+    return _transient_launch(UPDATE_UNIT, argv, 'a rollback', env_path=os.environ.get('PATH', ''), deadline=deadline)
+
+
+_NOTES_LIMIT = 4000  # release notes shown in the GUI: plain text, bounded
+_UPDATE_RECORD_STATES = ('running', 'completed', 'failed')
+
+
+def _update_unit_read(timeout: float) -> dict | None:
+    """The update unit's state, or None when it cannot be read (the caller reports unknown)."""
+    return unit_state(f'{UPDATE_UNIT}.service', timeout=timeout)
+
+
+def _redacted_record(install_root: Path, record: dict) -> dict:
+    """The progress record for the browser. Its message is the raw result or failure text (paths, gh stderr), so it is
+    scrubbed here, at the read boundary, with the same secret list the other status surfaces use."""
+    secrets = _runtime_secrets(install_root)
+    clean = {key: record.get(key) for key in ('action', 'status', 'from', 'to', 'started', 'finished')}
+    clean['message'] = _scrub_secrets(_text(record.get('message')) or '', secrets, limit=2000)
+    return clean
+
+
+def _update_record_view(install_root: Path, unit: dict | None, locked: bool, transition: bool) -> dict | None:
+    """The last progress record, with a `running` record that cannot still be running shown as `interrupted`.
+
+    A record at `running` is live only while the update unit is loaded (or a lock is held, which covers the short
+    window before the unit reports). With neither, the run was killed or its unit was reaped: the record is stale and
+    says so, rather than showing as running forever. Only the CLI writes the record, so this never changes it."""
+    import lifecycle
+    raw = lifecycle.read_action_record(install_root)
+    if raw is None:
+        return None
+    view = _redacted_record(install_root, raw)
+    if view.get('status') not in _UPDATE_RECORD_STATES:
+        view['status'] = 'unknown'
+    if view['status'] == 'running':
+        loaded = unit is not None and unit.get('ActiveState') in _LOADED_STATES
+        if not loaded and not locked and not transition:
+            view['status'] = 'interrupted'
+    return view
+
+
+def updates_status(install_root: Path, now: float | None = None) -> dict:
+    """GET updates/status: the local side of the AutoController release lifecycle (#127 slice 3). Reads only.
+
+    Every piece is read on its own: an unreadable part is reported as unknown or null and never hides the others. No
+    GitHub call here (see updates_available), so a GitHub outage cannot hide the installed version, the rollback candidate
+    or the progress of a run. The progress `record` is the one the CLI wrote under lifecycle.lock (see
+    lifecycle._recorded); a refused launch never writes it (management._update_preflight runs before any unit starts).
+    """
+    import lifecycle
+    import storage
+    installed = _text(lifecycle.installed_version(install_root))
+    previous = install_root / 'rollback' / 'previous'
+    previous_tag = _text(lifecycle.installed_version(previous)) if previous.is_dir() else None
+    snapshot = _json_file(previous / lifecycle.SNAPSHOT_RECORD) if previous.is_dir() else None
+    state_copy = snapshot.get('state_copy') is True if isinstance(snapshot, dict) else False
+    locked = lifecycle._lifecycle_lock_held(install_root / lifecycle.LIFECYCLE_LOCK)
+    transition = (install_root / storage.TRANSITION_RECORD).exists() or (install_root / storage.TRANSITION_RECORD).is_symlink()
+    unit = _update_unit_read(min(UNIT_TIMEOUT, max(0.1, WEB_BUDGET_SECONDS - 1)))  # None: unreadable, reported unknown
+    record = _update_record_view(install_root, unit, locked, transition)
+    interrupted = record is not None and record.get('status') == 'interrupted'
+    if transition:
+        recovery = 'run `autocontroller update --recover` (or `rollback --recover`) on the server; the GUI does not run it'
+    elif interrupted:
+        recovery = 'the last update or rollback stopped before it finished; check the service and the version above'
+    else:
+        recovery = None
+    return {
+        'installed': {'tag': installed},
+        'rollback': {'available': previous.is_dir(), 'tag': previous_tag, 'state_copy': state_copy,
+                     'restore_state_possible': state_copy and previous.is_dir()},
+        'update_unit': {'state': 'unknown' if unit is None else (_text(unit.get('ActiveState')) or 'unknown')},
+        'lock_held': locked,
+        'transition_pending': transition,
+        'record': record,
+        'recovery': recovery,
+    }
+
+
+def updates_available(install_root: Path) -> dict:
+    """GET updates/available: the latest published stable AutoController release (#127 slice 3). A live GitHub read.
+
+    Separate from updates_status so a GitHub outage never hides the local state. Bounded by the management gh timeout
+    (GH_CALL_TIMEOUT per call). Failure is `available: null` with `reason` (unavailable), never "up to date": the caller
+    cannot tell an unknown answer from "no newer release" otherwise. Notes are untrusted text: plain, bounded, scrubbed.
+    """
+    import lifecycle
+    import release_policy as releases
+    repo = _update_repo(install_root)
+    installed = _text(lifecycle.installed_version(install_root))
+    if repo is None:
+        return {'installed': installed, 'available': None, 'reason': 'update_repository in config.json is not OWNER/REPOSITORY'}
+    try:
+        data = _gh_json(['api', '--method', 'GET', f'repos/{repo}/releases/latest'])
+    except GitHubError as exc:
+        return {'installed': installed, 'available': None, 'reason': _scrub_secrets(str(exc), _runtime_secrets(install_root), limit=200)}
+    if (not isinstance(data, dict) or data.get('draft') or data.get('prerelease') or not data.get('published_at')
+            or not isinstance(data.get('tag_name'), str) or not releases.version(data['tag_name'])):
+        return {'installed': installed, 'available': None, 'reason': 'the latest GitHub release is not a published stable vX.Y.Z release'}
+    tag = data['tag_name']
+    newer = None
+    if installed and releases.version(installed):
+        newer = releases.version(tag) > releases.version(installed)
+    notes = _scrub_secrets(_text(data.get('body')) or '', _runtime_secrets(install_root), limit=_NOTES_LIMIT)
+    return {'installed': installed, 'available': {
+        'tag': tag, 'published_at': _text(data.get('published_at')), 'url': _text(data.get('html_url')),
+        'notes': notes, 'newer': newer}, 'reason': None}
+
+
+_UPDATE_REPO_DEFAULT = 'bigtcze/autocontroller'  # onboarding.py's default for an absent update_repository
+
+
+def _update_repo(install_root: Path) -> str | None:
+    """The update source (config.json `update_repository`, default as onboarding.py) as OWNER/REPOSITORY, or None when
+    the configured value is not one. None refuses the live read (fail closed): it never silently checks another repo."""
+    doc = _json_file(install_root / 'config.json')
+    repo = doc.get('update_repository', _UPDATE_REPO_DEFAULT) if isinstance(doc, dict) else _UPDATE_REPO_DEFAULT
+    if not isinstance(repo, str) or not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repo):
+        return None
+    return repo
 
 
 def _onboarding_agents_gate(install_root: Path) -> None:

@@ -932,6 +932,18 @@ class ApplyOperationTests(unittest.TestCase):
         self.assertEqual(doc['schema'], 1)
 
 
+
+def _unit_absent_except_update(unit_base_none):
+    """unit_state stand-in: the launch under test reads as None (as before), while the update unit reads as inactive.
+
+    #127 slice 3: _transient_launch also reads the update unit (mutual exclusion), and an unreadable update-unit state
+    now refuses (fail closed). Tests that model every unit as unreadable still need that unit answered as not loaded."""
+    def read(unit, timeout=None):
+        if unit == 'autocontroller-update.service':
+            return {'ActiveState': 'inactive', 'SubState': 'dead', 'MainPID': 0, 'NRestarts': 0}
+        return None
+    return read
+
 class ApplyLaunchTests(unittest.TestCase):
     """The launch timeout is bounded (argv, busy and unavailable are checked over HTTP in test_web_service)."""
 
@@ -946,7 +958,7 @@ class ApplyLaunchTests(unittest.TestCase):
             seen['timeout'] = kw.get('timeout')
             raise subprocess.TimeoutExpired('systemd-run', kw.get('timeout'))
 
-        with mock.patch.object(mgmt, 'unit_state', return_value=None), \
+        with mock.patch.object(mgmt, 'unit_state', side_effect=_unit_absent_except_update(None)), \
              mock.patch.object(mgmt.subprocess, 'run', side_effect=timed_out):
             with self.assertRaises(mgmt.RuntimeUnavailable):
                 mgmt.apply_launch(root)
@@ -965,6 +977,8 @@ class ApplyLaunchTests(unittest.TestCase):
         def read(unit, timeout):
             reads.append(timeout)
             clock[0] += 9.0  # the first read and the failed launch together spend most of the budget
+            if unit == 'autocontroller-update.service':  # #127 slice 3: the update unit is read too, and reads inactive
+                return {'ActiveState': 'inactive', 'SubState': 'dead', 'MainPID': 0, 'NRestarts': 0}
             return None
 
         failed = subprocess.CompletedProcess(['systemd-run'], 1, '', 'refused')
@@ -973,14 +987,16 @@ class ApplyLaunchTests(unittest.TestCase):
              mock.patch.object(mgmt.subprocess, 'run', return_value=failed):
             with self.assertRaises(mgmt.RuntimeUnavailable):
                 mgmt._transient_launch(mgmt.APPLY_UNIT, ['true'], 'an apply', deadline=mgmt.WEB_BUDGET_SECONDS)
-        self.assertEqual(len(reads), 2)
-        self.assertLessEqual(reads[1], mgmt.WEB_BUDGET_SECONDS - 9.0 + 1e-6)
+        # The apply-unit read, the update-unit read (#127 slice 3) and the post-failure read: the last one is what the
+        # deadline must bound, so it is checked rather than a fixed count of reads.
+        self.assertEqual(len(reads), 3)
+        self.assertLessEqual(reads[-1], mgmt.WEB_BUDGET_SECONDS - 9.0 + 1e-6)
 
     def test_missing_systemd_run_is_unavailable_not_a_crash(self):
         from unittest import mock
         root = Path(tempfile.mkdtemp(prefix='ac-apply-launch-'))
         self.addCleanup(shutil.rmtree, root, True)
-        with mock.patch.object(mgmt, 'unit_state', return_value=None), \
+        with mock.patch.object(mgmt, 'unit_state', side_effect=_unit_absent_except_update(None)), \
              mock.patch.object(mgmt.subprocess, 'run', side_effect=FileNotFoundError('systemd-run')):
             with self.assertRaises(mgmt.RuntimeUnavailable):
                 mgmt.apply_launch(root)
@@ -3464,7 +3480,7 @@ class GitHubManagementTests(unittest.TestCase):
             return subprocess.CompletedProcess(argv, 0, '', '')
 
         with mock.patch.object(mgmt, 'github_status', side_effect=slow_status), \
-             mock.patch.object(mgmt, 'unit_state', return_value=None), \
+             mock.patch.object(mgmt, 'unit_state', side_effect=_unit_absent_except_update(None)), \
              mock.patch.object(mgmt.time, 'monotonic', side_effect=lambda: clock[0]), \
              mock.patch.object(mgmt.subprocess, 'run', side_effect=record):
             mgmt.onboarding_launch(root, 'https://github.com/example-owner/one')
@@ -3616,7 +3632,7 @@ class GitHubManagementTests(unittest.TestCase):
             seen['argv'] = argv
             return subprocess.CompletedProcess(argv, 0, '', '')
 
-        with mock.patch.object(mgmt, 'unit_state', return_value=None), \
+        with mock.patch.object(mgmt, 'unit_state', side_effect=_unit_absent_except_update(None)), \
              mock.patch.object(mgmt, 'github_status', return_value={'ok': True}), \
              mock.patch.object(mgmt.subprocess, 'run', side_effect=record):
             out = mgmt.onboarding_launch(root, 'https://github.com/example-owner/one', add_ruleset=True, project_number=3)
@@ -3637,7 +3653,7 @@ class GitHubManagementTests(unittest.TestCase):
             seen['argv'] = argv
             return subprocess.CompletedProcess(argv, 0, '', '')
 
-        with mock.patch.object(mgmt, 'unit_state', return_value=None), \
+        with mock.patch.object(mgmt, 'unit_state', side_effect=_unit_absent_except_update(None)), \
              mock.patch.object(mgmt.subprocess, 'run', side_effect=record):
             mgmt.apply_launch(root)
         self.assertNotIn('--setenv=PATH=' + os.environ['PATH'], seen['argv'])
@@ -3662,7 +3678,7 @@ class GitHubManagementTests(unittest.TestCase):
         # under test.
         import controller_db as cdb
         cdb.assign_roles(root / 'state' / storage.DB_NAME)
-        with mock.patch.object(mgmt, 'unit_state', return_value=None), \
+        with mock.patch.object(mgmt, 'unit_state', side_effect=_unit_absent_except_update(None)), \
              mock.patch.object(mgmt.subprocess, 'run') as run:
             with self.assertRaisesRegex(mgmt.GitHubRefusal, 'connect GitHub first'):
                 mgmt.onboarding_launch(root, 'https://github.com/example-owner/one')
@@ -3674,7 +3690,7 @@ class GitHubManagementTests(unittest.TestCase):
         root = self.root / 'install-agents'
         (root / 'state').mkdir(parents=True)
         cdb.assign_roles(root / 'state' / storage.DB_NAME, roles=['orchestrator', 'fixer', 'oracle', 'designer'])
-        with mock.patch.object(mgmt, 'unit_state', return_value=None), \
+        with mock.patch.object(mgmt, 'unit_state', side_effect=_unit_absent_except_update(None)), \
              mock.patch.object(mgmt, 'github_status', return_value={'ok': True}), \
              mock.patch.object(mgmt.subprocess, 'run') as run:
             with self.assertRaises(mgmt.LifecycleRefusal) as caught:
@@ -3688,7 +3704,7 @@ class GitHubManagementTests(unittest.TestCase):
         root = self.root / 'install-five'
         (root / 'state').mkdir(parents=True)
         cdb.assign_roles(root / 'state' / storage.DB_NAME)
-        with mock.patch.object(mgmt, 'unit_state', return_value=None), \
+        with mock.patch.object(mgmt, 'unit_state', side_effect=_unit_absent_except_update(None)), \
              mock.patch.object(mgmt, 'github_status', return_value={'ok': True}), \
              mock.patch.object(mgmt.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, '', '')) as run:
             out = mgmt.onboarding_launch(root, 'https://github.com/example-owner/one')
@@ -3711,13 +3727,13 @@ class GitHubManagementTests(unittest.TestCase):
         for role in ('orchestrator', 'fixer', 'oracle', 'designer'):
             mgmt.roles_set(root, role, 'example-provider/big')
         with mock.patch.object(mgmt, 'github_status', return_value={'ok': True}), \
-             mock.patch.object(mgmt, 'unit_state', return_value=None), \
+             mock.patch.object(mgmt, 'unit_state', side_effect=_unit_absent_except_update(None)), \
              mock.patch.object(mgmt.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, '', '')):
             with self.assertRaises(mgmt.LifecycleRefusal):
                 mgmt.onboarding_launch(root, 'https://github.com/example-owner/one')  # explorer still unassigned
         mgmt.roles_set(root, 'explorer', 'example-provider/big', 'high')
         with mock.patch.object(mgmt, 'github_status', return_value={'ok': True}), \
-             mock.patch.object(mgmt, 'unit_state', return_value=None), \
+             mock.patch.object(mgmt, 'unit_state', side_effect=_unit_absent_except_update(None)), \
              mock.patch.object(mgmt.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, '', '')) as run:
             out = mgmt.onboarding_launch(root, 'https://github.com/example-owner/one')
         self.assertEqual(out, {'unit': 'autocontroller-onboarding.service', 'started': True})
@@ -3739,7 +3755,7 @@ class GitHubManagementTests(unittest.TestCase):
         config = root / 'state' / 'runtime' / 'config' / 'opencode.json'
         config.parent.mkdir(parents=True)
         config.write_text(json.dumps({'model': 'example-provider/big'}), encoding='utf-8')
-        with mock.patch.object(mgmt, 'unit_state', return_value=None), \
+        with mock.patch.object(mgmt, 'unit_state', side_effect=_unit_absent_except_update(None)), \
              mock.patch.object(mgmt, 'github_status', return_value={'ok': True}), \
              mock.patch.object(mgmt.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, '', '')) as run:
             out = mgmt.onboarding_launch(root, 'https://github.com/example-owner/one')
@@ -3750,7 +3766,7 @@ class GitHubManagementTests(unittest.TestCase):
         root = self.root / 'install'
         (root / 'state').mkdir(parents=True)
         (root / 'state' / 'onboarding.json').write_text(json.dumps({'schema': 1, 'status': 'completed'}), encoding='utf-8')
-        with mock.patch.object(mgmt, 'unit_state', return_value=None):
+        with mock.patch.object(mgmt, 'unit_state', side_effect=_unit_absent_except_update(None)):
             out = mgmt.onboarding_status(root)
         self.assertEqual(out['record']['status'], 'completed')
         self.assertEqual(out['unit'], {'state': 'unknown'})
