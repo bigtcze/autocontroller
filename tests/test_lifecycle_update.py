@@ -1299,6 +1299,38 @@ class LegacyUpdateTest(Base):
         self.assertEqual(self.world.tag(), 'v1.0.0')
         lc.write_legacy_request(self.world.install, 'b2c3d4e5f6071829', [identity])  # a fresh request is not blocked
 
+    def test_a_disabled_projects_marker_is_detected_before_any_stop(self):
+        # #127 V2 2d (fix B): a disabled config project is not synced, but its unreleased V1.1 row is still a pending
+        # legacy session. Detection reads the row, so the refusal names the project even though it is disabled.
+        import controller_db as cdb
+        state = self.world.state_dir
+        cdb.register_project(state, 'omega', 'example-owner/omega', Path(temp_checkout(self, 'omega')))
+        cdb.seed_marker(state, 'omega', {'title': 'omega cycle', 'session_id': 'ses_omega', 'status': 'running',
+                                         'started': 1000.0, 'pid': 99999999})
+        disabled_config = {'projects': [{'name': 'omega', 'repo': 'example-owner/omega', 'enabled': False}]}
+        store = storage.Store(state / storage.DB_NAME)
+        try:
+            with store.write() as tx:
+                storage.sync_projects(tx, disabled_config)  # a disabled entry is skipped; the row is not touched
+        finally:
+            store.close()
+        candidates = lc.legacy_marker_candidates(self.world.install)
+        self.assertEqual([c['name'] for c in candidates], ['omega'])
+        with self.assertRaisesRegex(lc.LifecycleError, 'omega'):
+            self.update()
+        self.assertEqual(self.world.tag(), 'v1.0.0')
+
+    def test_a_committed_update_keeps_the_request_for_the_v2_controller(self):
+        # #127 V2 2d: the request is removed only on failure or rollback. A committed update leaves it for the V2
+        # controller's first start, which retires the named markers under lifecycle.lock.
+        self.seed_marker('alpha')
+        self.update(retire_legacy_sessions=True, yes=True)
+        self.assertEqual(self.world.tag(), 'v1.1.0')
+        request, problem = lc.read_legacy_request(self.world.install)
+        self.assertIsNone(problem, 'a committed update leaves a readable request')
+        self.assertIsNotNone(request, 'a committed update keeps the request for the V2 controller')
+        self.assertEqual([p['name'] for p in request['projects']], ['alpha'])
+
     def test_a_successful_flagged_update_result_states_that_history_is_not_migrated(self):
         # #127 V2 2d item 3: with --yes there is no confirmation to read, so the result itself must say it.
         self.seed_marker('alpha')

@@ -99,6 +99,16 @@ class RecoverTest(Base):
         kw.update(extra)
         return lc.recover(self.world.install, **kw)
 
+    def test_recover_removes_the_request_of_the_transition_it_restores(self):
+        # #127 V2 2d: an interrupted update's request never outlives its restore; the restored release must not carry it.
+        self.interrupt_rollback()
+        request = lc.legacy_request_path(self.world.install)
+        lc.write_legacy_request(self.world.install, 'a1b2c3d4e5f60718', [
+            {'name': 'alpha', 'execution_id': 1, 'session_id': 'ses_a', 'started_at': 1000.0}])
+        self.assertTrue(request.exists(), 'precondition: the interrupted transition left a request')
+        self.recover()
+        self.assertFalse(request.exists(), 'recover removes the request before it restores the previous release')
+
     def test_staged_recover_restores_the_release_the_transition_replaced(self):
         self.interrupt_rollback()
         result = self.recover()

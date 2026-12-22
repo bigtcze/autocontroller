@@ -255,6 +255,18 @@ class CandidateTest(unittest.TestCase):
         self.assertEqual(self.db_artifacts(), [], "candidate never creates controller.db, tmp or sidecars")
         self.assertTrue(self.legacy_unchanged(), "legacy files are byte-identical")
 
+    def test_candidate_never_processes_a_legacy_retire_request(self):
+        # #127 V2 2d: processing is an active-activation step under lifecycle.lock. A candidate boot is read-only: it
+        # must not call process_legacy_request, and it must leave the request file byte-identical.
+        import lifecycle
+        request = lifecycle.legacy_request_path(self.state.parent)
+        request.write_text('{"schema": 1, "transition_id": "a1b2c3d4e5f60718", "projects": []}')
+        before = request.read_bytes()
+        with mock.patch.object(lifecycle, "process_legacy_request") as process:
+            self.assertEqual(self.run_main(), 0)
+        process.assert_not_called()
+        self.assertEqual(request.read_bytes(), before, "a candidate boot never rewrites or removes the request")
+
     def test_candidate_engram_startup_writes_no_metrics_and_no_database(self):
         # The real Runtime.startup runs: an upgrade success calls count(), and update_metrics must refuse (slice 3c gate).
         real_runtime = self.real_runtime
@@ -267,7 +279,7 @@ class CandidateTest(unittest.TestCase):
         self.assertTrue(self.legacy_unchanged(), "no counter write reaches metrics.json")
         self.assertFalse((self.state / "memory" / "memory-operations.prom").exists())
 
-    def test_transition_clear_activates_in_loop_then_starts_workers(self):
+    def test_transition_clear_activates_in_loop_imports_all_config_projects_and_starts_only_enabled_workers(self):
         seen = {}
 
         def clear_then_inspect(n):
