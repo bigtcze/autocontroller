@@ -1848,10 +1848,10 @@ def update(target: Path, repo: str, *, gh, tag: str | None = None, yes: bool = F
 def _recorded(target: Path, action: str, to_tag: str | None, run):
     """Run one update or rollback under lifecycle.lock with its progress record (#127 slice 3).
 
-    `running` is written before `run` changes anything, so a refusal inside `run` (which stops nothing) also ends as
-    `failed` with its message. A record that cannot be written refuses before anything is stopped. Any exit from `run`
-    (a result or an exception) ends the record as `completed` or `failed`, and the exception is re-raised unchanged.
-    The result line of a successful run is the record's message; it names the tags actually installed.
+    The `running` write comes before `run` changes anything: if it cannot be written, the refusal is raised here and
+    nothing is stopped. The final write cannot change the outcome. A successful `run` stays a success: if its
+    `completed` write fails, the result is returned with a warning appended, because the install already changed. A
+    failing run stays a failure: the original exception is re-raised unchanged even when its `failed` write fails.
     """
     from_tag = installed_version(target)
     started = time.time()
@@ -1860,11 +1860,19 @@ def _recorded(target: Path, action: str, to_tag: str | None, run):
     try:
         message = run()
     except BaseException as exc:
-        write_action_record(target, action, 'failed', from_tag=from_tag, to_tag=to_tag,
-                            message=str(exc) or exc.__class__.__name__, started=started, finished=time.time())
+        try:
+            write_action_record(target, action, 'failed', from_tag=from_tag, to_tag=to_tag,
+                                message=str(exc) or exc.__class__.__name__, started=started, finished=time.time())
+        except (OSError, LifecycleError):
+            pass  # the original failure is what the caller must see; the 'running' record still shows the run
         raise
-    write_action_record(target, action, 'completed', from_tag=from_tag, to_tag=to_tag, message=message,
-                        started=started, finished=time.time())
+    try:
+        # The tag on disk after the run is the outcome: a plain update names no tag up front (tag is None).
+        installed = installed_version(target) or to_tag
+        write_action_record(target, action, 'completed', from_tag=from_tag, to_tag=installed, message=message,
+                            started=started, finished=time.time())
+    except (OSError, LifecycleError) as exc:
+        return f'{message}\nwarning: the progress record could not be updated ({exc.__class__.__name__}); the result above is the outcome'
     return message
 
 
@@ -2012,7 +2020,9 @@ ACTION_RECORD_SCHEMA = 1
 
 def write_action_record(target: Path, action: str, status: str, *, from_tag: str | None, to_tag: str | None,
                         message: str, started: float, finished: float | None = None):
-    """updates/action.json, atomically, 0600. Only action/from/to/status/message/times: never a secret or a path."""
+    """updates/action.json, atomically, 0600: action, tags, status, times and one message line. The message is the
+    result or failure text, which can name install paths and gh stderr, so the web reads it only through
+    management.updates_status, which redacts it (no secret reaches the browser)."""
     path = target / ACTION_RECORD
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     _write_json(path, {'schema': ACTION_RECORD_SCHEMA, 'action': action, 'status': status, 'from': from_tag,

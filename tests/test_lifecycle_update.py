@@ -1111,6 +1111,71 @@ class HistoryTest(Base):
         self.assertEqual([h['action'] for h in self.history()], ['update', 'rollback'])
 
 
+class ActionRecordTest(Base):
+    """#127 slice 3: the progress record of a recorded update or rollback never changes the outcome it describes."""
+
+    def record(self):
+        return lc.read_action_record(self.world.install)
+
+    def test_a_recorded_update_ends_completed_with_the_result_line(self):
+        out = self.update(record=True)
+        doc = self.record()
+        self.assertEqual((doc['action'], doc['status'], doc['to']), ('update', 'completed', 'v1.1.0'))
+        self.assertEqual(doc['message'], out)
+        self.assertIsNotNone(doc['finished'])
+
+    def test_a_failed_update_is_recorded_as_failed_and_its_error_is_raised_unchanged(self):
+        self.service.fail_start_for = {'v1.1.0'}
+        with self.assertRaisesRegex(lc.LifecycleError, 'restored and running'):
+            self.update(record=True)
+        self.assertEqual(self.record()['status'], 'failed')
+
+    def test_a_failing_completed_write_keeps_the_successful_update_and_adds_a_warning(self):
+        real_write = lc.write_action_record
+
+        def fail_completed(target, action, status, **kw):
+            if status == 'completed':
+                raise OSError('disk full')
+            return real_write(target, action, status, **kw)
+
+        with mock.patch.object(lc, 'write_action_record', side_effect=fail_completed):
+            out = self.update(record=True)
+        self.assertTrue(out.startswith('updated v1.0.0 -> v1.1.0'))
+        self.assertIn('warning: the progress record could not be updated', out)
+        self.assertEqual(self.world.tag(), 'v1.1.0')
+        self.assertEqual(self.record()['status'], 'running')  # the stale state is visible, never a fake completion
+
+    def test_a_failing_failed_write_reraises_the_original_error_not_the_write_error(self):
+        self.service.fail_start_for = {'v1.1.0'}
+        real_write = lc.write_action_record
+
+        def fail_failed(target, action, status, **kw):
+            if status == 'failed':
+                raise lc.LifecycleError('record write refused')
+            return real_write(target, action, status, **kw)
+
+        with mock.patch.object(lc, 'write_action_record', side_effect=fail_failed):
+            with self.assertRaisesRegex(lc.LifecycleError, 'restored and running'):
+                self.update(record=True)
+
+    def test_an_unwritable_running_record_refuses_before_anything_is_stopped(self):
+        with mock.patch.object(lc, 'write_action_record', side_effect=OSError('read-only')):
+            with self.assertRaises(OSError):
+                self.update(record=True)
+        self.assertEqual(self.service.verbs, [])
+        self.assertEqual(self.world.tag(), 'v1.0.0')
+
+    def test_a_lock_refusal_leaves_the_older_record_untouched(self):
+        # An earlier finished run's record: a refused second run must not overwrite it (the operation lock is taken
+        # before _recorded writes `running`).
+        lc.write_action_record(self.world.install, 'update', 'completed', from_tag='v1.0.0', to_tag='v1.1.0',
+                               message='older result', started=1.0, finished=2.0)
+        with mock.patch.object(lc, 'locked', side_effect=lc.LifecycleError('lifecycle.lock is held by another operation')):
+            with self.assertRaisesRegex(lc.LifecycleError, 'held'):
+                self.update(record=True)
+        self.assertEqual(self.record()['message'], 'older result')
+
+
 class RefusalTest(Base):
     def test_agent_markers_refuse_update_and_rollback_before_any_work(self):
         for marker in ('AUTONOMY_PROJECT_ROOT', 'AUTONOMY_OPENCODE', 'AUTOCONTROLLER_LEARNING_INSTRUCTIONS'):
