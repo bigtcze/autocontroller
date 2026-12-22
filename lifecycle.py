@@ -1889,6 +1889,9 @@ def rollback(target: Path, *, yes: bool = False, environ, ask=input, drain_timeo
         state_source = None
         if restore_state:
             state_source = _previous_state_copy(previous)
+        # #127 V2 2d: a rollback runs the previous controller, which ignores the request. A request left by an earlier
+        # update must not survive into it, or a later V2 update's exclusive write would be blocked by it.
+        remove_legacy_request(target)
         warnings = _transition(target, 'rollback', previous, prev_program, source_absent=prev_absent,
                                from_tag=before, to_tag=target_tag, drain_timeout=drain_timeout,
                                health_seconds=health_seconds, check=check, sleep=sleep, clock=clock,
@@ -3412,6 +3415,59 @@ def remove_legacy_request(target: Path) -> None:
     path = legacy_request_path(target)
     if path.is_symlink() or path.is_file():
         path.unlink(missing_ok=True)
+
+
+def process_legacy_request(state_dir: Path) -> list[str]:
+    """Retire the V1.1 markers the request names. Called by the V2 controller under lifecycle.lock, before any worker.
+
+    Never contacts OpenCode and never reads a session's history. Per entry, in the order the request names them:
+    - the unreleased execution must still have the identity recorded at detection (row id, session id, start), else
+      the entry is skipped and logged: a stale request is harmless;
+    - the recorded guard must not be live (guard_liveness); 'live' or 'unknown' keeps the entry and the request, so a
+      later start retries it (fail closed);
+    - otherwise the row is released and the checkpoint task's retry records LEGACY_RETIRE_REASON, in one transaction.
+    The request file is removed only when every entry is settled (released or skipped). Returns log lines.
+    """
+    target = state_dir.parent
+    request, problem = read_legacy_request(target)
+    if problem is not None:
+        raise LifecycleError(f'legacy retire request is unusable ({problem}); refusing to start with it present')
+    if request is None:
+        return []
+    lines: list[str] = []
+    pending = []
+    store = storage.Store(state_dir / storage.DB_NAME)
+    try:
+        for entry in request['projects']:
+            name = entry['name']
+            row = store.load_execution(name)
+            if row is None or (row.get('id'), row.get('session_id'), row.get('started_at')) != (
+                    entry['execution_id'], entry['session_id'], entry['started_at']):
+                lines.append(f'legacy retire skipped for {name}: the pending execution no longer matches the request')
+                continue
+            verdict = guard_liveness(storage._marker_view(row))
+            if verdict != 'not running':
+                lines.append(f'legacy retire kept for {name}: its guard is {verdict}; the request is retried at the next start')
+                pending.append(entry)
+                continue
+            checkpoint = store.load_checkpoint(name)
+            with store.write() as tx:
+                tx.release_marker(name)
+                if checkpoint and checkpoint.get('kind') and checkpoint.get('number') is not None:
+                    tx.set_retry(name, checkpoint['kind'], int(checkpoint['number']), failures=1,
+                                 until=time.time(), reason=LEGACY_RETIRE_REASON)
+            lines.append(f'legacy V1.1 session retired for {name}; the checkpoint is kept and the task restarts')
+    finally:
+        store.close()
+    if pending:
+        # Rewrite only the entries still pending: atomic (tmp then replace), private (0600), and never a symlink target.
+        path = legacy_request_path(target)
+        if not _no_symlink_file(path):
+            raise LifecycleError('state/legacy-retire.request is not a regular file; refusing to rewrite it')
+        _write_json(path, dict(request, projects=pending))
+    else:
+        remove_legacy_request(target)
+    return lines
 
 
 def read_legacy_request(target: Path) -> tuple[dict | None, str | None]:

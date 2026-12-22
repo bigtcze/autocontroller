@@ -17,11 +17,13 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 import lifecycle as lc  # noqa: E402
 import release_artifacts as ra  # noqa: E402
+import storage  # noqa: E402
 import release_fixture as rf  # noqa: E402
 
 REPO = 'example-owner/autocontroller'
@@ -1187,6 +1189,12 @@ class LegacyUpdateTest(Base):
         cdb.register_project(state, name, f'example-owner/{name}', Path(temp_checkout(self, name)))
         cdb.seed_marker(state, name, {'title': f'{name} cycle', 'session_id': f'ses_{name}', 'status': 'running',
                                       'started': 1000.0, 'pid': 99999999})
+        store = storage.Store(state / storage.DB_NAME)
+        try:
+            row = store.load_execution(name)
+        finally:
+            store.close()
+        return {'name': name, 'execution_id': row['id'], 'session_id': row['session_id'], 'started_at': row['started_at']}
 
     def test_pending_v1_1_marker_refuses_before_any_stop_and_names_the_flag(self):
         self.seed_marker('alpha')
@@ -1220,9 +1228,125 @@ class LegacyUpdateTest(Base):
         self.assertFalse((self.world.state_dir / lc.LEGACY_RETIRE_REQUEST).exists())  # the abort removed it
         self.assertEqual(self.world.tag(), 'v1.0.0')
 
+    def test_failed_qualification_removes_the_request_and_leaves_the_marker_untouched(self):
+        identity = self.seed_marker('alpha')
+        # The candidate never activates on a failed qualification: the health check fails after the install, so the
+        # transition restores the previous release, its state copy (controller.db with the row), and removes the request.
+        with self.assertRaisesRegex(lc.LifecycleError, 'failed update|health'):
+            self.update(retire_legacy_sessions=True, check=lambda: False)
+        self.assertEqual(self.world.tag(), 'v1.0.0')
+        self.assertFalse((self.world.state_dir / lc.LEGACY_RETIRE_REQUEST).exists())
+        store = storage.Store(self.world.state_dir / storage.DB_NAME)
+        try:
+            row = store.load_execution('alpha')
+        finally:
+            store.close()
+        self.assertIsNotNone(row)  # still unreleased
+        self.assertEqual((row['id'], row['session_id'], row['started_at']),
+                         (identity['execution_id'], identity['session_id'], identity['started_at']))
+
+    def test_rollback_removes_a_leftover_request_so_a_later_update_can_write_one(self):
+        self.update()  # v1.0.0 -> v1.1.0, no marker
+        identity = self.seed_marker('alpha')
+        lc.write_legacy_request(self.world.install, 'a1b2c3d4e5f60718', [identity])  # a request left behind
+        self.rollback()
+        self.assertFalse((self.world.state_dir / lc.LEGACY_RETIRE_REQUEST).exists())
+        self.assertEqual(self.world.tag(), 'v1.0.0')
+        lc.write_legacy_request(self.world.install, 'b2c3d4e5f6071829', [identity])  # a fresh request is not blocked
+
     def test_no_pending_marker_needs_no_flag_and_writes_no_request(self):
         self.assertIn('v1.0.0 -> v1.1.0', self.update())
         self.assertFalse((self.world.state_dir / lc.LEGACY_RETIRE_REQUEST).exists())
+
+
+class LegacyProcessTest(unittest.TestCase):
+    """#127 V2 2d step 3: the V2 controller retires the markers a request names, under lifecycle.lock, before workers.
+
+    No OpenCode is involved: the marker's guard is the only process that could be live, and it is a fake pid here.
+    """
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix='legacy-process-')
+        self.addCleanup(temp.cleanup)
+        self.target = Path(temp.name) / 'install'
+        self.state = self.target / 'state'
+        self.state.mkdir(mode=0o700, parents=True)
+        self.db = self.state / 'controller.db'
+
+    def seed(self, name='alpha', *, pid=99999999, status='running'):
+        import controller_db as cdb
+        cdb.register_project(self.state, name, f'example-owner/{name}', Path(temp_checkout(self, name)))
+        cdb.seed_marker(self.state, name, {'title': f'{name} cycle', 'session_id': f'ses_{name}', 'status': status,
+                                           'started': 1000.0, 'pid': pid})
+        return self.identity(name)
+
+    def identity(self, name):
+        store = storage.Store(self.db)
+        try:
+            row = store.load_execution(name)
+            return {'name': name, 'execution_id': row['id'], 'session_id': row['session_id'],
+                    'started_at': row['started_at']}
+        finally:
+            store.close()
+
+    def request(self, *entries):
+        lc.write_legacy_request(self.target, 'a1b2c3d4e5f60718', list(entries))
+
+    def marker(self, name):
+        store = storage.Store(self.db)
+        try:
+            return store.load_execution(name)
+        finally:
+            store.close()
+
+    def test_request_retires_the_identity_matched_marker_and_keeps_the_checkpoint(self):
+        identity = self.seed('alpha')
+        store = storage.Store(self.db)
+        with store.write() as tx:
+            tx.save_checkpoint('alpha', {'kind': 'issue', 'number': 7, 'url': '', 'phase': 'code'})
+        store.close()
+        self.request(identity)
+        lines = lc.process_legacy_request(self.state)
+        self.assertEqual(self.marker('alpha'), None)  # released: no unreleased execution remains
+        store = storage.Store(self.db)
+        self.assertEqual(store.load_checkpoint('alpha')['number'], 7)  # the checkpoint is kept
+        retry = store.load_retries('alpha')['issue:7']
+        store.close()
+        self.assertEqual(retry['reason'], lc.LEGACY_RETIRE_REASON)
+        self.assertFalse(lc.legacy_request_path(self.target).exists())
+        self.assertTrue(any('retired for alpha' in line for line in lines))
+
+    def test_identity_mismatch_skips_and_never_releases(self):
+        identity = self.seed('alpha')
+        self.request(dict(identity, session_id='ses_someone_else'))
+        lines = lc.process_legacy_request(self.state)
+        self.assertIsNotNone(self.marker('alpha'))  # still unreleased, same identity
+        self.assertEqual(self.identity('alpha'), identity)
+        self.assertTrue(any('no longer matches' in line for line in lines))
+        self.assertFalse(lc.legacy_request_path(self.target).exists())  # a stale request is consumed, harmlessly
+
+    def test_live_or_unknown_guard_keeps_the_marker_and_the_entry(self):
+        identity = self.seed('alpha')
+        self.request(identity)
+        with mock.patch.object(lc, 'guard_liveness', return_value='unknown'):
+            lines = lc.process_legacy_request(self.state)
+        self.assertIsNotNone(self.marker('alpha'))
+        request, problem = lc.read_legacy_request(self.target)
+        self.assertIsNone(problem)
+        self.assertEqual([p['name'] for p in request['projects']], ['alpha'])  # kept for a later start
+        self.assertTrue(any('guard is unknown' in line for line in lines))
+
+    def test_processing_is_idempotent(self):
+        identity = self.seed('alpha')
+        self.request(identity)
+        lc.process_legacy_request(self.state)
+        self.assertEqual(lc.process_legacy_request(self.state), [])  # no request left: nothing happens again
+        self.assertIsNone(self.marker('alpha'))
+
+    def test_no_request_is_a_no_op(self):
+        self.seed('alpha')
+        self.assertEqual(lc.process_legacy_request(self.state), [])
+        self.assertIsNotNone(self.marker('alpha'))
 
 
 def temp_checkout(test, name):

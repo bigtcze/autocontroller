@@ -6356,6 +6356,9 @@ def activate_in_process(state_dir: Path, config: dict, lock_path: Path | None = 
                 restart_managed_runtime()
             retired = storage.retire_legacy(state_dir)
             LOG.info("retired %d legacy state file(s)", len(retired))
+            # #127 V2 2d: release the V1.1 markers an update named, under the same lock, before any worker starts.
+            for line in lifecycle.process_legacy_request(state_dir):
+                LOG.info("%s", line)
         except BaseException:
             store.close()
             raise

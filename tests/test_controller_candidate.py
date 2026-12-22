@@ -115,6 +115,30 @@ class ActivationLockTest(unittest.TestCase):
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # released after activation: no BlockingIOError
         fcntl.flock(fd, fcntl.LOCK_UN)
 
+    def test_activation_retires_the_marker_a_legacy_request_names_before_workers_start(self):
+        # #127 V2 2d: the request is processed inside activation, under lifecycle.lock, so no worker can see the marker.
+        import controller_db as cdb
+        import lifecycle
+        self.lock.write_text("")
+        config = {"projects": [{"name": "alpha", "repo": "example-owner/alpha", "directory": str(self.root / "checkout"),
+                                "enabled": False}]}
+        cdb.register_project(self.state, "alpha", "example-owner/alpha", self.root / "checkout")
+        cdb.seed_marker(self.state, "alpha", {"title": "alpha cycle", "session_id": "ses_alpha", "status": "running",
+                                              "started": 1000.0, "pid": 99999999})
+        store = storage.Store(self.state / storage.DB_NAME)
+        try:
+            row = store.load_execution("alpha")
+        finally:
+            store.close()
+        lifecycle.write_legacy_request(self.root, "a1b2c3d4e5f60718", [{
+            "name": "alpha", "execution_id": row["id"], "session_id": row["session_id"], "started_at": row["started_at"]}])
+        store = self.ctl.activate_in_process(self.state, config, self.lock)
+        try:
+            self.assertIsNone(store.load_execution("alpha"))
+        finally:
+            store.close()
+        self.assertFalse(lifecycle.legacy_request_path(self.root).exists())
+
     def test_a_database_the_wizard_created_before_the_first_start_activates_and_syncs_its_projects(self):
         # #126 B1: the web/CLI wizard creates controller.db on a fresh install (lifecycle._create_fresh_database). The
         # controller's first start then finds an existing current-schema database: no legacy import, no OMO role import,
