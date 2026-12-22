@@ -1621,6 +1621,36 @@ class LegacyProcessTest(unittest.TestCase):
         only_title = {'session_id': None, 'title': 'alpha cycle [guard:1-9]'}
         self.assertEqual(lc._legacy_child_evidence(only_title, proc), ('live', 4243))
 
+    def test_the_lowest_matching_pid_is_reported_whatever_the_listing_order(self):
+        # os.listdir order is not guaranteed. The scan reads /proc in ascending pid order, so with the listing forced to
+        # descending, the reported pid is still the lowest matching one, on every filesystem.
+        match = {'cmdline': ['opencode', 'run', '--session', 'ses_alpha']}
+        proc = self.fake_proc({4242: match, 4243: match, 4244: match})
+        real_listdir = os.listdir
+
+        def descending(path):
+            return ['4244', '4243', '4242'] if Path(path) == proc else real_listdir(path)
+        with mock.patch.object(lc.os, 'listdir', descending):
+            self.assertEqual(lc._legacy_child_evidence({'session_id': 'ses_alpha'}, proc), ('live', 4242))
+
+    def test_the_lowest_pid_decides_between_live_and_unknown_whatever_the_listing_order(self):
+        # Pid 4242 is ours and unreadable (unknown); pid 4243 is a live match. Ascending order decides on 4242.
+        proc = self.fake_proc({4242: {'cmdline': []}, 4243: {'cmdline': ['opencode', 'run', '--session', 'ses_alpha']}})
+        real_read = Path.read_bytes
+        real_listdir = os.listdir
+
+        def read(path):
+            if path.parent.name == '4242':
+                raise PermissionError(13, 'Permission denied')
+            return real_read(path)
+
+        def descending(path):
+            return ['4243', '4242'] if Path(path) == proc else real_listdir(path)
+        with mock.patch.object(Path, 'read_bytes', read), \
+             mock.patch.object(lc, '_proc_owner', lambda entry: os.getuid()), \
+             mock.patch.object(lc.os, 'listdir', descending):
+            self.assertEqual(lc._legacy_child_evidence({'session_id': 'ses_alpha'}, proc), ('unknown', 4242))
+
     def test_a_scan_that_cannot_run_names_that_in_the_kept_line(self):
         # G3: with no pid to name (the /proc root is missing), the kept line says the scan could not run, not 'pid None'.
         marker = {'pid': 4242, 'session_id': 'ses_alpha', 'title': 'alpha cycle'}

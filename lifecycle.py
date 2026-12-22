@@ -3008,13 +3008,14 @@ def _legacy_child_evidence(marker: dict, proc: Path = Path('/proc')) -> tuple[st
         return 'unknown', None  # nothing to match: the child cannot be ruled out
     me = os.getpid()
     try:
-        entries = os.listdir(proc)
+        # os.listdir order is not guaranteed: scan in ascending pid order so the reported pid is the same on every filesystem.
+        pids = sorted(int(entry) for entry in os.listdir(proc) if entry.isdigit())
     except OSError:
         return 'unknown', None
-    for entry in entries:
-        if not entry.isdigit() or int(entry) == me:
+    for pid in pids:
+        if pid == me:
             continue
-        pid = int(entry)
+        entry = str(pid)
         try:
             raw = (proc / entry / 'cmdline').read_bytes()
         except FileNotFoundError:
