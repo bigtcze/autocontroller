@@ -3369,6 +3369,245 @@ sys.exit(4)
 '''
 
 
+class UpdateLaunchTests(unittest.TestCase):
+    """#127 slice 3: the web-started update and rollback. Argv, tag validation, the 409 gates in both directions and the
+    progress-record view. No unit is started by these tests: systemd-run is always a mock."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix='ac-update-launch-'))
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.install = self.root / 'install'
+        self.install.mkdir()
+        self.states = {}  # unit name -> unit_state dict, or None (unreadable); absent means inactive
+
+        def read(unit, timeout=None):
+            if unit in self.states:
+                return self.states[unit]
+            return {'ActiveState': 'inactive', 'SubState': 'dead', 'MainPID': 0, 'NRestarts': 0}
+
+        self.patches = [mock.patch.object(mgmt, 'unit_state', side_effect=read),
+                        mock.patch.object(mgmt.subprocess, 'run',
+                                          return_value=subprocess.CompletedProcess(['systemd-run'], 0, '', '')),
+                        mock.patch.dict(os.environ, {'PATH': '/usr/bin:/bin'})]
+        started = []
+        for patch in self.patches:
+            started.append(patch.start())
+            self.addCleanup(patch.stop)
+        self.run = started[1]  # the systemd-run mock (start() returns the mock, not the patcher)
+
+    def launched(self):
+        return [c.args[0] for c in self.run.call_args_list if c.args and c.args[0][:1] == ['systemd-run']]
+
+    def test_update_argv_names_the_exact_tag_as_one_element_and_nothing_else(self):
+        mgmt.update_launch(self.install, 'v1.2.3')
+        [argv] = self.launched()
+        self.assertEqual(argv, ['systemd-run', '--user', '--unit=autocontroller-update', '--collect', '--quiet',
+                                f'--setenv=PATH={os.environ["PATH"]}', '--', mgmt.SYSTEM_PYTHON,
+                                str(self.install / 'onboarding.py'), 'update', '--tag', 'v1.2.3', '--yes'])
+
+    def test_rollback_argv_without_and_with_restore_state(self):
+        mgmt.rollback_launch(self.install, False)
+        mgmt.rollback_launch(self.install, True)
+        plain, restore = [argv[argv.index('--') + 1:] for argv in self.launched()]
+        self.assertEqual(plain, [mgmt.SYSTEM_PYTHON, str(self.install / 'onboarding.py'), 'rollback', '--yes'])
+        self.assertEqual(restore, plain + ['--restore-state'])
+
+    def test_rollback_restore_state_must_be_a_real_boolean(self):
+        for bad in ('yes', 1, None, 'true'):
+            with self.assertRaises(mgmt.ManagementError):
+                mgmt.rollback_launch(self.install, bad)
+        self.assertEqual(self.launched(), [])
+
+    def test_rejected_tags_refuse_before_any_unit_starts(self):
+        for bad in (None, 'v1.2.3-rc1', '-v1.2.3', 'v1.2.3\n', 'v1.2', '1.2.3', 'v1.2.3 ; rm', '', 'v1.2.3\nv9.9.9'):
+            with self.assertRaises(mgmt.ManagementError, msg=repr(bad)):
+                mgmt.update_launch(self.install, bad)
+        self.assertEqual(self.launched(), [], 'a rejected tag must not reach systemd-run')
+
+    def test_a_held_lifecycle_lock_refuses_both_launches_and_starts_nothing(self):
+        import lifecycle
+        with mock.patch.object(lifecycle, '_lifecycle_lock_held', return_value=True):
+            with self.assertRaises(mgmt.SettingsBusy):
+                mgmt.update_launch(self.install, 'v1.2.3')
+            with self.assertRaises(mgmt.SettingsBusy):
+                mgmt.rollback_launch(self.install, False)
+        self.assertEqual(self.launched(), [])
+
+    def test_a_held_onboarding_lock_refuses_both_launches_and_starts_nothing(self):
+        import lifecycle
+        with mock.patch.object(lifecycle, 'locked', side_effect=lifecycle.LifecycleError('held')):
+            with self.assertRaises(mgmt.SettingsBusy):
+                mgmt.update_launch(self.install, 'v1.2.3')
+            with self.assertRaises(mgmt.SettingsBusy):
+                mgmt.rollback_launch(self.install, True)
+        self.assertEqual(self.launched(), [])
+
+    def test_a_leftover_transition_record_refuses_with_the_recover_hint(self):
+        import storage
+        (self.install / storage.TRANSITION_RECORD).parent.mkdir(parents=True)
+        (self.install / storage.TRANSITION_RECORD).write_text('{}', encoding='utf-8')
+        with self.assertRaisesRegex(mgmt.LifecycleRefusal, '--recover'):
+            mgmt.update_launch(self.install, 'v1.2.3')
+        with self.assertRaises(mgmt.LifecycleRefusal):
+            mgmt.rollback_launch(self.install, False)
+        self.assertEqual(self.launched(), [])
+
+    def test_apply_and_onboarding_refuse_while_the_update_unit_is_loaded(self):
+        self.states['autocontroller-update.service'] = {'ActiveState': 'active', 'SubState': 'running', 'MainPID': 9,
+                                                       'NRestarts': 0}
+        with self.assertRaisesRegex(mgmt.ApplyBusy, 'autocontroller-update.service is active'):
+            mgmt.apply_launch(self.install)
+        with mock.patch.object(mgmt, '_onboarding_agents_gate', return_value=None), \
+             mock.patch.object(mgmt, 'github_status', return_value={'ok': True}):
+            with self.assertRaises(mgmt.ApplyBusy):
+                mgmt.onboarding_launch(self.install, 'https://github.com/example-owner/one')
+        self.assertEqual(self.launched(), [])
+
+    def test_the_update_launch_refuses_while_apply_or_onboarding_is_loaded(self):
+        for unit in ('autocontroller-apply.service', 'autocontroller-onboarding.service'):
+            self.states = {unit: {'ActiveState': 'activating', 'SubState': 'start', 'MainPID': 0, 'NRestarts': 0}}
+            with self.assertRaises(mgmt.ApplyBusy, msg=unit):
+                mgmt.update_launch(self.install, 'v1.2.3')
+            with self.assertRaises(mgmt.ApplyBusy, msg=unit):
+                mgmt.rollback_launch(self.install, False)
+        self.assertEqual(self.launched(), [])
+
+    def test_an_unreadable_update_unit_state_refuses_the_apply_launch_fail_closed(self):
+        self.states['autocontroller-update.service'] = None
+        with self.assertRaisesRegex(mgmt.ApplyBusy, 'cannot be read'):
+            mgmt.apply_launch(self.install)
+        self.assertEqual(self.launched(), [])
+
+    def test_a_launch_is_not_refused_by_its_own_unit_name(self):
+        # The self-skip: the update launch compares the other units only. Its own unit reading as not loaded lets the
+        # launch proceed; the same unit loaded is the separate own-unit busy check (already running), never a silent pass.
+        self.states.clear()  # everything inactive: nothing else refuses
+        mgmt.update_launch(self.install, 'v1.2.3')
+        self.assertEqual(len(self.launched()), 1)
+        self.states['autocontroller-update.service'] = {'ActiveState': 'active', 'SubState': 'running', 'MainPID': 9,
+                                                       'NRestarts': 0}
+        with self.assertRaisesRegex(mgmt.ApplyBusy, 'already running'):
+            mgmt.update_launch(self.install, 'v1.2.3')
+        self.assertEqual(len(self.launched()), 1)
+
+    def test_updates_status_reports_the_installed_and_kept_versions_without_github(self):
+        (self.install / 'VERSION').write_text(json.dumps({'tag': 'v1.1.0', 'commit': 'a' * 40}), encoding='utf-8')
+        previous = self.install / 'rollback' / 'previous'
+        previous.mkdir(parents=True)
+        (previous / 'VERSION').write_text(json.dumps({'tag': 'v1.0.0', 'commit': 'b' * 40}), encoding='utf-8')
+        (previous / 'SNAPSHOT.json').write_text(json.dumps({'state_copy': True}), encoding='utf-8')
+        with mock.patch.object(mgmt.subprocess, 'run') as run:
+            doc = mgmt.updates_status(self.install)
+        self.assertFalse(run.called, 'the local status must not call gh or systemd-run')
+        self.assertEqual(doc['installed'], {'tag': 'v1.1.0'})
+        self.assertEqual(doc['rollback'], {'available': True, 'tag': 'v1.0.0', 'state_copy': True,
+                                           'restore_state_possible': True})
+        self.assertIsNone(doc['record'])
+        self.assertIsNone(doc['recovery'])
+
+    def test_a_running_record_with_no_unit_and_no_lock_reads_as_interrupted(self):
+        lc = __import__('lifecycle')
+        lc.write_action_record(self.install, 'update', 'running', from_tag='v1.0.0', to_tag='v1.1.0',
+                               message='update is running', started=1.0)
+        doc = mgmt.updates_status(self.install)
+        self.assertEqual(doc['record']['status'], 'interrupted')
+        self.assertIsNotNone(doc['recovery'])
+
+    def test_a_running_record_with_the_update_unit_loaded_stays_running(self):
+        lc = __import__('lifecycle')
+        lc.write_action_record(self.install, 'update', 'running', from_tag='v1.0.0', to_tag='v1.1.0',
+                               message='update is running', started=1.0)
+        self.states['autocontroller-update.service'] = {'ActiveState': 'active', 'SubState': 'running', 'MainPID': 9,
+                                                       'NRestarts': 0}
+        self.assertEqual(mgmt.updates_status(self.install)['record']['status'], 'running')
+
+    def test_a_refused_launch_leaves_an_older_completed_record_as_the_older_result(self):
+        # A launch refused up front never writes the record: the older finished result stays, labelled with its own
+        # action and times, and the refusal is what the POST returned (not a new record for this launch).
+        lc = __import__('lifecycle')
+        lc.write_action_record(self.install, 'update', 'completed', from_tag='v1.0.0', to_tag='v1.1.0',
+                               message='updated v1.0.0 -> v1.1.0', started=1.0, finished=2.0)
+        self.states['autocontroller-apply.service'] = {'ActiveState': 'active', 'SubState': 'running', 'MainPID': 9,
+                                                       'NRestarts': 0}
+        with self.assertRaises(mgmt.ApplyBusy):
+            mgmt.update_launch(self.install, 'v1.2.3')
+        doc = mgmt.updates_status(self.install)
+        self.assertEqual((doc['record']['status'], doc['record']['message']), ('completed', 'updated v1.0.0 -> v1.1.0'))
+        self.assertEqual(doc['record']['finished'], 2.0)
+
+    def test_the_record_message_is_scrubbed_before_it_reaches_the_browser(self):
+        lc = __import__('lifecycle')
+        secret = 'ghp_' + 'A' * 36
+        lc.write_action_record(self.install, 'update', 'failed', from_tag='v1.0.0', to_tag='v1.2.3',
+                               message=f'gh failed with token {secret} at {self.install}/state', started=1.0,
+                               finished=2.0)
+        doc = mgmt.updates_status(self.install)
+        self.assertNotIn(secret, json.dumps(doc))
+        self.assertIn(mgmt.REDACTED, doc['record']['message'])
+
+
+class UpdateAvailableTests(unittest.TestCase):
+    """#127 slice 3: the live GitHub read. A failure is unavailable, never 'up to date'; notes are untrusted text."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix='ac-update-available-'))
+        self.addCleanup(shutil.rmtree, self.root, True)
+        (self.root / 'VERSION').write_text(json.dumps({'tag': 'v1.1.0', 'commit': 'a' * 40}), encoding='utf-8')
+
+    def release(self, **fields):
+        base = {'tag_name': 'v1.2.0', 'published_at': '2026-12-01T00:00:00Z', 'draft': False, 'prerelease': False,
+                'html_url': 'https://github.com/bigtcze/autocontroller/releases/tag/v1.2.0',
+                'body': 'Fixed things.'}
+        base.update(fields)
+        return base
+
+    def test_a_newer_stable_release_is_reported_with_plain_notes(self):
+        with mock.patch.object(mgmt, '_gh_json', return_value=self.release()):
+            doc = mgmt.updates_available(self.root)
+        self.assertEqual(doc['installed'], 'v1.1.0')
+        self.assertIsNone(doc['reason'])
+        self.assertEqual(doc['available']['tag'], 'v1.2.0')
+        self.assertTrue(doc['available']['newer'])
+        self.assertEqual(doc['available']['notes'], 'Fixed things.')
+
+    def test_the_same_or_older_release_is_not_newer(self):
+        with mock.patch.object(mgmt, '_gh_json', return_value=self.release(tag_name='v1.1.0')):
+            self.assertFalse(mgmt.updates_available(self.root)['available']['newer'])
+
+    def test_a_github_outage_is_unavailable_not_up_to_date(self):
+        with mock.patch.object(mgmt, '_gh_json', side_effect=mgmt.GitHubError('gh api failed (exit 1)')):
+            doc = mgmt.updates_available(self.root)
+        self.assertIsNone(doc['available'])
+        self.assertIn('failed', doc['reason'])
+        self.assertEqual(doc['installed'], 'v1.1.0', 'the installed version still comes from the local read')
+
+    def test_a_prerelease_or_draft_or_non_stable_latest_is_not_offered(self):
+        for fields in ({'prerelease': True}, {'draft': True}, {'tag_name': 'v1.2.0-rc1'}, {'published_at': None}):
+            with mock.patch.object(mgmt, '_gh_json', return_value=self.release(**fields)):
+                doc = mgmt.updates_available(self.root)
+            self.assertIsNone(doc['available'], fields)
+            self.assertIsNotNone(doc['reason'], fields)
+
+    def test_an_invalid_update_repository_refuses_the_live_read_and_never_checks_another_repo(self):
+        (self.root / 'config.json').write_text(json.dumps({'update_repository': 'not a repo; rm -rf'}), encoding='utf-8')
+        with mock.patch.object(mgmt, '_gh_json') as call:
+            doc = mgmt.updates_available(self.root)
+        call.assert_not_called()
+        self.assertIsNone(doc['available'])
+
+    def test_the_default_repository_is_the_one_onboarding_checks(self):
+        with mock.patch.object(mgmt, '_gh_json', return_value=self.release()) as call:
+            mgmt.updates_available(self.root)
+        self.assertEqual(call.call_args.args[0][-1], 'repos/bigtcze/autocontroller/releases/latest')
+
+    def test_notes_are_bounded_and_scrubbed_as_untrusted_text(self):
+        body = 'x' * 10_000 + ' ghp_' + 'B' * 36
+        with mock.patch.object(mgmt, '_gh_json', return_value=self.release(body=body)):
+            notes = mgmt.updates_available(self.root)['available']['notes']
+        self.assertLessEqual(len(notes), mgmt._NOTES_LIMIT)
+        self.assertNotIn('B' * 36, notes)
+
+
 class GitHubManagementTests(unittest.TestCase):
     """GitHub status, device flow, repositories, projects and releases through a fake gh on PATH (never the real CLI)."""
 

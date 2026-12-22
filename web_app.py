@@ -21,7 +21,7 @@ from fastapi import Depends, FastAPI, Query, Request
 from fastapi import Path as ApiPath
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 import management as mgmt
 
@@ -459,7 +459,8 @@ class UpdateIn(BaseModel):
 
 class RollbackIn(BaseModel):
     # An explicit choice from the confirmed dialog; never inferred. True puts the previous release's state copy back.
-    restore_state: bool
+    # StrictBool: only a JSON true/false is accepted. Lax mode would coerce "yes" or 1 to True and start a state restore.
+    restore_state: StrictBool
 
 
 class UpdateLaunchOut(_Out):

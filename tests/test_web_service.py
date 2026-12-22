@@ -36,15 +36,20 @@ import subprocess
 import sys
 import time
 APPLY_UNIT = 'autocontroller-apply.service'
+# #127 slice 3: the web-started update unit reads its state from its own file (absent: not loaded), like apply.
+UPDATE_UNIT = 'autocontroller-update.service'
 DELAY_FILE = os.environ.get('FAKE_SYSTEMCTL_DELAY_FILE', '')
 if DELAY_FILE and os.path.exists(DELAY_FILE):
     time.sleep(float(open(DELAY_FILE, encoding='utf-8').read().strip() or 0))
-if len(sys.argv) >= 4 and sys.argv[1:3] == ['--user', 'show'] and APPLY_UNIT in sys.argv[3:]:
-    path = os.environ['FAKE_APPLY_UNIT_STATE']
-    if not os.path.exists(path):
-        print('LoadState=not-found', file=sys.stderr)
-        sys.exit(1)
-    unit = json.load(open(path, encoding='utf-8'))
+STATE_FILES = {APPLY_UNIT: 'FAKE_APPLY_UNIT_STATE', UPDATE_UNIT: 'FAKE_UPDATE_UNIT_STATE'}
+unit_name = next((u for u in STATE_FILES if len(sys.argv) >= 4 and sys.argv[1:3] == ['--user', 'show']
+                  and u in sys.argv[3:]), None)
+if unit_name:
+    path = os.environ[STATE_FILES[unit_name]]
+    # An absent state file is a unit that is not loaded: the real manager's `show` exits 0 with ActiveState=inactive
+    # (see tests/fake_systemctl.py). A present file answers as written, so an unreadable state stays testable.
+    unit = json.load(open(path, encoding='utf-8')) if os.path.exists(path) else {
+        'ActiveState': 'inactive', 'SubState': 'dead', 'MainPID': 0, 'NRestarts': 0}
     for key in (a[2:] for a in sys.argv[3:] if a.startswith('-p')):
         print(f'{key}={unit[key]}')
     sys.exit(0)
@@ -195,6 +200,15 @@ if args[:2] == ['release', 'list']:
     print(json.dumps([{'tagName': 'v1.2.0', 'name': 'v1.2.0', 'publishedAt': '2026-01-02T00:00:00Z',
                        'isDraft': False, 'isPrerelease': False}]))
     sys.exit(0)
+# #127 slice 3: the live release read. FAKE_GH_LATEST=fail is a GitHub outage (gh exits 1, as a real failure does).
+if args[-1:] == ['repos/bigtcze/autocontroller/releases/latest']:
+    if os.environ.get('FAKE_GH_LATEST') == 'fail':
+        sys.stderr.write('fake gh (web tests): outage\n')
+        sys.exit(1)
+    print(json.dumps({'tag_name': 'v1.2.0', 'published_at': '2026-01-02T00:00:00Z', 'draft': False,
+                      'prerelease': False, 'html_url': 'https://example.invalid/r/v1.2.0',
+                      'body': 'Fixes.\n\nSee the changelog.'}))
+    sys.exit(0)
 sys.stderr.write('fake gh (web tests): unsupported ' + ' '.join(args) + '\n')
 sys.exit(4)
 '''
@@ -246,6 +260,7 @@ class WebServer:
                'FAKE_SYSTEMD_RUN_LOG': str(self.install_root / 'systemd-run.log'),
                'FAKE_SYSTEMCTL_IMPL': str(ROOT / 'tests' / 'fake_systemctl.py'),
                'FAKE_APPLY_UNIT_STATE': str(self.install_root / 'apply-unit.json'),
+               'FAKE_UPDATE_UNIT_STATE': str(self.install_root / 'update-unit.json'),
                **self.env_extra}
         write_fake_systemctl(self.install_root)
         write_fake_systemd_run(self.install_root)
@@ -1773,6 +1788,125 @@ class SessionLogRouteTests(WebTestBase):
         status, _, raw = server.request('GET', '/api/v1/troubleshooting', headers=headers)
         self.assertEqual(status, 200, raw)
         self.assertEqual(json.loads(raw)['status']['controller']['unit']['state'], 'failed')
+
+
+class UpdateRouteTests(WebTestBase):
+    """#127 slice 3 routes over real HTTP: the update and rollback launches (session, CSRF, validation, 409/503 mapping,
+    exact argv) and the local status and the separate live release read. The fake systemd-run only records argv."""
+
+    def launched(self, root):
+        log = root / 'systemd-run.log'
+        return [json.loads(line) for line in log.read_text(encoding='utf-8').splitlines()] if log.exists() else []
+
+    def test_update_post_launches_the_exact_confirmed_tag_with_csrf_and_a_session(self):
+        root, server = self.fixture_install()
+        headers, csrf = self.admin(root, server)
+        mutate = {**headers, 'X-CSRF-Token': csrf}
+        self.assertEqual(server.request('POST', '/api/v1/updates/update', {'tag': 'v1.2.3'}, headers=headers)[0], 403)
+        self.assertEqual(server.request('POST', '/api/v1/updates/update', {'tag': 'v1.2.3'}, headers={})[0], 401)
+        self.assertEqual(self.launched(root), [], 'a refused request must not launch an update')
+        status, _, raw = server.request('POST', '/api/v1/updates/update', {'tag': 'v1.2.3'}, headers=mutate)
+        self.assertEqual(status, 202, raw)
+        self.assertEqual(json.loads(raw), {'unit': 'autocontroller-update.service', 'started': True})
+        [argv] = self.launched(root)
+        # The PATH element carries the web server's PATH (the fixture's fake-bin first); its value is not pinned here.
+        self.assertEqual(argv[:4], ['--user', '--unit=autocontroller-update', '--collect', '--quiet'])
+        self.assertTrue(argv[4].startswith('--setenv=PATH='), argv[4])
+        self.assertEqual(argv[5:], ['--', mgmt.SYSTEM_PYTHON, str(root / 'onboarding.py'), 'update', '--tag', 'v1.2.3',
+                                    '--yes'])
+
+    def test_rollback_post_carries_restore_state_as_an_explicit_flag(self):
+        root, server = self.fixture_install()
+        headers, csrf = self.admin(root, server)
+        mutate = {**headers, 'X-CSRF-Token': csrf}
+        self.assertEqual(server.request('POST', '/api/v1/updates/rollback', {'restore_state': False},
+                                        headers=headers)[0], 403)
+        self.assertEqual(server.request('POST', '/api/v1/updates/rollback', {'restore_state': False}, headers={})[0], 401)
+        status, _, raw = server.request('POST', '/api/v1/updates/rollback', {'restore_state': False}, headers=mutate)
+        self.assertEqual(status, 202, raw)
+        status, _, raw = server.request('POST', '/api/v1/updates/rollback', {'restore_state': True}, headers=mutate)
+        self.assertEqual(status, 202, raw)
+        plain, restore = [argv[argv.index('--') + 1:] for argv in self.launched(root)]
+        self.assertEqual(plain[-2:], ['rollback', '--yes'])
+        self.assertEqual(restore[-3:], ['rollback', '--yes', '--restore-state'])
+
+    def test_invalid_tags_and_restore_state_are_422_and_launch_nothing(self):
+        root, server = self.fixture_install()
+        headers, csrf = self.admin(root, server)
+        mutate = {**headers, 'X-CSRF-Token': csrf}
+        for body in ({'tag': 'v1.2.3-rc1'}, {'tag': '-v1.2.3'}, {'tag': 'v1.2.3\n'}, {'tag': 'v1.2'}, {}, {'tag': None}):
+            status, _, raw = server.request('POST', '/api/v1/updates/update', body, headers=mutate)
+            self.assertEqual((status, json.loads(raw)['error']), (422, 'invalid_request'), body)
+        for body in ({'restore_state': 'yes'}, {'restore_state': 1}, {}):
+            status, _, raw = server.request('POST', '/api/v1/updates/rollback', body, headers=mutate)
+            self.assertEqual((status, json.loads(raw)['error']), (422, 'invalid_request'), body)
+        self.assertEqual(self.launched(root), [])
+
+    def test_a_loaded_update_or_apply_unit_is_409_busy_and_launches_nothing(self):
+        root, server = self.fixture_install()
+        headers, csrf = self.admin(root, server)
+        mutate = {**headers, 'X-CSRF-Token': csrf}
+        (root / 'update-unit.json').write_text(json.dumps(
+            {'ActiveState': 'active', 'SubState': 'running', 'MainPID': 9, 'NRestarts': 0}), encoding='utf-8')
+        status, _, raw = server.request('POST', '/api/v1/updates/rollback', {'restore_state': False}, headers=mutate)
+        self.assertEqual((status, json.loads(raw)['error']), (409, 'busy'), raw)
+        (root / 'update-unit.json').unlink()
+        (root / 'apply-unit.json').write_text(json.dumps(
+            {'ActiveState': 'activating', 'SubState': 'start', 'MainPID': 0, 'NRestarts': 0}), encoding='utf-8')
+        status, _, raw = server.request('POST', '/api/v1/updates/update', {'tag': 'v1.2.3'}, headers=mutate)
+        self.assertEqual((status, json.loads(raw)['error']), (409, 'busy'), raw)
+        self.assertEqual(self.launched(root), [])
+
+    def test_a_leftover_transition_record_is_409_refused_with_the_recover_hint(self):
+        root, server = self.fixture_install()
+        headers, csrf = self.admin(root, server)
+        (root / 'updates').mkdir(mode=0o700)
+        (root / 'updates' / 'transition.json').write_text('{}', encoding='utf-8')
+        status, _, raw = server.request('POST', '/api/v1/updates/update', {'tag': 'v1.2.3'},
+                                        headers={**headers, 'X-CSRF-Token': csrf})
+        self.assertEqual((status, json.loads(raw)['error']), (409, 'refused'), raw)
+        self.assertIn('--recover', json.loads(raw)['detail'])
+        self.assertEqual(self.launched(root), [])
+
+    def test_systemd_run_failure_is_503_not_a_server_error(self):
+        root, server = self.fixture_install(env_extra={'FAKE_SYSTEMD_RUN_RC': '1'})
+        headers, csrf = self.admin(root, server)
+        status, _, raw = server.request('POST', '/api/v1/updates/update', {'tag': 'v1.2.3'},
+                                        headers={**headers, 'X-CSRF-Token': csrf})
+        self.assertEqual((status, json.loads(raw)['error']), (503, 'runtime_unavailable'), raw)
+
+    def test_the_status_routes_need_a_session_and_report_local_state_without_github(self):
+        root, server = self.fixture_install()
+        headers, _ = self.admin(root, server)
+        self.assertEqual(server.request('GET', '/api/v1/updates/status', headers={})[0], 401)
+        self.assertEqual(server.request('GET', '/api/v1/updates/available', headers={})[0], 401)
+        status, _, raw = server.request('GET', '/api/v1/updates/status', headers=headers)
+        self.assertEqual(status, 200, raw)
+        doc = json.loads(raw)
+        self.assertEqual(set(doc), {'installed', 'rollback', 'update_unit', 'lock_held', 'transition_pending', 'record',
+                                    'recovery'})
+        self.assertIsNone(doc['record'])
+
+    def test_a_github_outage_is_reported_in_the_available_route_not_as_a_server_error(self):
+        root, server = self.fixture_install(env_extra={'FAKE_GH_LATEST': 'fail'})
+        headers, _ = self.admin(root, server)
+        status, _, raw = server.request('GET', '/api/v1/updates/available', headers=headers)
+        self.assertEqual(status, 200, raw)
+        doc = json.loads(raw)
+        self.assertIsNone(doc['available'], 'an outage is unavailable, never offered as up to date')
+        self.assertTrue(doc['reason'])
+
+    def test_a_published_newer_release_is_offered_with_its_notes_as_plain_text(self):
+        root, server = self.fixture_install()
+        headers, _ = self.admin(root, server)
+        (root / 'VERSION').write_text(json.dumps({'tag': 'v1.1.0', 'commit': 'a' * 40}), encoding='utf-8')
+        status, _, raw = server.request('GET', '/api/v1/updates/available', headers=headers)
+        self.assertEqual(status, 200, raw)
+        doc = json.loads(raw)
+        self.assertEqual(doc['installed'], 'v1.1.0')
+        self.assertEqual(doc['available']['tag'], 'v1.2.0')
+        self.assertTrue(doc['available']['newer'])
+        self.assertIn('Fixes.', doc['available']['notes'])
 
 
 class GitHubRouteTests(WebTestBase):
