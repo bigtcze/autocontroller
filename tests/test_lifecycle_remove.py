@@ -271,6 +271,24 @@ class ConfigAndServiceTest(RemoveBase):
         json.loads((self.world.install / 'config.json').read_text())
 
 
+class PendingTransitionRefusalTest(RemoveBase):
+    """#127 D: remove is a settings write, so a pending transition refuses it before anything is stopped or written."""
+
+    def test_remove_refuses_while_a_transition_is_pending_and_changes_nothing(self):
+        self.write_config([self.project(), self.project(name='other-9999', repo='example-owner/other')])
+        (self.world.install / 'rollback' / 'incoming').mkdir(parents=True)
+        config_before = (self.world.install / 'config.json').read_bytes()
+        with self.assertRaisesRegex(lc.LifecycleError, 'the project list cannot be changed now: rollback/incoming exists'
+                                                       ) as ctx:
+            self.remove()
+        self.assertIn('--recover', str(ctx.exception), 'the message names the recover command')
+        self.assertEqual((self.world.install / 'config.json').read_bytes(), config_before,
+                         'config.json is byte-identical')
+        self.assertEqual(self.service.verbs, [], 'nothing is stopped')
+        self.assertEqual(self.calls, [], 'no unit is disabled')
+        self.assertTrue(self.service.active, 'the service keeps running')
+
+
 class KeepByDefaultTest(RemoveBase):
     def test_default_keeps_checkout_state_and_memory(self):
         cdb.seed_memory_grant(self.world.install / 'state', 'demo-1234',

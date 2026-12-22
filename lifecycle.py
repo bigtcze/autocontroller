@@ -219,7 +219,7 @@ def _copy(source: Path, dest: Path, mode: int):
 
 def _remove(path: Path):
     if path.is_dir() and not path.is_symlink():
-        shutil.rmtree(path)
+        storage.remove_tree(path)
     else:
         path.unlink(missing_ok=True)
 
@@ -1470,10 +1470,16 @@ def abort_swap(target: Path, attempted: dict):
     _remove(done)
 
 
-def _discard_done(target: Path):
+def _discard_done(target: Path) -> str:
     """Remove a leftover rollback/incoming.done (#127 R2). Called under lifecycle.lock, before any free-space check or
-    refusal that reads the rollback area. The live incoming is never touched here."""
-    _remove(target / storage.ROLLBACK_INCOMING_DONE)
+    refusal that reads the rollback area. The live incoming is never touched here. Returns '' when it is gone, or a
+    warning when it could not be deleted: a leftover done directory is not a pending transition, so it never refuses
+    the operation (A). The caller appends the warning to its result."""
+    try:
+        _remove(target / storage.ROLLBACK_INCOMING_DONE)
+    except OSError as exc:
+        return (f'\nwarning: rollback/incoming.done could not be deleted ({exc}); delete it by hand')
+    return ''
 
 
 def _union_program(*programs: dict) -> dict:
@@ -1856,8 +1862,23 @@ def _transition(target: Path, action: str, source_tree: Path, source_program: di
     _write_transition(target, doc)
     try:
         active = _stop_after_drain(target, drain_timeout, sleep, clock, units=old_units)
-    except Exception:
-        # Nothing was stopped or changed: no record may stay, or the controller would sit in candidate mode.
+    except BaseException as exc:
+        # #127 E: the record goes whatever stopped the drain or the stop (KeyboardInterrupt included), so the controller
+        # never sits in candidate mode. A stop that failed part way can leave the service stopped while the install is
+        # unchanged: when the controller is no longer active, it is started again before the record is removed.
+        was_active = bool(doc['service_active'])
+        if was_active:
+            try:
+                still_active = unit_state()['ActiveState'] == 'active'
+            except LifecycleError:
+                still_active = False  # unreadable: the start is issued, as the service may be down
+            if not still_active:
+                started = start_service(old_units)
+                _remove(record)
+                if not started:
+                    reason = str(exc) or exc.__class__.__name__
+                    raise LifecycleError(f'{reason}; service did not restart; run `autocontroller start`') from exc
+                raise
         _remove(record)
         raise
     try:
@@ -1919,15 +1940,18 @@ def _transition(target: Path, action: str, source_tree: Path, source_program: di
     ok = verified(target, active=active, health_seconds=health_seconds, check=check, sleep=sleep, clock=clock,
                   ready_timeout=ready_timeout, reasons=reasons, units=new_units)
     if ok:
+        # #127 F: the phase is committing from here. Units are enabled before history and the record go, so a crash
+        # while enabling leaves the record for recover, which enables them again (recover reads the record's links).
         _write_transition(target, {**doc, 'phase': 'committing', 'links': created_links})  # links actually created; programs kept
         commit_swap(target)
         # #127: units the installed tree no longer declares are retired before the record goes, so a crash here is
         # finished by recover. Their warnings never fail the committed transition (see _retire_undeclared_units).
         retired = _retire_undeclared_units(unit_dir, target) if unit_dir is not None else []
+        enabled = _enable_new_units(created_links, service_active=active) if unit_dir is not None else []
         append_history(target, {'action': action, 'from': from_tag, 'to': to_tag, 'result': 'ok'})
         _remove(record)
         prune_runtime_packages(target)
-        return (retired + _enable_new_units(created_links, service_active=active)) if unit_dir is not None else []
+        return (retired + enabled) if unit_dir is not None else []
     reason = '; '.join(reasons) or 'health check failed'
     _stop_unhealthy(target, units=new_units)
     remove_legacy_request(target)  # the restored release's state must not carry a retirement for the failed one
@@ -2066,7 +2090,7 @@ def _update_locked(target: Path, repo: str, *, gh, tag, drain_timeout, health_se
                    ready_timeout, runtime_download, web_venv, unit_dir, enforce_v2_floor, retire_legacy_sessions) -> str:
     """The update under lifecycle.lock (taken by update). Returns the result line."""
     check_history(target)
-    _discard_done(target)
+    done_note = _discard_done(target)
     ensure_no_incoming(target)
     ensure_no_swap(target)
     ensure_no_record(target)
@@ -2086,7 +2110,7 @@ def _update_locked(target: Path, repo: str, *, gh, tag, drain_timeout, health_se
         raise
     if before == stage['tag']:
         _remove(staging)
-        return f'already at {before}; nothing to do'
+        return f'already at {before}; nothing to do{done_note}'
     # The new release's own list decides what is installed; read and validated before any stop.
     try:
         new_program = program_set(stage['src'])
@@ -2115,7 +2139,7 @@ def _update_locked(target: Path, repo: str, *, gh, tag, drain_timeout, health_se
                     'from its checkpoint' if legacy else '')
     migration_note = _v2_migration_note() if _is_pre_v2(before) and _is_v2(stage['tag']) else ''
     return (f'updated {before or "unknown"} -> {stage["tag"]}{link_notes}{retired_note}{migration_note}'
-            + _web_restart_note(target))
+            + _web_restart_note(target) + done_note)
 
 
 def _is_pre_v2(tag: str | None) -> bool:
@@ -2176,7 +2200,7 @@ def _rollback_locked(target: Path, previous: Path, *, drain_timeout, health_seco
                      ready_timeout, unit_dir, restore_state) -> str:
     """The rollback under lifecycle.lock (taken by rollback). Returns the result line."""
     check_history(target)
-    _discard_done(target)
+    done_note = _discard_done(target)
     ensure_no_swap(target)
     before = installed_version(target)
     target_version = _read_json(previous / 'VERSION')
@@ -2197,7 +2221,7 @@ def _rollback_locked(target: Path, previous: Path, *, drain_timeout, health_seco
                            health_seconds=health_seconds, check=check, sleep=sleep, clock=clock,
                            ready_timeout=ready_timeout, unit_dir=unit_dir, state_source=state_source)
     return (f'rolled back {before or "unknown"} -> {target_tag or "unknown"}'
-            + ''.join(f'\nwarning: {w}' for w in (warnings or [])) + _web_restart_note(target))
+            + ''.join(f'\nwarning: {w}' for w in (warnings or [])) + _web_restart_note(target) + done_note)
 
 
 def _present(path: Path) -> bool:
@@ -2283,7 +2307,7 @@ def recover(target: Path, *, yes: bool = False, environ, ask=input, drain_timeou
     incoming = target / storage.ROLLBACK_INCOMING
     aside = target / 'rollback' / 'previous.old'
     with operation(target):
-        _discard_done(target)
+        done_note = _discard_done(target)
         ensure_no_swap(target)
         doc = _read_record(target)
         if doc is None and not _present(incoming):
@@ -2292,7 +2316,7 @@ def recover(target: Path, *, yes: bool = False, environ, ask=input, drain_timeou
             version = installed_version(target)
             _remove(aside)
             append_history(target, {'action': 'rollback', 'from': version, 'to': version, 'result': 'recovered'})
-            return 'removed the leftover previous.old; the transition had already completed'
+            return 'removed the leftover previous.old; the transition had already completed' + done_note
         # #127 R8: a controller unit that another install owns refuses before anything is changed or stopped, in both the
         # committing and the staged branch.
         refuse_foreign_controller_unit(unit_dir, target)
@@ -2323,7 +2347,7 @@ def recover(target: Path, *, yes: bool = False, environ, ask=input, drain_timeou
             append_history(target, {'action': doc['action'], 'from': doc.get('from'),
                                     'to': installed_version(target), 'result': 'recovered'})
             return ('finished the committed transition; service left ' + ('running' if active else 'stopped')
-                    + enable_notes + _web_restart_note(target))
+                    + enable_notes + _web_restart_note(target) + done_note)
         # staged: the install may hold a partial set; incoming is the only copy of what it replaced.
         from_tag = doc.get('from') if doc else installed_version(incoming)
         state_copy = None
@@ -2403,7 +2427,7 @@ def recover(target: Path, *, yes: bool = False, environ, ask=input, drain_timeou
         append_history(target, {'action': doc['action'] if doc else 'update', 'from': from_tag,
                                 'to': doc.get('to') if doc else installed_version(target), 'result': 'recovered'})
     return ('recovered the interrupted transition; service left ' + ('running' if active else 'stopped')
-            + _web_restart_note(target))
+            + _web_restart_note(target) + done_note)
 
 
 def check_history(target: Path):
@@ -4280,6 +4304,7 @@ def remove(target: Path, repo_arg: str, *, environ, yes: bool = False, force: bo
     repo = canonical_repo(repo_arg)
     root = repositories if repositories is not None else Path.home() / 'repositories'
     with operation(target):
+        refuse_while_transition_pending(target, 'the project list')  # #127 D: a pending transition blocks any settings write
         doc = _config(target)
         entry = _project(doc, repo)
         name = entry['name']

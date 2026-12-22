@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import sys
 import unittest
+import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -198,6 +199,76 @@ class TransitionGateTest(Base):
 
     def record_path(self) -> Path:
         return self.install / storage.TRANSITION_RECORD
+
+
+class StopFailureTest(Base):
+    """#127 E: a failure while the transition stops the service (before anything is installed) leaves no record. When
+    the service is no longer active it is started again first; when it is still active (a drain timeout) nothing is
+    started. The original exception propagates unless the start also failed."""
+
+    def setUp(self):
+        super().setUp()
+        self.record_path = self.world.install / storage.TRANSITION_RECORD
+
+    def test_keyboard_interrupt_during_the_drain_leaves_no_record_and_starts_nothing(self):
+        with unittest.mock.patch.object(lc, '_stop_after_drain', side_effect=KeyboardInterrupt()):
+            with self.assertRaises(KeyboardInterrupt):
+                self.update()
+        self.assertFalse(self.record_path.exists(), 'no record may stay after an interrupted stop')
+        self.assertNotIn('start', self.service.verbs, 'the still-active service is not started by the interrupt')
+        self.assertEqual(self.world.tag(), 'v1.0.0')
+
+    def test_runtime_stop_failure_after_a_controller_stop_starts_the_service_and_removes_the_record(self):
+        # The controller stop succeeds, the runtime stop fails: the service is then down while the install is unchanged.
+        real_stop = self.service.stop
+
+        def stop_then_fail_runtime(units=None):
+            real_stop(units)  # the controller is stopped
+            raise lc.LifecycleError('systemctl stop of the runtime service failed; the service state is unknown, '
+                                    'nothing replaced')
+
+        with unittest.mock.patch.object(lc, 'stop_service', side_effect=stop_then_fail_runtime):
+            with self.assertRaisesRegex(lc.LifecycleError, 'runtime service failed'):
+                self.update()
+        self.assertIn('start', self.service.verbs, 'the service is started again')
+        self.assertTrue(self.service.active)
+        self.assertFalse(self.record_path.exists(), 'no record may stay')
+        self.assertEqual(self.world.tag(), 'v1.0.0')
+
+    def test_failing_start_after_a_stop_failure_names_autocontroller_start(self):
+        real_stop = self.service.stop
+
+        def stop_then_fail_runtime(units=None):
+            real_stop(units)
+            raise lc.LifecycleError('systemctl stop of the runtime service failed')
+
+        self.service.fail_start_for.add('v1.0.0')
+        with unittest.mock.patch.object(lc, 'stop_service', side_effect=stop_then_fail_runtime):
+            with self.assertRaisesRegex(lc.LifecycleError, 'runtime service failed; service did not restart; run '
+                                                           r'`autocontroller start`') as ctx:
+                self.update()
+        self.assertIsInstance(ctx.exception.__cause__, lc.LifecycleError)
+        self.assertFalse(self.service.active)
+        self.assertFalse(self.record_path.exists(), 'no record may stay')
+
+    def test_empty_message_uses_the_exception_class_name(self):
+        # A runtime stop that fails with an empty message, and a start that also fails: the refusal names the class.
+        class SilentStopError(lc.LifecycleError):
+            def __str__(self):
+                return ''
+
+        real_stop = self.service.stop
+
+        def stop_then_silent_failure(units=None):
+            real_stop(units)
+            raise SilentStopError()
+
+        self.service.fail_start_for.add('v1.0.0')
+        with unittest.mock.patch.object(lc, 'stop_service', side_effect=stop_then_silent_failure):
+            with self.assertRaisesRegex(lc.LifecycleError, r'^SilentStopError; service did not restart; run '
+                                                           r'`autocontroller start`'):
+                self.update()
+        self.assertFalse(self.record_path.exists())
 
 
 class SqliteRoundTripTest(Base):

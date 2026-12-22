@@ -186,6 +186,51 @@ class MigrationTest(UnitLinkBase):
                          'the restored v1.1.x tree is verified with its own unit set: the controller only')
 
 
+class EnableCrashTest(UnitLinkBase):
+    """#127 F: units are enabled after commit_swap and before history and the record go. A process death (a
+    BaseException) in the enable step leaves the record in phase committing; recover enables the unit again and clears
+    the record. The phase marks the commit as done, so recover does not restore the old tree."""
+
+    class Boom(BaseException):
+        """A simulated process death: not an Exception, so no cleanup runs."""
+
+    def setUp(self):
+        super().setUp()
+        self.record = self.world.install / storage.TRANSITION_RECORD
+        self.incoming = self.world.install / storage.ROLLBACK_INCOMING
+
+    def recover(self):
+        return lc.recover(self.world.install, yes=True, environ={}, drain_timeout=60, health_seconds=2,
+                          sleep=self.world.answering_sleep, clock=self.world.clock, check=lambda: True,
+                          ask=lambda prompt: 'y', unit_dir=self.unit_dir)
+
+    def test_crash_in_the_enable_step_leaves_committing_and_recover_enables_and_clears(self):
+        self.make_v1_1_1_install()
+        self.service.verbs.clear()
+        self.enable_verbs.clear()
+
+        def die(names, *, service_active=True):
+            raise self.Boom('crash while enabling the new units')
+
+        with mock.patch.object(lc, '_enable_new_units', side_effect=die):
+            with self.assertRaises(self.Boom):
+                self.update()
+        self.assertTrue(self.record.exists(), 'the record stays for recover')
+        self.assertIn('"phase": "committing"', self.record.read_text(encoding='utf-8'))
+        self.assertFalse(self.incoming.exists(), 'commit_swap already ran')
+        history_file = self.world.install / 'updates' / 'history.json'
+        crashed_history = json.loads(history_file.read_text(encoding='utf-8')) if history_file.exists() else []
+        self.assertFalse(any(entry.get('result') == 'ok' for entry in crashed_history),
+                         'history is appended only after the enable step')
+        self.assertEqual(self.enable_verbs, [], 'nothing was enabled by the crashed run')
+
+        self.recover()
+        self.assertIn(('enable --now', RUNTIME), self.enable_verbs, 'recover enables the new unit')
+        self.assertFalse(self.record.exists(), 'recover clears the record')
+        self.assertEqual(self.world.tag(), 'v1.1.0')
+        self.assertEqual(self.history()[-1]['result'], 'recovered')
+
+
 class FailedHealthTest(UnitLinkBase):
     """A failed health check restores the old tree, removes the links this transition created, then reloads again."""
 

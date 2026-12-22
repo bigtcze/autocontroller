@@ -361,6 +361,25 @@ class RecoverStateRulesTest(StateBase):
         self.assertIn('controller.db', str(ctx.exception))
         self.assertEqual(self.service.verbs, [], 'nothing may be stopped')
 
+    def test_recover_refuses_a_copy_whose_manifest_omits_controller_db_while_the_snapshot_records_a_schema(self):
+        # G: the copy's MANIFEST omits controller.db (from files and dbs, and the file is removed), so the copy is
+        # complete by its own list, but the snapshot records a schema. The gate reads the copy's database: it is
+        # absent, which refuses before any stop. This is the one case where the "absent" message is reached.
+        self.set_schema(1)
+        self.interrupt_rollback_after_install()
+        copy = self.incoming / 'STATE'
+        manifest_path = copy / lc._state_copy_module().MANIFEST
+        doc = json.loads(manifest_path.read_text(encoding='utf-8'))
+        doc['files'] = [rec for rec in doc['files'] if rec['path'] != 'controller.db']
+        doc['dbs'] = [name for name in doc['dbs'] if name != 'controller.db']
+        manifest_path.write_text(json.dumps(doc), encoding='utf-8')
+        (copy / 'controller.db').unlink()
+        with self.assertRaisesRegex(lc.LifecycleError, "recover refused: the state copy's controller.db is absent but "
+                                                       "its snapshot records 1"):
+            self.recover()
+        self.assertEqual(self.service.verbs, [], 'nothing may be stopped')
+        self.assertTrue(self.record.exists() and self.incoming.exists())
+
     def test_bare_incoming_without_a_record_restores_program_files_only(self):
         # M2: no transition record: the leftover incoming is program files only. Its state copy is never restored.
         prev_program, prev_absent = lc.snapshot_program(self.previous())
@@ -518,6 +537,138 @@ class ThirdPartyLinkRecoverTest(StateBase):
         self.assertIn('denied', str(ctx.exception))
         self.assertFalse(self.service.active, 'the service stays stopped')
         self.assertTrue(self.record.exists(), 'the record is kept for recover')
+
+
+class ReadOnlyDirectoryRemovalTest(StateBase):
+    """#127 A: a read-only (0555) non-empty directory must not block deletion. A failed update restores and restarts the
+    service; a second update deletes rollback/previous; recover deletes a leftover incoming.done holding one. A symlink
+    to a directory outside the tree keeps its target's mode and contents. A failing discard warns and recover completes.
+    Cleanup restores the owner permission on every 0555 directory before the temporary tree is removed."""
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(self._restore_modes)
+        self.record = self.world.install / storage.TRANSITION_RECORD
+        self.incoming = self.world.install / storage.ROLLBACK_INCOMING
+
+    def _restore_modes(self):
+        for dirpath, _dirnames, _filenames in os.walk(self.world.install.parent, followlinks=False):
+            if not os.path.islink(dirpath):
+                os.chmod(dirpath, 0o700)
+
+    def recover(self):
+        return lc.recover(self.world.install, environ={}, yes=True, ask=lambda prompt: 'y', drain_timeout=60,
+                          sleep=self.world.answering_sleep, clock=self.world.clock, check=lambda: True)
+
+    def read_only_tree(self, under: Path):
+        """A non-empty 0555 directory with a file and a subdirectory, both read-only as well."""
+        d = under / 'readonly-tree'
+        (d / 'sub').mkdir(parents=True)
+        (d / 'sub' / 'leaf.txt').write_text('leaf\n', encoding='utf-8')
+        (d / 'top.txt').write_text('top\n', encoding='utf-8')
+        os.chmod(d / 'sub', 0o555)
+        os.chmod(d, 0o555)
+        return d
+
+    def test_failed_update_restores_and_restarts_with_a_read_only_tree_in_the_copy(self):
+        # (1) the failed update's restore must delete the new release's read-only leftovers without blocking
+        # the service restart.
+        self.read_only_tree(self.world.install / 'state' / 'extra')
+
+        def check():
+            return self.world.tag() != 'v1.1.0'  # the new release fails its check
+
+        with self.assertRaisesRegex(lc.LifecycleError, 'restored and running'):
+            self.update(check=check)
+        self.assertTrue((self.world.install / 'state' / 'extra' / 'readonly-tree').is_dir(),
+                        'the read-only tree is back, restored from the copy')
+        self.assertEqual(self.world.tag(), 'v1.0.0')
+        self.assertTrue(self.service.active, 'the service is started again')
+
+    def test_a_later_transition_deletes_a_read_only_rollback_previous(self):
+        # (2) the fixture publishes only v1.0.0 and v1.1.0, so the "second transition" is a rollback. Its commit_swap
+        # must delete the old rollback/previous, which holds a read-only tree, instead of failing on it.
+        self.update()  # v1.0.0 -> v1.1.0: rollback/previous is the v1.0.0 snapshot
+        self.read_only_tree(self.world.install / 'rollback' / 'previous')
+        self.assertEqual(self.world.tag(), 'v1.1.0')
+        self.rollback()
+        self.assertEqual(self.world.tag(), 'v1.0.0')
+        self.assertFalse((self.world.install / 'rollback' / 'previous' / 'readonly-tree').exists())
+
+    def test_recover_deletes_a_leftover_incoming_done_holding_a_read_only_tree(self):
+        # (3) a leftover incoming.done with a read-only tree inside is deleted by recover, which then has nothing to do.
+        done = self.world.install / 'rollback' / 'incoming.done'
+        self.read_only_tree(done)
+        self.service.verbs.clear()
+        with self.assertRaisesRegex(lc.LifecycleError, 'nothing to recover'):
+            self.recover()
+        self.assertFalse(done.exists(), 'the read-only leftover is deleted before recover refuses')
+        self.assertEqual(self.service.verbs, [], 'nothing is stopped')
+
+    def test_a_symlink_inside_a_leftover_done_keeps_its_target_mode_and_contents(self):
+        outside = self.world.install.parent / 'outside-dir'
+        outside.mkdir()
+        (outside / 'keep.txt').write_text('outside\n', encoding='utf-8')
+        os.chmod(outside, 0o555)
+        done = self.world.install / 'rollback' / 'incoming.done'
+        done.mkdir(parents=True)
+        os.symlink(outside, done / 'link-out')
+        # With no record and no incoming, recover discards the leftover first, then refuses: only the discard is asserted.
+        with self.assertRaisesRegex(lc.LifecycleError, 'nothing to recover'):
+            self.recover()
+        self.assertFalse(done.exists(), 'the leftover done directory is removed')
+        self.assertEqual(outside.stat().st_mode & 0o777, 0o555, 'the link target keeps its mode')
+        self.assertEqual((outside / 'keep.txt').read_text(encoding='utf-8'), 'outside\n')
+
+    def test_a_discard_that_still_fails_warns_and_the_rollback_completes(self):
+        self.update()  # v1.0.0 -> v1.1.0: a previous release exists, so a rollback can complete
+        self.service.verbs.clear()
+        done = self.world.install / 'rollback' / 'incoming.done'
+        done.mkdir(parents=True)
+        (done / 'leftover').write_text('x', encoding='utf-8')
+        real_remove = lc._remove
+
+        def failing_remove(path):
+            if Path(path) == done:
+                raise OSError(16, 'device busy', str(path))
+            return real_remove(path)
+
+        with unittest.mock.patch.object(lc, '_remove', side_effect=failing_remove):
+            text = self.rollback()
+        self.assertIn('rolled back', text)
+        self.assertIn('warning: rollback/incoming.done could not be deleted (', text)
+        self.assertIn('delete it by hand', text)
+        self.assertTrue(done.exists(), 'the leftover stays for the operator')
+
+    def test_recover_with_a_failing_discard_warns_and_still_completes(self):
+        # A real interrupted rollback (staged record, incoming in place) plus a leftover done that cannot be deleted.
+        # recover completes: the warning is appended to its result, and the done directory stays for the operator.
+        self.update()  # v1.0.0 -> v1.1.0: rollback/previous exists so the interrupted rollback below has its snapshot
+        self.service.verbs.clear()
+        RecoverStateRulesTest.interrupt_rollback_after_install(self)
+        done = self.world.install / 'rollback' / 'incoming.done'
+        done.mkdir(parents=True)
+        (done / 'leftover').write_text('x', encoding='utf-8')
+        real_remove = lc._remove
+        calls = []
+
+        def failing_discard_only(path):
+            # Only the first removal of incoming.done fails: _discard_done at the top of recover. abort_swap's own
+            # removal of the same path is strict (unchanged), so the second call is the real one.
+            if Path(path) == done and not calls:
+                calls.append(path)
+                raise OSError(16, 'device busy', str(path))
+            return real_remove(path)
+
+        with unittest.mock.patch.object(lc, '_remove', side_effect=failing_discard_only):
+            text = self.recover()
+        self.assertEqual(len(calls), 1, 'the discard was the call that failed')
+        self.assertIn('recovered the interrupted transition', text)
+        self.assertIn('warning: rollback/incoming.done could not be deleted (', text)
+        self.assertIn('delete it by hand', text)
+        self.assertEqual(self.world.tag(), 'v1.1.0')
+        self.assertFalse((self.world.install / storage.TRANSITION_RECORD).exists())
+        self.assertFalse(done.exists(), 'abort_swap removes the done directory strictly, as before')
 
 
 class IncomingDeletionCrashTest(StateBase):
