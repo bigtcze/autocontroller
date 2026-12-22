@@ -792,6 +792,9 @@ def apply_action(*, yes=False, environ=None, ask=input, clock=time.time, sleep=t
     began = False
     try:
         with lifecycle.operation(ROOT):
+            # #127 R4 (G2): a pending transition refuses before the apply record is written and before any systemctl
+            # call. This runs under lifecycle.lock, which the shared check ignores (its own reason, not a transition).
+            lifecycle.refuse_while_transition_pending(ROOT, 'apply')
             _write_apply(state_dir, 'applying', 'applying', clock())
             began = True
             message = _apply_under_lock(drain_timeout=drain_timeout, health_seconds=health_seconds,

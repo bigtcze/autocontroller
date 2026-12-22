@@ -919,6 +919,19 @@ class ApplyOperationTests(unittest.TestCase):
         self.assertEqual(record['status'], 'failed')
         self.assertIn('drain timed out', record['message'])
 
+    def test_apply_refuses_while_a_transition_is_pending_before_any_write_or_systemctl(self):
+        # #127 R4 (G2): with a pending rollback/incoming, apply refuses inside the real lifecycle.operation (which holds
+        # lifecycle.lock). The shared check ignores the lock reason, so the refusal names the transition and the recover
+        # command, and nothing is written or stopped.
+        import lifecycle
+        (self.root / lifecycle.storage.ROLLBACK_INCOMING).mkdir(parents=True)
+        result = self.run_apply(running=True, runtime_active=True)
+        self.assertIsInstance(result, lifecycle.LifecycleError)
+        self.assertIn('rollback/incoming exists', str(result))
+        self.assertIn('--recover', str(result), 'the message names the recover command')
+        self.assertFalse(self.record.exists(), 'no apply.json is written while a transition is pending')
+        self.assertEqual(self.calls, [], 'no systemctl, stop or health call may run')
+
     def test_unexpected_exception_is_recorded_as_failed_and_reraised(self):
         # NB5: any BaseException, not only LifecycleError/OSError, is recorded as failed before it propagates.
         import json as _json
