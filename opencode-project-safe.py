@@ -689,11 +689,29 @@ def verify_native_agents():
 
     One verifier pass (native_agents.verify_agents, which already polls cold answers within its own deadline);
     there is no second retry layer here. A mismatch stops the run before any model call.
+
+    #127 slice 2 B1: a role with no model is refused here, before any marker, session or model request. OpenCode
+    would otherwise fall back to its built-in model, which the operator never chose. Every native role counts,
+    because the orchestrator delegates to the others. An unreadable database or managed config also refuses.
     """
     import native_agents
+    import managed_runtime
     if not DB_PATH:
         raise RuntimeError("AUTONOMY_CONTROLLER_DB is not set; native agents cannot be verified")
-    expected = native_agents.derived_agents(storage.read_role_models(DB_PATH))
+    try:
+        role_models = storage.read_role_models_checked(Path(DB_PATH))
+        if role_models is None:
+            raise RuntimeError("controller database has no role table yet (schema 1 or missing)")
+        _raw, managed = managed_runtime.read_managed_config(Path(__file__).resolve().parent)
+    except (storage.StorageError, managed_runtime.ManagedRuntimeError, OSError, ValueError) as exc:
+        log("NATIVE AGENTS NOT CHECKED; guarded run refused: " + str(exc))
+        raise RuntimeError("Native agents cannot be checked: " + str(exc)) from exc
+    unassigned = native_agents.unassigned_roles(role_models, managed)
+    if unassigned:
+        log("NATIVE ROLES WITHOUT A MODEL; guarded run refused before any model request: " + ", ".join(unassigned)
+            + " (assign with `autocontroller roles set ROLE MODEL`, or set a default model)")
+        raise RoleUnassigned(unassigned)
+    expected = native_agents.derived_agents(role_models)
     query = "?" + urllib.parse.urlencode({"location[directory]": str(ROOT)})
 
     def read(path):
@@ -1434,6 +1452,14 @@ def _root_title_pattern(kind, number):
         r"^" + re.escape(PROJECT_NAME) + " " + re.escape(kind) + " #" + str(int(number))
         + r" \[guard:\d+-\d+\]$"
     )
+
+
+class RoleUnassigned(RuntimeError):
+    """A native role has no model (#127 slice 2 B1). Refused before any model request; the marker stays as it is."""
+
+    def __init__(self, roles):
+        self.roles = list(roles)
+        super().__init__("native roles without a model: " + ", ".join(self.roles))
 
 
 class Unverifiable(Exception):

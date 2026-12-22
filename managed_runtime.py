@@ -497,6 +497,28 @@ def _strip_jsonc(text: str) -> str:
     return ''.join(out)
 
 
+def read_managed_config(root: Path = ROOT) -> tuple[bytes | None, dict]:
+    """(raw bytes or None, document) of the managed opencode.json under `root`'s runtime state (#127 slice 2 B1).
+
+    The one reader for the managed config: the wrapper's native-role gate and the controller's management API both
+    use it. A missing file is the fresh-install default (None raw). A symlink, a non-file, an unreadable or invalid
+    file, or a document that is not a JSON object raises ManagedRuntimeError.
+    """
+    path = runtime_base(root) / 'config' / 'opencode.json'
+    if not path.exists() and not path.is_symlink():
+        return None, default_config_doc()
+    if path.is_symlink() or not path.is_file():
+        raise ManagedRuntimeError('managed config is not a regular file')
+    try:
+        raw = path.read_bytes()
+        doc = json.loads(_strip_jsonc(raw.decode('utf-8')))
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
+        raise ManagedRuntimeError(f'managed config cannot be read: {exc.__class__.__name__}') from exc
+    if not isinstance(doc, dict):
+        raise ManagedRuntimeError('managed config must be a JSON object')
+    return raw, doc
+
+
 def default_config_doc() -> dict:
     """The managed config a fresh install starts with (also what the management API reads when the file is absent)."""
     return {'$schema': 'https://opencode.ai/config.json', 'mcp': {'servers': json.loads(json.dumps(DEFAULT_MCP_SERVERS))}}

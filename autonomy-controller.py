@@ -33,6 +33,7 @@ from typing import Any
 # Lives alongside the controller, never inside a repository checkout.
 import ai_quota
 import lifecycle
+import managed_runtime
 import management
 import native_agents
 import release_policy as releases
@@ -2061,7 +2062,10 @@ class ProjectWorker:
             if self.legacy_hold_reason():
                 return True  # defer to the held V1.1 session: never observed here, and not a clean failure
             if not self.has_marker():
-                return self.quota_blocked() or drain_requested(self.state_home,self.lock_path)
+                # #127 slice 2 B1: a run refused for a missing role model started nothing (no marker, no session), so
+                # it is deferred, not counted as a failure. A held marker is still decided by its observation below.
+                return bool(self.quota_blocked() or drain_requested(self.state_home,self.lock_path)
+                            or self.roles_unassigned_reason())
             observation=self.observe_pending()
         except (ControllerError,storage.StorageError,sqlite3.Error):
             self.notice("pending-observation","OpenCode pending execution could not be verified; checkpoint retained")
@@ -2427,6 +2431,9 @@ class ProjectWorker:
         """One process group per cycle. Preserve wrapper checkpoint on termination."""
         if self.quota_blocked() or self.stop.is_set() or drain_requested(self.state_home,self.lock_path):
             return 75,"paid project dispatch deferred"
+        if self.roles_unassigned_reason():
+            # #127 slice 2 B1: no paid run while a native role has no model. Nothing is started, so nothing is retried.
+            return 75,"paid project dispatch deferred: native roles without a model"
         if self.recovery_request_pending():
             # No new run while an operator request waits: nothing was started, so no retry or handoff applies.
             raise RecoveryInterrupted("operator recovery request pending; no new run started")
@@ -5852,6 +5859,31 @@ class ProjectWorker:
         if not cp and coord.get("phase") in ("publish","verify"):
             return max(30,int(self.global_cfg.get("ci_poll_seconds",90)))
         return int(self.global_cfg.get("post_cycle_seconds",15))
+
+    def roles_unassigned_reason(self) -> str | None:
+        """#127 slice 2 B1: a native role has no model, so no paid run may start (a reason string), or None.
+
+        Every native role counts, and a non-empty managed default model covers them all (the same rule the wrapper
+        applies, native_agents.unassigned_roles). Fails closed: an unreadable database or managed config is a reason
+        too. Deterministic work is not paused by this: only paid dispatch checks it. Logs one notice per hour.
+        """
+        try:
+            role_models = storage.read_role_models_checked(self.state_home / storage.DB_NAME)
+            if role_models is None:
+                reason = "controller.db has no role table yet (schema 1 or missing)"
+            else:
+                _raw, managed = managed_runtime.read_managed_config(self.state_home.parent)
+                missing = native_agents.unassigned_roles(role_models, managed)
+                if not missing:
+                    return None
+                reason = "native roles without a model: " + ", ".join(missing)
+        except (storage.StorageError, managed_runtime.ManagedRuntimeError, OSError, ValueError, TypeError) as exc:
+            reason = f"native roles cannot be checked ({exc.__class__.__name__})"
+        self.notice("roles-unassigned",
+                    f"paid work paused until models are assigned: {reason}. "
+                    "Assign each role with `autocontroller roles set ROLE MODEL` (or set a default model in the "
+                    "managed config); work resumes on the next cycle.")
+        return reason
 
     def legacy_hold_reason(self) -> str | None:
         """#127 V2 2d: a V1.1 marker named by the pending retirement request is never observed or interrupted here.

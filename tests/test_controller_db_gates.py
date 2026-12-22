@@ -8,6 +8,7 @@ import importlib.util
 import json
 import logging
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -402,3 +403,105 @@ class StatusSavedAtFreshnessTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NativeRoleDispatchTests(unittest.TestCase):
+    """#127 slice 2 B1 (controller side): while a native role has no model, no paid run is dispatched, no retry failure
+    is counted, and one notice names the roles. Deterministic work is not touched here. Offline: the wrapper is never
+    started (subprocess is mocked and must not be called), and no GitHub or provider call is made.
+
+    The managed config is read where the wrapper reads it: state_home.parent/state/runtime/config/opencode.json.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location("ac_roles", str(ROOT / "autonomy-controller.py"))
+        cls.ctl = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.ctl)
+
+    def setUp(self):
+        self.base = _tmp_state("gate-roles-")
+        self.addCleanup(shutil.rmtree, self.base, True)
+        self.state = self.base / "state"
+        self.state.mkdir(mode=0o700)
+        self.managed = self.state / "runtime" / "config" / "opencode.json"
+        self.managed.parent.mkdir(parents=True)
+        self.managed.write_text(json.dumps({"mcp": {"servers": {}}}), encoding="utf-8")
+        cfg = {"name": "app", "repo": "example-owner/app", "directory": str(self.base / "checkout"),
+               "project_owner": "example-owner", "project_number": 7}
+        glob = {"state_dir": str(self.state), "wrapper": str(self.base / "wrapper"),
+                "opencode": str(self.base / "oc"), "poll_seconds": 300}
+        cdb.register_project(self.state, "app", "example-owner/app", self.base / "checkout")
+        self.worker = self.ctl.ProjectWorker(cfg, glob, threading.Event(), threading.Lock())
+        self.addCleanup(self.worker.close)
+        self.worker.pdir.mkdir(parents=True, exist_ok=True)
+        ensure_db(self.state / storage.DB_NAME)
+
+    def assign(self, roles, default=None):
+        store = storage.Store(self.state / storage.DB_NAME)
+        try:
+            with store.write() as tx:
+                for role in roles:
+                    tx.set_role_model(role, "fixture/fixture", None)
+        finally:
+            store.close()
+        doc = {"mcp": {"servers": {}}}
+        if default:
+            doc["model"] = default
+        self.managed.write_text(json.dumps(doc), encoding="utf-8")
+
+    def notices(self):
+        store = storage.Store(self.state / storage.DB_NAME, readonly=True)
+        try:
+            return store.load_notices("app")
+        finally:
+            store.close()
+
+    def test_unassigned_roles_pause_paid_work_with_a_reason_and_one_notice(self):
+        self.assign(self.ctl.native_agents.ROLES[:4])  # explorer has no model
+        reason = self.worker.roles_unassigned_reason()
+        self.assertEqual(reason, "native roles without a model: explorer")
+        message = self.notices()["roles-unassigned"]["message"]
+        self.assertIn("autocontroller roles set ROLE MODEL", message)
+        self.assertIn("paid work paused", message)
+
+    def test_a_run_is_refused_before_any_process_starts_and_counts_no_failure(self):
+        self.assign([])
+        with mock.patch.object(self.ctl.subprocess, "Popen", side_effect=AssertionError("a process started")) as popen, \
+             mock.patch.object(self.worker, "retry", side_effect=AssertionError("a retry was counted")) as retry:
+            rc, _tail = self.worker.run_wrapper("prompt", "issue", 12)
+            self.assertEqual(rc, 75)
+            self.assertTrue(self.worker.wrapper_failed(), "the caller defers: nothing is counted as a failure")
+        popen.assert_not_called()
+        retry.assert_not_called()
+
+    def test_a_default_model_clears_the_pause(self):
+        self.assign([], default="fixture/fixture")
+        self.assertIsNone(self.worker.roles_unassigned_reason())
+
+    def test_assignment_resumes_on_the_next_cycle_without_waiting_out_a_backoff(self):
+        self.assign([])
+        self.assertIsNotNone(self.worker.roles_unassigned_reason())
+        # Paused: no retry is counted, so no backoff entry exists to wait out.
+        self.assertEqual(self.worker.retry_map(), {}, "the pause counts no retry")
+        self.assign(self.ctl.native_agents.ROLES)
+        self.assertIsNone(self.worker.roles_unassigned_reason())
+        self.assertFalse(self.worker.wrapper_failed(), "a fully assigned project is not deferred by roles")
+        self.assertTrue(self.worker.project_retry_due("issue:12"), "no backoff holds the run after assignment")
+
+    def test_an_unreadable_managed_config_pauses_paid_work_and_names_the_cause(self):
+        self.assign(self.ctl.native_agents.ROLES)
+        self.managed.write_text("{not json", encoding="utf-8")
+        reason = self.worker.roles_unassigned_reason()
+        self.assertIsNotNone(reason)
+        self.assertIn("native roles cannot be checked", reason)
+
+    def test_a_schema_one_database_pauses_paid_work(self):
+        self.assign(self.ctl.native_agents.ROLES)
+        conn = sqlite3.connect(self.state / storage.DB_NAME)
+        try:
+            conn.execute("DROP TABLE role_models")
+            conn.commit()
+        finally:
+            conn.close()
+        self.assertIn("no role table", self.worker.roles_unassigned_reason())

@@ -1202,20 +1202,11 @@ RELOAD_POLL_SECONDS = 0.25
 
 def _read_managed(install_root: Path):
     """(raw bytes or None, document). The document is the managed config object; a missing file is an empty object."""
-    path = managed_config_path(install_root)
     import managed_runtime
-    if not path.exists() and not path.is_symlink():
-        # No file is a fresh install: the launcher creates it with these defaults at its first start (_check_config).
-        return None, managed_runtime.default_config_doc()
-    if path.is_symlink() or not path.is_file():
-        raise ProviderError('managed config is not a regular file')
     try:
-        raw = path.read_bytes()
-        doc = json.loads(managed_runtime._strip_jsonc(raw.decode('utf-8')))
-    except (OSError, UnicodeDecodeError, ValueError, RecursionError, managed_runtime.ManagedRuntimeError) as exc:
-        raise ProviderError(f'managed config cannot be read: {exc.__class__.__name__}') from exc
-    if not isinstance(doc, dict):
-        raise ProviderError('managed config must be a JSON object')
+        raw, doc = managed_runtime.read_managed_config(Path(install_root))
+    except managed_runtime.ManagedRuntimeError as exc:
+        raise ProviderError(str(exc)) from exc
     providers = doc.get('providers', {})
     if not isinstance(providers, dict):
         raise ProviderError('managed config providers must be a JSON object')
