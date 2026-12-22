@@ -317,6 +317,11 @@ class RecoverStateRulesTest(StateBase):
         with self.assertRaisesRegex(lc.LifecycleError, "cannot read the state copy's controller.db"):
             self.recover()
         self.assertEqual(self.service.verbs, [], 'nothing may be stopped')
+        copy_db.unlink()  # no controller.db in the copy, while the snapshot still records schema 1
+        with self.assertRaisesRegex(lc.LifecycleError, "the state copy's controller.db is absent but its snapshot "
+                                                      "records 1"):
+            self.recover()
+        self.assertEqual(self.service.verbs, [], 'nothing may be stopped')
 
     def test_bare_incoming_without_a_record_restores_program_files_only(self):
         # M2: no transition record: the leftover incoming is program files only. Its state copy is never restored.
