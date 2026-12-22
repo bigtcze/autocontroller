@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { AutoControllerPanel } from './AutoControllerPanel';
-import { apiError, json, mockApi, renderApp } from '../test/render';
+import { json, mockApi, renderApp } from '../test/render';
 
 const SESSION = { authenticated: true, csrf_token: 'csrf-1' };
 const IDLE_STATUS = {
