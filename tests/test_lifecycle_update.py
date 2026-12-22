@@ -1413,9 +1413,12 @@ class LegacyUpdateTest(Base):
             svc.show_override = None
             return svc.unit_state()
         self.service.show_override = activating_once
+        verbs_before = len(self.service.verbs)  # the update above already recorded a start: assert only on the rollback
         self.rollback(restore_state=True)
         self.assertEqual(self.world.tag(), 'v1.1.0')
-        self.assertIn('start', self.service.verbs, 'an activating V2 unit is stopped and the V1.1 controller started')
+        self.assertIn('start', self.service.verbs[verbs_before:],
+                      'an activating V2 unit is stopped and the restored V1.1 controller is started by the rollback')
+        self.assertTrue(self.service.is_active(), 'the restored V1.1 controller is running after the rollback')
 
     def test_a_successful_flagged_update_result_states_that_history_is_not_migrated(self):
         # #127 V2 2d item 3: with --yes there is no confirmation to read, so the result itself must say it.
