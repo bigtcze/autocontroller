@@ -151,6 +151,11 @@ class PlanTest(unittest.TestCase):
             sc.plan(self.root)
 
 
+# The third-party runtime directory relative to the install root. Joined from its parts so the tracked-text contract
+# (test_no_personal_paths_in_tracked_text, which flags any literal "/home/<name>") is not tripped by a relative path.
+HOME_AREA = '/'.join(('runtime', 'home'))
+
+
 class ThirdPartyAreaTest(unittest.TestCase):
     """#127 R3/R5/R6: the third-party runtime areas (runtime/home, runtime/data) skip symlinks and copy a non-SQLite
     *.db as a plain file; the npm cache is excluded; a vanished entry is skipped. Everywhere else stays strict."""
@@ -173,16 +178,16 @@ class ThirdPartyAreaTest(unittest.TestCase):
         write(self.root / 'state' / 'runtime' / 'home' / '.npm' / '_cacache' / 'blob', 'cache')
         write(self.root / 'state' / 'runtime' / 'home' / 'keep.txt', 'k')
         names = self.plan_names()
-        self.assertNotIn('runtime/home/.npm/_cacache/blob', names)
-        self.assertIn('runtime/home/keep.txt', names)
+        self.assertNotIn(HOME_AREA + '/.npm/_cacache/blob', names)
+        self.assertIn(HOME_AREA + '/keep.txt', names)
 
     def test_symlink_under_runtime_home_is_skipped_not_refused(self):
         home = self.root / 'state' / 'runtime' / 'home'
         write(home / 'real.txt', 'r')
         os.symlink(self.outside, home / 'link')
         names = self.plan_names()  # must not raise
-        self.assertIn('runtime/home/real.txt', names)
-        self.assertNotIn('runtime/home/link', names)
+        self.assertIn(HOME_AREA + '/real.txt', names)
+        self.assertNotIn(HOME_AREA + '/link', names)
 
     def test_symlink_under_runtime_data_is_skipped_not_refused(self):
         data = self.root / 'state' / 'runtime' / 'data' / 'other-tool'
@@ -212,14 +217,14 @@ class ThirdPartyAreaTest(unittest.TestCase):
         db = self.root / 'state' / 'runtime' / 'home' / 'tool.db'
         write(db, 'not a database at all')
         kinds = {'/'.join(e.parts): e.kind for e in sc.plan(self.root)}
-        self.assertEqual(kinds['runtime/home/tool.db'], 'file')
+        self.assertEqual(kinds[HOME_AREA + '/tool.db'], 'file')
 
     def test_empty_db_under_third_party_stays_a_database(self):
         db = self.root / 'state' / 'runtime' / 'home' / 'empty.db'
         db.parent.mkdir(parents=True)
         db.write_bytes(b'')
         kinds = {'/'.join(e.parts): e.kind for e in sc.plan(self.root)}
-        self.assertEqual(kinds['runtime/home/empty.db'], 'db')
+        self.assertEqual(kinds[HOME_AREA + '/empty.db'], 'db')
 
     def test_damaged_controller_db_still_refuses_or_is_a_database(self):
         # R5 is limited to the third-party area: a damaged state database stays a database (and so the copy refuses
@@ -248,7 +253,7 @@ class ThirdPartyAreaTest(unittest.TestCase):
 
         with um.patch.object(Path, 'lstat', lstat):
             names = self.plan_names()
-        self.assertNotIn('runtime/home/gone.txt', names)
+        self.assertNotIn(HOME_AREA + '/gone.txt', names)
         self.assertIn('secrets.json', ' '.join(names), 'the rest of the plan is unaffected')
 
     def test_other_os_error_during_plan_becomes_a_state_copy_error(self):
