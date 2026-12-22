@@ -19,7 +19,7 @@ Command reference for the `autocontroller` CLI. Run these from a normal terminal
 | `autocontroller roles list`, `roles set ROLE MODEL [--variant V]`, `roles clear ROLE` | Shows or changes a native role's model and variant (`orchestrator`, `fixer`, `oracle`, `designer`, `explorer`). Then restart `autocontroller-runtime.service`. |
 | `autocontroller apply [--yes]` | Makes pending role and config changes take effect at a session boundary. A running controller (a process holding `state/controller.lock`, including while it starts or stops; undecidable lock state counts as running) is drained, stopped, then started and verified; a stopped controller only has an active runtime restarted (config then applies at its next start). Writes `state/apply.json`. Asks for confirmation (`--yes` skips it). See [WEB.md](WEB.md#apply). |
 | `autocontroller update [--tag vX.Y.Z] [--yes] [--health-seconds N] [--drain-timeout S]` | Updates to the latest stable release, or to `--tag`. See [OPERATIONS.md](OPERATIONS.md). |
-| `autocontroller rollback [--yes] [--health-seconds N] [--drain-timeout S] [--recover]` | Restores the previous release kept by the last successful update. `--recover` resolves an interrupted rollback. |
+| `autocontroller rollback [--yes] [--health-seconds N] [--drain-timeout S] [--recover] [--restore-state]` | Restores the previous release kept by the last successful update. `--restore-state` also puts that release's controller state back from its copy; local work and data since the update are lost. `--recover` resolves an interrupted rollback. |
 | `autocontroller remove <repo> [--force] [--delete-local-data] [--drain-timeout S]` | Removes one repository from the configuration. |
 | `autocontroller uninstall [--purge] [--drain-timeout S]` | Removes the installed program files and service links. |
 
@@ -35,6 +35,7 @@ Command reference for the `autocontroller` CLI. Run these from a normal terminal
 | `--delete-local-data` | remove | Also deletes the repository's checkout, under the safety rules in [OPERATIONS.md](OPERATIONS.md). |
 | `--purge` | uninstall | Also deletes `config.json` and `state/`. You must type `purge` at the prompt. |
 | `--recover` | rollback | Resolves an interrupted rollback. |
+| `--restore-state` | rollback | Also puts the previous release's controller state back from its copy. Confirmation names what is lost; refused when that release kept no complete copy. Not for `--recover`. |
 | `--yes` | add | Skips the intro confirmation. It needs a repository URL argument (the URL prompt cannot be answered non-interactively). It does not grant the ruleset. |
 | `--add-ruleset` | add | Consents to adding the required-check ruleset when the default branch does not enforce it. Refused for other actions. |
 | `--project-number N` | add | Uses this existing Project owned by the repository's owner instead of creating one. A closed Project is refused. Refused for other actions. |

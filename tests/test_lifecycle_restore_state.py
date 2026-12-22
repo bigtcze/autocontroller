@@ -1,0 +1,237 @@
+"""#127 V2 sub-slice 2c: state restore on failed qualification, rollback --restore-state, and the recover rules.
+
+Built on tests/test_lifecycle_update.Base (real release archives, FakeService, virtual clock). Nothing touches systemctl,
+the network, the real HOME or the real user unit dir. Copy contents and exclusions are covered by test_state_copy.py.
+"""
+from __future__ import annotations
+
+import json
+import sqlite3
+import sys
+import unittest
+import unittest.mock
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / 'tests'))
+import lifecycle as lc  # noqa: E402
+import storage  # noqa: E402
+from test_lifecycle_update import Base  # noqa: E402
+
+
+class StateBase(Base):
+    """A v1.0.0 install with controller state; helpers to set the database schema and read it back."""
+
+    def setUp(self):
+        super().setUp()
+        install = self.world.install
+        self.db = install / 'state' / storage.DB_NAME
+        storage.create_database(self.db, origin='fresh')
+        (install / 'state' / 'marker.json').write_text('{"before": true}\n', encoding='utf-8')
+        self.service.verbs.clear()
+
+    def set_schema(self, version: int):
+        conn = sqlite3.connect(self.db)
+        conn.execute(f'PRAGMA user_version = {version}')
+        conn.commit()
+        conn.close()
+
+    def db_version(self) -> int:
+        return lc.current_schema_version(self.world.install)
+
+    def previous(self) -> Path:
+        return self.world.install / 'rollback' / 'previous'
+
+    def write_previous_storage(self, schema_rw: tuple[int, ...]):
+        """The previous release reads only these schemas (its storage.py is what the gate reads)."""
+        (self.previous() / 'storage.py').write_text(f'SCHEMA_READ_WRITE = {schema_rw!r}\n', encoding='utf-8')
+
+    def marker(self) -> str:
+        return (self.world.install / 'state' / 'marker.json').read_text(encoding='utf-8')
+
+
+class TransitionGuardsTest(StateBase):
+    """Decisions 2 and 3: the copy's space is checked before any stop, and an unknown link refuses before install."""
+
+    def test_insufficient_space_refuses_before_any_stop_and_changes_nothing(self):
+        import state_copy as sc
+        before_tag = self.world.tag()
+        with unittest.mock.patch.object(sc, '_disk_free', return_value=0):
+            with self.assertRaisesRegex(lc.LifecycleError, 'refused before any stop: .*not enough free space'):
+                self.update()
+        self.assertEqual(self.service.verbs, [], 'nothing may be stopped')
+        self.assertEqual(self.world.tag(), before_tag)
+        self.assertEqual(self.marker(), '{"before": true}\n')
+        self.assertFalse((self.world.install / storage.ROLLBACK_INCOMING).exists())
+
+    def test_symlink_in_state_refuses_before_install_and_restores_the_service(self):
+        (self.world.install / 'state' / 'stray-link').symlink_to(self.world.install / 'config.json')
+        before_tag = self.world.tag()
+        with self.assertRaisesRegex(lc.LifecycleError, 'is a symlink'):
+            self.update()
+        self.assertEqual(self.world.tag(), before_tag, 'the program files were not replaced')
+        self.assertFalse((self.world.install / storage.ROLLBACK_INCOMING).exists())
+        self.assertTrue(self.service.active, 'the service that ran is started again')
+
+
+class FailedQualificationRestoresStateTest(StateBase):
+    """Decision 4: a failed qualification restores the state from the complete copy before the restore verification."""
+
+    def test_failed_health_restores_state_before_restore_verification(self):
+        seen = {}
+
+        def check():
+            if self.world.tag() == 'v1.1.0':
+                # The new release fails its check. Its own run has already changed the state the copy holds.
+                self.set_schema(9)
+                (self.world.install / 'state' / 'marker.json').write_text('{"before": false}\n', encoding='utf-8')
+                return False
+            # The restore verification: the state must be the copied state, not the mutated one.
+            seen['version'] = self.db_version()
+            seen['marker'] = self.marker()
+            return True
+
+        with self.assertRaisesRegex(lc.LifecycleError, 'restored and running'):
+            self.update(check=check)  # the one update from v1.0.0: its copy holds the state before the new code ran
+        self.assertEqual(seen['version'], storage.SCHEMA_VERSION, 'the database is back at the copied schema')
+        self.assertEqual(seen['marker'], '{"before": true}\n')
+        self.assertEqual(self.world.tag(), 'v1.0.0')
+        self.assertTrue(self.service.active)
+
+
+class SameSchemaRollbackTest(StateBase):
+    """Decision 6: a previous release that reads the current schema swaps the program files only; state is kept."""
+
+    def test_same_schema_rollback_keeps_current_state(self):
+        self.update()
+        (self.world.install / 'state' / 'marker.json').write_text('{"after_update": true}\n', encoding='utf-8')
+        self.rollback()
+        self.assertEqual(self.world.tag(), 'v1.0.0')
+        self.assertEqual(self.marker(), '{"after_update": true}\n',
+                         'a rollback without --restore-state never changes the state')
+
+
+class CrossSchemaRollbackTest(StateBase):
+    """Decision 6: a previous release that cannot read the current schema is refused unless --restore-state is given."""
+
+    def setUp(self):
+        super().setUp()
+        self.set_schema(1)  # the previous release's own schema: its state copy holds schema 1
+        self.update()
+        self.service.verbs.clear()
+        self.set_schema(2)  # the current release migrated the database
+        self.write_previous_storage((1,))
+        self.assertEqual(self.db_version(), 2)
+
+    def test_refused_without_flag_and_the_message_names_the_flag(self):
+        with self.assertRaisesRegex(lc.LifecycleError, 'rollback refused: controller.db schema 2') as ctx:
+            self.rollback()
+        self.assertIn('--restore-state', str(ctx.exception))
+        self.assertEqual(self.service.verbs, [], 'nothing may be stopped')
+        self.assertEqual(self.world.tag(), 'v1.1.0')
+        self.assertEqual(self.db_version(), 2)
+
+    def test_with_flag_restores_the_previous_state_and_program(self):
+        self.rollback(restore_state=True)
+        self.assertEqual(self.world.tag(), 'v1.0.0')
+        self.assertEqual(self.db_version(), 1, 'the previous release\'s database is back')
+        self.assertEqual(self.marker(), '{"before": true}\n')
+
+    def test_with_flag_refused_before_any_stop_when_previous_kept_no_copy(self):
+        doc_path = self.previous() / lc.SNAPSHOT_RECORD
+        doc = json.loads(doc_path.read_text(encoding='utf-8'))
+        for key in ('state_copy', 'state_created_at', 'state_db_schema'):
+            doc.pop(key, None)  # the older record form: no state copy
+        doc_path.write_text(json.dumps(doc), encoding='utf-8')
+        with self.assertRaisesRegex(lc.LifecycleError, 'kept no controller state copy'):
+            self.rollback(restore_state=True)
+        self.assertEqual(self.service.verbs, [], 'nothing may be stopped')
+        self.assertEqual(self.world.tag(), 'v1.1.0')
+
+    def test_without_flag_the_refusal_says_no_copy_when_previous_kept_none(self):
+        doc_path = self.previous() / lc.SNAPSHOT_RECORD
+        doc = json.loads(doc_path.read_text(encoding='utf-8'))
+        doc['state_copy'] = False
+        doc_path.write_text(json.dumps(doc), encoding='utf-8')
+        with self.assertRaisesRegex(lc.LifecycleError, 'cannot apply') as ctx:
+            self.rollback()
+        self.assertIn('--restore-state', str(ctx.exception))
+        self.assertEqual(self.service.verbs, [])
+
+
+class FailedRollbackRestoresCurrentStateTest(StateBase):
+    """Decision 6: a rollback --restore-state whose restored release fails its check gets the current state back."""
+
+    def test_failed_restore_state_rollback_restores_the_current_state(self):
+        self.set_schema(1)
+        self.update()
+        self.service.verbs.clear()
+        self.set_schema(2)
+        self.write_previous_storage((1,))
+        with self.assertRaisesRegex(lc.LifecycleError, 'rollback to v1.0.0 failed its health check'):
+            self.rollback(restore_state=True, check=lambda: False)
+        self.assertEqual(self.db_version(), 2, 'the current state is back after the failed rollback')
+        self.assertEqual(self.world.tag(), 'v1.1.0')
+
+
+class RecoverStateRulesTest(StateBase):
+    """Decision 7: a staged transition restores a complete copy with the program files; an incomplete one is discarded."""
+
+    def setUp(self):
+        super().setUp()
+        self.update()
+        self.service.verbs.clear()
+        self.record = self.world.install / storage.TRANSITION_RECORD
+        self.incoming = self.world.install / storage.ROLLBACK_INCOMING
+
+    def interrupt_rollback_after_install(self):
+        """Crash after the copy and the install: incoming holds v1.1.0 and its state copy; the install has v1.0.0."""
+        install = self.world.install
+        prev_program, prev_absent = lc.snapshot_program(self.previous())
+        sc = lc._state_copy_module()
+        lc.snapshot(install, self.incoming, lc.installed_program(install), state_entries=sc.plan(install))
+        lc.install_program_files(self.previous(), install, prev_program, prev_absent)
+        self.record.parent.mkdir(mode=0o700, exist_ok=True)
+        self.record.write_text(json.dumps({'id': 'x', 'action': 'rollback', 'from': 'v1.1.0', 'to': 'v1.0.0',
+                                           'service_active': True, 'phase': 'staged', 'created_at': 1}))
+        self.assertEqual(self.world.tag(), 'v1.0.0')
+
+    def recover(self):
+        return lc.recover(self.world.install, environ={}, yes=True, ask=lambda prompt: 'y', drain_timeout=60,
+                          sleep=self.world.answering_sleep, clock=self.world.clock, check=lambda: True)
+
+    def test_staged_with_complete_copy_restores_state_and_program_files(self):
+        self.interrupt_rollback_after_install()
+        (self.world.install / 'state' / 'marker.json').write_text('{"half_written": true}\n', encoding='utf-8')
+        self.assertIn('recovered', self.recover())
+        # A staged rollback recovers to the tree it was undoing (v1.1.0), with its state copy put back.
+        self.assertEqual(self.world.tag(), 'v1.1.0')
+        self.assertEqual(self.marker(), '{"before": true}\n', 'a complete copy restores the state')
+        self.assertFalse(self.incoming.exists())
+        self.assertFalse(self.record.exists())
+
+    def test_staged_with_incomplete_copy_discards_it_and_leaves_state_alone(self):
+        self.interrupt_rollback_after_install()
+        (self.incoming / 'STATE' / 'COMPLETE').unlink()
+        (self.world.install / 'state' / 'marker.json').write_text('{"half_written": true}\n', encoding='utf-8')
+        self.assertIn('recovered', self.recover())
+        self.assertEqual(self.world.tag(), 'v1.1.0')
+        self.assertEqual(self.marker(), '{"half_written": true}\n', 'an incomplete copy is never restored')
+        self.assertFalse(self.incoming.exists())
+
+    def test_committing_never_restores_state(self):
+        self.record.parent.mkdir(mode=0o700, exist_ok=True)
+        self.record.write_text(json.dumps({'id': 'x', 'action': 'update', 'from': 'v1.0.0', 'to': 'v1.1.0',
+                                           'service_active': False, 'phase': 'committing', 'created_at': 1}))
+        self.service.active = False
+        (self.world.install / 'state' / 'marker.json').write_text('{"after_update": true}\n', encoding='utf-8')
+        lc.recover(self.world.install, environ={}, yes=True, ask=lambda prompt: 'y', drain_timeout=60,
+                   sleep=self.world.answering_sleep, clock=self.world.clock)
+        self.assertEqual(self.world.tag(), 'v1.1.0')
+        self.assertEqual(self.marker(), '{"after_update": true}\n', 'a committed transition keeps the state it produced')
+        self.assertFalse(self.record.exists())
+
+
+if __name__ == '__main__':
+    unittest.main()

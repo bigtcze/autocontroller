@@ -234,6 +234,15 @@ class LifecycleCliTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 1)
         self.assertIn('applies to update only', proc.stderr)
 
+    def test_restore_state_applies_to_rollback_only_and_not_to_recover(self):
+        # #127 2c decision 6: --restore-state is a rollback choice; it is refused on update and never reaches --recover.
+        proc = self.run_cli('update', '--yes', '--restore-state')
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn('--restore-state applies to rollback only', proc.stderr)
+        proc = self.run_cli('rollback', '--yes', '--recover', '--restore-state')
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn('does not apply to --recover', proc.stderr)
+
     def test_update_uses_no_token_and_reaches_only_fake_gh(self):
         self.run_cli('update', '--yes', '--health-seconds', '0.5', env={'GH_TOKEN': 'secret'})
         self.assertEqual(self.world.refused_calls()[0]['env'], ['GH_TOKEN'])
