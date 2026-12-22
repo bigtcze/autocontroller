@@ -167,8 +167,8 @@ logs and `guest/`.
   when it starts, so a live run would install whatever is newest that day. A V2 `engram_pin_gate` would then refuse,
   and the result would depend on the day. The pinned generation (`BASELINE_ENGRAM` in `vmtest/baseline.py`, archive and
   binary SHA-256 checked) keeps the run deterministic. The seed writes `active.json` and the `checked-boot` marker for
-  the current boot, so `Runtime.startup` skips the lookup. It does not replace v1.1.1's install logic, and the Engram
-  pin text is not changed by this scenario.
+  the current boot, so `Runtime.startup` skips the lookup. v1.1.1's own live lookup and Engram install are therefore
+  not exercised.
 
 **Guest-only exception: the memory grant token.** The seed step `c` passes the short-lived memory grant token to
 `memory.py --token … record` in argv. This is v1.1.1's published CLI, which has no other input path. The exception is

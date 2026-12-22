@@ -55,9 +55,9 @@ ROLE_UNSEEDED = 'explorer'
 # Waits, in seconds at KVM scale (scaled by wait_factor through scenario_fresh._wait). Counted in the budget test.
 UPDATE_SETTLE_SECONDS = 900          # roles present AND runtime and controller active AND _ready, after the update
 PID_STABLE_SECONDS = 15              # two MainPID samples this far apart must match (inside the settled wait)
-# The update, rollback and install run through a login-shell PATH. v1.1.1's install.sh prepends ~/.local/bin and
-# ~/.opencode/bin (its PATH export), so the gh stand-in there would hide the real gh; release_artifacts runs a bare
-# `gh`. An operator's login shell (~/.profile) puts ~/.local/bin first, and the scenario does the same explicitly.
+# PATH for the update and the rollback. release_artifacts runs a bare `gh`, and the only gh in this guest is the stand-in
+# in ~/.local/bin: v1.1.1's install.sh finds it there (it prepends that directory itself) and so installs no real gh. A
+# non-interactive ssh command does not get ~/.local/bin; an operator's login shell does (~/.profile).
 LOGIN_PATH = f'PATH={GUEST_HOME}/.local/bin:$PATH'
 ROLLBACK_SETTLE_SECONDS = 900        # rollback command to settled controller readiness
 BASELINE_READY_SECONDS = 900         # v1.1.1 controller ready after install.sh (b4)

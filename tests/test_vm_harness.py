@@ -343,6 +343,9 @@ class RunnerSemanticsTests(TempDirTest):
     def test_report_records_the_scenario_and_defaults_to_fresh(self):
         self.assertEqual(runner.Report(distro='debian-13').to_dict()['scenario'], 'fresh')
         self.assertEqual(runner.Report(distro='debian-13', scenario='upgrade').to_dict()['scenario'], 'upgrade')
+        ok, data = self._run([runner.Step('a', lambda ctx: 'fine')])
+        self.assertEqual(data['scenario'], 'fresh')
+        self.assertEqual(data['distro'], 'debian-13')
 
     def test_integration_list_is_the_one_of_the_scenario_that_ran(self):
         fresh = runner.Report(distro='debian-13', scenario='fresh').to_dict()['integration']
@@ -361,9 +364,6 @@ class RunnerSemanticsTests(TempDirTest):
         self.assertIn('SHA256 verified', real)
         # No upgrade claim may say the pinned Engram is installed by the first v1.1.1 start (v1.1.1 would look it up).
         self.assertNotIn('installed by managed_runtime', real)
-        ok, data = self._run([runner.Step('a', lambda ctx: 'fine')])
-        self.assertEqual(data['scenario'], 'fresh')
-        self.assertEqual(data['distro'], 'debian-13')
 
 
 class HarnessWiringTests(unittest.TestCase):

@@ -55,7 +55,7 @@ INTEGRATION_BY_SCENARIO['upgrade'] = {
         'Engram v3.7.2 generation pre-seeded (not a live lookup): v1.1.1 always looks up the latest Engram, so its result depends on the day; the pinned generation keeps the run deterministic',
         'Update source: the fixture repository named by config.json update_repository; the real repository is not contacted',
         'GitHub authentication and onboarding against live GitHub: not exercised',
-        'Personal OMO config (preset and three roles, two with model and variant) written by the harness in the accepted format, so the V2 role import has something to read; no provider or model is called',
+        'Personal OMO config (one preset with two roles, one of them with a variant) written by the harness in the accepted format, so the V2 role import has something to read; no provider or model is called',
     ],
 }
 
