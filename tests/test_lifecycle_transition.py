@@ -201,6 +201,9 @@ class TransitionGateTest(Base):
         return self.install / storage.TRANSITION_RECORD
 
 
+START_SERVICE = lc.start_service  # the real function: Base.setUp replaces it with the fake service's
+
+
 class StopFailureTest(Base):
     """#127 E: a failure while the transition stops the service (before anything is installed) leaves no record. When
     the service is no longer active it is started again first; when it is still active (a drain timeout) nothing is
@@ -249,6 +252,22 @@ class StopFailureTest(Base):
                 self.update()
         self.assertIsInstance(ctx.exception.__cause__, lc.LifecycleError)
         self.assertFalse(self.service.active)
+        self.assertFalse(self.record_path.exists(), 'no record may stay')
+
+    def test_a_start_that_times_out_after_a_stop_failure_still_removes_the_record(self):
+        # The real start_service: a systemctl timeout raises inside it, and must read as a failed start.
+        real_stop = self.service.stop
+
+        def stop_then_fail_runtime(units=None):
+            real_stop(units)
+            raise lc.LifecycleError('systemctl stop of the runtime service failed')
+
+        with unittest.mock.patch.object(lc, 'stop_service', side_effect=stop_then_fail_runtime), \
+                unittest.mock.patch.object(lc, 'start_service', START_SERVICE), \
+                unittest.mock.patch.object(lc, 'systemctl', side_effect=lc.LifecycleError('systemctl start timed out')):
+            with self.assertRaisesRegex(lc.LifecycleError, 'runtime service failed; service did not restart; run '
+                                                           r'`autocontroller start`'):
+                self.update()
         self.assertFalse(self.record_path.exists(), 'no record may stay')
 
     def test_empty_message_uses_the_exception_class_name(self):

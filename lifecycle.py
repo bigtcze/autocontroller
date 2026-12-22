@@ -633,10 +633,15 @@ def start_service(units=None) -> bool:
 
     #127 V2 (2b): `units` is the unit set of the tree being started (see tree_units). None keeps the V2 default
     (runtime, then controller) for callers that have no tree, such as the controller's own remove/start paths.
+    A systemctl that cannot run or times out is a failed start too, never an exception: a caller that is undoing a
+    transition must still finish its cleanup.
     """
-    if units is not None and RUNTIME_UNIT not in units:
-        return systemctl('start') == 0  # a tree without the runtime unit (v1.1.x) starts only the controller
-    return systemctl('start', unit=RUNTIME_UNIT) == 0 and systemctl('start') == 0
+    try:
+        if units is not None and RUNTIME_UNIT not in units:
+            return systemctl('start') == 0  # a tree without the runtime unit (v1.1.x) starts only the controller
+        return systemctl('start', unit=RUNTIME_UNIT) == 0 and systemctl('start') == 0
+    except LifecycleError:
+        return False
 
 
 # ---- release download, verification and staging ---------------------------------
