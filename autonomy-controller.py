@@ -2434,7 +2434,7 @@ class ProjectWorker:
             return 75,"paid project dispatch deferred"
         if self.roles_unassigned_reason():
             # #127 slice 2 B1: no paid run while a native role has no model. Nothing is started, so nothing is retried.
-            return 75,"paid project dispatch deferred: native roles without a model"
+            return managed_runtime.PAUSE_EXIT,"paid project dispatch deferred: native roles without a model"
         if self.recovery_request_pending():
             # No new run while an operator request waits: nothing was started, so no retry or handoff applies.
             raise RecoveryInterrupted("operator recovery request pending; no new run started")
@@ -2640,6 +2640,8 @@ class ProjectWorker:
                 rc,tail=self.run_wrapper(prompt,"selection",0,phase="selection",
                                          timeout_seconds=int(self.global_cfg.get("selection_timeout_seconds",900)))
                 if rc:
+                    if rc==managed_runtime.PAUSE_EXIT:
+                        return  # #127 F3: a role or model pause is never a failure, backoff or budget
                     if not self.stop.is_set() and not self.wrapper_failed():
                         self.retry(key,f"orchestrator selection exited {rc}",min_seconds=900)
                     return
@@ -5508,6 +5510,8 @@ class ProjectWorker:
                     self.save_checkpoint(checkpoint)
                 rc,tail=self.run_wrapper(prompt,kind,number)
                 if self.stop.is_set(): return
+                if rc==managed_runtime.PAUSE_EXIT:
+                    return  # #127 F3: a role or model pause is never a failure, backoff, budget or handoff
                 if rc:
                     defer=self.wrapper_failed()
                     if not defer or (rc==124 and not self.quota_blocked()):
@@ -5819,6 +5823,8 @@ class ProjectWorker:
                     self.save_checkpoint(checkpoint)
                 rc,tail=self.run_wrapper(prompt,kind,number,phase="repair")
                 if self.stop.is_set(): return
+                if rc==managed_runtime.PAUSE_EXIT:
+                    return  # #127 F3: a role or model pause is never a failure, backoff, budget or handoff
                 if rc:
                     if not self.wrapper_failed():
                         self.retry(key,f"Main CI repair exited {rc}",min_seconds=900)

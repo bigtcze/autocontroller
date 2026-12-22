@@ -12,6 +12,7 @@ import urllib.parse
 from contextlib import contextmanager, nullcontext
 from pathlib import Path, PurePosixPath
 
+import managed_runtime
 import storage
 from ai_quota import QUOTA_ERROR_TYPES, paid_admission, project_attribution, ref_identity, variant_of
 
@@ -2455,6 +2456,14 @@ def main():
         )
         finish_recovery(session_id, marker)
 
+    except RoleUnassigned as exc:
+        # #127 slice 2 F3: a pause, not a failure. Refused before any marker, session or model request; the caller
+        # defers without counting anything and rechecks on its normal poll.
+        log(
+            "PAUSED: "
+            + str(exc)
+        )
+        sys.exit(managed_runtime.PAUSE_EXIT)
     except Exception as exc:
         log(
             "BLOCKED: "

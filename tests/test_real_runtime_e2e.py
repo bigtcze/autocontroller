@@ -28,6 +28,7 @@ import controller_db as cdb
 import e2e_github
 import management as mgmt
 import memory
+import managed_runtime
 import native_agents
 import storage
 
@@ -474,7 +475,7 @@ class ResumeTests(_Base):
         self._no_model_root()
         self.rt.fixture.script({'text': 'NEVER-REQUESTED'})
         result = self.rt.wrapper(title='NM', prompt='long task')
-        self.assertEqual(result.returncode, 78, result.stdout + result.stderr)
+        self.assertEqual(result.returncode, managed_runtime.PAUSE_EXIT, result.stdout + result.stderr)
         self.assertIn('native roles without a model', result.stdout + result.stderr)
         self.assertEqual(len(self.rt.fixture.requests), 0, 'no request reached the fixture')
         self.assertIsNone(cdb.read_marker(self.rt.base, 'alpha'), 'the refusal writes no marker')
@@ -486,7 +487,7 @@ class ResumeTests(_Base):
         self._no_model_root()
         self.rt.fixture.script({'text': 'NEVER-REQUESTED'})
         refused = self.rt.wrapper(title='NM', prompt='long task')
-        self.assertEqual(refused.returncode, 78, refused.stdout + refused.stderr)
+        self.assertEqual(refused.returncode, managed_runtime.PAUSE_EXIT, refused.stdout + refused.stderr)
         store = storage.Store(self.rt.base / storage.DB_NAME)
         try:
             with store.write() as tx:
@@ -516,7 +517,7 @@ class ResumeTests(_Base):
         _seed_owned_task(self.rt)
         self.rt.fixture.script({'text': 'NEVER-REQUESTED'})
         result = self.rt.wrapper(title='NU', prompt='long task')
-        self.assertEqual(result.returncode, 78, result.stdout + result.stderr)
+        self.assertEqual(result.returncode, managed_runtime.PAUSE_EXIT, result.stdout + result.stderr)
         self.assertIn('fixer', result.stdout + result.stderr)
         self.assertEqual(len(self.rt.fixture.requests), 0, 'no request reached the fixture')
         self.assertIsNone(cdb.read_marker(self.rt.base, 'alpha'))

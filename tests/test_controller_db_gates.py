@@ -475,7 +475,8 @@ class NativeRoleDispatchTests(unittest.TestCase):
         with mock.patch.object(self.ctl.subprocess, "Popen", side_effect=AssertionError("a process started")) as popen, \
              mock.patch.object(self.worker, "retry", side_effect=AssertionError("a retry was counted")) as retry:
             rc, _tail = self.worker.run_wrapper("prompt", "issue", 12)
-            self.assertEqual(rc, 75)
+            # #127 F3: the role pause uses the shared pause code (76), not the generic defer code (75).
+            self.assertEqual(rc, self.ctl.managed_runtime.PAUSE_EXIT)
             self.assertTrue(self.worker.wrapper_failed(), "the caller defers: nothing is counted as a failure")
         popen.assert_not_called()
         retry.assert_not_called()
@@ -492,8 +493,34 @@ class NativeRoleDispatchTests(unittest.TestCase):
         with mock.patch.object(self.worker, "observe_pending", return_value=stopped), \
              mock.patch.object(self.worker, "retry", side_effect=AssertionError("a retry was counted")):
             rc, _tail = self.worker.run_wrapper("prompt", "issue", 12)
-            self.assertEqual(rc, 75)
+            self.assertEqual(rc, self.ctl.managed_runtime.PAUSE_EXIT)  # #127 F3: the pause code, not the generic 75
             self.assertTrue(self.worker.wrapper_failed(), "a held marker with unassigned roles is deferred, not failed")
+
+    def test_f3_the_pause_code_is_one_shared_constant(self):
+        # The wrapper and the controller use the same number, defined once in managed_runtime.
+        import managed_runtime
+        self.assertEqual(managed_runtime.PAUSE_EXIT, 76)
+        self.assertEqual(self.ctl.managed_runtime.PAUSE_EXIT, 76)
+
+    def test_f3_a_pause_on_a_held_recovery_root_does_not_consume_the_recovery_budget(self):
+        # #127 slice 2 F3: the recovery budget counts admitted same-root attempts only. A pause (76) starts nothing, so
+        # the count, the evidence signature and any fresh-root request stay exactly as they were.
+        self.assign([])
+        cdb.seed_marker(self.state, "app", {"session_id": "ses_held", "agent": "orchestrator",
+                                            "model": "fixture/fixture", "title": "held", "status": "running",
+                                            "resume_attempts": 1})
+        record = {"task": "issue:12", "phase": "code", "evidence": {"head": "a" * 40, "status": "sig-1"}, "count": 1}
+        self.worker.set_recovery_record(dict(record))
+        before = self.worker.recovery_record()
+        with mock.patch.object(self.worker, "count_recovery_attempt",
+                               side_effect=AssertionError("a pause was counted as a recovery attempt")), \
+             mock.patch.object(self.worker, "admit_recovery",
+                               side_effect=AssertionError("a pause was admitted to the recovery budget")), \
+             mock.patch.object(self.worker, "request_fresh_root",
+                               side_effect=AssertionError("a pause requested a fresh root")):
+            rc, _tail = self.worker.run_wrapper("prompt", "issue", 12, phase="code")
+        self.assertEqual(rc, self.ctl.managed_runtime.PAUSE_EXIT)
+        self.assertEqual(self.worker.recovery_record(), before, "the pause leaves the recovery budget untouched")
 
     def test_a_default_model_clears_the_pause(self):
         self.assign([], default="fixture/fixture")

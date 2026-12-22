@@ -279,6 +279,44 @@ class BootstrapBlocksOrdinaryWork(ControllerCase):
         self.agent.assert_not_called()
 
 
+class WrapperPauseIsNotAFailure(ControllerCase):
+    """#127 slice 2 F3: a wrapper exit 76 (role unassigned or model unavailable) is a pause at every dispatch.
+
+    The wrapper is replaced by a fake that exits 76 and starts no model work. The real _cycle and its rc handling run.
+    Nothing is counted: no retry, no backoff, no handoff, no GitHub write.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.handoffs = self.p(self.w, 'retry', side_effect=AssertionError('a pause was counted as a failure'))
+        self.items.return_value = [board_item(OTHER)]
+        self.p(self.w, 'related_pr', return_value=None)
+        self.p(self.w, 'review_evidence', return_value=(None, 'no trusted evidence', None))
+
+    def test_a_code_pause_with_exit_76_counts_nothing_and_writes_nothing_to_github(self):
+        self.w.save_checkpoint({'kind': 'issue', 'number': OTHER, 'url': issue_url(OTHER), 'phase': 'code',
+                                'started': time.time()})
+        self.agent.side_effect = None
+        self.agent.return_value = (76, 'native role has no usable model')
+        self.w._cycle('issue', OTHER, issue_url(OTHER), board_item(OTHER))
+        self.handoffs.assert_not_called()
+        self.assertEqual(self.w.retry_map(), {}, 'a pause writes no retry or backoff')
+        self.assertEqual(self.w.db.load_notices(self.w.name).get('retry:issue:%d' % OTHER), None,
+                         'a pause writes no retry notice')
+
+    def test_the_pause_notice_names_the_role_and_the_model_and_is_written_once(self):
+        cdb.clear_roles(self.root / 'state' / 'controller.db')
+        reason = self.w.roles_unassigned_reason()
+        self.assertIn('orchestrator', reason)
+        notices = self.w.db.load_notices(self.w.name)
+        message = notices['roles-unassigned']['message']
+        self.assertIn('orchestrator', message)
+        self.assertIn('roles set', message)
+        before = notices['roles-unassigned']['at']
+        self.w.roles_unassigned_reason()
+        self.assertEqual(self.w.db.load_notices(self.w.name)['roles-unassigned']['at'], before, 'one notice, not one per check')
+
+
 class NativeRolePauseKeepsEvidence(ControllerCase):
     """#127 slice 2 F3/D2: a paused code cycle (native role without a model) must not touch the stored Oracle evidence.
 

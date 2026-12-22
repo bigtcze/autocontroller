@@ -60,6 +60,10 @@ DEFAULT_MCP_SERVERS = {
 SHELL_NAME = 'managed-runtime-shell'
 PASSTHROUGH_REFUSED = frozenset({'serve', 'web', 'service', 'upgrade', 'uninstall'})
 EXIT_UNAVAILABLE = 69
+# #127 slice 2 F3: the wrapper's pause exit. A native role has no usable model, so the run was refused before any
+# marker, session or model request. The controller treats it as a pause (no failure, backoff, budget, handoff or
+# GitHub write) and rechecks on its normal poll. Defined here, once, for both the wrapper and the controller.
+PAUSE_EXIT = 76
 # The first listening line printed by `opencode serve`; the URL is the loopback address it reports.
 LISTEN_RE = re.compile(r'server listening on (http://127\.0\.0\.1:\d+)')
 LOOPBACK_URL = re.compile(r'http://127\.0\.0\.1:\d+')
