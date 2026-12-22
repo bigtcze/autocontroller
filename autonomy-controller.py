@@ -6261,6 +6261,8 @@ def resolve_opencode(config: dict) -> str:
         LOG.warning("ignoring legacy opencode=%s; using the managed runtime launcher %s", configured, launcher)
         return launcher
     if is_installed_release():
+        if resolved == Path(launcher):
+            return launcher  # main() stores the launcher back into config; re-resolving it is not a foreign value
         LOG.warning("ignoring opencode=%s in an installed release; using the managed runtime launcher %s",
                     configured, launcher)
         return launcher

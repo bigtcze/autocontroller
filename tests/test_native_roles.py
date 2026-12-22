@@ -230,6 +230,22 @@ class OpencodeExecutableRule(unittest.TestCase):
             self.assertEqual(mod.resolve_opencode({'opencode': '/usr/local/bin/opencode'}), self.LAUNCHER)
         self.assertIn('ignoring opencode=/usr/local/bin/opencode in an installed release', logs.output[0])
 
+    def test_an_install_resolves_quietly_when_main_stores_the_launcher_back(self):
+        # main() stores resolve_opencode's result in config and every worker and the probe resolve it again. In an
+        # install that second value is the launcher itself: no warning, and no warning for a config that never set it.
+        with mock.patch.object(mod, 'is_installed_release', return_value=True):
+            with self.assertNoLogs('autonomous-dev', level='WARNING'):
+                config = {}
+                config['opencode'] = mod.resolve_opencode(config)  # as main() does
+                self.assertEqual(mod.resolve_opencode(config), self.LAUNCHER)  # as a worker or the probe does
+                self.assertEqual(mod.resolve_opencode({'opencode': self.LAUNCHER}), self.LAUNCHER)
+        with mock.patch.object(mod, 'is_installed_release', return_value=True), \
+             self.assertLogs('autonomous-dev', level='WARNING') as logs:
+            config = {'opencode': '/usr/local/bin/opencode'}
+            config['opencode'] = mod.resolve_opencode(config)  # a foreign path: one warning, then the launcher
+            self.assertEqual(mod.resolve_opencode(config), self.LAUNCHER)  # the launcher is now quiet
+        self.assertEqual(len(logs.output), 1, logs.output)
+
     def test_an_installed_release_still_fails_closed_on_an_invalid_value(self):
         with mock.patch.object(mod, 'is_installed_release', return_value=True):
             for bad in ('', '   ', 7):
