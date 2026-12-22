@@ -24,9 +24,12 @@ INTEGRATION = {
         'Engram from the pinned runtime bundle (runtime.lock.json, SHA256 verified; installed by managed_runtime)',
         'OpenCode from the pinned runtime bundle, run by autocontroller-runtime.service; no provider, no model session',
         'ast-grep from the pinned runtime bundle (runtime.lock.json, SHA256 verified; installed by managed_runtime)',
+        'AutoController v2.0.0 installed from the packaged release archive built at the checked-out commit (SHA-256 checked in the guest)',
+        'AutoController update to v2.0.1 and rollback to v2.0.0 driven through the web API inside the guest',
     ],
     'stand_in': [
-        'GitHub CLI for controller runtime: deterministic fake, no GitHub API calls',
+        'GitHub CLI for controller runtime: deterministic fake, no GitHub API calls; it serves a read-only release fixture of the candidate archives (example-owner/autocontroller) and refuses everything else',
+        'Update source: the fixture repository named by config.json update_repository; the real repository is not contacted',
         'GitHub authentication and onboarding against live GitHub: not exercised',
     ],
 }

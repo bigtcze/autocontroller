@@ -64,8 +64,9 @@ docker run --rm --device /dev/kvm \
       --artifacts /work/art-debian-13 --packages /work/packages --cache /work/cache --accel auto'
 ```
 
-Drop `--device /dev/kvm` to force TCG. The harness copies the source tree at the start of
-the run, so editing the checkout while a run is in progress is safe.
+Drop `--device /dev/kvm` to force TCG. The harness does not copy the checkout into the guest:
+it installs the packaged `v2.0.0` candidate archive built by `prepare-packages`, so editing the
+checkout while a run is in progress is safe.
 
 ## Accelerator: KVM versus TCG
 
@@ -89,7 +90,7 @@ Steps run in order. The first failure skips later steps. `j` always runs.
 | Step | What it proves |
 |---|---|
 | boot | SSH as `vmadmin` answers using the pinned host key injected through NoCloud |
-| transfer | The source tree (git-tracked and untracked files minus state, config and secrets) reaches `tester` |
+| stage release | The packaged `v2.0.0` candidate archive (built from the checked-out commit by `prepare-packages`) is written to `tester`, its SHA-256 is checked against the digest `load_packages` re-verified, and it is extracted. Every `install.sh` in the run executes from that extracted release directory |
 | a preconditions | Bounded wait (scaled under TCG) until cloud-init's runcmd marker exists, both dpkg locks are free (probed with POSIX `fcntl.lockf`), and `apt-daily`, `apt-daily-upgrade` and `unattended-upgrades` are not active. Then: expected OS release, PID 1 is systemd, git/gh/mise/Engram/OpenCode absent before install |
 | b installer negatives | `install.sh` refuses root and bad arguments with exit 2. The former "OpenCode missing on `PATH`" refusal no longer exists: the installer provisions the pinned OpenCode itself, so that negative was dropped, not replaced |
 | b no opencode stand-in | No stand-in is installed at `~/.opencode/bin/opencode` (the personal-OpenCode location, which the controller never reads). The step asserts that path is absent |
@@ -103,6 +104,12 @@ Steps run in order. The first failure skips later steps. `j` always runs.
 | g upgrade rollback | With the pinned bundle unusable and an older active version forced (`v0.0.1`), the upgrade is refused fail-closed: the controller exits 70, the active generation and its data stay unchanged, no candidate is committed, and the upgrade-failure metric and journal record it. The bundle and the original pin are restored, and the service returns on the pinned runtime |
 | h crash recovery | Killing the Engram process makes the controller exit; systemd restarts it, the startup finishes, and `memory --health` is healthy again |
 | i repeated install | `install.sh` while active is refused; `--install-only` leaves `config.json` and `active.json` byte-identical |
+| k independence | Restarting the web unit keeps the controller and runtime PIDs and changes the web PID; stopping the controller keeps the web and runtime units active with unchanged PIDs; the controller is started again and becomes ready |
+| k no personal setup | No OpenCode binary, config or data directory for `tester` and no `opencode` on `PATH`. Checked again after the update and after the rollback |
+| k fixture and gh | The release fixture (`v2.0.0`, `v2.0.1`, latest `v2.0.1`) is served by the guest `gh` stand-in. `update_repository` in `config.json` (mode `0600`) points at the fixture repository, and the controller restarts |
+| k web sign-in | An admin is created from inside the guest with a password generated at run time, sent on stdin to the stdlib client `vmtest/guest/web_client.py`. The setup token file is removed afterwards |
+| k web update | `GET updates/available` reports `v2.0.1`; `POST updates/update` with that tag returns 202; the transient `autocontroller-update` unit outlives the web restart; the bounded poll ends `completed`; installed VERSION is `v2.0.1`; all three units are active; the transient unit is gone; no `updates/transition.json` or `rollback/incoming` remains |
+| k web rollback | `POST updates/rollback` with `restore_state` false returns to `v2.0.0` with the same checks |
 | j collect | Gathers the journal, unit status, memory state, stand-in logs and cloud-init. Any failed or empty mandatory file fails the step |
 
 ## Real versus stand-in
@@ -115,7 +122,9 @@ Steps run in order. The first failure skips later steps. `j` always runs.
 | systemd user manager, lingering, logout, reboot | Real |
 | Engram release binary | Real, the pinned `engram` v3.7.2 from `runtime.lock.json`, installed by `install.sh` through `managed_runtime.py runtime install` (pinned download, SHA256 verified). `memory.py` only runs the verified bundle copy and never downloads Engram itself |
 | OpenCode | **Real, pinned** OpenCode 2.5.1 from `runtime.lock.json`, run by `autocontroller-runtime.service` (`managed_runtime.py runtime serve`). The suite configures no provider and starts no model session: the managed config holds no provider, provider credentials are dropped from the environment, and the controller's idle cycle on an empty board makes no call (see below). No stand-in is installed |
-| GitHub API used by the controller | **Stand-in** `gh`: answers the Project and pull-request reads it uses, refuses everything else with exit 4 |
+| AutoController release (`v2.0.0` install, `v2.0.1` update) | **Real** packaged archives from `release_artifacts.py build` at the checked-out commit, installed by `install.sh` from the extracted archive |
+| AutoController update source | **Stand-in** `gh` serves a read-only fixture (`example-owner/autocontroller`, `gh_releases.py`) of those archives; the installed `config.json` points at it with `update_repository`. No GitHub request is made |
+| GitHub API used by the controller | **Stand-in** `gh`: answers the Project, pull-request and release reads it uses, refuses everything else with exit 4 |
 | GitHub authentication, onboarding against live GitHub | **Not exercised** |
 
 The installer's capability probe runs `gh project link --help` and
@@ -176,7 +185,8 @@ The cache is keyed by digest, so a changed pin never reuses an old file.
 - Disposable VM only. Passwordless `sudo` exists only inside the guest, for `tester` and
   `vmadmin`; it is never configured on the host.
 - Host commands are limited to `qemu-system-x86_64`, `qemu-img`, `ssh-keygen`, `ssh`, `git`
-  (source archive) and one `urllib` HTTPS download of the pinned image, all as argv lists with timeouts.
+  (`prepare-packages` builds from the checked-out commit) and one `urllib` HTTPS download of the
+  pinned image, all as argv lists with timeouts.
 - The guest SSH forward is bound to `127.0.0.1` only. QEMU has no display and no
   remote graphics. The seed server listens on `127.0.0.1` and serves one fixed
   NoCloud payload. The guest learns the seed URL from the SMBIOS serial
@@ -188,7 +198,8 @@ The cache is keyed by digest, so a changed pin never reuses an old file.
   sensitive local services. A stricter `restrict=on` with a guestfwd for the seed server
   was not adopted, because apt and Engram downloads need general outbound access.
 - Ephemeral keys are generated per run in a temporary directory. No passwords are set.
-- The source archive excludes `.git`, `state/`, `config.json`, lock files, logs and `.env` files.
+- The guest never receives a checkout. It receives only the release archives `release_artifacts.py build` writes
+  from git commit objects, plus the fixture the host builds from them, and the fixture is served by a read-only stand-in.
 
 ## Limits
 
