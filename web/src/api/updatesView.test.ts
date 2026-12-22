@@ -86,6 +86,29 @@ describe('progress records', () => {
     expect(runIsLive({ ...IDLE, lock_held: true } as UpdatesStatusResponse)).toBe(true);
     expect(runIsLive(IDLE)).toBe(false);
   });
+
+  it('counts an unknown or missing unit state as live, and no status as not live (#127 F2)', () => {
+    expect(runIsLive({ ...IDLE, update_unit: { state: 'unknown' } } as UpdatesStatusResponse)).toBe(true);
+    expect(runIsLive({ ...IDLE, update_unit: {} } as UpdatesStatusResponse)).toBe(true);
+    expect(runIsLive(undefined)).toBe(false);
+  });
+
+  it('keeps a launch waiting while the unit is unknown and only an older record exists', () => {
+    // The unit could not be read after the launch: it may be loaded, so the run is not reported as gone.
+    const unknown = { ...IDLE, update_unit: { state: 'unknown' }, record: OLD } as UpdatesStatusResponse;
+    expect(launchOutcome(OLD, true, unknown)).toBe('waiting');
+  });
+
+  it('keeps a launch waiting while a new record reads unknown and the unit may be live', () => {
+    const newUnknown = { ...IDLE, update_unit: { state: 'unknown' }, record: { ...NEW, status: 'unknown' } } as UpdatesStatusResponse;
+    expect(launchOutcome(OLD, true, newUnknown)).toBe('waiting');
+  });
+
+  it('reads an inactive unit with only an older record as gone, and a new completed or failed record as the result', () => {
+    expect(launchOutcome(OLD, true, { ...IDLE, record: OLD } as UpdatesStatusResponse)).toBe('gone');
+    expect(launchOutcome(OLD, true, { ...IDLE, record: { ...NEW, status: 'completed' } } as UpdatesStatusResponse)).toBe('result');
+    expect(launchOutcome(OLD, true, { ...IDLE, record: { ...NEW, status: 'failed' } } as UpdatesStatusResponse)).toBe('result');
+  });
 });
 
 describe('disabled states', () => {

@@ -113,6 +113,49 @@ describe('AutoController panel', () => {
     expect((screen.getByRole('button', { name: 'Roll back' })).hasAttribute('disabled')).toBe(true);
   });
 
+  it('shows only the could-not-check notice when the release request fails with no data (#127 F4)', async () => {
+    renderPanel({
+      'GET /api/v1/updates/status': () => json(IDLE_STATUS),
+      'GET /api/v1/updates/available': () => json({ error: 'github_unavailable', detail: '' }, 503),
+    });
+    expect(await screen.findByText(/Could not check the latest release/)).toBeTruthy();
+    expect(screen.queryByText('Checking the latest release…')).toBeNull();
+    expect(screen.queryByText(/Up to date/)).toBeNull();
+    expect(screen.queryByRole('button', { name: /^Update to/ })).toBeNull();
+  });
+
+  it('shows the latest tag and no update button when newer is unknown (#127 F5)', async () => {
+    renderPanel({
+      'GET /api/v1/updates/status': () => json(IDLE_STATUS),
+      'GET /api/v1/updates/available': () => json({ installed: 'v1.3.0', available: { tag: 'v1.4.0', published_at: null, url: null, notes: '', newer: null }, reason: null }),
+    });
+    expect(await screen.findByText('Could not tell whether v1.4.0 is newer than the installed one. It is not offered for update.')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /^Update to/ })).toBeNull();
+  });
+
+  it('keeps polling through an unknown unit read, then shows the completed result (#127 F2)', async () => {
+    // The server's shape while the unit cannot be read: the unit is unknown and the new record reads unknown too.
+    const unreadable = { ...IDLE_STATUS, update_unit: { state: 'unknown' }, record: { action: 'update', status: 'unknown', started: '2026-12-22T09:00:00Z', to: 'v1.4.0' } };
+    const completed = { ...IDLE_STATUS, update_unit: { state: 'inactive' }, record: { action: 'update', status: 'completed', started: '2026-12-22T09:00:00Z', from: 'v1.3.0', to: 'v1.4.0', message: 'updated' } };
+    let readsAfterLaunch = 0;
+    const { calls } = renderPanel({
+      'GET /api/v1/updates/status': () => {
+        if (!calls.some((call) => call.key === 'POST /api/v1/updates/update')) {
+          return json(IDLE_STATUS); // the baseline before the 202: no record
+        }
+        readsAfterLaunch += 1;
+        // Two unreadable reads keep the launch waiting; the third read has the completed result.
+        return json(readsAfterLaunch >= 3 ? completed : unreadable);
+      },
+      'GET /api/v1/updates/available': () => json(NEWER),
+      'POST /api/v1/updates/update': () => json({ unit: 'autocontroller-update', started: true }, 202),
+    });
+    await userEvent.click(await screen.findByRole('button', { name: 'Update to v1.4.0' }));
+    await userEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Start' }));
+    expect(await screen.findByText(/Completed/, {}, { timeout: 8000 })).toBeTruthy();
+    expect(readsAfterLaunch).toBeGreaterThanOrEqual(3);
+  });
+
   it('shows the server reason for a 409 refusal', async () => {
     renderPanel({
       'GET /api/v1/updates/status': () => json(IDLE_STATUS),

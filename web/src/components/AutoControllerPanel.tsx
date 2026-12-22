@@ -96,7 +96,7 @@ export function AutoControllerPanel({ csrfToken }: { csrfToken: string | null })
         <b>{t('autocontroller.installed')}</b>: {installedTag ?? t('autocontroller.notInstalled')}
       </Text>
 
-      {kind === 'loading' ? <Text size="sm" c="dimmed">{t('autocontroller.checking')}</Text> : null}
+      {kind === 'loading' && !available.isError ? <Text size="sm" c="dimmed">{t('autocontroller.checking')}</Text> : null}
       {kind === 'unavailable' ? (
         <Notice tone="warn">
           {t('autocontroller.couldNotCheck', { reason: available.data?.reason ?? errorText(available.error, t) })}
@@ -108,7 +108,11 @@ export function AutoControllerPanel({ csrfToken }: { csrfToken: string | null })
       {kind === 'current' && release === null && available.data?.available ? (
         <Text size="sm">{t('autocontroller.upToDate', { tag: String((available.data.available as AvailableRelease).tag) })}</Text>
       ) : null}
-      {kind === 'unknown' ? <Notice tone="warn">{t('autocontroller.unknownNewer')}</Notice> : null}
+      {kind === 'unknown' ? (
+        <Notice tone="warn">
+          {t('autocontroller.unknownNewer', { tag: String((available.data?.available as AvailableRelease | undefined)?.tag ?? '') })}
+        </Notice>
+      ) : null}
       {release ? <AvailableDetails release={release} /> : null}
 
       <Group gap="sm">

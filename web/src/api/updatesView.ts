@@ -84,10 +84,17 @@ export function rollbackState(status: UpdatesStatusResponse | undefined) {
 /** The states in which systemd still counts the update unit as loaded (matches the server's LOADED_UNIT_STATES). */
 const LOADED = ['activating', 'active', 'deactivating', 'reloading'];
 
-/** True while a run may be in progress: the unit is loaded, the lock is held or a transition is pending. */
+/**
+ * True while a run may be in progress: the unit is loaded, its state is unknown (it could not be read, so it may be
+ * loaded), the state is missing, the lock is held or a transition is pending. No status at all is not live.
+ */
 export function runIsLive(status: UpdatesStatusResponse | undefined): boolean {
-  const state = (status?.update_unit as { state?: string } | undefined)?.state ?? '';
-  return LOADED.includes(state) || status?.lock_held === true || status?.transition_pending === true;
+  if (!status) {
+    return false;
+  }
+  const state = (status.update_unit as { state?: string } | undefined)?.state;
+  const unitMayBeLoaded = state === undefined || state === '' || state === 'unknown' || LOADED.includes(state);
+  return unitMayBeLoaded || status.lock_held === true || status.transition_pending === true;
 }
 
 export type LaunchOutcome = 'waiting' | 'result' | 'gone';
@@ -95,7 +102,8 @@ export type LaunchOutcome = 'waiting' | 'result' | 'gone';
 /**
  * What a launch has shown so far. `fresh` is true only after a status read that started after the 202, so a stale
  * snapshot (taken before the unit existed) is never read as "gone". A record counts as this run's result only when
- * its `started` differs from the record seen before the launch; an older record is never the result.
+ * its `started` differs from the record seen before the launch; an older record is never the result. A new record
+ * still being written (`running`, or `unknown` while the run may be live) keeps the launch waiting, so polling goes on.
  */
 export function launchOutcome(before: ProgressRecord | null, fresh: boolean, status: UpdatesStatusResponse | undefined): LaunchOutcome {
   if (!status || !fresh) {
@@ -103,7 +111,8 @@ export function launchOutcome(before: ProgressRecord | null, fresh: boolean, sta
   }
   const record = status.record as ProgressRecord | null;
   if (isNewRecord(record, before)) {
-    return record?.status === 'running' ? 'waiting' : 'result';
+    const pending = record?.status === 'running' || (record?.status === 'unknown' && runIsLive(status));
+    return pending ? 'waiting' : 'result';
   }
   return runIsLive(status) ? 'waiting' : 'gone';
 }
