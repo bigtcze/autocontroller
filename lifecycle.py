@@ -3504,7 +3504,13 @@ def process_legacy_request(state_dir: Path) -> list[str]:
         path = legacy_request_path(target)
         if not _no_symlink_file(path):
             raise LifecycleError('state/legacy-retire.request is not a regular file; refusing to rewrite it')
-        _write_json(path, dict(request, projects=pending))
+        # #127 V2 2d item 10: the tmp is created exclusively and without following a link (the existing private-file
+        # helper), then renamed over the request. A leftover tmp from an earlier crash is removed only when it is a file.
+        tmp = path.with_name(f'.{path.name}.tmp')
+        if tmp.is_symlink() or tmp.is_file():
+            tmp.unlink()
+        _write_exclusive(tmp, dict(request, projects=pending))
+        os.replace(tmp, path)
     else:
         remove_legacy_request(target)
     return lines

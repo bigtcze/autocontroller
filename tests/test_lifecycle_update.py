@@ -1427,6 +1427,23 @@ class LegacyProcessTest(unittest.TestCase):
         self.assertTrue(any('no longer matches' in line for line in lines))
         self.assertFalse(lc.legacy_request_path(self.target).exists())  # a stale request is consumed, harmlessly
 
+    def test_the_rewrite_never_writes_through_a_symlink_at_the_tmp_path(self):
+        # #127 V2 2d item 10: a kept entry rewrites the request through a tmp file; a link planted there must not be
+        # followed, so the file it names keeps its content.
+        identity = self.seed('alpha')
+        self.request(identity)
+        victim = self.target / 'victim.txt'
+        victim.write_text('untouched')
+        tmp = lc.legacy_request_path(self.target).with_name(f'.{lc.LEGACY_RETIRE_REQUEST}.tmp')
+        tmp.symlink_to(victim)
+        with mock.patch.object(lc, 'guard_liveness', return_value='unknown'):
+            lc.process_legacy_request(self.state)
+        self.assertEqual(victim.read_text(), 'untouched')  # the link was never followed
+        request, problem = lc.read_legacy_request(self.target)
+        self.assertIsNone(problem)
+        self.assertEqual(request['projects'][0]['name'], 'alpha')  # the rewrite itself landed on the real request
+        self.assertFalse(tmp.is_symlink())  # the stale link was replaced, not kept
+
     def test_live_or_unknown_guard_keeps_the_marker_and_the_entry(self):
         identity = self.seed('alpha')
         self.request(identity)
