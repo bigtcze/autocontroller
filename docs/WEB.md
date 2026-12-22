@@ -380,7 +380,7 @@ latest release.
 notes as plain text, and the rollback candidate. An update is offered only when GitHub reports the latest release as
 newer; if the check cannot be made, the page says so with the reason and never shows "up to date". The update
 confirmation names the exact tag it starts, and that same tag is sent. A rollback confirmation offers the explicit
-`restore_state` choice only when the server reports it possible; it is off by default. Both actions run on the server in a
+`restore_state` choice only when the server reports it possible; it is off by default. When the kept release is known to have no web unit (a v1.1.x release), the confirmation warns that this rollback stops the web interface and removes it, and that the controller must afterwards be managed from the command line on the server. The status reports `web_unit` for the rollback candidate: `true` or `false` from that release's own program set, and `null` when it cannot be read, in which case the page claims neither. Both actions run on the server in a
 transient unit, and the page reads their progress back from the server's record of this launch. An older record is never
 shown as the result of a new launch. Both actions are disabled while another lifecycle action holds the lock or a
 transition is pending. Progress polling survives a short web outage or restart, and a reload while an update is running
@@ -423,7 +423,7 @@ python3 management.py web-env verify      # offline check that the venv imports 
 `install.sh` builds the same venv, links `autocontroller-web.service` into the user unit directory, and **enables and starts**
 the web unit (outside `--install-only`). A failure to enable or start it prints a warning and never blocks the
 controller. Under `--install-only` the installer only restarts a running web unit (`systemctl --user try-restart`) and
-never enables it. When an update adds the web unit to an install that lacks it, the update links the unit, runs `systemctl --user daemon-reload`, and runs `systemctl --user enable --now autocontroller-web.service`. If either fails, the update still succeeds and prints a warning with the command to run by hand.
+never enables it. When an update adds the web unit to an install that lacks it, the update links the unit, runs `systemctl --user daemon-reload`, and runs `systemctl --user enable --now autocontroller-web.service`. If either fails, the update still succeeds and prints a warning with the command to run by hand. A committed rollback to a release that lacks the web unit does the reverse: it stops the web unit, removes its unit link and enablement link, and reloads systemd, so the web interface ends (see [OPERATIONS.md](OPERATIONS.md#rollback-with-rollback)).
 `python3-venv` is a prerequisite for the venv build, including for `--install-only`; on Debian and
 Ubuntu install it with `apt-get install python3-venv`. The venv build downloads the hash-pinned wheels from PyPI. It runs
 pip with `--isolated`, which ignores pip configuration (`pip.conf`) and pip environment variables such as
