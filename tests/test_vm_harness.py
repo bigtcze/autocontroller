@@ -1061,6 +1061,59 @@ def _status_doc(action, status, started, unit, *, lock=False, installed='v2.0.0'
                        'started': started, 'finished': started + 1}}
 
 
+class _ScriptedShowSsh:
+    """Answers `systemctl --user show <unit> -p ActiveState` from a per-call script of (returncode, stdout)."""
+
+    def __init__(self, script):
+        self.script = list(script)
+        self.calls = 0
+
+    def run(self, user, remote, *, timeout, check=True, stdin=None):
+        self.calls += 1
+        rc, out = self.script.pop(0) if self.script else (255, b'')
+        return subprocess.CompletedProcess(remote, rc, stdout=out, stderr=b'ssh: connect failed')
+
+
+class TransientUnitReadTests(unittest.TestCase):
+    """R2: a failed systemctl read is not 'not loaded'; the post-terminal check is a bounded wait."""
+
+    def _ctx(self, ssh):
+        from vmtest import scenario_fresh
+        ctx = runner.Context(distro='debian-13', repo_root=ROOT, artifacts=Path(tempfile.mkdtemp(prefix='vmtest-unit-')))
+        ctx.ssh = ssh
+        ctx.data['wait_factor'] = 1
+        return scenario_fresh, ctx
+
+    def test_failed_read_is_an_error_not_a_quiet_unloaded_unit(self):
+        scenario_fresh, ctx = self._ctx(_ScriptedShowSsh([(255, b'')]))
+        with self.assertRaisesRegex(ScenarioAbort, 'state is unknown'):
+            scenario_fresh._transient_loaded(ctx)
+
+    def test_empty_successful_read_is_also_unknown(self):
+        scenario_fresh, ctx = self._ctx(_ScriptedShowSsh([(0, b'\n')]))
+        with self.assertRaisesRegex(ScenarioAbort, 'state is unknown'):
+            scenario_fresh._transient_loaded(ctx)
+
+    def test_loaded_and_unloaded_states_are_read_as_given(self):
+        scenario_fresh, ctx = self._ctx(_ScriptedShowSsh([(0, b'active\n'), (0, b'inactive\n')]))
+        self.assertTrue(scenario_fresh._transient_loaded(ctx))
+        self.assertFalse(scenario_fresh._transient_loaded(ctx))
+
+    def test_post_terminal_check_waits_for_unload_and_aborts_on_a_failed_read(self):
+        from vmtest import scenario_fresh
+        # The unit is still loaded for two polls, then unloads: the bounded wait accepts it.
+        scenario_fresh_ctx = self._ctx(_ScriptedShowSsh([(0, b'deactivating\n'), (0, b'active\n'), (0, b'inactive\n')]))
+        scenario_fresh, ctx = scenario_fresh_ctx
+        with mock.patch.object(scenario_fresh.time, 'sleep'):
+            scenario_fresh._wait(ctx, lambda: not scenario_fresh._transient_loaded(ctx), 60, 'unload')
+        self.assertEqual(ctx.ssh.calls, 3)
+        # A failed read during the wait aborts at once; it is not taken as unloaded.
+        scenario_fresh, ctx = self._ctx(_ScriptedShowSsh([(0, b'active\n'), (255, b'')]))
+        with mock.patch.object(scenario_fresh.time, 'sleep'), \
+                self.assertRaisesRegex(ScenarioAbort, 'state is unknown'):
+            scenario_fresh._wait(ctx, lambda: not scenario_fresh._transient_loaded(ctx), 60, 'unload')
+
+
 class PollLaunchTests(unittest.TestCase):
     """cmd_poll reads only this launch's terminal record: matching action, start at or after `since`, and a transient
     unit that is no longer loaded. A local 127.0.0.1 server replays a scripted status sequence; an exhausted script is

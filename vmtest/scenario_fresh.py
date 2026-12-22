@@ -160,8 +160,19 @@ def step_web_sign_in(ctx) -> str:
     return 'web admin created from inside the guest (password generated at run time); setup token file removed'
 
 
+def _unit_state_strict(ctx, unit: str) -> str:
+    """ActiveState of a user unit. A failed or empty read is an error, never a state: scenario.user_unit_state
+    returns '' for a failed call, and '' read as 'not loaded' would let a still-running unit pass."""
+    proc = ctx.ssh.run('tester', ['systemctl', '--user', 'show', unit, '-p', 'ActiveState', '--value'],
+                       timeout=60, check=False)
+    state = proc.stdout.decode('utf-8', 'replace').strip()
+    require(proc.returncode == 0 and state != '',
+            f'could not read the ActiveState of {unit} (systemctl rc {proc.returncode}); the state is unknown')
+    return state
+
+
 def _transient_loaded(ctx) -> bool:
-    return user_unit_state(ctx, UPDATE_UNIT, timeout=60) in LOADED
+    return _unit_state_strict(ctx, UPDATE_UNIT) in LOADED
 
 
 def _record(ctx) -> dict | None:
@@ -203,7 +214,8 @@ def _launch_and_wait(ctx, launch: dict, expect_tag: str, what: str, action: str)
     require(version.get('tag') == expect_tag, f'{what}: installed VERSION is not {expect_tag}')
     for unit in (SERVICE, RUNTIME_SERVICE, WEB_SERVICE):
         require(_unit_active(ctx, unit), f'{unit} is not active after the {what}')
-    require(not _transient_loaded(ctx), f'{UPDATE_UNIT} still loaded after the {what}')
+    # The transient unit may still be winding down after the record turned terminal: a bounded wait, not a snapshot.
+    _wait(ctx, lambda: not _transient_loaded(ctx), 60, f'{UPDATE_UNIT} unloaded after the {what}')
     for path in ('updates/transition.json', 'rollback/incoming'):
         require(ssh_out(ctx, 'tester', ['sh', '-c', f'test -e {INSTALL}/{path} && echo yes || echo no']).strip() == 'no',
                 f'{path} present after the {what}')
