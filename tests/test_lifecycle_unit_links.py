@@ -70,6 +70,11 @@ class UnitLinkBase(Base):
         kw.setdefault('web_venv', lambda target, stage: None)
         return super().update(**kw)
 
+    def rollback(self, **kw):
+        # The CLI always passes the real user unit dir to rollback (onboarding.lifecycle_action), so the fixture does too.
+        kw.setdefault('unit_dir', self.unit_dir)
+        return super().rollback(**kw)
+
     def link(self, unit: str) -> Path:
         return self.unit_dir / unit
 
@@ -221,6 +226,62 @@ class ForeignLinkTest(UnitLinkBase):
         self.assertEqual(self.service.verbs, [])
         self.assertEqual(Path(os.readlink(self.link(WEB))), elsewhere, 'the foreign link is left as it was')
         self.assertEqual(self.world.tag(), 'v1.0.0')
+
+
+class ForeignControllerUnitTest(UnitLinkBase):
+    """#127 R8: the controller unit (autocontroller.service) at unit_dir must be absent or this install's. A foreign
+    one refuses before any stop, in update, rollback and recover. An absent one is allowed."""
+
+    def foreign_controller_unit(self):
+        self.unit_dir.mkdir(exist_ok=True)
+        elsewhere = self.world.install.parent / 'other-controller.service'
+        elsewhere.write_text('[Unit]\n', encoding='utf-8')
+        os.symlink(elsewhere, self.unit_dir / lc.UNIT)
+        return elsewhere
+
+    def test_update_refuses_a_foreign_controller_unit_before_any_stop(self):
+        self.make_v1_1_1_install()
+        elsewhere = self.foreign_controller_unit()
+        with self.assertRaisesRegex(lc.LifecycleError, 'is not this install'):
+            self.update()
+        self.assertEqual(self.service.verbs, [], 'refused before any stop')
+        self.assertEqual(self.world.tag(), 'v1.0.0')
+        self.assertEqual(Path(os.readlink(self.link(lc.UNIT))), elsewhere, 'the foreign link is left as it was')
+
+    def test_rollback_refuses_a_foreign_controller_unit_before_any_stop(self):
+        self.update()
+        self.service.verbs.clear()
+        self.foreign_controller_unit()
+        with self.assertRaisesRegex(lc.LifecycleError, 'is not this install'):
+            self.rollback()
+        self.assertEqual(self.service.verbs, [], 'refused before any stop')
+        self.assertEqual(self.world.tag(), 'v1.1.0')
+
+    def test_recover_refuses_a_foreign_controller_unit_before_any_stop(self):
+        # A staged transition: the record and incoming exist, and the controller unit at unit_dir belongs to another
+        # install. Recover refuses before stopping, and keeps the record and incoming.
+        self.make_v1_1_1_install()
+        self.update()
+        self.service.verbs.clear()
+        self.foreign_controller_unit()
+        install = self.world.install
+        record = install / storage.TRANSITION_RECORD
+        record.parent.mkdir(parents=True, exist_ok=True)
+        record.write_text(json.dumps({'id': 'x', 'action': 'update', 'from': 'v1.0.0', 'to': 'v1.1.0',
+                                      'service_active': True, 'phase': 'committing', 'created_at': 1}))
+        with self.assertRaisesRegex(lc.LifecycleError, 'is not this install'):
+            lc.recover(install, environ={}, yes=True, ask=lambda prompt: 'y', drain_timeout=60,
+                       sleep=self.world.answering_sleep, clock=self.world.clock, check=lambda: True,
+                       unit_dir=self.unit_dir)
+        self.assertEqual(self.service.verbs, [], 'refused before any stop')
+        self.assertTrue(record.exists(), 'the record is kept')
+
+    def test_absent_controller_unit_is_allowed(self):
+        self.make_v1_1_1_install()
+        self.unit_dir.mkdir(exist_ok=True)
+        self.assertFalse(self.link(lc.UNIT).exists() or self.link(lc.UNIT).is_symlink())
+        self.update()
+        self.assertEqual(self.world.tag(), 'v1.1.0')
 
 
 class DaemonReloadFailureTest(UnitLinkBase):

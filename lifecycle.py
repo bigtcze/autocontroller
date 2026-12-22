@@ -900,6 +900,19 @@ def plan_unit_links(unit_dir: Path, target: Path, units) -> list[str]:
     return missing
 
 
+def refuse_foreign_controller_unit(unit_dir: Path | None, target: Path):
+    """#127 R8: `update --install-root DIR` (and rollback and recover) read the user unit dir of the running install. The
+    controller unit (autocontroller.service) at unit_dir must be absent or a link into `target`. A file or a link owned
+    by another install refuses before anything is stopped. Reads only; an absent link is allowed."""
+    if unit_dir is None:
+        return
+    link = unit_dir / UNIT
+    if link.is_symlink() or link.exists():
+        if not _owned_link(link, target):
+            raise UnitLinkConflict(f'{link} exists and is not this install ({target}); refusing before any stop; move it '
+                                   'aside or run the update from the install that owns it')
+
+
 def create_unit_links(unit_dir: Path, target: Path, units) -> list[str]:
     """Create the missing user unit links for `units` (plan_unit_links first). Returns the links this call created.
 
@@ -1780,6 +1793,8 @@ def _transition(target: Path, action: str, source_tree: Path, source_program: di
         raise LifecycleError(f'{action} refused before any stop: {exc}') from exc
     new_units = tree_units(source_program)
     old_units = tree_units(current)
+    # #127 R8: a controller unit that another install owns refuses before anything is stopped.
+    refuse_foreign_controller_unit(unit_dir, target)
     # Pre-stop: a foreign file or link at a unit path this tree declares refuses before anything is stopped (item 3).
     # The controller unit is linked by install.sh and never by a transition, so only the other declared units are linked.
     link_units = tuple(unit for unit in new_units if unit != UNIT)
@@ -2228,6 +2243,9 @@ def recover(target: Path, *, yes: bool = False, environ, ask=input, drain_timeou
             _remove(aside)
             append_history(target, {'action': 'rollback', 'from': version, 'to': version, 'result': 'recovered'})
             return 'removed the leftover previous.old; the transition had already completed'
+        # #127 R8: a controller unit that another install owns refuses before anything is changed or stopped, in both the
+        # committing and the staged branch.
+        refuse_foreign_controller_unit(unit_dir, target)
         if doc is not None and doc['phase'] == 'committing':
             # Changes no program file. Verification and any start happen only for a service that was active.
             active = bool(doc.get('service_active'))
