@@ -34,18 +34,40 @@ import storage  # noqa: E402
 
 OLD_TAG, NEW_TAG = 'v1.1.0', 'v1.2.0'
 # Programs the previous release did not ship. The new onboarding.py imports native_agents at startup.
-NEW_ONLY = ('native_agents.py', 'task_tools.py', 'ast_grep_tools.py')
+NEW_ONLY_FILES = ('native_agents.py', 'task_tools.py', 'ast_grep_tools.py')
+# A directory the previous release did not ship: the new release's program dirs carry it, the old set does not.
+NEW_ONLY_DIR = 'newdir'
+NEW_ONLY = (*NEW_ONLY_FILES, NEW_ONLY_DIR)
 OLD_MARK = b'\n# previous release (test stand-in)\n'
 # (label, the last file the copy finishes before the process dies). github_api.py is the executable copied just
-# before onboarding.py, so stopping after it is "before onboarding.py".
+# before onboarding.py. PROGRAM.json is the generated file copied before BUNDLE.json, and the link is created after
+# the copy, so the point after PROGRAM.json has no runtime link yet.
 POINTS = (
     ('before onboarding.py', 'github_api.py'),
     ('just after onboarding.py', 'onboarding.py'),
     ('just after lifecycle.py', 'lifecycle.py'),
     ('after management.py, before runtime.lock.json', 'management.py'),
     ('just after VERSION', 'VERSION'),
+    ('after PROGRAM.json, before the runtime link', 'PROGRAM.json'),
+    # The directories are copied last, each staged and renamed into place, so the new-only directory is a leftover here.
+    ('after the new-only directory is in place', NEW_ONLY_DIR),
 )
+# A user unit dir is $HOME/.config/systemd/user (unit_and_bin_dirs). Like systemd, `stop` on a unit that has no unit
+# file fails with exit 5, and `show` on it reports inactive with exit 0. The runtime unit exists only once its link does.
 FAKE_SYSTEMCTL = """#!/bin/sh
+UNIT_DIR="$HOME/.config/systemd/user"
+UNIT=""
+for arg in "$@"; do UNIT="$arg"; done
+case "$UNIT" in
+  autocontroller-runtime.service)
+    if [ ! -e "$UNIT_DIR/$UNIT" ]; then
+      case "$*" in
+        *" show "*) printf 'ActiveState=inactive\\nSubState=dead\\nMainPID=0\\nNRestarts=0\\n' ;;
+        *" stop "*) echo "Failed to stop $UNIT: Unit $UNIT not loaded." >&2; exit 5 ;;
+      esac
+    fi
+    ;;
+esac
 case "$*" in
   *" show "*) printf 'ActiveState=inactive\\nSubState=dead\\nMainPID=0\\nNRestarts=0\\n' ;;
 esac
@@ -96,9 +118,11 @@ class RouteCase:
     """One temp install and one extracted release, built from real files, before an interrupted update."""
 
     def __init__(self, tmp: Path):
-        self.new = lc.current_program()
+        # The new release is the checkout's real program set plus one directory the old release did not ship.
+        real = lc.current_program()
+        self.new = {'executable': real['executable'], 'data': real['data'], 'dirs': (*real['dirs'], NEW_ONLY_DIR)}
         self.old = {'executable': tuple(n for n in self.new['executable'] if n not in NEW_ONLY),
-                    'data': self.new['data'], 'dirs': self.new['dirs']}
+                    'data': self.new['data'], 'dirs': tuple(d for d in self.new['dirs'] if d != NEW_ONLY_DIR)}
         self.extracted = tmp / 'extracted' / f'autocontroller-{NEW_TAG}'
         self.install = tmp / 'install'
         self.bin = tmp / 'bin'
@@ -138,15 +162,25 @@ class RouteCase:
                           encoding='utf-8')
 
     def interrupt(self, stop_after):
-        """The real install_program_files, killed just after the named file is copied. The order comes from lifecycle."""
-        real = lc._copy
+        """The real install_program_files, killed just after the named file or directory is installed.
+
+        Files go through lifecycle's _copy; directories are staged and renamed into place with os.replace. The order
+        comes from lifecycle itself.
+        """
+        real_copy = lc._copy
+        real_replace = os.replace
 
         def copy(source, dest, mode):
-            real(source, dest, mode)
+            real_copy(source, dest, mode)
             if Path(dest).name == stop_after:
                 raise Interrupted(f'killed just after {stop_after}')
 
-        with mock.patch.object(lc, '_copy', side_effect=copy):
+        def replace(src, dst, *a, **kw):
+            real_replace(src, dst, *a, **kw)
+            if Path(dst).name == stop_after:
+                raise Interrupted(f'killed just after {stop_after}')
+
+        with mock.patch.object(lc, '_copy', side_effect=copy), mock.patch.object(lc.os, 'replace', side_effect=replace):
             try:
                 lc.install_program_files(self.extracted, self.install, self.new)
             except Interrupted:
@@ -166,15 +200,22 @@ class RouteCase:
 class RealTreeRouteTest(unittest.TestCase):
     def assert_mixed(self, case: RouteCase, stop_after):
         """The interrupted install holds exactly the files copied before the stop, from both releases."""
-        order = [*case.new['executable'], *case.new['data'], *ra.GENERATED_FILES]
+        order = [*case.new['executable'], *case.new['data'], *ra.GENERATED_FILES, *case.new['dirs']]
         copied = set(order[:order.index(stop_after) + 1])
         for name in order:
             path = case.install / name
-            if name in copied:
-                if (case.extracted / name).is_file():
-                    self.assertEqual(_sha(path), _sha(case.extracted / name), f'{name} should be the new file')
+            if name in copied and name in case.new['dirs']:
+                # A directory is staged and renamed in place: the copied one matches the new release's tree.
+                self.assertEqual(_tree_digest(path), _tree_digest(case.extracted / name), f'{name} should be the new dir')
+            elif name in copied and (case.extracted / name).is_file():
+                self.assertEqual(_sha(path), _sha(case.extracted / name), f'{name} should be the new file')
+            elif name in copied:
+                # A generated file the new release does not ship (BUNDLE.json) is removed by install_program_files.
+                self.assertFalse(path.exists(), f'{name} is not in the new release, so it should be removed')
             elif name in case.old_sha:
                 self.assertEqual(_sha(path), case.old_sha[name], f'{name} should still be the previous file')
+            elif name in case.new['dirs'] and name in case.old['dirs']:
+                self.assertTrue(path.is_dir(), f'{name} should still be the previous dir')
             else:
                 self.assertFalse(path.exists(), f'{name} should not exist yet')
 
