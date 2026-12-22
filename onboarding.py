@@ -573,7 +573,7 @@ def lifecycle_action(action, args):
         if args.tag: raise ValueError('--tag applies to update only')
         return lifecycle.rollback(ROOT,yes=args.yes,environ=os.environ,health_seconds=args.health_seconds,
                                   drain_timeout=args.drain_timeout,unit_dir=unit_and_bin_dirs()[0],
-                                  restore_state=args.restore_state)
+                                  restore_state=args.restore_state,record=True)
     tag=args.tag
     if tag is not None and not releases.version(tag): raise ValueError('--tag must be a stable vX.Y.Z release')
     # #127 V2: `update --install-root DIR` targets DIR (validated by install_root_arg). Without it, the release this
@@ -587,7 +587,7 @@ def lifecycle_action(action, args):
     return lifecycle.update(target,repo,gh=lifecycle.LiveGitHub(),tag=tag,yes=args.yes,environ=os.environ,
                             health_seconds=args.health_seconds,drain_timeout=args.drain_timeout,unit_dir=unit_dir,
                             enforce_v2_floor=args.install_root is not None,  # plain `update` is unchanged
-                            retire_legacy_sessions=args.retire_legacy_sessions)
+                            retire_legacy_sessions=args.retire_legacy_sessions,record=args.install_root is None)
 
 
 def unit_and_bin_dirs():

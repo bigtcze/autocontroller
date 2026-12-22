@@ -839,6 +839,10 @@ MANAGED_UNITS = (UNIT, RUNTIME_UNIT, WEB_UNIT)  # the units a V2 release may dec
 # writes state under the install root, so a transition must refuse before it stops anything (decision 1).
 APPLY_UNIT = 'autocontroller-apply'
 ONBOARDING_UNIT = 'autocontroller-onboarding'
+# #127 slice 3: the web-started update or rollback (`onboarding.py update|rollback --yes`). It is deliberately NOT in
+# TRANSIENT_UNITS: the transition's own gate (ensure_no_transient_unit) runs inside this unit and must not refuse itself.
+# Launches of apply and onboarding refuse while it is loaded (management._transient_launch).
+UPDATE_UNIT = 'autocontroller-update'
 TRANSIENT_UNITS = (APPLY_UNIT, ONBOARDING_UNIT)
 LOADED_UNIT_STATES = ('activating', 'active', 'deactivating', 'reloading')
 
@@ -1814,7 +1818,8 @@ def update(target: Path, repo: str, *, gh, tag: str | None = None, yes: bool = F
            ask=input, drain_timeout: float = DEFAULT_DRAIN_TIMEOUT, health_seconds: int = 30,
            check=None, sleep=time.sleep, clock=time.monotonic, ready_timeout: float = DEFAULT_READY_TIMEOUT,
            runtime_download=None, web_venv=provision_web_venv, unit_dir: Path | None = None,
-           enforce_v2_floor: bool = False, retire_legacy_sessions: bool = False) -> str:
+           enforce_v2_floor: bool = False, retire_legacy_sessions: bool = False,
+           record: bool = False) -> str:
     """Update target to a release. `enforce_v2_floor` (the CLI's `update --install-root`) refuses an installed release
     older than V2_FLOOR_TAG before anything is stopped; the library default keeps the existing behaviour.
 
@@ -1827,56 +1832,95 @@ def update(target: Path, repo: str, *, gh, tag: str | None = None, yes: bool = F
             + (f'. {LEGACY_RETIRE_CONFIRMATION}' if retire_legacy_sessions else ''),
             yes=yes, ask=ask)
     with operation(target):
-        check_history(target)
-        ensure_no_incoming(target)
-        ensure_no_swap(target)
-        ensure_no_record(target)
-        staging = fresh_staging(target)
-        stage = stage_release(gh, repo, staging, tag)
-        before = installed_version(target)
-        try:
-            refuse_downgrade(target, stage['tag'])
-            # #127 V2 item 4: the floor applies whenever the incoming release is V2, whichever CLI form is used. A
-            # v1.x target keeps the library default, so the v1.0.0 -> v1.1.0 path still works.
-            if enforce_v2_floor or _is_v2(stage['tag']):
-                _refuse_below_v2_floor(target, stage['tag'])
-            if before != stage['tag']:  # an identical release is a no-op below, never a pin conflict
-                engram_pin_gate(target, stage['src'], stage['tag'])  # every update, before any stop (item 4)
-        except LifecycleError:
-            _remove(staging)
-            raise
-        if before == stage['tag']:
-            _remove(staging)
-            return f'already at {before}; nothing to do'
-        # The new release's own list decides what is installed; read and validated before any stop.
-        try:
-            new_program = program_set(stage['src'])
-            # Runtime packages and the web venv are provisioned before any stop or program swap: a failure
-            # changes nothing (NB2 gives the web venv the same failure semantics as the runtime packages).
-            install_runtime_packages(target, stage, repo, gh, runtime_download)
-            web_venv(target, stage)
-        except LifecycleError:
-            _remove(staging)
-            raise
-        try:
-            legacy = _legacy_retirement_plan(target, before, stage['tag'], retire_legacy_sessions)
-            warnings = _transition(target, 'update', stage['src'], new_program, from_tag=before, to_tag=stage['tag'],
-                                   drain_timeout=drain_timeout, health_seconds=health_seconds, check=check,
-                                   sleep=sleep, clock=clock, ready_timeout=ready_timeout, unit_dir=unit_dir,
-                                   legacy_retire=legacy)
-        finally:
-            _remove(staging)
-        # After the committed transition: the units this release added are enabled. Their failures are warnings only,
-        # because the controller update is complete.
-        link_notes = ''.join(f'\nwarning: {w}' for w in (warnings or []))
-        # #127 V2 2d item 3: `--yes` skips the confirmation, so the result itself must say what was not migrated.
-        retired_note = (f'\nlegacy V1.1 session(s) retired for {", ".join(c["name"] for c in legacy)}: their personal '
-                        'OpenCode session history is NOT migrated; the flag confirmed those sessions are stopped (one '
-                        'left running could work on the same checkout); each task restarts in a new managed session '
-                        'from its checkpoint' if legacy else '')
-        migration_note = _v2_migration_note() if _is_pre_v2(before) and _is_v2(stage['tag']) else ''
-        return (f'updated {before or "unknown"} -> {stage["tag"]}{link_notes}{retired_note}{migration_note}'
-                + _web_restart_note(target))
+        if not record:
+            return _update_locked(target, repo, gh=gh, tag=tag, drain_timeout=drain_timeout,
+                                  health_seconds=health_seconds, check=check, sleep=sleep, clock=clock,
+                                  ready_timeout=ready_timeout, runtime_download=runtime_download,
+                                  web_venv=web_venv, unit_dir=unit_dir, enforce_v2_floor=enforce_v2_floor,
+                                  retire_legacy_sessions=retire_legacy_sessions)
+        return _recorded(target, 'update', tag, lambda: _update_locked(
+            target, repo, gh=gh, tag=tag, drain_timeout=drain_timeout, health_seconds=health_seconds,
+            check=check, sleep=sleep, clock=clock, ready_timeout=ready_timeout, runtime_download=runtime_download,
+            web_venv=web_venv, unit_dir=unit_dir, enforce_v2_floor=enforce_v2_floor,
+            retire_legacy_sessions=retire_legacy_sessions))
+
+
+def _recorded(target: Path, action: str, to_tag: str | None, run):
+    """Run one update or rollback under lifecycle.lock with its progress record (#127 slice 3).
+
+    `running` is written before `run` changes anything, so a refusal inside `run` (which stops nothing) also ends as
+    `failed` with its message. A record that cannot be written refuses before anything is stopped. Any exit from `run`
+    (a result or an exception) ends the record as `completed` or `failed`, and the exception is re-raised unchanged.
+    The result line of a successful run is the record's message; it names the tags actually installed.
+    """
+    from_tag = installed_version(target)
+    started = time.time()
+    write_action_record(target, action, 'running', from_tag=from_tag, to_tag=to_tag,
+                        message=f'{action} is running', started=started)
+    try:
+        message = run()
+    except BaseException as exc:
+        write_action_record(target, action, 'failed', from_tag=from_tag, to_tag=to_tag,
+                            message=str(exc) or exc.__class__.__name__, started=started, finished=time.time())
+        raise
+    write_action_record(target, action, 'completed', from_tag=from_tag, to_tag=to_tag, message=message,
+                        started=started, finished=time.time())
+    return message
+
+
+def _update_locked(target: Path, repo: str, *, gh, tag, drain_timeout, health_seconds, check, sleep, clock,
+                   ready_timeout, runtime_download, web_venv, unit_dir, enforce_v2_floor, retire_legacy_sessions) -> str:
+    """The update under lifecycle.lock (taken by update). Returns the result line."""
+    check_history(target)
+    ensure_no_incoming(target)
+    ensure_no_swap(target)
+    ensure_no_record(target)
+    staging = fresh_staging(target)
+    stage = stage_release(gh, repo, staging, tag)
+    before = installed_version(target)
+    try:
+        refuse_downgrade(target, stage['tag'])
+        # #127 V2 item 4: the floor applies whenever the incoming release is V2, whichever CLI form is used. A
+        # v1.x target keeps the library default, so the v1.0.0 -> v1.1.0 path still works.
+        if enforce_v2_floor or _is_v2(stage['tag']):
+            _refuse_below_v2_floor(target, stage['tag'])
+        if before != stage['tag']:  # an identical release is a no-op below, never a pin conflict
+            engram_pin_gate(target, stage['src'], stage['tag'])  # every update, before any stop (item 4)
+    except LifecycleError:
+        _remove(staging)
+        raise
+    if before == stage['tag']:
+        _remove(staging)
+        return f'already at {before}; nothing to do'
+    # The new release's own list decides what is installed; read and validated before any stop.
+    try:
+        new_program = program_set(stage['src'])
+        # Runtime packages and the web venv are provisioned before any stop or program swap: a failure
+        # changes nothing (NB2 gives the web venv the same failure semantics as the runtime packages).
+        install_runtime_packages(target, stage, repo, gh, runtime_download)
+        web_venv(target, stage)
+    except LifecycleError:
+        _remove(staging)
+        raise
+    try:
+        legacy = _legacy_retirement_plan(target, before, stage['tag'], retire_legacy_sessions)
+        warnings = _transition(target, 'update', stage['src'], new_program, from_tag=before, to_tag=stage['tag'],
+                               drain_timeout=drain_timeout, health_seconds=health_seconds, check=check,
+                               sleep=sleep, clock=clock, ready_timeout=ready_timeout, unit_dir=unit_dir,
+                               legacy_retire=legacy)
+    finally:
+        _remove(staging)
+    # After the committed transition: the units this release added are enabled. Their failures are warnings only,
+    # because the controller update is complete.
+    link_notes = ''.join(f'\nwarning: {w}' for w in (warnings or []))
+    # #127 V2 2d item 3: `--yes` skips the confirmation, so the result itself must say what was not migrated.
+    retired_note = (f'\nlegacy V1.1 session(s) retired for {", ".join(c["name"] for c in legacy)}: their personal '
+                    'OpenCode session history is NOT migrated; the flag confirmed those sessions are stopped (one '
+                    'left running could work on the same checkout); each task restarts in a new managed session '
+                    'from its checkpoint' if legacy else '')
+    migration_note = _v2_migration_note() if _is_pre_v2(before) and _is_v2(stage['tag']) else ''
+    return (f'updated {before or "unknown"} -> {stage["tag"]}{link_notes}{retired_note}{migration_note}'
+            + _web_restart_note(target))
 
 
 def _is_pre_v2(tag: str | None) -> bool:
@@ -1908,7 +1952,7 @@ RESTORE_STATE_CONFIRMATION = ('Roll back to the previous release and put back it
 def rollback(target: Path, *, yes: bool = False, environ, ask=input, drain_timeout: float = DEFAULT_DRAIN_TIMEOUT,
              health_seconds: int = 30, check=None, sleep=time.sleep, clock=time.monotonic,
              ready_timeout: float = DEFAULT_READY_TIMEOUT, unit_dir: Path | None = None,
-             restore_state: bool = False) -> str:
+             restore_state: bool = False, record: bool = False) -> str:
     """Roll back to the kept previous release (decision 6).
 
     A previous release that reads the current controller.db is a program swap only: the current state is kept, and a
@@ -1924,28 +1968,61 @@ def rollback(target: Path, *, yes: bool = False, environ, ask=input, drain_timeo
     if not previous.is_dir():
         raise LifecycleError('no previous release is kept; nothing to roll back to')
     with operation(target):
-        check_history(target)
-        ensure_no_swap(target)
-        before = installed_version(target)
-        target_version = _read_json(previous / 'VERSION')
-        target_tag = target_version.get('tag') if isinstance(target_version, dict) else None
-        # Every read that can refuse happens before the service is stopped.
-        prev_program, prev_absent = snapshot_program(previous)
-        state_source = None
-        if restore_state:
-            state_source = _previous_state_copy(previous)
-        # #127 V2 2d: a leftover request is removed in _transition, after the stop and its refusal checks, so a refused
-        # rollback keeps it (item 6). A rollback that proceeds runs the previous controller, which ignores the request.
-        warnings = _transition(target, 'rollback', previous, prev_program, source_absent=prev_absent,
-                               from_tag=before, to_tag=target_tag, drain_timeout=drain_timeout,
-                               health_seconds=health_seconds, check=check, sleep=sleep, clock=clock,
-                               ready_timeout=ready_timeout, unit_dir=unit_dir, state_source=state_source)
-        return (f'rolled back {before or "unknown"} -> {target_tag or "unknown"}'
-                + ''.join(f'\nwarning: {w}' for w in (warnings or [])) + _web_restart_note(target))
+        if not record:
+            return _rollback_locked(target, previous, drain_timeout=drain_timeout,
+                                    health_seconds=health_seconds, check=check, sleep=sleep, clock=clock,
+                                    ready_timeout=ready_timeout, unit_dir=unit_dir, restore_state=restore_state)
+        return _recorded(target, 'rollback', installed_version(previous), lambda: _rollback_locked(
+            target, previous, drain_timeout=drain_timeout, health_seconds=health_seconds, check=check,
+            sleep=sleep, clock=clock, ready_timeout=ready_timeout, unit_dir=unit_dir, restore_state=restore_state))
+
+
+def _rollback_locked(target: Path, previous: Path, *, drain_timeout, health_seconds, check, sleep, clock,
+                     ready_timeout, unit_dir, restore_state) -> str:
+    """The rollback under lifecycle.lock (taken by rollback). Returns the result line."""
+    check_history(target)
+    ensure_no_swap(target)
+    before = installed_version(target)
+    target_version = _read_json(previous / 'VERSION')
+    target_tag = target_version.get('tag') if isinstance(target_version, dict) else None
+    # Every read that can refuse happens before the service is stopped.
+    prev_program, prev_absent = snapshot_program(previous)
+    state_source = None
+    if restore_state:
+        state_source = _previous_state_copy(previous)
+    # #127 V2 2d: a leftover request is removed in _transition, after the stop and its refusal checks, so a refused
+    # rollback keeps it (item 6). A rollback that proceeds runs the previous controller, which ignores the request.
+    warnings = _transition(target, 'rollback', previous, prev_program, source_absent=prev_absent,
+                           from_tag=before, to_tag=target_tag, drain_timeout=drain_timeout,
+                           health_seconds=health_seconds, check=check, sleep=sleep, clock=clock,
+                           ready_timeout=ready_timeout, unit_dir=unit_dir, state_source=state_source)
+    return (f'rolled back {before or "unknown"} -> {target_tag or "unknown"}'
+            + ''.join(f'\nwarning: {w}' for w in (warnings or [])) + _web_restart_note(target))
 
 
 def _present(path: Path) -> bool:
     return path.exists() or path.is_symlink()
+
+
+# #127 slice 3: the progress record of a web-started update or rollback. It lives under updates/, which no state copy,
+# restore, program swap or prune touches, so it survives both. Written by the CLI action only (never by the web).
+ACTION_RECORD = Path('updates') / 'action.json'
+ACTION_RECORD_SCHEMA = 1
+
+
+def write_action_record(target: Path, action: str, status: str, *, from_tag: str | None, to_tag: str | None,
+                        message: str, started: float, finished: float | None = None):
+    """updates/action.json, atomically, 0600. Only action/from/to/status/message/times: never a secret or a path."""
+    path = target / ACTION_RECORD
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _write_json(path, {'schema': ACTION_RECORD_SCHEMA, 'action': action, 'status': status, 'from': from_tag,
+                       'to': to_tag, 'message': str(message)[:2000], 'started': started, 'finished': finished})
+
+
+def read_action_record(target: Path) -> dict | None:
+    """The progress record, or None when absent or unreadable (a status read never raises for it)."""
+    doc = _read_json(target / ACTION_RECORD)
+    return doc if isinstance(doc, dict) and doc.get('schema') == ACTION_RECORD_SCHEMA else None
 
 
 def _read_record(target: Path) -> dict | None:
