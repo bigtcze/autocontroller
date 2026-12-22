@@ -6233,13 +6233,22 @@ LEGACY_OPENCODE = DEFAULT_HOME / ".opencode" / "bin" / "opencode"
 OPENCODE_LAUNCHER = "managed_runtime.py"
 
 
+def is_installed_release() -> bool:
+    """True when this controller runs from an installed release: a VERSION file sits beside the code.
+
+    A source checkout has no VERSION file (the same distinction lifecycle.refuse_downgrade uses).
+    """
+    version = Path(__file__).resolve().parent / "VERSION"
+    return version.exists() or version.is_symlink()
+
+
 def resolve_opencode(config: dict) -> str:
     """The OpenCode executable every controller path runs: the managed launcher beside this file (#118).
 
-    Production uses the launcher. A configured `opencode` is honored only as an explicit test/dev override,
-    and never when it is the legacy personal default (`~/.opencode/bin/opencode`, the operator's own OpenCode,
-    which the managed runtime must not run): that value is ignored and logged, so an upgraded install switches
-    to the launcher without editing config.json.
+    An installed release always runs the launcher. A configured `opencode` is honored only in a source checkout,
+    as an explicit test/dev override. In an install any other value is ignored and logged, and the legacy personal
+    default (`~/.opencode/bin/opencode`, the operator's own OpenCode) is ignored the same way. Either way an upgraded
+    install switches to the launcher without editing config.json. An invalid value fails closed in both cases.
     """
     launcher = str(Path(__file__).resolve().parent / OPENCODE_LAUNCHER)
     configured = config.get("opencode")
@@ -6250,6 +6259,10 @@ def resolve_opencode(config: dict) -> str:
     resolved = Path(configured).expanduser()
     if resolved == LEGACY_OPENCODE:
         LOG.warning("ignoring legacy opencode=%s; using the managed runtime launcher %s", configured, launcher)
+        return launcher
+    if is_installed_release():
+        LOG.warning("ignoring opencode=%s in an installed release; using the managed runtime launcher %s",
+                    configured, launcher)
         return launcher
     return str(resolved)
 

@@ -2,7 +2,9 @@
 import importlib.util
 import os
 from pathlib import Path
+import tempfile
 import unittest
+from unittest import mock
 
 spec=importlib.util.spec_from_file_location('native_controller',str(Path(__file__).resolve().parents[1]/'autonomy-controller.py'))
 mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(mod)
@@ -216,6 +218,31 @@ class OpencodeExecutableRule(unittest.TestCase):
 
     def test_explicit_test_override_is_honored(self):
         self.assertEqual(mod.resolve_opencode({'opencode': '/tmp/fake-opencode'}), '/tmp/fake-opencode')
+
+    def test_a_checkout_has_no_version_file_so_the_override_is_honored(self):
+        self.assertFalse(mod.is_installed_release())  # this test tree is a source checkout
+        self.assertEqual(mod.resolve_opencode({'opencode': '/tmp/fake-opencode'}), '/tmp/fake-opencode')
+
+    def test_an_installed_release_runs_the_launcher_for_a_non_legacy_absolute_path(self):
+        # An install (VERSION beside the code) ignores a personal binary elsewhere on PATH, with a warning.
+        with mock.patch.object(mod, 'is_installed_release', return_value=True), \
+             self.assertLogs('autonomous-dev', level='WARNING') as logs:
+            self.assertEqual(mod.resolve_opencode({'opencode': '/usr/local/bin/opencode'}), self.LAUNCHER)
+        self.assertIn('ignoring opencode=/usr/local/bin/opencode in an installed release', logs.output[0])
+
+    def test_an_installed_release_still_fails_closed_on_an_invalid_value(self):
+        with mock.patch.object(mod, 'is_installed_release', return_value=True):
+            for bad in ('', '   ', 7):
+                with self.subTest(value=bad), self.assertRaises(mod.ControllerError):
+                    mod.resolve_opencode({'opencode': bad})
+
+    def test_version_beside_the_code_marks_an_install(self):
+        # The real check: a VERSION file in the controller's own directory is an install, its absence a checkout.
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(mod, '__file__', str(Path(tmp) / 'autonomy-controller.py')):
+                self.assertFalse(mod.is_installed_release())
+                (Path(tmp) / 'VERSION').write_text('{}', encoding='utf-8')
+                self.assertTrue(mod.is_installed_release())
 
     def test_empty_or_non_string_value_fails_closed(self):
         for bad in ('', '   ', 7):
