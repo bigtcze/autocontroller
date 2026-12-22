@@ -27,7 +27,7 @@ older or partial run is not evidence for a later candidate.
   redirect to vendor mirrors; integrity comes from the pinned digest, not from the host name.
   Any image that fails the digest is discarded.
 - About 12 GB of free disk space and 2 GB of guest RAM plus host overhead.
-- KVM is optional. Without `/dev/kvm`, the harness uses TCG (software emulation), which is much slower.
+- `/dev/kvm` is required in CI. Locally, `--accel tcg` (software emulation) runs without it; it is much slower and not measured (see below).
 
 ## Run locally
 
@@ -61,10 +61,10 @@ docker run --rm --device /dev/kvm \
     apt-get install -y -q --no-install-recommends qemu-system-x86 qemu-utils \
       openssh-client python3 git ca-certificates ovmf
     cd /src && python3 -m vmtest.harness run --distro debian-13 \
-      --artifacts /work/art-debian-13 --packages /work/packages --cache /work/cache --accel auto'
+      --artifacts /work/art-debian-13 --packages /work/packages --cache /work/cache --accel kvm'
 ```
 
-Drop `--device /dev/kvm` to force TCG. The harness does not copy the checkout into the guest:
+Drop `--device /dev/kvm` and use `--accel tcg` to run locally without KVM. CI always runs `--accel kvm`. The harness does not copy the checkout into the guest:
 it installs the packaged `v2.0.0` candidate archive built by `prepare-packages`, so editing the
 checkout while a run is in progress is safe.
 
@@ -77,15 +77,16 @@ checkout while a run is in progress is safe.
 | Observed full run | about 6 minutes on debian-13 run 8 (local KVM) | not measured; expected much longer |
 | Boot budget | 900 s | 1800 s |
 
-TCG is software emulation and is expected to be several times slower. Its runtime
-has **not** been measured. The bounded waits of the web lifecycle steps (`k`) add a worst case of
-4100 s at KVM scale (about 68 min) and 12300 s at TCG scale (about 205 min). With the existing
-waits and the 1800 s boot budget, the TCG worst case is about 20400 s (340 min), above the
-150-minute job limit. `tests/test_vm_harness.py` reports this as a failing budget check. The
-limit is not raised here: the owner must decide between a longer job, fewer or shorter waits,
-or a KVM-only web lifecycle. If a TCG run exceeds the limit, the job fails and the artifacts are still
-uploaded. The job limit must not be raised silently. Record real TCG timings here
-before relying on them.
+**CI requires KVM.** The `vm` job runs `--accel kvm` and fails at the start of its KVM step when `/dev/kvm`
+is absent. CI does not fall back to TCG. TCG is software emulation, available locally through `--accel tcg`
+only. Its runtime has **not** been measured and is far slower; a TCG run is not evidence for CI.
+
+The worst case is a sum of the bounded waits in the code, not a measured runtime. On KVM (scale 1) it is
+8120 s: the 900 s boot budget, 2100 s of existing reboot, readiness and fixed waits, and 5120 s of web
+lifecycle waits (`k` steps: independence, the fixture restart, and two launches each with a record-start
+wait, a 900 s poll, a poll call margin and a 60 s unload wait). That is about 135 min, under the 150-minute
+job limit with 880 s to spare. The budget test in `tests/test_vm_harness.py` reads the accelerator from the
+workflow and fails on `auto` or `tcg`. Only the KVM worst case is checked against the limit.
 
 ## Scenario
 
@@ -214,5 +215,5 @@ The cache is keyed by digest, so a changed pin never reuses an old file.
 - Onboarding against live GitHub is not covered. The harness writes `config.json`
   directly instead of running onboarding.
 - The stand-ins are deterministic and only answer the calls the scenario needs.
-- TCG timings are unmeasured (see above).
+- CI runs KVM only. TCG timings are unmeasured and not a CI option (see above).
 - A GitHub run is evidence only for the commit it ran on.
