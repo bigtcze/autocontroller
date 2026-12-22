@@ -22,7 +22,7 @@ import tempfile
 from pathlib import Path
 from urllib.error import URLError
 
-from . import baseline, cloudinit, fetch, manifest, packages, qemu, runner, scenario, scenario_engram, scenario_persist, ssh, vm
+from . import baseline, cloudinit, fetch, manifest, packages, qemu, runner, scenario, scenario_engram, scenario_fresh, scenario_persist, ssh, vm
 
 ROOT = Path(__file__).resolve().parents[1]
 # Seconds to first SSH answer, bounded per accelerator. TCG is software emulation (roughly
@@ -63,6 +63,12 @@ def fresh_steps() -> list[runner.Step]:
         S('g Engram upgrade rollback', scenario_engram.step_engram_upgrade_rollback),
         S('h Engram crash recovery', scenario_engram.step_engram_crash_recovery),
         S('i repeated install', scenario_engram.step_repeated_install),
+        S('k independence of web, controller and runtime units', scenario_fresh.step_independence),
+        S('k no personal OpenCode setup for tester', scenario_fresh.step_no_personal_setup),
+        S('k release fixture and guest gh, update_repository set', scenario_fresh.step_release_fixture),
+        S('k web sign-in from inside the guest', scenario_fresh.step_web_sign_in),
+        S('k web update to v2.0.1 through updates/update', scenario_fresh.step_update_to_next),
+        S('k web rollback to v2.0.0 through updates/rollback', scenario_fresh.step_rollback_to_previous),
         S('j collect logs', scenario_engram.step_collect_logs, collect=True),
     ]
 
