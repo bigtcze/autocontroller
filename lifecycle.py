@@ -1691,6 +1691,10 @@ def _transition(target: Path, action: str, source_tree: Path, source_program: di
             post_stop = sc.plan(target)
         except sc.StateCopyError as exc:
             raise LifecycleError(f'{action} refused after the stop: {exc}') from exc
+        if action == 'rollback':
+            # #127 V2 2d item 6: the previous controller ignores a request, and a leftover one must not survive into it
+            # (it would block a later V2 update's exclusive write). Removed only once the rollback is past its refusals.
+            remove_legacy_request(target)
         snapshot(target, target / storage.ROLLBACK_INCOMING, current, state_entries=post_stop)
         if legacy_retire:
             # After the snapshot: the copy never holds the request. Removed again by every abort below.
@@ -1903,9 +1907,8 @@ def rollback(target: Path, *, yes: bool = False, environ, ask=input, drain_timeo
         state_source = None
         if restore_state:
             state_source = _previous_state_copy(previous)
-        # #127 V2 2d: a rollback runs the previous controller, which ignores the request. A request left by an earlier
-        # update must not survive into it, or a later V2 update's exclusive write would be blocked by it.
-        remove_legacy_request(target)
+        # #127 V2 2d: a leftover request is removed in _transition, after the stop and its refusal checks, so a refused
+        # rollback keeps it (item 6). A rollback that proceeds runs the previous controller, which ignores the request.
         warnings = _transition(target, 'rollback', previous, prev_program, source_absent=prev_absent,
                                from_tag=before, to_tag=target_tag, drain_timeout=drain_timeout,
                                health_seconds=health_seconds, check=check, sleep=sleep, clock=clock,

@@ -43,7 +43,8 @@ GENERATION = re.compile(r'gen-[a-f0-9]{16}')
 EXCLUDED_TOP = frozenset({'web', 'updates'})
 EXCLUDED_NAMES = frozenset({'logs'})
 EXCLUDED_RUNTIME = (('runtime', 'cache'), ('runtime', 'data', 'opencode', 'log'))
-TRANSIENT_NAMES = frozenset({'ready.json', 'drain.request', 'drain.ready'})
+TRANSIENT_NAMES = frozenset({'ready.json', 'drain.request', 'drain.ready',
+                             'legacy-retire.request'})  # #127 V2 2d: a transition's request is never part of a copy
 TRANSIENT_SUFFIXES = ('.lock', '.pid', '.log', '-wal', '-shm', '-journal')
 SIDE_FILES = ('-wal', '-shm', '-journal')
 SQLITE_HEADER = b'SQLite format 3\x00'  # the first 16 bytes of every SQLite 3 database file

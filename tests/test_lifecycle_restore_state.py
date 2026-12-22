@@ -190,6 +190,16 @@ class CrossSchemaRollbackTest(StateBase):
         self.write_previous_storage((1,))
         self.assertEqual(self.db_version(), 2)
 
+    def test_a_refused_rollback_keeps_a_leftover_legacy_request(self):
+        # #127 V2 2d item 6: the request is removed only once the rollback passes its refusals, so a refusal keeps it.
+        import lifecycle as lc2
+        lc2.write_legacy_request(self.world.install, 'a1b2c3d4e5f60718', [
+            {'name': 'alpha', 'execution_id': 1, 'session_id': 'ses_a', 'started_at': 1000.0}])
+        with self.assertRaisesRegex(lc.LifecycleError, 'rollback refused: controller.db schema 2'):
+            self.rollback()
+        self.assertTrue((self.world.state_dir / lc2.LEGACY_RETIRE_REQUEST).exists(),
+                        'a refused rollback must leave the request in place')
+
     def test_refused_without_flag_and_the_message_names_the_flag(self):
         with self.assertRaisesRegex(lc.LifecycleError, 'rollback refused: controller.db schema 2') as ctx:
             self.rollback()
