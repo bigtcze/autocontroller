@@ -1331,6 +1331,39 @@ class LegacyUpdateTest(Base):
         self.assertIsNotNone(request, 'a committed update keeps the request for the V2 controller')
         self.assertEqual([p['name'] for p in request['projects']], ['alpha'])
 
+    def test_the_documented_remedy_restores_the_marker_past_an_unusable_request_and_rewrites_it(self):
+        # #127 V2 2d (E2): the remedy for an unusable request is `rollback --restore-state` to the V1.1 release, then a
+        # flagged update again. A plain rerun while V2 is installed returns `already at`, so it cannot be the remedy.
+        self.world.install_version('v1.1.0', self.world.commits['v1.1.0'])
+        self.world.gh.publish('v2.0.0', self.world.commits['v1.1.0'])
+        identity = self.seed_marker('alpha')
+        self.update(tag='v2.0.0', retire_legacy_sessions=True, yes=True)
+        self.assertEqual(self.world.tag(), 'v2.0.0')
+        self.service.stop()  # the V2 controller refused to start on the unusable request: it is down
+        (self.world.state_dir / lc.LEGACY_RETIRE_REQUEST).write_text('{not a request')
+        request, problem = lc.read_legacy_request(self.world.install)
+        self.assertIsNone(request)
+        self.assertIsNotNone(problem)
+        verbs_before = len(self.service.verbs)
+        self.rollback(restore_state=True)
+        self.assertEqual(self.world.tag(), 'v1.1.0')
+        self.assertNotIn('start', self.service.verbs[verbs_before:], 'the restored V1.1 controller is not started')
+        self.assertFalse(self.service.is_active())
+        self.assertFalse((self.world.state_dir / lc.LEGACY_RETIRE_REQUEST).exists())  # rollback removed the bad file
+        store = storage.Store(self.world.state_dir / storage.DB_NAME)
+        try:
+            row = store.load_execution('alpha')
+        finally:
+            store.close()
+        self.assertIsNotNone(row, 'the restored state holds the unreleased marker again')
+        self.assertEqual((row['id'], row['session_id'], row['started_at']),
+                         (identity['execution_id'], identity['session_id'], identity['started_at']))
+        self.update(tag='v2.0.0', retire_legacy_sessions=True, yes=True)
+        self.assertEqual(self.world.tag(), 'v2.0.0')
+        request, problem = lc.read_legacy_request(self.world.install)
+        self.assertIsNone(problem, 'a second flagged update writes a valid request')
+        self.assertEqual([p['name'] for p in request['projects']], ['alpha'])
+
     def test_a_successful_flagged_update_result_states_that_history_is_not_migrated(self):
         # #127 V2 2d item 3: with --yes there is no confirmation to read, so the result itself must say it.
         self.seed_marker('alpha')
