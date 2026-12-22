@@ -100,6 +100,35 @@ class FailedQualificationRestoresStateTest(StateBase):
         self.assertTrue(self.service.active)
 
 
+class UnrestorableCopyTest(StateBase):
+    """Verifier T2: an unrestorable copy after a failed qualification leaves the service stopped and the record kept."""
+
+    def test_incomplete_copy_after_failed_qualification_keeps_record_and_stops_service(self):
+        def check():
+            if self.world.tag() == 'v1.1.0':
+                # The copy is damaged before the restore: COMPLETE is there but a listed file is gone.
+                (self.world.install / 'rollback' / 'incoming' / 'STATE' / 'marker.json').unlink()
+                return False
+            return True
+
+        with self.assertRaisesRegex(lc.LifecycleError, 'could not be restored from the copy'):
+            self.update(check=check)
+        self.assertFalse(self.service.active, 'the service stays stopped')
+        self.assertTrue((self.world.install / storage.TRANSITION_RECORD).exists(), 'the record is kept for recover')
+
+    def test_rollback_restore_state_refused_pre_stop_when_snapshot_claims_a_copy_it_lacks(self):
+        self.set_schema(1)
+        self.update()
+        self.service.verbs.clear()
+        self.set_schema(2)
+        self.write_previous_storage((1,))
+        (self.previous() / 'STATE' / 'COMPLETE').unlink()
+        with self.assertRaisesRegex(lc.LifecycleError, 'not complete'):
+            self.rollback(restore_state=True)
+        self.assertEqual(self.service.verbs, [], 'nothing may be stopped')
+        self.assertEqual(self.world.tag(), 'v1.1.0')
+
+
 class SameSchemaRollbackTest(StateBase):
     """Decision 6: a previous release that reads the current schema swaps the program files only; state is kept."""
 
@@ -219,6 +248,38 @@ class RecoverStateRulesTest(StateBase):
         self.assertEqual(self.world.tag(), 'v1.1.0')
         self.assertEqual(self.marker(), '{"half_written": true}\n', 'an incomplete copy is never restored')
         self.assertFalse(self.incoming.exists())
+
+    def test_cross_schema_complete_copy_is_restored_by_recover_not_refused(self):
+        # H2: the copy holds schema 1 (taken before the migration). The live DB is at a schema no release reads, so a
+        # gate on the live DB refuses; recover must gate the copy instead and restore it with the program files.
+        self.set_schema(1)
+        self.interrupt_rollback_after_install()
+        self.set_schema(99)
+        self.assertEqual(self.db_version(), 99)
+        self.assertIn('recovered', self.recover())
+        self.assertEqual(self.world.tag(), 'v1.1.0')
+        self.assertEqual(self.db_version(), 1, 'the copied schema is back before the service starts')
+
+    def test_bare_incoming_without_a_record_restores_program_files_only(self):
+        # M2: no transition record: the leftover incoming is program files only. Its state copy is never restored.
+        prev_program, prev_absent = lc.snapshot_program(self.previous())
+        lc.snapshot(self.world.install, self.incoming, lc.installed_program(self.world.install),
+                    state_entries=lc._state_copy_module().plan(self.world.install))
+        lc.install_program_files(self.previous(), self.world.install, prev_program, prev_absent)
+        (self.world.install / 'state' / 'marker.json').write_text('{"half_written": true}\n', encoding='utf-8')
+        self.assertIn('recovered', self.recover())
+        self.assertEqual(self.marker(), '{"half_written": true}\n', 'a bare incoming never restores state')
+
+    def test_recover_refuses_a_loaded_transient_unit_before_any_stop(self):
+        # M3: recover stops the controller, so a web-started apply or onboarding run refuses it first.
+        self.interrupt_rollback_after_install()
+        self.world.transient_states[f'{lc.APPLY_UNIT}.service'] = 'active'
+        self.service.verbs.clear()
+        with self.assertRaisesRegex(lc.LifecycleError, 'recover refused: autocontroller-apply.service is active'):
+            self.recover()
+        self.assertEqual(self.service.verbs, [], 'nothing may be stopped')
+        self.assertTrue(self.record.exists(), 'the transition record is kept')
+        self.assertTrue(self.incoming.exists(), 'the snapshot is kept')
 
     def test_committing_never_restores_state(self):
         self.record.parent.mkdir(mode=0o700, exist_ok=True)

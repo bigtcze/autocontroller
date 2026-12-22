@@ -60,11 +60,13 @@ class TransientUnitAndLockRefusalTest(Base):
                 lc.open_current_store(self.world.install, what='roles')
 
     def test_open_current_store_is_not_refused_when_no_lock_is_held(self):
-        # Without a database the call takes the create path; the refusal must not be the lock message.
+        # No lock held: the call takes the create path for a fresh target and returns an open store.
+        store = lc.open_current_store(self.world.install, what='roles')
         try:
-            lc.open_current_store(self.world.install, what='roles')
-        except lc.LifecycleError as exc:
-            self.assertNotIn('lifecycle.lock is held', str(exc))
+            self.assertIsNotNone(store)
+        finally:
+            store.close()
+        self.assertTrue((self.world.install / 'state' / lc.storage.DB_NAME).is_file())
 
 
 class InterruptedSwapCrashSafetyTest(Base):
@@ -124,18 +126,11 @@ class InterruptedSwapCrashSafetyTest(Base):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn('import-ok', proc.stdout)
 
-    def test_state_copy_module_import_failure_is_a_refusal_naming_the_module(self):
-        install = self.world.install
-        (install / 'state_copy.py').unlink()
-        with mock.patch.dict(sys.modules, {'state_copy': None}):
-            with self.assertRaisesRegex(lc.LifecycleError, 'state_copy.py is missing or unreadable'):
-                lc.snapshot(install, install / 'rollback' / 'probe', state_entries=[])
-
-    def test_state_snapshot_with_missing_module_refuses_and_leaves_no_partial_store(self):
+    def test_missing_state_copy_module_refuses_naming_it_and_leaves_no_partial_store(self):
         install = self.world.install
         dest = install / 'rollback' / 'probe-store'
         with mock.patch.dict(sys.modules, {'state_copy': None}):
-            with self.assertRaises(lc.LifecycleError):
+            with self.assertRaisesRegex(lc.LifecycleError, 'state_copy.py is missing or unreadable'):
                 lc.snapshot(install, dest, state_entries=[])
         self.assertFalse(dest.exists())
         self.assertFalse((dest.with_name(dest.name + '.new')).exists())

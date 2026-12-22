@@ -1713,7 +1713,13 @@ def _transition(target: Path, action: str, source_tree: Path, source_program: di
         return _enable_new_units(created_links) if unit_dir is not None else []
     reason = '; '.join(reasons) or 'health check failed'
     _stop_unhealthy(target, units=new_units)
-    if _incoming_has_state_copy(target):
+    try:
+        has_copy = _incoming_has_state_copy(target)
+    except LifecycleError as exc:
+        raise LifecycleError(f'failed {action} ({reason}), and its snapshot could not be read ({exc}); the service '
+                             'was left stopped and the transition record kept; run '
+                             f'`autocontroller {action} --recover` after fixing the snapshot') from exc
+    if has_copy:
         # Decision 2c-4: the controller state is put back from the copy before the program files are. The copy lives
         # in rollback/incoming, which abort_swap deletes, so this runs first. A failure keeps incoming and the record
         # for recover, and the service stays stopped: a migrated database must never run with the old program files.
@@ -1922,11 +1928,22 @@ def recover(target: Path, *, yes: bool = False, environ, ask=input, drain_timeou
         if _present(incoming):
             snapshot_program(incoming)  # every read that can refuse happens before the service is stopped
             installed_program(target)
-            # The snapshot is what recover restores: it must still read controller.db before anything stops.
-            ensure_database_compatible(target, incoming, 'recover')
-            # Decision 7: a complete state copy is restored with the program files; an incomplete or missing one is
-            # discarded (with incoming, by abort_swap) and the state is left alone. Read before anything stops.
-            state_copy = _complete_state_copy(incoming)
+            # Decision 7 (verifier M2): only a transition record makes a state restore possible. A bare incoming (a
+            # v1.0.0 leftover) is program files only. Its state is never restored, so the live DB is gated as before.
+            if doc is not None:
+                # H2: a complete copy is restored with the program files, so the gate is the copy's database (its
+                # schema, read from the snapshot record), not the live one. Without a copy the live database is gated.
+                state_copy = _complete_state_copy(incoming)
+            if state_copy is not None:
+                copied = snapshot_state(incoming)['state_db_schema']
+                allowed = target_schema_read_write(incoming)
+                if copied is not None and (allowed is None or copied not in allowed):
+                    raise LifecycleError(f'recover refused: the incoming release cannot read the state copy\'s '
+                                         f'controller.db schema {copied}; nothing was stopped')
+            else:
+                ensure_database_compatible(target, incoming, 'recover')
+        # Decision 1 (verifier M3): recover stops the controller, so a loaded apply or onboarding run refuses first.
+        ensure_no_transient_unit('recover')
         # The units the install holds now (the partial new set) are the ones to stop.
         held_units = tree_units(installed_program(target))
         was_active = _stop_after_drain(target, drain_timeout, sleep, clock, units=held_units)
