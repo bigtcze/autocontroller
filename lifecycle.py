@@ -3043,6 +3043,9 @@ def _guard_cause(marker: dict, verdict: str) -> str:
     if verdict == 'not running':
         return ''
     pid = marker.get('pid')
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        # N4: the marker records no guard pid, so guard_liveness cannot check one. Say that, not 'pid None'.
+        return 'its marker records no guard pid, so the guard cannot be checked'
     if verdict == 'live':
         return f'its guard pid {pid} is running'
     return f'its guard pid {pid} cannot be checked (boot id or /proc unreadable)'

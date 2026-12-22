@@ -1699,6 +1699,19 @@ class LegacyProcessTest(unittest.TestCase):
              mock.patch.object(lc, '_proc_owner', lambda entry: os.getuid()):
             self.assertEqual(lc._legacy_child_evidence({'session_id': 'ses_alpha'}, proc), ('unknown', 4242))
 
+    def test_a_marker_with_no_guard_pid_says_so_in_the_kept_line(self):
+        # N4: a marker with no recorded guard pid is 'unknown' (kept), but the line must name the cause, not 'pid None'.
+        for marker in ({'session_id': 'ses_alpha', 'title': 'alpha cycle'},
+                       {'session_id': 'ses_alpha', 'title': 'alpha cycle', 'pid': None},
+                       {'session_id': 'ses_alpha', 'title': 'alpha cycle', 'pid': True}):
+            with self.subTest(marker=marker):
+                verdict = lc.guard_liveness(marker)
+                self.assertEqual(verdict, 'unknown')  # the verdict is unchanged: the entry is kept
+                cause = lc._guard_cause(marker, verdict)
+                self.assertIn('records no guard pid', cause)
+                self.assertNotIn('None', cause)
+                self.assertNotIn('True', cause)
+
     def test_an_owner_that_cannot_be_read_stays_unknown(self):
         proc = self.fake_proc({4242: {'cmdline': []}})
         real_read = Path.read_bytes
