@@ -2401,6 +2401,19 @@
         "title": "RolesOut",
         "type": "object"
       },
+      "RollbackIn": {
+        "properties": {
+          "restore_state": {
+            "title": "Restore State",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "restore_state"
+        ],
+        "title": "RollbackIn",
+        "type": "object"
+      },
       "RuntimeOut": {
         "additionalProperties": true,
         "properties": {
@@ -3124,6 +3137,148 @@
           "state"
         ],
         "title": "UnitSummaryOut",
+        "type": "object"
+      },
+      "UpdateIn": {
+        "properties": {
+          "tag": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Tag",
+            "type": "string"
+          }
+        },
+        "required": [
+          "tag"
+        ],
+        "title": "UpdateIn",
+        "type": "object"
+      },
+      "UpdateLaunchOut": {
+        "additionalProperties": true,
+        "properties": {
+          "started": {
+            "title": "Started",
+            "type": "boolean"
+          },
+          "unit": {
+            "title": "Unit",
+            "type": "string"
+          }
+        },
+        "required": [
+          "unit",
+          "started"
+        ],
+        "title": "UpdateLaunchOut",
+        "type": "object"
+      },
+      "UpdatesAvailableOut": {
+        "additionalProperties": true,
+        "properties": {
+          "available": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Available"
+          },
+          "installed": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Installed"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          }
+        },
+        "required": [
+          "installed",
+          "available",
+          "reason"
+        ],
+        "title": "UpdatesAvailableOut",
+        "type": "object"
+      },
+      "UpdatesStatusOut": {
+        "additionalProperties": true,
+        "properties": {
+          "installed": {
+            "additionalProperties": true,
+            "title": "Installed",
+            "type": "object"
+          },
+          "lock_held": {
+            "title": "Lock Held",
+            "type": "boolean"
+          },
+          "record": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Record"
+          },
+          "recovery": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Recovery"
+          },
+          "rollback": {
+            "additionalProperties": true,
+            "title": "Rollback",
+            "type": "object"
+          },
+          "transition_pending": {
+            "title": "Transition Pending",
+            "type": "boolean"
+          },
+          "update_unit": {
+            "additionalProperties": true,
+            "title": "Update Unit",
+            "type": "object"
+          }
+        },
+        "required": [
+          "installed",
+          "rollback",
+          "update_unit",
+          "lock_held",
+          "transition_pending",
+          "record",
+          "recovery"
+        ],
+        "title": "UpdatesStatusOut",
         "type": "object"
       },
       "WebUnitOut": {
@@ -8067,6 +8222,238 @@
           }
         },
         "summary": "Troubleshooting Route"
+      }
+    },
+    "/api/v1/updates/available": {
+      "get": {
+        "operationId": "updates_available_get_api_v1_updates_available_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UpdatesAvailableOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            },
+            "description": "No valid session cookie (`unauthenticated`)."
+          }
+        },
+        "summary": "Updates Available Get"
+      }
+    },
+    "/api/v1/updates/rollback": {
+      "post": {
+        "operationId": "updates_rollback_post_api_v1_updates_rollback_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RollbackIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UpdateLaunchOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            },
+            "description": "No valid session cookie (`unauthenticated`)."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            },
+            "description": "`csrf_failed` (missing or wrong X-CSRF-Token) or `bad_origin`."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            },
+            "description": "`conflict`, `busy` or `refused`: the management layer refused the change."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            },
+            "description": "`json_required`: mutations need application/json."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            },
+            "description": "`invalid_settings` or `invalid_request`."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            },
+            "description": "`runtime_unavailable` or `auth_unavailable`."
+          }
+        },
+        "summary": "Updates Rollback Post"
+      }
+    },
+    "/api/v1/updates/status": {
+      "get": {
+        "operationId": "updates_status_get_api_v1_updates_status_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UpdatesStatusOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            },
+            "description": "No valid session cookie (`unauthenticated`)."
+          }
+        },
+        "summary": "Updates Status Get"
+      }
+    },
+    "/api/v1/updates/update": {
+      "post": {
+        "operationId": "updates_update_post_api_v1_updates_update_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UpdateLaunchOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            },
+            "description": "No valid session cookie (`unauthenticated`)."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            },
+            "description": "`csrf_failed` (missing or wrong X-CSRF-Token) or `bad_origin`."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            },
+            "description": "`conflict`, `busy` or `refused`: the management layer refused the change."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            },
+            "description": "`json_required`: mutations need application/json."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            },
+            "description": "`invalid_settings` or `invalid_request`."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            },
+            "description": "`runtime_unavailable` or `auth_unavailable`."
+          }
+        },
+        "summary": "Updates Update Post"
       }
     }
   }
