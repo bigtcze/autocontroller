@@ -334,6 +334,9 @@ class RoundTripTest(unittest.TestCase):
         make_db(nested, ['new'])
         write(self.root / 'state' / 'runtime' / 'data' / 'x' / 'after.db-wal', 'wal')
         make_db(self.root / 'state' / 'logs' / 'bad.db', ['log'])
+        # A *.db that is not SQLite (a failed run's text file) is not a database: the restore must not remove it.
+        text_db = self.root / 'state' / 'runtime' / 'data' / 'x' / 'notes.db'
+        write(text_db, 'plain text, not SQLite\n')
         # A symlink in a covered directory points at a database outside the install: the walk must not follow it.
         outside = self.base / 'outside.db'
         make_db(outside, ['outside'])
@@ -347,6 +350,8 @@ class RoundTripTest(unittest.TestCase):
         self.assertEqual(db_rows(self.root / 'state' / 'memory' / 'gen-fedcba9876543210' / 'data' / 'engram.db'),
                          ['stale'], 'a generation the copy never took is not touched')
         self.assertEqual(db_rows(self.root / 'state' / 'logs' / 'bad.db'), ['log'], 'an excluded path is not touched')
+        self.assertTrue(text_db.is_file(), 'a *.db that is not an SQLite database is not removed')
+        self.assertEqual(text_db.read_text(encoding='utf-8'), 'plain text, not SQLite\n')
 
     def test_malformed_dirs_are_refused_and_nothing_outside_the_scope_is_removed(self):
         # D1: a covered directory is joined onto state/ at restore time, so an unvalidated entry could remove a database

@@ -9,7 +9,7 @@ Copy layout (the directory is rollback/incoming/STATE or rollback/previous/STATE
   <path relative to state/>  each included file; every *.db is written by the SQLite backup API
   ROOT/config.json           the install root's config.json (the only file outside state/)
   MANIFEST.json              the copied files (path, kind file|db|dir, mode), the databases it holds (dbs) and the
-                             directories it covers (dirs). A restore removes each database not in dbs found anywhere
+                             directories it covers (dirs). A restore removes each SQLite database not in dbs found anywhere
                              beneath a covered directory, including a new subdirectory created since the copy; it skips
                              excluded paths and memory generations the copy did not take, follows no symlink, and
                              reads the scope from these lists, never from the live state
@@ -46,6 +46,7 @@ EXCLUDED_RUNTIME = (('runtime', 'cache'), ('runtime', 'data', 'opencode', 'log')
 TRANSIENT_NAMES = frozenset({'ready.json', 'drain.request', 'drain.ready'})
 TRANSIENT_SUFFIXES = ('.lock', '.pid', '.log', '-wal', '-shm', '-journal')
 SIDE_FILES = ('-wal', '-shm', '-journal')
+SQLITE_HEADER = b'SQLite format 3\x00'  # the first 16 bytes of every SQLite 3 database file
 KINDS = ('file', 'db', 'dir')
 
 
@@ -301,7 +302,8 @@ def _remove_databases_created_after_copy(root: Path, copy_dir: Path) -> None:
     directories the copy covered and any new subdirectory a failed run made inside them. Scope is the copy's own
     record, never the live state, so a pointer switch (memory/active.json) cannot widen it to a generation the copy
     never took, and a memory generation the copy did not take is skipped. Excluded paths are never walked. Symlinks are
-    never followed, and only regular files named as the copy names databases are removed."""
+    never followed. Only a regular file that starts with the SQLite header is removed: a *.db that is not SQLite (text
+    a failed run wrote) is not a database and is left alone."""
     known, covered = read_scope(copy_dir)
     state = root / 'state'
     if not state.is_dir() or state.is_symlink():
@@ -323,12 +325,25 @@ def _remove_databases_created_after_copy(root: Path, copy_dir: Path) -> None:
                     continue  # a memory generation the copy did not take: not in the copied scope
                 stack.append((child, key))
                 continue
-            if child.is_file() and child.name.endswith('.db') and key not in known:
+            if child.is_file() and child.name.endswith('.db') and key not in known and _is_sqlite_file(child):
                 child.unlink()
                 for suffix in SIDE_FILES:
                     side = child.with_name(child.name + suffix)
                     if side.is_symlink() or side.exists():
                         side.unlink()
+
+
+def _is_sqlite_file(path: Path) -> bool:
+    """True when path begins with the SQLite header. Read without following a symlink (O_NOFOLLOW), so a link that
+    names a database elsewhere is never identified, and never removed, through its target."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return False
+    try:
+        return os.read(fd, len(SQLITE_HEADER)) == SQLITE_HEADER
+    finally:
+        os.close(fd)
 
 
 def _skip_untaken_generation(key: str, covered: set[str]) -> bool:
