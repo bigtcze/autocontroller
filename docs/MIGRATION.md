@@ -9,8 +9,8 @@ changes, what you must do yourself, and how to check the result. The steps to go
 - **Your installed release must be v1.1.x.** A v1.0.x install must first be updated to v1.1.x. An update from v1.0.x
   straight to V2 is refused before anything is stopped, and the refusal names the release to go through first.
 - **Stop your personal OpenCode sessions.** A v1.1.x controller runs each task in your personal OpenCode. V2 cannot
-  see or stop those sessions, so a session still running when you update can work on the same checkout as the new
-  controller. See [OPERATIONS.md](OPERATIONS.md#release-updates-with-update) for the pending-work rules.
+  see or stop those sessions. The update refuses while a pending task exists, and the refusal says a session may still
+  be running after its controller stops, so stop it in your personal OpenCode first. See [OPERATIONS.md](OPERATIONS.md#release-updates-with-update) for the pending-work rules.
 
 ## The update command
 
@@ -29,7 +29,7 @@ kept and what is not migrated.
 
 - Your projects and their settings.
 - The checkpoint of each project's task.
-- Project memory and the controller's memory counters.
+- Project memory.
 
 ## What is converted
 
@@ -84,5 +84,5 @@ longer need it.
 ## How to go back
 
 To return to the v1.1.x release, follow
-[OPERATIONS.md, Rollback with `rollback`](OPERATIONS.md#rollback-with-rollback). Going back does not restore sessions
-that V2 ran, and it can lose work that V2 recorded after the update. Read that section before you roll back.
+[OPERATIONS.md, Rollback with `rollback`](OPERATIONS.md#rollback-with-rollback). Read that section before you roll
+back: `rollback --restore-state` discards everything local since the update.
