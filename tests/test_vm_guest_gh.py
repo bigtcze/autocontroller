@@ -2,7 +2,7 @@
 
 The stand-in runs by absolute path with a temporary HOME and a clean environment. Nothing here reaches
 the network or GitHub. The contract test at the end drives the real lifecycle.LiveGitHub through a
-`gh` symlink to the stand-in on a private PATH; it never uses the host's gh.
+copy of the stand-in on a private PATH; it never uses the host's gh.
 """
 from __future__ import annotations
 
@@ -56,6 +56,22 @@ def make_package_set(root: Path) -> dict:
     return {'commit': COMMIT, 'candidates': candidates, 'baseline': None}
 
 
+def extract_fixture(data: bytes, dest: Path) -> None:
+    """Write the fixture tar's members under dest. Debian 12's Python 3.11.2 may lack tarfile's `filter` argument."""
+    with tarfile.open(fileobj=io.BytesIO(data), mode='r:gz') as tar:
+        for member in tar.getmembers():
+            path = dest / member.name
+            if dest.resolve() not in path.resolve().parents:
+                raise AssertionError(f'fixture member escapes its directory: {member.name}')
+            if member.isdir():
+                path.mkdir(mode=0o700, parents=True, exist_ok=True)
+            elif member.isreg():
+                path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                path.write_bytes(tar.extractfile(member).read())
+            else:
+                raise AssertionError(f'fixture member is not a file or directory: {member.name}')
+
+
 class TempTest(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory(prefix='vmtest-gh-')
@@ -88,8 +104,7 @@ class StandInTestBase(TempTest):
         data = gh_releases.build_fixture(package_set, latest, tags, repo=repo)
         # The tar's members are the fixture root's contents (repo, latest, TAG/...), so extract into it.
         self.fixture.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with tarfile.open(fileobj=io.BytesIO(data), mode='r:gz') as tar:
-            tar.extractall(self.fixture, filter='data')
+        extract_fixture(data, self.fixture)
         self.package_set = package_set
         return package_set
 
@@ -136,8 +151,7 @@ class ReleaseFixtureReadTests(StandInTestBase):
     def test_latest_follows_the_fixture_choice_for_each_tag(self):
         shutil.rmtree(self.fixture)
         data = gh_releases.build_fixture(self.package_set, 'v2.0.0', ('v2.0.0', 'v2.0.1'))
-        with tarfile.open(fileobj=io.BytesIO(data), mode='r:gz') as tar:
-            tar.extractall(self.fixture, filter='data')
+        extract_fixture(data, self.fixture)
         proc = self._call('api', f'repos/{REPO}/releases/latest')
         self.assertEqual(json.loads(proc.stdout)['tag_name'], 'v2.0.0')
 
@@ -304,8 +318,7 @@ class BuildFixtureTests(TempTest):
         data = gh_releases.build_fixture(self.package_set, 'v2.0.1', ('v2.0.0', 'v2.0.1'))
         out = self.dir / 'extract'
         out.mkdir(mode=0o700)
-        with tarfile.open(fileobj=io.BytesIO(data), mode='r:gz') as tar:
-            tar.extractall(out, filter='data')
+        extract_fixture(data, out)
         self.assertEqual((out / 'repo').read_text(encoding='utf-8'), REPO + '\n')
         self.assertEqual((out / 'latest').read_text(encoding='utf-8'), 'v2.0.1\n')
         release = json.loads((out / 'v2.0.0' / 'release.json').read_text(encoding='utf-8'))
@@ -341,7 +354,7 @@ class BuildFixtureTests(TempTest):
 class ProductContractTests(StandInTestBase):
     """The real lifecycle.LiveGitHub, the real controller gh path and github_api budget, against the stand-in.
 
-    A `gh` symlink to the stand-in is first on a private PATH; the environment change is scoped by
+    An executable copy of the stand-in is first on a private PATH; the environment change is scoped by
     mock.patch.dict, and the budget's runner is left as the real subprocess.run.
     """
 
@@ -350,7 +363,10 @@ class ProductContractTests(StandInTestBase):
         self.install_fixture()
         self.bin = self.dir / 'bin'
         self.bin.mkdir(mode=0o700)
-        (self.bin / 'gh').symlink_to(GUEST / 'gh')
+        # An executable copy, checked by lookup: a stand-in that PATH skips would fall through to the host's real gh.
+        shutil.copyfile(GUEST / 'gh', self.bin / 'gh')
+        (self.bin / 'gh').chmod(0o755)
+        self.assertEqual(shutil.which('gh', path=f'{self.bin}:{SAFE_PATH}'), str(self.bin / 'gh'))
 
     def test_release_tag_target_and_download_through_the_product_code(self):
         env = {'PATH': f'{self.bin}:{SAFE_PATH}', 'HOME': str(self.home), 'LANG': 'C.UTF-8'}
