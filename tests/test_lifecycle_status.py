@@ -57,6 +57,7 @@ class OwnProgramSetCoverageTest(unittest.TestCase):
     """
     V1_EXECUTABLE = ('autonomy-controller.py', 'opencode-project-safe.py', 'release_policy.py', 'release_artifacts.py',
                      'memory.py', 'bootstrap_policy.py', 'onboarding.py', 'lifecycle.py', 'install.sh')
+    # A v1.0.0 tree has no state_copy.py: V1_EXECUTABLE is a historical shape and must not grow with the release list.
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix='own-program-')

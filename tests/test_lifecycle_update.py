@@ -285,7 +285,12 @@ class World:
                 # A release must declare real lists, so the staged set can be read and validated.
                 text = (ROOT / 'release_artifacts.py').read_text(encoding='utf-8')
                 if drop_storage:  # a JSON-only release does not declare storage.py in its own program list
-                    text = text.replace("'lifecycle.py', 'storage.py', 'install.sh'", "'lifecycle.py', 'install.sh'")
+                    before_storage = text
+                    # The list wraps: storage.py and state_copy.py end one line, install.sh starts the next.
+                    text = text.replace("'lifecycle.py', 'storage.py', 'state_copy.py',\n",
+                                        "'lifecycle.py', 'state_copy.py',\n", 1)
+                    if text == before_storage:
+                        raise AssertionError('drop_storage did not find storage.py in the committed lists')
                 if v1_runtime:  # the pre-lock program list: its PROGRAM.json declares no runtime.lock.json
                     before_lock = text
                     text = text.replace("'runtime.lock.json', 'LICENSE'", "'LICENSE'")
