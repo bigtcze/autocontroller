@@ -945,12 +945,39 @@ def _refuse_project_plugins(cwd: Path) -> None:
             + '; '.join(refusals))
 
 
+# #127 R4 (G4): the passthrough subcommands that write the runtime's credential store or its config, both inside the
+# state copy (state/runtime/data/opencode and state/runtime/config). A write made while a version transition is pending
+# would be reverted by recover, so these refuse before the exec. Reads (auth list, auth export) and every other head are
+# not gated. `machine` is not listed: it is disabled on the pinned build unless its experimental flag is set, and its
+# records were not located in the state copy (unverified beyond that; see the G4 report).
+TRANSITION_GATED_SUBCOMMANDS = {
+    'auth': frozenset({'login', 'logout', 'import', 'switch'}),
+    'mcp': frozenset({'add', 'auth', 'logout'}),
+    'plugin': frozenset({'add', 'remove', 'update'}),
+}
+
+
+def _refuse_while_transition_pending(argv: list[str], root: Path) -> None:
+    """#127 R4 (G4): refuse a credential or config write through the passthrough while a version transition is pending.
+    Imports the lifecycle lazily (lifecycle does not import this module at load, so there is no cycle)."""
+    head = argv[0] if argv else ''
+    sub = argv[1] if len(argv) > 1 else ''
+    if sub not in TRANSITION_GATED_SUBCOMMANDS.get(head, frozenset()):
+        return
+    import lifecycle  # lazy: lifecycle does not import managed_runtime at load
+    try:
+        lifecycle.refuse_while_transition_pending(root, f'{head} {sub}')
+    except lifecycle.LifecycleError as exc:
+        raise ManagedRuntimeError(str(exc)) from exc
+
+
 def _passthrough(argv: list[str], root: Path) -> int:
     """Exec the pinned OpenCode binary; this returns only for refusals (exec never returns on success)."""
     head = argv[0] if argv else ''
     if head in PASSTHROUGH_REFUSED:
         print(f'managed runtime: `{head}` is not available through the managed launcher', file=sys.stderr)
         return 2
+    _refuse_while_transition_pending(argv, root)
     opencode = str(binary('opencode', root))
     if head == 'run':
         # Every `run` (managed server or --standalone) loads the project's own plugins: refuse before exec.

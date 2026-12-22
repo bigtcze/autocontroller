@@ -3,6 +3,7 @@ client injection, the managed shell wrapper and the user unit.
 
 Temporary roots and tiny fake tar.gz archives only: no network, no real OpenCode or Engram binaries.
 """
+import contextlib
 import hashlib
 import io
 import json
@@ -836,6 +837,45 @@ class ClientInjectionTests(unittest.TestCase):
                 code, call = self._run([head])
                 self.assertEqual(code, 2)
                 self.assertIsNone(call)
+
+    def _pending_transition(self):
+        """A pending transition in this root, as an interrupted update leaves it: rollback/incoming exists."""
+        (self.root / 'rollback' / 'incoming').mkdir(parents=True, exist_ok=True)
+
+    def test_credential_and_config_writes_are_refused_while_a_transition_is_pending(self):
+        # #127 R4 (G4): each write below changes the runtime's credential store or config (both in the state copy).
+        # Refused before the exec, with the recover command in the message.
+        self._server()
+        self._pending_transition()
+        writes = (['auth', 'login'], ['auth', 'logout', 'cred'], ['auth', 'import'], ['auth', 'switch'],
+                  ['mcp', 'add', 'name', '--', 'cmd'], ['mcp', 'auth', 'name'], ['mcp', 'logout', 'name'],
+                  ['plugin', 'add', 'pkg'], ['plugin', 'remove', 'pkg'], ['plugin', 'update'])
+        for argv in writes:
+            with self.subTest(argv=' '.join(argv)):
+                stderr = io.StringIO()
+                with mock.patch.object(mr.os, 'execve') as execve, contextlib.redirect_stderr(stderr):
+                    code = mr.main(argv, root=self.root)  # main prints a ManagedRuntimeError and returns 1
+                execve.assert_not_called()
+                self.assertEqual(code, 1)
+                self.assertIn('rollback/incoming exists', stderr.getvalue())
+                self.assertIn('--recover', stderr.getvalue())
+
+    def test_reads_and_other_passthroughs_still_exec_while_a_transition_is_pending(self):
+        # The gate is narrow: a read (auth list, auth export) and `run` are not credential or config writes.
+        self._server()
+        self._pending_transition()
+        for argv in (['auth', 'list'], ['auth', 'export'], ['run', 'prompt'], ['session', 'list']):
+            with self.subTest(argv=' '.join(argv)):
+                code, call = self._run(argv)
+                self.assertIsNone(code)
+                self.assertIsNotNone(call, 'a read or another passthrough must still exec')
+
+    def test_credential_writes_exec_when_no_transition_is_pending(self):
+        # The refusal is the pending state only: with no transition, the same write execs as before.
+        self._server()
+        code, call = self._run(['auth', 'logout', 'cred'])
+        self.assertIsNone(code)
+        self.assertIsNotNone(call)
 
 
 class ManagedShellTests(unittest.TestCase):
