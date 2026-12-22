@@ -261,20 +261,31 @@ def read_complete(copy_dir: Path) -> list[dict]:
         mode = rec.get('mode')
         if type(mode) is not int or not 0 <= mode <= 0o777:
             raise StateCopyError(f'{copy_dir.name} manifest has a malformed mode')
-        parts = tuple(rec['path'].split('/'))
-        if any(part in ('', '.', '..') for part in parts) or '\\' in rec['path'] or rec['path'].startswith('/'):
-            raise StateCopyError(f'{copy_dir.name} manifest names an unsafe path')
-        if parts[0] == ROOT_SLOT:
-            # The install root is reachable only as its config.json, a regular file. Nothing else may name ROOT.
-            if parts != (ROOT_SLOT, 'config.json') or rec['kind'] != 'file':
-                raise StateCopyError(f'{copy_dir.name} manifest names a root path other than ROOT/config.json: '
-                                     f'{rec["path"]}')
-        elif parts[0] in RESERVED_TOP:
-            raise StateCopyError(f'{copy_dir.name} manifest names a reserved path: {rec["path"]}')
-        if _excluded(parts):
-            raise StateCopyError(f'{copy_dir.name} manifest names an excluded path: {rec["path"]}')
+        _check_manifest_path(copy_dir.name, rec['path'], rec['kind'])
         records.append(rec)
+    # Every covered directory is joined onto state/ at restore time, so it takes the same path rules as a file (one
+    # validator, below). The state root itself is the only entry that may be '.'.
+    for rel in dirs:
+        if rel == '.':
+            continue
+        _check_manifest_path(copy_dir.name, rel, 'dir')
     return records
+
+
+def _check_manifest_path(copy_name: str, path: str, kind: str) -> None:
+    """The one rule set for a manifest path (files and dirs alike). Refuses anything that could reach outside the
+    state or the install's config, or into a path the copy never holds."""
+    parts = tuple(path.split('/'))
+    if any(part in ('', '.', '..') for part in parts) or '\\' in path or path.startswith('/'):
+        raise StateCopyError(f'{copy_name} manifest names an unsafe path: {path}')
+    if parts[0] == ROOT_SLOT:
+        # The install root is reachable only as its config.json, a regular file. Nothing else may name ROOT.
+        if parts != (ROOT_SLOT, 'config.json') or kind != 'file':
+            raise StateCopyError(f'{copy_name} manifest names a root path other than ROOT/config.json: {path}')
+    elif parts[0] in RESERVED_TOP:
+        raise StateCopyError(f'{copy_name} manifest names a reserved path: {path}')
+    if _excluded(parts):
+        raise StateCopyError(f'{copy_name} manifest names an excluded path: {path}')
 
 
 def read_scope(copy_dir: Path) -> tuple[set[str], set[str]]:

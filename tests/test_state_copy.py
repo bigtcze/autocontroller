@@ -325,6 +325,34 @@ class RoundTripTest(unittest.TestCase):
                 self.assertEqual((self.root / 'config.json').read_text(encoding='utf-8'), 'untouched')
                 shutil.rmtree(self.copy)
 
+    def test_malformed_dirs_are_refused_and_nothing_outside_the_scope_is_removed(self):
+        # D1: a covered directory is joined onto state/ at restore time, so an unvalidated entry could remove a database
+        # outside the install or inside an excluded path. Each entry is refused before the first removal, and the
+        # victim must survive.
+        cases = {
+            '..': ('..', self.root / 'precious.db'),  # state/.. is the install root
+            'absolute': (str(self.base / 'outside'), self.base / 'outside' / 'precious.db'),
+            'excluded logs': ('logs', self.root / 'state' / 'logs' / 'bad.db'),
+            'ROOT': ('ROOT', self.root / 'precious.db'),
+            'backslash': ('memory\\..', self.root / 'precious.db'),
+            'empty component': ('memory//data', self.root / 'precious.db'),
+        }
+        for label, (rel, victim) in cases.items():
+            with self.subTest(label):
+                self.take()
+                try:
+                    victim.parent.mkdir(parents=True, exist_ok=True)
+                    make_db(victim, ['keep'])
+                    doc = json.loads((self.copy / sc.MANIFEST).read_text(encoding='utf-8'))
+                    doc['dirs'] = sorted(set(doc['dirs']) | {rel})
+                    (self.copy / sc.MANIFEST).write_text(json.dumps(doc), encoding='utf-8')
+                    with self.assertRaises(sc.StateCopyError):
+                        sc.restore(self.root, self.copy)
+                    self.assertEqual(db_rows(victim), ['keep'], 'the database outside the scope survives')
+                finally:
+                    shutil.rmtree(self.copy)
+                    victim.unlink(missing_ok=True)
+
     def test_symlinked_manifest_is_refused(self):
         self.take()
         real = self.copy / 'real-manifest.json'
