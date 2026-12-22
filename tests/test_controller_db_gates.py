@@ -254,6 +254,41 @@ class LegacyHoldTests(unittest.TestCase):
         self.worker.state_home.joinpath("controller.db").unlink()
         self.assertIsNone(self.worker.legacy_hold_reason())
 
+    def test_failed_boot_never_wraps_a_held_v1_1_marker_but_still_wraps_a_normal_v2_marker(self):
+        # #127 V2 2d (G1): the failed-boot path reaches interrupt_memory_session without the hold check of one_iteration.
+        # Here "app" holds a V1.1 marker the request names; "other" has an ordinary V2 marker and no request entry. The
+        # wrapper (subprocess.run) must run for "other" only. Both workers go through _interrupt_owned_at_failed_boot.
+        self.request([self.identity()])  # "app" is held
+        other_base = _tmp_state("gate-hold-other-")
+        self.addCleanup(shutil.rmtree, other_base, True)
+        other_state = other_base / "state"
+        other_state.mkdir(mode=0o700)
+        other_cfg = {"name": "other", "repo": "example-owner/other", "directory": str(other_base / "checkout"),
+                     "project_owner": "example-owner", "project_number": 8}
+        other_glob = {"state_dir": str(other_state), "wrapper": str(other_base / "wrapper"),
+                      "opencode": str(other_base / "oc"), "poll_seconds": 300}
+        cdb.register_project(other_state, "other", "example-owner/other", other_base / "checkout")
+        cdb.seed_marker(other_state, "other", {"title": "other cycle", "session_id": "ses_other", "status": "running",
+                                               "started": 1000.0, "pid": 99999999})
+        other = self.ctl.ProjectWorker(other_cfg, other_glob, threading.Event(), threading.Lock())
+        self.addCleanup(other.close)
+        other.pdir.mkdir(parents=True, exist_ok=True)
+        ensure_db(other_state / storage.DB_NAME)
+        built = {"app": self.worker, "other": other}
+        wrapper_calls = []
+
+        def fake_run(argv, *a, **kw):
+            wrapper_calls.append((kw.get("cwd"), argv[-1]))
+            return mock.Mock(returncode=0)
+
+        with mock.patch.object(self.ctl, "ProjectWorker", side_effect=lambda p, *a: built[p]), \
+             mock.patch.object(self.ctl.subprocess, "run", side_effect=fake_run):
+            self.ctl._interrupt_owned_at_failed_boot(["app", "other"], {}, threading.Event(), threading.Lock())
+        self.assertEqual(wrapper_calls, [(other.directory, "--interrupt-owned")],
+                         "the wrapper runs for the V2 marker only, never for the held V1.1 marker")
+        self.assertEqual(self.worker.db.load_runtime("app").get("memory_interrupt_pending"), None,
+                         "a held project's interrupt flag is not written")
+
 
 class BusyStoreDoesNotStopControllerTests(unittest.TestCase):
     """A busy or failing controller.db must not stop the controller: the checkpoint is retained and the loop continues.

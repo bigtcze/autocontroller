@@ -2158,6 +2158,10 @@ class ProjectWorker:
             tx.set_runtime(self.name,{"memory_interrupt_pending":1 if pending else 0})
 
     def interrupt_memory_session(self):
+        # #127 V2 2d (G1): a V1.1 marker the pending retirement request names is never interrupted here, on any path
+        # (failed boot, a running cycle's stop, or one_iteration). The hold check runs before any flag or wrapper call.
+        if self.legacy_hold_reason():
+            return
         if not self.has_marker():
             self.set_memory_interrupt(False)
             return
