@@ -32,9 +32,15 @@ def _unit_active(ctx, unit: str) -> bool:
     return user_unit_state(ctx, unit, timeout=60) == 'active'
 
 
-def _main_pid(ctx, unit: str) -> str:
-    return ctx.ssh.run('tester', ['systemctl', '--user', 'show', unit, '-p', 'MainPID', '--value'],
-                       timeout=60, check=False).stdout.decode().strip()
+def _main_pid(ctx, unit: str) -> int:
+    """MainPID of an expected-active unit. Must be a positive integer: '' (failed read) and '0' (no main process)
+    are refused, so a missing PID can never compare equal to another missing PID."""
+    proc = ctx.ssh.run('tester', ['systemctl', '--user', 'show', unit, '-p', 'MainPID', '--value'],
+                       timeout=60, check=False)
+    text = proc.stdout.decode('utf-8', 'replace').strip()
+    require(proc.returncode == 0 and text.isdigit() and int(text) > 0,
+            f'{unit} has no positive MainPID (systemctl rc {proc.returncode}, value {text[:20]!r})')
+    return int(text)
 
 
 def _budget(ctx, seconds: float) -> float:

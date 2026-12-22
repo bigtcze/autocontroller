@@ -1114,6 +1114,31 @@ class TransientUnitReadTests(unittest.TestCase):
             scenario_fresh._wait(ctx, lambda: not scenario_fresh._transient_loaded(ctx), 60, 'unload')
 
 
+class MainPidTests(unittest.TestCase):
+    """R3: an expected-active unit must report a positive integer MainPID; '' and '0' are refused."""
+
+    def _pid(self, rc, out):
+        from vmtest import scenario_fresh
+        ctx = runner.Context(distro='debian-13', repo_root=ROOT, artifacts=Path(tempfile.mkdtemp(prefix='vmtest-unit-')))
+        ctx.ssh = _ScriptedShowSsh([(rc, out)])
+        return scenario_fresh._main_pid(ctx, 'autocontroller.service')
+
+    def test_positive_pid_is_returned_as_an_int(self):
+        self.assertEqual(self._pid(0, b'4242\n'), 4242)
+
+    def test_empty_value_is_refused(self):
+        with self.assertRaisesRegex(ScenarioAbort, 'no positive MainPID'):
+            self._pid(0, b'\n')
+
+    def test_zero_pid_is_refused(self):
+        with self.assertRaisesRegex(ScenarioAbort, 'no positive MainPID'):
+            self._pid(0, b'0\n')
+
+    def test_failed_read_is_refused_even_with_empty_output(self):
+        with self.assertRaisesRegex(ScenarioAbort, 'no positive MainPID'):
+            self._pid(255, b'')
+
+
 class PollLaunchTests(unittest.TestCase):
     """cmd_poll reads only this launch's terminal record: matching action, start at or after `since`, and a transient
     unit that is no longer loaded. A local 127.0.0.1 server replays a scripted status sequence; an exhausted script is
