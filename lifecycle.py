@@ -1194,16 +1194,17 @@ def current_schema_version(target: Path) -> int | None:
         conn.close()
 
 
-def ensure_transition_allowed(target: Path, tree: Path, verb: str):
+def ensure_transition_allowed(target: Path, tree: Path, verb: str, *, state_replaced: bool = False):
     """Every refusal that can be decided before the service is stopped (D4, D6 items 9 and 14).
 
     `verb` is 'update' or 'rollback', used in the JSON-only refusal wording. Reads only; never writes.
+    `state_replaced` is rollback --restore-state: the previous release's state copy replaces controller.db (decision 6).
     """
     ensure_no_incoming(target)
     ensure_no_swap(target)
     ensure_no_record(target)
     ensure_no_transient_unit(verb)
-    ensure_database_compatible(target, tree, verb)
+    ensure_database_compatible(target, tree, verb, state_replaced=state_replaced)
 
 
 def ensure_no_transient_unit(verb: str):
@@ -1219,20 +1220,71 @@ def ensure_no_transient_unit(verb: str):
                                  'onboarding is writing state); wait for it to finish, then retry; nothing was stopped')
 
 
-def ensure_database_compatible(target: Path, tree: Path, verb: str):
+def ensure_database_compatible(target: Path, tree: Path, verb: str, *, state_replaced: bool = False):
     """The controller.db part of the gate: a JSON-only target or an unreadable schema refuses (D6 items 9, 14).
 
     Run before the stop and again after the drain (the drain can take minutes, and activation can publish a database).
+    With `state_replaced` (rollback --restore-state) the previous copy replaces controller.db, so the live schema is not
+    read; the JSON-only refusal still applies.
     """
     if not (target / 'state' / storage.DB_NAME).exists():
         return  # no SQLite state yet: a JSON-only target is allowed (D6 item 14)
     allowed = target_schema_read_write(tree)
     if allowed is None:
         raise LifecycleError(f'{verb} to a JSON-only release is unsupported once SQLite state is authoritative')
+    if state_replaced:
+        return
     version = current_schema_version(target)
     if version not in allowed:
+        hint = _restore_state_hint(tree) if verb == 'rollback' else ''
         raise LifecycleError(f'{verb} refused: controller.db schema {version} is not readable/writable by the target '
-                             f'(supports {list(allowed)}); nothing was stopped')
+                             f'(supports {list(allowed)}); nothing was stopped{hint}')
+
+
+def _restore_state_hint(previous: Path) -> str:
+    """The refusal's pointer to rollback --restore-state, naming whether the previous release kept a state copy."""
+    doc = _read_json(previous / SNAPSHOT_RECORD)
+    if isinstance(doc, dict) and doc.get('state_copy') is True:
+        return (' (rerun with --restore-state to put the previous release\'s controller state back from its copy; '
+                'local work and data since the update are lost)')
+    return ' (the previous release kept no controller state copy, so --restore-state cannot apply)'
+
+
+def _previous_state_copy(previous: Path) -> Path:
+    """The previous release's state copy for rollback --restore-state. Refused unless complete; nothing is stopped."""
+    doc = _read_json(previous / SNAPSHOT_RECORD)
+    if not isinstance(doc, dict) or doc.get('state_copy') is not True:
+        raise LifecycleError('rollback --restore-state refused: the previous release kept no controller state copy; '
+                             'nothing was stopped')
+    sc = _state_copy_module()
+    copy = previous / sc.STATE_COPY
+    try:
+        sc.read_complete(copy)
+    except sc.StateCopyError as exc:
+        raise LifecycleError(f'rollback --restore-state refused: the previous release\'s state copy is not complete '
+                             f'({exc}); nothing was stopped') from exc
+    return copy
+
+
+def _complete_state_copy(snap: Path) -> Path | None:
+    """The state copy a snapshot holds when it is complete, else None (decision 7). A missing or incomplete copy is not
+    restored: recover discards it and leaves the state alone. Malformed state fields refuse. state_copy is imported only
+    for a flagged record."""
+    doc = _read_json(snap / SNAPSHOT_RECORD)
+    if not isinstance(doc, dict):
+        return None
+    flag = doc.get('state_copy', False)
+    if type(flag) is not bool:
+        raise LifecycleError(f'{snap.name} {SNAPSHOT_RECORD} has malformed state fields; refusing to restore it')
+    if not flag:
+        return None
+    sc = _state_copy_module()
+    copy = snap / sc.STATE_COPY
+    try:
+        sc.read_complete(copy)
+    except sc.StateCopyError:
+        return None
+    return copy
 
 
 def commit_swap(target: Path):
@@ -1249,20 +1301,26 @@ def _incoming_has_state_copy(target: Path) -> bool:
     return bool(snapshot_state(incoming)['state_copy'])
 
 
-def restore_state_from_incoming(target: Path, reason: str):
+def restore_state_copy(target: Path, copy: Path, failure: str):
+    """Put a complete state copy back over the install's state (state_copy.restore). A StateCopyError is re-raised as a
+    LifecycleError that starts with `failure`, so the caller's refusal names what failed and what was left."""
+    sc = _state_copy_module()
+    try:
+        sc.restore(target, copy)
+    except sc.StateCopyError as exc:
+        raise LifecycleError(f'{failure} ({exc})') from exc
+
+
+def restore_state_from_incoming(target: Path, reason: str, action: str):
     """Restore the controller state from the incoming copy, after a failed qualification (decision 2c-4).
 
     Refuses (raising) without changing anything when the copy is unreadable or incomplete, or when state_copy cannot
     be imported. The caller then leaves incoming and the record in place for recover, and does not start the service.
     """
-    incoming = target / 'rollback' / 'incoming'
-    sc = _state_copy_module()
-    try:
-        sc.restore(target, incoming / sc.STATE_COPY)
-    except sc.StateCopyError as exc:
-        raise LifecycleError(f'failed update ({reason}) and its state could not be restored from the copy ({exc}); '
-                             'the service was left stopped and the transition record kept; run `autocontroller update '
-                             '--recover` after fixing the copy') from exc
+    restore_state_copy(target, target / 'rollback' / 'incoming' / _state_copy_module().STATE_COPY,
+                       f'failed {action} ({reason}) and its state could not be restored from the copy; the service was '
+                       f'left stopped and the transition record kept; run `autocontroller {action} --recover` after '
+                       'fixing the copy')
 
 
 def abort_swap(target: Path):
@@ -1555,7 +1613,7 @@ def _write_transition(target: Path, doc: dict):
 
 def _transition(target: Path, action: str, source_tree: Path, source_program: dict, *, source_absent=(),
                 from_tag: str | None, to_tag: str | None, drain_timeout: float, health_seconds: int, check,
-                sleep, clock, ready_timeout: float, unit_dir: Path | None = None):
+                sleep, clock, ready_timeout: float, unit_dir: Path | None = None, state_source: Path | None = None):
     """The one version transition used by update and rollback (D4 steps 1-8).
 
     Preconditions, then the record (staged), stop, snapshot into rollback/incoming, install and prune,
@@ -1568,7 +1626,7 @@ def _transition(target: Path, action: str, source_tree: Path, source_program: di
     recorded in the transition record, so a failure or an interrupted recover removes exactly those. None (the
     library default) links nothing, as before.
     """
-    ensure_transition_allowed(target, source_tree, action)
+    ensure_transition_allowed(target, source_tree, action, state_replaced=state_source is not None)
     current = installed_program(target)
     # Decision 2c-3: the copy's size and the free space are checked before anything is stopped. Reads only.
     sc = _state_copy_module()
@@ -1599,7 +1657,7 @@ def _transition(target: Path, action: str, source_tree: Path, source_program: di
     try:
         # The drain can take minutes: a controller.db or a JSON-only/schema change that appeared meanwhile must
         # refuse now, after the stop, with the service restored as it was. Our own record is not a refusal here.
-        ensure_database_compatible(target, source_tree, action)
+        ensure_database_compatible(target, source_tree, action, state_replaced=state_source is not None)
     except Exception as exc:
         if active and not start_service(old_units):
             _remove(record)
@@ -1607,23 +1665,35 @@ def _transition(target: Path, action: str, source_tree: Path, source_program: di
         _remove(record)
         raise
     created_links: list[str] = []
+    state_touched = False  # set once a previous state copy starts to replace the live state (rollback --restore-state)
     try:
         # Decision 2c-2: taken after the drain and stop, so the databases are quiescent. A plan that fails now (a
         # special file, an unknown link) refuses before install, and the service is restored by the except below.
-        post_stop = sc.plan(target)
+        try:
+            post_stop = sc.plan(target)
+        except sc.StateCopyError as exc:
+            raise LifecycleError(f'{action} refused after the stop: {exc}') from exc
         snapshot(target, target / storage.ROLLBACK_INCOMING, current, state_entries=post_stop)
         install_program_files(source_tree, target, source_program, source_absent)
+        if state_source is not None:
+            # Decision 6: the previous release's state comes back with its program files. The current state is already
+            # in incoming, so a failure here is undone from that copy.
+            state_touched = True
+            restore_state_copy(target, state_source, 'rollback --restore-state could not put the previous state back')
         _prune(target, current, source_program)
         if unit_dir is not None:
             # The new tree's links, then daemon-reload so systemd sees them before the verified start.
             created_links = create_unit_links(unit_dir, target, link_units)
             _daemon_reload()
     except Exception:
-        # Restore incoming first (a no-op when the snapshot never completed), then start a service that ran.
-        # The record goes only after both, so a failed restore leaves it for recover. Links this transition
-        # planned go too (only where they still point into this install).
+        # Restore the state first (only when it was replaced), then incoming (a no-op when the snapshot never
+        # completed), then start a service that ran. A state restore that fails keeps incoming and the record for
+        # recover and does not start the service. The record goes only after both, so a failed restore leaves it.
+        # Links this transition planned go too (only where they still point into this install).
         if unit_dir is not None:
             remove_unit_links(unit_dir, target, pending_links)
+        if state_touched:
+            restore_state_from_incoming(target, 'the transition failed during install', action)
         abort_swap(target)
         if unit_dir is not None:
             _reload_quietly()
@@ -1647,7 +1717,7 @@ def _transition(target: Path, action: str, source_tree: Path, source_program: di
         # Decision 2c-4: the controller state is put back from the copy before the program files are. The copy lives
         # in rollback/incoming, which abort_swap deletes, so this runs first. A failure keeps incoming and the record
         # for recover, and the service stays stopped: a migrated database must never run with the old program files.
-        restore_state_from_incoming(target, reason)
+        restore_state_from_incoming(target, reason, action)
     abort_swap(target)
     # The units of the restored tree: a v1.1.x tree restored after a failed migration has no runtime unit to start.
     restored_units = tree_units(installed_program(target))
@@ -1736,12 +1806,26 @@ def update(target: Path, repo: str, *, gh, tag: str | None = None, yes: bool = F
                 + _web_restart_note(target))
 
 
+RESTORE_STATE_CONFIRMATION = ('Roll back to the previous release and put back its controller state: local work and data '
+                              'since the update (controller DB, memory, managed session history, config) is lost; '
+                              'GitHub-side effects are not undone; web login is never restored')
+
+
 def rollback(target: Path, *, yes: bool = False, environ, ask=input, drain_timeout: float = DEFAULT_DRAIN_TIMEOUT,
              health_seconds: int = 30, check=None, sleep=time.sleep, clock=time.monotonic,
-             ready_timeout: float = DEFAULT_READY_TIMEOUT, unit_dir: Path | None = None) -> str:
+             ready_timeout: float = DEFAULT_READY_TIMEOUT, unit_dir: Path | None = None,
+             restore_state: bool = False) -> str:
+    """Roll back to the kept previous release (decision 6).
+
+    A previous release that reads the current controller.db is a program swap only: the current state is kept, and a
+    copy of it is taken into incoming as for an update. A previous release that cannot read it is refused before any
+    stop, unless `restore_state` (rollback --restore-state) puts the previous release's own state copy back with its
+    program files. That copy is the only state a rollback can restore, and it loses everything since the update.
+    """
     refuse_agent(environ, 'rollback')
     refuse_checkout(target, 'rollback')
-    confirm('Roll back AutoController to the previous installed release', yes=yes, ask=ask)
+    confirm('Roll back AutoController to the previous installed release' if not restore_state
+            else RESTORE_STATE_CONFIRMATION, yes=yes, ask=ask)
     previous = target / 'rollback' / 'previous'
     if not previous.is_dir():
         raise LifecycleError('no previous release is kept; nothing to roll back to')
@@ -1753,10 +1837,13 @@ def rollback(target: Path, *, yes: bool = False, environ, ask=input, drain_timeo
         target_tag = target_version.get('tag') if isinstance(target_version, dict) else None
         # Every read that can refuse happens before the service is stopped.
         prev_program, prev_absent = snapshot_program(previous)
+        state_source = None
+        if restore_state:
+            state_source = _previous_state_copy(previous)
         warnings = _transition(target, 'rollback', previous, prev_program, source_absent=prev_absent,
                                from_tag=before, to_tag=target_tag, drain_timeout=drain_timeout,
                                health_seconds=health_seconds, check=check, sleep=sleep, clock=clock,
-                               ready_timeout=ready_timeout, unit_dir=unit_dir)
+                               ready_timeout=ready_timeout, unit_dir=unit_dir, state_source=state_source)
         return (f'rolled back {before or "unknown"} -> {target_tag or "unknown"}'
                 + ''.join(f'\nwarning: {w}' for w in (warnings or [])) + _web_restart_note(target))
 
@@ -1831,16 +1918,25 @@ def recover(target: Path, *, yes: bool = False, environ, ask=input, drain_timeou
                     + enable_notes + _web_restart_note(target))
         # staged: the install may hold a partial set; incoming is the only copy of what it replaced.
         from_tag = doc.get('from') if doc else installed_version(incoming)
+        state_copy = None
         if _present(incoming):
             snapshot_program(incoming)  # every read that can refuse happens before the service is stopped
             installed_program(target)
             # The snapshot is what recover restores: it must still read controller.db before anything stops.
             ensure_database_compatible(target, incoming, 'recover')
+            # Decision 7: a complete state copy is restored with the program files; an incomplete or missing one is
+            # discarded (with incoming, by abort_swap) and the state is left alone. Read before anything stops.
+            state_copy = _complete_state_copy(incoming)
         # The units the install holds now (the partial new set) are the ones to stop.
         held_units = tree_units(installed_program(target))
         was_active = _stop_after_drain(target, drain_timeout, sleep, clock, units=held_units)
         # The record says whether the service ran before the transition; a crash may have stopped it since.
         active = bool(doc['service_active']) if doc else was_active
+        if state_copy is not None:
+            # Before abort_swap: the copy lives in incoming, which abort_swap removes. A failure keeps incoming and the
+            # record and leaves the service stopped, as for a failed update restore.
+            restore_state_copy(target, state_copy, 'recover could not restore the controller state from the copy; the '
+                                                   'service was left stopped and the transition record kept')
         abort_swap(target)
         problems = manifest_problems(target)
         if problems:

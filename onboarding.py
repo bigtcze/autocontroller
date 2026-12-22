@@ -572,7 +572,8 @@ def lifecycle_action(action, args):
     if action=='rollback':
         if args.tag: raise ValueError('--tag applies to update only')
         return lifecycle.rollback(ROOT,yes=args.yes,environ=os.environ,health_seconds=args.health_seconds,
-                                  drain_timeout=args.drain_timeout,unit_dir=unit_and_bin_dirs()[0])
+                                  drain_timeout=args.drain_timeout,unit_dir=unit_and_bin_dirs()[0],
+                                  restore_state=args.restore_state)
     tag=args.tag
     if tag is not None and not releases.version(tag): raise ValueError('--tag must be a stable vX.Y.Z release')
     # #127 V2: `update --install-root DIR` targets DIR (validated by install_root_arg). Without it, the release this
@@ -921,6 +922,7 @@ def main():
     parser.add_argument('--purge',action='store_true',help='uninstall: also delete config.json and state/ (requires typing "purge")')
     parser.add_argument('--install-root',type=install_root_arg,default=None,help='update (with or without --recover) or rollback --recover: target this install directory (default: the release this command belongs to)')
     parser.add_argument('--recover',action='store_true',help='update/rollback: finish or undo an interrupted version transition (updates/transition.json)')
+    parser.add_argument('--restore-state',action='store_true',help='rollback only: also put the previous release\'s controller state back from its copy (local work and data since the update is lost)')
     parser.add_argument('--drain-timeout',type=_positive_seconds,default=lifecycle.DEFAULT_DRAIN_TIMEOUT,help='update/rollback/remove/uninstall: seconds to wait for workers to drain before stopping (default 3600; finite, > 0)')
     args=parser.parse_args()
     os.umask(0o077)
@@ -930,6 +932,10 @@ def main():
         raise ValueError('--add-ruleset and --project-number apply only to add')
     if args.recover and args.action not in ('update','rollback'):
         raise ValueError('--recover applies to update and rollback only')
+    if args.restore_state and args.action!='rollback':
+        raise ValueError('--restore-state applies to rollback only')
+    if args.restore_state and args.recover:
+        raise ValueError('--restore-state does not apply to --recover (recover restores the copy the transition itself took)')
     # #127 V2: --install-root also targets a plain `update` (not rollback, which keeps its own target).
     if args.install_root is not None and not ((args.recover and args.action in ('update','rollback'))
                                               or (args.action=='update' and not args.recover)):
