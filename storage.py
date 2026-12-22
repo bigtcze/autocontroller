@@ -1693,9 +1693,13 @@ def _import_checkpoint(project: str, pdir: Path, tx: "Tx", summary: dict, *, pen
         cp["legacy_hold_reason"] = "release-verify"
         summary["release_verify_holds"] = summary.get("release_verify_holds", 0) + 1
     elif cp["kind"] == "maintenance" or cp["phase"] in ("release-approval", "release-publish"):
-        # No tag was pushed before verify: the checkpoint and its retry are dropped (migrate_legacy_release).
+        # #127 slice 2 item 4: no tag was pushed before release-verify, so the checkpoint and its retry are dropped
+        # without resuming. The drop is reported once per activation through the import summary's notes (the channel
+        # every other import drop uses, read back from meta.import_summary), naming the project and what was dropped.
         # The legacy file is left in place; the import never mutates the source state directory.
         summary["dropped_legacy_release"] = summary.get("dropped_legacy_release", 0) + 1
+        summary["notes"].append(f"{project}: dropped legacy {cp['kind']} checkpoint in phase {cp['phase']} "
+                                f"({cp['kind']}:{cp['number']}) and its retry; no tag was pushed, nothing resumes")
         return None, clear_key
     if cp["phase"] == "review":
         # migrate_legacy_review: fresh independent review in code phase; keep bounded feedback.

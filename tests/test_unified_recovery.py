@@ -338,7 +338,7 @@ class AgentObstacleNeverTerminalTests(UnifiedRecoveryBase):
 class V11PendingWorkAcceptanceTests(unittest.TestCase):
     """#127 slice 2 acceptance: a V1.1 install's pending work through the real activation path and the worker's
     checkpoint migration. Three projects, one checkpoint each, written as V1.1 `cycle.json` files:
-    `code` survives unchanged; `release-approval` is dropped (its notice is an open gap, not asserted here); `release-verify` is held and the
+    `code` survives unchanged; `release-approval` is dropped and reported in the import summary; `release-verify` is held and the
     worker refuses it (it may already have pushed a tag), so that worker stops.
 
     The legacy tree is imported by the activation build (`storage.activate`), which runs when controller.db does
@@ -414,10 +414,19 @@ class V11PendingWorkAcceptanceTests(unittest.TestCase):
                           'a release-approval checkpoint is dropped by the import, not resumed')
         self.assertNotIn('issue:12', approval_worker.retry_map(), 'its retry key is cleared with it')
         self.assertIsNone(approval_worker.migrate_legacy_release(None))
-        # NOT ASSERTED: the brief asks for a notice when release-approval is dropped. The import drops it with no
-        # notice, and the worker's notice (autonomy-controller.py, migrate_legacy_release) is reached only if the
-        # checkpoint gets to the worker. That is an open gap for the owner, recorded in the report; this test does
-        # not encode either behaviour.
+        # #127 slice 2 item 4: the drop is reported once, through the activation's import summary, naming the project
+        # and what was dropped. The summary is persisted in meta.import_summary, and only the approval project drops.
+        with store.read() as conn:
+            persisted = json.loads(conn.execute('SELECT import_summary FROM meta WHERE id = 1').fetchone()[0])
+        self.assertEqual(persisted.get('dropped_legacy_release'), 1)
+        dropped = [note for note in persisted['notes'] if 'dropped legacy' in note]
+        self.assertEqual(len(dropped), 1, persisted['notes'])
+        self.assertIn('approval-app:', dropped[0])
+        self.assertIn('release-approval', dropped[0])
+        self.assertIn('issue:12', dropped[0])
+        self.assertIn('no tag was pushed', dropped[0])
+        self.assertNotIn('code-app', ' '.join(dropped), 'only the dropped project is named')
+        self.assertNotIn('verify-app', ' '.join(dropped), 'a held release-verify checkpoint is not a drop')
 
         # 4. `release-verify` is held by the import and the worker refuses it: the worker stops, the checkpoint kept.
         held = cdb.read_checkpoint(verify_worker)

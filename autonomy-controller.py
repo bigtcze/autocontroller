@@ -2997,12 +2997,14 @@ class ProjectWorker:
     LEGACY_RELEASE_PHASES = ("release-approval", "release-publish", "release-verify")
 
     def migrate_legacy_release(self, checkpoint: dict | None) -> dict | None:
-        """Drop pre-upgrade manual release checkpoints; fail closed when a tag may exist.
+        """Drop pre-upgrade release checkpoints that never pushed a tag; refuse one that may have.
 
-        A `maintenance` checkpoint, or a manual issue checkpoint in a release phase, never
-        pushed a tag unless it reached `release-verify`. Those before verify are dropped with
-        a notice and their retry key cleared. `release-verify` may have pushed a tag, so it
-        stops the worker until someone inspects GitHub manually.
+        A `maintenance` checkpoint, or a manual issue checkpoint in `release-approval` or `release-publish`, never
+        pushed a tag. The activation import (storage.import_legacy) already drops these before the worker sees them,
+        and reports each drop in the import summary's notes. This method is the worker's backstop for a checkpoint
+        that reaches it anyway: it drops it with a worker notice and clears its retry key. A `release-verify`
+        checkpoint may have pushed a tag, so the import holds it (legacy_hold_reason) and this method refuses it:
+        the worker stops until someone inspects GitHub manually.
         """
         if not checkpoint:
             return checkpoint
@@ -6492,6 +6494,9 @@ def activate_in_process(state_dir: Path, config: dict, lock_path: Path | None = 
         import_roles = built is not None
         if built is not None:
             LOG.info("controller.db built from legacy state: %s project(s) imported", built.get("projects", 0))
+            # #127 slice 2 item 4: an import drop is reported, not silent (e.g. a legacy release checkpoint dropped).
+            for note in built.get("notes", []):
+                LOG.warning("controller.db import: %s", note)
         else:
             # An existing database from an earlier release: upgrade its schema in place, under the same lock.
             # The one-time OMO import belongs to the schema 1 -> 2 upgrade only; later upgrades keep operator role choices.
