@@ -1820,9 +1820,16 @@ class UpdateRouteTests(WebTestBase):
         self.assertEqual(argv[5:], ['--', mgmt.SYSTEM_PYTHON, str(root / 'onboarding.py'), 'update', '--tag', 'v1.2.3',
                                     '--yes'])
 
+    def keep_candidate(self, root, state_copy=True):
+        """A kept rollback candidate (rollback/previous) with its state_copy flag, as an update leaves it."""
+        previous = root / 'rollback' / 'previous'
+        previous.mkdir(parents=True, exist_ok=True)
+        (previous / 'SNAPSHOT.json').write_text(json.dumps({'state_copy': state_copy}), encoding='utf-8')
+
     def test_rollback_post_carries_restore_state_as_an_explicit_flag(self):
         root, server = self.fixture_install()
         headers, csrf = self.admin(root, server)
+        self.keep_candidate(root, state_copy=True)
         mutate = {**headers, 'X-CSRF-Token': csrf}
         self.assertEqual(server.request('POST', '/api/v1/updates/rollback', {'restore_state': False},
                                         headers=headers)[0], 403)
@@ -1834,6 +1841,15 @@ class UpdateRouteTests(WebTestBase):
         plain, restore = [argv[argv.index('--') + 1:] for argv in self.launched(root)]
         self.assertEqual(plain[-2:], ['rollback', '--yes'])
         self.assertEqual(restore[-3:], ['rollback', '--yes', '--restore-state'])
+
+    def test_a_rollback_with_no_candidate_is_409_refused_and_launches_nothing(self):
+        root, server = self.fixture_install()
+        headers, csrf = self.admin(root, server)
+        status, _, raw = server.request('POST', '/api/v1/updates/rollback', {'restore_state': False},
+                                        headers={**headers, 'X-CSRF-Token': csrf})
+        self.assertEqual((status, json.loads(raw)['error']), (409, 'refused'), raw)
+        self.assertIn('no previous release is kept', json.loads(raw)['detail'])
+        self.assertEqual(self.launched(root), [])
 
     def test_invalid_tags_and_restore_state_are_422_and_launch_nothing(self):
         root, server = self.fixture_install()
@@ -1850,6 +1866,7 @@ class UpdateRouteTests(WebTestBase):
     def test_a_loaded_update_or_apply_unit_is_409_busy_and_launches_nothing(self):
         root, server = self.fixture_install()
         headers, csrf = self.admin(root, server)
+        self.keep_candidate(root, state_copy=False)  # a candidate exists: the busy unit is what refuses the rollback
         mutate = {**headers, 'X-CSRF-Token': csrf}
         (root / 'update-unit.json').write_text(json.dumps(
             {'ActiveState': 'active', 'SubState': 'running', 'MainPID': 9, 'NRestarts': 0}), encoding='utf-8')

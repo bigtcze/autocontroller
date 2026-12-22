@@ -4205,6 +4205,21 @@ def _update_preflight(install_root: Path) -> None:
                                'on the server first')
 
 
+def _rollback_candidate_preflight(install_root: Path, restore_state: bool) -> None:
+    """Refuse (409) a rollback that the CLI would refuse anyway, before any unit starts. Without this the CLI fails
+    before operation() and writes no progress record, so the GUI would report a started run that never recorded
+    anything. Reads only: the kept candidate's presence, and for restore_state its SNAPSHOT.json state_copy flag."""
+    import lifecycle
+    previous = install_root / 'rollback' / 'previous'
+    if not previous.is_dir():
+        raise LifecycleRefusal('no previous release is kept; nothing to roll back to')
+    if restore_state:
+        doc = _json_file(previous / lifecycle.SNAPSHOT_RECORD)
+        if not isinstance(doc, dict) or doc.get('state_copy') is not True:
+            raise LifecycleRefusal('rollback --restore-state refused: the previous release kept no controller state '
+                                   'copy; nothing was stopped')
+
+
 def update_launch(install_root: Path, tag: str | None) -> dict:
     """POST update: start `onboarding.py update --yes [--tag TAG]` in the transient update unit (#127 slice 3).
 
@@ -4226,6 +4241,7 @@ def rollback_launch(install_root: Path, restore_state: bool) -> dict:
         raise ManagementError('restore_state must be a boolean')
     deadline = time.monotonic() + WEB_BUDGET_SECONDS
     _update_preflight(install_root)
+    _rollback_candidate_preflight(install_root, restore_state)
     argv = [SYSTEM_PYTHON, str(install_root / 'onboarding.py'), 'rollback', '--yes']
     if restore_state:
         argv.append('--restore-state')

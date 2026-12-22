@@ -3405,12 +3405,45 @@ class UpdateLaunchTests(unittest.TestCase):
                                 f'--setenv=PATH={os.environ["PATH"]}', '--', mgmt.SYSTEM_PYTHON,
                                 str(self.install / 'onboarding.py'), 'update', '--tag', 'v1.2.3', '--yes'])
 
+    def keep_candidate(self, state_copy=True):
+        """A kept rollback candidate (rollback/previous) with its SNAPSHOT.json state_copy flag, as an update leaves it."""
+        previous = self.install / 'rollback' / 'previous'
+        previous.mkdir(parents=True, exist_ok=True)
+        (previous / 'SNAPSHOT.json').write_text(json.dumps({'state_copy': state_copy}), encoding='utf-8')
+
     def test_rollback_argv_without_and_with_restore_state(self):
+        self.keep_candidate(state_copy=True)
         mgmt.rollback_launch(self.install, False)
         mgmt.rollback_launch(self.install, True)
         plain, restore = [argv[argv.index('--') + 1:] for argv in self.launched()]
         self.assertEqual(plain, [mgmt.SYSTEM_PYTHON, str(self.install / 'onboarding.py'), 'rollback', '--yes'])
         self.assertEqual(restore, plain + ['--restore-state'])
+
+    def test_a_missing_rollback_candidate_is_409_refused_and_never_calls_systemd_run(self):
+        # The CLI would refuse this before operation() and write no record: the launch must refuse first.
+        for restore in (False, True):
+            with self.assertRaises(mgmt.LifecycleRefusal, msg=f'restore_state={restore}') as ctx:
+                mgmt.rollback_launch(self.install, restore)
+            self.assertIn('no previous release is kept', str(ctx.exception))
+        self.assertEqual(self.launched(), [], 'a missing candidate must not start the unit')
+
+    def test_restore_state_without_a_state_copy_is_refused_and_never_calls_systemd_run(self):
+        previous = self.install / 'rollback' / 'previous'
+        previous.mkdir(parents=True)
+        (previous / 'SNAPSHOT.json').write_text(json.dumps({'state_copy': False}), encoding='utf-8')
+        with self.assertRaisesRegex(mgmt.LifecycleRefusal, 'kept no controller state copy'):
+            mgmt.rollback_launch(self.install, True)
+        self.assertEqual(self.launched(), [])
+        # The plain rollback needs no state copy, so it still launches.
+        mgmt.rollback_launch(self.install, False)
+        self.assertEqual(len(self.launched()), 1)
+
+    def test_restore_state_with_a_state_copy_launches(self):
+        previous = self.install / 'rollback' / 'previous'
+        previous.mkdir(parents=True)
+        (previous / 'SNAPSHOT.json').write_text(json.dumps({'state_copy': True}), encoding='utf-8')
+        mgmt.rollback_launch(self.install, True)
+        self.assertEqual(len(self.launched()), 1)
 
     def test_rollback_restore_state_must_be_a_real_boolean(self):
         for bad in ('yes', 1, None, 'true'):
@@ -3464,6 +3497,7 @@ class UpdateLaunchTests(unittest.TestCase):
         self.assertEqual(self.launched(), [])
 
     def test_the_update_launch_refuses_while_apply_or_onboarding_is_loaded(self):
+        self.keep_candidate(state_copy=False)  # a candidate exists, so the exclusion check is what refuses
         for unit in ('autocontroller-apply.service', 'autocontroller-onboarding.service'):
             self.states = {unit: {'ActiveState': 'activating', 'SubState': 'start', 'MainPID': 0, 'NRestarts': 0}}
             with self.assertRaises(mgmt.ApplyBusy, msg=unit):
