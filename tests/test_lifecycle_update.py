@@ -1567,21 +1567,25 @@ class LegacyProcessTest(unittest.TestCase):
         self.assertEqual(request['projects'][0]['name'], 'alpha')  # the rewrite itself landed on the real request
         self.assertFalse(tmp.is_symlink())  # the stale link was replaced, not kept
 
+    def fake_proc(self, entries):
+        """A fake /proc: {pid: {'cmdline': [argv...], 'uid': N}}. Returns its Path. Host processes are never read."""
+        proc = Path(tempfile.mkdtemp(prefix='fake-proc-'))
+        self.addCleanup(shutil.rmtree, proc, True)
+        for pid, spec in entries.items():
+            d = proc / str(pid)
+            d.mkdir()
+            (d / 'cmdline').write_bytes(b''.join(a.encode() + b'\0' for a in spec['cmdline']))
+        return proc
+
     def test_a_sigkilled_guard_whose_opencode_child_still_runs_is_kept(self):
         # #127 V2 2d item 5: the v1.1.x guard is SIGKILLed but its OpenCode child survives. guard_liveness alone says
-        # 'not running'; the /proc child scan must keep the entry. The child is a real process with the session id in
-        # its command line, so the scan reads the real /proc.
-        import subprocess
-        import sys
+        # 'not running'; the child scan must keep the entry. The /proc here is a fake, so no host process matters.
         identity = self.seed('alpha')  # the session id is ses_alpha
         self.request(identity)
-        child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)', 'ses_alpha'])
-        self.addCleanup(child.kill)
-        try:
+        proc = self.fake_proc({4242: {'cmdline': ['/usr/bin/opencode', 'run', '--session', 'ses_alpha',
+                                                  '--title', 'alpha cycle [guard:1-9]']}})
+        with mock.patch.object(lc, 'legacy_child_alive', lambda marker: lc._legacy_child_evidence(marker, proc)[0]):
             lines = lc.process_legacy_request(self.state)
-        finally:
-            child.kill()
-            child.wait()
         self.assertIsNotNone(self.marker('alpha'), 'a live OpenCode child keeps the marker')
         request, problem = lc.read_legacy_request(self.target)
         self.assertIsNone(problem)
@@ -1592,8 +1596,74 @@ class LegacyProcessTest(unittest.TestCase):
         # The counterpart: with no process naming the session, the same not-running guard releases the marker.
         identity = self.seed('alpha')
         self.request(identity)
-        lc.process_legacy_request(self.state)  # no process carries ses_alpha, and the guard pid is gone
+        proc = self.fake_proc({4242: {'cmdline': ['/usr/bin/unrelated', 'ses_other']}})
+        with mock.patch.object(lc, 'legacy_child_alive', lambda marker: lc._legacy_child_evidence(marker, proc)[0]):
+            lc.process_legacy_request(self.state)
         self.assertIsNone(self.marker('alpha'))
+
+    def test_an_id_inside_a_longer_argument_is_not_a_live_child(self):
+        # G2: a substring of one argv element is not the session. A `bash -c` script that mentions the id is not it.
+        proc = self.fake_proc({4242: {'cmdline': ['bash', '-c', 'echo ses_alpha; sleep 60']}})
+        self.assertEqual(lc._legacy_child_evidence({'session_id': 'ses_alpha', 'title': 'alpha cycle'}, proc),
+                         ('not running', None))
+
+    def test_an_exact_argv_element_is_live_and_so_is_the_title_of_a_fresh_start(self):
+        proc = self.fake_proc({4242: {'cmdline': ['opencode', 'run', '--session', 'ses_alpha']},
+                               4243: {'cmdline': ['opencode', 'run', '--title', 'alpha cycle [guard:1-9]']}})
+        marker = {'session_id': 'ses_alpha', 'title': 'alpha cycle [guard:1-9]'}
+        self.assertEqual(lc._legacy_child_evidence(marker, proc), ('live', 4242))
+        only_title = {'session_id': None, 'title': 'alpha cycle [guard:1-9]'}
+        self.assertEqual(lc._legacy_child_evidence(only_title, proc), ('live', 4243))
+
+    def test_a_process_that_exited_during_the_scan_is_skipped(self):
+        # ESRCH: the entry is listed, then the process exits before its cmdline is read.
+        proc = self.fake_proc({4242: {'cmdline': ['sleep', '1']}})
+        real_read = Path.read_bytes
+
+        def read(path):
+            if path.parent.name == '4242':
+                raise ProcessLookupError(3, 'No such process')
+            return real_read(path)
+        with mock.patch.object(Path, 'read_bytes', read):
+            self.assertEqual(lc._legacy_child_evidence({'session_id': 'ses_alpha'}, proc), ('not running', None))
+
+    def test_an_unreadable_process_of_another_uid_is_skipped(self):
+        # hidepid=1: /proc/<pid>/cmdline is unreadable, and the entry belongs to another uid. It is not our child.
+        proc = self.fake_proc({4242: {'cmdline': []}})
+        real_read = Path.read_bytes
+        other = os.getuid() + 1
+
+        def read(path):
+            if path.parent.name == '4242':
+                raise PermissionError(13, 'Permission denied')
+            return real_read(path)
+        with mock.patch.object(Path, 'read_bytes', read), \
+             mock.patch.object(lc, '_proc_owner', lambda entry: other):
+            self.assertEqual(lc._legacy_child_evidence({'session_id': 'ses_alpha'}, proc), ('not running', None))
+
+    def test_an_unreadable_process_of_our_own_uid_stays_unknown(self):
+        proc = self.fake_proc({4242: {'cmdline': []}})
+        real_read = Path.read_bytes
+
+        def read(path):
+            if path.parent.name == '4242':
+                raise PermissionError(13, 'Permission denied')
+            return real_read(path)
+        with mock.patch.object(Path, 'read_bytes', read), \
+             mock.patch.object(lc, '_proc_owner', lambda entry: os.getuid()):
+            self.assertEqual(lc._legacy_child_evidence({'session_id': 'ses_alpha'}, proc), ('unknown', 4242))
+
+    def test_an_owner_that_cannot_be_read_stays_unknown(self):
+        proc = self.fake_proc({4242: {'cmdline': []}})
+        real_read = Path.read_bytes
+
+        def read(path):
+            if path.parent.name == '4242':
+                raise PermissionError(13, 'Permission denied')
+            return real_read(path)
+        with mock.patch.object(Path, 'read_bytes', read), \
+             mock.patch.object(lc, '_proc_owner', lambda entry: None):
+            self.assertEqual(lc._legacy_child_evidence({'session_id': 'ses_alpha'}, proc), ('unknown', 4242))
 
     def test_live_or_unknown_guard_keeps_the_marker_and_the_entry(self):
         identity = self.seed('alpha')

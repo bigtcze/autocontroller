@@ -2988,39 +2988,69 @@ def guard_liveness(marker: dict) -> str:
     return 'live' if GUARD_PROCESS_MARK in cmdline.replace(b'\0', b' ') else 'not running'
 
 
-def legacy_child_alive(marker: dict) -> str:
-    """#127 V2 2d item 5: 'live' when a local process whose command line names the marker's session is still running.
+def legacy_child_alive(marker: dict, proc: Path = Path('/proc')) -> str:
+    """#127 V2 2d item 5: 'live' when a local process has an argv element equal to the marker's session id or title.
 
-    A v1.1.x guard starts `opencode run --session` as an ordinary child. A guard killed with SIGKILL leaves that child
-    running, and guard_liveness, which checks only the guard pid, says 'not running'. This read-only /proc scan catches
-    the local child: it matches the recorded session id, or the recorded title when no session id is known, and never
-    signals. It does NOT prove the session stopped. The v1.1.x sessions run in the shared personal OpenCode service
-    (/api/session/active), which may keep working on the checkout with no local process at all. Only the operator's
-    explicit --retire-legacy-sessions confirms that. A /proc entry that cannot be read is 'unknown' (fail closed).
+    A v1.1.x guard starts `opencode run --session <id> --title <title>` as an ordinary child (the session id is always
+    its own argv element; `--session=` is refused). A guard killed with SIGKILL leaves that child running, and
+    guard_liveness, which checks only the guard pid, says 'not running'. This read-only /proc scan catches the local
+    child. It matches both the recorded session id and the recorded title, since a fresh start knows only the title.
+    It never signals. It does NOT prove the session stopped: the v1.1.x sessions run in the shared personal OpenCode
+    service (/api/session/active), which may keep working on the checkout with no local process at all, so only the
+    operator's explicit --retire-legacy-sessions confirms that. A process that has exited is skipped. An entry that
+    cannot be read is skipped only when /proc/<pid> belongs to another uid; otherwise it is 'unknown' (fail closed).
     Personal OpenCode is never contacted.
     """
-    session_id = marker.get('session_id')
-    title = marker.get('title')
-    needles = [str(v).encode('utf-8') for v in (session_id, title) if v]
+    verdict, _pid = _legacy_child_evidence(marker, proc)
+    return verdict
+
+
+def _legacy_child_evidence(marker: dict, proc: Path = Path('/proc')) -> tuple[str, int | None]:
+    """(verdict, pid): the verdict of legacy_child_alive, and the pid that decided a 'live' or 'unknown' verdict."""
+    needles = {str(v) for v in (marker.get('session_id'), marker.get('title')) if v}
     if not needles:
-        return 'unknown'  # nothing to match: the child cannot be ruled out
+        return 'unknown', None  # nothing to match: the child cannot be ruled out
     me = os.getpid()
     try:
-        entries = os.listdir('/proc')
+        entries = os.listdir(proc)
     except OSError:
-        return 'unknown'
+        return 'unknown', None
     for entry in entries:
         if not entry.isdigit() or int(entry) == me:
             continue
+        pid = int(entry)
         try:
-            cmdline = Path(f'/proc/{entry}/cmdline').read_bytes()
+            raw = (proc / entry / 'cmdline').read_bytes()
         except FileNotFoundError:
             continue  # exited between the listing and the read
+        except ProcessLookupError:
+            continue  # the process exited (ESRCH) between the listing and the read
+        except PermissionError:
+            owner = _proc_owner(proc / entry)
+            if owner == 'gone':
+                continue  # exited between the read and the owner check
+            if owner is not None and owner != os.getuid():
+                continue  # a process of another user (hidepid): not our child, so not ours to rule out
+            return 'unknown', pid  # our own uid, or an owner that cannot be read: fail closed
         except OSError:
-            return 'unknown'
-        if any(needle in cmdline for needle in needles):
-            return 'live'
-    return 'not running'
+            return 'unknown', pid
+        # A complete argv element: the NUL-separated fields of the command line, never a substring of one of them.
+        argv = {field.decode('utf-8', 'surrogateescape') for field in raw.split(b'\0')}
+        if needles & argv:
+            return 'live', pid
+    return 'not running', None
+
+
+def _proc_owner(entry: Path):
+    """The uid owning /proc/<pid>; 'gone' when the process has exited; None when the owner cannot be read."""
+    try:
+        return entry.stat().st_uid
+    except FileNotFoundError:
+        return 'gone'
+    except ProcessLookupError:
+        return 'gone'
+    except OSError:
+        return None
 
 
 def _next_step(problems: list[str], task, retry_wait, backoff_wait, quota_blocked: bool, recovery,
