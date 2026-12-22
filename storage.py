@@ -33,6 +33,9 @@ from pathlib import Path
 LOG = logging.getLogger("autocontroller.storage")
 
 DB_NAME = "controller.db"
+# The purposes that count as an unreleased owner-bearing marker (the wrapper's pending execution). A 'release-decision'
+# row is an evidence record and is never a pending marker. Every marker read and the legacy retirement use this set.
+MARKER_PURPOSES = ('task', 'release', 'legacy')
 DB_ENV = "AUTOCONTROLLER_DB"
 
 
@@ -755,7 +758,7 @@ class Store:
         cursor = self._conn().execute(
             "SELECT e.* FROM executions e JOIN projects p ON p.id = e.project_id "
             "WHERE p.name = ? AND p.removed_at IS NULL AND e.released_at IS NULL "
-            "AND e.purpose IN ('task', 'release', 'legacy')", (project,))
+            f"AND e.purpose IN {MARKER_PURPOSES}", (project,))
         row = cursor.fetchone()
         if row is None:
             return None
@@ -1258,7 +1261,7 @@ class Tx:
         row = self.conn.execute(
             "SELECT e.project_id, p.name, e.session_id, e.started_at FROM executions e "
             "JOIN projects p ON p.id = e.project_id WHERE e.id = ? AND e.released_at IS NULL "
-            "AND e.purpose IN ('task', 'release', 'legacy')", (int(execution_id),)).fetchone()
+            f"AND e.purpose IN {MARKER_PURPOSES}", (int(execution_id),)).fetchone()
         if row is None or row[2] != session_id or row[3] != started_at:
             return None
         self.conn.execute("UPDATE executions SET released_at = ? WHERE id = ?", (time.time(), int(execution_id)))

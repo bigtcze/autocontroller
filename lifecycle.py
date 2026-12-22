@@ -3458,7 +3458,8 @@ def process_legacy_request(state_dir: Path) -> list[str]:
             name = entry['name']  # a log label only: the identity is the row id, so a renamed project still matches
             row = store.read().execute(
                 "SELECT e.id, e.session_id, e.started_at, e.project_id, p.name FROM executions e "
-                "JOIN projects p ON p.id = e.project_id WHERE e.id = ? AND e.released_at IS NULL",
+                "JOIN projects p ON p.id = e.project_id WHERE e.id = ? AND e.released_at IS NULL "
+                f"AND e.purpose IN {storage.MARKER_PURPOSES}",
                 (entry['execution_id'],)).fetchone()
             if row is None or (row[1], row[2]) != (entry['session_id'], entry['started_at']):
                 lines.append(f'legacy retire skipped for {name}: the pending execution no longer matches the request')
