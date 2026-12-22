@@ -1035,12 +1035,12 @@ class GuestClientRequestShapeTests(unittest.TestCase):
                 self.client.read_password()
 
 
-class ScenarioSecretHandlingTests(unittest.TestCase):
+class ScenarioSecretHandlingTests(TempDirTest):
     """The web steps pass the password on stdin only, and step details carry no secret."""
 
     def test_generated_password_goes_on_stdin_and_never_in_argv(self):
         from vmtest import scenario_fresh
-        ctx = runner.Context(distro='debian-13', repo_root=ROOT, artifacts=Path(tempfile.mkdtemp(prefix='vmtest-unit-')))
+        ctx = runner.Context(distro='debian-13', repo_root=ROOT, artifacts=self.dir)
         ssh = _FakeSsh({'python3': json.dumps({'authenticated': True}).encode()})
         # The token file exists before setup and is gone after it: answered by the command text.
         answers = iter([b'yes\n', b'no\n'])
@@ -1083,12 +1083,12 @@ class _ScriptedShowSsh:
         return subprocess.CompletedProcess(remote, rc, stdout=out, stderr=b'ssh: connect failed')
 
 
-class TransientUnitReadTests(unittest.TestCase):
+class TransientUnitReadTests(TempDirTest):
     """R2: a failed systemctl read is not 'not loaded'; the post-terminal check is a bounded wait."""
 
     def _ctx(self, ssh):
         from vmtest import scenario_fresh
-        ctx = runner.Context(distro='debian-13', repo_root=ROOT, artifacts=Path(tempfile.mkdtemp(prefix='vmtest-unit-')))
+        ctx = runner.Context(distro='debian-13', repo_root=ROOT, artifacts=self.dir)
         ctx.ssh = ssh
         ctx.data['wait_factor'] = 1
         return scenario_fresh, ctx
@@ -1121,12 +1121,12 @@ class TransientUnitReadTests(unittest.TestCase):
             scenario_fresh._wait(ctx, lambda: not scenario_fresh._transient_loaded(ctx), 60, 'unload')
 
 
-class MainPidTests(unittest.TestCase):
+class MainPidTests(TempDirTest):
     """R3: an expected-active unit must report a positive integer MainPID; '' and '0' are refused."""
 
     def _pid(self, rc, out):
         from vmtest import scenario_fresh
-        ctx = runner.Context(distro='debian-13', repo_root=ROOT, artifacts=Path(tempfile.mkdtemp(prefix='vmtest-unit-')))
+        ctx = runner.Context(distro='debian-13', repo_root=ROOT, artifacts=self.dir)
         ctx.ssh = _ScriptedShowSsh([(rc, out)])
         return scenario_fresh._main_pid(ctx, 'autocontroller.service')
 
@@ -1146,12 +1146,12 @@ class MainPidTests(unittest.TestCase):
             self._pid(255, b'')
 
 
-class ControllerReadyTests(unittest.TestCase):
+class ControllerReadyTests(TempDirTest):
     """R4: readiness is active + no failure marker + memory status ok, not an absent marker alone."""
 
     def _ready(self, answers):
         from vmtest import scenario_fresh
-        ctx = runner.Context(distro='debian-13', repo_root=ROOT, artifacts=Path(tempfile.mkdtemp(prefix='vmtest-unit-')))
+        ctx = runner.Context(distro='debian-13', repo_root=ROOT, artifacts=self.dir)
         ctx.ssh = _ReadySsh(answers)
         return scenario_fresh._ready(ctx)
 
