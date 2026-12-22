@@ -716,6 +716,28 @@ class V2FloorTest(Base):
             self.update(tag='v1.1.0', enforce_v2_floor=True)
         self.assertEqual(self.service.verbs, [])
 
+    def test_a_v2_target_is_refused_from_v1_0_x_without_the_flag(self):
+        # #127 V2 item 4: the floor follows the incoming release, so plain `update` to V2 cannot skip v1.1.x.
+        self.world.gh.publish('v2.0.0', self.world.commits['v1.1.0'])
+        with self.assertRaisesRegex(lc.LifecycleError, 'older than v1.1.0; update to v1.1.x first'):
+            self.update(tag='v2.0.0')
+        self.assertEqual(self.service.verbs, [])
+        self.assertEqual(self.world.tag(), 'v1.0.0')
+
+    def test_a_v2_target_is_allowed_from_v1_1_x_without_the_flag(self):
+        self.world.install_version('v1.1.0', self.world.commits['v1.1.0'])
+        self.world.gh.publish('v2.0.0', self.world.commits['v1.1.0'])
+        self.assertIn('v1.1.0 -> v2.0.0', self.update(tag='v2.0.0'))
+        self.assertEqual(self.world.tag(), 'v2.0.0')
+
+    def test_a_v2_target_refuses_when_the_installed_version_is_missing(self):
+        # Fail closed: no VERSION means the installed release cannot be established, so it is treated as pre-V2.
+        self.world.gh.publish('v2.0.0', self.world.commits['v1.1.0'])
+        (self.world.install / 'VERSION').unlink()
+        with self.assertRaisesRegex(lc.LifecycleError, 'installed VERSION is unreadable'):
+            self.update(tag='v2.0.0')
+        self.assertEqual(self.service.verbs, [])
+
 
 class EngramPinGateTest(Base):
     """#127 V2 item 4: refuse before any stop when state/memory/active.json names an Engram newer than the target

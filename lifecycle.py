@@ -1408,14 +1408,21 @@ def engram_pin_gate(target: Path, stage_src: Path, tag: str):
                              'release that pins Engram >= ' + active_tag + ' instead')
 
 
+def _is_v2(tag: str | None) -> bool:
+    """True for a V2 release tag (>= v2.0.0). The floor is enforced for every V2 target."""
+    parsed = releases.version(tag)
+    return parsed is not None and parsed >= (2, 0, 0)
+
+
 def _refuse_below_v2_floor(target: Path, tag: str):
     """#127 V2: an installed release older than V2_FLOOR_TAG cannot take a V2 update; it must go through v1.1.x.
 
-    No VERSION file is a source checkout and is not refused here (refuse_downgrade already decided). A VERSION that
-    exists but has no readable tag (missing from installed_version, which returns None for both) refuses too: fail
-    closed. Runs before any stop.
+    Fail closed: when the target is V2 and the installed VERSION is missing or unreadable, the installed release cannot
+    be established, so the update is refused (treated as pre-V2). For a v1.x target a missing VERSION is a source
+    checkout that refuse_downgrade already decided, and is not refused here. Runs before any stop.
     """
-    if not (target / 'VERSION').exists() and not (target / 'VERSION').is_symlink():
+    has_version = (target / 'VERSION').exists() or (target / 'VERSION').is_symlink()
+    if not has_version and not _is_v2(tag):
         return
     installed = installed_version(target)
     current = releases.version(installed) if installed else None
@@ -1821,7 +1828,9 @@ def update(target: Path, repo: str, *, gh, tag: str | None = None, yes: bool = F
         before = installed_version(target)
         try:
             refuse_downgrade(target, stage['tag'])
-            if enforce_v2_floor:
+            # #127 V2 item 4: the floor applies whenever the incoming release is V2, whichever CLI form is used. A
+            # v1.x target keeps the library default, so the v1.0.0 -> v1.1.0 path still works.
+            if enforce_v2_floor or _is_v2(stage['tag']):
                 _refuse_below_v2_floor(target, stage['tag'])
             if before != stage['tag']:  # an identical release is a no-op below, never a pin conflict
                 engram_pin_gate(target, stage['src'], stage['tag'])  # every update, before any stop (item 4)
