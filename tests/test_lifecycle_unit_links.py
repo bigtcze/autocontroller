@@ -34,6 +34,8 @@ RUNTIME = lc.RUNTIME_UNIT
 WEB = lc.WEB_UNIT
 CONTROLLER = lc.UNIT
 V1_1_CONTROLLER_ONLY = {'executable': (), 'data': (CONTROLLER,), 'dirs': ()}
+# Captured at import, before any Base.setUp replaces it with the recorder: the G5 tests need the real verb choice.
+REAL_ENABLE_NEW_UNITS = lc._enable_new_units
 
 
 class UnitLinkBase(Base):
@@ -361,6 +363,64 @@ class RecoverLinksTest(UnitLinkBase):
                                            'links': [RUNTIME]}))
         self.recover()
         self.assertEqual(self.link(RUNTIME).read_text(), 'someone else\n')
+
+
+class RecoverEnableVerbTest(UnitLinkBase):
+    """#127 G5: recover's committing branch enables the runtime unit it links. With the service inactive the record says
+    so, and the enable is `enable` without --now and nothing is started. With the service active it is `enable --now`.
+    The real _enable_new_units runs here (the Base recorder would hide the verb); subprocess.run is recorded, not run.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.unit_dir.mkdir(exist_ok=True)
+        self.make_v1_1_1_install()
+        self.update()  # legacy -> V2: a completed transition, so rollback/incoming is gone
+        self.assertEqual(self.world.tag(), 'v1.1.0')
+        self.assertFalse((self.world.install / storage.ROLLBACK_INCOMING).exists())
+        self.record = self.world.install / storage.TRANSITION_RECORD
+        lc._enable_new_units = REAL_ENABLE_NEW_UNITS  # Base.setUp restores the real function at teardown
+        self.service.verbs.clear()
+        self.events.clear()
+
+    def write_committing(self, service_active: bool):
+        self.record.parent.mkdir(mode=0o700, exist_ok=True)
+        self.record.write_text(json.dumps({'id': 'x', 'action': 'update', 'from': 'v1.0.0', 'to': 'v1.1.0',
+                                           'service_active': service_active, 'phase': 'committing', 'created_at': 1,
+                                           'links': [RUNTIME]}))
+
+    def recover_recording_systemctl(self):
+        calls: list[list[str]] = []
+
+        def fake_run(argv, **kw):
+            calls.append(list(argv))
+            return subprocess.CompletedProcess(argv, 0, stdout='', stderr='')
+        with mock.patch.object(lc.subprocess, 'run', side_effect=fake_run):
+            result = lc.recover(self.world.install, yes=True, environ={}, drain_timeout=60, health_seconds=2,
+                                sleep=self.world.answering_sleep, clock=self.world.clock, check=lambda: True,
+                                ask=lambda prompt: 'y', unit_dir=self.unit_dir)
+        return result, calls
+
+    def test_inactive_service_enables_the_runtime_unit_without_now_and_starts_nothing(self):
+        self.service.active = False
+        self.write_committing(service_active=False)
+        result, calls = self.recover_recording_systemctl()
+        self.assertEqual([c for c in calls if 'enable' in c], [['systemctl', '--user', 'enable', RUNTIME]],
+                         'an inactive service is enabled without --now')
+        self.assertFalse(any('--now' in c or 'start' in c for c in calls), calls)
+        self.assertEqual(self.service.verbs, [], 'nothing is started or stopped for an inactive service')
+        self.assertEqual(self.starts(), [])
+        self.assertIn('service left stopped', result)
+        self.assertFalse(self.record.exists())
+
+    def test_active_service_enables_the_runtime_unit_with_now(self):
+        self.service.active = True
+        self.write_committing(service_active=True)
+        result, calls = self.recover_recording_systemctl()
+        self.assertIn(['systemctl', '--user', 'enable', '--now', RUNTIME], calls)
+        self.assertFalse([c for c in calls if 'enable' in c and '--now' not in c], calls)
+        self.assertIn('service left running', result)
+        self.assertFalse(self.record.exists())
 
 
 class NoUnitDirTest(UnitLinkBase):
