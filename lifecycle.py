@@ -2988,8 +2988,10 @@ def guard_liveness(marker: dict) -> str:
     return 'live' if GUARD_PROCESS_MARK in cmdline.replace(b'\0', b' ') else 'not running'
 
 
-def legacy_child_alive(marker: dict, proc: Path = Path('/proc')) -> str:
-    """#127 V2 2d item 5: 'live' when a local process has an argv element equal to the marker's session id or title.
+def _legacy_child_evidence(marker: dict, proc: Path = Path('/proc')) -> tuple[str, int | None]:
+    """(verdict, pid): 'live' when a local process has an argv element equal to the marker's session id or title.
+
+    The pid is the process that decided a 'live' or 'unknown' verdict, or None when the scan itself could not run.
 
     A v1.1.x guard starts `opencode run --session <id> --title <title>` as an ordinary child (the session id is always
     its own argv element; `--session=` is refused). A guard killed with SIGKILL leaves that child running, and
@@ -3001,12 +3003,6 @@ def legacy_child_alive(marker: dict, proc: Path = Path('/proc')) -> str:
     cannot be read is skipped only when /proc/<pid> belongs to another uid; otherwise it is 'unknown' (fail closed).
     Personal OpenCode is never contacted.
     """
-    verdict, _pid = _legacy_child_evidence(marker, proc)
-    return verdict
-
-
-def _legacy_child_evidence(marker: dict, proc: Path = Path('/proc')) -> tuple[str, int | None]:
-    """(verdict, pid): the verdict of legacy_child_alive, and the pid that decided a 'live' or 'unknown' verdict."""
     needles = {str(v) for v in (marker.get('session_id'), marker.get('title')) if v}
     if not needles:
         return 'unknown', None  # nothing to match: the child cannot be ruled out
