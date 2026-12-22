@@ -291,6 +291,18 @@ class RoundTripTest(unittest.TestCase):
         self.assertEqual(db_rows(self.root / 'state' / 'web' / 'login.db'), ['login'])
         self.assertEqual(db_rows(self.root / 'state' / 'controller.db'), ['a', 'b'])
 
+    def test_pointer_switch_after_the_copy_does_not_widen_the_removal(self):
+        # N1: the failed run switches memory/active.json to another generation that existed before the copy but was
+        # never copied. The restore must not delete that generation's database: its scope is fixed at copy time.
+        other = self.root / 'state' / 'memory' / 'gen-fedcba9876543210'
+        self.take()  # the copy took gen-0123456789abcdef only; gen-fedcba9876543210 stayed out of the copy
+        write(self.root / 'state' / 'memory' / 'active.json',
+              json.dumps({'generation': 'gen-fedcba9876543210', 'version': 'v2'}))
+        sc.restore(self.root, self.copy)
+        self.assertTrue((other / 'data' / 'engram.db').is_file(),
+                        'a generation the copy never took is not deleted by the restore')
+        self.assertEqual(db_rows(other / 'data' / 'engram.db'), ['stale'])
+
     def test_malformed_manifests_are_refused_before_any_write(self):
         # Each record would reach outside the state or the config: refused before the first write.
         cases = {

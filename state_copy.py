@@ -8,7 +8,9 @@ holds lifecycle.lock and sequences the stops.
 Copy layout (the directory is rollback/incoming/STATE or rollback/previous/STATE):
   <path relative to state/>  each included file; every *.db is written by the SQLite backup API
   ROOT/config.json           the install root's config.json (the only file outside state/)
-  MANIFEST.json              the list of copied files: path, kind (file|db) and mode
+  MANIFEST.json              the copied files (path, kind file|db|dir, mode), the databases it holds (dbs) and the
+                             directories it covers (dirs); a restore's removal scope is these two lists, fixed at copy
+                             time, never the live state
   COMPLETE                   written last and fsynced; a copy without it is never restored
 
 Excluded from the copy, and why: web/ (the web login: never restored), updates/ (transition records and staging),
@@ -215,7 +217,11 @@ def write_copy(entries: list[Entry], dest: Path) -> None:
     # The databases that existed when the copy was taken: a restore removes any other database in scope (created by the
     # failed run after the copy), so the restored state never runs next to a database the old program never made.
     dbs = sorted('/'.join(e.parts) for e in entries if e.kind == 'db' and e.parts[0] != ROOT_SLOT)
-    _write_fsynced(dest / MANIFEST, json.dumps({'files': records, 'dbs': dbs}, sort_keys=True) + '\n')
+    # The directories the copy covers, fixed now: a restore removes databases only beneath these (never beneath a
+    # generation the copy did not take, even if memory/active.json points there by restore time). state/ is the root.
+    covered = sorted({'/'.join(e.parts) for e in entries if e.kind == 'dir'} | {'.'})
+    _write_fsynced(dest / MANIFEST,
+                   json.dumps({'files': records, 'dbs': dbs, 'dirs': covered}, sort_keys=True) + '\n')
     _write_fsynced(dest / COMPLETE, 'complete\n')
     # Every directory this copy created (including nested ones) must reach the disk before COMPLETE is trusted.
     for directory in sorted({dest, *(p for e in entries for p in dest.joinpath(*e.parts).parents if p != dest.parent)},
@@ -244,7 +250,9 @@ def read_complete(copy_dir: Path) -> list[dict]:
         raise StateCopyError(f'{copy_dir.name} manifest is unreadable ({exc})') from exc
     files = doc.get('files') if isinstance(doc, dict) else None
     dbs = doc.get('dbs') if isinstance(doc, dict) else None
-    if not isinstance(files, list) or not isinstance(dbs, list) or not all(isinstance(d, str) for d in dbs):
+    dirs = doc.get('dirs') if isinstance(doc, dict) else None
+    if (not isinstance(files, list) or not isinstance(dbs, list) or not all(isinstance(d, str) for d in dbs)
+            or not isinstance(dirs, list) or not all(isinstance(d, str) for d in dirs)):
         raise StateCopyError(f'{copy_dir.name} manifest is malformed')
     records = []
     for rec in files:
@@ -269,24 +277,32 @@ def read_complete(copy_dir: Path) -> list[dict]:
     return records
 
 
-def read_dbs(copy_dir: Path) -> set[str]:
-    """The database paths (relative to state/) that existed when the copy was taken. Read after read_complete."""
+def read_scope(copy_dir: Path) -> tuple[set[str], set[str]]:
+    """(databases the copy holds, directories the copy covers), both fixed at copy time. Read after read_complete."""
     doc = json.loads((copy_dir / MANIFEST).read_text(encoding='utf-8'))
-    return set(doc['dbs'])
+    return set(doc['dbs']), set(doc['dirs'])
 
 
-def _remove_databases_created_after_copy(root: Path, known: set[str]) -> None:
-    """Remove each database in the restore scope (what plan(root) holds now) that the copy does not hold, with its
-    -wal/-shm/-journal. A database created after the copy by a failed release must not survive the restore next to the
-    older program. The scope is plan()'s, so excluded paths and memory generations the copy never took stay untouched."""
-    for entry in plan(root):
-        if entry.kind != 'db' or '/'.join(entry.parts) in known:
+def _remove_databases_created_after_copy(root: Path, copy_dir: Path) -> None:
+    """Remove each database the copy did not hold that lies directly in a directory the copy covered, with its
+    -wal/-shm/-journal. Scope is the copy's own record, never the live state: a pointer switch (memory/active.json)
+    made by the failed run cannot widen it to a generation the copy never took. Excluded paths are never covered."""
+    known, covered = read_scope(copy_dir)
+    for rel in sorted(covered):
+        directory = root / 'state' if rel == '.' else root / 'state' / rel
+        if not directory.is_dir() or directory.is_symlink():
             continue
-        entry.src.unlink()
-        for suffix in SIDE_FILES:
-            side = entry.src.with_name(entry.src.name + suffix)
-            if side.is_symlink() or side.exists():
-                side.unlink()
+        for child in directory.iterdir():
+            key = child.name if rel == '.' else f'{rel}/{child.name}'
+            if not child.name.endswith('.db') or child.is_symlink() or child.is_dir() or key in known:
+                continue
+            if _excluded(tuple(key.split('/'))):
+                continue
+            child.unlink()
+            for suffix in SIDE_FILES:
+                side = child.with_name(child.name + suffix)
+                if side.is_symlink() or side.exists():
+                    side.unlink()
 
 
 def _destination(root: Path, parts: tuple[str, ...]) -> Path:
@@ -327,7 +343,7 @@ def restore(root: Path, copy_dir: Path) -> list[str]:
     for rec in records:
         if rec['kind'] == 'dir':
             _check_destination(root, _destination(root, tuple(rec['path'].split('/'))))
-    _remove_databases_created_after_copy(root, read_dbs(copy_dir))
+    _remove_databases_created_after_copy(root, copy_dir)
     for rec in records:
         parts = tuple(rec['path'].split('/'))
         src = copy_dir.joinpath(*parts)
