@@ -21,6 +21,21 @@ class BaselineError(ValueError):
     pass
 
 
+# Pre-seeded Engram generation for the upgrade scenario (listed as a stand-in in docs/VM_TESTING.md).
+# These are LITERALS copied from runtime.lock.json at Engram v3.7.2. They are deliberately NOT read from
+# runtime.lock.json: when V2 bumps its Engram pin, this scenario must keep seeding v3.7.2 and so exercise a real
+# Engram data upgrade. Reading the lock here would silently make the seed follow the pin.
+BASELINE_ENGRAM = {
+    'tag': 'v3.7.2',
+    'url': 'https://github.com/Gentleman-Programming/engram/releases/download/v3.7.2/engram_3.7.2_linux_amd64.tar.gz',
+    'archive_sha256': '8db9d5db1c1574b8b830aac4ffbe86c024014aed6b9a3f0406ac3361a152cdf0',
+    'archive_size': 8365851,
+    'member': 'engram',
+    'binary_sha256': '6b0142921ff3496e32561835c7645acbf61e8e49467976469f0b5b1153935a0c',
+    'binary_size': 22569122,
+}
+
+
 def validate(data: dict) -> dict:
     """Fail closed: exact keys, exact release URL for the tag, SHA-256 only, full commit."""
     # `type(...) is int` keeps JSON `true` from passing as schema 1.
