@@ -384,11 +384,15 @@ class HarnessWiringTests(unittest.TestCase):
         match = re.search(r'(?m)^    timeout-minutes: (\d+)$', body)
         self.assertIsNotNone(match, 'vm job has no timeout-minutes')
         minutes = int(match.group(1))
-        # Boot budget plus the TCG-scaled reboot/readiness waits and fixed sleeps, as listed in the code.
+        # Boot budget plus the TCG-scaled reboot/readiness waits and fixed sleeps, as listed in the code, and the
+        # web lifecycle waits of scenario_fresh (independence, fixture restart, two bounded update polls).
         scale = harness.WAIT_FACTOR['tcg']
-        worst_tcg_seconds = harness.BOOT_TIMEOUT['tcg'] + (600 + 300 + 900 + 300) * scale
+        existing = (600 + 300 + 900 + 300) * scale
+        web = ((120 + 200 + 300 + 900) + 300 + 2 * (120 + 900 + 120)) * scale
+        worst_tcg_seconds = harness.BOOT_TIMEOUT['tcg'] + existing + web
         self.assertLessEqual(worst_tcg_seconds, minutes * 60,
-                             f'TCG worst case {worst_tcg_seconds}s exceeds vm job {minutes} min')
+                             f'TCG worst case {worst_tcg_seconds}s exceeds vm job {minutes} min: '
+                             'a decision for the owner (see docs/VM_TESTING.md)')
 
 
 class StandInTestBase(TempDirTest):

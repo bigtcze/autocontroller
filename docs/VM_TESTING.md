@@ -78,8 +78,12 @@ checkout while a run is in progress is safe.
 | Boot budget | 900 s | 1800 s |
 
 TCG is software emulation and is expected to be several times slower. Its runtime
-has **not** been measured, so the 150-minute job limit may not fit a full run on
-TCG. If a TCG run exceeds the limit, the job fails and the artifacts are still
+has **not** been measured. The bounded waits of the web lifecycle steps (`k`) add a worst case of
+4100 s at KVM scale (about 68 min) and 12300 s at TCG scale (about 205 min). With the existing
+waits and the 1800 s boot budget, the TCG worst case is about 20400 s (340 min), above the
+150-minute job limit. `tests/test_vm_harness.py` reports this as a failing budget check. The
+limit is not raised here: the owner must decide between a longer job, fewer or shorter waits,
+or a KVM-only web lifecycle. If a TCG run exceeds the limit, the job fails and the artifacts are still
 uploaded. The job limit must not be raised silently. Record real TCG timings here
 before relying on them.
 
