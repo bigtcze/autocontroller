@@ -426,7 +426,6 @@ class NewOnlyFileTest(Base):
                          'precondition: the install already reports the old set')
         # The record names the new set (before anything was stopped), so recover can remove what the copy added.
         self.assertIn(self.NEW_ONLY, json.loads(self.record.read_text())['programs']['executable'])
-        real_prune = lc._prune
         calls = {'n': 0}
 
         def stop_before_prune(*args, **kw):
