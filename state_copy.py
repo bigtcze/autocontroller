@@ -295,25 +295,46 @@ def read_scope(copy_dir: Path) -> tuple[set[str], set[str]]:
 
 
 def _remove_databases_created_after_copy(root: Path, copy_dir: Path) -> None:
-    """Remove each database the copy did not hold that lies directly in a directory the copy covered, with its
-    -wal/-shm/-journal. Scope is the copy's own record, never the live state: a pointer switch (memory/active.json)
-    made by the failed run cannot widen it to a generation the copy never took. Excluded paths are never covered."""
+    """Remove each database the copy did not hold, with its -wal/-shm/-journal, anywhere in the copied scope: the
+    directories the copy covered and any new subdirectory a failed run made inside them. Scope is the copy's own
+    record, never the live state, so a pointer switch (memory/active.json) cannot widen it to a generation the copy
+    never took, and a memory generation the copy did not take is skipped. Excluded paths are never walked. Symlinks are
+    never followed, and only regular files named as the copy names databases are removed."""
     known, covered = read_scope(copy_dir)
-    for rel in sorted(covered):
-        directory = root / 'state' if rel == '.' else root / 'state' / rel
-        if not directory.is_dir() or directory.is_symlink():
+    state = root / 'state'
+    if not state.is_dir() or state.is_symlink():
+        return
+    # Walk each covered directory recursively, depth-first, without following symlinks.
+    stack = [(state if rel == '.' else state / rel, rel) for rel in sorted(covered)]
+    seen = set()
+    while stack:
+        directory, rel = stack.pop()
+        if rel in seen or not directory.is_dir() or directory.is_symlink():
             continue
+        seen.add(rel)
         for child in directory.iterdir():
             key = child.name if rel == '.' else f'{rel}/{child.name}'
-            if not child.name.endswith('.db') or child.is_symlink() or child.is_dir() or key in known:
+            if _excluded(tuple(key.split('/'))) or child.is_symlink():
                 continue
-            if _excluded(tuple(key.split('/'))):
+            if child.is_dir():
+                if _skip_untaken_generation(key, covered):
+                    continue  # a memory generation the copy did not take: not in the copied scope
+                stack.append((child, key))
                 continue
-            child.unlink()
-            for suffix in SIDE_FILES:
-                side = child.with_name(child.name + suffix)
-                if side.is_symlink() or side.exists():
-                    side.unlink()
+            if child.is_file() and child.name.endswith('.db') and key not in known:
+                child.unlink()
+                for suffix in SIDE_FILES:
+                    side = child.with_name(child.name + suffix)
+                    if side.is_symlink() or side.exists():
+                        side.unlink()
+
+
+def _skip_untaken_generation(key: str, covered: set[str]) -> bool:
+    """True for a memory/<generation> directory the copy did not take. A pointer may name it at restore time, but it is
+    outside the copied scope, so nothing beneath it is removed. A generation the copy did take is in covered: kept."""
+    parts = key.split('/')
+    is_generation = len(parts) == 2 and parts[0] == 'memory' and GENERATION.fullmatch(parts[1]) is not None
+    return is_generation and key not in covered
 
 
 def _destination(root: Path, parts: tuple[str, ...]) -> Path:

@@ -325,6 +325,29 @@ class RoundTripTest(unittest.TestCase):
                 self.assertEqual((self.root / 'config.json').read_text(encoding='utf-8'), 'untouched')
                 shutil.rmtree(self.copy)
 
+    def test_database_created_after_the_copy_in_a_new_nested_directory_is_removed(self):
+        # D2: a failed run creates a database in a directory the copy never had (state/runtime/data/x/). The restore
+        # must remove it: the older program must not run beside a database it did not make. Two guards stay: a
+        # never-taken memory generation's database survives (N1), and an excluded path is never touched.
+        self.take()
+        nested = self.root / 'state' / 'runtime' / 'data' / 'x' / 'after.db'
+        make_db(nested, ['new'])
+        write(self.root / 'state' / 'runtime' / 'data' / 'x' / 'after.db-wal', 'wal')
+        make_db(self.root / 'state' / 'logs' / 'bad.db', ['log'])
+        # A symlink in a covered directory points at a database outside the install: the walk must not follow it.
+        outside = self.base / 'outside.db'
+        make_db(outside, ['outside'])
+        os.symlink(outside, self.root / 'state' / 'runtime' / 'data' / 'link.db')
+        sc.restore(self.root, self.copy)
+        self.assertFalse(nested.exists(), 'a database created after the copy in a new subdirectory is removed')
+        self.assertEqual(db_rows(outside), ['outside'], 'a symlink is never followed out of the install')
+        self.assertTrue((self.root / 'state' / 'runtime' / 'data' / 'link.db').is_symlink(),
+                        'a symlink is never a removal candidate (the walk neither follows nor unlinks it)')
+        self.assertFalse((nested.parent / 'after.db-wal').exists(), 'its side file is removed with it')
+        self.assertEqual(db_rows(self.root / 'state' / 'memory' / 'gen-fedcba9876543210' / 'data' / 'engram.db'),
+                         ['stale'], 'a generation the copy never took is not touched')
+        self.assertEqual(db_rows(self.root / 'state' / 'logs' / 'bad.db'), ['log'], 'an excluded path is not touched')
+
     def test_malformed_dirs_are_refused_and_nothing_outside_the_scope_is_removed(self):
         # D1: a covered directory is joined onto state/ at restore time, so an unvalidated entry could remove a database
         # outside the install or inside an excluded path. Each entry is refused before the first removal, and the
