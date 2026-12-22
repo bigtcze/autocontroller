@@ -33,9 +33,16 @@ older or partial run is not evidence for a later candidate.
 
 ```sh
 python3 -m vmtest.harness validate-manifest     # offline: validate vmtest/images.json
+mise run web                                    # builds web/dist, which prepare-packages needs
+python3 -m vmtest.harness prepare-packages --commit "$(git rev-parse HEAD)" --web-dist web/dist --out /tmp/vmtest/packages
 python3 -m vmtest.harness run --distro debian-13 \
-  --artifacts /tmp/vmtest/art-debian-13 --cache ~/.cache/vmtest --accel auto
+  --artifacts /tmp/vmtest/art-debian-13 --packages /tmp/vmtest/packages --cache ~/.cache/vmtest --accel auto
 ```
+
+`run` needs `--packages`, the directory that `prepare-packages` writes. `prepare-packages` builds the two candidate
+releases from the checked-out commit and fetches the pinned baseline, so it needs a clean checkout at that commit
+(no modified or staged tracked files) and network access. `--scenario` is optional and accepts only `fresh`, the
+default.
 
 `--distro` is one of `debian-12`, `debian-13`, `ubuntu-24.04`, `ubuntu-26.04`.
 `--accel` is `auto` (KVM if `/dev/kvm` is readable and writable, else TCG), `kvm` or `tcg`.
@@ -54,7 +61,7 @@ docker run --rm --device /dev/kvm \
     apt-get install -y -q --no-install-recommends qemu-system-x86 qemu-utils \
       openssh-client python3 git ca-certificates ovmf
     cd /src && python3 -m vmtest.harness run --distro debian-13 \
-      --artifacts /work/art-debian-13 --cache /work/cache --accel auto'
+      --artifacts /work/art-debian-13 --packages /work/packages --cache /work/cache --accel auto'
 ```
 
 Drop `--device /dev/kvm` to force TCG. The harness copies the source tree at the start of
