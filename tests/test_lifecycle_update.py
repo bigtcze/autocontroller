@@ -1254,6 +1254,18 @@ class LegacyUpdateTest(Base):
         self.assertEqual(self.world.tag(), 'v1.0.0')
         lc.write_legacy_request(self.world.install, 'b2c3d4e5f6071829', [identity])  # a fresh request is not blocked
 
+    def test_flag_confirmation_states_that_personal_history_is_not_migrated(self):
+        self.seed_marker('alpha')
+        prompts = []
+
+        def answer(prompt):
+            prompts.append(prompt)
+            return 'n'  # cancel at the prompt: nothing else is needed to see the text
+        with self.assertRaisesRegex(lc.LifecycleError, 'cancelled'):
+            self.update(retire_legacy_sessions=True, yes=False, ask=answer)
+        self.assertIn('NOT migrated', prompts[0])
+        self.assertEqual(self.world.tag(), 'v1.0.0')
+
     def test_no_pending_marker_needs_no_flag_and_writes_no_request(self):
         self.assertIn('v1.0.0 -> v1.1.0', self.update())
         self.assertFalse((self.world.state_dir / lc.LEGACY_RETIRE_REQUEST).exists())

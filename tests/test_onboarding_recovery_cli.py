@@ -81,6 +81,21 @@ class ArgumentRoutingTest(Base):
             run_main('update', '--yes')
         self.assertIs(update.call_args.kwargs['enforce_v2_floor'], False)
 
+    def test_retire_legacy_sessions_flag_reaches_update_and_defaults_off(self):
+        with mock.patch.object(lc, 'update', return_value='updated') as update, \
+                mock.patch.object(onboarding, 'unit_and_bin_dirs',
+                                  lambda: (Path('/nonexistent/unit'), Path('/nonexistent/bin'))):
+            run_main('update', '--yes', '--retire-legacy-sessions')
+            run_main('update', '--yes')
+        self.assertIs(update.call_args_list[0].kwargs['retire_legacy_sessions'], True)
+        self.assertIs(update.call_args_list[1].kwargs['retire_legacy_sessions'], False)
+
+    def test_retire_legacy_sessions_is_refused_for_any_other_action(self):
+        with mock.patch.object(lc, 'rollback', return_value='rolled back') as rollback:
+            _, exc = run_main('rollback', '--yes', '--retire-legacy-sessions')
+        self.assertIsInstance(exc, ValueError)
+        rollback.assert_not_called()
+
     def test_install_root_with_a_non_transition_action_is_refused(self):
         with self.mocked_recover() as recover:
             _, exc = run_main('status', '--install-root', str(self.world.install))

@@ -1808,7 +1808,8 @@ def update(target: Path, repo: str, *, gh, tag: str | None = None, yes: bool = F
     written into the transition (see _transition) and the V2 controller retires those markers at its first start."""
     refuse_agent(environ, 'update')
     refuse_checkout(target, 'update')
-    confirm('Update AutoController from the latest release' if tag is None else f'Update AutoController to {tag}',
+    confirm(('Update AutoController from the latest release' if tag is None else f'Update AutoController to {tag}')
+            + (f'. {LEGACY_RETIRE_CONFIRMATION}' if retire_legacy_sessions else ''),
             yes=yes, ask=ask)
     with operation(target):
         check_history(target)
@@ -3332,6 +3333,9 @@ def controller_running(target: Path) -> bool:
 LEGACY_RETIRE_REQUEST = 'legacy-retire.request'
 LEGACY_RETIRE_MAX_BYTES = 65536
 LEGACY_RETIRE_REASON = 'legacy V1.1 session retired at V2 migration; task restarts in a new session'
+LEGACY_RETIRE_CONFIRMATION = ('pending V1.1 work is retired: its personal OpenCode session history is NOT migrated and '
+                              'V2 never contacts that session; each task restarts in a new managed session from its '
+                              'checkpoint, branch and pull request state')
 LEGACY_RETIRE_KEYS = ('schema', 'transition_id', 'projects')
 LEGACY_RETIRE_PROJECT_KEYS = ('name', 'execution_id', 'session_id', 'started_at')
 
