@@ -1174,6 +1174,57 @@ class LegacyRequestStepTest(unittest.TestCase):
         self.assertIsNotNone(reason)
 
 
+class LegacyUpdateTest(Base):
+    """#127 V2 2d step 2: a V1.1 install's pending marker refuses the update before any stop, unless the flag is set.
+
+    The World installs v1.0.0 (below V2), so every test here is a real pre-V2 migration. The marker is a pending
+    execution row in the install's controller.db, as a v1.1.x controller leaves it.
+    """
+
+    def seed_marker(self, name='alpha'):
+        import controller_db as cdb
+        state = self.world.state_dir
+        cdb.register_project(state, name, f'example-owner/{name}', Path(temp_checkout(self, name)))
+        cdb.seed_marker(state, name, {'title': f'{name} cycle', 'session_id': f'ses_{name}', 'status': 'running',
+                                      'started': 1000.0, 'pid': 99999999})
+
+    def test_pending_v1_1_marker_refuses_before_any_stop_and_names_the_flag(self):
+        self.seed_marker('alpha')
+        self.seed_marker('beta')
+        with self.assertRaisesRegex(lc.LifecycleError, r'alpha, beta.*--retire-legacy-sessions.*Nothing was changed'):
+            self.update()
+        self.assertEqual(self.service.verbs, [])
+        self.assertEqual(self.world.tag(), 'v1.0.0')
+        self.assertFalse((self.world.state_dir / lc.LEGACY_RETIRE_REQUEST).exists())
+        self.assertFalse((self.world.install / 'updates' / 'transition.json').exists())
+
+    def test_flag_writes_the_request_inside_the_transition_and_a_failed_install_removes_it(self):
+        self.seed_marker('alpha')
+        real_install = lc.install_program_files
+        seen = {}
+
+        def failing_install(*args, **kwargs):
+            # The request exists after the snapshot and before the first install, and names the identity seen at detection.
+            # The restore after a failed install calls install again: only the first call is the transition's own.
+            if 'request' not in seen:
+                seen['request'], seen['reason'] = lc.read_legacy_request(self.world.install)
+            raise lc.LifecycleError('simulated install failure')
+        lc.install_program_files = failing_install
+        self.addCleanup(setattr, lc, 'install_program_files', real_install)
+        with self.assertRaisesRegex(lc.LifecycleError, 'simulated install failure'):
+            self.update(retire_legacy_sessions=True)
+        self.assertIsNone(seen['reason'])
+        self.assertEqual([p['name'] for p in seen['request']['projects']], ['alpha'])
+        self.assertEqual(seen['request']['projects'][0]['session_id'], 'ses_alpha')
+        self.assertIsInstance(seen['request']['transition_id'], str)
+        self.assertFalse((self.world.state_dir / lc.LEGACY_RETIRE_REQUEST).exists())  # the abort removed it
+        self.assertEqual(self.world.tag(), 'v1.0.0')
+
+    def test_no_pending_marker_needs_no_flag_and_writes_no_request(self):
+        self.assertIn('v1.0.0 -> v1.1.0', self.update())
+        self.assertFalse((self.world.state_dir / lc.LEGACY_RETIRE_REQUEST).exists())
+
+
 def temp_checkout(test, name):
     path = Path(tempfile.mkdtemp(prefix=f'checkout-{name}-'))
     test.addCleanup(shutil.rmtree, path, True)

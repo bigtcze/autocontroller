@@ -1619,8 +1619,13 @@ def _write_transition(target: Path, doc: dict):
 
 def _transition(target: Path, action: str, source_tree: Path, source_program: dict, *, source_absent=(),
                 from_tag: str | None, to_tag: str | None, drain_timeout: float, health_seconds: int, check,
-                sleep, clock, ready_timeout: float, unit_dir: Path | None = None, state_source: Path | None = None):
+                sleep, clock, ready_timeout: float, unit_dir: Path | None = None, state_source: Path | None = None,
+                legacy_retire: list[dict] | None = None):
     """The one version transition used by update and rollback (D4 steps 1-8).
+
+    #127 V2 2d: `legacy_retire` (candidates from _legacy_retirement_plan) is written as the legacy-retire request
+    after the snapshot and before the install, under the transition id. Every abort removes it, so a failed or
+    restored transition never leaves a request for the old release's controller state.
 
     Preconditions, then the record (staged), stop, snapshot into rollback/incoming, install and prune,
     verify. Success: record committing, commit_swap (incoming becomes previous), history, remove record.
@@ -1680,6 +1685,9 @@ def _transition(target: Path, action: str, source_tree: Path, source_program: di
         except sc.StateCopyError as exc:
             raise LifecycleError(f'{action} refused after the stop: {exc}') from exc
         snapshot(target, target / storage.ROLLBACK_INCOMING, current, state_entries=post_stop)
+        if legacy_retire:
+            # After the snapshot: the copy never holds the request. Removed again by every abort below.
+            write_legacy_request(target, doc['id'], legacy_retire)
         install_program_files(source_tree, target, source_program, source_absent)
         if state_source is not None:
             # Decision 6: the previous release's state comes back with its program files. The current state is already
@@ -1698,6 +1706,7 @@ def _transition(target: Path, action: str, source_tree: Path, source_program: di
         # Links this transition planned go too (only where they still point into this install).
         if unit_dir is not None:
             remove_unit_links(unit_dir, target, pending_links)
+        remove_legacy_request(target)
         if state_touched:
             restore_state_from_incoming(target, 'the transition failed during install', action)
         abort_swap(target)
@@ -1719,6 +1728,7 @@ def _transition(target: Path, action: str, source_tree: Path, source_program: di
         return _enable_new_units(created_links) if unit_dir is not None else []
     reason = '; '.join(reasons) or 'health check failed'
     _stop_unhealthy(target, units=new_units)
+    remove_legacy_request(target)  # the restored release's state must not carry a retirement for the failed one
     try:
         has_copy = _incoming_has_state_copy(target)
     except LifecycleError as exc:
@@ -1764,13 +1774,38 @@ def _transition(target: Path, action: str, source_tree: Path, source_program: di
 V2_FLOOR_TAG = 'v1.1.0'  # #127 V2: the first release that can take a V2 update; v1.0.x must go through v1.1.x first
 
 
+def _legacy_retirement_plan(target: Path, before: str | None, to_tag: str, retire: bool) -> list[dict] | None:
+    """Decide, before any stop, whether a V1.1 session must be retired (#127 V2 2d).
+
+    Only a migration from a release below V2 (`before` is v1.x) can leave a session in the operator's personal
+    OpenCode. None: nothing to retire. Pending markers without the flag refuse, naming every project and the flag,
+    and nothing is changed. With the flag, the candidates are returned for the transition to record.
+    """
+    if not before or not before.startswith('v1.'):
+        return None
+    candidates = legacy_marker_candidates(target)
+    if not candidates:
+        return None
+    if not retire:
+        names = ', '.join(c['name'] for c in candidates)
+        raise LifecycleError(
+            f'pending V1.1 session(s) for {names} run in your personal OpenCode, which V2 cannot observe or '
+            'interrupt, and their session history is not migrated. Rerun with --retire-legacy-sessions to retire '
+            'those markers; each task restarts in a new managed session from its checkpoint. Nothing was changed.')
+    return candidates
+
+
 def update(target: Path, repo: str, *, gh, tag: str | None = None, yes: bool = False, environ,
            ask=input, drain_timeout: float = DEFAULT_DRAIN_TIMEOUT, health_seconds: int = 30,
            check=None, sleep=time.sleep, clock=time.monotonic, ready_timeout: float = DEFAULT_READY_TIMEOUT,
            runtime_download=None, web_venv=provision_web_venv, unit_dir: Path | None = None,
-           enforce_v2_floor: bool = False) -> str:
+           enforce_v2_floor: bool = False, retire_legacy_sessions: bool = False) -> str:
     """Update target to a release. `enforce_v2_floor` (the CLI's `update --install-root`) refuses an installed release
-    older than V2_FLOOR_TAG before anything is stopped; the library default keeps the existing behaviour."""
+    older than V2_FLOOR_TAG before anything is stopped; the library default keeps the existing behaviour.
+
+    #127 V2 2d: when the installed release predates V2 and a pending marker belongs to a V1.1 session, the update
+    refuses before anything is stopped unless `retire_legacy_sessions` is set. With it, the affected projects are
+    written into the transition (see _transition) and the V2 controller retires those markers at its first start."""
     refuse_agent(environ, 'update')
     refuse_checkout(target, 'update')
     confirm('Update AutoController from the latest release' if tag is None else f'Update AutoController to {tag}',
@@ -1806,9 +1841,11 @@ def update(target: Path, repo: str, *, gh, tag: str | None = None, yes: bool = F
             _remove(staging)
             raise
         try:
+            legacy = _legacy_retirement_plan(target, before, stage['tag'], retire_legacy_sessions)
             warnings = _transition(target, 'update', stage['src'], new_program, from_tag=before, to_tag=stage['tag'],
                                    drain_timeout=drain_timeout, health_seconds=health_seconds, check=check,
-                                   sleep=sleep, clock=clock, ready_timeout=ready_timeout, unit_dir=unit_dir)
+                                   sleep=sleep, clock=clock, ready_timeout=ready_timeout, unit_dir=unit_dir,
+                                   legacy_retire=legacy)
         finally:
             _remove(staging)
         # After the committed transition: the units this release added are enabled. Their failures are warnings only,
@@ -1971,6 +2008,7 @@ def recover(target: Path, *, yes: bool = False, environ, ask=input, drain_timeou
         was_active = _stop_after_drain(target, drain_timeout, sleep, clock, units=held_units)
         # The record says whether the service ran before the transition; a crash may have stopped it since.
         active = bool(doc['service_active']) if doc else was_active
+        remove_legacy_request(target)  # the interrupted transition's request never outlives its restore
         if state_copy is not None:
             # Before abort_swap: the copy lives in incoming, which abort_swap removes. A failure keeps incoming and the
             # record and leaves the service stopped, as for a failed update restore.
@@ -3367,6 +3405,13 @@ def write_legacy_request(target: Path, transition_id: str, candidates: list[dict
     if not _no_symlink_file(path):
         raise LifecycleError('state/legacy-retire.request is not a regular file; refusing to use it')
     _write_exclusive(path, doc)
+
+
+def remove_legacy_request(target: Path) -> None:
+    """Remove the request file (only a regular file; a symlink is removed as an entry, never followed)."""
+    path = legacy_request_path(target)
+    if path.is_symlink() or path.is_file():
+        path.unlink(missing_ok=True)
 
 
 def read_legacy_request(target: Path) -> tuple[dict | None, str | None]:
