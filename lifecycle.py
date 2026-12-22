@@ -1852,7 +1852,11 @@ def update(target: Path, repo: str, *, gh, tag: str | None = None, yes: bool = F
         # After the committed transition: the units this release added are enabled. Their failures are warnings only,
         # because the controller update is complete.
         link_notes = ''.join(f'\nwarning: {w}' for w in (warnings or []))
-        return (f'updated {before or "unknown"} -> {stage["tag"]}{link_notes}'
+        # #127 V2 2d item 3: `--yes` skips the confirmation, so the result itself must say what was not migrated.
+        retired_note = (f'\nlegacy V1.1 session(s) retired for {", ".join(c["name"] for c in legacy)}: their personal '
+                        'OpenCode session history is NOT migrated; each task restarts in a new managed session from its '
+                        'checkpoint' if legacy else '')
+        return (f'updated {before or "unknown"} -> {stage["tag"]}{link_notes}{retired_note}'
                 + _web_restart_note(target))
 
 

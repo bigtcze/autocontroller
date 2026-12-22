@@ -1268,6 +1268,20 @@ class LegacyUpdateTest(Base):
         self.assertEqual(self.world.tag(), 'v1.0.0')
         lc.write_legacy_request(self.world.install, 'b2c3d4e5f6071829', [identity])  # a fresh request is not blocked
 
+    def test_a_successful_flagged_update_result_states_that_history_is_not_migrated(self):
+        # #127 V2 2d item 3: with --yes there is no confirmation to read, so the result itself must say it.
+        self.seed_marker('alpha')
+        result = self.update(retire_legacy_sessions=True, yes=True)
+        self.assertIn('updated v1.0.0', result)
+        self.assertIn('alpha', result)
+        self.assertIn('NOT migrated', result)
+        self.assertIn('restarts', result)
+
+    def test_an_update_that_retires_nothing_does_not_claim_a_retirement(self):
+        result = self.update(yes=True)
+        self.assertIn('updated v1.0.0', result)
+        self.assertNotIn('NOT migrated', result)
+
     def test_flag_confirmation_states_that_personal_history_is_not_migrated(self):
         self.seed_marker('alpha')
         prompts = []
