@@ -22,7 +22,7 @@ autocontroller update --install-root DIR
 and names the project. Add `--retire-legacy-sessions` to confirm that those personal sessions are stopped; the update
 then goes ahead. Its result states that the personal OpenCode session history of those projects is not migrated.
 
-When an update moves a v1.x install to V2, its result ends with a short migration section. Read it: it lists what is
+When an update moves a v1.x install to V2, its result includes a short migration section. Read it: it lists what is
 kept and what is not migrated.
 
 ## What is kept
