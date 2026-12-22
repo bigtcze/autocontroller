@@ -176,25 +176,24 @@ def _record(ctx) -> dict | None:
 
 
 def _launch_and_wait(ctx, launch: dict, expect_tag: str, what: str, action: str) -> None:
-    """The transient unit outlives the web restart; a bounded poll then reads the terminal record through the API.
+    """The transient unit outlives the web restart; a bounded poll then reads this launch's terminal record through
+    the API. The guest clock is read BEFORE the POST, and that time is the lower bound for this launch's record:
+    an earlier `completed` record (or a loaded unit from it) is never evidence of this run.
 
-    A record left by an earlier run is not evidence of this one: the wait starts only once the unit is loaded or a
-    record for `action` with a start time after the launch exists (the unit may finish before the first poll)."""
-    require(launch.get('http') == 202, f'{what} POST HTTP {launch.get("http")}, expected 202')
-    # Both times come from the guest clock (the CLI's record time.time() and this read), so host and guest skew
-    # cannot make a leftover record look new.
+    The wait for the unit to start is satisfied only by a record for `action` whose start time is at or after the
+    pre-POST guest time. A loaded unit alone is not enough."""
     launched_at = float(ssh_out(ctx, 'tester', ['date', '+%s'], timeout=60).strip())
+    require(launch.get('http') == 202, f'{what} POST HTTP {launch.get("http")}, expected 202')
 
     def started() -> bool:
-        if _transient_loaded(ctx):
-            return True
         doc = _record(ctx)
-        return bool(doc and doc.get('action') == action and float(doc.get('started') or 0) >= launched_at - 5)
+        return bool(doc and doc.get('action') == action and isinstance(doc.get('started'), (int, float))
+                    and doc.get('started') >= launched_at)
 
-    _wait(ctx, started, 120, f'{what} unit started')
+    _wait(ctx, started, 120, f'{what} record started')
     password = ctx.data['web_password']
-    result = _client(ctx, 'poll', '--deadline', str(_budget(ctx, 900)), password=password,
-                     timeout=_budget(ctx, 900) + 120)
+    result = _client(ctx, 'poll', '--deadline', str(_budget(ctx, 900)), '--action', action,
+                     '--since', str(launched_at), password=password, timeout=_budget(ctx, 900) + 120)
     require(result.get('terminal') is True,
             f'{what} did not reach a terminal record: {result.get("observations", [])[-5:]}')
     require(result.get('record') == 'completed', f'{what} record {result.get("record")!r}, expected completed')

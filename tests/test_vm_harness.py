@@ -1051,3 +1051,98 @@ class ScenarioSecretHandlingTests(unittest.TestCase):
         self.assertEqual(setup[0]['stdin'], (password + '\n').encode())
         self.assertFalse(any(password in ' '.join(c['argv']) for c in ssh.calls))
         self.assertNotIn(password, detail)
+
+
+def _status_doc(action, status, started, unit, *, lock=False, installed='v2.0.0'):
+    """A GET updates/status body with the fields cmd_poll reads (the web view in management._redacted_record)."""
+    return {'installed': {'tag': installed}, 'rollback': None, 'update_unit': {'state': unit},
+            'lock_held': lock, 'transition_pending': False,
+            'record': {'action': action, 'status': status, 'from': None, 'to': None, 'message': '',
+                       'started': started, 'finished': started + 1}}
+
+
+class PollLaunchTests(unittest.TestCase):
+    """cmd_poll reads only this launch's terminal record: matching action, start at or after `since`, and a transient
+    unit that is no longer loaded. A local 127.0.0.1 server replays a scripted status sequence; an exhausted script is
+    a 500, so a poll that never finds the terminal record fails at once instead of waiting."""
+
+    @classmethod
+    def setUpClass(cls):
+        import http.server
+        import importlib.util
+        import threading
+        spec = importlib.util.spec_from_file_location('web_client_poll', GUEST / 'web_client.py')
+        cls.client = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.client)
+        cls.script = []
+        cls.gets = 0
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def _reply(self, status, body, cookie=None):
+                data = json.dumps(body).encode()
+                self.send_response(status)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(data)))
+                if cookie:
+                    self.send_header('Set-Cookie', f'autocontroller_session={cookie}; Path=/; HttpOnly')
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_POST(self):
+                length = int(self.headers.get('Content-Length', 0))
+                self.rfile.read(length)
+                self._reply(200, {'csrf_token': 'csrf-poll'}, cookie='cookie-poll')
+
+            def do_GET(self):
+                cls.gets += 1
+                if not cls.script:
+                    return self._reply(500, {'error': 'script_exhausted'})
+                self._reply(200, cls.script.pop(0))
+
+        cls.server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def setUp(self):
+        type(self).script = []
+        type(self).gets = 0
+        self.client.HOST = '127.0.0.1'
+        self.client.PORT = self.server.server_address[1]
+
+    def _poll(self, action, since):
+        with mock.patch.object(self.client, 'POLL_INTERVAL', 0), \
+                mock.patch('sys.stdin', io.StringIO('correct-horse-battery\n')):
+            return self.client.cmd_poll(900, action, since)
+
+    def test_stale_completed_update_is_not_the_rollback_result(self):
+        # The launch of the rollback is at `since` (guest clock, before the POST). The update record from an earlier
+        # run is `completed` and already on disk when the poll starts; it must not end the poll.
+        type(self).script = [
+            _status_doc('update', 'completed', 900.0, 'inactive', installed='v2.0.1'),
+            _status_doc('rollback', 'running', 1001.0, 'activating', lock=True, installed='v2.0.1'),
+            _status_doc('rollback', 'running', 1001.0, 'active', lock=True, installed='v2.0.1'),
+            _status_doc('rollback', 'completed', 1001.0, 'inactive', installed='v2.0.0'),
+        ]
+        result = self._poll('rollback', 1000.0)
+        self.assertTrue(result['terminal'])
+        self.assertEqual(result['record'], 'completed')
+        self.assertEqual(result['installed'], {'tag': 'v2.0.0'})
+        self.assertEqual(type(self).gets, 4, 'the poll returned before the rollback record was terminal')
+
+    def test_completed_record_is_not_terminal_while_the_transient_unit_is_loaded(self):
+        type(self).script = [
+            _status_doc('rollback', 'completed', 1001.0, 'active'),
+            _status_doc('rollback', 'completed', 1001.0, 'deactivating'),
+            _status_doc('rollback', 'completed', 1001.0, 'inactive'),
+        ]
+        result = self._poll('rollback', 1000.0)
+        self.assertTrue(result['terminal'])
+        self.assertEqual(type(self).gets, 3, 'a loaded transient unit was reported as terminal')

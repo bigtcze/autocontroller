@@ -10,7 +10,8 @@ submitted value.
   get      --path /api/v1/updates/available     GET with a session (allowlisted paths only)
   update   --tag vX.Y.Z                         POST /updates/update
   rollback                                      POST /updates/rollback with restore_state false
-  poll     --deadline SECONDS                   GET /updates/status until terminal; signs in again after a restart
+  poll     --deadline S --action A --since T    GET /updates/status until this launch's record is terminal and the
+                                                transient unit is not loaded; signs in again after a restart
 """
 from __future__ import annotations
 
@@ -25,6 +26,7 @@ PORT = 8790              # autocontroller-web.service default (management.web_de
 API = '/api/v1'
 COOKIE = 'autocontroller_session'  # management.SESSION_COOKIE
 TERMINAL = ('completed', 'failed', 'interrupted')
+UNIT_LOADED = ('activating', 'active', 'deactivating', 'reloading')  # lifecycle.LOADED_UNIT_STATES
 GET_ALLOWLIST = ('/api/v1/updates/available', '/api/v1/updates/status', '/api/v1/session')
 MIN_PASSWORD = 12        # management.PASSWORD_MIN
 POLL_INTERVAL = 5
@@ -122,7 +124,10 @@ def cmd_post(path: str, body: dict) -> dict:
     return {'http': status, 'body': answer if status == 202 else _code(answer)}
 
 
-def cmd_poll(deadline_seconds: float) -> dict:
+def cmd_poll(deadline_seconds: float, action: str, since: float) -> dict:
+    """Terminal only for THIS launch: a record whose action is `action` and whose start time is not before `since`
+    (the guest clock read before the POST). A record from an earlier run, or another action, is not terminal, and
+    neither is a transient unit that is still loaded."""
     password = read_password()
     session = Session()
     deadline = time.monotonic() + deadline_seconds
@@ -143,9 +148,12 @@ def cmd_poll(deadline_seconds: float) -> dict:
             elif status == 200 and isinstance(body, dict):
                 record = body.get('record') or {}
                 state = (body.get('update_unit') or {}).get('state')
-                observations.append(f'unit={state} record={record.get("status")}')
-                if (record.get('status') in TERMINAL and not body.get('lock_held')
-                        and not body.get('transition_pending')):
+                observations.append(f'unit={state} record={record.get("status")} action={record.get("action")}')
+                started = record.get('started')
+                this_launch = (record.get('action') == action and isinstance(started, (int, float))
+                               and not isinstance(started, bool) and started >= since)
+                if (this_launch and record.get('status') in TERMINAL and state not in UNIT_LOADED
+                        and not body.get('lock_held') and not body.get('transition_pending')):
                     return {'terminal': True, 'installed': body.get('installed'),
                             'record': record.get('status'), 'observations': observations[-200:]}
             else:
@@ -170,6 +178,8 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser('rollback')
     poll_p = sub.add_parser('poll')
     poll_p.add_argument('--deadline', type=float, required=True)
+    poll_p.add_argument('--action', choices=('update', 'rollback'), required=True)
+    poll_p.add_argument('--since', type=float, required=True)
     args = parser.parse_args(argv)
     try:
         if args.cmd == 'setup':
@@ -181,7 +191,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.cmd == 'rollback':
             result = cmd_post(f'{API}/updates/rollback', {'restore_state': False})
         else:
-            result = cmd_poll(args.deadline)
+            result = cmd_poll(args.deadline, args.action, args.since)
     except (ClientError, OSError, http.client.HTTPException) as exc:
         # Only the exception class and a fixed message: no body, header or value is echoed.
         sys.stderr.write(f'web_client {args.cmd} failed: {type(exc).__name__}: {str(exc)[:200]}\n')
