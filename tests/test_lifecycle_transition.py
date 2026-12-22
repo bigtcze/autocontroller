@@ -149,8 +149,8 @@ class TransitionGateTest(Base):
         self.service.verbs.clear()
         for call in (self.update, self.rollback):
             with self.subTest(call=call.__name__):
-                with self.assertRaisesRegex(lc.LifecycleError, 'an earlier transition did not finish; '
-                                                               'run `autocontroller update --recover` first'):
+                with self.assertRaisesRegex(lc.LifecycleError, 'an earlier transition did not finish; recover it with '
+                                                               '`onboarding.py update --recover --install-root'):
                     call()
         self.assertEqual(self.service.verbs, [])
         self.assertEqual(self.world.tag(), 'v1.1.0')

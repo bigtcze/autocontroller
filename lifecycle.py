@@ -1153,7 +1153,7 @@ def ensure_no_swap(target: Path):
 def ensure_no_record(target: Path):
     """An unfinished transition (updates/transition.json) is refused before anything is stopped."""
     if _present(target / storage.TRANSITION_RECORD):
-        raise LifecycleError('an earlier transition did not finish; run `autocontroller update --recover` first')
+        raise LifecycleError('an earlier transition did not finish; ' + RECOVER_HINT)
 
 
 def target_schema_read_write(tree: Path) -> tuple[int, ...] | None:
@@ -1735,7 +1735,7 @@ def _transition(target: Path, action: str, source_tree: Path, source_program: di
     ok = verified(target, active=active, health_seconds=health_seconds, check=check, sleep=sleep, clock=clock,
                   ready_timeout=ready_timeout, reasons=reasons, units=new_units)
     if ok:
-        _write_transition(target, {**doc, 'phase': 'committing', 'links': created_links})  # links actually created
+        _write_transition(target, {**doc, 'phase': 'committing', 'links': created_links})  # links actually created; programs kept
         commit_swap(target)
         append_history(target, {'action': action, 'from': from_tag, 'to': to_tag, 'result': 'ok'})
         _remove(record)
@@ -2400,8 +2400,7 @@ def diagnose(target: Path, *, unit_dir: Path, bin_dir: Path) -> tuple[list[str],
         if (target / f'.{name}.new').exists():
             warnings.append(f'interrupted install left .{name}.new; reinstall or remove it')
     if (target / 'rollback' / 'incoming').exists() or (target / 'rollback' / 'incoming').is_symlink():
-        failures.append('rollback/incoming exists: an earlier transition did not finish; '
-                        'run `autocontroller update --recover`')
+        failures.append('rollback/incoming exists: an earlier transition did not finish; ' + RECOVER_HINT)
     if (target / 'rollback' / 'swap').exists() or (target / 'rollback' / 'swap').is_symlink():
         failures.append('rollback/swap exists (v1.0.0 leftover): resolve it with the installed release\'s '
                         '`autocontroller rollback --recover` before updating or rolling back')
@@ -2697,7 +2696,7 @@ def status_lines(target: Path, *, active: bool | None, unit: dict | None = None)
     kept = rollback.get('tag') if isinstance(rollback, dict) else None
     lines.append(f'previous kept for rollback: {kept or "none"}')
     if (target / 'rollback' / 'incoming').exists():
-        lines.append('rollback/incoming: present (an earlier transition did not finish; run `autocontroller update --recover`)')
+        lines.append('rollback/incoming: present (an earlier transition did not finish; ' + RECOVER_HINT + ')')
     reason = storage.transition_pending(target)
     if reason:
         lines.append(f'transition: awaiting commit/recovery ({reason})')

@@ -180,8 +180,9 @@ class InterruptedUpdateRouteTest(Base):
     """#127: an update killed partway through the program copy is recovered through onboarding.py --install-root.
 
     The update runs under the real transition code from v1.0.0 to v1.1.0. The process dies just after one program
-    file is copied into the install (the copy order is onboarding.py, then lifecycle.py). Recovery then runs through
-    onboarding.main, as the documented route does. This checkout's onboarding.py stands in for the extracted release.
+    file is copied into the install. The install then holds files from both releases, and its VERSION may name either
+    one; recovery reads the transition record and the snapshot, not VERSION. Recovery runs through onboarding.main, as
+    the documented route does. This checkout's onboarding.py stands in for the extracted release.
     """
 
     def setUp(self):
@@ -236,7 +237,7 @@ class InterruptedUpdateRouteTest(Base):
         self.interrupted_update('onboarding.py')
         self.assertIn('two', self.world.text('onboarding.py'), 'the new onboarding.py reached the install')
         self.assertIn('one', self.world.text('lifecycle.py'), 'lifecycle.py is not copied yet')
-        self.assertEqual(self.world.tag(), 'v1.0.0', 'VERSION is written last, so the tag still reads v1.0.0')
+        self.assertEqual(self.world.tag(), 'v1.0.0', 'VERSION is copied after the executables, so it still reads v1.0.0')
         out, exc = self.recover_through_onboarding()
         self.assert_recovered_to_v1_0_0(out, exc)
 

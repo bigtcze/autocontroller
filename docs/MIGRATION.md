@@ -97,12 +97,15 @@ longer need it.
 ## If the update is interrupted
 
 If the update stops partway (a crash, a power loss, or a killed process), `status` shows `transition: awaiting
-commit/recovery`. Do not start another update. Finish or undo the interrupted one from the extracted release, as
-described in [OPERATIONS.md](OPERATIONS.md#interrupted-operations-and---recover):
+commit/recovery`. Do not start another update. Recover it from the extracted, verified archive of the release that
+the update was installing (the newer release named in `updates/transition.json`), as described in
+[OPERATIONS.md](OPERATIONS.md#recovering-an-interrupted-update):
 
 ```sh
 python3 <extracted-release>/onboarding.py update --recover --install-root ~/scripts/autocontroller
 ```
+
+Do not use the installed `autocontroller` command for this recovery. The install may hold files from both releases.
 
 ## How to go back
 
