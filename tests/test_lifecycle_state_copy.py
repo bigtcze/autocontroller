@@ -67,6 +67,10 @@ class TransientUnitAndLockRefusalTest(Base):
         self.assertIn('--recover', str(ctx.exception), 'the refusal names the recover command')
 
     def test_open_current_store_refuses_on_a_transition_record(self):
+        # The database must already exist: a missing one takes the create path, which has its own transition refusal
+        # (controller.db cannot be created while updates/transition.json exists), and that would pass without R4.
+        store = lc.open_current_store(self.world.install, what='roles')
+        store.close()
         (self.world.install / 'updates').mkdir(parents=True, exist_ok=True)
         (self.world.install / 'updates' / 'transition.json').write_text('{"phase": "staged"}', encoding='utf-8')
         with self.assertRaisesRegex(lc.LifecycleError, 'updates/transition.json exists'):
