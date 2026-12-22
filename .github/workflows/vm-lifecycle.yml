@@ -57,8 +57,9 @@ jobs:
     name: vm (${{ matrix.distro }})
     needs: [plan]
     runs-on: ubuntu-26.04
-    # KVM run: about 6 minutes per distro (local runs). TCG fallback: expected to be far slower
-    # and unmeasured; see docs/VM_TESTING.md. The job limit must not be raised silently.
+    # KVM only. CI does not fall back to TCG: the TCG worst case is unmeasured and far beyond this limit
+    # (docs/VM_TESTING.md). Run 51143009824 took under 8 minutes per distro on KVM. The job limit must not be
+    # raised silently.
     timeout-minutes: 150
     strategy:
       fail-fast: false
@@ -103,17 +104,18 @@ jobs:
             --out "$PACKAGES" \
             --cache "$CACHE"
 
-      - name: Enable KVM for the runner user, or fall back to TCG
+      - name: Require KVM and enable it for the runner user
+        # Fails closed: the scenario runs only with --accel kvm, so a runner without /dev/kvm is a failed job.
         run: |
-          if [ -e /dev/kvm ]; then
-            echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
-              | sudo tee /etc/udev/rules.d/99-vmtest-kvm.rules >/dev/null
-            sudo udevadm control --reload-rules
-            sudo udevadm trigger --name-match=kvm
-            echo "accelerator: kvm expected (/dev/kvm present)"
-          else
-            echo "accelerator: no /dev/kvm; harness --accel auto will select TCG"
+          if [ ! -e /dev/kvm ]; then
+            echo "::error::/dev/kvm is absent on this runner. The vm job requires KVM and does not fall back to TCG."
+            exit 1
           fi
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-vmtest-kvm.rules >/dev/null
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          echo "accelerator: kvm"
 
       - name: Run lifecycle scenario
         env:
@@ -127,7 +129,7 @@ jobs:
             --artifacts "$ARTIFACTS" \
             --packages "$PACKAGES" \
             --cache "$CACHE" \
-            --accel auto
+            --accel kvm
 
       - name: Upload artifacts (always, including failures)
         if: always()

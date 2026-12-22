@@ -376,23 +376,32 @@ class HarnessWiringTests(unittest.TestCase):
         self.assertTrue(steps[-1].collect)
 
     def test_scaled_scenario_waits_fit_the_vm_job_limit(self):
-        # Checks only that the TCG-scaled boot budget plus the scaled fixed waits fit the vm job's
-        # timeout-minutes parsed from the workflow. It is not a proof of worst-case runtime.
+        # The vm job runs with the accelerator named by its harness call. CI requires KVM (R5): the budget uses that
+        # accelerator's boot timeout and wait factor, and the test fails on `auto` or `tcg`. It is a sum of the
+        # bounded waits in the code, not a proof of worst-case runtime.
         workflow = (ROOT / '.github' / 'workflows' / 'vm-lifecycle.yml').read_text(encoding='utf-8')
         vm_job = workflow.split('\n  vm:\n', 1)[1]
         body = re.split(r'(?m)^  [A-Za-z0-9_-]+:\n', vm_job, maxsplit=1)[0]  # stop at the next job
         match = re.search(r'(?m)^    timeout-minutes: (\d+)$', body)
         self.assertIsNotNone(match, 'vm job has no timeout-minutes')
         minutes = int(match.group(1))
-        # Boot budget plus the TCG-scaled reboot/readiness waits and fixed sleeps, as listed in the code, and the
-        # web lifecycle waits of scenario_fresh (independence, fixture restart, two bounded update polls).
-        scale = harness.WAIT_FACTOR['tcg']
+        accel_match = re.search(r'(?m)^\s+--accel\s+(\S+)\s*$', body)  # the harness call line, not a comment
+        self.assertIsNotNone(accel_match, 'vm job harness call has no --accel')
+        accel = accel_match.group(1)
+        self.assertNotEqual(accel, 'auto', 'CI must not select the accelerator automatically')
+        self.assertEqual(accel, 'kvm', 'CI requires KVM; TCG is local only')
+        self.assertIn(accel, harness.BOOT_TIMEOUT)
+        boot = harness.BOOT_TIMEOUT[accel]
+        scale = harness.WAIT_FACTOR[accel]
+        # Existing reboot, readiness and fixed waits (unchanged), then the web lifecycle of scenario_fresh:
+        #   independence: web 120, controller stop 200, controller active 300, controller ready 900
+        #   fixture restart: controller active 300, controller ready 900 (R4)
+        #   each launch (update, rollback): record start 120, poll 900, poll call margin 120, unload 60 (R2)
         existing = (600 + 300 + 900 + 300) * scale
-        web = ((120 + 200 + 300 + 900) + 300 + 2 * (120 + 900 + 120)) * scale
-        worst_tcg_seconds = harness.BOOT_TIMEOUT['tcg'] + existing + web
-        self.assertLessEqual(worst_tcg_seconds, minutes * 60,
-                             f'TCG worst case {worst_tcg_seconds}s exceeds vm job {minutes} min: '
-                             'a decision for the owner (see docs/VM_TESTING.md)')
+        web = ((120 + 200 + 300 + 900) + (300 + 900) + 2 * (120 + 900 + 120 + 60)) * scale
+        worst_seconds = boot + existing + web
+        self.assertLessEqual(worst_seconds, minutes * 60,
+                             f'{accel} worst case {worst_seconds}s exceeds vm job {minutes} min')
 
 
 class StandInTestBase(TempDirTest):
@@ -1100,10 +1109,8 @@ class TransientUnitReadTests(unittest.TestCase):
         self.assertFalse(scenario_fresh._transient_loaded(ctx))
 
     def test_post_terminal_check_waits_for_unload_and_aborts_on_a_failed_read(self):
-        from vmtest import scenario_fresh
         # The unit is still loaded for two polls, then unloads: the bounded wait accepts it.
-        scenario_fresh_ctx = self._ctx(_ScriptedShowSsh([(0, b'deactivating\n'), (0, b'active\n'), (0, b'inactive\n')]))
-        scenario_fresh, ctx = scenario_fresh_ctx
+        scenario_fresh, ctx = self._ctx(_ScriptedShowSsh([(0, b'deactivating\n'), (0, b'active\n'), (0, b'inactive\n')]))
         with mock.patch.object(scenario_fresh.time, 'sleep'):
             scenario_fresh._wait(ctx, lambda: not scenario_fresh._transient_loaded(ctx), 60, 'unload')
         self.assertEqual(ctx.ssh.calls, 3)
