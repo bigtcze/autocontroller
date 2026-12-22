@@ -2995,8 +2995,8 @@ class ProjectWorker:
             raise ControllerError(
                 f"{self.name}: legacy release checkpoint in release-verify for {kind} "
                 f"{checkpoint.get('number')}; a tag may already exist. Inspect the repository and "
-                "release manually. The unfinished task is recorded in controller.db; run `autocontroller status` "
-                "to see it (slice 4 makes status read the database).")
+                "release manually. The unfinished task is recorded in controller.db; `autocontroller status` shows "
+                "its phase from the database.")
         self.notice(f"legacy-release:{kind}:{checkpoint.get('number')}",
                     f"dropping legacy release checkpoint {kind}:{checkpoint.get('number')} in phase {phase}; no tag was pushed")
         self.finish_checkpoint("legacy-release-dropped",retry_key=f"{kind}:{checkpoint.get('number')}")
