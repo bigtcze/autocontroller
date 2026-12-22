@@ -1342,6 +1342,37 @@ class LegacyProcessTest(unittest.TestCase):
         self.assertFalse(lc.legacy_request_path(self.target).exists())
         self.assertTrue(any('retired for alpha' in line for line in lines))
 
+    def test_a_project_renamed_after_detection_is_still_released(self):
+        # Activation syncs projects before it processes the request, and sync_projects renames a row by its repo.
+        identity = self.seed('alpha')
+        self.request(identity)
+        store = storage.Store(self.db)
+        try:
+            with store.write() as tx:
+                tx.conn.execute("UPDATE projects SET name = 'alpha-renamed' WHERE name = 'alpha'")
+        finally:
+            store.close()
+        lines = lc.process_legacy_request(self.state)
+        self.assertIsNone(self.marker('alpha-renamed'))  # released under the new name
+        self.assertFalse(lc.legacy_request_path(self.target).exists())
+        self.assertTrue(any('retired for alpha' in line for line in lines))
+
+    def test_a_new_execution_on_the_same_project_is_never_matched_by_an_old_request(self):
+        import controller_db as cdb
+        old = self.seed('alpha')
+        self.request(old)
+        store = storage.Store(self.db)
+        try:
+            with store.write() as tx:
+                tx.release_marker('alpha')  # the named execution ends; a new one starts on the same project
+        finally:
+            store.close()
+        cdb.seed_marker(self.state, 'alpha', {'title': 'alpha next', 'session_id': 'ses_next', 'status': 'running',
+                                              'started': 2000.0, 'pid': 99999999})
+        lines = lc.process_legacy_request(self.state)
+        self.assertEqual(self.marker('alpha')['session_id'], 'ses_next')  # the new marker is untouched
+        self.assertTrue(any('no longer matches' in line for line in lines))
+
     def test_identity_mismatch_skips_and_never_releases(self):
         identity = self.seed('alpha')
         self.request(dict(identity, session_id='ses_someone_else'))

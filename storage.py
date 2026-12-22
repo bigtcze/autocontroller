@@ -1249,6 +1249,21 @@ class Tx:
         if cur.rowcount != 1:
             raise StorageError(f"no pending marker for {project!r}")
 
+    def release_execution_matching(self, execution_id: int, session_id, started_at) -> str | None:
+        """Release one unreleased execution by row id, only when its session id and start also match.
+
+        Identity is the row id (unique for the life of the database), never a project name, so a project renamed
+        after the identity was recorded still matches. Returns the owning project's name, or None when nothing matched.
+        """
+        row = self.conn.execute(
+            "SELECT e.project_id, p.name, e.session_id, e.started_at FROM executions e "
+            "JOIN projects p ON p.id = e.project_id WHERE e.id = ? AND e.released_at IS NULL "
+            "AND e.purpose IN ('task', 'release', 'legacy')", (int(execution_id),)).fetchone()
+        if row is None or row[2] != session_id or row[3] != started_at:
+            return None
+        self.conn.execute("UPDATE executions SET released_at = ? WHERE id = ?", (time.time(), int(execution_id)))
+        return str(row[1])
+
     def _unreleased_exists(self, pid: int) -> bool:
         return self.conn.execute("SELECT 1 FROM executions WHERE project_id = ? AND released_at IS NULL",
                                  (pid,)).fetchone() is not None

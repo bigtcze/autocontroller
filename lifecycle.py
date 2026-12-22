@@ -3423,6 +3423,14 @@ def remove_legacy_request(target: Path) -> None:
         path.unlink(missing_ok=True)
 
 
+def _execution_marker(store: storage.Store, execution_id: int) -> dict:
+    """The marker dict of one unreleased execution row, found by its id (never by project name)."""
+    cursor = store.read().execute("SELECT * FROM executions WHERE id = ?", (int(execution_id),))
+    names = [d[0] for d in cursor.description]
+    row = cursor.fetchone()
+    return storage._marker_view({k: v for k, v in zip(names, row, strict=True) if v is not None and k != 'project_id'})
+
+
 def process_legacy_request(state_dir: Path) -> list[str]:
     """Retire the V1.1 markers the request names. Called by the V2 controller under lifecycle.lock, before any worker.
 
@@ -3445,22 +3453,29 @@ def process_legacy_request(state_dir: Path) -> list[str]:
     store = storage.Store(state_dir / storage.DB_NAME)
     try:
         for entry in request['projects']:
-            name = entry['name']
-            row = store.load_execution(name)
-            if row is None or (row.get('id'), row.get('session_id'), row.get('started_at')) != (
-                    entry['execution_id'], entry['session_id'], entry['started_at']):
+            name = entry['name']  # a log label only: the identity is the row id, so a renamed project still matches
+            row = store.read().execute(
+                "SELECT e.id, e.session_id, e.started_at, e.project_id, p.name FROM executions e "
+                "JOIN projects p ON p.id = e.project_id WHERE e.id = ? AND e.released_at IS NULL",
+                (entry['execution_id'],)).fetchone()
+            if row is None or (row[1], row[2]) != (entry['session_id'], entry['started_at']):
                 lines.append(f'legacy retire skipped for {name}: the pending execution no longer matches the request')
                 continue
-            verdict = guard_liveness(storage._marker_view(row))
+            project = str(row[4])
+            verdict = guard_liveness(_execution_marker(store, entry['execution_id']))
             if verdict != 'not running':
                 lines.append(f'legacy retire kept for {name}: its guard is {verdict}; the request is retried at the next start')
                 pending.append(entry)
                 continue
-            checkpoint = store.load_checkpoint(name)
+            checkpoint = store.load_checkpoint(project)
             with store.write() as tx:
-                tx.release_marker(name)
+                released = tx.release_execution_matching(entry['execution_id'], entry['session_id'], entry['started_at'])
+                if released is None:  # changed between the read and this write: treated as a skip, never released
+                    pending.append(entry)
+                    lines.append(f'legacy retire kept for {name}: the execution changed during processing')
+                    continue
                 if checkpoint and checkpoint.get('kind') and checkpoint.get('number') is not None:
-                    tx.set_retry(name, checkpoint['kind'], int(checkpoint['number']), failures=1,
+                    tx.set_retry(released, checkpoint['kind'], int(checkpoint['number']), failures=1,
                                  until=time.time(), reason=LEGACY_RETIRE_REASON)
             lines.append(f'legacy V1.1 session retired for {name}; the checkpoint is kept and the task restarts')
     finally:
