@@ -60,6 +60,9 @@ PID_STABLE_SECONDS = 15              # two MainPID samples this far apart must m
 # `gh`. An operator's login shell (~/.profile) puts ~/.local/bin first, and the scenario does the same explicitly.
 LOGIN_PATH = f'PATH={GUEST_HOME}/.local/bin:$PATH'
 ROLLBACK_SETTLE_SECONDS = 900        # rollback command to settled controller readiness
+BASELINE_READY_SECONDS = 900         # v1.1.1 controller ready after install.sh (b4)
+REBOOT_WEB_SECONDS = 300             # web unit active after the reboot (f)
+REBOOT_READY_SECONDS = 900           # controller ready after the reboot (f)
 INSTALL_TIMEOUT_SECONDS = 1500       # the full v1.1.1 install.sh (APT, runtime fetch)
 STAGE_TIMEOUT_SECONDS = 300
 
@@ -378,7 +381,8 @@ def step_install_baseline(ctx) -> str:
     require(ssh_out(ctx, 'vmadmin', ['loginctl', 'show-user', 'tester', '-p', 'Linger']).strip() == 'Linger=yes',
             'lingering not enabled after the v1.1.1 install')
     require(user_unit_state(ctx, SERVICE) in ('active', 'activating'), f'{SERVICE} not started by the v1.1.1 install')
-    scenario_fresh._wait(ctx, lambda: _ready(ctx), 900, 'v1.1.1 controller ready (ready.json for the current PID)')
+    scenario_fresh._wait(ctx, lambda: _ready(ctx), BASELINE_READY_SECONDS,
+                         'v1.1.1 controller ready (ready.json for the current PID)')
     active = json.loads(sudo_out(ctx, ['cat', ACTIVE_JSON]))
     require(active.get('generation') == ctx.data['seeded_generation'] and active.get('version') == baseline.BASELINE_ENGRAM['tag'],
             'active.json changed during the v1.1.1 install: the seeded generation was replaced')
@@ -563,8 +567,9 @@ def step_post_update_checks(ctx) -> str:
 def step_reboot_upgraded(ctx) -> str:
     """f: the existing reboot helper, then the web unit, _ready, roles and the personal trees again."""
     detail = scenario_persist.step_reboot_persistence(ctx)
-    _wait(ctx, lambda: _unit_state_strict(ctx, WEB_SERVICE) == 'active', 300, 'web unit active after the reboot')
-    _wait(ctx, lambda: _ready(ctx), 900, 'controller ready after the reboot')
+    _wait(ctx, lambda: _unit_state_strict(ctx, WEB_SERVICE) == 'active', REBOOT_WEB_SECONDS,
+          'web unit active after the reboot')
+    _wait(ctx, lambda: _ready(ctx), REBOOT_READY_SECONDS, 'controller ready after the reboot')
     require(roles_settled(ctx), 'roles not as seeded after the reboot')
     require(memory_readable(ctx, ctx.data['memory_topic_key']), 'seeded record not readable after the reboot')
     require_personal_identical(ctx, ctx.data['personal_before'], 'by the reboot')

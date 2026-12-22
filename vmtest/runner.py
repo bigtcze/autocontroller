@@ -15,6 +15,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
+# What each scenario actually exercises. The report names the list of the scenario that ran (Report.scenario).
+INTEGRATION_BY_SCENARIO = {}
+
 INTEGRATION = {
     'real': [
         'APT distribution packages (git, python3, sudo, systemd user manager)',
@@ -31,6 +34,28 @@ INTEGRATION = {
         'GitHub CLI for controller runtime: deterministic fake, no GitHub API calls; it serves a read-only release fixture of the candidate archives (example-owner/autocontroller) and refuses everything else',
         'Update source: the fixture repository named by config.json update_repository; the real repository is not contacted',
         'GitHub authentication and onboarding against live GitHub: not exercised',
+    ],
+}
+
+INTEGRATION_BY_SCENARIO['fresh'] = INTEGRATION
+
+INTEGRATION_BY_SCENARIO['upgrade'] = {
+    'real': [
+        'APT distribution packages (git, python3, python3-venv, sudo, systemd user manager); python3-venv is the documented V1.1->V2 prerequisite (docs/MIGRATION.md)',
+        'v1.1.1 release archive (the published baseline, SHA-256 checked in the guest) installed by its own install.sh, with the existing configuration kept',
+        'v2.0.0 release archive built at the checked-out commit (SHA-256 checked in the guest), installed by onboarding.py update from the extracted candidate directory',
+        'v1.1.1 memory.py grant and record CLI used to seed one observation into the real Engram socket of the v1.1.1 controller',
+        'Engram v3.7.2 generation pre-seeded through the v1.1.1 memory.py install path; the generation is pinned by BASELINE_ENGRAM and SHA256 verified, and the first v1.1.1 start does not look up or install Engram',
+        'OpenCode and ast-grep from the pinned V2 runtime bundle, run by autocontroller-runtime.service after the update; no provider, no model session',
+        'systemd user manager with lingering, reboot, and rollback to v1.1.1 with --restore-state',
+    ],
+    'stand_in': [
+        'GitHub CLI for the controller runtime and for the update: the same deterministic fake as fresh (vmtest/guest/gh), serving the candidate archives as a read-only release fixture (example-owner/autocontroller) and refusing everything else',
+        'OpenCode stand-in at ~/.opencode/bin/opencode, byte-identical to the v1.1.1 stand-in: v1.1.1 install.sh requires opencode on PATH; the real binary is the pinned V2 runtime bundle',
+        'Engram v3.7.2 generation pre-seeded (not a live lookup): v1.1.1 always looks up the latest Engram, so its result depends on the day; the pinned generation keeps the run deterministic',
+        'Update source: the fixture repository named by config.json update_repository; the real repository is not contacted',
+        'GitHub authentication and onboarding against live GitHub: not exercised',
+        'Personal OMO config (preset and three roles, two with model and variant) written by the harness in the accepted format, so the V2 role import has something to read; no provider or model is called',
     ],
 }
 
@@ -78,7 +103,7 @@ class Report:
             'scenario': self.scenario,
             'accel': self.accel,
             'qemu_version': self.qemu_version,
-            'integration': INTEGRATION,
+            'integration': INTEGRATION_BY_SCENARIO[self.scenario],
             'overall': 'passed' if self.results and all(r.status == 'passed' for r in self.results) else 'failed',
             'steps': [r.__dict__ for r in self.results],
         }

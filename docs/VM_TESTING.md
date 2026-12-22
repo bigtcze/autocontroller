@@ -1,11 +1,13 @@
 # Disposable VM lifecycle suite
 
 `vmtest/` boots a fresh, pinned, official cloud image of Debian or Ubuntu inside a
-QEMU guest and runs the controller's install and systemd lifecycle against it:
-clean install, Engram failure and recovery, logout and reboot persistence, an Engram
-upgrade rollback, a crash, and a repeated install. It exists to cover what the
-offline suite and container matrix cannot: real systemd user managers, lingering,
-APT installation and reboot survival.
+QEMU guest and runs the controller's install and systemd lifecycle against it. The
+`fresh` scenario covers clean install, Engram failure and recovery, logout and reboot
+persistence, an Engram upgrade rollback, a crash, and a repeated install. The `upgrade`
+scenario takes an installed v1.1.1 controller to v2.0.0 and back to v1.1.1, with a reboot
+in between (see "Upgrade scenario"). They exist to cover what the offline suite and
+container matrix cannot: real systemd user managers, lingering, APT installation and
+reboot survival.
 
 **Disposable VM only.** The guest runs with passwordless `sudo` for the harness users.
 Never run `vmtest` on a production host, on a host with an installed controller, or
@@ -41,8 +43,8 @@ python3 -m vmtest.harness run --distro debian-13 \
 
 `run` needs `--packages`, the directory that `prepare-packages` writes. `prepare-packages` builds the two candidate
 releases from the checked-out commit and fetches the pinned baseline, so it needs a clean checkout at that commit
-(no modified or staged tracked files) and network access. `--scenario` is optional and accepts only `fresh`, the
-default.
+(no modified or staged tracked files) and network access. `--scenario` is optional and accepts `fresh` (the default)
+or `upgrade`. The upgrade scenario is described below.
 
 `--distro` is one of `debian-12`, `debian-13`, `ubuntu-24.04`, `ubuntu-26.04`.
 `--accel` is `auto` (KVM if `/dev/kvm` is readable and writable, else TCG), `kvm` or `tcg`.
@@ -81,12 +83,24 @@ checkout while a run is in progress is safe.
 is absent. CI does not fall back to TCG. TCG is software emulation, available locally through `--accel tcg`
 only. Its runtime has **not** been measured and is far slower; a TCG run is not evidence for CI.
 
-The worst case is a sum of the bounded waits in the code, not a measured runtime. On KVM (scale 1) it is
-8120 s: the 900 s boot budget, 2100 s of existing reboot, readiness and fixed waits, and 5120 s of web
-lifecycle waits (`k` steps: independence, the fixture restart, and two launches each with a record-start
-wait, a 900 s poll, a poll call margin and a 60 s unload wait). That is about 135 min, under the 150-minute
-job limit with 880 s to spare. The budget test in `tests/test_vm_harness.py` reads the accelerator from the
-workflow and fails on `auto` or `tcg`. Only the KVM worst case is checked against the limit.
+The worst case is a sum of the bounded waits in the code, not a measured runtime. Each scenario has its own
+boot budget (900 s on KVM) and its own waits. The `vm` job runs the two scenarios one after the other, so
+its worst case is the sum of both.
+
+On KVM (scale 1), counting each bounded wait once (`tests/test_vm_harness.py` computes it from the code):
+
+- `fresh`: 900 s boot and 12020 s of waits, 12920 s in total.
+- `upgrade`: 900 s boot and 6315 s of waits, 7215 s in total. The waits are the shared preconditions, the v1.1.1
+  readiness, the settled wait after the update (900 s, plus the 15 s PID stability interval), the reboot helper
+  with its web and readiness waits, and the rollback readiness wait. The numbers are named constants in
+  `vmtest/scenario_upgrade.py`, which the budget test reads.
+
+Together that is 20135 s, about 336 min. The `vm` job limit is 360 min (the GitHub-hosted maximum), so the job
+has about 24 min to spare. Under TCG the scale is 3 and the boot budget 1800 s; TCG is not a CI option.
+
+The budget test in `tests/test_vm_harness.py` reads the accelerator from the workflow and fails on `auto` or
+`tcg`. It requires exactly one harness call per scenario, each `--accel kvm`, and fails if a scenario is
+missing or repeated. It fails when the worst case exceeds the job's `timeout-minutes`.
 
 ## Scenario
 
@@ -109,13 +123,60 @@ Steps run in order. The first failure skips later steps. `j` always runs.
 | g upgrade rollback | With the pinned bundle unusable and an older active version forced (`v0.0.1`), the upgrade is refused fail-closed: the controller exits 70, the active generation and its data stay unchanged, no candidate is committed, and the upgrade-failure metric and journal record it. The bundle and the original pin are restored, and the service returns on the pinned runtime |
 | h crash recovery | Killing the Engram process makes the controller exit; systemd restarts it, the startup finishes, and `memory --health` is healthy again |
 | i repeated install | `install.sh` while active is refused; `--install-only` leaves `config.json` and `active.json` byte-identical |
-| k independence | Restarting the web unit keeps the controller and runtime PIDs and changes the web PID; stopping the controller keeps the web and runtime units active with unchanged PIDs; the controller is started again and becomes ready |
+| k independence | Restarting the web unit keeps the controller and runtime PIDs and changes the web PID; stopping the controller keeps the web and runtime units active with unchanged PIDs; the controller is started again and becomes ready: `state/ready.json` names the current MainPID, no failure marker exists and `autocontroller memory` reports ok |
 | k no personal setup | No OpenCode binary, config or data directory for `tester` and no `opencode` on `PATH`. Checked again after the update and after the rollback |
 | k fixture and gh | The release fixture (`v2.0.0`, `v2.0.1`, latest `v2.0.1`) is served by the guest `gh` stand-in. `update_repository` in `config.json` (mode `0600`) points at the fixture repository, and the controller restarts |
 | k web sign-in | An admin is created from inside the guest with a password generated at run time, sent on stdin to the stdlib client `vmtest/guest/web_client.py`. The setup token file is removed afterwards |
 | k web update | `GET updates/available` reports `v2.0.1`; `POST updates/update` with that tag returns 202; the transient `autocontroller-update` unit outlives the web restart; the bounded poll ends `completed`; installed VERSION is `v2.0.1`; all three units are active; the transient unit is gone; no `updates/transition.json` or `rollback/incoming` remains |
 | k web rollback | `POST updates/rollback` with `restore_state` false returns to `v2.0.0` with the same checks |
 | j collect | Gathers the journal, unit status, memory state, stand-in logs and cloud-init. Any failed or empty mandatory file fails the step |
+
+## Upgrade scenario (`--scenario upgrade`)
+
+The upgrade scenario takes an installed v1.1.1 controller to v2.0.0 and back, with a reboot in between. It runs
+after the fresh scenario in the same CI job. Steps run in order, as in the fresh scenario.
+
+| Step | What it proves |
+|---|---|
+| boot, stage | As in the fresh scenario; the v2.0.0 candidate archive is staged for `tester` |
+| a preconditions | As in the fresh scenario |
+| b1 stage baseline | The v1.1.1 release archive is written to `tester`, its SHA-256 is checked against the pinned digest, and it is extracted |
+| b2 prerequisites, stand-ins and config | APT installs `git` and `python3-venv` as root (`python3-venv` is the documented V1.1→V2 prerequisite, `docs/MIGRATION.md`). The project checkout, the gh stand-in, the opencode stand-in and `config.json` are written. The personal OMO config is written for the V2 role import |
+| b3 pre-seed Engram | A pinned Engram v3.7.2 generation is created through the v1.1.1 `memory.py` install path, and `active.json` names it. See the stand-in note below |
+| b4 v1.1.1 install | The full v1.1.1 `install.sh` runs with the existing config kept. Its exit is 0, linger is on, and `state/ready.json` names the current MainPID. The first start does not install or upgrade Engram |
+| c seed memory | One observation is recorded through the installed v1.1.1 `memory.py` grant and `record` CLI, while the v1.1.1 controller runs. The grant row is removed, no failure marker exists, and `memory inspect` finds the entry |
+| d update to v2.0.0 | `onboarding.py update --install-root` from the extracted candidate runs with `~/.local/bin` first on PATH (the login-shell equivalent). Then one bounded settled wait: roles imported, runtime and controller active, `ready.json` for the current MainPID, and the same MainPIDs seen again 15 s later |
+| e post-update checks | VERSION is v2.0.0 at the candidate commit. `active.json` names the Engram version of the installed V2 `runtime.lock.json` (read at run time). The record is readable, `config.json` is byte-identical, and no transition or rollback record is left. The units are active, enabled and linked. The roles are as seeded, the personal trees are identical and no model session ran |
+| f reboot | The reboot helper, then the web unit, `ready.json`, roles, the record and the personal trees again |
+| g rollback | `autocontroller rollback --yes --restore-state` to v1.1.1. VERSION is v1.1.1, `config.json` is byte-identical to the pre-update digest, the record is readable, the runtime and web units are `not-found`, inactive and unlinked, and the personal trees are identical |
+| j collect | As in the fresh scenario |
+
+**Two runs per CI job.** The `vm` job runs `--scenario fresh`, then `--scenario upgrade`, each with `--accel kvm`. The
+upgrade step runs when the fresh step failed, so both results exist for a failed distro. It is skipped when an earlier
+setup step failed. The job fails if either scenario fails.
+
+**Artifacts.** Each scenario writes its own directory, so the upload has two subtrees per distro:
+`vm-lifecycle-<distro>/fresh/` and `vm-lifecycle-<distro>/upgrade/`, each with its own `report.json`, `run.json`,
+logs and `guest/`.
+
+**Stand-ins in the upgrade scenario.** Besides the gh and update-source stand-ins used by fresh:
+
+- The opencode stand-in at `~/.opencode/bin/opencode` is byte-identical to the one v1.1.1 uses. `install.sh` requires
+  `opencode` on PATH, and the personal location is watched by the personal-config manifest.
+- The Engram v3.7.2 generation is **pre-seeded, not looked up live**. v1.1.1 always looks up the latest Engram release
+  when it starts, so a live run would install whatever is newest that day. A V2 `engram_pin_gate` would then refuse,
+  and the result would depend on the day. The pinned generation (`BASELINE_ENGRAM` in `vmtest/baseline.py`, archive and
+  binary SHA-256 checked) keeps the run deterministic. The seed writes `active.json` and the `checked-boot` marker for
+  the current boot, so `Runtime.startup` skips the lookup. It does not replace v1.1.1's install logic, and the Engram
+  pin text is not changed by this scenario.
+
+**Guest-only exception: the memory grant token.** The seed step `c` passes the short-lived memory grant token to
+`memory.py --token … record` in argv. This is v1.1.1's published CLI, which has no other input path. The exception is
+limited to the disposable guest: the token never reaches the host, a log, a step detail or an artifact. The seed
+script clears its grant in a `finally`. The module docstring of `vmtest/scenario_upgrade.py` states the exception.
+
+**Not claimed.** No upgrade VM run has passed yet. This section describes the scenario's design and the checks in
+its code. A passing run of the upgrade scenario on a CI runner is required before any claim about it.
 
 ## Real versus stand-in
 
@@ -125,7 +186,7 @@ Steps run in order. The first failure skips later steps. `j` always runs.
 | GitHub CLI | Real from the vendor APT repository (`cli.github.com`) for the installer; a deterministic **stand-in** replaces the controller's `gh` on PATH after install |
 | mise | Real, from the vendor APT repository (`mise.jdx.dev`) enabled via extrepo |
 | systemd user manager, lingering, logout, reboot | Real |
-| Engram release binary | Real, the pinned `engram` v3.7.2 from `runtime.lock.json`, installed by `install.sh` through `managed_runtime.py runtime install` (pinned download, SHA256 verified). `memory.py` only runs the verified bundle copy and never downloads Engram itself |
+| Engram release binary | Real, the pinned `engram` v3.7.2 from `runtime.lock.json`, installed by `install.sh` through `managed_runtime.py runtime install` (pinned download, SHA256 verified). `memory.py` only runs the verified bundle copy and never downloads Engram itself. In the upgrade scenario the v3.7.2 generation is pre-seeded instead of installed by the first start (see "Upgrade scenario") |
 | OpenCode | **Real, pinned** OpenCode 2.5.1 from `runtime.lock.json`, run by `autocontroller-runtime.service` (`managed_runtime.py runtime serve`). The suite configures no provider and starts no model session: the managed config holds no provider, provider credentials are dropped from the environment, and the controller's idle cycle on an empty board makes no call (see below). No stand-in is installed |
 | AutoController release (`v2.0.0` install, `v2.0.1` update) | **Real** packaged archives from `release_artifacts.py build` at the checked-out commit, installed by `install.sh` from the extracted archive |
 | AutoController update source | **Stand-in** `gh` serves a read-only fixture (`example-owner/autocontroller`, `gh_releases.py`) of those archives; the installed `config.json` points at it with `update_repository`. No GitHub request is made |
@@ -157,10 +218,10 @@ A `systemctl --user stop` that interrupts a startup in progress can leave the un
 
 ## Artifact layout
 
-`--artifacts DIR` receives:
+`--artifacts DIR` receives (in CI, `<distro>/fresh` and `<distro>/upgrade`, one set per scenario):
 
-- `report.json`: `distro`, `accel` (resolved `kvm` or `tcg`), `qemu_version`, the
-  `integration` real/stand-in lists, `overall`, and per step `name`, `status`
+- `report.json`: `distro`, `scenario` (`fresh` or `upgrade`), `accel` (resolved `kvm` or `tcg`), `qemu_version`, the
+  `integration` real/stand-in lists of the scenario that ran, `overall`, and per step `name`, `status`
   (`passed`/`failed`/`skipped`), `duration` and `detail`.
 - `run.json`: the resolved image entry, base image file name, accelerator and qemu version.
 - `serial.log`: guest serial console (one `Linux version` line per boot).

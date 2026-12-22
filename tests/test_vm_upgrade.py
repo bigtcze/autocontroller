@@ -20,10 +20,10 @@ from vmtest.runner import ScenarioAbort
 
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST_BASE = {
-    '/home/tester/.opencode/bin/opencode': {'type': 'file', 'mode': '755', 'sha256': 'a' * 64},
-    '/home/tester/.config/opencode/oh-my-opencode-slim.json': {'type': 'file', 'mode': '600', 'sha256': 'b' * 64},
-    '/home/tester/.config/opencode': {'type': 'dir', 'mode': '755'},
-    '/home/tester/.local/share/opencode': {'type': 'absent'},
+    '/home/example/.opencode/bin/opencode': {'type': 'file', 'mode': '755', 'sha256': 'a' * 64},
+    '/home/example/.config/opencode/oh-my-opencode-slim.json': {'type': 'file', 'mode': '600', 'sha256': 'b' * 64},
+    '/home/example/.config/opencode': {'type': 'dir', 'mode': '755'},
+    '/home/example/.local/share/opencode': {'type': 'absent'},
 }
 
 
@@ -110,29 +110,29 @@ class ManifestDiffTests(_Base):
 
     def test_changed_mode_is_reported(self):
         after = copy.deepcopy(MANIFEST_BASE)
-        after['/home/tester/.opencode/bin/opencode']['mode'] = '700'
+        after['/home/example/.opencode/bin/opencode']['mode'] = '700'
         problems = up.manifest_diff(MANIFEST_BASE, after)
         self.assertEqual(len(problems), 1)
         self.assertIn('changed mode', problems[0])
 
     def test_changed_content_is_reported(self):
         after = copy.deepcopy(MANIFEST_BASE)
-        after['/home/tester/.config/opencode/oh-my-opencode-slim.json']['sha256'] = 'c' * 64
+        after['/home/example/.config/opencode/oh-my-opencode-slim.json']['sha256'] = 'c' * 64
         problems = up.manifest_diff(MANIFEST_BASE, after)
         self.assertEqual(len(problems), 1)
         self.assertIn('changed sha256', problems[0])
 
     def test_added_and_removed_files_are_reported(self):
         after = copy.deepcopy(MANIFEST_BASE)
-        del after['/home/tester/.config/opencode']
-        after['/home/tester/.config/opencode/extra.json'] = {'type': 'file', 'mode': '600', 'sha256': 'd' * 64}
+        del after['/home/example/.config/opencode']
+        after['/home/example/.config/opencode/extra.json'] = {'type': 'file', 'mode': '600', 'sha256': 'd' * 64}
         problems = up.manifest_diff(MANIFEST_BASE, after)
-        self.assertTrue(any(p.startswith('removed: /home/tester/.config/opencode') for p in problems))
-        self.assertTrue(any(p.startswith('added: /home/tester/.config/opencode/extra.json') for p in problems))
+        self.assertTrue(any(p.startswith('removed: /home/example/.config/opencode') for p in problems))
+        self.assertTrue(any(p.startswith('added: /home/example/.config/opencode/extra.json') for p in problems))
 
     def test_data_dir_appearing_is_a_difference(self):
         after = copy.deepcopy(MANIFEST_BASE)
-        after['/home/tester/.local/share/opencode'] = {'type': 'dir', 'mode': '700'}
+        after['/home/example/.local/share/opencode'] = {'type': 'dir', 'mode': '700'}
         self.assertTrue(up.manifest_diff(MANIFEST_BASE, after))
 
     def test_parse_refuses_a_malformed_line(self):
@@ -640,7 +640,7 @@ class UnitLinkTests(_Base):
         self.assertEqual(result, (True, True))
 
     def test_wants_link_resolving_elsewhere_is_refused(self):
-        elsewhere = '/home/tester/elsewhere/' + up.SERVICE
+        elsewhere = '/home/example/elsewhere/' + up.SERVICE
         result, _ = self._check(('link', self.INSTALLED, self.INSTALLED, True),
                                 ('link', elsewhere, elsewhere, True))
         self.assertEqual(result, (True, False))

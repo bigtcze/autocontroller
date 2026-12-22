@@ -19,7 +19,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from vmtest import baseline, cloudinit, fetch, harness, manifest, packages, qemu, runner, scenario_persist
+from vmtest import (baseline, cloudinit, fetch, harness, manifest, packages, qemu, runner, scenario_persist,
+                    scenario_upgrade)
 from vmtest.runner import ScenarioAbort
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -342,6 +343,24 @@ class RunnerSemanticsTests(TempDirTest):
     def test_report_records_the_scenario_and_defaults_to_fresh(self):
         self.assertEqual(runner.Report(distro='debian-13').to_dict()['scenario'], 'fresh')
         self.assertEqual(runner.Report(distro='debian-13', scenario='upgrade').to_dict()['scenario'], 'upgrade')
+
+    def test_integration_list_is_the_one_of_the_scenario_that_ran(self):
+        fresh = runner.Report(distro='debian-13', scenario='fresh').to_dict()['integration']
+        upgrade = runner.Report(distro='debian-13', scenario='upgrade').to_dict()['integration']
+        self.assertEqual(fresh, runner.INTEGRATION)
+        self.assertNotEqual(upgrade, runner.INTEGRATION)
+        self.assertEqual(sorted(runner.INTEGRATION_BY_SCENARIO), sorted(harness.SCENARIOS))
+
+    def test_upgrade_integration_names_the_opencode_stand_in_and_the_pre_seeded_engram_generation(self):
+        stand_in = ' '.join(runner.INTEGRATION_BY_SCENARIO['upgrade']['stand_in'])
+        real = ' '.join(runner.INTEGRATION_BY_SCENARIO['upgrade']['real'])
+        self.assertIn('OpenCode stand-in at ~/.opencode/bin/opencode', stand_in)
+        self.assertIn('byte-identical to the v1.1.1 stand-in', stand_in)
+        self.assertIn('Engram v3.7.2 generation pre-seeded', stand_in)
+        self.assertIn('not a live lookup', stand_in)
+        self.assertIn('SHA256 verified', real)
+        # No upgrade claim may say the pinned Engram is installed by the first v1.1.1 start (v1.1.1 would look it up).
+        self.assertNotIn('installed by managed_runtime', real)
         ok, data = self._run([runner.Step('a', lambda ctx: 'fine')])
         self.assertEqual(data['scenario'], 'fresh')
         self.assertEqual(data['distro'], 'debian-13')
@@ -376,32 +395,69 @@ class HarnessWiringTests(unittest.TestCase):
         self.assertTrue(steps[-1].collect)
 
     def test_scaled_scenario_waits_fit_the_vm_job_limit(self):
-        # The vm job runs with the accelerator named by its harness call. CI requires KVM (R5): the budget uses that
-        # accelerator's boot timeout and wait factor, and the test fails on `auto` or `tcg`. It is a sum of the
-        # bounded waits in the code, not a proof of worst-case runtime.
+        # The vm job runs fresh and then upgrade with the accelerator named by each harness call. CI requires KVM: the
+        # budget uses that accelerator's boot timeout and wait factor. It is a sum of the bounded waits in the code
+        # (each wait counted once, subprocess timeouts not counted), not a proof of worst-case runtime. Both scenarios
+        # are counted here; a missing scenario fails the test.
         workflow = (ROOT / '.github' / 'workflows' / 'vm-lifecycle.yml').read_text(encoding='utf-8')
         vm_job = workflow.split('\n  vm:\n', 1)[1]
         body = re.split(r'(?m)^  [A-Za-z0-9_-]+:\n', vm_job, maxsplit=1)[0]  # stop at the next job
         match = re.search(r'(?m)^    timeout-minutes: (\d+)$', body)
         self.assertIsNotNone(match, 'vm job has no timeout-minutes')
         minutes = int(match.group(1))
-        accel_match = re.search(r'(?m)^\s+--accel\s+(\S+)\s*$', body)  # the harness call line, not a comment
-        self.assertIsNotNone(accel_match, 'vm job harness call has no --accel')
-        accel = accel_match.group(1)
-        self.assertNotEqual(accel, 'auto', 'CI must not select the accelerator automatically')
-        self.assertEqual(accel, 'kvm', 'CI requires KVM; TCG is local only')
+        calls = re.findall(r'(?m)^\s+--accel\s+(\S+)\s*$', body)  # the harness call lines, not comments
+        self.assertEqual(len(calls), 2, f'vm job must have one harness call per scenario, found {len(calls)}')
+        for accel in calls:
+            self.assertNotEqual(accel, 'auto', 'CI must not select the accelerator automatically')
+            self.assertEqual(accel, 'kvm', 'CI requires KVM; TCG is local only')
+        scenarios = re.findall(r'(?m)^\s+--scenario\s+(\S+?)\s*\\?\s*$', body)  # continuation lines end in a backslash
+        self.assertEqual(sorted(scenarios), sorted(harness.SCENARIOS), 'each scenario must run exactly once in the vm job')
+        accel = 'kvm'
         self.assertIn(accel, harness.BOOT_TIMEOUT)
         boot = harness.BOOT_TIMEOUT[accel]
         scale = harness.WAIT_FACTOR[accel]
-        # Existing reboot, readiness and fixed waits (unchanged), then the web lifecycle of scenario_fresh:
-        #   independence: web 120, controller stop 200, controller active 300, controller ready 900
-        #   fixture restart: controller active 300, controller ready 900 (R4)
-        #   each launch (update, rollback): record start 120, poll 900, poll call margin 120, unload 60 (R2)
-        existing = (600 + 300 + 900 + 300) * scale
-        web = ((120 + 200 + 300 + 900) + (300 + 900) + 2 * (120 + 900 + 120 + 60)) * scale
-        worst_seconds = boot + existing + web
+        upgrade_waits = self._upgrade_waits(scale)
+        # Pin the upgrade sum to the named terms, so dropping or changing one of them is an assertion failure, not a
+        # quietly smaller total that still fits the limit.
+        expected = (900 + scenario_upgrade.BASELINE_READY_SECONDS + scenario_upgrade.UPDATE_SETTLE_SECONDS
+                    + scenario_upgrade.PID_STABLE_SECONDS + 600 + 300 + 600 + scenario_upgrade.REBOOT_WEB_SECONDS
+                    + scenario_upgrade.REBOOT_READY_SECONDS + scenario_upgrade.ROLLBACK_SETTLE_SECONDS) * scale
+        self.assertEqual(upgrade_waits, expected, 'upgrade wait sum does not match its named terms')
+        worst_seconds = (boot + self._fresh_waits(scale)) + (boot + upgrade_waits)
         self.assertLessEqual(worst_seconds, minutes * 60,
-                             f'{accel} worst case {worst_seconds}s exceeds vm job {minutes} min')
+                             f'vm job worst case {worst_seconds}s exceeds the {minutes} min job limit')
+
+    @staticmethod
+    def _fresh_waits(scale):
+        """Bounded waits of the fresh scenario, each counted once (seconds at scale 1 times the wait factor). Sources:
+        scenario.wait_cloud_init (900), scenario_persist first-install (120 start, 200 stop), recovery and marker
+        (900 + 900), reboot helper (600 + 300 + 600), logout (60), scenario_engram rollback (300 + 200 + 300), crash
+        recovery (600 + 300), repeated install (200 + 120 + 300), scenario_fresh independence (120 + 200 + 300 + 900),
+        fixture restart (300 + 900), and two launches (update, rollback) each 120 + 900 + 120 + 60."""
+        waits = (900                                  # a preconditions: cloud-init and dpkg/apt idle
+                 + 120 + 200 + 900 + 900              # d first-install failure, recovery, marker cleared
+                 + 600 + 300 + 600                    # f reboot persistence
+                 + 60                                 # e logout session
+                 + 300 + 200 + 300                    # g Engram upgrade rollback
+                 + 600 + 300                          # h crash recovery
+                 + 200 + 120 + 300                    # i repeated install
+                 + 120 + 200 + 300 + 900              # k independence
+                 + 300 + 900                          # k release fixture restart
+                 + 2 * (120 + 900 + 120 + 60))        # k web update and rollback launches
+        return waits * scale
+
+    @staticmethod
+    def _upgrade_waits(scale):
+        """Bounded waits of the upgrade scenario, referenced from its constants (no copied numbers)."""
+        waits = (900                                              # a preconditions (shared with fresh)
+                 + scenario_upgrade.BASELINE_READY_SECONDS        # b4 v1.1.1 controller ready
+                 + scenario_upgrade.UPDATE_SETTLE_SECONDS         # d settled wait (roles, units, readiness, PIDs)
+                 + scenario_upgrade.PID_STABLE_SECONDS            # d stability interval inside the settled wait
+                 + 600 + 300 + 600                                # f reboot helper (shared with fresh)
+                 + scenario_upgrade.REBOOT_WEB_SECONDS            # f web unit active
+                 + scenario_upgrade.REBOOT_READY_SECONDS          # f controller ready
+                 + scenario_upgrade.ROLLBACK_SETTLE_SECONDS)      # g v1.1.1 controller ready after rollback
+        return waits * scale
 
 
 class StandInTestBase(TempDirTest):

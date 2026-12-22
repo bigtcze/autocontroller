@@ -57,10 +57,11 @@ jobs:
     name: vm (${{ matrix.distro }})
     needs: [plan]
     runs-on: ubuntu-26.04
-    # KVM only. CI does not fall back to TCG: the TCG worst case is unmeasured and far beyond this limit
-    # (docs/VM_TESTING.md). Run 51143009824 took under 8 minutes per distro on KVM. The job limit must not be
-    # raised silently.
-    timeout-minutes: 150
+    # Two scenarios run in this job, fresh and then upgrade. Each is a sum of bounded waits, and the job limit must
+    # cover both sums: tests/test_vm_harness.py computes the worst case from the code and fails if it exceeds this
+    # limit. 360 minutes is the GitHub-hosted maximum. KVM only: CI does not fall back to TCG, whose worst case is
+    # unmeasured (docs/VM_TESTING.md). The limit must not be raised silently.
+    timeout-minutes: 360
     strategy:
       fail-fast: false
       matrix:
@@ -117,15 +118,35 @@ jobs:
           sudo udevadm trigger --name-match=kvm
           echo "accelerator: kvm"
 
-      - name: Run lifecycle scenario
+      - name: Run fresh lifecycle scenario
+        id: fresh
         env:
           DISTRO: ${{ matrix.distro }}
-          ARTIFACTS: ${{ runner.temp }}/vmtest-artifacts/${{ matrix.distro }}
+          ARTIFACTS: ${{ runner.temp }}/vmtest-artifacts/${{ matrix.distro }}/fresh
           CACHE: ${{ runner.temp }}/vmtest-cache
           PACKAGES: ${{ runner.temp }}/vmtest-packages
         run: |
           python3 -m vmtest.harness run \
             --distro "$DISTRO" \
+            --scenario fresh \
+            --artifacts "$ARTIFACTS" \
+            --packages "$PACKAGES" \
+            --cache "$CACHE" \
+            --accel kvm
+
+      - name: Run upgrade scenario (v1.1.1 to v2.0.0, update, reboot, rollback)
+        # Runs after the fresh scenario, also when it failed (each scenario is evidence on its own). It is skipped
+        # when an earlier setup step failed: then the fresh step is skipped too and nothing ran.
+        if: success() || steps.fresh.outcome == 'failure'
+        env:
+          DISTRO: ${{ matrix.distro }}
+          ARTIFACTS: ${{ runner.temp }}/vmtest-artifacts/${{ matrix.distro }}/upgrade
+          CACHE: ${{ runner.temp }}/vmtest-cache
+          PACKAGES: ${{ runner.temp }}/vmtest-packages
+        run: |
+          python3 -m vmtest.harness run \
+            --distro "$DISTRO" \
+            --scenario upgrade \
             --artifacts "$ARTIFACTS" \
             --packages "$PACKAGES" \
             --cache "$CACHE" \
@@ -136,6 +157,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: vm-lifecycle-${{ matrix.distro }}
+          # Layout: <distro>/fresh and <distro>/upgrade, one report.json per scenario.
           path: ${{ runner.temp }}/vmtest-artifacts/${{ matrix.distro }}
           retention-days: 14
           if-no-files-found: warn

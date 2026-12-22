@@ -382,7 +382,10 @@ class RepositoryContractTests(unittest.TestCase):
                 with self.subTest(workflow=path.name, job=job):
                     match = re.search(r'(?m)^    timeout-minutes: (\d+)$', block)
                     self.assertIsNotNone(match, 'job has no timeout-minutes')
-                    self.assertLessEqual(int(match.group(1)), 150)
+                    # The vm job runs two scenarios; its limit is the GitHub-hosted maximum (360). The budget test in
+                    # tests/test_vm_harness.py checks the summed worst case against it. Every other job stays at 150.
+                    limit = 360 if (path.name, job) == ('vm-lifecycle.yml', 'vm') else 150
+                    self.assertLessEqual(int(match.group(1)), limit)
 
     def test_vm_lifecycle_matrix_covers_all_four_distros(self):
         text = workflow_text('vm-lifecycle.yml')
@@ -411,8 +414,10 @@ class RepositoryContractTests(unittest.TestCase):
         block = job_block(workflow_text('vm-lifecycle.yml'), 'vm')
         # `vmtest.harness run` is the lifecycle step; `prepare-packages` is a separate, earlier host step.
         bodies = [b for b in run_bodies(block) if 'vmtest.harness run' in b]
-        self.assertEqual(len(bodies), 1, 'exactly one step runs the lifecycle harness')
-        self.assertNotIn('${{', bodies[0])
+        # One harness run per scenario (fresh, then upgrade); the budget test checks each scenario is present once.
+        self.assertEqual(len(bodies), 2, 'one lifecycle harness step per scenario (fresh and upgrade)')
+        for body in bodies:
+            self.assertNotIn('${{', body)
         self.assertIn('DISTRO: ${{ matrix.distro }}', block)  # the matrix value reaches the run step via env
 
     def _vm_job_steps(self):
