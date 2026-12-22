@@ -3041,6 +3041,35 @@ def _legacy_child_evidence(marker: dict, proc: Path = Path('/proc')) -> tuple[st
     return 'not running', None
 
 
+def _guard_cause(marker: dict, verdict: str) -> str:
+    """G3: the reason a guard verdict is not 'not running', for the operator's log line."""
+    if verdict == 'not running':
+        return ''
+    pid = marker.get('pid')
+    if verdict == 'live':
+        return f'its guard pid {pid} is running'
+    return f'its guard pid {pid} cannot be checked (boot id or /proc unreadable)'
+
+
+def _child_cause(marker: dict, verdict: str, pid: int | None, proc: Path = Path('/proc')) -> str:
+    """G3: the reason a local child scan is not 'not running', naming the pid and what matched it. Read-only."""
+    if verdict == 'live':
+        argv = _argv_of(pid, proc) if pid is not None else set()
+        kinds = [k for k, v in (('session id', marker.get('session_id')), ('title', marker.get('title')))
+                 if v and str(v) in argv]
+        return (f'a local process (pid {pid}) names its {" and ".join(kinds) or "session"}; '
+                f'its guard pid {marker.get("pid")} is not running')
+    return f'the /proc entry of pid {pid} cannot be read; its guard pid {marker.get("pid")} is not running'
+
+
+def _argv_of(pid: int, proc: Path = Path('/proc')) -> set[str]:
+    """The argv elements of one process, or an empty set when unreadable. Read-only."""
+    try:
+        return {f.decode('utf-8', 'surrogateescape') for f in (proc / str(pid) / 'cmdline').read_bytes().split(b'\0')}
+    except OSError:
+        return set()
+
+
 def _proc_owner(entry: Path):
     """The uid owning /proc/<pid>; 'gone' when the process has exited; None when the owner cannot be read."""
     try:
@@ -3521,7 +3550,7 @@ def _execution_marker(store: storage.Store, execution_id: int) -> dict:
     return storage._marker_view({k: v for k, v in zip(names, row, strict=True) if v is not None and k != 'project_id'})
 
 
-def process_legacy_request(state_dir: Path) -> list[str]:
+def process_legacy_request(state_dir: Path, proc: Path = Path('/proc')) -> list[str]:
     """Retire the V1.1 markers the request names. Called by the V2 controller under lifecycle.lock, before any worker.
 
     Never contacts OpenCode and never reads a session's history. Per entry, in the order the request names them:
@@ -3555,11 +3584,15 @@ def process_legacy_request(state_dir: Path) -> list[str]:
             project = str(row[4])
             marker = _execution_marker(store, entry['execution_id'])
             verdict = guard_liveness(marker)
+            cause = _guard_cause(marker, verdict)
             if verdict == 'not running':
                 # #127 V2 2d item 5: a SIGKILLed guard leaves its OpenCode child running; that child is live too.
-                verdict = legacy_child_alive(marker)
+                verdict, child_pid = _legacy_child_evidence(marker, proc)
+                cause = _child_cause(marker, verdict, child_pid, proc)
             if verdict != 'not running':
-                lines.append(f'legacy retire kept for {name}: its guard is {verdict}; the request is retried at the next start')
+                # G3: the line names what kept the entry (the guard pid, or a local process or unreadable /proc entry),
+                # so the operator can find the reason in the controller log and on the host.
+                lines.append(f'legacy retire kept for {name}: {cause}; the request is retried at the next start')
                 pending.append(entry)
                 continue
             checkpoint = store.load_checkpoint(project)
@@ -3635,7 +3668,8 @@ def legacy_request_lines(target: Path) -> list[str]:
         return []
     names = ', '.join(p['name'] for p in request['projects'])
     return [f'legacy V1.1 retirement: pending for {names} (transition {request["transition_id"]}); the V2 controller '
-            'releases each marker at its next start unless its guard is still running (see docs/OPERATIONS.md)']
+            'releases each marker at its next start unless its guard or a local child is still running. The kept reason '
+            'is in the controller log ("legacy retire kept for <project>"); see docs/OPERATIONS.md, "Ordered steps"']
 
 
 def read_legacy_request(target: Path) -> tuple[dict | None, str | None]:

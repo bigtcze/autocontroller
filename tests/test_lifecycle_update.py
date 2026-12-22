@@ -1205,6 +1205,9 @@ class LegacyRequestStepTest(unittest.TestCase):
         self.assertEqual(len(lines), 1)
         self.assertIn('pending for alpha', lines[0])
         self.assertIn('a1b2c3d4e5f60718', lines[0])
+        # G3: the pending line points to where the kept reason is logged, and to the operator steps.
+        self.assertIn('legacy retire kept for <project>', lines[0])
+        self.assertIn('"Ordered steps"', lines[0])
         status = lc.status_lines(self.target, active=False)
         self.assertTrue(any('pending for alpha' in line for line in status))
         failures, warnings = lc.diagnose(self.target, unit_dir=self.target / 'units', bin_dir=self.target / 'bin')
@@ -1221,8 +1224,8 @@ class LegacyRequestStepTest(unittest.TestCase):
         # #127 V2 2d item 9: the lifecycle uses the controller's project-name rule, so a dotted name is refused.
         identity = {'execution_id': 1, 'session_id': 'ses_a', 'started_at': 1000.0}
         doc = {'schema': 1, 'transition_id': 'a1b2c3d4e5f60718', 'projects': [{'name': 'alpha.beta', **identity}]}
-        with self.assertRaises(lc.LifecycleError):
-            lc.validate_legacy_request(json.dumps(doc).encode('utf-8'))
+        with self.assertRaisesRegex(lc.LifecycleError, r'^legacy retire request project name is unsafe$'):
+            lc.validate_legacy_request(json.dumps(doc).encode('utf-8'))  # the controller's name rule, by its message
         doc['projects'][0]['name'] = 'alpha-beta'
         self.assertEqual(lc.validate_legacy_request(json.dumps(doc).encode('utf-8'))['projects'][0]['name'], 'alpha-beta')
 
@@ -1466,6 +1469,7 @@ class LegacyProcessTest(unittest.TestCase):
         self.state = self.target / 'state'
         self.state.mkdir(mode=0o700, parents=True)
         self.db = self.state / 'controller.db'
+        self.proc = self.fake_proc({})  # the child scan reads this fake tree, never the host /proc
 
     def seed(self, name='alpha', *, pid=99999999, status='running'):
         import controller_db as cdb
@@ -1500,7 +1504,7 @@ class LegacyProcessTest(unittest.TestCase):
             tx.save_checkpoint('alpha', {'kind': 'issue', 'number': 7, 'url': '', 'phase': 'code'})
         store.close()
         self.request(identity)
-        lines = lc.process_legacy_request(self.state)
+        lines = lc.process_legacy_request(self.state, self.proc)
         self.assertEqual(self.marker('alpha'), None)  # released: no unreleased execution remains
         store = storage.Store(self.db)
         self.assertEqual(store.load_checkpoint('alpha')['number'], 7)  # the checkpoint is kept
@@ -1520,7 +1524,7 @@ class LegacyProcessTest(unittest.TestCase):
                 tx.conn.execute("UPDATE projects SET name = 'alpha-renamed' WHERE name = 'alpha'")
         finally:
             store.close()
-        lines = lc.process_legacy_request(self.state)
+        lines = lc.process_legacy_request(self.state, self.proc)
         self.assertIsNone(self.marker('alpha-renamed'))  # released under the new name
         self.assertFalse(lc.legacy_request_path(self.target).exists())
         self.assertTrue(any('retired for alpha' in line for line in lines))
@@ -1537,14 +1541,14 @@ class LegacyProcessTest(unittest.TestCase):
             store.close()
         cdb.seed_marker(self.state, 'alpha', {'title': 'alpha next', 'session_id': 'ses_next', 'status': 'running',
                                               'started': 2000.0, 'pid': 99999999})
-        lines = lc.process_legacy_request(self.state)
+        lines = lc.process_legacy_request(self.state, self.proc)
         self.assertEqual(self.marker('alpha')['session_id'], 'ses_next')  # the new marker is untouched
         self.assertTrue(any('no longer matches' in line for line in lines))
 
     def test_identity_mismatch_skips_and_never_releases(self):
         identity = self.seed('alpha')
         self.request(dict(identity, session_id='ses_someone_else'))
-        lines = lc.process_legacy_request(self.state)
+        lines = lc.process_legacy_request(self.state, self.proc)
         self.assertIsNotNone(self.marker('alpha'))  # still unreleased, same identity
         self.assertEqual(self.identity('alpha'), identity)
         self.assertTrue(any('no longer matches' in line for line in lines))
@@ -1560,7 +1564,7 @@ class LegacyProcessTest(unittest.TestCase):
         tmp = lc.legacy_request_path(self.target).with_name(f'.{lc.LEGACY_RETIRE_REQUEST}.tmp')
         tmp.symlink_to(victim)
         with mock.patch.object(lc, 'guard_liveness', return_value='unknown'):
-            lc.process_legacy_request(self.state)
+            lc.process_legacy_request(self.state, self.proc)
         self.assertEqual(victim.read_text(), 'untouched')  # the link was never followed
         request, problem = lc.read_legacy_request(self.target)
         self.assertIsNone(problem)
@@ -1584,21 +1588,23 @@ class LegacyProcessTest(unittest.TestCase):
         self.request(identity)
         proc = self.fake_proc({4242: {'cmdline': ['/usr/bin/opencode', 'run', '--session', 'ses_alpha',
                                                   '--title', 'alpha cycle [guard:1-9]']}})
-        with mock.patch.object(lc, 'legacy_child_alive', lambda marker: lc._legacy_child_evidence(marker, proc)[0]):
-            lines = lc.process_legacy_request(self.state)
+        lines = lc.process_legacy_request(self.state, proc)
         self.assertIsNotNone(self.marker('alpha'), 'a live OpenCode child keeps the marker')
         request, problem = lc.read_legacy_request(self.target)
         self.assertIsNone(problem)
         self.assertEqual([p['name'] for p in request['projects']], ['alpha'])
-        self.assertTrue(any('guard is live' in line for line in lines))
+        # G3: the line names the cause: the local child's pid and the session id it carries.
+        self.assertTrue(any('legacy retire kept for alpha: a local process (pid 4242) names its session id' in line
+                            for line in lines), lines)
 
     def test_a_guard_and_child_that_are_both_gone_release_the_marker(self):
         # The counterpart: with no process naming the session, the same not-running guard releases the marker.
         identity = self.seed('alpha')
         self.request(identity)
+        # The caller scans the real /proc unless told otherwise: the scan is pointed at a fake tree, so no host process
+        # (and no host pid that happens to carry these ids) can keep the marker.
         proc = self.fake_proc({4242: {'cmdline': ['/usr/bin/unrelated', 'ses_other']}})
-        with mock.patch.object(lc, 'legacy_child_alive', lambda marker: lc._legacy_child_evidence(marker, proc)[0]):
-            lc.process_legacy_request(self.state)
+        lc.process_legacy_request(self.state, proc)
         self.assertIsNone(self.marker('alpha'))
 
     def test_an_id_inside_a_longer_argument_is_not_a_live_child(self):
@@ -1669,23 +1675,25 @@ class LegacyProcessTest(unittest.TestCase):
         identity = self.seed('alpha')
         self.request(identity)
         with mock.patch.object(lc, 'guard_liveness', return_value='unknown'):
-            lines = lc.process_legacy_request(self.state)
+            lines = lc.process_legacy_request(self.state, self.proc)
         self.assertIsNotNone(self.marker('alpha'))
         request, problem = lc.read_legacy_request(self.target)
         self.assertIsNone(problem)
         self.assertEqual([p['name'] for p in request['projects']], ['alpha'])  # kept for a later start
-        self.assertTrue(any('guard is unknown' in line for line in lines))
+        # G3: an unknown guard names its guard pid (the marker's pid), so the operator can find it.
+        self.assertTrue(any('legacy retire kept for alpha: its guard pid 99999999 cannot be checked' in line
+                            for line in lines), lines)
 
     def test_processing_is_idempotent(self):
         identity = self.seed('alpha')
         self.request(identity)
-        lc.process_legacy_request(self.state)
-        self.assertEqual(lc.process_legacy_request(self.state), [])  # no request left: nothing happens again
+        lc.process_legacy_request(self.state, self.proc)
+        self.assertEqual(lc.process_legacy_request(self.state, self.proc), [])  # no request left: nothing happens again
         self.assertIsNone(self.marker('alpha'))
 
     def test_no_request_is_a_no_op(self):
         self.seed('alpha')
-        self.assertEqual(lc.process_legacy_request(self.state), [])
+        self.assertEqual(lc.process_legacy_request(self.state, self.proc), [])
         self.assertIsNotNone(self.marker('alpha'))
 
 
