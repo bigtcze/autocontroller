@@ -1367,7 +1367,9 @@ class LegacyUpdateTest(Base):
         identity = self.seed_marker('alpha')
         self.update(tag='v2.0.0', retire_legacy_sessions=True, yes=True)
         self.assertEqual(self.world.tag(), 'v2.0.0')
-        self.service.stop()  # the V2 controller refused to start on the unusable request: it is down
+        # PRECONDITION: the operator has run `autocontroller stop` first, so the V2 unit is inactive. Without that step
+        # the rollback starts the restored V1.1 controller (see the next test). This test checks the documented order.
+        self.service.stop()
         (self.world.state_dir / lc.LEGACY_RETIRE_REQUEST).write_text('{not a request')
         request, problem = lc.read_legacy_request(self.world.install)
         self.assertIsNone(request)
@@ -1375,7 +1377,7 @@ class LegacyUpdateTest(Base):
         verbs_before = len(self.service.verbs)
         self.rollback(restore_state=True)
         self.assertEqual(self.world.tag(), 'v1.1.0')
-        self.assertNotIn('start', self.service.verbs[verbs_before:], 'the restored V1.1 controller is not started')
+        self.assertNotIn('start', self.service.verbs[verbs_before:], 'stopped first: the restored V1.1 controller stays down')
         self.assertFalse(self.service.is_active())
         self.assertFalse((self.world.state_dir / lc.LEGACY_RETIRE_REQUEST).exists())  # rollback removed the bad file
         store = storage.Store(self.world.state_dir / storage.DB_NAME)
@@ -1391,6 +1393,29 @@ class LegacyUpdateTest(Base):
         request, problem = lc.read_legacy_request(self.world.install)
         self.assertIsNone(problem, 'a second flagged update writes a valid request')
         self.assertEqual([p['name'] for p in request['projects']], ['alpha'])
+
+    def test_a_rollback_without_stopping_first_starts_the_restored_v1_1_controller(self):
+        # #127 V2 2d (F1): a V2 unit in its auto-restart wait (`activating`) after an unusable request is not a stopped
+        # unit, so the rollback starts the restored V1.1 controller. Hence the documented first step: `stop`.
+        self.world.install_version('v1.1.0', self.world.commits['v1.1.0'])
+        self.world.gh.publish('v2.0.0', self.world.commits['v1.1.0'])
+        self.seed_marker('alpha')
+        self.update(tag='v2.0.0', retire_legacy_sessions=True, yes=True)
+        (self.world.state_dir / lc.LEGACY_RETIRE_REQUEST).write_text('{not a request')
+        # Only the first read (the pre-stop state) reports activating; later reads follow the fake, so the start is
+        # verified as a normal start.
+        reads = {'n': 0}
+
+        def activating_once(svc):
+            reads['n'] += 1
+            if reads['n'] == 1:
+                return {'ActiveState': 'activating', 'SubState': 'auto-restart', 'MainPID': 0, 'NRestarts': svc.restarts}
+            svc.show_override = None
+            return svc.unit_state()
+        self.service.show_override = activating_once
+        self.rollback(restore_state=True)
+        self.assertEqual(self.world.tag(), 'v1.1.0')
+        self.assertIn('start', self.service.verbs, 'an activating V2 unit is stopped and the V1.1 controller started')
 
     def test_a_successful_flagged_update_result_states_that_history_is_not_migrated(self):
         # #127 V2 2d item 3: with --yes there is no confirmation to read, so the result itself must say it.

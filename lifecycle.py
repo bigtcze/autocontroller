@@ -3600,7 +3600,7 @@ def legacy_request_lines(target: Path) -> list[str]:
     request, problem = read_legacy_request(target)
     if problem is not None:
         return [f'legacy V1.1 retirement: request unusable ({problem}); the controller refuses to start with it present. '
-                'Remedy: docs/OPERATIONS.md, "An unusable request" (rollback --restore-state, then update again with the flag)']
+                'Remedy: docs/OPERATIONS.md, "Ordered steps" (stop first, then rollback --restore-state and update)']
     if request is None:
         return []
     names = ', '.join(p['name'] for p in request['projects'])
