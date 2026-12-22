@@ -9,8 +9,10 @@ Shared helpers are imported from the existing modules, never copied: _ready, _ma
 (scenario_fresh), the reboot step (scenario_persist) and log collection (scenario_engram). _no_personal_setup is not
 used here: this scenario has a personal OpenCode config on purpose and proves it stays byte-identical.
 
-Secrets: no token, password or key is passed in argv, printed in a step detail or saved as an artifact. The seed
-scripts receive their input on stdin.
+Secrets: no password or key is passed in argv, printed in a step detail or saved as an artifact. The seed scripts
+receive their input on stdin. One documented guest-only exception: seed_memory.py passes the short-lived memory grant
+token to v1.1.1's own `memory.py --token ... record` CLI in argv. That CLI has no other input path. The token never
+reaches the host, a log or an artifact, is cleared in a finally, and lives only in the disposable guest.
 """
 from __future__ import annotations
 
@@ -25,7 +27,7 @@ from .runner import ScenarioAbort
 from .scenario import (CANDIDATE_RELEASE_DIR, CANDIDATE_TAG, GUEST_HOME, INSTALL, RUNTIME_SERVICE, SERVICE, require,
                        root_run, save, ssh_out, step_preconditions, step_stage_candidate_release, sudo_out,
                        user_unit_state)
-from .scenario_fresh import WEB_SERVICE, _main_pid, _ready, _unit_state_strict, _wait
+from .scenario_fresh import WEB_SERVICE, _budget, _main_pid, _ready, _unit_state_strict, _wait
 
 BASELINE_TAG = 'v1.1.1'
 BASELINE_DIR = f'{GUEST_HOME}/release/autocontroller-{BASELINE_TAG}'     # extracted v1.1.1 release (install.sh here)
@@ -52,7 +54,11 @@ ROLE_SEED = {                                 # two roles with distinct models; 
 ROLE_UNSEEDED = 'explorer'
 # Waits, in seconds at KVM scale (scaled by wait_factor through scenario_fresh._wait). Counted in the budget test.
 UPDATE_SETTLE_SECONDS = 900          # roles present AND runtime and controller active AND _ready, after the update
-PID_STABLE_SECONDS = 15              # two MainPID samples this far apart must match
+PID_STABLE_SECONDS = 15              # two MainPID samples this far apart must match (inside the settled wait)
+# The update, rollback and install run through a login-shell PATH. v1.1.1's install.sh prepends ~/.local/bin and
+# ~/.opencode/bin (its PATH export), so the gh stand-in there would hide the real gh; release_artifacts runs a bare
+# `gh`. An operator's login shell (~/.profile) puts ~/.local/bin first, and the scenario does the same explicitly.
+LOGIN_PATH = f'PATH={GUEST_HOME}/.local/bin:$PATH'
 ROLLBACK_SETTLE_SECONDS = 900        # rollback command to settled controller readiness
 INSTALL_TIMEOUT_SECONDS = 1500       # the full v1.1.1 install.sh (APT, runtime fetch)
 STAGE_TIMEOUT_SECONDS = 300
@@ -111,23 +117,25 @@ def parse_manifest(text: str) -> dict:
 MANIFEST_SCRIPT = (
     'import hashlib, os, stat, sys\n'
     'out = []\n'
+    'def entry(p, st):\n'
+    '    mode = oct(stat.S_IMODE(st.st_mode))[2:]\n'
+    '    if stat.S_ISLNK(st.st_mode):\n'
+    '        out.append("L\\t%s\\t%s\\t%s" % (p, mode, os.readlink(p)))\n'
+    '    elif stat.S_ISDIR(st.st_mode):\n'
+    '        out.append("D\\t%s\\t%s\\t-" % (p, mode))\n'
+    '    elif stat.S_ISREG(st.st_mode):\n'
+    '        with open(p, "rb") as h: digest = hashlib.sha256(h.read()).hexdigest()\n'
+    '        out.append("F\\t%s\\t%s\\t%s" % (p, mode, digest))\n'
+    '    else:\n'
+    '        out.append("X\\t%s\\t%s\\t-" % (p, mode))\n'
     'for root in sys.argv[1:]:\n'
     '    if not os.path.lexists(root):\n'
     '        out.append("A\\t" + root + "\\t-\\t-"); continue\n'
+    '    entry(root, os.lstat(root))\n'
     '    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):\n'
     '        for name in sorted(dirnames + filenames):\n'
     '            p = os.path.join(dirpath, name)\n'
-    '            st = os.lstat(p)\n'
-    '            mode = oct(stat.S_IMODE(st.st_mode))[2:]\n'
-    '            if stat.S_ISLNK(st.st_mode):\n'
-    '                out.append("L\\t%s\\t%s\\t%s" % (p, mode, os.readlink(p)))\n'
-    '            elif stat.S_ISDIR(st.st_mode):\n'
-    '                out.append("D\\t%s\\t%s\\t-" % (p, mode))\n'
-    '            elif stat.S_ISREG(st.st_mode):\n'
-    '                with open(p, "rb") as h: digest = hashlib.sha256(h.read()).hexdigest()\n'
-    '                out.append("F\\t%s\\t%s\\t%s" % (p, mode, digest))\n'
-    '            else:\n'
-    '                out.append("X\\t%s\\t%s\\t-" % (p, mode))\n'
+    '            entry(p, os.lstat(p))\n'
     'print("\\n".join(out))\n'
 )
 
@@ -147,14 +155,17 @@ def require_personal_identical(ctx, before: dict, what: str) -> None:
 
 
 def unit_links(ctx, unit: str) -> tuple[bool, bool]:
-    """(unit link resolves into INSTALL, default.target.wants link resolves into INSTALL). Each link is checked
-    with `test -L` as well as the target, so a dangling link is still a link."""
+    """(unit link resolves into INSTALL, default.target.wants link resolves into INSTALL). Each link must exist as a
+    link (`test -L`) and its target must exist (`test -e`: `readlink -f` alone still prints a path for a dangling
+    link), then `readlink -f` is compared with INSTALL/<unit>. The raw readlink text is not compared: systemd may write
+    the wants link as a relative target or point it at the unit link in ~/.config/systemd/user, and the product accepts
+    those forms (lifecycle._owned_wants_link)."""
     unit_path = f'{GUEST_HOME}/.config/systemd/user/{unit}'
     wants_path = f'{GUEST_HOME}/.config/systemd/user/default.target.wants/{unit}'
     result = []
     for link in (unit_path, wants_path):
-        proc = ctx.ssh.run('tester', ['sh', '-c', f'test -L {link} && readlink {link} || echo none'], timeout=60,
-                           check=False)
+        proc = ctx.ssh.run('tester', ['sh', '-c', f'test -L {link} && test -e {link} && readlink -f {link} || echo none'],
+                           timeout=60, check=False)
         target = proc.stdout.decode('utf-8', 'replace').strip()
         result.append(target == f'{INSTALL}/{unit}')
     return result[0], result[1]
@@ -231,7 +242,7 @@ def step_stand_ins_and_config(ctx) -> str:
     stand-in is a superset of v1.1.1's). The opencode stand-in is byte-identical to v1.1.1's and goes under the
     personal location, where the personal-config manifest will watch it. Then config.json gets update_repository
     (the gh fixture repository) and a distinctive release setting, before the v1.1.1 install reads it."""
-    _install_git(ctx)
+    _install_prerequisites(ctx)
     _ensure_install_dir(ctx)
     scenario_persist.step_stand_in_project(ctx)
     _install_opencode_stand_in(ctx)
@@ -243,16 +254,19 @@ def step_stand_ins_and_config(ctx) -> str:
             f'{scenario_fresh.CONFIG_KEY} and release.maintenance_days 21')
 
 
-def _install_git(ctx) -> None:
-    """git is installed as root before the stand-in project runs it. An operator on v1.1.x has git already; preconditions
-    prove it absent for the fresh scenario, so this scenario adds it. Bounded, non-interactive APT as vmadmin."""
+def _install_prerequisites(ctx) -> None:
+    """Root APT step: git (the stand-in project runs it; preconditions prove it absent for the fresh scenario) and
+    python3-venv. python3-venv is the documented operator prerequisite for migrating to V2 (docs/MIGRATION.md): V2's
+    update builds the web venv with `python3 -m venv`, and v1.1.1's install.sh does not install python3-venv. Without
+    it the update refuses before anything is stopped ('web venv build failed'). Bounded, non-interactive APT as vmadmin."""
     env = 'DEBIAN_FRONTEND=noninteractive'
     proc = root_run(ctx, ['env', env, 'apt-get', 'update'], timeout=STAGE_TIMEOUT_SECONDS)
     require(proc.returncode == 0, f'apt-get update exited {proc.returncode}')
-    proc = root_run(ctx, ['env', env, 'apt-get', 'install', '-y', 'git'], timeout=STAGE_TIMEOUT_SECONDS)
-    require(proc.returncode == 0, f'apt-get install git exited {proc.returncode}')
-    require(ctx.ssh.run('vmadmin', ['dpkg', '-s', 'git'], timeout=30, check=False).returncode == 0,
-            'git not installed after apt-get')
+    proc = root_run(ctx, ['env', env, 'apt-get', 'install', '-y', 'git', 'python3-venv'], timeout=STAGE_TIMEOUT_SECONDS)
+    require(proc.returncode == 0, f'apt-get install git python3-venv exited {proc.returncode}')
+    for package in ('git', 'python3-venv'):
+        require(ctx.ssh.run('vmadmin', ['dpkg', '-s', package], timeout=30, check=False).returncode == 0,
+                f'{package} not installed after apt-get')
 
 
 def _ensure_install_dir(ctx) -> None:
@@ -299,8 +313,7 @@ def _stage_release_fixture(ctx) -> None:
     ctx.ssh.run('tester', ['sh', '-c', f'rm -rf {gh_releases.FIXTURE_DIR} && mkdir -p -m 700 {gh_releases.FIXTURE_DIR}'
                                          f' && tar -xzf {staged} -C {gh_releases.FIXTURE_DIR} && rm -f {staged}'],
                 timeout=STAGE_TIMEOUT_SECONDS)
-    gh = (ctx.repo_root / 'vmtest' / 'guest' / 'gh').read_bytes()
-    ctx.ssh.run('tester', ['sh', '-c', f'cat > {GH_STAND_IN} && chmod 755 {GH_STAND_IN}'], timeout=60, stdin=gh)
+    # The gh stand-in at GH_STAND_IN is written once, by step_stand_in_project (same bytes); it is not rewritten here.
 
 
 def _amend_config(ctx) -> None:
@@ -436,27 +449,54 @@ def _marker_exists_guest(ctx) -> bool:
 
 def step_update_to_v2(ctx) -> str:
     """d: the V2 update from the extracted candidate, with update_repository at the gh fixture (latest v2.0.0), no
-    record, no updates/action.json expected. Then the bounded settled wait: roles imported, runtime and controller
-    active, _ready for the CURRENT MainPID. Only after it settles are two MainPID samples taken and compared."""
-    proc = ctx.ssh.run('tester', ['sh', '-c', f'cd {CANDIDATE_RELEASE_DIR} && python3 onboarding.py update '
-                                               f'--install-root {INSTALL} --yes'],
+    record, no updates/action.json expected. Then one bounded wait (_wait_settled_and_stable): roles imported, runtime
+    and controller active, _ready for the current MainPID, and the same MainPIDs seen settled again PID_STABLE_SECONDS
+    later. The role import can queue a restart after roles are written, so the PID check is part of the wait."""
+    proc = ctx.ssh.run('tester', ['sh', '-c', f'{LOGIN_PATH} && cd {CANDIDATE_RELEASE_DIR} && python3 onboarding.py '
+                                               f'update --install-root {INSTALL} --yes'],
                        timeout=INSTALL_TIMEOUT_SECONDS, check=False)
     save(ctx, 'update-v2.stdout.txt', proc.stdout.decode('utf-8', 'replace'))
     save(ctx, 'update-v2.stderr.txt', proc.stderr.decode('utf-8', 'replace'))
     require(proc.returncode == 0, f'update to v2.0.0 exited {proc.returncode}, expected 0')
 
-    def settled() -> bool:
-        return (roles_settled(ctx) and _unit_state_strict(ctx, RUNTIME_SERVICE) == 'active'
-                and _unit_state_strict(ctx, SERVICE) == 'active' and _ready(ctx))
-
-    _wait(ctx, settled, UPDATE_SETTLE_SECONDS, 'roles imported, runtime and controller active, controller ready')
-    first = main_pids(ctx)
-    time.sleep(PID_STABLE_SECONDS)
-    second = main_pids(ctx)
-    require(first == second, f'MainPID changed after the settled state: {first} -> {second} (a queued restart)')
+    second = _wait_settled_and_stable(ctx, UPDATE_SETTLE_SECONDS)
     ctx.data['settled_pids'] = second
     return (f'update exit 0; roles imported; settled with runtime and controller active and ready; MainPIDs '
             f'{second} unchanged over {PID_STABLE_SECONDS}s')
+
+
+def _settled_once(ctx) -> dict[str, int] | None:
+    """One sample of the settled state. Returns the MainPIDs when roles, both unit states and readiness all hold, or
+    None when any of them does not hold yet. A ScenarioAbort from a read (for example _main_pid while a unit is
+    between processes during the role-import restart) means 'not yet', not a failure: only the bounded wait decides."""
+    try:
+        if not (roles_settled(ctx) and _unit_state_strict(ctx, RUNTIME_SERVICE) == 'active'
+                and _unit_state_strict(ctx, SERVICE) == 'active' and _ready(ctx)):
+            return None
+        return main_pids(ctx)
+    except ScenarioAbort:
+        return None
+
+
+def _wait_settled_and_stable(ctx, seconds: float) -> dict[str, int]:
+    """One bounded wait for the post-update state: settled, then the same MainPIDs after PID_STABLE_SECONDS, settled
+    again. The role import commits the roles and then queues a runtime restart with --no-block, which also restarts the
+    controller, so a settled sample can be followed by a restart. A PID change after a settled sample therefore keeps
+    the wait going (the new PIDs must settle and then hold). The wait ends in a pass only when the same PIDs are seen
+    settled twice, PID_STABLE_SECONDS apart. Otherwise it fails at the deadline."""
+    deadline = time.monotonic() + _budget(ctx, seconds)
+    while True:
+        first = _settled_once(ctx)
+        if first is not None:
+            time.sleep(PID_STABLE_SECONDS)
+            second = _settled_once(ctx)
+            if second is not None and second == first:
+                return second
+        require(time.monotonic() < deadline,
+                f'settled state with stable MainPIDs not reached within {_budget(ctx, seconds):.0f}s '
+                f'(roles imported, runtime and controller active, controller ready, PIDs unchanged over '
+                f'{PID_STABLE_SECONDS}s)')
+        time.sleep(5)
 
 
 def _installed_engram_tag(ctx) -> str:
@@ -553,7 +593,8 @@ def step_rollback_v1_1_1(ctx) -> str:
     """g: `autocontroller rollback --yes --restore-state` to v1.1.1. The restored state is the pre-update state, so
     config.json, the project, the release settings and the seeded record must be as before the update. The
     controller is healthy at v1.1.1. Asserts no Engram version (v1.1.1 may do a live lookup after a reboot)."""
-    proc = ctx.ssh.run('tester', ['sh', '-c', f'{GUEST_HOME}/.local/bin/autocontroller rollback --yes --restore-state'],
+    proc = ctx.ssh.run('tester', ['sh', '-c', f'{LOGIN_PATH} && {GUEST_HOME}/.local/bin/autocontroller rollback --yes '
+                                               '--restore-state'],
                        timeout=INSTALL_TIMEOUT_SECONDS, check=False)
     save(ctx, 'rollback-v1.1.1.stdout.txt', proc.stdout.decode('utf-8', 'replace'))
     save(ctx, 'rollback-v1.1.1.stderr.txt', proc.stderr.decode('utf-8', 'replace'))
@@ -587,7 +628,7 @@ def upgrade_steps():
         S('stage packaged v2.0.0 release archive for tester', step_stage_candidate_release),
         S('a preconditions', step_preconditions),
         S('b1 stage and verify the v1.1.1 baseline archive', step_stage_baseline),
-        S('b2 git, project, gh and opencode stand-ins, release fixture, config and personal OMO roles',
+        S('b2 git and python3-venv, project, gh and opencode stand-ins, release fixture, config and personal OMO roles',
           step_stand_ins_and_config),
         S('b3 pre-seed Engram v3.7.2 generation through v1.1.1 memory.py', step_preseed_engram),
         S('b4 full v1.1.1 install.sh and controller ready', step_install_baseline),

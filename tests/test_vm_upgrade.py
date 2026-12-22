@@ -8,6 +8,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import re
 import subprocess
 import tempfile
 import unittest
@@ -231,7 +232,8 @@ class UpgradeCommandLineTests(_Base):
         update = [c for c in ssh.calls if 'onboarding.py update' in ' '.join(c['argv'])]
         self.assertEqual(len(update), 1)
         self.assertEqual(update[0]['argv'][-1],
-                         f'cd {up.CANDIDATE_RELEASE_DIR} && python3 onboarding.py update --install-root {up.INSTALL} --yes')
+                         f'PATH={up.GUEST_HOME}/.local/bin:$PATH && cd {up.CANDIDATE_RELEASE_DIR} && '
+                         f'python3 onboarding.py update --install-root {up.INSTALL} --yes')
         self.assertNotIn('--record', ' '.join(update[0]['argv']))
 
     def test_rollback_command_is_exactly_rollback_yes_restore_state(self):
@@ -252,7 +254,9 @@ class UpgradeCommandLineTests(_Base):
                 up.step_rollback_v1_1_1(ctx)  # the empty config digest no longer matches: proves the check runs
         rb = [c for c in ssh.calls if 'rollback --yes' in ' '.join(c['argv'])]
         self.assertEqual(len(rb), 1)
-        self.assertEqual(rb[0]['argv'][-1], f"{up.GUEST_HOME}/.local/bin/autocontroller rollback --yes --restore-state")
+        self.assertEqual(rb[0]['argv'][-1],
+                         f'PATH={up.GUEST_HOME}/.local/bin:$PATH && {up.GUEST_HOME}/.local/bin/autocontroller '
+                         'rollback --yes --restore-state')
 
 
 class RolesAndUnitsTests(_Base):
@@ -276,26 +280,6 @@ class RolesAndUnitsTests(_Base):
 
     def test_empty_roles_output_is_not_settled(self):
         self.assertFalse(up.roles_settled(_ctx(_Scripted([('roles list', 0, b'')]), self.dir)))
-
-    def test_settled_wait_is_one_bounded_predicate_over_roles_units_and_readiness(self):
-        # The settled predicate must include roles, both units and _ready: a partial state never passes it.
-        ssh = _Scripted([('update --install-root', 0, b'')])
-        ctx = _ctx(ssh, self.dir)
-        captured = {}
-
-        def fake_wait(c, predicate, seconds, what):
-            captured['what'] = what
-            captured['predicate'] = predicate
-            return None
-
-        with mock.patch.object(up, '_wait', fake_wait), \
-                mock.patch.object(up, 'roles_settled', lambda c: False), \
-                mock.patch.object(up, '_unit_state_strict', lambda c, u: 'active'), \
-                mock.patch.object(up, '_ready', lambda c: True), \
-                mock.patch.object(up, 'main_pids', lambda c: {'a': 1}):
-            up.step_update_to_v2(ctx)  # the fake wait does not evaluate the predicate; the step then samples PIDs
-        self.assertIn('roles', captured.get('what', ''))
-        self.assertFalse(captured['predicate']())  # roles not settled: the predicate is false
 
     def test_retired_units_refuse_a_failed_or_empty_read(self):
         cases = (
@@ -372,19 +356,6 @@ class SeedScriptTests(_Base):
         self.assertNotIn('token', ' '.join(call['argv']).lower())
 
 
-class RetiredUnitLinkTests(_Base):
-    def test_dangling_unit_link_is_refused_even_when_loadstate_is_not_found(self):
-        # not-found, inactive, but a dangling unit link is still present: the link check must refuse it.
-        ssh = _Scripted([('LoadState', 0, b'not-found\n'), ('ActiveState', 0, b'inactive\n'),
-                         ('test -L', 0, b'yes\n')])
-        with self.assertRaisesRegex(ScenarioAbort, 'still present after the rollback'):
-            up._assert_retired_units_gone(_ctx(ssh, self.dir))
-
-    def test_absent_links_and_not_found_pass(self):
-        ssh = _Scripted([('LoadState', 0, b'not-found\n'), ('ActiveState', 0, b'inactive\n'),
-                         ('test -L', 0, b'no\n')])
-        up._assert_retired_units_gone(_ctx(ssh, self.dir))
-
 class EngramPinComparisonTests(_Base):
     """The comparison is driven directly: the installed lock tag and the active version are the only inputs."""
 
@@ -408,6 +379,301 @@ class EngramPinComparisonTests(_Base):
         ctx = _ctx(_Scripted([('runtime.lock.json', 0, b'{}')]), self.dir)
         with self.assertRaisesRegex(ScenarioAbort, 'no Engram tag'):
             up._installed_engram_tag(ctx)
+
+class FakeClock:
+    """Monotonic time advances only by time.sleep calls made by the code under test (no real waiting)."""
+
+    def __init__(self):
+        self.now = 1000.0
+        self.sleeps: list[float] = []
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+class SettledWaitTests(_Base):
+    """_wait_settled_and_stable is the one bounded wait after the update. Each sample reads roles, both unit states,
+    readiness and the MainPIDs through the real helpers; here those helpers are scripted per sample."""
+
+    def _run(self, samples, budget=900):
+        """samples: list of per-sample dicts with keys roles, runtime, controller, ready, pids (pids may be an
+        exception instance to raise instead). Returns (result_or_exception, clock)."""
+        clock = FakeClock()
+        queue = list(samples)
+        last = {}
+
+        def take(key):
+            if queue and key in queue[0]:
+                last[key] = queue[0][key]
+            return last.get(key)
+
+        def next_sample():
+            if len(queue) > 1:
+                queue.pop(0)
+
+        def roles(c):
+            value = take('roles')
+            if isinstance(value, Exception):
+                raise value
+            return bool(value)
+
+        def unit(c, u):
+            value = take('runtime' if u == up.RUNTIME_SERVICE else 'controller')
+            if isinstance(value, Exception):
+                raise value
+            return value or 'activating'
+
+        def ready(c):
+            value = take('ready')
+            if isinstance(value, Exception):
+                raise value
+            return bool(value)
+
+        def pids(c):
+            value = take('pids')
+            if isinstance(value, Exception):
+                raise value
+            return dict(value)
+
+        def tick(_seconds):
+            clock.sleep(_seconds)
+            next_sample()
+
+        ctx = _ctx(_Scripted(), self.dir)
+        with mock.patch.object(up, 'roles_settled', roles), \
+                mock.patch.object(up, '_unit_state_strict', unit), \
+                mock.patch.object(up, '_ready', ready), \
+                mock.patch.object(up, 'main_pids', pids), \
+                mock.patch.object(up, '_budget', lambda c, s: budget), \
+                mock.patch.object(up.time, 'monotonic', clock.monotonic), \
+                mock.patch.object(up.time, 'sleep', tick):
+            try:
+                result = up._wait_settled_and_stable(ctx, budget)
+            except ScenarioAbort as exc:
+                result = exc
+        return result, clock
+
+    GOOD = {'roles': True, 'runtime': 'active', 'controller': 'active', 'ready': True, 'pids': {'c': 10, 'r': 11}}
+
+    def test_stable_settled_state_passes_after_one_stability_interval(self):
+        result, clock = self._run([dict(self.GOOD)])
+        self.assertEqual(result, {'c': 10, 'r': 11})
+        self.assertIn(up.PID_STABLE_SECONDS, clock.sleeps)
+
+    def test_pid_change_after_the_first_settled_sample_keeps_waiting_then_passes(self):
+        restarted = dict(self.GOOD, pids={'c': 20, 'r': 21})
+        # Sample 1 settled (PIDs 10/11). The queued restart changes PIDs during the stability sleep. Sample 2 settled
+        # with PIDs 20/21, then the same PIDs hold for another interval, so the wait passes on the new PIDs.
+        result, clock = self._run([dict(self.GOOD), restarted, restarted])
+        self.assertEqual(result, {'c': 20, 'r': 21})
+        self.assertGreaterEqual(len(clock.sleeps), 3)
+
+    def test_read_that_aborts_once_keeps_waiting_and_then_passes(self):
+        result, _ = self._run([dict(self.GOOD, pids=ScenarioAbort('no positive MainPID')),
+                               dict(self.GOOD)])
+        self.assertEqual(result, {'c': 10, 'r': 11})
+
+    def test_roles_not_settled_blocks_the_wait_until_the_deadline(self):
+        result, _ = self._run([dict(self.GOOD, roles=False)], budget=45)
+        self.assertIsInstance(result, ScenarioAbort)
+        self.assertIn('roles imported', str(result))
+
+    def test_runtime_not_active_blocks_the_wait_until_the_deadline(self):
+        result, _ = self._run([dict(self.GOOD, runtime='activating')], budget=45)
+        self.assertIsInstance(result, ScenarioAbort)
+
+    def test_controller_not_active_blocks_the_wait_until_the_deadline(self):
+        result, _ = self._run([dict(self.GOOD, controller='failed')], budget=45)
+        self.assertIsInstance(result, ScenarioAbort)
+
+    def test_readiness_blocks_the_wait_until_the_deadline(self):
+        result, _ = self._run([dict(self.GOOD, ready=False)], budget=45)
+        self.assertIsInstance(result, ScenarioAbort)
+
+    def test_pids_that_never_stabilise_fail_at_the_deadline(self):
+        # Every sample settles but the PIDs change each time: no two consecutive settled samples ever match.
+        flip = [dict(self.GOOD, pids={'c': 100 + i, 'r': 200 + i}) for i in range(40)]
+        result, clock = self._run(flip, budget=60)
+        self.assertIsInstance(result, ScenarioAbort)
+        self.assertIn('MainPIDs', str(result))
+        self.assertLessEqual(clock.now - 1000.0, 60 + up.PID_STABLE_SECONDS + 5)
+
+    def test_wait_uses_the_scaled_budget_not_the_raw_seconds(self):
+        seen = []
+
+        def budget(c, s):
+            seen.append(s)
+            return s * 2
+
+        ctx = _ctx(_Scripted(), self.dir)
+        with mock.patch.object(up, '_budget', budget), mock.patch.object(up, '_settled_once', lambda c: {'c': 1}), \
+                mock.patch.object(up, 'roles_settled', lambda c: True):
+            up._wait_settled_and_stable(ctx, 450)
+        self.assertEqual(seen, [450])
+
+
+class ManifestRootTests(_Base):
+    """MANIFEST_SCRIPT run for real against a temp tree (no ssh). The roots are the personal trees; each root is
+    recorded as its own entry, so a mode change on the root itself is a difference."""
+
+    def _run_script(self, *roots):
+        import subprocess as sp
+        proc = sp.run(['python3', '-c', up.MANIFEST_SCRIPT, *roots], capture_output=True, text=True, timeout=60,
+                      check=True)
+        return up.parse_manifest(proc.stdout)
+
+    def _tree(self):
+        base = self.dir / 'home' / '.opencode'
+        (base / 'bin').mkdir(parents=True, mode=0o755)
+        (base / 'bin' / 'opencode').write_bytes(b'stand-in\n')
+        (base / 'bin' / 'opencode').chmod(0o755)
+        (base / 'link').symlink_to('bin/opencode')
+        (base / 'dangling').symlink_to('no-such-target')
+        return base
+
+    def test_real_script_records_files_links_dangling_links_and_directories(self):
+        base = self._tree()
+        doc = self._run_script(str(base))
+        self.assertEqual(doc[str(base / 'bin' / 'opencode')]['type'], 'file')
+        self.assertEqual(doc[str(base / 'link')], {'type': 'link', 'mode': doc[str(base / 'link')]['mode'],
+                                                   'target': 'bin/opencode'})
+        self.assertEqual(doc[str(base / 'dangling')]['target'], 'no-such-target')
+        self.assertEqual(doc[str(base / 'bin')]['type'], 'dir')
+
+    def test_root_itself_is_an_entry(self):
+        base = self._tree()
+        doc = self._run_script(str(base))
+        self.assertIn(str(base), doc, 'the root directory itself is not recorded')
+        self.assertEqual(doc[str(base)]['type'], 'dir')
+
+    def test_absent_root_is_recorded_as_absent(self):
+        missing = self.dir / 'no-such-root'
+        self.assertEqual(self._run_script(str(missing))[str(missing)], {'type': 'absent'})
+
+    def test_root_mode_change_is_a_difference(self):
+        base = self._tree()
+        before = self._run_script(str(base))
+        base.chmod(0o700)
+        after = self._run_script(str(base))
+        problems = up.manifest_diff(before, after)
+        self.assertTrue(any(f'changed mode: {base}' in p for p in problems), problems)
+
+    def test_content_change_in_the_tree_is_a_difference(self):
+        base = self._tree()
+        before = self._run_script(str(base))
+        (base / 'bin' / 'opencode').write_bytes(b'changed\n')
+        self.assertTrue(up.manifest_diff(before, self._run_script(str(base))))
+
+    def test_file_added_and_link_retargeted_are_differences(self):
+        base = self._tree()
+        before = self._run_script(str(base))
+        (base / 'new.json').write_text('x', encoding='utf-8')
+        (base / 'link').unlink()
+        (base / 'link').symlink_to('dangling')
+        problems = up.manifest_diff(before, self._run_script(str(base)))
+        self.assertTrue(any(p.startswith('added:') and 'new.json' in p for p in problems), problems)
+        self.assertTrue(any('changed target' in p and 'link' in p for p in problems), problems)
+
+
+class LinkShell:
+    """Answers the unit-link probe the way the guest shell does. The step runs
+    `test -L P && test -e P && readlink -f P || echo none`; the mutants drop `test -e` or use raw `readlink P`.
+    Each path has one state: ('link', raw_target, resolved_target, target_exists), ('file',) or ('missing',)."""
+
+    def __init__(self, states):
+        self.states = states
+        self.calls: list[dict] = []
+        self.port = 2222
+
+    def run(self, user, remote, *, timeout, check=True, stdin=None):
+        text = remote[-1] if isinstance(remote, list) else remote
+        self.calls.append({'user': user, 'argv': list(remote) if isinstance(remote, list) else [remote]})
+        path = re.search(r'test -L (\S+)', text).group(1)
+        state = self.states.get(path, ('missing',))
+        if state[0] != 'link':
+            out = 'none'
+        else:
+            _, raw, resolved, exists = state
+            if 'test -e' in text and not exists:
+                out = 'none'
+            elif 'readlink -f' in text:
+                out = resolved
+            else:
+                out = raw
+        return subprocess.CompletedProcess(remote, 0, stdout=(out + '\n').encode(), stderr=b'')
+
+    def wait(self, user, *, timeout, interval=5.0):
+        return None
+
+
+class UnitLinkTests(_Base):
+    """unit_links accepts a link that resolves to the installed unit (absolute, relative or via the unit link) and
+    refuses one resolving elsewhere, a regular file, a missing link and a dangling link."""
+
+    INSTALLED = f'{up.INSTALL}/{up.SERVICE}'
+    UNIT = f'{up.GUEST_HOME}/.config/systemd/user/{up.SERVICE}'
+    WANTS = f'{up.GUEST_HOME}/.config/systemd/user/default.target.wants/{up.SERVICE}'
+
+    def _check(self, unit_state, wants_state):
+        ssh = LinkShell({self.UNIT: unit_state, self.WANTS: wants_state})
+        return up.unit_links(_ctx(ssh, self.dir), up.SERVICE), ssh
+
+    def test_absolute_wants_link_to_the_installed_unit_passes(self):
+        result, _ = self._check(('link', self.INSTALLED, self.INSTALLED, True),
+                                ('link', self.INSTALLED, self.INSTALLED, True))
+        self.assertEqual(result, (True, True))
+
+    def test_relative_wants_link_resolving_to_the_installed_unit_passes(self):
+        # The raw target is relative; readlink -f resolves it to the installed unit, so it passes.
+        relative = '../../../scripts/autocontroller/' + up.SERVICE
+        result, _ = self._check(('link', self.INSTALLED, self.INSTALLED, True),
+                                ('link', relative, self.INSTALLED, True))
+        self.assertEqual(result, (True, True))
+
+    def test_wants_link_via_the_unit_link_resolving_to_the_installed_unit_passes(self):
+        result, _ = self._check(('link', self.INSTALLED, self.INSTALLED, True),
+                                ('link', self.UNIT, self.INSTALLED, True))
+        self.assertEqual(result, (True, True))
+
+    def test_wants_link_resolving_elsewhere_is_refused(self):
+        elsewhere = '/home/tester/elsewhere/' + up.SERVICE
+        result, _ = self._check(('link', self.INSTALLED, self.INSTALLED, True),
+                                ('link', elsewhere, elsewhere, True))
+        self.assertEqual(result, (True, False))
+
+    def test_regular_file_in_place_of_the_wants_link_is_refused(self):
+        result, _ = self._check(('link', self.INSTALLED, self.INSTALLED, True), ('file',))
+        self.assertEqual(result, (True, False))
+
+    def test_regular_file_in_place_of_the_unit_link_is_refused(self):
+        result, _ = self._check(('file',), ('link', self.INSTALLED, self.INSTALLED, True))
+        self.assertEqual(result, (False, True))
+
+    def test_missing_wants_link_is_refused(self):
+        result, _ = self._check(('link', self.INSTALLED, self.INSTALLED, True), ('missing',))
+        self.assertEqual(result, (True, False))
+
+    def test_dangling_wants_link_is_refused_even_though_readlink_f_prints_a_path(self):
+        # The target does not exist: readlink -f still prints INSTALL/<unit>, so only test -e refuses it.
+        result, _ = self._check(('link', self.INSTALLED, self.INSTALLED, True),
+                                ('link', self.INSTALLED, self.INSTALLED, False))
+        self.assertEqual(result, (True, False))
+
+    def test_the_command_is_test_L_then_test_e_then_readlink_f(self):
+        _, ssh = self._check(('link', self.INSTALLED, self.INSTALLED, True),
+                             ('link', self.INSTALLED, self.INSTALLED, True))
+        self.assertEqual(len(ssh.calls), 2)
+        for call in ssh.calls:
+            text = call['argv'][-1]
+            for token in ('test -L', 'test -e', 'readlink -f'):
+                self.assertIn(token, text)
+            self.assertLess(text.index('test -L'), text.index('test -e'))
+            self.assertLess(text.index('test -e'), text.index('readlink -f'))
+
 
 if __name__ == '__main__':
     unittest.main()

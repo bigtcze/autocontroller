@@ -12,6 +12,18 @@ changes, what you must do yourself, and how to check the result. The steps to go
   see or stop those sessions. The update refuses while a pending task exists, and the refusal says a session may still
   be running after its controller stops, so stop it in your personal OpenCode first. See [OPERATIONS.md](OPERATIONS.md#release-updates-with-update) for the pending-work rules.
 
+## Install python3-venv first
+
+V2 builds its web service venv with `python3 -m venv`. On Debian and Ubuntu that module is a separate package, and
+v1.1.x's installer does not install it. Before you run the update, install it:
+
+```sh
+sudo apt-get install python3-venv
+```
+
+Without it the update refuses before anything is stopped, with `web venv build failed: ...; nothing changed`. Your
+install is unchanged in that case; install the package and run the update again.
+
 ## The update command
 
 ```sh
