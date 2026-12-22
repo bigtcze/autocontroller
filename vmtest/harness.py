@@ -22,7 +22,7 @@ import tempfile
 from pathlib import Path
 from urllib.error import URLError
 
-from . import baseline, cloudinit, fetch, manifest, packages, qemu, runner, scenario, scenario_engram, scenario_persist, source, ssh, vm
+from . import baseline, cloudinit, fetch, manifest, packages, qemu, runner, scenario, scenario_engram, scenario_persist, ssh, vm
 
 ROOT = Path(__file__).resolve().parents[1]
 # Seconds to first SSH answer, bounded per accelerator. TCG is software emulation (roughly
@@ -45,17 +45,11 @@ def wait_ssh(ctx) -> str:
     return f'SSH answered on 127.0.0.1:{ctx.ssh.port} with the pinned host key'
 
 
-def transfer(ctx) -> str:
-    archive = source.build_archive(ctx.repo_root)
-    ctx.ssh.put('tester', scenario.REPO_SRC, archive, timeout=300)
-    return f'{len(archive)} bytes of source tree to {scenario.REPO_SRC}'
-
-
 def fresh_steps() -> list[runner.Step]:
     S = runner.Step
     return [
         S('boot: SSH as vmadmin with pinned host key', wait_ssh),
-        S('transfer source tree to tester', transfer),
+        S('stage packaged v2.0.0 release archive for tester', scenario.step_stage_candidate_release),
         S('a preconditions', scenario.step_preconditions),
         S('b installer negative injections', scenario.step_installer_negatives),
         S('b no opencode stand-in', scenario.step_no_opencode_stand_in),

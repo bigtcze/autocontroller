@@ -7,7 +7,7 @@ import json
 import time
 
 from .runner import ScenarioAbort
-from .scenario import (GUEST_HOME, INSTALL, REPO_SRC, RUNTIME_SERVICE, SERVICE, require, save, ssh_out,
+from .scenario import (GUEST_HOME, INSTALL, CANDIDATE_RELEASE_DIR, RUNTIME_SERVICE, SERVICE, require, save, ssh_out,
                        sudo_out)
 from .scenario_persist import (MEMORY, _bundle_block, _bundle_restore, _service_show, _stop_service)
 
@@ -138,19 +138,19 @@ def step_engram_crash_recovery(ctx) -> str:
 def step_repeated_install(ctx) -> str:
     """install.sh while active is refused; --install-only leaves config/active untouched."""
     cfg = f'{INSTALL}/config.json'
-    proc = ctx.ssh.run('tester', ['sh', '-c', f'cd {REPO_SRC} && bash install.sh </dev/null'], timeout=120, check=False)
+    proc = ctx.ssh.run('tester', ['sh', '-c', f'cd {CANDIDATE_RELEASE_DIR} && bash install.sh </dev/null'], timeout=120, check=False)
     require(proc.returncode == 2 and b'Stop the existing AutoController' in proc.stderr,
             f'install while active: rc={proc.returncode}, expected 2 with stop message')
     _stop_service(ctx)
     cfg_before = _sha256(ctx, cfg)
     active_before = _sha256(ctx, f'{MEMORY}/active.json')
-    proc = ctx.ssh.run('tester', ['sh', '-c', f'cd {REPO_SRC} && bash install.sh --install-only </dev/null'],
+    proc = ctx.ssh.run('tester', ['sh', '-c', f'cd {CANDIDATE_RELEASE_DIR} && bash install.sh --install-only </dev/null'],
                        timeout=600, check=False)
     require(proc.returncode == 0, f'--install-only exited {proc.returncode}')
     require(_sha256(ctx, cfg) == cfg_before, 'config.json changed by --install-only')
     require(_sha256(ctx, f'{MEMORY}/active.json') == active_before, 'active.json changed by --install-only')
     require(_service_show(ctx, 'ActiveState') == 'inactive', '--install-only started the service')
-    proc = ctx.ssh.run('tester', ['sh', '-c', f'cd {REPO_SRC} && bash install.sh </dev/null'], timeout=900, check=False)
+    proc = ctx.ssh.run('tester', ['sh', '-c', f'cd {CANDIDATE_RELEASE_DIR} && bash install.sh </dev/null'], timeout=900, check=False)
     save(ctx, 'install-repeat-final.stdout.txt', proc.stdout.decode('utf-8', 'replace'))
     require(proc.returncode == 0, f'full repeated install exited {proc.returncode}')
     require(b'Existing configuration found' in proc.stdout, 'full repeat did not take existing-config path')

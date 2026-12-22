@@ -6,14 +6,19 @@ Guest commands run through vmtest.ssh.GuestSsh as `tester` (controller user) or
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 import time
+from pathlib import Path
 
 from .runner import ScenarioAbort
 
 GUEST_USER = 'tester'                  # controller user inside the disposable guest
 GUEST_HOME = '/home/' + GUEST_USER     # built from parts: keeps literal home paths out of the repo
-REPO_SRC = f'{GUEST_HOME}/src'         # tar-extracted source tree
+CANDIDATE_TAG = 'v2.0.0'               # the release installed by the fresh scenario (a packaged archive, not a checkout)
+CANDIDATE_ARCHIVE = f'{GUEST_HOME}/release/autocontroller-{CANDIDATE_TAG}.tar.gz'
+CANDIDATE_RELEASE_DIR = f'{GUEST_HOME}/release/autocontroller-{CANDIDATE_TAG}'  # extracted; its install.sh installs
 INSTALL = f'{GUEST_HOME}/scripts/autocontroller'
 PROJECT_DIR = f'{GUEST_HOME}/repositories/example-repo'
 BOOT_ID = '/proc/sys/kernel/random/boot_id'
@@ -115,11 +120,39 @@ def step_preconditions(ctx) -> str:
     return f'{ctx.distro} os-release ok; git/gh/mise/engram/opencode absent; tester uid {uid}'
 
 
+def candidate_record(ctx, tag: str) -> dict:
+    """The load_packages() entry for one candidate tag (archive path, digests). Raises if it is absent."""
+    for entry in ctx.data['packages']['candidates']:
+        if entry['tag'] == tag:
+            return entry
+    raise ScenarioAbort(f'no candidate {tag} in the package set')
+
+
+def step_stage_candidate_release(ctx) -> str:
+    """Put the packaged v2.0.0 candidate archive in the guest as tester, check its SHA-256 against the digest
+    load_packages() re-verified on the host, then extract it. Every install.sh in the scenario runs from the
+    extracted release directory; nothing is copied from a source tree."""
+    entry = candidate_record(ctx, CANDIDATE_TAG)
+    data = Path(entry['archive']).read_bytes()
+    ctx.ssh.run('tester', ['sh', '-c', f'mkdir -p -m 700 {GUEST_HOME}/release && rm -f {CANDIDATE_ARCHIVE}'],
+                timeout=60)
+    ctx.ssh.run('tester', ['sh', '-c', f'umask 077 && cat > {CANDIDATE_ARCHIVE}'], timeout=300, stdin=data)
+    guest_digest = ssh_out(ctx, 'tester', ['sha256sum', CANDIDATE_ARCHIVE], timeout=120).split()[0]
+    require(guest_digest == entry['archive_sha256'] == hashlib.sha256(data).hexdigest(),
+            f'guest archive digest {guest_digest} does not match the load_packages digest {entry["archive_sha256"]}')
+    ctx.ssh.run('tester', ['sh', '-c', f'tar -xzf {CANDIDATE_ARCHIVE} -C {GUEST_HOME}/release'], timeout=300)
+    require(ctx.ssh.run('tester', ['test', '-f', f'{CANDIDATE_RELEASE_DIR}/install.sh'], timeout=60,
+                        check=False).returncode == 0,
+            'extracted release has no install.sh')
+    return (f'{CANDIDATE_TAG} archive {len(data)} bytes; guest SHA-256 matches load_packages; extracted to '
+            f'{CANDIDATE_RELEASE_DIR}')
+
+
 def step_installer_negatives(ctx) -> str:
     # Root refused: installer must exit 2 before any mutation.
-    rc = root_run(ctx, ['bash', f'{REPO_SRC}/install.sh'], timeout=60).returncode
+    rc = root_run(ctx, ['bash', f'{CANDIDATE_RELEASE_DIR}/install.sh'], timeout=60).returncode
     require(rc == 2, f'install.sh as root exited {rc}, expected 2')
-    rc = ctx.ssh.run('tester', ['bash', f'{REPO_SRC}/install.sh', '--bogus'], timeout=60, check=False).returncode
+    rc = ctx.ssh.run('tester', ['bash', f'{CANDIDATE_RELEASE_DIR}/install.sh', '--bogus'], timeout=60, check=False).returncode
     require(rc == 2, f'bad argument exited {rc}, expected 2')
     # Missing OpenCode no longer refuses: install.sh installs the pinned runtime itself. The OpenCode
     # refusal this step used to expect is gone, so there is no negative for it any more.
@@ -139,7 +172,7 @@ def step_no_opencode_stand_in(ctx) -> str:
 def step_clean_install(ctx) -> str:
     # A fresh install starts only the runtime and points at the web setup wizard (exit 0). The CLI `add` is the
     # alternative path; with a GH_TOKEN it must still refuse before any GitHub contact (exit 1).
-    proc = ctx.ssh.run('tester', ['sh', '-c', f'cd {REPO_SRC} && bash install.sh </dev/null'],
+    proc = ctx.ssh.run('tester', ['sh', '-c', f'cd {CANDIDATE_RELEASE_DIR} && bash install.sh </dev/null'],
                        timeout=1500, check=False)
     save(ctx, 'install-clean.stdout.txt', proc.stdout.decode('utf-8', 'replace'))
     save(ctx, 'install-clean.stderr.txt', proc.stderr.decode('utf-8', 'replace'))
@@ -166,8 +199,21 @@ def step_clean_install(ctx) -> str:
     require(dir_modes == ['700', '700'], f'runtime dirs modes {dir_modes}, expected 700')
     require(user_unit_state(ctx, RUNTIME_SERVICE) == 'active', f'{RUNTIME_SERVICE} not active after install')
     require(user_unit_state(ctx, SERVICE) != 'active', f'{SERVICE} started before onboarding')
+    version = installed_version_record(ctx)
+    require(version == {'tag': CANDIDATE_TAG, 'commit': ctx.data['packages']['commit']},
+            f'installed VERSION {version} is not {CANDIDATE_TAG} at the candidate commit')
     return ('APT git/gh/mise installed; linger yes; unit linked; runtime active, controller not started; '
-            'setup message exit 0; add GH_TOKEN refusal exit 1 before GitHub contact')
+            'setup message exit 0; add GH_TOKEN refusal exit 1 before GitHub contact; '
+            f'installed VERSION {CANDIDATE_TAG} at the candidate commit')
+
+
+def installed_version_record(ctx) -> dict:
+    """The installed VERSION file (tag and commit), read as root because the install tree is tester-private."""
+    raw = sudo_out(ctx, ['cat', f'{INSTALL}/VERSION'])
+    try:
+        return json.loads(raw)
+    except ValueError as exc:
+        raise ScenarioAbort(f'installed VERSION is not JSON: {exc}') from exc
 
 
 def user_unit_state(ctx, unit: str, timeout: float = 30) -> str:
