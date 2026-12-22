@@ -130,7 +130,12 @@ def cmd_poll(deadline_seconds: float) -> dict:
     while True:
         try:
             if session.cookie is None:
-                session.sign_in(password)
+                try:
+                    session.sign_in(password)
+                except ClientError as exc:
+                    # A refusal while the web unit is still starting is retried inside the bound.
+                    observations.append(f'sign-in-pending: {str(exc)[:80]}')
+                    raise ConnectionError('sign-in not yet possible') from exc
             status, body = session.request('GET', f'{API}/updates/status')
             if status == 401:
                 session.cookie = None
