@@ -410,26 +410,35 @@ def _check_destination(root: Path, dest: Path) -> None:
                                  'nothing was written')
 
 
-def restore(root: Path, copy_dir: Path) -> list[str]:
-    """Put back exactly the copied files: each destination is replaced, and a restored database's -wal, -shm and
-    -journal are removed first (a stale journal would roll the restored database back). Anything not in the manifest,
-    including every excluded path, is left alone. Raises StateCopyError before writing if the copy is not complete."""
-    records = read_complete(copy_dir)
-    restored = []
-    dir_modes: list[tuple[Path, int]] = []
+def check_copy_files(copy_dir: Path, records: list[dict]) -> None:
+    """Every file and directory the manifest lists must still be in the copy, as what it says (a real file or a real
+    directory, not a link). Read-only; raises StateCopyError naming the first one that is not (#127 G1)."""
     for rec in records:
-        parts = tuple(rec['path'].split('/'))
-        src = copy_dir.joinpath(*parts)
+        src = copy_dir.joinpath(*rec['path'].split('/'))
         if rec['kind'] == 'dir':
             if src.is_symlink() or not src.is_dir():
                 raise StateCopyError(f'{copy_dir.name} is missing {rec["path"]}; refusing a partial restore')
-            continue
-        if src.is_symlink() or not src.is_file():
+        elif src.is_symlink() or not src.is_file():
             raise StateCopyError(f'{copy_dir.name} is missing {rec["path"]}; refusing a partial restore')
-        _check_destination(root, _destination(root, parts))
+
+
+def check_destinations(root: Path, records: list[dict]) -> None:
+    """No destination of a manifest record, below the install root, may pass through a symlink. Read-only; raises
+    StateCopyError naming the first one (#127 G1). Writes nothing."""
     for rec in records:
-        if rec['kind'] == 'dir':
-            _check_destination(root, _destination(root, tuple(rec['path'].split('/'))))
+        _check_destination(root, _destination(root, tuple(rec['path'].split('/'))))
+
+
+def restore(root: Path, copy_dir: Path) -> list[str]:
+    """Put back exactly the copied files: each destination is replaced, and a restored database's -wal, -shm and
+    -journal are removed first (a stale journal would roll the restored database back). Anything not in the manifest,
+    including every excluded path, is left alone. Raises StateCopyError before writing if the copy is not complete or
+    cannot be restored (the same checks the lifecycle runs before it stops the service)."""
+    records = read_complete(copy_dir)
+    check_copy_files(copy_dir, records)
+    check_destinations(root, records)
+    restored = []
+    dir_modes: list[tuple[Path, int]] = []
     _remove_databases_created_after_copy(root, copy_dir)
     for rec in records:
         parts = tuple(rec['path'].split('/'))

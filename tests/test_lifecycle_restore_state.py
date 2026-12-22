@@ -6,8 +6,10 @@ the network, the real HOME or the real user unit dir. Copy contents and exclusio
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import sys
+import tempfile
 import unittest
 import unittest.mock
 from pathlib import Path
@@ -18,6 +20,23 @@ sys.path.insert(0, str(ROOT / 'tests'))
 import lifecycle as lc  # noqa: E402
 import storage  # noqa: E402
 from test_lifecycle_update import Base  # noqa: E402
+
+
+def tree_snapshot(root: Path) -> dict:
+    """Every entry under root (path -> kind and content or link target), without following symlinks. A refusal that
+    changed nothing leaves this equal to the snapshot taken before it."""
+    out = {}
+    for dirpath, dirnames, filenames in os.walk(root):
+        for name in dirnames + filenames:
+            path = Path(dirpath) / name
+            rel = path.relative_to(root).as_posix()
+            if path.is_symlink():
+                out[rel] = ('link', os.readlink(path))
+            elif path.is_dir():
+                out[rel] = ('dir',)
+            else:
+                out[rel] = ('file', path.read_bytes())
+    return out
 
 
 class StateBase(Base):
@@ -252,7 +271,8 @@ class FailedRollbackRestoresCurrentStateTest(StateBase):
 
 
 class RecoverStateRulesTest(StateBase):
-    """Decision 7: a staged transition restores a complete copy with the program files; an incomplete one is discarded."""
+    """Decision 7: a staged transition restores a complete copy with the program files; an incomplete one is refused
+    (#127 R1), never discarded."""
 
     def setUp(self):
         super().setUp()
@@ -333,10 +353,12 @@ class RecoverStateRulesTest(StateBase):
         with self.assertRaisesRegex(lc.LifecycleError, "cannot read the state copy's controller.db"):
             self.recover()
         self.assertEqual(self.service.verbs, [], 'nothing may be stopped')
-        copy_db.unlink()  # no controller.db in the copy, while the snapshot still records schema 1
-        with self.assertRaisesRegex(lc.LifecycleError, "the state copy's controller.db is absent but its snapshot "
-                                                      "records 1"):
+        copy_db.unlink()  # the manifest still lists controller.db, while the snapshot records schema 1
+        # #127 G1: the copy is missing a file its manifest lists, so the preflight refuses before any stop, naming it.
+        # (The gate's own "absent" message is reached only when the manifest omits controller.db.)
+        with self.assertRaisesRegex(lc.LifecycleError, 'records a state copy but the copy at .* is not complete') as ctx:
             self.recover()
+        self.assertIn('controller.db', str(ctx.exception))
         self.assertEqual(self.service.verbs, [], 'nothing may be stopped')
 
     def test_bare_incoming_without_a_record_restores_program_files_only(self):
@@ -371,6 +393,88 @@ class RecoverStateRulesTest(StateBase):
         self.assertEqual(self.world.tag(), 'v1.1.0')
         self.assertEqual(self.marker(), '{"after_update": true}\n', 'a committed transition keeps the state it produced')
         self.assertFalse(self.record.exists())
+
+
+class PreStopCopyCheckRecoverTest(StateBase):
+    """#127 G1: recover refuses before any stop when a copied file is gone from an otherwise complete copy, or when a
+    restore destination passes through a symlink. Nothing is stopped, and the install, the incoming copy and the
+    record are left exactly as they were."""
+
+    def setUp(self):
+        super().setUp()
+        self.update()
+        self.service.verbs.clear()
+        self.record = self.world.install / storage.TRANSITION_RECORD
+        self.incoming = self.world.install / storage.ROLLBACK_INCOMING
+
+    def recover(self):
+        return lc.recover(self.world.install, environ={}, yes=True, ask=lambda prompt: 'y', drain_timeout=60,
+                          sleep=self.world.answering_sleep, clock=self.world.clock, check=lambda: True)
+
+    def test_missing_copied_file_refuses_before_any_stop_and_changes_nothing(self):
+        RecoverStateRulesTest.interrupt_rollback_after_install(self)
+        (self.incoming / 'STATE' / 'marker.json').unlink()  # COMPLETE and the manifest are intact; one file is gone
+        before = tree_snapshot(self.world.install)
+        with self.assertRaisesRegex(lc.LifecycleError, 'records a state copy but the copy at .* is not complete') as ctx:
+            self.recover()
+        self.assertIn('marker.json', str(ctx.exception))
+        self.assertEqual(self.service.verbs, [], 'nothing may be stopped')
+        self.assertEqual(tree_snapshot(self.world.install), before,
+                         'incoming, the record, the state and the program files are untouched')
+
+    def test_destination_behind_a_symlink_refuses_before_any_stop_and_changes_nothing(self):
+        RecoverStateRulesTest.interrupt_rollback_after_install(self)
+        marker = self.world.install / 'state' / 'marker.json'
+        with tempfile.TemporaryDirectory() as outside_dir:
+            outside = Path(outside_dir) / 'elsewhere.json'
+            outside.write_text('outside the install\n', encoding='utf-8')
+            marker.unlink()
+            marker.symlink_to(outside)
+            before = tree_snapshot(self.world.install)
+            with self.assertRaisesRegex(lc.LifecycleError, 'cannot be restored into the install') as ctx:
+                self.recover()
+            self.assertIn('symlink', str(ctx.exception))
+            self.assertEqual(self.service.verbs, [], 'nothing may be stopped')
+            self.assertEqual(tree_snapshot(self.world.install), before)
+            self.assertEqual(outside.read_text(encoding='utf-8'), 'outside the install\n')
+
+
+class PreStopCopyCheckRollbackTest(StateBase):
+    """#127 G1: rollback --restore-state refuses before any stop on the same two conditions as recover."""
+
+    def setUp(self):
+        super().setUp()
+        self.set_schema(1)
+        self.update()
+        self.service.verbs.clear()
+        self.set_schema(2)
+        self.write_previous_storage((1,))
+
+    def test_missing_copied_file_refuses_before_any_stop_and_changes_nothing(self):
+        (self.previous() / 'STATE' / 'marker.json').unlink()  # the previous release's copy: one file gone
+        before = tree_snapshot(self.world.install)
+        with self.assertRaisesRegex(lc.LifecycleError, 'records a state copy but the copy at .* is not complete'):
+            self.rollback(restore_state=True)
+        self.assertEqual(self.service.verbs, [], 'nothing may be stopped')
+        self.assertEqual(self.world.tag(), 'v1.1.0')
+        self.assertEqual(tree_snapshot(self.world.install), before,
+                         'the previous release, the state and the program files are untouched')
+
+    def test_destination_behind_a_symlink_refuses_before_any_stop_and_changes_nothing(self):
+        marker = self.world.install / 'state' / 'marker.json'
+        with tempfile.TemporaryDirectory() as outside_dir:
+            outside = Path(outside_dir) / 'elsewhere.json'
+            outside.write_text('outside the install\n', encoding='utf-8')
+            marker.unlink()
+            marker.symlink_to(outside)
+            before = tree_snapshot(self.world.install)
+            with self.assertRaisesRegex(lc.LifecycleError, 'cannot be restored into the install') as ctx:
+                self.rollback(restore_state=True)
+            self.assertIn('symlink', str(ctx.exception))
+            self.assertEqual(self.service.verbs, [], 'nothing may be stopped')
+            self.assertEqual(self.world.tag(), 'v1.1.0')
+            self.assertEqual(tree_snapshot(self.world.install), before)
+            self.assertEqual(outside.read_text(encoding='utf-8'), 'outside the install\n')
 
 
 class IncomingDeletionCrashTest(StateBase):

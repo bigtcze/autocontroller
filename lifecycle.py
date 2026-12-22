@@ -1362,12 +1362,14 @@ def _restore_state_hint(previous: Path) -> str:
     return ' (the previous release kept no controller state copy, so --restore-state cannot apply)'
 
 
-def _checked_state_copy(snap: Path, refusal: str) -> Path | None:
-    """The one presence check for a snapshot's state copy (#127 R1), shared by recover and rollback --restore-state.
+def _checked_state_copy(target: Path, snap: Path, refusal: str) -> Path | None:
+    """The one presence check for a snapshot's state copy (#127 R1, G1), shared by recover and rollback --restore-state.
 
     Returns None when the snapshot took no copy (state_copy false or absent). A flagged snapshot must hold a complete
-    copy: a missing or incomplete one refuses, naming the copy path, before anything is stopped. An unreadable
-    SNAPSHOT.json or malformed state fields refuse too. `refusal` prefixes every message (the command that refused).
+    copy whose every listed file is still present, and whose destinations in the install are not behind a symlink:
+    otherwise the restore would refuse only after the service was stopped. A missing or incomplete copy refuses, naming
+    the copy path, before anything is stopped. An unreadable SNAPSHOT.json or malformed state fields refuse too.
+    `refusal` prefixes every message (the command that refused).
     """
     doc = _read_json(snap / SNAPSHOT_RECORD)
     if not isinstance(doc, dict):
@@ -1381,28 +1383,34 @@ def _checked_state_copy(snap: Path, refusal: str) -> Path | None:
     sc = _state_copy_module()
     copy = snap / sc.STATE_COPY
     try:
-        sc.read_complete(copy)
+        records = sc.read_complete(copy)
+        sc.check_copy_files(copy, records)
     except sc.StateCopyError as exc:
         raise LifecycleError(f'{refusal}: {snap.name} records a state copy but the copy at {copy} is not complete '
                              f'({exc}); nothing was stopped or changed') from exc
+    try:
+        sc.check_destinations(target, records)
+    except sc.StateCopyError as exc:
+        raise LifecycleError(f'{refusal}: {snap.name} records a state copy at {copy} that cannot be restored into the '
+                             f'install ({exc}); nothing was stopped or changed') from exc
     return copy
 
 
-def _previous_state_copy(previous: Path) -> Path:
+def _previous_state_copy(target: Path, previous: Path) -> Path:
     """The previous release's state copy for rollback --restore-state. Refused unless complete; nothing is stopped."""
     refusal = 'rollback --restore-state refused'
-    copy = _checked_state_copy(previous, refusal)
+    copy = _checked_state_copy(target, previous, refusal)
     if copy is None:
         raise LifecycleError(f'{refusal}: the previous release kept no controller state copy; nothing was stopped or '
                              'changed')
     return copy
 
 
-def _complete_state_copy(snap: Path) -> Path | None:
+def _complete_state_copy(target: Path, snap: Path) -> Path | None:
     """The state copy a snapshot holds when it is complete, else None (no copy was taken). A flagged snapshot whose copy
     is missing or incomplete refuses (#127 R1): recover must not discard the copy and leave the state alone, so the
     refusal happens before anything is stopped. Malformed state fields and an unreadable record refuse too."""
-    return _checked_state_copy(snap, 'recover refused')
+    return _checked_state_copy(target, snap, 'recover refused')
 
 
 def commit_swap(target: Path):
@@ -2177,7 +2185,7 @@ def _rollback_locked(target: Path, previous: Path, *, drain_timeout, health_seco
     prev_program, prev_absent = snapshot_program(previous)
     state_source = None
     if restore_state:
-        state_source = _previous_state_copy(previous)
+        state_source = _previous_state_copy(target, previous)
     else:
         # #127 R9: without --restore-state the state stays as it is, so the kept release must still read the active
         # Engram. Refused before any stop.
@@ -2331,7 +2339,7 @@ def recover(target: Path, *, yes: bool = False, environ, ask=input, drain_timeou
             if doc is not None:
                 # H2: a complete copy is restored with the program files, so the gate is the copy's database (its
                 # schema, read from the snapshot record), not the live one. Without a copy the live database is gated.
-                state_copy = _complete_state_copy(incoming)
+                state_copy = _complete_state_copy(target, incoming)
             if state_copy is not None:
                 # N2: the gate reads the copy's own controller.db, not the schema the snapshot recorded (which is
                 # only what the live database said when the copy was taken). A disagreement, or a copy database that
