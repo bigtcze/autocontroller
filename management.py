@@ -4201,8 +4201,8 @@ def _update_preflight(install_root: Path) -> None:
     except lifecycle.LifecycleError as exc:
         raise SettingsBusy('an onboarding or settings write holds onboarding.lock; retry later') from exc
     if (install_root / storage.TRANSITION_RECORD).exists() or (install_root / storage.TRANSITION_RECORD).is_symlink():
-        raise LifecycleRefusal('an earlier update or rollback did not finish; run `autocontroller update --recover` '
-                               'on the server first')
+        raise LifecycleRefusal('an earlier update or rollback did not finish; on the server, run `onboarding.py update '
+                               '--recover --install-root <install>` from the extracted release first')
 
 
 def _rollback_candidate_preflight(install_root: Path, restore_state: bool) -> None:
@@ -4307,7 +4307,9 @@ def updates_status(install_root: Path, now: float | None = None) -> dict:
     record = _update_record_view(install_root, unit, locked, transition)
     interrupted = record is not None and record.get('status') == 'interrupted'
     if transition:
-        recovery = 'run `autocontroller update --recover` (or `rollback --recover`) on the server; the GUI does not run it'
+        # #127: recovery runs from the extracted release of this install, on the server; the GUI never runs it.
+        recovery = ('on the server, run `onboarding.py update --recover --install-root <install>` from the extracted '
+                    'release (see OPERATIONS.md, "Interrupted operations"); the GUI does not run it')
     elif interrupted:
         recovery = 'the last update or rollback stopped before it finished; check the service and the version above'
     else:

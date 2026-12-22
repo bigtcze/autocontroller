@@ -172,5 +172,91 @@ class EndToEndInstallRootTest(Base):
         self.assertFalse(self.incoming.exists())
 
 
+class Interrupted(BaseException):
+    """A simulated process death during an update: not an Exception, so no cleanup runs."""
+
+
+class InterruptedUpdateRouteTest(Base):
+    """#127: an update killed partway through the program copy is recovered through onboarding.py --install-root.
+
+    The update runs under the real transition code from v1.0.0 to v1.1.0. The process dies just after one program
+    file is copied into the install (the copy order is onboarding.py, then lifecycle.py). Recovery then runs through
+    onboarding.main, as the documented route does. This checkout's onboarding.py stands in for the extracted release.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.install = self.world.install
+        self.record = self.install / storage.TRANSITION_RECORD
+        self.incoming = self.install / storage.ROLLBACK_INCOMING
+        self.unit_dir = self.install.parent / 'units'
+        self.unit_dir.mkdir(mode=0o700)
+        self.bin_dir = self.install.parent / 'bin'
+        self.bin_dir.mkdir(mode=0o700)
+        self.service.verbs.clear()
+
+    def die_just_after_copy_of(self, name: str):
+        real = lc._copy
+        armed = {'on': True}
+
+        def copy(source, dest, mode):
+            real(source, dest, mode)
+            if armed['on'] and Path(dest).parent.resolve() == self.install.resolve() and Path(dest).name == name:
+                armed['on'] = False
+                raise Interrupted(f'process died just after {name} was copied')
+        return mock.patch.object(lc, '_copy', side_effect=copy)
+
+    def interrupted_update(self, name: str):
+        with self.die_just_after_copy_of(name):
+            with self.assertRaises(Interrupted):
+                self.update()
+        self.assertTrue(self.record.exists(), 'the staged record is kept for recovery')
+        self.assertTrue(self.incoming.exists(), 'the v1.0.0 snapshot is kept in rollback/incoming')
+
+    def recover_through_onboarding(self):
+        real = lc.recover
+
+        def fixed(target, **kw):
+            return real(target, **kw, sleep=self.world.answering_sleep, clock=self.world.clock, check=lambda: True)
+        with mock.patch.object(lc, 'recover', side_effect=fixed), \
+                mock.patch.object(onboarding, 'unit_and_bin_dirs', lambda: (self.unit_dir, self.bin_dir)):
+            return run_main('update', '--recover', '--yes', '--install-root', str(self.install))
+
+    def assert_recovered_to_v1_0_0(self, out, exc):
+        self.assertIsNone(exc, out)
+        self.assertIn('recovered', out)
+        self.assertEqual(self.world.tag(), 'v1.0.0')
+        self.assertIn('one', self.world.text('onboarding.py'), 'the replaced onboarding.py is put back')
+        self.assertIn('one', self.world.text('lifecycle.py'), 'the replaced lifecycle.py is put back')
+        self.assertFalse(self.record.exists())
+        self.assertFalse(self.incoming.exists())
+        self.assertIsNone(storage.transition_pending(self.install))
+
+    def test_killed_just_after_onboarding_py_is_recovered_through_the_route(self):
+        self.interrupted_update('onboarding.py')
+        self.assertIn('two', self.world.text('onboarding.py'), 'the new onboarding.py reached the install')
+        self.assertIn('one', self.world.text('lifecycle.py'), 'lifecycle.py is not copied yet')
+        self.assertEqual(self.world.tag(), 'v1.0.0', 'VERSION is written last, so the tag still reads v1.0.0')
+        out, exc = self.recover_through_onboarding()
+        self.assert_recovered_to_v1_0_0(out, exc)
+
+    def test_killed_just_after_lifecycle_py_is_recovered_through_the_route(self):
+        self.interrupted_update('lifecycle.py')
+        self.assertIn('two', self.world.text('onboarding.py'))
+        self.assertIn('two', self.world.text('lifecycle.py'), 'the new lifecycle.py reached the install')
+        self.assertEqual(self.world.tag(), 'v1.0.0')
+        out, exc = self.recover_through_onboarding()
+        self.assert_recovered_to_v1_0_0(out, exc)
+
+    def test_a_second_run_of_the_route_finds_nothing_to_recover(self):
+        self.interrupted_update('lifecycle.py')
+        out, exc = self.recover_through_onboarding()
+        self.assertIsNone(exc, out)
+        out, exc = self.recover_through_onboarding()
+        self.assertIsNotNone(exc, 'a completed recovery is not repeated')
+        self.assertIn('nothing to recover', str(exc))
+        self.assertEqual(self.world.tag(), 'v1.0.0')
+
+
 if __name__ == '__main__':
     unittest.main()

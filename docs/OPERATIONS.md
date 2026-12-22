@@ -134,13 +134,17 @@ does not run `--recover`.
 - **Leftover v1.0.0 `rollback/swap`.** `update`, `rollback` and `doctor` refuse it. Resolve it with the installed release's `rollback --recover` before updating or rolling back.
 - **Leftover v1.0.0 `rollback/previous.old`.** `rollback --recover` deletes it. `doctor` warns until then.
 
-**Manual route for an interrupted v1.0.0 update.** Extract the verified release archive, then run its lifecycle recovery against the install:
+**The supported recovery route for an interrupted update (any version).** Recovery always runs from the extracted, verified release archive, never from the installed copy. Extract the archive of the release that the interrupted update was installing (or of the release that was installed before it, when you prefer that tree), then run its `onboarding.py` against the install:
 
 ```sh
 python3 <extracted-release>/onboarding.py update --recover --install-root ~/scripts/autocontroller
 ```
 
-Run it from the extracted archive, not from the installed copy. Without `--yes` it asks for confirmation. Only the updater's own tree is used; no state file is edited by hand.
+`--install-root` names the install to recover. The extracted `onboarding.py` supplies the code and `runtime.lock.json` for the recovery, and `recover` changes only the named install, never the directory the command runs from. Without `--yes` it asks for confirmation. Only the updater's own tree is used; no state file is edited by hand.
+
+This route covers an update killed partway through its program copy. The copy order is `onboarding.py`, then `lifecycle.py`, then the other program files, with `VERSION` last. A process that stops after `onboarding.py` but before `lifecycle.py` leaves a mixed tree that still reports the old tag; the record and `rollback/incoming` are kept, so the same route restores the previous release. The same holds after `lifecycle.py` is copied. Running the route a second time finds nothing to recover and changes nothing.
+
+The web GUI's recovery hint names this route and never runs it. Some `lifecycle.py` refusals and the `status` line still say `autocontroller update --recover`. That command runs the installed `onboarding.py`, which may be the file the interrupted update replaced, so use the extracted route above.
 - **Pending legacy V1.1 retirement (`state/legacy-retire.request`).** An update from a release older than V2 with `--retire-legacy-sessions` leaves this file until the V2 controller has processed every named project. A failed or interrupted transition removes it, and `--recover` does too on its restore path. A committed update keeps it until the controller's start. `status` and `doctor` show it while it exists. See [Pending V1.1 work](#release-updates-with-update).
 - **Stale drain request.** A `state/drain.request` file with no update holding `lifecycle.lock` is ignored by the controller. `doctor` reports it as a failure. Confirm that no update is running, then remove the file with the `rm` command that `doctor` prints.
 

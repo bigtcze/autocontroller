@@ -94,6 +94,16 @@ longer need it.
   the controller could not read its configuration or database; check the install directory and the log.
 - Run `autocontroller roles list` and confirm that every role you use has a model.
 
+## If the update is interrupted
+
+If the update stops partway (a crash, a power loss, or a killed process), `status` shows `transition: awaiting
+commit/recovery`. Do not start another update. Finish or undo the interrupted one from the extracted release, as
+described in [OPERATIONS.md](OPERATIONS.md#interrupted-operations-and---recover):
+
+```sh
+python3 <extracted-release>/onboarding.py update --recover --install-root ~/scripts/autocontroller
+```
+
 ## How to go back
 
 To return to the v1.1.x release, follow
