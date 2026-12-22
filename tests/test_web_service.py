@@ -1908,6 +1908,7 @@ class UpdateRouteTests(WebTestBase):
         self.assertEqual(set(doc), {'installed', 'rollback', 'update_unit', 'lock_held', 'transition_pending', 'record',
                                     'recovery'})
         self.assertIsNone(doc['record'])
+        self.assertIn('web_unit', doc['rollback'], 'the rollback candidate reports whether its release has the web unit')
 
     def test_a_github_outage_is_reported_in_the_available_route_not_as_a_server_error(self):
         root, server = self.fixture_install(env_extra={'FAKE_GH_LATEST': 'fail'})
