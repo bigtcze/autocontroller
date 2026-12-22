@@ -1798,11 +1798,14 @@ def _legacy_retirement_plan(target: Path, before: str | None, to_tag: str, retir
     if not candidates:
         return None
     if not retire:
-        names = ', '.join(c['name'] for c in candidates)
+        listed = ', '.join(f"{c['name']} (session {c['session_id'] or 'title ' + str(c.get('title') or 'unknown')})"
+                           for c in candidates)
         raise LifecycleError(
-            f'pending V1.1 session(s) for {names} run in your personal OpenCode, which V2 cannot observe or '
-            'interrupt, and their session history is not migrated. Rerun with --retire-legacy-sessions to retire '
-            'those markers; each task restarts in a new managed session from its checkpoint. Nothing was changed.')
+            f'pending V1.1 session(s) for {listed} run in your personal OpenCode, which V2 cannot observe or '
+            'interrupt, and their session history is not migrated. A session may still be running in the personal '
+            'OpenCode service even after its controller stops: stop it there before you rerun with '
+            '--retire-legacy-sessions, which confirms that those sessions are stopped. Each task then restarts in a new '
+            'managed session from its checkpoint. Nothing was changed.')
     return candidates
 
 
@@ -1867,8 +1870,9 @@ def update(target: Path, repo: str, *, gh, tag: str | None = None, yes: bool = F
         link_notes = ''.join(f'\nwarning: {w}' for w in (warnings or []))
         # #127 V2 2d item 3: `--yes` skips the confirmation, so the result itself must say what was not migrated.
         retired_note = (f'\nlegacy V1.1 session(s) retired for {", ".join(c["name"] for c in legacy)}: their personal '
-                        'OpenCode session history is NOT migrated; each task restarts in a new managed session from its '
-                        'checkpoint' if legacy else '')
+                        'OpenCode session history is NOT migrated; the flag confirmed those sessions are stopped (one '
+                        'left running could work on the same checkout); each task restarts in a new managed session '
+                        'from its checkpoint' if legacy else '')
         return (f'updated {before or "unknown"} -> {stage["tag"]}{link_notes}{retired_note}'
                 + _web_restart_note(target))
 
@@ -2985,13 +2989,15 @@ def guard_liveness(marker: dict) -> str:
 
 
 def legacy_child_alive(marker: dict) -> str:
-    """#127 V2 2d item 5: 'live' when a process whose command line names the marker's session is still running.
+    """#127 V2 2d item 5: 'live' when a local process whose command line names the marker's session is still running.
 
-    A v1.1.x guard starts OpenCode as an ordinary child (no new session, no parent-death handling). A guard killed with
-    SIGKILL therefore leaves its OpenCode process running, and guard_liveness, which checks only the guard pid, says
-    'not running'. This read-only /proc scan closes that gap: it matches the recorded session id, or the recorded
-    title when no session id is known, and never signals. A /proc entry that cannot be read is 'unknown' (fail closed),
-    never 'not running'. Personal OpenCode is never contacted.
+    A v1.1.x guard starts `opencode run --session` as an ordinary child. A guard killed with SIGKILL leaves that child
+    running, and guard_liveness, which checks only the guard pid, says 'not running'. This read-only /proc scan catches
+    the local child: it matches the recorded session id, or the recorded title when no session id is known, and never
+    signals. It does NOT prove the session stopped. The v1.1.x sessions run in the shared personal OpenCode service
+    (/api/session/active), which may keep working on the checkout with no local process at all. Only the operator's
+    explicit --retire-legacy-sessions confirms that. A /proc entry that cannot be read is 'unknown' (fail closed).
+    Personal OpenCode is never contacted.
     """
     session_id = marker.get('session_id')
     title = marker.get('title')
@@ -3385,8 +3391,9 @@ LEGACY_RETIRE_REQUEST = 'legacy-retire.request'
 LEGACY_RETIRE_MAX_BYTES = 65536
 LEGACY_RETIRE_REASON = 'legacy V1.1 session retired at V2 migration; task restarts in a new session'
 LEGACY_RETIRE_CONFIRMATION = ('pending V1.1 work is retired: its personal OpenCode session history is NOT migrated and '
-                              'V2 never contacts that session; each task restarts in a new managed session from its '
-                              'checkpoint, branch and pull request state')
+                              'V2 never contacts that session. This flag confirms that those sessions are stopped; a '
+                              'session left running could work on the same checkout alongside the new one. Each task '
+                              'restarts in a new managed session from its checkpoint, branch and pull request state')
 LEGACY_RETIRE_KEYS = ('schema', 'transition_id', 'projects')
 LEGACY_RETIRE_PROJECT_KEYS = ('name', 'execution_id', 'session_id', 'started_at')
 
@@ -3412,7 +3419,7 @@ def legacy_marker_candidates(target: Path) -> list[dict]:
             if row is None:
                 continue
             found.append({'name': name, 'execution_id': row.get('id'), 'session_id': row.get('session_id'),
-                          'started_at': row.get('started_at')})
+                          'started_at': row.get('started_at'), 'title': row.get('title')})  # title: refusal label only
         return found
     except (storage.StorageError, sqlite3.Error, ValueError, TypeError, KeyError) as exc:
         raise LifecycleError(f'controller.db unreadable ({exc}); cannot tell whether a V1.1 session is pending; '
@@ -3459,7 +3466,9 @@ def write_legacy_request(target: Path, transition_id: str, candidates: list[dict
     """Create the request file exclusively, mode 0600, refusing a symlink or an existing file (never overwritten)."""
     if not candidates:
         return
-    doc = {'schema': 1, 'transition_id': transition_id, 'projects': candidates}
+    # The request keeps only the identity fields (the strict schema); the title is for the refusal's label alone.
+    projects = [{k: c[k] for k in LEGACY_RETIRE_PROJECT_KEYS} for c in candidates]
+    doc = {'schema': 1, 'transition_id': transition_id, 'projects': projects}
     validate_legacy_request((json.dumps(doc, sort_keys=True) + '\n').encode('utf-8'))
     path = legacy_request_path(target)
     if not _no_symlink_file(path):
@@ -3590,7 +3599,8 @@ def legacy_request_lines(target: Path) -> list[str]:
     """Status lines for a pending legacy-retire request: read-only, empty when none. The V2 controller processes it."""
     request, problem = read_legacy_request(target)
     if problem is not None:
-        return [f'legacy V1.1 retirement: request unusable ({problem}); the controller refuses to start with it present']
+        return [f'legacy V1.1 retirement: request unusable ({problem}); the controller refuses to start with it present. '
+                'Remedy: docs/OPERATIONS.md, "An unusable request" (rollback --restore-state, then update again with the flag)']
     if request is None:
         return []
     names = ', '.join(p['name'] for p in request['projects'])

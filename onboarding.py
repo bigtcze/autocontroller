@@ -923,7 +923,7 @@ def main():
     parser.add_argument('--purge',action='store_true',help='uninstall: also delete config.json and state/ (requires typing "purge")')
     parser.add_argument('--install-root',type=install_root_arg,default=None,help='update (with or without --recover) or rollback --recover: target this install directory (default: the release this command belongs to)')
     parser.add_argument('--recover',action='store_true',help='update/rollback: finish or undo an interrupted version transition (updates/transition.json)')
-    parser.add_argument('--retire-legacy-sessions',action='store_true',help='update from a release before V2 with pending V1.1 work: retire those sessions at the V2 start (personal OpenCode history is not migrated; each task restarts in a new managed session)')
+    parser.add_argument('--retire-legacy-sessions',action='store_true',help='update from a release before V2 with pending V1.1 work. Confirms that those personal OpenCode sessions are STOPPED (stop them there first: a session left running could work on the same checkout). V2 retires the markers at its next start; the personal OpenCode history is not migrated and each task restarts in a new managed session from its checkpoint')
     parser.add_argument('--restore-state',action='store_true',help='rollback only: also put the previous release\'s controller state back from its copy (local work and data since the update is lost)')
     parser.add_argument('--drain-timeout',type=_positive_seconds,default=lifecycle.DEFAULT_DRAIN_TIMEOUT,help='update/rollback/remove/uninstall: seconds to wait for workers to drain before stopping (default 3600; finite, > 0)')
     args=parser.parse_args()

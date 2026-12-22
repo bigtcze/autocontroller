@@ -1193,6 +1193,12 @@ class LegacyRequestStepTest(unittest.TestCase):
 
     def test_status_and_doctor_show_a_pending_request_and_nothing_without_one(self):
         self.assertEqual(lc.legacy_request_lines(self.target), [])
+        (self.target / 'state' / lc.LEGACY_RETIRE_REQUEST).write_text('{not a request')
+        unusable = lc.legacy_request_lines(self.target)
+        self.assertEqual(len(unusable), 1)
+        self.assertIn('request unusable', unusable[0])
+        self.assertIn('rollback --restore-state', unusable[0])  # E2: status names the working remedy
+        (self.target / 'state' / lc.LEGACY_RETIRE_REQUEST).unlink()
         identity = {'name': 'alpha', 'execution_id': 7, 'session_id': 'ses_a', 'started_at': 1000.0}
         lc.write_legacy_request(self.target, 'a1b2c3d4e5f60718', [identity])
         lines = lc.legacy_request_lines(self.target)
@@ -1244,8 +1250,13 @@ class LegacyUpdateTest(Base):
     def test_pending_v1_1_marker_refuses_before_any_stop_and_names_the_flag(self):
         self.seed_marker('alpha')
         self.seed_marker('beta')
-        with self.assertRaisesRegex(lc.LifecycleError, r'alpha, beta.*--retire-legacy-sessions.*Nothing was changed'):
+        with self.assertRaisesRegex(lc.LifecycleError, r'alpha \(session ses_alpha\), beta \(session ses_beta\)') as ctx:
             self.update()
+        message = str(ctx.exception)
+        self.assertIn('stop it there before you rerun with --retire-legacy-sessions', message)  # E1: stop, then flag
+        self.assertIn('which confirms that those sessions are stopped', message)  # E1: the flag is the statement
+        self.assertIn('may still be running in the personal OpenCode service', message)
+        self.assertIn('Nothing was changed.', message)
         self.assertEqual(self.service.verbs, [])
         self.assertEqual(self.world.tag(), 'v1.0.0')
         self.assertFalse((self.world.state_dir / lc.LEGACY_RETIRE_REQUEST).exists())
@@ -1320,6 +1331,23 @@ class LegacyUpdateTest(Base):
             self.update()
         self.assertEqual(self.world.tag(), 'v1.0.0')
 
+    def test_a_session_less_marker_is_named_by_its_title_and_the_request_keeps_only_identity(self):
+        # E1: the refusal names the title when no session id is recorded. The request schema is strict, so the title
+        # is a label for the refusal only and is never written into the request.
+        import controller_db as cdb
+        state = self.world.state_dir
+        cdb.register_project(state, 'gamma', 'example-owner/gamma', Path(temp_checkout(self, 'gamma')))
+        cdb.seed_marker(state, 'gamma', {'title': 'gamma cycle', 'status': 'running', 'started': 1000.0, 'pid': 99999999})
+        with self.assertRaisesRegex(lc.LifecycleError, r'gamma \(session title gamma cycle\)'):
+            self.update()
+        self.assertEqual(self.world.tag(), 'v1.0.0')
+        candidate = lc.legacy_marker_candidates(self.world.install)[0]
+        self.assertEqual(candidate['title'], 'gamma cycle')
+        lc.write_legacy_request(self.world.install, 'c3d4e5f607182930', [candidate])
+        request, problem = lc.read_legacy_request(self.world.install)
+        self.assertIsNone(problem)
+        self.assertEqual(set(request['projects'][0]), set(lc.LEGACY_RETIRE_PROJECT_KEYS))
+
     def test_a_committed_update_keeps_the_request_for_the_v2_controller(self):
         # #127 V2 2d: the request is removed only on failure or rollback. A committed update leaves it for the V2
         # controller's first start, which retires the named markers under lifecycle.lock.
@@ -1372,6 +1400,7 @@ class LegacyUpdateTest(Base):
         self.assertIn('alpha', result)
         self.assertIn('NOT migrated', result)
         self.assertIn('restarts', result)
+        self.assertIn('confirmed those sessions are stopped', result)  # E1: --yes skips the prompt, so the result says it
 
     def test_an_update_that_retires_nothing_does_not_claim_a_retirement(self):
         result = self.update(yes=True)
@@ -1388,6 +1417,7 @@ class LegacyUpdateTest(Base):
         with self.assertRaisesRegex(lc.LifecycleError, 'cancelled'):
             self.update(retire_legacy_sessions=True, yes=False, ask=answer)
         self.assertIn('NOT migrated', prompts[0])
+        self.assertIn('confirms that those sessions are stopped', prompts[0])  # E1
         self.assertEqual(self.world.tag(), 'v1.0.0')
 
     def test_no_pending_marker_needs_no_flag_and_writes_no_request(self):

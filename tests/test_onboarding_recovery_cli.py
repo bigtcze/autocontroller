@@ -90,6 +90,14 @@ class ArgumentRoutingTest(Base):
         self.assertIs(update.call_args_list[0].kwargs['retire_legacy_sessions'], True)
         self.assertIs(update.call_args_list[1].kwargs['retire_legacy_sessions'], False)
 
+    def test_retire_legacy_sessions_help_says_the_flag_confirms_the_sessions_are_stopped(self):
+        # #127 V2 2d (E1): the operator reads the help before the flag, so it must state the stop requirement.
+        out, exc = run_main('update', '--help')
+        self.assertIsInstance(exc, SystemExit)
+        self.assertEqual(exc.code, 0)
+        self.assertIn('STOPPED', out)
+        self.assertIn('--retire-legacy-sessions', out)
+
     def test_retire_legacy_sessions_is_refused_for_any_other_action(self):
         with mock.patch.object(lc, 'rollback', return_value='rolled back') as rollback:
             _, exc = run_main('rollback', '--yes', '--retire-legacy-sessions')
