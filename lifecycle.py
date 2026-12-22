@@ -3353,7 +3353,8 @@ def legacy_marker_candidates(target: Path) -> list[dict]:
         return []
     store, problem = _open_status_store(db)
     if store is None:
-        raise LifecycleError(f'controller.db is {problem}; cannot tell whether a V1.1 session is pending (refusing)')
+        raise LifecycleError('controller.db unreadable (its project state cannot be read); cannot tell whether a V1.1 '
+                             'session is pending; refusing before any stop')
     try:
         names = [p['name'] for p in _store_view(store, 'load_projects') if p['removed_at'] is None]
         found = []
@@ -3365,7 +3366,8 @@ def legacy_marker_candidates(target: Path) -> list[dict]:
                           'started_at': row.get('started_at')})
         return found
     except (storage.StorageError, sqlite3.Error, ValueError, TypeError, KeyError) as exc:
-        raise LifecycleError(f'controller.db is unreadable ({exc}); cannot tell whether a V1.1 session is pending') from exc
+        raise LifecycleError(f'controller.db unreadable ({exc}); cannot tell whether a V1.1 session is pending; '
+                             'refusing before any stop') from exc
     finally:
         store.close()
 
