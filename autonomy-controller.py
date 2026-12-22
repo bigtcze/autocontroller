@@ -2061,11 +2061,12 @@ class ProjectWorker:
         try:
             if self.legacy_hold_reason():
                 return True  # defer to the held V1.1 session: never observed here, and not a clean failure
+            if self.roles_unassigned_reason():
+                # #127 F/D1: run_wrapper refuses with 75 before it starts anything, held marker or not. The refusal is a
+                # pause, so it is deferred whatever a held marker would observe (a stopped root is not a failure here).
+                return True
             if not self.has_marker():
-                # #127 slice 2 B1: a run refused for a missing role model started nothing (no marker, no session), so
-                # it is deferred, not counted as a failure. A held marker is still decided by its observation below.
-                return bool(self.quota_blocked() or drain_requested(self.state_home,self.lock_path)
-                            or self.roles_unassigned_reason())
+                return bool(self.quota_blocked() or drain_requested(self.state_home,self.lock_path))
             observation=self.observe_pending()
         except (ControllerError,storage.StorageError,sqlite3.Error):
             self.notice("pending-observation","OpenCode pending execution could not be verified; checkpoint retained")

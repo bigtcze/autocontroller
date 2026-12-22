@@ -47,6 +47,20 @@ def assign_roles(path, model: str = 'example-provider/big', roles=None) -> Path:
     return path
 
 
+def clear_roles(path) -> Path:
+    """Clear the model of every native role in controller.db (the unassigned world; the store's own write path)."""
+    import native_agents
+    path = ensure_db(path)
+    store = storage.Store(path)
+    try:
+        with store.write() as tx:
+            for role in native_agents.ROLES:
+                tx.set_role_model(role, None, None)
+    finally:
+        store.close()
+    return path
+
+
 def read_quota(path, default=None):
     """The quota state (load_quota), or ``default`` when controller.db is missing."""
     try:

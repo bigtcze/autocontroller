@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import controller_db as cdb
 from pathlib import Path
@@ -181,6 +182,8 @@ class LegacyHoldTests(unittest.TestCase):
         self.addCleanup(self.worker.close)
         self.worker.pdir.mkdir(parents=True, exist_ok=True)
         ensure_db(self.state / storage.DB_NAME)
+        # #127 F/D1: the hold tests measure the held-marker path; all roles assigned, so the unassigned pause is not it.
+        cdb.assign_roles(self.state / storage.DB_NAME)
 
     def identity(self, name="app"):
         store = storage.Store(self.state / storage.DB_NAME, readonly=True)
@@ -317,6 +320,9 @@ class BusyStoreDoesNotStopControllerTests(unittest.TestCase):
         self.addCleanup(self.worker.close)
         self.worker.pdir.mkdir(parents=True, exist_ok=True)
         ensure_db(self.state / storage.DB_NAME)
+        # #127 F/D1: these tests measure the observation and busy-store paths, so every role is assigned (a configured
+        # install). Without it the unassigned-roles pause decides first, which is correct but not what they test.
+        cdb.assign_roles(self.state / storage.DB_NAME)
 
     def test_wrapper_failed_with_busy_store_retains_checkpoint_and_returns_true(self):
         cdb.seed_marker(self.worker.state_home, self.worker.name, {"started": 1.0, "status": "running"})
@@ -474,6 +480,21 @@ class NativeRoleDispatchTests(unittest.TestCase):
             self.assertTrue(self.worker.wrapper_failed(), "the caller defers: nothing is counted as a failure")
         popen.assert_not_called()
         retry.assert_not_called()
+
+    def test_d1_a_held_marker_with_unassigned_roles_counts_no_failure_whatever_it_observes(self):
+        # #127 F/D1: a held marker does not change the refusal. run_wrapper returns 75 without starting anything, so
+        # the caller must defer whatever the marker's observation says. A `stopped` observation (what the M1 run
+        # measured) must not be read as a failure that retry() counts.
+        self.assign([])
+        cdb.seed_marker(self.state, "app", {"session_id": "ses_held", "agent": "orchestrator",
+                                            "model": "fixture/fixture", "title": "held", "status": "running"})
+        self.assertTrue(self.worker.has_marker())
+        stopped = {"state": "stopped", "complete": True}
+        with mock.patch.object(self.worker, "observe_pending", return_value=stopped), \
+             mock.patch.object(self.worker, "retry", side_effect=AssertionError("a retry was counted")):
+            rc, _tail = self.worker.run_wrapper("prompt", "issue", 12)
+            self.assertEqual(rc, 75)
+            self.assertTrue(self.worker.wrapper_failed(), "a held marker with unassigned roles is deferred, not failed")
 
     def test_a_default_model_clears_the_pause(self):
         self.assign([], default="fixture/fixture")
