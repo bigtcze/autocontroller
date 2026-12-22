@@ -1134,12 +1134,16 @@ def _prune(target: Path, old: dict, keep: dict):
 # Two-phase swap used by _transition. The pre-swap files go to rollback/incoming; only commit_swap
 # (after health passes) moves them to rollback/previous. abort_swap restores incoming.
 
+RECOVER_HINT = ('recover it with `onboarding.py update --recover --install-root <install>` from the extracted, verified '
+                'release that the interrupted update was installing (for a rollback, the release being left); '
+                'see OPERATIONS.md, "Recovering an interrupted update"')
+
+
 def ensure_no_incoming(target: Path):
     """Refuse before anything is stopped: a leftover incoming snapshot is not ours to restore."""
     incoming = target / 'rollback' / 'incoming'
     if incoming.exists() or incoming.is_symlink():
-        raise LifecycleError('rollback/incoming exists: an earlier transition did not finish; '
-                             'run `autocontroller update --recover` first')
+        raise LifecycleError('rollback/incoming exists: an earlier transition did not finish; ' + RECOVER_HINT)
 
 
 def ensure_no_swap(target: Path):
@@ -1329,21 +1333,36 @@ def restore_state_from_incoming(target: Path, reason: str, action: str):
     """
     restore_state_copy(target, target / 'rollback' / 'incoming' / _state_copy_module().STATE_COPY,
                        f'failed {action} ({reason}) and its state could not be restored from the copy; the service was '
-                       f'left stopped and the transition record kept; run `autocontroller {action} --recover` after '
-                       'fixing the copy')
+                       'left stopped and the transition record kept; after fixing the copy, ' + RECOVER_HINT)
 
 
-def abort_swap(target: Path):
+def abort_swap(target: Path, attempted: dict):
+    """Restore incoming, then remove what the failed attempt installed that the restored set does not keep.
+
+    `attempted` is the incoming release's program set, never read back from the install: a copy stopped before
+    PROGRAM.json is copied still reports the old set. The names removed are the union of `attempted` and the
+    install's own set, minus the restored set, so a name from either side goes. _prune never removes a kept name.
+    """
     incoming = target / 'rollback' / 'incoming'
     if not incoming.exists():
         return
     old, absent = snapshot_program(incoming)
-    # The set the failed attempt installed is read from the tree as it now stands. If that is
-    # unreadable, refuse: restoring without knowing what to remove could leave new-only files.
-    attempted = installed_program(target)
+    attempted_names = _union_program(attempted, installed_program(target))
     install_program_files(incoming, target, old, absent)
-    _prune(target, attempted, old)
+    _prune(target, attempted_names, old)
     _remove(incoming)
+
+
+def _union_program(*programs: dict) -> dict:
+    """The union of program sets, kind by kind, in first-seen order (names only feed deletion, so no duplicates)."""
+    out = {}
+    for kind in ('executable', 'data', 'dirs'):
+        seen: dict[str, None] = {}
+        for program in programs:
+            for name in program[kind]:
+                seen[name] = None
+        out[kind] = tuple(seen)
+    return out
 
 
 def installed_version(tree: Path) -> str | None:
@@ -1665,9 +1684,11 @@ def _transition(target: Path, action: str, source_tree: Path, source_program: di
     pending_links = plan_unit_links(unit_dir, target, link_units) if unit_dir is not None else []
     # The planned links are recorded before anything is stopped or created, so a crash at any later point leaves
     # recover the names to remove. remove_unit_links only removes an entry that still points into this install.
+    # The incoming program set is recorded too: an interrupted copy can leave PROGRAM.json naming the old set, and
+    # recover prunes from the recorded set, not from the install (#127).
     doc = {'id': secrets.token_hex(8), 'action': action, 'from': from_tag, 'to': to_tag,
            'service_active': needs_stop(unit_state()), 'phase': 'staged', 'created_at': int(time.time()),
-           'links': pending_links}
+           'links': pending_links, 'programs': _record_program(source_program)}
     record = target / storage.TRANSITION_RECORD
     _write_transition(target, doc)
     try:
@@ -1724,7 +1745,7 @@ def _transition(target: Path, action: str, source_tree: Path, source_program: di
         remove_legacy_request(target)
         if state_touched:
             restore_state_from_incoming(target, 'the transition failed during install', action)
-        abort_swap(target)
+        abort_swap(target, source_program)
         if unit_dir is not None:
             _reload_quietly()
         if active:
@@ -1748,14 +1769,14 @@ def _transition(target: Path, action: str, source_tree: Path, source_program: di
         has_copy = _incoming_has_state_copy(target)
     except LifecycleError as exc:
         raise LifecycleError(f'failed {action} ({reason}), and its snapshot could not be read ({exc}); the service '
-                             'was left stopped and the transition record kept; run '
-                             f'`autocontroller {action} --recover` after fixing the snapshot') from exc
+                             'was left stopped and the transition record kept; after fixing the snapshot, '
+                             + RECOVER_HINT) from exc
     if has_copy:
         # Decision 2c-4: the controller state is put back from the copy before the program files are. The copy lives
         # in rollback/incoming, which abort_swap deletes, so this runs first. A failure keeps incoming and the record
         # for recover, and the service stays stopped: a migrated database must never run with the old program files.
         restore_state_from_incoming(target, reason, action)
-    abort_swap(target)
+    abort_swap(target, source_program)
     # The units of the restored tree: a v1.1.x tree restored after a failed migration has no runtime unit to start.
     restored_units = tree_units(installed_program(target))
     if unit_dir is not None:
@@ -2034,6 +2055,31 @@ def read_action_record(target: Path) -> dict | None:
     return doc if isinstance(doc, dict) and doc.get('schema') == ACTION_RECORD_SCHEMA else None
 
 
+def _record_program(program: dict) -> dict:
+    """The incoming program set as the transition record stores it: the PROGRAM.json lists, by kind."""
+    return {kind: list(program[kind]) for kind in ('executable', 'data', 'dirs')}
+
+
+def _program_from_record(doc: dict) -> dict | None:
+    """The program set a transition record names, validated with the PROGRAM.json rules (#127).
+
+    None for a record without the field (older records, and a bare v1.0.0 rollback/incoming has no record at all).
+    A present field that is not a valid set refuses. Names drive deletion, so nothing is read past these checks.
+    """
+    if 'programs' not in doc:
+        return None
+    raw = doc['programs']
+    if not isinstance(raw, dict):
+        raise LifecycleError('updates/transition.json programs is not a program set; nothing was stopped')
+    # The same validator as PROGRAM.json: schema, exact keys, list types, safe names, then the duplicate and
+    # release_artifacts.py checks. The record's set is wrapped as a schema-2 document so no second validator exists.
+    doc_like = {'schema': PROGRAM_JSON_SCHEMAS[-1], **raw}
+    try:
+        return _check_program(_program_from_release_json(doc_like, 'transition record'), 'transition record')
+    except LifecycleError as exc:
+        raise LifecycleError(f'updates/transition.json programs is invalid ({exc}); nothing was stopped') from exc
+
+
 def _read_record(target: Path) -> dict | None:
     """The transition record, or None when absent. A present but unreadable record refuses (fail closed)."""
     path = target / storage.TRANSITION_RECORD
@@ -2101,6 +2147,10 @@ def recover(target: Path, *, yes: bool = False, environ, ask=input, drain_timeou
         # staged: the install may hold a partial set; incoming is the only copy of what it replaced.
         from_tag = doc.get('from') if doc else installed_version(incoming)
         state_copy = None
+        # #127: the set this transition installed comes from its record. A record without it, or a bare v1.0.0 incoming
+        # with no record, falls back to the install's own set and this release's (validated before anything stops).
+        recorded = _program_from_record(doc) if doc is not None else None
+        attempted = recorded if recorded is not None else _union_program(installed_program(target), current_program())
         if _present(incoming):
             snapshot_program(incoming)  # every read that can refuse happens before the service is stopped
             installed_program(target)
@@ -2137,7 +2187,8 @@ def recover(target: Path, *, yes: bool = False, environ, ask=input, drain_timeou
         # Decision 1 (verifier M3): recover stops the controller, so a loaded apply or onboarding run refuses first.
         ensure_no_transient_unit('recover')
         # The units the install holds now (the partial new set) are the ones to stop.
-        held_units = tree_units(installed_program(target))
+        # The units the interrupted copy may have started are the install's own and the recorded set's (see tree_units).
+        held_units = tree_units(_union_program(installed_program(target), attempted))
         was_active = _stop_after_drain(target, drain_timeout, sleep, clock, units=held_units)
         # The record says whether the service ran before the transition; a crash may have stopped it since.
         active = bool(doc['service_active']) if doc else was_active
@@ -2147,7 +2198,7 @@ def recover(target: Path, *, yes: bool = False, environ, ask=input, drain_timeou
             # record and leaves the service stopped, as for a failed update restore.
             restore_state_copy(target, state_copy, 'recover could not restore the controller state from the copy; the '
                                                    'service was left stopped and the transition record kept')
-        abort_swap(target)
+        abort_swap(target, attempted)
         problems = manifest_problems(target)
         if problems:
             raise LifecycleError('tree fails MANIFEST verification (service left stopped); transition record kept: '
