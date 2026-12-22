@@ -2776,6 +2776,23 @@ class ReleaseQuotaResolverModel(unittest.TestCase):
         self.db.write_bytes(b'not a sqlite database')
         self.assertIsNone(self._resolve({}))
 
+    def test_unreadable_database_stays_blocked_even_with_a_managed_default(self):
+        # The orchestrator row cannot be known, so a managed default must not stand in for it (the checked reader).
+        self.db.write_bytes(b'not a sqlite database')
+        self.managed_mock.return_value = (None, {'model': 'example-provider/managed-default'})
+        self.assertIsNone(self._resolve({}))
+
+    def test_schema_one_database_stays_blocked_even_with_a_managed_default(self):
+        # A schema-1 database has no role table yet: the orchestrator row is unknown, so the block stays.
+        import sqlite3
+        self.db.unlink()
+        conn = sqlite3.connect(self.db)
+        conn.execute('CREATE TABLE unrelated (id INTEGER)')
+        conn.commit()
+        conn.close()
+        self.managed_mock.return_value = (None, {'model': 'example-provider/managed-default'})
+        self.assertIsNone(self._resolve({}))
+
     def test_the_resolved_model_is_read_at_resolution_time_not_captured_at_startup(self):
         cdb.clear_roles(self.db)
         resolver = ctl._release_model_resolver(self.state, {})

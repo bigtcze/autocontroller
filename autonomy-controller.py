@@ -214,11 +214,16 @@ def release_decision_ref(state_home: Path, config: dict) -> str | None:
     if configured:
         return str(configured) if _split_model_ref(str(configured)) else None
     try:
-        role = storage.read_role_models(Path(state_home) / storage.DB_NAME).get("orchestrator") or {}
+        # The checked reader: None when the database is missing, unreadable or still schema 1. Those stay blocked
+        # even when a managed default exists, because the orchestrator row cannot be known.
+        rows = storage.read_role_models_checked(Path(state_home) / storage.DB_NAME)
+        if rows is None:
+            return None
+        role = rows.get("orchestrator") or {}
         if _split_model_ref(role.get("model")):
             return str(role["model"])
         _raw, managed = managed_runtime.read_managed_config(Path(state_home).parent)
-    except (managed_runtime.ManagedRuntimeError, OSError, ValueError, TypeError):
+    except (managed_runtime.ManagedRuntimeError, storage.StorageError, OSError, ValueError, TypeError):
         return None
     default = managed.get("model")
     return str(default) if _split_model_ref(default) else None
