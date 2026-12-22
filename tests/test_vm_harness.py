@@ -20,7 +20,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from vmtest import cloudinit, fetch, harness, manifest, qemu, runner, scenario_persist, source
+from vmtest import baseline, cloudinit, fetch, harness, manifest, packages, qemu, runner, scenario_persist, source
 from vmtest.runner import ScenarioAbort
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -37,6 +37,10 @@ class TempDirTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory(prefix='vmtest-unit-')
         self.addCleanup(tmp.cleanup)
         self.dir = Path(tmp.name)
+
+
+BASELINE_PIN = json.loads((ROOT / 'vmtest' / 'baseline.json').read_text(encoding='utf-8'))
+BASE_BYTES = b'published v1.1.1 archive bytes\n' * 64
 
 
 class ManifestTests(TempDirTest):
@@ -539,3 +543,330 @@ class PointerAsideTests(TempDirTest):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+# ---- Candidate packages and the pinned baseline (host side, no network) ----
+
+class BaselinePinTests(TempDirTest):
+    def test_shipped_pin_is_exact_and_valid(self):
+        self.assertEqual(baseline.validate(copy.deepcopy(BASELINE_PIN)), BASELINE_PIN)
+        self.assertEqual(BASELINE_PIN['tag'], 'v1.1.1')
+        self.assertEqual(BASELINE_PIN['commit'], '772dce666ecf839002f86d4384387e71eeb4aae8')
+        self.assertEqual(BASELINE_PIN['asset'], 'autocontroller-v1.1.1.tar.gz')
+        self.assertEqual(BASELINE_PIN['url'], 'https://github.com/bigtcze/autocontroller/releases/download/v1.1.1/'
+                                     'autocontroller-v1.1.1.tar.gz')
+        self.assertEqual(BASELINE_PIN['digest'], '5c605b105ba1eac26f4b47a1ff3271b1331f08cccc2256fe47d3a044f2f9e06a')
+
+    def test_refuses_each_invalid_field(self):
+        cases = [
+            ('schema 2', {'schema': 2}),
+            ('schema true', {'schema': True}),
+            ('extra key', {'note': 'x'}),
+            ('tag not stable semver', {'tag': 'v1.1.1-rc1'}),
+            ('commit short', {'commit': '772dce6'}),
+            ('commit uppercase', {'commit': '772DCE666ECF839002F86D4384387E71EEB4AAE8'}),
+            ('asset mismatch', {'asset': 'autocontroller-v1.1.0.tar.gz'}),
+            ('url on a fork', {'url': BASELINE_PIN['url'].replace('bigtcze', 'example-owner')}),
+            ('url http', {'url': BASELINE_PIN['url'].replace('https://', 'http://')}),
+            ('url for another tag', {'url': BASELINE_PIN['url'].replace('v1.1.1', 'v1.1.0')}),
+            ('md5 algorithm', {'algorithm': 'md5'}),
+            ('digest short', {'digest': 'a' * 63}),
+            ('digest uppercase', {'digest': BASELINE_PIN['digest'].upper()}),
+        ]
+        for label, change in cases:
+            data = copy.deepcopy(BASELINE_PIN)
+            data.update(change)
+            with self.subTest(case=label), self.assertRaises(baseline.BaselineError):
+                baseline.validate(data)
+
+    def test_missing_key_is_refused(self):
+        data = copy.deepcopy(BASELINE_PIN)
+        del data['digest']
+        with self.assertRaisesRegex(baseline.BaselineError, 'exactly'):
+            baseline.validate(data)
+
+    def test_unreadable_or_non_json_pin_fails_closed(self):
+        bad = self.dir / 'baseline.json'
+        bad.write_text('{not json', encoding='utf-8')
+        with self.assertRaises(baseline.BaselineError):
+            baseline.load(bad)
+        with self.assertRaises(baseline.BaselineError):
+            baseline.load(self.dir / 'missing.json')
+
+
+class BaselineDownloadTests(TempDirTest):
+    def _pin_for(self, payload: bytes) -> dict:
+        pin = copy.deepcopy(BASELINE_PIN)
+        pin['digest'] = hashlib.sha256(payload).hexdigest()
+        return pin
+
+    def _writes(self, payload: bytes):
+        def download(url, destination, **_):
+            Path(destination).parent.mkdir(parents=True, exist_ok=True)
+            Path(destination).write_bytes(payload)
+        return download
+
+    def test_download_is_verified_and_cached_by_digest(self):
+        pin = self._pin_for(BASE_BYTES)
+        cache = self.dir / 'cache'
+        with mock.patch.object(fetch, 'download', side_effect=self._writes(BASE_BYTES)) as download:
+            got = baseline.ensure_baseline(cache, pin)
+        download.assert_called_once()
+        self.assertEqual(download.call_args.args[0], pin['url'])
+        self.assertEqual(got, baseline.cache_path(cache, pin))
+        self.assertEqual(got.read_bytes(), BASE_BYTES)
+
+    def test_cached_file_is_reverified_and_reused_without_network(self):
+        pin = self._pin_for(BASE_BYTES)
+        cache = self.dir / 'cache'
+        target = baseline.cache_path(cache, pin)
+        target.parent.mkdir(parents=True)
+        target.write_bytes(BASE_BYTES)
+        with mock.patch.object(fetch, 'download', side_effect=AssertionError('network used')):
+            self.assertEqual(baseline.ensure_baseline(cache, pin), target)
+
+    def test_corrupt_cache_entry_is_deleted_and_fetched_again(self):
+        pin = self._pin_for(BASE_BYTES)
+        cache = self.dir / 'cache'
+        target = baseline.cache_path(cache, pin)
+        target.parent.mkdir(parents=True)
+        target.write_bytes(b'corrupt')
+        with mock.patch.object(fetch, 'download', side_effect=self._writes(BASE_BYTES)) as download:
+            got = baseline.ensure_baseline(cache, pin)
+        download.assert_called_once()
+        self.assertEqual(got.read_bytes(), BASE_BYTES)
+
+    def test_digest_mismatch_after_download_deletes_file_and_raises(self):
+        pin = self._pin_for(BASE_BYTES)
+        cache = self.dir / 'cache'
+        with mock.patch.object(fetch, 'download', side_effect=self._writes(b'tampered bytes')):
+            with self.assertRaisesRegex(baseline.BaselineError, 'pinned digest'):
+                baseline.ensure_baseline(cache, pin)
+        self.assertFalse(baseline.cache_path(cache, pin).exists())
+
+    def test_invalid_pin_is_refused_before_any_download(self):
+        bad = copy.deepcopy(BASELINE_PIN)
+        bad['url'] = bad['url'].replace('bigtcze', 'example-owner')
+        with mock.patch.object(fetch, 'download', side_effect=AssertionError('network used')):
+            with self.assertRaises(baseline.BaselineError):
+                baseline.ensure_baseline(self.dir / 'cache', bad)
+
+    def test_download_uses_size_cap_from_the_baseline_module(self):
+        pin = self._pin_for(BASE_BYTES)
+        with mock.patch.object(fetch, 'download', side_effect=self._writes(BASE_BYTES)) as download:
+            baseline.ensure_baseline(self.dir / 'cache', pin)
+        self.assertEqual(download.call_args.kwargs['max_bytes'], baseline.MAX_BYTES)
+
+
+def _git(repo: Path, *args: str) -> str:
+    env = {'PATH': os.environ['PATH'], 'HOME': str(repo), 'GIT_CONFIG_GLOBAL': os.devnull,
+           'GIT_CONFIG_NOSYSTEM': '1', 'GIT_AUTHOR_NAME': 't', 'GIT_AUTHOR_EMAIL': 't@example.invalid',
+           'GIT_COMMITTER_NAME': 't', 'GIT_COMMITTER_EMAIL': 't@example.invalid'}
+    proc = subprocess.run(['git', '-C', str(repo), *args], capture_output=True, env=env, check=True, timeout=120)
+    return proc.stdout.decode('utf-8').strip()
+
+
+class CandidateFixtureTests(TempDirTest):
+    """A temporary git checkout whose tree declares the web dir, so the real build needs --web-dist."""
+
+    def setUp(self):
+        super().setUp()
+        self.repo = self.dir / 'checkout'
+        self.repo.mkdir()
+        _git(self.repo, 'init', '-q', '-b', 'main')
+        # The real release_artifacts.py and its full import closure (github_api -> storage; release_policy);
+        # the committed PROGRAM lists declare the web dir.
+        for name in ('release_artifacts.py', 'release_policy.py', 'github_api.py', 'storage.py'):
+            (self.repo / name).write_text((ROOT / name).read_text(encoding='utf-8'), encoding='utf-8')
+        (self.repo / 'web-requirements.txt').write_text('fastapi==0.168.3 \\\n    --hash=sha256:' + 'a' * 64 + '\n',
+                                                        encoding='utf-8')
+        (self.repo / 'runtime.lock.json').write_text('{"schema": 1, "components": []}\n', encoding='utf-8')
+        (self.repo / 'tool.py').write_text('print(1)\n', encoding='utf-8')
+        _git(self.repo, 'add', '-A')
+        _git(self.repo, 'commit', '-q', '-m', 'fixture')
+        self.commit = _git(self.repo, 'rev-parse', 'HEAD')
+        self.web = self.dir / 'web-dist'
+        self.web.mkdir()
+        (self.web / 'index.html').write_text('<!doctype html>\n', encoding='utf-8')
+
+    def _real_build(self, out: Path, *, commit=None, web=None):
+        return packages.build_candidates(self.repo, commit or self.commit, web or self.web, out,
+                                         tags=('v2.0.0',))
+
+    def test_refuses_a_head_that_is_not_the_expected_commit(self):
+        (self.repo / 'tool.py').write_text('print(2)\n', encoding='utf-8')
+        _git(self.repo, 'commit', '-q', '-am', 'second')
+        with self.assertRaisesRegex(packages.PackageError, 'is not the expected commit'):
+            self._real_build(self.dir / 'out', commit=self.commit)
+
+    def test_refuses_a_dirty_tracked_tree(self):
+        (self.repo / 'tool.py').write_text('print(9)\n', encoding='utf-8')
+        with self.assertRaisesRegex(packages.PackageError, 'modified or staged'):
+            self._real_build(self.dir / 'out')
+
+    def test_untracked_file_does_not_block_packaging(self):
+        (self.repo / 'scratch.txt').write_text('not tracked\n', encoding='utf-8')
+        out = self.dir / 'out'
+        got = self._real_build(out)
+        self.assertEqual(got[0].tag, 'v2.0.0')
+
+    def test_refuses_a_non_hex_commit_before_any_git_call(self):
+        with mock.patch.object(packages, '_run', side_effect=AssertionError('git must not run')):
+            with self.assertRaisesRegex(packages.PackageError, '40-character'):
+                packages.checkout_state(self.repo, 'main')
+
+    def test_build_exit_failure_is_refused(self):
+        real_run = packages._run
+
+        def fail_build(argv, **kwargs):
+            if 'build' in argv:
+                raise packages.PackageError('release_artifacts build exited 1: simulated')
+            return real_run(argv, **kwargs)
+
+        with mock.patch.object(packages, '_run', side_effect=fail_build):
+            with self.assertRaisesRegex(packages.PackageError, 'exited 1'):
+                self._real_build(self.dir / 'out')
+
+    def test_verify_exit_failure_is_refused(self):
+        real_run = packages._run
+
+        def fail_verify(argv, **kwargs):
+            if 'verify' in argv:
+                raise packages.PackageError('release_artifacts verify v2.0.0 exited 1: simulated')
+            return real_run(argv, **kwargs)
+
+        with mock.patch.object(packages, '_run', side_effect=fail_verify):
+            with self.assertRaisesRegex(packages.PackageError, 'verify'):
+                self._real_build(self.dir / 'out')
+
+    def test_real_build_and_verify_produce_digests_of_the_files(self):
+        got = self._real_build(self.dir / 'out')[0]
+        self.assertEqual(got.archive_sha256, hashlib.sha256(got.archive.read_bytes()).hexdigest())
+        self.assertEqual(got.sums_sha256, hashlib.sha256(got.sums.read_bytes()).hexdigest())
+        self.assertEqual(got.sums.read_text(encoding='utf-8'), f'{got.archive_sha256}  {got.archive.name}\n')
+
+    def test_missing_web_dist_index_is_refused(self):
+        empty = self.dir / 'empty-dist'
+        empty.mkdir()
+        with self.assertRaisesRegex(packages.PackageError, 'index.html'):
+            self._real_build(self.dir / 'out', web=empty)
+
+
+class PrepareAndLoadTests(TempDirTest):
+    """The --packages record: written last, re-verified on load.
+
+    Candidate builds are stubbed (the real build is covered by CandidateFixtureTests). The baseline pin is replaced
+    by a fixture pin whose digest matches fixture bytes, so the shipped digest is never needed here. Nothing reaches
+    the network: ensure_baseline is stubbed and fetch.download is guarded.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.fixture_pin = copy.deepcopy(BASELINE_PIN)
+        self.fixture_pin['digest'] = hashlib.sha256(BASE_BYTES).hexdigest()
+        patches = [
+            mock.patch.object(baseline, 'load', side_effect=lambda path=None: copy.deepcopy(self.fixture_pin)),
+            mock.patch.object(packages, 'build_candidates', side_effect=self._fake_build),
+            mock.patch.object(fetch, 'download', side_effect=AssertionError('network used')),
+        ]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def _fake_build(self, repo, commit, web_dist, out, tags=packages.CANDIDATE_TAGS):
+        """Writes the two candidate directories the real build writes, and returns the Package records."""
+        result = []
+        for tag in tags:
+            directory = Path(out) / tag
+            directory.mkdir(parents=True)
+            archive = directory / f'autocontroller-{tag}.tar.gz'
+            archive.write_bytes(f'archive {tag}\n'.encode())
+            sums = directory / 'SHA256SUMS'
+            sums.write_text(f'{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\n', encoding='utf-8')
+            result.append(packages.Package(
+                tag=tag, directory=directory, archive=archive, sums=sums,
+                archive_sha256=hashlib.sha256(archive.read_bytes()).hexdigest(),
+                sums_sha256=hashlib.sha256(sums.read_bytes()).hexdigest()))
+        return result
+
+    def _prepare(self, out: Path, cache: Path):
+        # The cached baseline is keyed by the fixture pin's digest and holds the fixture bytes.
+        path = baseline.cache_path(cache, self.fixture_pin)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(BASE_BYTES)
+        return packages.prepare_packages(self.dir / 'repo', 'a' * 40, self.dir / 'web', out, cache)
+
+    def test_record_lists_candidates_and_baseline_and_loads_back(self):
+        out = self.dir / 'packages'
+        result = self._prepare(out, self.dir / 'cache')
+        self.assertEqual([c['tag'] for c in result['candidates']], list(packages.CANDIDATE_TAGS))
+        self.assertEqual(result['commit'], 'a' * 40)
+        self.assertTrue((out / packages.RECORD).is_file())
+        self.assertTrue((out / 'baseline' / BASELINE_PIN['asset']).is_file())
+
+    def test_altered_candidate_archive_is_refused_on_load(self):
+        out = self.dir / 'packages'
+        self._prepare(out, self.dir / 'cache')
+        (out / 'v2.0.1' / 'autocontroller-v2.0.1.tar.gz').write_bytes(b'changed after preparation')
+        with self.assertRaisesRegex(packages.PackageError, 'recorded digest'):
+            packages.load_packages(out)
+
+    def test_altered_baseline_archive_is_refused_on_load(self):
+        out = self.dir / 'packages'
+        self._prepare(out, self.dir / 'cache')
+        (out / 'baseline' / BASELINE_PIN['asset']).write_bytes(b'tampered baseline')
+        with self.assertRaisesRegex(packages.PackageError, 'recorded digest'):
+            packages.load_packages(out)
+
+    def test_missing_record_is_refused(self):
+        with self.assertRaisesRegex(packages.PackageError, 'cannot read'):
+            packages.load_packages(self.dir / 'nothing-here')
+
+    def test_record_path_outside_layout_is_refused(self):
+        out = self.dir / 'packages'
+        self._prepare(out, self.dir / 'cache')
+        record = json.loads((out / packages.RECORD).read_text(encoding='utf-8'))
+        record['candidates'][0]['archive'] = '../escape.tar.gz'
+        (out / packages.RECORD).write_text(json.dumps(record), encoding='utf-8')
+        with self.assertRaisesRegex(packages.PackageError, 'must be'):
+            packages.load_packages(out)
+
+    def test_record_with_symlinked_archive_is_refused(self):
+        out = self.dir / 'packages'
+        self._prepare(out, self.dir / 'cache')
+        target = out / 'v2.0.0' / 'autocontroller-v2.0.0.tar.gz'
+        real = out / 'elsewhere.bin'
+        real.write_bytes(target.read_bytes())
+        target.unlink()
+        target.symlink_to(real)
+        with self.assertRaisesRegex(packages.PackageError, 'not a regular file'):
+            packages.load_packages(out)
+
+
+class HarnessPackagesSetupTests(TempDirTest):
+    """`run --packages` loads and verifies the package set before boot; a failure is recorded in report.json."""
+
+    def test_missing_packages_are_recorded_in_report_and_no_guest_starts(self):
+        artifacts = self.dir / 'artifacts'
+        cache = self.dir / 'cache'
+        base = self.dir / 'base.img'
+        base.write_bytes(b'base image')
+        entry = {'url': 'https://cloud.debian.org/x.qcow2', 'algorithm': 'sha256', 'digest': 'a' * 64,
+                 'format': 'qcow2', 'os_release': {'ID': 'debian', 'VERSION_ID': '13'}}
+        with mock.patch.object(harness.fetch, 'ensure_base_image', return_value=base), \
+                mock.patch.object(harness.manifest, 'image', return_value=entry), \
+                mock.patch.object(harness.qemu, 'resolve_accel', return_value='tcg'), \
+                mock.patch.object(harness.vm, 'Guest', side_effect=AssertionError('guest must not start')), \
+                mock.patch.object(harness.vm, 'create_overlay', side_effect=AssertionError('no overlay before packages')):
+            code = harness.run('debian-13', str(artifacts), str(cache), 'tcg', str(self.dir / 'no-packages'))
+        self.assertEqual(code, 1)
+        report = json.loads((artifacts / 'report.json').read_text(encoding='utf-8'))
+        self.assertEqual(report['overall'], 'failed')
+        self.assertEqual([s['name'] for s in report['steps']], ['setup: candidate and baseline packages'])
+        self.assertEqual(report['steps'][0]['status'], 'failed')
+        self.assertIn('packages.json', report['steps'][0]['detail'])
+
+    def test_run_requires_the_packages_argument(self):
+        with mock.patch('sys.stderr', new_callable=io.StringIO), self.assertRaises(SystemExit) as caught:
+            harness.main(['run', '--distro', 'debian-13', '--artifacts', str(self.dir / 'a')])
+        self.assertEqual(caught.exception.code, 2)

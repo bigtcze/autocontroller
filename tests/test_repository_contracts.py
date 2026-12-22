@@ -409,10 +409,38 @@ class RepositoryContractTests(unittest.TestCase):
 
     def test_vm_lifecycle_run_step_passes_matrix_and_paths_through_env(self):
         block = job_block(workflow_text('vm-lifecycle.yml'), 'vm')
-        bodies = [b for b in run_bodies(block) if 'vmtest.harness' in b]
+        # `vmtest.harness run` is the lifecycle step; `prepare-packages` is a separate, earlier host step.
+        bodies = [b for b in run_bodies(block) if 'vmtest.harness run' in b]
         self.assertEqual(len(bodies), 1, 'exactly one step runs the lifecycle harness')
         self.assertNotIn('${{', bodies[0])
         self.assertIn('DISTRO: ${{ matrix.distro }}', block)  # the matrix value reaches the run step via env
+
+    def _vm_job_steps(self):
+        vm = workflow_text('vm-lifecycle.yml').split('\n  vm:\n', 1)[1]
+        return re.split(r'(?m)^  [A-Za-z0-9_-]+:\n', vm, maxsplit=1)[0]
+
+    def test_vm_job_builds_gui_then_packages_then_runs_lifecycle(self):
+        # Candidate archives embed the compiled GUI, and the lifecycle run consumes the packages: build, prepare, run.
+        block = self._vm_job_steps()
+        gui = block.find('npm run build')
+        prep = block.find('vmtest.harness prepare-packages')
+        run = block.find('vmtest.harness run')
+        for name, index in (('npm run build', gui), ('prepare-packages', prep), ('vmtest.harness run', run)):
+            self.assertGreaterEqual(index, 0, f'{name} missing from the vm job')
+        self.assertLess(gui, prep)
+        self.assertLess(prep, run)
+
+    def test_vm_job_gui_build_uses_the_release_workflow_pin_and_commands(self):
+        pin = 'jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01'
+        self.assertIn(pin, workflow_text('release.yml'))
+        block = self._vm_job_steps()
+        self.assertIn(pin, block)
+        self.assertIn('npm ci --no-audit --no-fund --ignore-scripts', block)
+
+    def test_vm_job_passes_the_packages_directory_to_the_run_step(self):
+        block = self._vm_job_steps()
+        self.assertIn('--packages "$PACKAGES"', block)
+        self.assertIn('PACKAGES: ${{ runner.temp }}/vmtest-packages', block)
 
     def test_every_checkout_step_disables_persisted_credentials(self):
         found = 0
@@ -536,6 +564,7 @@ class SyntaxScriptTests(unittest.TestCase):
             (repo / 'config.example.json').write_text('{}\n', encoding='utf-8')
             (repo / 'vmtest').mkdir()
             (repo / 'vmtest' / 'images.json').write_text('{}\n', encoding='utf-8')
+            (repo / 'vmtest' / 'baseline.json').write_text('{}\n', encoding='utf-8')
             (repo / 'vmtest' / 'guest').mkdir()
             for name in ('gh', 'opencode'):
                 (repo / 'vmtest' / 'guest' / name).write_text('#!/usr/bin/env bash\n', encoding='utf-8')

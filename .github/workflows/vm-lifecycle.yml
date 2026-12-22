@@ -77,6 +77,32 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils openssh-client ovmf
 
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5
+        with:
+          install: true
+          # Node comes from mise.toml (pinned), as in release.yml; the web build is dev/CI tooling only.
+
+      - name: Build the compiled GUI (the candidate archives embed this exact web/dist)
+        # The same mise-pinned Node, committed lockfile and commands as release.yml's artifacts job.
+        working-directory: web
+        run: |
+          set -euo pipefail
+          npm ci --no-audit --no-fund --ignore-scripts
+          npm run build
+
+      - name: Build candidate packages and fetch the pinned baseline (host, before any guest boots)
+        env:
+          COMMIT: ${{ github.sha }}
+          CACHE: ${{ runner.temp }}/vmtest-cache
+          PACKAGES: ${{ runner.temp }}/vmtest-packages
+        run: |
+          set -euo pipefail
+          python3 -m vmtest.harness prepare-packages \
+            --commit "$COMMIT" \
+            --web-dist web/dist \
+            --out "$PACKAGES" \
+            --cache "$CACHE"
+
       - name: Enable KVM for the runner user, or fall back to TCG
         run: |
           if [ -e /dev/kvm ]; then
@@ -94,10 +120,12 @@ jobs:
           DISTRO: ${{ matrix.distro }}
           ARTIFACTS: ${{ runner.temp }}/vmtest-artifacts/${{ matrix.distro }}
           CACHE: ${{ runner.temp }}/vmtest-cache
+          PACKAGES: ${{ runner.temp }}/vmtest-packages
         run: |
           python3 -m vmtest.harness run \
             --distro "$DISTRO" \
             --artifacts "$ARTIFACTS" \
+            --packages "$PACKAGES" \
             --cache "$CACHE" \
             --accel auto
 
