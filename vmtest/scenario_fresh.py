@@ -86,6 +86,20 @@ def _no_personal_setup(ctx) -> str:
     return 'no personal OpenCode binary, config or data dir for tester; opencode not on PATH'
 
 
+def _ready(ctx) -> bool:
+    """The readiness that scenario_persist.step_engram_recovered_and_healthy establishes: the controller is active,
+    no startup failure marker exists, and `autocontroller memory` reports status ok. A marker that is absent right
+    after a start proves nothing about readiness, so it is not used alone."""
+    if user_unit_state(ctx, SERVICE, timeout=60) != 'active':
+        return False
+    if scenario_persist._marker_exists(ctx):
+        return False
+    proc = ctx.ssh.run('tester', ['sh', '-c', f'{GUEST_HOME}/.local/bin/autocontroller memory'], timeout=120,
+                       check=False)
+    text = proc.stdout.decode('utf-8', 'replace')
+    return proc.returncode == 0 and ('"status": "ok"' in text or '"status":"ok"' in text)
+
+
 def step_independence(ctx) -> str:
     """Restarting the web unit keeps the controller and runtime PIDs and changes the web PID. Stopping the controller
     keeps the web and runtime units active with unchanged PIDs. The controller is then started and becomes ready."""
@@ -108,7 +122,7 @@ def step_independence(ctx) -> str:
     ctx.ssh.run('tester', ['systemctl', '--user', 'reset-failed', controller], timeout=60, check=False)
     _start(ctx, controller)
     _wait(ctx, lambda: _unit_active(ctx, controller), 300, 'controller active again')
-    _wait(ctx, lambda: not scenario_persist._marker_exists(ctx), 900, 'controller ready (no failure marker)')
+    _wait(ctx, lambda: _ready(ctx), 900, 'controller ready (active, no failure marker, memory ok)')
     return ('web restart kept controller and runtime PIDs and changed the web PID; controller stop kept web and runtime '
             'active with the same PIDs; controller started again and ready')
 
@@ -145,6 +159,7 @@ def step_release_fixture(ctx) -> str:
     _stop(ctx, SERVICE)
     _start(ctx, SERVICE)
     _wait(ctx, lambda: _unit_active(ctx, SERVICE), 300, 'controller active after the config change')
+    _wait(ctx, lambda: _ready(ctx), 900, 'controller ready after the config change')
     return (f'fixture {", ".join(FIXTURE_TAGS)} (latest {NEXT_TAG}); guest gh installed; {CONFIG_KEY} set in '
             'config.json (0600); controller restarted')
 

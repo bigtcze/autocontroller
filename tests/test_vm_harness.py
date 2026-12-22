@@ -1139,6 +1139,47 @@ class MainPidTests(unittest.TestCase):
             self._pid(255, b'')
 
 
+class ControllerReadyTests(unittest.TestCase):
+    """R4: readiness is active + no failure marker + memory status ok, not an absent marker alone."""
+
+    def _ready(self, answers):
+        from vmtest import scenario_fresh
+        ctx = runner.Context(distro='debian-13', repo_root=ROOT, artifacts=Path(tempfile.mkdtemp(prefix='vmtest-unit-')))
+        ctx.ssh = _ReadySsh(answers)
+        return scenario_fresh._ready(ctx)
+
+    def test_active_without_marker_and_memory_ok_is_ready(self):
+        self.assertTrue(self._ready({'active': True, 'marker': False, 'memory': (0, b'{"status": "ok"}')}))
+
+    def test_absent_marker_alone_is_not_readiness(self):
+        self.assertFalse(self._ready({'active': False, 'marker': False, 'memory': (0, b'{"status": "ok"}')}))
+
+    def test_failure_marker_present_is_not_ready(self):
+        self.assertFalse(self._ready({'active': True, 'marker': True, 'memory': (0, b'{"status": "ok"}')}))
+
+    def test_memory_not_ok_or_failed_is_not_ready(self):
+        self.assertFalse(self._ready({'active': True, 'marker': False, 'memory': (0, b'{"status": "degraded"}')}))
+        self.assertFalse(self._ready({'active': True, 'marker': False, 'memory': (1, b'{"status": "ok"}')}))
+
+
+class _ReadySsh:
+    """Answers the three readiness reads: the unit state, the failure marker and the memory health."""
+
+    def __init__(self, answers):
+        self.answers = answers
+
+    def run(self, user, remote, *, timeout, check=True, stdin=None):
+        argv = list(remote)
+        if argv[:3] == ['systemctl', '--user', 'show']:
+            return subprocess.CompletedProcess(argv, 0, stdout=b'active\n' if self.answers['active'] else b'failed\n',
+                                               stderr=b'')
+        if 'failure' in ' '.join(argv):
+            return subprocess.CompletedProcess(argv, 0, stdout=b'yes\n' if self.answers['marker'] else b'no\n',
+                                               stderr=b'')
+        rc, out = self.answers['memory']
+        return subprocess.CompletedProcess(argv, rc, stdout=out, stderr=b'')
+
+
 class PollLaunchTests(unittest.TestCase):
     """cmd_poll reads only this launch's terminal record: matching action, start at or after `since`, and a transient
     unit that is no longer loaded. A local 127.0.0.1 server replays a scripted status sequence; an exhausted script is
