@@ -129,6 +129,24 @@ class UnrestorableCopyTest(StateBase):
         self.assertEqual(self.world.tag(), 'v1.1.0')
 
 
+class FailedUpdateRemovesCreatedDatabaseTest(StateBase):
+    """Verifier H1: a database the failed new release created after the copy is removed by the restore."""
+
+    def test_failed_update_removes_a_database_the_new_release_created(self):
+        created = self.world.install / 'state' / 'created-by-new-release.db'
+
+        def check():
+            if self.world.tag() == 'v1.1.0':
+                storage.create_database(created, origin='fresh')
+                return False
+            return True
+
+        with self.assertRaisesRegex(lc.LifecycleError, 'restored and running'):
+            self.update(check=check)
+        self.assertFalse(created.exists(), 'a database created after the copy is removed')
+        self.assertEqual(self.world.tag(), 'v1.0.0')
+
+
 class SameSchemaRollbackTest(StateBase):
     """Decision 6: a previous release that reads the current schema swaps the program files only; state is kept."""
 
