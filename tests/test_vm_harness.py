@@ -352,7 +352,7 @@ class HarnessWiringTests(unittest.TestCase):
         names = [s.name for s in harness.steps()]
         self.assertEqual(names, [s.name for s in harness.steps('fresh')])
         self.assertEqual(names, [s.name for s in harness.fresh_steps()])
-        self.assertEqual(sorted(harness.SCENARIOS), ['fresh'])  # upgrade is registered by its own task
+        self.assertEqual(sorted(harness.SCENARIOS), ['fresh', 'upgrade'])
 
     def test_run_scenario_defaults_to_fresh_and_is_passed_through(self):
         with mock.patch.object(harness, 'run', return_value=0) as run:

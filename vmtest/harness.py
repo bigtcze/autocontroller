@@ -22,7 +22,8 @@ import tempfile
 from pathlib import Path
 from urllib.error import URLError
 
-from . import baseline, cloudinit, fetch, manifest, packages, qemu, runner, scenario, scenario_engram, scenario_fresh, scenario_persist, ssh, vm
+from . import (baseline, cloudinit, fetch, manifest, packages, qemu, runner, scenario, scenario_engram, scenario_fresh,
+               scenario_persist, scenario_upgrade, ssh, vm)
 
 ROOT = Path(__file__).resolve().parents[1]
 # Seconds to first SSH answer, bounded per accelerator. TCG is software emulation (roughly
@@ -73,7 +74,7 @@ def fresh_steps() -> list[runner.Step]:
     ]
 
 
-SCENARIOS = {'fresh': fresh_steps}
+SCENARIOS = {'fresh': fresh_steps, 'upgrade': scenario_upgrade.upgrade_steps}
 
 
 def steps(scenario_name: str = 'fresh') -> list[runner.Step]:
