@@ -115,6 +115,18 @@ def _fresh_config(target: Path) -> dict:
     return config
 
 
+def refuse_while_transition_pending(target: Path, what: str):
+    """#127 R4: refuse a settings or database write while a version transition is pending (the one shared check).
+
+    storage.transition_pending is the reason source: a rollback/incoming or an updates/transition.json means the
+    install is mid-transition, and a write now would race the state copy or its restore. A leftover incoming.done is
+    not pending. Raises LifecycleError naming the pending reason and the recover command. Reads only."""
+    reason = storage.transition_pending(target)
+    if reason and not reason.startswith('lifecycle.lock'):
+        # The lock case is refused by each caller's own lock check (with its own wording); this check is the transition.
+        raise LifecycleError(f'{what} cannot be changed now: {reason}; ' + RECOVER_HINT)
+
+
 def open_current_store(target: Path, *, what: str = 'roles') -> storage.Store:
     """The one schema gate for controller.db writes made from this checkout (roles, the model catalog). Never upgrades:
     only the controller's locked activation does. A missing database is created here for a fresh install (see
@@ -124,6 +136,7 @@ def open_current_store(target: Path, *, what: str = 'roles') -> storage.Store:
     if _lifecycle_lock_held(target / LIFECYCLE_LOCK):
         raise LifecycleError(f'{what} cannot be changed now: lifecycle.lock is held by an update, rollback or '
                              'uninstall; retry later')
+    refuse_while_transition_pending(target, what)
     db = target / 'state' / storage.DB_NAME
     if not db.exists():
         _create_fresh_database(target)

@@ -59,6 +59,24 @@ class TransientUnitAndLockRefusalTest(Base):
             with self.assertRaisesRegex(lc.LifecycleError, 'lifecycle.lock is held'):
                 lc.open_current_store(self.world.install, what='roles')
 
+    def test_open_current_store_refuses_while_a_transition_is_pending(self):
+        # #127 R4: a leftover rollback/incoming (or a transition record) refuses a controller.db write before the open.
+        (self.world.install / 'rollback' / 'incoming').mkdir(parents=True, exist_ok=True)
+        with self.assertRaisesRegex(lc.LifecycleError, 'roles cannot be changed now: rollback/incoming exists') as ctx:
+            lc.open_current_store(self.world.install, what='roles')
+        self.assertIn('--recover', str(ctx.exception), 'the refusal names the recover command')
+
+    def test_open_current_store_refuses_on_a_transition_record(self):
+        (self.world.install / 'updates').mkdir(parents=True, exist_ok=True)
+        (self.world.install / 'updates' / 'transition.json').write_text('{"phase": "staged"}', encoding='utf-8')
+        with self.assertRaisesRegex(lc.LifecycleError, 'updates/transition.json exists'):
+            lc.open_current_store(self.world.install, what='roles')
+
+    def test_open_current_store_is_not_refused_by_a_leftover_incoming_done(self):
+        (self.world.install / 'rollback' / 'incoming.done').mkdir(parents=True, exist_ok=True)
+        store = lc.open_current_store(self.world.install, what='roles')
+        store.close()
+
     def test_open_current_store_is_not_refused_when_no_lock_is_held(self):
         # No lock held: the call takes the create path for a fresh target and returns an open store.
         store = lc.open_current_store(self.world.install, what='roles')

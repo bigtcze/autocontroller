@@ -1215,6 +1215,15 @@ def _read_managed(install_root: Path):
     return raw, doc
 
 
+def _refuse_transition_pending(install_root: Path) -> None:
+    """#127 R4: a settings write is refused while a version transition is pending (409 busy, before any change)."""
+    import lifecycle
+    try:
+        lifecycle.refuse_while_transition_pending(install_root, 'settings')
+    except lifecycle.LifecycleError as exc:
+        raise SettingsBusy(str(exc)) from exc
+
+
 def _check_writable(install_root: Path, expected_raw, document=None) -> None:
     """The preconditions of any managed write: lifecycle.lock free, the file unchanged since it was read, and (when
     given) the prospective document passes the serve-time rules. Callers run it before any side effect."""
@@ -1222,6 +1231,7 @@ def _check_writable(install_root: Path, expected_raw, document=None) -> None:
     import managed_runtime
     if lifecycle._lifecycle_lock_held(install_root / lifecycle.LIFECYCLE_LOCK):
         raise SettingsBusy('an update, rollback or uninstall holds lifecycle.lock; retry later')
+    _refuse_transition_pending(install_root)
     path = managed_config_path(install_root)
     current = path.read_bytes() if path.exists() else None
     if current != expected_raw:
@@ -3245,6 +3255,7 @@ def write_settings(install_root: Path, revision: str, build) -> dict:
     path = install_root / 'config.json'
     if lifecycle._lifecycle_lock_held(install_root / lifecycle.LIFECYCLE_LOCK):
         raise SettingsBusy('an update, rollback or uninstall holds lifecycle.lock; retry later')
+    _refuse_transition_pending(install_root)
     try:
         with lifecycle.locked(install_root / lifecycle.ONBOARDING_LOCK, blocking=False):
             raw = path.read_bytes()
@@ -4178,7 +4189,9 @@ def _transient_launch(unit_base: str, command: list[str], busy_label: str, *, de
 
 
 def apply_launch(install_root: Path) -> dict:
-    """POST apply: start `onboarding.py apply --yes` in a transient user unit so it survives a web restart."""
+    """POST apply: start `onboarding.py apply --yes` in a transient user unit so it survives a web restart.
+    #127 R4: refused (409 busy) while a version transition is pending, before the unit starts."""
+    _refuse_transition_pending(install_root)
     return _transient_launch(APPLY_UNIT, [SYSTEM_PYTHON, str(install_root / 'onboarding.py'), 'apply', '--yes'], 'an apply',
                              deadline=time.monotonic() + WEB_BUDGET_SECONDS)
 
@@ -4413,6 +4426,7 @@ def onboarding_launch(install_root: Path, url: str, add_ruleset: bool = False, p
     repo = repo_url_parts(url)
     if lifecycle._lifecycle_lock_held(install_root / lifecycle.LIFECYCLE_LOCK):
         raise SettingsBusy('an update, rollback or uninstall holds lifecycle.lock; retry later')
+    _refuse_transition_pending(install_root)  # #127 R4: onboarding writes config.json and controller.db
     try:
         # Probe only: take and release onboarding.lock so `add` cannot fail on it after the record is started.
         with lifecycle.locked(install_root / lifecycle.ONBOARDING_LOCK, blocking=False):

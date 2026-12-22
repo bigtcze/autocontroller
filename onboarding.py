@@ -494,6 +494,9 @@ def import_issues(project):
 
 
 def onboard(url=None, *, yes=False, add_ruleset=False, project_number=None):
+    # #127 R4: onboarding writes config.json and controller.db. A pending version transition refuses before any remote
+    # mutation or local write (the same check the web and the settings writes use).
+    lifecycle.refuse_while_transition_pending(ROOT, 'onboarding')
     binary=opencode_binary()
     user=authorize()
     requested=repo_url(url or input('GitHub repository URL: '))

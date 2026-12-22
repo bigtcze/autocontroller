@@ -497,6 +497,33 @@ class SettingsTests(unittest.TestCase):
             mgmt.patch_settings(self.root, current['revision'], {'poll_seconds': 90})
         self.assertEqual((self.root / 'config.json').read_bytes(), before)
 
+    def test_pending_rollback_incoming_refuses_settings_writes_with_busy_and_writes_nothing(self):
+        # #127 R4: a leftover rollback/incoming is a pending transition. A settings write is refused (409 busy) before
+        # any change, and names the recover command.
+        current = mgmt.read_settings(self.root)
+        before = (self.root / 'config.json').read_bytes()
+        (self.root / 'rollback' / 'incoming').mkdir(parents=True)
+        with self.assertRaisesRegex(mgmt.SettingsBusy, 'settings cannot be changed now: rollback/incoming exists') as ctx:
+            mgmt.patch_settings(self.root, current['revision'], {'poll_seconds': 90})
+        self.assertIn('--recover', str(ctx.exception), 'the refusal names the recover command')
+        self.assertEqual((self.root / 'config.json').read_bytes(), before)
+
+    def test_pending_transition_record_refuses_settings_writes_with_busy_and_writes_nothing(self):
+        current = mgmt.read_settings(self.root)
+        before = (self.root / 'config.json').read_bytes()
+        (self.root / 'updates').mkdir(parents=True, exist_ok=True)
+        (self.root / 'updates' / 'transition.json').write_text('{"phase": "staged"}', encoding='utf-8')
+        with self.assertRaisesRegex(mgmt.SettingsBusy, 'updates/transition.json exists'):
+            mgmt.patch_settings(self.root, current['revision'], {'poll_seconds': 90})
+        self.assertEqual((self.root / 'config.json').read_bytes(), before)
+
+    def test_leftover_incoming_done_does_not_refuse_settings_writes(self):
+        # #127 R4: incoming.done alone is not pending; settings writes stay open.
+        current = mgmt.read_settings(self.root)
+        (self.root / 'rollback' / 'incoming.done').mkdir(parents=True)
+        mgmt.patch_settings(self.root, current['revision'], {'poll_seconds': 90})
+        self.assertEqual(mgmt.read_settings(self.root)['config']['poll_seconds'], 90)
+
     def test_a_null_in_a_patch_removes_the_key_at_any_depth_and_the_result_validates(self):
         # Item 1 (RFC 7396): null deletes the key so the controller's default applies; storing null broke pr_ci_state.
         self.write({**self.config, 'projects': [{**_project(), 'required_check': 'ci',
