@@ -81,6 +81,33 @@ export function rollbackState(status: UpdatesStatusResponse | undefined) {
   };
 }
 
+/** The states in which systemd still counts the update unit as loaded (matches the server's LOADED_UNIT_STATES). */
+const LOADED = ['activating', 'active', 'deactivating', 'reloading'];
+
+/** True while a run may be in progress: the unit is loaded, the lock is held or a transition is pending. */
+export function runIsLive(status: UpdatesStatusResponse | undefined): boolean {
+  const state = (status?.update_unit as { state?: string } | undefined)?.state ?? '';
+  return LOADED.includes(state) || status?.lock_held === true || status?.transition_pending === true;
+}
+
+export type LaunchOutcome = 'waiting' | 'result' | 'gone';
+
+/**
+ * What a launch has shown so far. `fresh` is true only after a status read that started after the 202, so a stale
+ * snapshot (taken before the unit existed) is never read as "gone". A record counts as this run's result only when
+ * its `started` differs from the record seen before the launch; an older record is never the result.
+ */
+export function launchOutcome(before: ProgressRecord | null, fresh: boolean, status: UpdatesStatusResponse | undefined): LaunchOutcome {
+  if (!status || !fresh) {
+    return 'waiting';
+  }
+  const record = status.record as ProgressRecord | null;
+  if (isNewRecord(record, before)) {
+    return record?.status === 'running' ? 'waiting' : 'result';
+  }
+  return runIsLive(status) ? 'waiting' : 'gone';
+}
+
 /**
  * Both actions are disabled while the update unit is loaded (any state but inactive or failed; an unknown state counts
  * as loaded), the lifecycle lock is held, a transition is pending, or a launch is in flight.
