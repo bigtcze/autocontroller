@@ -1101,6 +1101,9 @@ def provider_connect_key(install_root: Path, provider_id: str, key: str, label=N
     key = key.strip()
     if not key:
         raise ManagementError('key must be 1-8192 characters')
+    # #127 R4 (G3): the runtime's credential store is inside the state copy, so a credential written during a pending
+    # transition would be reverted by recover. Refused before the runtime is called.
+    _refuse_transition_pending(install_root)
     body = {'key': key, 'label': _label(label), 'answer': _answer(answer)}
     try:
         runtime_call(install_root, 'POST', f'/api/integration/{provider_id}/connect/key',
@@ -1112,6 +1115,7 @@ def provider_connect_key(install_root: Path, provider_id: str, key: str, label=N
 
 
 def provider_oauth_start(install_root: Path, provider_id: str, method: str, label=None, answer=None) -> dict:
+    _refuse_transition_pending(install_root)  # #127 R4 (G3): starts a credential write; see provider_connect_key
     doc = _connect_request(install_root, provider_id, method, label, answer, 'oauth')
     data = doc.get('data') if isinstance(doc, dict) else None
     if not isinstance(data, dict) or not isinstance(data.get('attemptID'), str):
@@ -1140,6 +1144,7 @@ def provider_oauth_complete(install_root: Path, provider_id: str, attempt: str, 
     """Finish an authorization with the pasted code or the full redirect URL (remote VM paste flow)."""
     if not isinstance(code, str) or not 1 <= len(code) <= 4096:
         raise ManagementError('code must be the pasted code or redirect URL (at most 4096 characters)')
+    _refuse_transition_pending(install_root)  # #127 R4 (G3): completing writes the credential; see provider_connect_key
     try:
         runtime_call(install_root, 'POST', _attempt_path(provider_id, attempt) + '/complete', {'code': code})
     except ManagementError as exc:
@@ -1179,6 +1184,7 @@ def _connect_request(install_root: Path, provider_id: str, method: str, label, a
 
 
 def provider_connect_external(install_root: Path, provider_id: str, method: str, label=None, answer=None) -> dict:
+    _refuse_transition_pending(install_root)  # #127 R4 (G3): writes a credential; see provider_connect_key
     _connect_request(install_root, provider_id, method, label, answer, 'external')
     return {'status': 'connected'}
 
@@ -1188,6 +1194,7 @@ def provider_disconnect(install_root: Path, provider_id: str, credential: str) -
     provider_id = _provider_id(provider_id)
     if not isinstance(credential, str) or not OPAQUE_ID.fullmatch(credential):
         raise NotFound('no such connection')
+    _refuse_transition_pending(install_root)  # #127 R4 (G3): deletes a credential; see provider_connect_key
     # Ownership comes from the credential store. An environment connection id is not in it, so it is a NotFound.
     if credential not in _stored_credentials(install_root, provider_id):
         raise NotFound('no such connection for this provider')

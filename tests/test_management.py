@@ -1812,6 +1812,52 @@ class SessionEventScopeCacheTests(unittest.TestCase):
                          'each heartbeat is forwarded as a keepalive tick; both events are forwarded; the close ends it')
 
 
+class ProviderCredentialTransitionGateTests(ProviderRuntimeFixture):
+    """#127 R4 (G3): the provider credential writes are refused while a version transition is pending. The runtime's
+    credential store is in the state copy, so a write made then would be reverted by recover. Each refusal happens
+    before any runtime call. The two read-side routes (oauth status and cancel) stay ungated."""
+
+    def setUp(self):
+        super().setUp()
+        self.pending = self.root / 'rollback' / 'incoming'
+        self.pending.mkdir(parents=True)
+        self.credentials = [{'id': 'cred-1', 'integrationID': 'groq'}]
+
+    def refused(self, fn, *args):
+        """Run one write under a pending transition. Asserts the refusal is SettingsBusy (409 busy over HTTP), names
+        the recover command, and made no runtime call."""
+        with mock.patch.object(mgmt, 'runtime_call', side_effect=self.stub_runtime):
+            with self.assertRaises(mgmt.SettingsBusy) as ctx:
+                fn(self.root, *args)
+        self.assertIn('rollback/incoming exists', str(ctx.exception))
+        self.assertIn('--recover', str(ctx.exception))
+        self.assertEqual(self.calls, [], 'no runtime call may run while a transition is pending')
+        self.assertEqual(self.credentials, [{'id': 'cred-1', 'integrationID': 'groq'}], 'the store is unchanged')
+
+    def test_connect_key_is_refused(self):
+        self.refused(mgmt.provider_connect_key, 'groq', 'sk-new-key')
+
+    def test_oauth_start_is_refused(self):
+        self.refused(mgmt.provider_oauth_start, 'groq', 'browser')
+
+    def test_oauth_complete_is_refused(self):
+        self.refused(mgmt.provider_oauth_complete, 'groq', 'att-1', 'pasted-code')
+
+    def test_connect_external_is_refused(self):
+        self.refused(mgmt.provider_connect_external, 'groq', 'env')
+
+    def test_disconnect_is_refused(self):
+        self.refused(mgmt.provider_disconnect, 'groq', 'cred-1')
+
+    def test_oauth_status_and_cancel_are_not_gated(self):
+        """A read of an attempt and its cancel are not credential writes, so a pending transition does not refuse them."""
+        with mock.patch.object(mgmt, 'runtime_call', return_value={'data': {'status': 'pending'}}) as call:
+            mgmt.provider_oauth_status(self.root, 'groq', 'att-1')
+            mgmt.provider_oauth_cancel(self.root, 'groq', 'att-1')
+        self.assertEqual(call.call_count, 2)
+
+
+
 class ProviderSecretGuardTests(ProviderRuntimeFixture):
     """Every path that could move or orphan a stored secret is refused, with runtime_call stubbed (no network)."""
 

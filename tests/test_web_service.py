@@ -616,6 +616,18 @@ class SlicePlusWebTests(WebTestBase):
         self.assertEqual(json.loads(stale[2])['error'], 'conflict')
         self.assertEqual(config.read_bytes(), before)
 
+    def test_provider_key_during_a_pending_transition_is_409_busy_over_http(self):
+        # #127 R4 (G3): the credential write is refused on the real route (SettingsBusy -> 409 busy), and nothing reaches
+        # the runtime store.
+        root, server = self.fixture_install()
+        headers, csrf = self.admin(root, server)
+        (root / 'rollback' / 'incoming').mkdir(parents=True)
+        status, _, raw = server.request('POST', '/api/v1/providers/groq/key', {'key': 'sk-pending-key'},
+                                        headers={**headers, 'X-CSRF-Token': csrf})
+        self.assertEqual(status, 409, raw)
+        self.assertEqual(json.loads(raw)['error'], 'busy')
+        self.assertNotIn(b'sk-pending-key', raw)
+
     def test_a_rejected_provider_key_is_never_echoed_back(self):
         """FastAPI's default 422 echoes the rejected input: a too-long submitted key must not come back in the body."""
         root, server = self.fixture_install()
