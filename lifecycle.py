@@ -1866,7 +1866,7 @@ def _transition(target: Path, action: str, source_tree: Path, source_program: di
         append_history(target, {'action': action, 'from': from_tag, 'to': to_tag, 'result': 'ok'})
         _remove(record)
         prune_runtime_packages(target)
-        return (retired + _enable_new_units(created_links)) if unit_dir is not None else []
+        return (retired + _enable_new_units(created_links, service_active=active)) if unit_dir is not None else []
     reason = '; '.join(reasons) or 'health check failed'
     _stop_unhealthy(target, units=new_units)
     remove_legacy_request(target)  # the restored release's state must not carry a retirement for the failed one
@@ -2248,7 +2248,8 @@ def recover(target: Path, *, yes: bool = False, environ, ask=input, drain_timeou
             if unit_dir is not None:
                 enable_notes += ''.join(f'\nwarning: {w}' for w in _retire_undeclared_units(unit_dir, target))
             if unit_dir is not None and doc.get('links'):
-                enable_notes += ''.join(f'\nwarning: {w}' for w in _enable_new_units(doc['links']))
+                enable_notes += ''.join(f'\nwarning: {w}' for w in _enable_new_units(doc['links'],
+                                                                                   service_active=active))
             record_path.unlink(missing_ok=True)
             _remove(aside)
             append_history(target, {'action': doc['action'], 'from': doc.get('from'),
@@ -2396,24 +2397,28 @@ def _reload_quietly():
         pass
 
 
-def _enable_new_units(names) -> list[str]:
+def _enable_new_units(names, *, service_active: bool = True) -> list[str]:
     """After a committed transition: enable each unit this transition linked, so it persists across reboot (item 3).
 
+    #127 R7: `--now` starts the unit, so it is used only when the service was active before the transition. A service
+    the record says was not active is enabled without `--now` (it stays stopped). The warning names the command used.
     Each failure is a warning naming the manual command, never an error: the controller update is complete. The web
-    unit keeps its own enable step (_enable_new_web_unit) and is not enabled twice."""
+    unit keeps its own enable step (_enable_new_web_unit, always `enable --now`) and is not enabled twice."""
     warnings: list[str] = []
+    verb = ['enable', '--now'] if service_active else ['enable']
     for unit in names:
         if unit == WEB_UNIT:
             warnings.extend(_enable_new_web_unit())
             continue
+        command = ' '.join(['systemctl', '--user', *verb, unit])
         try:
-            code = subprocess.run(['systemctl', '--user', 'enable', '--now', unit], capture_output=True,
+            code = subprocess.run(['systemctl', '--user', *verb, unit], capture_output=True,
                                   timeout=120, check=False).returncode
         except (OSError, subprocess.TimeoutExpired) as exc:
-            warnings.append(f'systemctl --user enable --now {unit} failed: {exc}; run it by hand')
+            warnings.append(f'{command} failed: {exc}; run it by hand')
             continue
         if code != 0:
-            warnings.append(f'systemctl --user enable --now {unit} failed (exit {code}); run it by hand')
+            warnings.append(f'{command} failed (exit {code}); run it by hand')
     return warnings
 
 

@@ -426,15 +426,18 @@ class Base(unittest.TestCase):
         lc._enable_new_web_unit = lambda: []  # item 3: no fixture reaches the real daemon-reload or enable
         lc._daemon_reload = lambda: None  # 2b: no fixture reaches the real `systemctl --user daemon-reload`
         self.enabled_units: list[str] = []  # 2b: runtime enables are recorded, never run; web keeps its own stub
+        self.enable_verbs: list[tuple[str, str]] = []  # #127 R7: (verb, unit) for each runtime enable
         real_enable_units = lc._enable_new_units
 
-        def record_enable(names):
+        def record_enable(names, *, service_active=True):
+            # #127 R7: the verb the real code would run is recorded (enable --now only for an active service).
             warnings = []
             for name in names:
                 if name == lc.WEB_UNIT:
                     warnings.extend(lc._enable_new_web_unit())
                 else:
                     self.enabled_units.append(name)
+                    self.enable_verbs.append(('enable --now' if service_active else 'enable', name))
             return warnings
         lc._enable_new_units = record_enable
         self.addCleanup(setattr, lc, '_enable_new_units', real_enable_units)

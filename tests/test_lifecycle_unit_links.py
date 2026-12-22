@@ -154,6 +154,22 @@ class MigrationTest(UnitLinkBase):
         self.assertEqual(self.enabled_units, [RUNTIME], 'the runtime unit is enabled after the commit')
         self.assertEqual(self.history()[-1]['result'], 'ok')
 
+    def test_inactive_service_enables_the_runtime_unit_without_starting_it(self):
+        # #127 R7: the record says the service was not active, so the runtime unit is enabled without --now. The
+        # warning names the command actually used, and the unit is not started by the enable.
+        self.make_v1_1_1_install()
+        self.service.active = False
+        self.update()
+        self.assertEqual(self.world.tag(), 'v1.1.0')
+        self.assertEqual(self.enable_verbs, [('enable', RUNTIME)],
+                         'an inactive service is enabled without --now')
+        self.assertEqual(self.enabled_units, [RUNTIME])
+
+    def test_active_service_still_enables_the_runtime_unit_with_now(self):
+        self.make_v1_1_1_install()
+        self.update()
+        self.assertEqual(self.enable_verbs, [('enable --now', RUNTIME)])
+
     def test_migration_starts_the_v1_1_x_tree_with_only_the_controller_when_the_transition_restores_it(self):
         self.make_v1_1_1_install()
         self.service.fail_start_for.add('v1.1.0')
