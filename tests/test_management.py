@@ -3572,9 +3572,42 @@ class UpdateLaunchTests(unittest.TestCase):
         self.assertFalse(run.called, 'the local status must not call gh or systemd-run')
         self.assertEqual(doc['installed'], {'tag': 'v1.1.0'})
         self.assertEqual(doc['rollback'], {'available': True, 'tag': 'v1.0.0', 'state_copy': True,
-                                           'restore_state_possible': True})
+                                           'restore_state_possible': True, 'web_unit': None})
         self.assertIsNone(doc['record'])
         self.assertIsNone(doc['recovery'])
+
+    def kept_release_program(self, data_names, *, present=True):
+        """A kept release whose PROGRAM.json declares `data_names` (#127 F5). present=False keeps no PROGRAM.json."""
+        previous = self.install / 'rollback' / 'previous'
+        previous.mkdir(parents=True, exist_ok=True)
+        (previous / 'VERSION').write_text(json.dumps({'tag': 'v1.0.0', 'commit': 'b' * 40}), encoding='utf-8')
+        if present:
+            # A real program set must list release_artifacts.py among its executables (lifecycle._check_program).
+            program = {'schema': 2, 'executable': ['release_artifacts.py'], 'data': list(data_names), 'dirs': []}
+            (previous / 'PROGRAM.json').write_text(json.dumps(program), encoding='utf-8')
+
+    def test_updates_status_reports_the_kept_release_has_no_web_unit_when_its_program_set_lacks_it(self):
+        self.kept_release_program(['autocontroller.service', 'autocontroller-runtime.service'])
+        doc = mgmt.updates_status(self.install)
+        self.assertIs(doc['rollback']['web_unit'], False)
+
+    def test_updates_status_reports_the_kept_release_has_the_web_unit_when_its_program_set_lists_it(self):
+        self.kept_release_program(['autocontroller.service', 'autocontroller-runtime.service',
+                                   'autocontroller-web.service'])
+        doc = mgmt.updates_status(self.install)
+        self.assertIs(doc['rollback']['web_unit'], True)
+
+    def test_updates_status_reports_null_when_the_kept_release_program_set_cannot_be_read(self):
+        self.kept_release_program(['autocontroller.service'], present=False)
+        doc = mgmt.updates_status(self.install)
+        self.assertIsNone(doc['rollback']['web_unit'], 'unreadable: neither absent nor present is claimed')
+        self.assertTrue(doc['rollback']['available'], 'the candidate itself is still reported')
+
+    def test_updates_status_reports_null_when_the_kept_program_set_is_malformed(self):
+        self.kept_release_program(['autocontroller.service'], present=False)
+        (self.install / 'rollback' / 'previous' / 'PROGRAM.json').write_text('{"executable": "nope"}', encoding='utf-8')
+        doc = mgmt.updates_status(self.install)
+        self.assertIsNone(doc['rollback']['web_unit'])
 
     def test_a_running_record_with_no_unit_and_no_lock_reads_as_interrupted(self):
         lc = __import__('lifecycle')

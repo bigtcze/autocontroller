@@ -580,6 +580,7 @@ export const en = {
     rollback: 'Roll back',
     rollbackTitle: 'Roll back AutoController?',
     rollbackBody: 'The controller stops while the previous release ({{tag}}) is put back, then starts again.',
+    rollbackWebUnitWarning: 'The previous release ({{tag}}) has no web interface. This rollback stops the web interface and removes it: this page will no longer be available. Afterwards, manage the controller from the command line on the server.',
     rollbackNone: 'No previous release is kept, so there is nothing to roll back to.',
     restoreState: 'Also put back the previous release\'s controller state',
     restoreStateHelp: 'Off by default. Everything local since the update is lost: the controller database, memory, managed session history and config. GitHub-side effects (issues, pull requests, comments and labels) are not undone, and the web login is never restored.',

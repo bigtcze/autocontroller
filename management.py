@@ -4284,6 +4284,17 @@ def _update_record_view(install_root: Path, unit: dict | None, locked: bool, tra
     return view
 
 
+def _candidate_web_unit(previous: Path) -> bool | None:
+    """Whether the kept previous release declares the web unit, read from its own program set (#127 F5).
+
+    True or False when the program set reads; None when it cannot be read, so the caller claims neither."""
+    import lifecycle
+    try:
+        return lifecycle.WEB_UNIT in lifecycle.tree_units(lifecycle.installed_program(previous))
+    except (lifecycle.LifecycleError, OSError, ValueError):
+        return None
+
+
 def updates_status(install_root: Path, now: float | None = None) -> dict:
     """GET updates/status: the local side of the AutoController release lifecycle (#127 slice 3). Reads only.
 
@@ -4316,7 +4327,8 @@ def updates_status(install_root: Path, now: float | None = None) -> dict:
     return {
         'installed': {'tag': installed},
         'rollback': {'available': previous.is_dir(), 'tag': previous_tag, 'state_copy': state_copy,
-                     'restore_state_possible': state_copy and previous.is_dir()},
+                     'restore_state_possible': state_copy and previous.is_dir(),
+                     'web_unit': _candidate_web_unit(previous) if previous.is_dir() else None},
         'update_unit': {'state': 'unknown' if unit is None else (_text(unit.get('ActiveState')) or 'unknown')},
         'lock_held': locked,
         'transition_pending': transition,

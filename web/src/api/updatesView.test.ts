@@ -50,6 +50,21 @@ describe('restore_state gating', () => {
   });
 });
 
+describe('web unit warning (#127 F5)', () => {
+  const withWebUnit = (web_unit: boolean | null | undefined) =>
+    ({ ...IDLE, rollback: { available: true, tag: 'v1.2.3', state_copy: false, restore_state_possible: false, web_unit } }) as UpdatesStatusResponse;
+
+  it('warns only when the kept release is known to have no web unit', () => {
+    expect(rollbackState(withWebUnit(false)).webUnitAbsent).toBe(true);
+    expect(rollbackState(withWebUnit(true)).webUnitAbsent).toBe(false);
+  });
+
+  it('claims neither way when the server could not read the kept release (null) or the field is missing', () => {
+    expect(rollbackState(withWebUnit(null)).webUnitAbsent).toBe(false);
+    expect(rollbackState(withWebUnit(undefined)).webUnitAbsent).toBe(false);
+  });
+});
+
 describe('progress records', () => {
   const OLD: ProgressRecord = { action: 'update', status: 'completed', started: '2026-12-20T10:00:00Z', to: 'v1.2.3' };
   const NEW: ProgressRecord = { action: 'update', status: 'running', started: '2026-12-22T09:00:00Z', to: 'v1.4.0' };

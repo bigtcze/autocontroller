@@ -167,6 +167,9 @@ export function AutoControllerPanel({ csrfToken }: { csrfToken: string | null })
       <Modal opened={rollbackOpen} onClose={() => setRollbackOpen(false)} centered title={t('autocontroller.rollbackTitle')}>
         <Stack gap="md">
           <Text size="sm">{t('autocontroller.rollbackBody', { tag: rollback.tag ?? '' })}</Text>
+          {rollback.webUnitAbsent ? (
+            <Notice tone="warn">{t('autocontroller.rollbackWebUnitWarning', { tag: rollback.tag ?? '' })}</Notice>
+          ) : null}
           {rollback.restoreStatePossible ? (
             <Checkbox checked={restoreState} onChange={(event) => setRestoreState(event.currentTarget.checked)}
               label={t('autocontroller.restoreState')} description={t('autocontroller.restoreStateHelp')} />

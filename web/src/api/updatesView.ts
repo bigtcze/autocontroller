@@ -73,11 +73,15 @@ export function availabilityKind(available: UpdatesAvailableResponse | undefined
 
 /** The status fields the rollback dialog needs, with the explicit restore choice gated on the server's flag. */
 export function rollbackState(status: UpdatesStatusResponse | undefined) {
-  const rollback = (status?.rollback ?? {}) as { available?: boolean; tag?: string | null; restore_state_possible?: boolean };
+  const rollback = (status?.rollback ?? {}) as {
+    available?: boolean; tag?: string | null; restore_state_possible?: boolean; web_unit?: boolean | null;
+  };
   return {
     available: rollback.available === true,
     tag: rollback.tag ?? null,
     restoreStatePossible: rollback.restore_state_possible === true,
+    // Only an explicit false means the kept release has no web unit; null (unreadable) claims neither way.
+    webUnitAbsent: rollback.web_unit === false,
   };
 }
 
