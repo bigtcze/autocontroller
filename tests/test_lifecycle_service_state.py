@@ -75,14 +75,54 @@ class AlwaysStopTest(unittest.TestCase):
                 lc.stop_service()
 
     def test_controller_stops_before_the_runtime_and_a_runtime_failure_refuses(self):
+        # The runtime unit is still running here (ActiveState=active), so its failed stop must raise. Stubbing
+        # unit_state keeps the test off the real systemctl show.
         calls = []
         def fake(*verb, unit=lc.UNIT, **_):
             calls.append(unit)
             return 1 if unit == lc.RUNTIME_UNIT else 0
-        with mock.patch.object(lc, 'systemctl', side_effect=fake):
+        running = {'ActiveState': 'active', 'SubState': 'running', 'MainPID': 9, 'NRestarts': 0}
+        with mock.patch.object(lc, 'systemctl', side_effect=fake), mock.patch.object(lc, 'unit_state', return_value=running):
             with self.assertRaisesRegex(lc.LifecycleError, 'runtime service failed'):
                 lc.stop_service()
         self.assertEqual(calls, [lc.UNIT, lc.RUNTIME_UNIT])
+
+    def stop_with_failing_runtime_stop(self, *, state=None, unreadable=None):
+        """stop_service where the runtime stop exits 5 (no unit file, as before the runtime link exists).
+
+        The runtime state is `state`, or raises LifecycleError(`unreadable`). Returns the calls in order.
+        """
+        calls = []
+
+        def fake(*verb, unit=lc.UNIT, **_):
+            calls.append(('systemctl', unit, verb))
+            return 5 if unit == lc.RUNTIME_UNIT else 0
+
+        def read(unit=lc.UNIT, timeout=120):
+            calls.append(('show', unit))
+            if unreadable is not None:
+                raise lc.LifecycleError(unreadable)
+            return state
+        with mock.patch.object(lc, 'systemctl', side_effect=fake), mock.patch.object(lc, 'unit_state', side_effect=read):
+            lc.stop_service()
+        return calls
+
+    def test_runtime_stop_failure_on_an_inactive_unit_continues(self):
+        # An interrupted copy stopped before the runtime link existed: nothing runs, so the update may go on.
+        inactive = {'ActiveState': 'inactive', 'SubState': 'dead', 'MainPID': 0, 'NRestarts': 0}
+        calls = self.stop_with_failing_runtime_stop(state=inactive)
+        self.assertEqual(calls, [('systemctl', lc.UNIT, ('stop',)), ('systemctl', lc.RUNTIME_UNIT, ('stop',)),
+                                 ('show', lc.RUNTIME_UNIT)])
+
+    def test_runtime_stop_failure_on_an_active_unit_raises(self):
+        # The same exit 5, but the unit is really running: the stop did not happen, so nothing may be replaced.
+        running = {'ActiveState': 'active', 'SubState': 'running', 'MainPID': 9, 'NRestarts': 0}
+        with self.assertRaisesRegex(lc.LifecycleError, 'systemctl stop of the runtime service failed; the service state is unknown'):
+            self.stop_with_failing_runtime_stop(state=running)
+
+    def test_runtime_stop_failure_with_unreadable_state_raises(self):
+        with self.assertRaisesRegex(lc.LifecycleError, 'runtime service failed and its state is unreadable'):
+            self.stop_with_failing_runtime_stop(unreadable='systemctl show exited 1; the unit state is unknown')
 
     def test_start_brings_the_runtime_up_before_the_controller(self):
         calls = []

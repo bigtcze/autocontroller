@@ -592,17 +592,26 @@ def service_active() -> bool:
 
 
 def stop_service(units=None):
-    """Idempotent: `systemctl stop` on an inactive unit succeeds, so it is always run before a swap.
+    """Stop the controller, then the managed runtime (issue #118). Both are stopped on every transition.
 
-    The controller stops first, then the managed runtime it depends on (issue #118). Both are stopped on every
-    transition, because the program files they run are swapped together. `units` (see tree_units) limits the
-    runtime stop to a tree that declares that unit; None keeps the V2 default.
+    The controller stop is strict: any failure raises. The runtime stop is always issued too, but a failure there is
+    tolerated when the runtime unit reads as inactive, because `systemctl stop` on a unit that does not exist (an
+    interrupted copy stopped before its link was created) fails with nothing running. A runtime unit that is still
+    active or activating, or whose state cannot be read, raises. `units` (see tree_units) limits the runtime stop to
+    a tree that declares that unit; None keeps the V2 default.
     """
     if systemctl('stop') != 0:
         raise LifecycleError('systemctl stop failed; the service state is unknown, nothing replaced')
     if units is not None and RUNTIME_UNIT not in units:
         return  # a v1.1.x tree has no runtime unit, so there is no runtime service to stop
-    if systemctl('stop', unit=RUNTIME_UNIT) != 0:
+    if systemctl('stop', unit=RUNTIME_UNIT) == 0:
+        return
+    try:
+        still_running = needs_stop(unit_state(RUNTIME_UNIT))
+    except LifecycleError as exc:
+        raise LifecycleError('systemctl stop of the runtime service failed and its state is unreadable '
+                             f'({exc}); the service state is unknown, nothing replaced') from exc
+    if still_running:
         raise LifecycleError('systemctl stop of the runtime service failed; the service state is unknown, nothing replaced')
 
 
@@ -2186,8 +2195,8 @@ def recover(target: Path, *, yes: bool = False, environ, ask=input, drain_timeou
                 ensure_database_compatible(target, incoming, 'recover')
         # Decision 1 (verifier M3): recover stops the controller, so a loaded apply or onboarding run refuses first.
         ensure_no_transient_unit('recover')
-        # The units the install holds now (the partial new set) are the ones to stop.
-        # The units the interrupted copy may have started are the install's own and the recorded set's (see tree_units).
+        # The units to stop are the install's own and the recorded set's: a copy may have started either. A unit the
+        # copy has not yet linked reads as inactive, and stop_service tolerates that (see stop_service).
         held_units = tree_units(_union_program(installed_program(target), attempted))
         was_active = _stop_after_drain(target, drain_timeout, sleep, clock, units=held_units)
         # The record says whether the service ran before the transition; a crash may have stopped it since.
