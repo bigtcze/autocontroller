@@ -825,6 +825,92 @@ class EngramPinGateTest(Base):
         self.assertIn('v1.0.0 -> v1.1.0', self.update(tag='v1.1.0'))
 
 
+class RollbackEngramGateTest(Base):
+    """#127 R9: rollback without --restore-state keeps the state, so the kept release's runtime.lock.json must pin an
+    Engram at least the active one. Refused before any stop. With --restore-state the state copy decides instead."""
+
+    def setUp(self):
+        super().setUp()
+        # A real update v1.0.0 -> v1.1.0 leaves the v1.0.0 tree in rollback/previous, the kept release a rollback reads.
+        self.update(tag='v1.1.0')
+        self.previous = self.world.install / 'rollback' / 'previous'
+        self.assertEqual(self.world.tag(), 'v1.1.0')
+        self.service.verbs.clear()  # only the refusals under test are asserted below
+
+    def set_active(self, version):
+        path = self.world.install / 'state' / 'memory' / 'active.json'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({'generation': 'gen-0123456789abcdef', 'version': version}))
+
+    def set_kept_lock(self, text):
+        (self.previous / 'runtime.lock.json').write_text(text)
+
+    def set_state_copy_flag(self, flag):
+        # Keep the real SNAPSHOT.json (program and absent lists, which rollback reads) and change only its copy flag.
+        path = self.previous / 'SNAPSHOT.json'
+        doc = json.loads(path.read_text(encoding='utf-8'))
+        doc['state_copy'] = flag
+        path.write_text(json.dumps(doc))
+
+    def test_active_engram_newer_than_the_kept_pin_refuses_rollback_before_any_stop(self):
+        self.set_active('v3.8.0')
+        self.set_kept_lock(json.dumps({'components': {'engram': {'tag': 'v3.7.2'}}}))
+        with self.assertRaisesRegex(lc.LifecycleError, 'rollback refused: Engram v3.8.0 is active but the kept release'):
+            self.rollback()
+        self.assertEqual(self.service.verbs, [], 'refused before any stop')
+        self.assertEqual(self.world.tag(), 'v1.1.0')
+
+    def test_refusal_suggests_restore_state_only_when_the_kept_release_has_a_copy(self):
+        self.set_active('v3.8.0')
+        self.set_kept_lock(json.dumps({'components': {'engram': {'tag': 'v3.7.2'}}}))
+        self.set_state_copy_flag(False)
+        with self.assertRaises(lc.LifecycleError) as no_copy:
+            self.rollback()
+        self.assertNotIn('--restore-state', str(no_copy.exception))
+        self.assertIn('rollback refused', str(no_copy.exception))
+        self.assertNotIn('update refused', str(no_copy.exception))
+        self.assertEqual(self.world.tag(), 'v1.1.0')
+
+    def test_a_kept_release_with_a_copy_is_named_for_restore_state(self):
+        self.set_active('v3.8.0')
+        self.set_kept_lock(json.dumps({'components': {'engram': {'tag': 'v3.7.2'}}}))
+        self.set_state_copy_flag(True)
+        # The flag claims a copy that is not on disk, so the rollback refuses on the Engram gate first (a flagged copy
+        # is named for --restore-state only when the gate itself refuses).
+        with self.assertRaisesRegex(lc.LifecycleError, '--restore-state'):
+            self.rollback()
+        self.assertEqual(self.world.tag(), 'v1.1.0')
+
+    def test_equal_or_older_active_engram_allows_rollback(self):
+        self.set_active('v3.7.2')
+        self.set_kept_lock(json.dumps({'components': {'engram': {'tag': 'v3.7.2'}}}))
+        self.assertIn('v1.1.0 -> v1.0.0', self.rollback())
+
+    def test_kept_release_without_a_lock_is_not_a_conflict(self):
+        # A kept release with no runtime.lock.json (a v1-style tree) is skipped by the gate, not refused. The gate reads
+        # the kept tree only, so it is called on a directory with no lock; the real rollback path is covered above.
+        self.set_active('v3.8.0')
+        no_lock = Path(tempfile.mkdtemp(prefix='kept-nolock-'))
+        self.addCleanup(shutil.rmtree, no_lock, True)
+        lc._rollback_engram_gate(self.world.install, no_lock, 'v1.0.0')  # no raise: allowed
+
+    def test_unreadable_kept_lock_refuses_before_any_stop(self):
+        self.set_active('v3.7.2')
+        self.set_kept_lock('{not json')
+        with self.assertRaisesRegex(lc.LifecycleError, 'rollback refused: the kept release.*unreadable runtime.lock.json'):
+            self.rollback()
+        self.assertEqual(self.service.verbs, [])
+        self.assertEqual(self.world.tag(), 'v1.1.0')
+
+    def test_restore_state_path_is_not_gated_by_the_engram_pin(self):
+        # With --restore-state the kept release's state copy is what comes back, so this gate does not run: the rollback
+        # with the copy proceeds even though the active Engram is newer than the kept pin.
+        self.set_active('v3.8.0')
+        self.set_kept_lock(json.dumps({'components': {'engram': {'tag': 'v3.7.2'}}}))
+        self.assertIn('v1.1.0 -> v1.0.0', self.rollback(restore_state=True))
+        self.assertEqual(self.world.tag(), 'v1.0.0')
+
+
 class DowngradeTest(Base):
     def setUp(self):
         super().setUp()

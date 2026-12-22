@@ -1546,6 +1546,44 @@ def engram_pin_gate(target: Path, stage_src: Path, tag: str):
                              'release that pins Engram >= ' + active_tag + ' instead')
 
 
+def _rollback_engram_gate(target: Path, previous: Path, tag: str | None):
+    """#127 R9: rollback without --restore-state keeps the active Engram, so the kept release must pin an Engram at least
+    that new. The active generation is state/memory/active.json; the pin is the kept release's runtime.lock.json.
+    No active.json is not a conflict. No runtime.lock.json (a release without a lock) is skipped. A lock that is present
+    but unreadable, or names no Engram pin, refuses. Messages say rollback and suggest --restore-state only when the
+    kept release has a state copy. Reads only, before any stop."""
+    active_path = target / 'state' / 'memory' / 'active.json'
+    if not _present(active_path):
+        return
+    active_doc = _read_json(active_path)
+    active_tag = active_doc.get('version') if isinstance(active_doc, dict) else None
+    active = _engram_version_tuple(active_tag)
+    if active is None:
+        raise LifecycleError(f'rollback refused: state/memory/active.json names no readable Engram version '
+                             f'({active_tag!r}); nothing was stopped or changed')
+    lock_path = previous / RUNTIME_LOCK
+    if not _present(lock_path):
+        return
+    lock = _read_json(lock_path)
+    try:
+        pinned_tag = lock['components']['engram']['tag'] if isinstance(lock, dict) else None
+    except (KeyError, TypeError):
+        pinned_tag = None
+    pin = _engram_version_tuple(pinned_tag)
+    if pin is None:
+        raise LifecycleError(f'rollback refused: the kept release {tag or "unknown"} has an unreadable runtime.lock.json '
+                             f'(no Engram pin); nothing was stopped or changed')
+    if active > pin:
+        snap = _read_json(previous / SNAPSHOT_RECORD)
+        hint = ''
+        if isinstance(snap, dict) and snap.get('state_copy') is True:
+            hint = ('; rerun with --restore-state to put that release\'s controller state back from its copy '
+                    '(local work and data since the update are lost)')
+        raise LifecycleError(f'rollback refused: Engram {active_tag} is active but the kept release {tag or "unknown"} '
+                             f'pins Engram {pinned_tag}; the state may not be readable by that release; nothing was '
+                             f'stopped or changed{hint}')
+
+
 def _is_v2(tag: str | None) -> bool:
     """True for a V2 release tag (>= v2.0.0). The floor is enforced for every V2 target."""
     parsed = releases.version(tag)
@@ -2140,6 +2178,10 @@ def _rollback_locked(target: Path, previous: Path, *, drain_timeout, health_seco
     state_source = None
     if restore_state:
         state_source = _previous_state_copy(previous)
+    else:
+        # #127 R9: without --restore-state the state stays as it is, so the kept release must still read the active
+        # Engram. Refused before any stop.
+        _rollback_engram_gate(target, previous, target_tag)
     # #127 V2 2d: a leftover request is removed in _transition, after the stop and its refusal checks, so a refused
     # rollback keeps it (item 6). A rollback that proceeds runs the previous controller, which ignores the request.
     warnings = _transition(target, 'rollback', previous, prev_program, source_absent=prev_absent,
