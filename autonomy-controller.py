@@ -2631,6 +2631,9 @@ class ProjectWorker:
                 if previous:
                     prompt += ("\nPrevious selection attempt could not be applied: "
                                + previous[:250] + "\nRecheck live state and choose a valid alternative or NO_ACTION.\n")
+                # F/D2: a paused selection stores no selection_head, so the stored checkpoint is unchanged on a pause.
+                if self.roles_unassigned_reason():
+                    return
                 if not self.has_marker():
                     checkpoint["selection_head"]=self.checkout_head()
                     self.save_checkpoint(checkpoint)
@@ -5496,6 +5499,10 @@ class ProjectWorker:
                                    resume_repair=checkpoint.get("pr_number") if checkpoint.get("repairing") else None)
                 if self.is_bootstrap(kind,number):
                     prompt+=bootstrap.prompt(self.base_branch,self.standard_version)
+                # #127 F/D2: a paused dispatch changes nothing. The roles check runs before the evidence is popped, so a
+                # refused run keeps the stored Oracle evidence; run_wrapper repeats the check as its backstop.
+                if self.roles_unassigned_reason():
+                    return
                 # A new agent pass may invalidate the stored Oracle evidence (B1).
                 if checkpoint.pop("review_evidence",None) is not None:
                     self.save_checkpoint(checkpoint)
@@ -5804,7 +5811,10 @@ class ProjectWorker:
                                    project_owner=self.project.owner,project_number=self.project.number,
                                    blocker_label=str(self.release_cfg.get("blocker_label",releases.RELEASE_BLOCKER_LABEL)))
                 if self.is_bootstrap(kind,number): prompt+=bootstrap.prompt(self.base_branch,self.standard_version)
-                # Same rule as the code phase (B1): a new agent pass may create newer Oracle sessions.
+                # Same rule as the code phase (B1): a new agent pass may create newer Oracle sessions. F/D2: a paused
+                # dispatch changes nothing first, so the stored evidence survives a refusal (see the code phase).
+                if self.roles_unassigned_reason():
+                    return
                 if checkpoint.pop("review_evidence",None) is not None:
                     self.save_checkpoint(checkpoint)
                 rc,tail=self.run_wrapper(prompt,kind,number,phase="repair")
