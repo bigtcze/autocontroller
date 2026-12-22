@@ -5856,15 +5856,20 @@ class ProjectWorker:
         hour, through notice) and returns its reason; None when nothing holds the project. Fails closed: if the
         request or the database cannot be read, the project waits too.
         """
+        # No request means nothing to hold, so the database is not opened (a project with no state yet runs as before).
+        # With a request, an unreadable database holds the project. It is logged directly, not through notice, which
+        # opens controller.db for writing and would raise the same failure again from inside the hold.
+        if not lifecycle.legacy_request_pending(self.state_home.parent):
+            return None
         try:
             store = storage.Store(self.state_home / storage.DB_NAME, readonly=True)
         except (storage.StorageError, sqlite3.Error, OSError) as exc:
-            self.notice("legacy-hold-store", f"legacy retirement state unreadable; project waits: {str(exc)[:160]}")
+            LOG.warning("%s: legacy retirement state unreadable; project waits: %s", self.name, str(exc)[:160])
             return "store unreadable"
         try:
             reason = lifecycle.legacy_hold(self.state_home.parent, store, self.name)
         except (storage.StorageError, sqlite3.Error, lifecycle.LifecycleError, KeyError, TypeError, ValueError) as exc:
-            self.notice("legacy-hold-read", f"legacy retirement state unreadable; project waits: {str(exc)[:160]}")
+            LOG.warning("%s: legacy retirement state unreadable; project waits: %s", self.name, str(exc)[:160])
             return "state unreadable"
         finally:
             store.close()

@@ -3553,6 +3553,15 @@ def process_legacy_request(state_dir: Path) -> list[str]:
     return lines
 
 
+def legacy_request_pending(target: Path) -> bool:
+    """True when a request file exists in any form (readable or not). Only a missing file is not pending.
+
+    A symlink or other unreadable entry counts as pending, so the caller goes on to the fail-closed read in legacy_hold.
+    """
+    path = legacy_request_path(target)
+    return path.exists() or path.is_symlink()
+
+
 def legacy_hold(target: Path, store: storage.Store, project: str) -> str | None:
     """Why a project's worker must not run the normal pending path (#127 V2 2d), or None.
 

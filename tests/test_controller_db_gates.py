@@ -240,6 +240,20 @@ class LegacyHoldTests(unittest.TestCase):
     def test_without_a_request_nothing_is_held(self):
         self.assertIsNone(self.worker.legacy_hold_reason())
 
+    def test_a_missing_database_holds_a_request_bearing_project_without_raising(self):
+        # Fail closed, and without a crash: a request names this project, but its database is gone. The hold must not
+        # reach notice(), which opens controller.db for writing and would raise the same error out of the gate.
+        import lifecycle
+        lifecycle.write_legacy_request(self.base, "a1b2c3d4e5f60718", [
+            {"name": "app", "execution_id": 1, "session_id": "ses_a", "started_at": 1000.0}])
+        self.worker.state_home.joinpath("controller.db").unlink()
+        self.assertEqual(self.worker.legacy_hold_reason(), "store unreadable")
+
+    def test_no_request_and_no_database_holds_nothing_and_opens_no_store(self):
+        # A project with no request never needs the database for the hold, so a missing controller.db is not a hold.
+        self.worker.state_home.joinpath("controller.db").unlink()
+        self.assertIsNone(self.worker.legacy_hold_reason())
+
 
 class BusyStoreDoesNotStopControllerTests(unittest.TestCase):
     """A busy or failing controller.db must not stop the controller: the checkpoint is retained and the loop continues.
