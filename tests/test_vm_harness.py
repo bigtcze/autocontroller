@@ -858,3 +858,192 @@ class HarnessPackagesSetupTests(TempDirTest):
         with mock.patch('sys.stderr', new_callable=io.StringIO), self.assertRaises(SystemExit) as caught:
             harness.main(['run', '--distro', 'debian-13', '--artifacts', str(self.dir / 'a')])
         self.assertEqual(caught.exception.code, 2)
+
+
+class FreshLifecycleStepOrderTests(unittest.TestCase):
+    """The fresh scenario order: packaged install first, the web lifecycle after repeated install, logs last."""
+
+    def test_packaged_release_is_staged_before_any_install_and_no_source_copy_remains(self):
+        names = [s.name for s in harness.fresh_steps()]
+        self.assertEqual(names[1], 'stage packaged v2.0.0 release archive for tester')
+        self.assertLess(names.index('stage packaged v2.0.0 release archive for tester'),
+                        names.index('c clean full install'))
+        self.assertFalse(any('transfer' in name or 'source tree' in name for name in names))
+
+    def test_web_lifecycle_runs_after_repeated_install_and_before_log_collection(self):
+        names = [s.name for s in harness.fresh_steps()]
+        i_index = names.index('i repeated install')
+        j_index = names.index('j collect logs')
+        web = [index for index, name in enumerate(names) if name.startswith('k ')]
+        self.assertEqual(len(web), 6)
+        self.assertTrue(all(i_index < index < j_index for index in web))
+        self.assertEqual(names[web[0]], 'k independence of web, controller and runtime units')
+        self.assertEqual(names[web[-1]], 'k web rollback to v2.0.0 through updates/rollback')
+        self.assertTrue(harness.fresh_steps()[-1].collect)
+
+
+class _FakeSsh:
+    """Records every guest call. Returns scripted stdout for each call, by the first argv word."""
+
+    def __init__(self, answers=None):
+        self.calls = []
+        self.answers = answers or {}
+
+    def run(self, user, remote, *, timeout, check=True, stdin=None):
+        argv = remote if isinstance(remote, list) else [remote]
+        self.calls.append({'user': user, 'argv': list(argv), 'stdin': stdin})
+        out = self.answers.get(argv[0], b'')
+        return subprocess.CompletedProcess(argv, 0, stdout=out, stderr=b'')
+
+
+class StagedArchiveTests(TempDirTest):
+    """step_stage_candidate_release: the guest copy is checked against the load_packages digest before extraction."""
+
+    def _ctx(self, archive_bytes: bytes, recorded_digest: str):
+        from vmtest import scenario
+        archive = self.dir / 'autocontroller-v2.0.0.tar.gz'
+        archive.write_bytes(archive_bytes)
+        record = {'tag': 'v2.0.0', 'archive': str(archive), 'sums': '', 'archive_sha256': recorded_digest,
+                  'sums_sha256': ''}
+        ctx = runner.Context(distro='debian-13', repo_root=ROOT, artifacts=self.dir)
+        ctx.data['packages'] = {'commit': 'a' * 40, 'candidates': [record], 'baseline': None}
+        return scenario, ctx
+
+    def test_digest_mismatch_in_the_guest_is_refused_before_extraction(self):
+        payload = b'release archive bytes\n'
+        scenario, ctx = self._ctx(payload, hashlib.sha256(payload).hexdigest())
+        ssh = _FakeSsh({'sha256sum': b'0' * 64 + b'  ' + scenario.CANDIDATE_ARCHIVE.encode() + b'\n'})
+        ctx.ssh = ssh
+        with self.assertRaisesRegex(ScenarioAbort, 'does not match the load_packages digest'):
+            scenario.step_stage_candidate_release(ctx)
+        self.assertFalse(any(call['argv'][:1] == ['sh'] and 'tar -xzf' in call['argv'][-1] for call in ssh.calls
+                             if call['argv'][0] == 'sh'))
+
+    def test_matching_digest_is_extracted_as_tester_into_the_release_dir(self):
+        payload = b'release archive bytes\n'
+        digest = hashlib.sha256(payload).hexdigest()
+        scenario, ctx = self._ctx(payload, digest)
+        ssh = _FakeSsh({'sha256sum': digest.encode() + b'  ' + scenario.CANDIDATE_ARCHIVE.encode() + b'\n'})
+        ctx.ssh = ssh
+        scenario.step_stage_candidate_release(ctx)
+        extracts = [c for c in ssh.calls if c['argv'][0] == 'sh' and 'tar -xzf' in c['argv'][-1]]
+        self.assertEqual(len(extracts), 1)
+        self.assertEqual(extracts[0]['user'], 'tester')
+        self.assertIn(scenario.CANDIDATE_RELEASE_DIR, extracts[0]['argv'][-1])
+        self.assertEqual({c['user'] for c in ssh.calls}, {'tester'})
+
+
+class GuestClientRequestShapeTests(unittest.TestCase):
+    """vmtest/guest/web_client.py against a local in-process 127.0.0.1 server: request shape and the secret rules."""
+
+    @classmethod
+    def setUpClass(cls):
+        import http.server
+        import importlib.util
+        import threading
+        spec = importlib.util.spec_from_file_location('web_client', GUEST / 'web_client.py')
+        cls.client = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.client)
+        cls.seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def _reply(self, status, body, cookie=None):
+                data = json.dumps(body).encode()
+                self.send_response(status)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(data)))
+                if cookie:
+                    self.send_header('Set-Cookie', f'autocontroller_session={cookie}; Path=/; HttpOnly')
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_POST(self):
+                length = int(self.headers.get('Content-Length', 0))
+                body = json.loads(self.rfile.read(length) or b'{}')
+                cls.seen.append(('POST', self.path, dict(self.headers), body))
+                if self.path.endswith('/login'):
+                    return self._reply(200, {'csrf_token': 'csrf-value-from-server'}, cookie='cookie-value-from-server')
+                if self.path.endswith('/updates/update'):
+                    return self._reply(202, {'unit': 'autocontroller-update.service', 'started': True})
+                self._reply(404, {'error': 'not_found'})
+
+            def do_GET(self):
+                cls.seen.append(('GET', self.path, dict(self.headers), None))
+                self._reply(200, {'installed': {'tag': 'v2.0.0'}, 'available': {'tag': 'v2.0.1'}})
+
+        cls.server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        cls.port = cls.server.server_address[1]
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def setUp(self):
+        type(self).seen.clear()
+        self.client.HOST = '127.0.0.1'
+        self.client.PORT = self.port
+
+    def test_update_posts_the_tag_with_csrf_cookie_and_json_type(self):
+        session = self.client.Session()
+        session.sign_in('correct-horse-battery')
+        status, body = session.request('POST', '/api/v1/updates/update', {'tag': 'v2.0.1'})
+        self.assertEqual((status, body['unit']), (202, 'autocontroller-update.service'))
+        method, path, headers, sent = type(self).seen[-1]
+        self.assertEqual((method, path, sent), ('POST', '/api/v1/updates/update', {'tag': 'v2.0.1'}))
+        self.assertEqual(headers.get('Content-Type'), 'application/json')
+        self.assertEqual(headers.get('X-CSRF-Token'), 'csrf-value-from-server')
+        self.assertEqual(headers.get('Cookie'), 'autocontroller_session=cookie-value-from-server')
+
+    def test_get_is_limited_to_the_allowlisted_read_paths(self):
+        with self.assertRaisesRegex(self.client.ClientError, 'not allowed'):
+            self.client.cmd_get('/api/v1/updates/update')
+
+    def test_secrets_never_appear_in_argv_or_in_the_printed_result(self):
+        argv = ['update', '--tag', 'v2.0.1']
+        secret = 'correct-horse-battery'
+        self.assertNotIn(secret, ' '.join(argv))
+        with mock.patch.object(self.client, 'read_password', return_value=secret), \
+                mock.patch('sys.stdout', new_callable=io.StringIO) as out:
+            self.assertEqual(self.client.main(argv), 0)
+        printed = out.getvalue()
+        self.assertNotIn(secret, printed)
+        self.assertNotIn('csrf-value-from-server', printed)
+        self.assertNotIn('cookie-value-from-server', printed)
+
+    def test_short_password_is_refused_before_any_request(self):
+        with mock.patch('sys.stdin', io.StringIO('short\n')):
+            with self.assertRaisesRegex(self.client.ClientError, 'shorter'):
+                self.client.read_password()
+
+
+class ScenarioSecretHandlingTests(unittest.TestCase):
+    """The web steps pass the password on stdin only, and step details carry no secret."""
+
+    def test_generated_password_goes_on_stdin_and_never_in_argv(self):
+        from vmtest import scenario_fresh
+        ctx = runner.Context(distro='debian-13', repo_root=ROOT, artifacts=Path(tempfile.mkdtemp(prefix='vmtest-unit-')))
+        ssh = _FakeSsh({'python3': json.dumps({'authenticated': True}).encode()})
+        # The token file exists before setup and is gone after it: answered by the command text.
+        answers = iter([b'yes\n', b'no\n'])
+        original_run = ssh.run
+
+        def run(user, remote, **kwargs):
+            if isinstance(remote, list) and remote[:1] == ['sh']:
+                return subprocess.CompletedProcess(remote, 0, stdout=next(answers), stderr=b'')
+            return original_run(user, remote, **kwargs)
+
+        ssh.run = run
+        ctx.ssh = ssh
+        detail = scenario_fresh.step_web_sign_in(ctx)
+        password = ctx.data['web_password']
+        setup = [c for c in ssh.calls if c['argv'][:2] == ['python3', scenario_fresh.CLIENT]]
+        self.assertEqual(len(setup), 1)
+        self.assertEqual(setup[0]['stdin'], (password + '\n').encode())
+        self.assertFalse(any(password in ' '.join(c['argv']) for c in ssh.calls))
+        self.assertNotIn(password, detail)
