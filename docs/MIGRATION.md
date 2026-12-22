@@ -52,13 +52,16 @@ kept and what is not migrated.
    Use `autocontroller roles list` to see the roles. You can instead set one default `model` in the managed
    OpenCode configuration (`state/runtime/config/opencode.json`), which covers every role without its own model.
 
-   If a task starts before a role has a model, its run stops with exit status 78 and keeps its pending record. The
-   task does not complete. Once you assign the model, restart the runtime (`autocontroller-runtime.service`), and the
-   next run continues the same task in the same session. The test measured this with the pinned OpenCode and a local
-   model fixture, restarting the test runtime; the restart on a real install is the operator step above, not a
-   measured one. The delay
-   before the next attempt grows with each failure, up to `retry_max_seconds` in `config.json` (default 14400
-   seconds); see [CONFIGURATION.md](CONFIGURATION.md).
+   Until every role has a model, paid work pauses. Nothing is started: the controller refuses the run with exit
+   status 76 before any marker, session or model request. The pause is not a failure: no retry is counted and no
+   failure is recorded. The controller logs one notice per hour, naming the roles without a model. Release AI calls
+   (the decision, version and release notes) pause the same way. Deterministic release work continues.
+
+   After you assign the models, paid work resumes on a later controller cycle. The controller reads the role rows
+   for each run, so the pause lifts without an edit to the configuration. The OpenCode server, however, serves the
+   agent definitions it was started with, and the run verifies that the served models match the rows. Restart the
+   runtime (`autocontroller-runtime.service`) after you assign the models, so the served definitions match the rows;
+   until then the verification refuses paid runs.
 2. **Sign in to your AI providers again.** Provider sign-in is not migrated. Configure each provider in the web setup
    or the management interface.
 3. **Add your personal MCP servers again** if you use any. They are not migrated.
