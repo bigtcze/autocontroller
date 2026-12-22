@@ -393,7 +393,15 @@ class V11PendingWorkAcceptanceTests(unittest.TestCase):
         return w
 
     def test_pending_v11_checkpoints_through_activation_and_the_worker_migration(self):
-        store = self.activate()
+        # #127: the activation logs each import note as a warning, so the dropped release checkpoint is visible.
+        with self.assertLogs('autonomous-dev', level='WARNING') as logs:
+            store = self.activate()
+        dropped_warnings = [line for line in logs.output if 'dropped legacy' in line]
+        self.assertEqual(len(dropped_warnings), 1, logs.output)
+        self.assertIn('controller.db import', dropped_warnings[0])
+        self.assertIn('approval-app:', dropped_warnings[0])
+        self.assertIn('release-approval', dropped_warnings[0])
+        self.assertNotIn('code-app', dropped_warnings[0])
         with store.read() as conn:
             self.assertEqual(storage.user_version(conn), storage.SCHEMA_VERSION)
         # 1. The activation build imports the three checkpoints in their V1.1 phases.
@@ -414,7 +422,7 @@ class V11PendingWorkAcceptanceTests(unittest.TestCase):
                           'a release-approval checkpoint is dropped by the import, not resumed')
         self.assertNotIn('issue:12', approval_worker.retry_map(), 'its retry key is cleared with it')
         self.assertIsNone(approval_worker.migrate_legacy_release(None))
-        # #127 slice 2 item 4: the drop is reported once, through the activation's import summary, naming the project
+        # #127: the drop is reported once, through the activation's import summary, naming the project
         # and what was dropped. The summary is persisted in meta.import_summary, and only the approval project drops.
         with store.read() as conn:
             persisted = json.loads(conn.execute('SELECT import_summary FROM meta WHERE id = 1').fetchone()[0])

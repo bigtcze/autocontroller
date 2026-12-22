@@ -2596,7 +2596,7 @@ class DecisionQuotaEvidence(DecisionCallIsToolless):
 
 
 class ReleaseAiModelAndRoleGate(DecisionCallIsToolless):
-    """#127 slice 2 item 3: release AI calls pause without a paid call when no model may run them, never count a
+    """#127: release AI calls pause without a paid call when no model may run them, never count a
     retry or failure, and always pass an operator-chosen model (never OpenCode's own default)."""
 
     def _argv(self) -> list:
@@ -2636,13 +2636,26 @@ class ReleaseAiModelAndRoleGate(DecisionCallIsToolless):
         self.assertEqual(self._model_arg(), 'example-provider/managed-default')
 
     def test_no_usable_model_pauses_without_a_call_or_failure(self):
+        # The no-usable-model branch of release_ai_pause, reached with the role check passing (roles_unassigned_reason
+        # returns None) so only the model branch can pause. Through the real caller (release_decision_for, which is
+        # the decision caller). The fake opencode would record any call, and a retry or failure would be a row.
         self.glob.pop('release_decision_model', None)
         cdb.clear_roles(self.state / storage.DB_NAME)
         cdb.assign_roles(self.state / storage.DB_NAME, model='example-provider/big', roles=['fixer'])
-        with self._no_managed_model():
+        facts = {'baseline': 'v1.2.3', 'unreleased': [], 'commits_ahead': 1}
+        with self._no_managed_model(), \
+                mock.patch.object(ctl.ProjectWorker, 'roles_unassigned_reason', return_value=None), \
+                mock.patch.object(ctl.ProjectWorker, 'ai_text', side_effect=AssertionError('no paid call')) as ai:
             self.assertIsNone(self.worker.decision_model_ref())
+            self.assertTrue(self.worker.release_ai_pause(), 'the model branch pauses the release calls')
+            self.assertIsNone(self.worker.release_decision_for({}, facts, True))
+        ai.assert_not_called()
         self.assertFalse(self.record.exists(), 'no decision call was made')
         self.assertFalse(self.worker.retry_map().get('release:0'), 'no retry or failure was counted')
+        notice = self.worker.db.load_notices(self.worker.name).get('release-ai-model')
+        self.assertIsNotNone(notice, 'the no-usable-model pause writes its notice')
+        self.assertIn('no usable model', notice['message'])
+        self.assertIn('release_decision_model', notice['message'])
 
     def test_unassigned_roles_pause_release_ai_without_a_call_or_failure(self):
         self.glob.pop('release_decision_model', None)
@@ -2699,6 +2712,139 @@ class ReleaseAiModelAndRoleGate(DecisionCallIsToolless):
         with mock.patch.object(ctl.ProjectWorker, 'release_ai_pause', side_effect=AssertionError('not consulted')):
             self.assertIsNone(self.worker.release_decision_for({}, {'baseline': 'v1', 'unreleased': [],
                                                                    'commits_ahead': 0}, False))
+
+
+class ReleaseQuotaResolverModel(unittest.TestCase):
+    """#127: an unresolved release-decision block clears through the same effective model a release call passes.
+
+    The release resolver follows release_decision_ref (configured, else orchestrator row, else managed default) at
+    resolution time, and the block still clears only after that model's own probe succeeds. The paid resolver is
+    never the release resolver."""
+
+    MODEL = ('example-provider', 'orchestrator-pick', 'default')
+
+    def setUp(self):
+        tmp = Path(tempfile.mkdtemp(prefix='release-resolver-'))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.state = tmp / 'state'
+        self.state.mkdir(mode=0o700)
+        self.db = self.state / storage.DB_NAME
+        cdb.ensure_db(self.db)
+        self.managed = mock.patch.object(ctl.managed_runtime, 'read_managed_config',
+                                         return_value=(None, {'mcp': {'servers': {}}}))
+        self.managed_mock = self.managed.start()
+        self.addCleanup(self.managed.stop)
+
+    def _resolve(self, config):
+        return ctl._release_model_resolver(self.state, config)()
+
+    def test_unset_model_with_an_orchestrator_row_resolves_to_that_model(self):
+        cdb.clear_roles(self.db)
+        cdb.assign_roles(self.db, model='example-provider/orchestrator-pick', roles=['orchestrator'])
+        self.assertEqual(self._resolve({}), self.MODEL)
+
+    def test_model_ids_with_a_slash_resolve_for_roles_and_managed_defaults(self):
+        cdb.clear_roles(self.db)
+        cdb.assign_roles(self.db, model='example-provider/vendor/slashed-model', roles=['orchestrator'])
+        self.assertEqual(self._resolve({}), ('example-provider', 'vendor/slashed-model', 'default'))
+        cdb.clear_roles(self.db)
+        self.managed_mock.return_value = (None, {'model': 'example-provider/vendor/managed-slash'})
+        self.assertEqual(self._resolve({}), ('example-provider', 'vendor/managed-slash', 'default'))
+
+    def test_unset_model_with_no_orchestrator_row_resolves_to_the_managed_default(self):
+        cdb.clear_roles(self.db)
+        self.managed_mock.return_value = (None, {'model': 'example-provider/managed-default'})
+        self.assertEqual(self._resolve({}), ('example-provider', 'managed-default', 'default'))
+
+    def test_configured_model_wins_over_the_orchestrator_row(self):
+        cdb.clear_roles(self.db)
+        cdb.assign_roles(self.db, model='example-provider/orchestrator-pick', roles=['orchestrator'])
+        self.assertEqual(self._resolve({'release_decision_model': 'acme/decider'}), ('acme', 'decider', 'default'))
+
+    def test_no_readable_model_stays_blocked(self):
+        # No orchestrator row and no managed default: the resolver answers None, so the block stays.
+        cdb.clear_roles(self.db)
+        self.assertIsNone(self._resolve({}))
+
+    def test_unreadable_managed_config_stays_blocked(self):
+        cdb.clear_roles(self.db)
+        self.managed_mock.side_effect = ctl.managed_runtime.ManagedRuntimeError('managed config cannot be read')
+        self.assertIsNone(self._resolve({}))
+
+    def test_unreadable_database_stays_blocked(self):
+        # A database that cannot be read has no role rows; with no managed default, the answer is None.
+        self.db.write_bytes(b'not a sqlite database')
+        self.assertIsNone(self._resolve({}))
+
+    def test_the_resolved_model_is_read_at_resolution_time_not_captured_at_startup(self):
+        cdb.clear_roles(self.db)
+        resolver = ctl._release_model_resolver(self.state, {})
+        self.assertIsNone(resolver())
+        cdb.assign_roles(self.db, model='example-provider/late-pick', roles=['orchestrator'])
+        self.assertEqual(resolver(), ('example-provider', 'late-pick', 'default'))
+
+    def test_the_unset_model_block_clears_only_after_that_models_probe(self):
+        # End to end on the real coordinator: an unresolved release block with no configured model resolves to the
+        # orchestrator model, then needs that model's own probe to succeed before admission opens.
+        import threading
+        from ai_quota import QuotaCoordinator
+        cdb.clear_roles(self.db)
+        cdb.assign_roles(self.db, model='example-provider/orchestrator-pick', roles=['orchestrator'])
+        now = [1000.0]
+        coord = QuotaCoordinator(self.db, threading.Lock(), clock=lambda: now[0],
+                                 session_id_factory=iter(f'ses_{i}' for i in range(1, 99)).__next__,
+                                 turn_id_factory=iter(f'msg_{i}' for i in range(1, 99)).__next__,
+                                 release_model_resolver=ctl._release_model_resolver(self.state, {}))
+        self.addCleanup(coord.close)
+        coord.report_unresolved('release-decision:app', 'ses_1', ['ses_1'])
+        adapter = _ProbeAdapter()
+        self.assertEqual(coord.tick(adapter), 'submitted')
+        self.assertEqual({sub[0] for sub in adapter.submissions}, {self.MODEL})
+        self.assertTrue(coord.blocked(), 'the resolved model is only a pending probe: admission stays closed')
+        sub = adapter.submissions[-1]
+        adapter.finish(sub, 'succeeded', response_provider=self.MODEL[0], response_model=self.MODEL[1],
+                       response_variant=self.MODEL[2], response_turn_id=sub[2])
+        self.assertEqual(coord.tick(adapter), 'cleared')
+        self.assertFalse(coord.blocked())
+
+    def test_the_paid_resolver_never_resolves_a_release_block(self):
+        # The release resolver is separate from the paid one: a configured paid model is not used for release.
+        from ai_quota import QuotaCoordinator
+        import threading
+        cdb.clear_roles(self.db)
+        cdb.assign_roles(self.db, model='example-provider/orchestrator-pick', roles=['orchestrator'])
+        coord = QuotaCoordinator(self.db, threading.Lock(),
+                                 legacy_model_resolver=lambda: ('paid', 'agent-model', 'default'))
+        self.addCleanup(coord.close)
+        coord.report_unresolved('release-decision:app', 'ses_1', ['ses_1'])
+        coord._resolve_legacy()
+        self.assertTrue(coord.blocked())
+        self.assertEqual(coord.models(), [], 'no paid model was attributed to the release block')
+
+
+class _ProbeAdapter(object):
+    """Minimal probe adapter for the coordinator's single-probe path (mirrors test_ai_quota.Adapter)."""
+
+    def __init__(self):
+        self.sessions = {}
+        self.submissions = []
+
+    def ensure_session(self, model, session_id):
+        self.sessions.setdefault(session_id, {})
+
+    def reconcile(self, model, session_id, turn_id):
+        return self.sessions.get(session_id, {}).get(turn_id, {'state': 'absent'})
+
+    def preflight(self, model, session_id, turn_id):
+        return None
+
+    def submit(self, model, session_id, turn_id):
+        self.submissions.append((model, session_id, turn_id))
+        self.sessions.setdefault(session_id, {})[turn_id] = {'state': 'active'}
+
+    def finish(self, submission, outcome, **evidence):
+        model, session_id, turn_id = submission
+        self.sessions[session_id][turn_id] = {'state': 'terminal', 'outcome': outcome, **evidence}
 
 
 class DecisionAgentMode(unittest.TestCase):

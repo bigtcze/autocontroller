@@ -202,13 +202,43 @@ def _split_model_ref(value) -> tuple[str,str] | None:
     return (provider_id,model_id) if provider_id and model_id else None
 
 
-def _configured_release_model(config: dict) -> tuple[str,str,str] | None:
-    """The configured provider/model as an explicit (provider, model, default variant), or None when unset or malformed."""
-    value=config.get("release_decision_model")
-    if not isinstance(value,str) or value.count("/")!=1:
+def release_decision_ref(state_home: Path, config: dict) -> str | None:
+    """The provider/model every release AI call runs on, or None when no usable model exists (#127).
+
+    release_decision_model when the operator set it; otherwise the orchestrator role's model in controller.db;
+    otherwise the managed config's default model. Read at call time. Fails closed: an unreadable database or
+    managed config gives None, never a guess. ProjectWorker.decision_model_ref and the release quota resolvers
+    both use this one rule, so the model a release call passes is the model its quota block clears through.
+    """
+    configured = config.get("release_decision_model")
+    if configured:
+        return str(configured) if _split_model_ref(str(configured)) else None
+    try:
+        role = storage.read_role_models(Path(state_home) / storage.DB_NAME).get("orchestrator") or {}
+        if _split_model_ref(role.get("model")):
+            return str(role["model"])
+        _raw, managed = managed_runtime.read_managed_config(Path(state_home).parent)
+    except (managed_runtime.ManagedRuntimeError, OSError, ValueError, TypeError):
         return None
-    provider_id,model_id=value.split("/",1)
-    return (provider_id,model_id,ai_quota.DEFAULT_VARIANT) if provider_id and model_id else None
+    default = managed.get("model")
+    return str(default) if _split_model_ref(default) else None
+
+
+def _release_model_identity(state_home: Path, config: dict) -> tuple[str,str,str] | None:
+    """The effective release model as the quota identity (provider, model, variant), or None to stay blocked.
+
+    The variant is the default: a release call never names one (release_decision_model forbids variants).
+    """
+    ref = release_decision_ref(state_home, config)
+    parts = _split_model_ref(ref)
+    return (parts[0], parts[1], ai_quota.DEFAULT_VARIANT) if parts else None
+
+
+def _release_model_resolver(state_home: Path, config: dict):
+    """A release-only resolver read at resolution time (not captured at startup). Never resolves a paid agent."""
+    def resolve():
+        return _release_model_identity(state_home, config)
+    return resolve
 
 
 def quota_gate(state_home: Path, config: dict, workers: list, lock: threading.Lock):
@@ -227,12 +257,11 @@ def quota_gate(state_home: Path, config: dict, workers: list, lock: threading.Lo
                                project_sources=project_sources)
     paid_agent=config.get("agent","orchestrator")
     paid_directories=[Path(p["directory"]).expanduser() for p in workers if p.get("directory")]
-    # Release-decision identities resolve only from the configured decision model, never the paid agent.
-    release_model=_configured_release_model(config)
+    # Release-decision identities resolve only from the effective release model (release_decision_ref), never the paid agent.
     quota=quota_coordinator(state_home,lock,
                             legacy_model_resolver=lambda: probe_adapter.paid_agent_model(
                                 paid_agent,paid_directories),
-                            release_model_resolver=(lambda: release_model) if release_model else None)
+                            release_model_resolver=_release_model_resolver(state_home,config))
     probe_adapter.route_scope=quota.evidence_sources
     return quota,probe_adapter
 
@@ -1614,9 +1643,8 @@ class ProjectWorker:
         self.global_cfg=global_cfg
         self.stop=stop
         self.state_home=Path(global_cfg["state_dir"]).expanduser().resolve()
-        release_model=_configured_release_model(global_cfg)
         self.quota=quota_coordinator(self.state_home,quota_lock,
-                                     release_model_resolver=(lambda: release_model) if release_model else None)
+                                     release_model_resolver=_release_model_resolver(self.state_home,global_cfg))
         # The install's lifecycle.lock; tests point it at a temp lock they hold.
         self.lock_path=INSTALL_ROOT_LOCK
         self.park_poll=PARK_POLL_SECONDS
@@ -4422,21 +4450,10 @@ class ProjectWorker:
         otherwise the managed config's default model. The call never falls back to OpenCode's own default, which
         the operator did not choose.
         """
-        configured=self.global_cfg.get("release_decision_model")
-        if configured:
-            return str(configured) if _split_model_ref(str(configured)) else None
-        role=storage.read_role_models(self.state_home/storage.DB_NAME).get("orchestrator") or {}
-        if _split_model_ref(role.get("model")):
-            return str(role["model"])
-        try:
-            _raw,managed=managed_runtime.read_managed_config(self.state_home.parent)
-        except (managed_runtime.ManagedRuntimeError,OSError,ValueError,TypeError):
-            return None
-        default=managed.get("model")
-        return str(default) if _split_model_ref(default) else None
+        return release_decision_ref(self.state_home,self.global_cfg)
 
     def release_ai_pause(self) -> bool:
-        """#127 slice 2 item 3: release AI calls (decision, version, notes) wait while no paid run may start.
+        """#127: release AI calls (decision, version, notes) wait while no paid run may start.
 
         An unassigned native role pauses them through roles_unassigned_reason (one notice per hour). So does a release
         model that is not usable. No call is made and no retry or failure is recorded. Deterministic release work
@@ -5951,7 +5968,8 @@ class ProjectWorker:
         self.notice("roles-unassigned",
                     f"paid work paused until models are assigned: {reason}. "
                     "Assign each role with `autocontroller roles set ROLE MODEL` (or set a default model in the "
-                    "managed config); work resumes on the next cycle.")
+                    "managed config), then restart the runtime (`systemctl --user restart autocontroller-runtime.service`): "
+                    "the served agents must match the assignment, or paid runs are refused as unverified.")
         return reason
 
     def legacy_hold_reason(self) -> str | None:
@@ -6494,7 +6512,7 @@ def activate_in_process(state_dir: Path, config: dict, lock_path: Path | None = 
         import_roles = built is not None
         if built is not None:
             LOG.info("controller.db built from legacy state: %s project(s) imported", built.get("projects", 0))
-            # #127 slice 2 item 4: an import drop is reported, not silent (e.g. a legacy release checkpoint dropped).
+            # #127: an import drop is reported, not silent (e.g. a legacy release checkpoint dropped).
             for note in built.get("notes", []):
                 LOG.warning("controller.db import: %s", note)
         else:

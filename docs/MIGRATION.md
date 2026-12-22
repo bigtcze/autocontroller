@@ -57,11 +57,21 @@ kept and what is not migrated.
    failure is recorded. The controller logs one notice per hour, naming the roles without a model. Release AI calls
    (the decision, version and release notes) pause the same way. Deterministic release work continues.
 
-   After you assign the models, paid work resumes on a later controller cycle. The controller reads the role rows
-   for each run, so the pause lifts without an edit to the configuration. The OpenCode server, however, serves the
-   agent definitions it was started with, and the run verifies that the served models match the rows. Restart the
-   runtime (`autocontroller-runtime.service`) after you assign the models, so the served definitions match the rows;
-   until then the verification refuses paid runs.
+   Assign the models, then restart the runtime straight away:
+
+   ```sh
+   systemctl --user restart autocontroller-runtime.service
+   ```
+
+   The OpenCode server serves the agent definitions it was started with, and each paid run checks that those served
+   models match the role rows. Restarting the runtime makes the served definitions match the assignment, and paid work
+   then resumes on a later controller cycle.
+
+   If you skip the restart, the first paid run after the assignment is refused by that check, not paused. The
+   wrapper exits with status 78 (not 76), which the controller counts as a failed attempt. Each further attempt waits
+   longer, up to `retry_max_seconds` in `config.json` (default 14400 seconds). Restarting the runtime then lets the
+   next attempt pass. The release AI calls (the decision, version and release notes) run their own `opencode run
+   --standalone` with an inline configuration, and pass the model on each call, so they do not need the restart.
 2. **Sign in to your AI providers again.** Provider sign-in is not migrated. Configure each provider in the web setup
    or the management interface.
 3. **Add your personal MCP servers again** if you use any. They are not migrated.
