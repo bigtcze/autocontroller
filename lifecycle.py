@@ -1874,8 +1874,30 @@ def update(target: Path, repo: str, *, gh, tag: str | None = None, yes: bool = F
                         'OpenCode session history is NOT migrated; the flag confirmed those sessions are stopped (one '
                         'left running could work on the same checkout); each task restarts in a new managed session '
                         'from its checkpoint' if legacy else '')
-        return (f'updated {before or "unknown"} -> {stage["tag"]}{link_notes}{retired_note}'
+        migration_note = _v2_migration_note() if _is_pre_v2(before) and _is_v2(stage['tag']) else ''
+        return (f'updated {before or "unknown"} -> {stage["tag"]}{link_notes}{retired_note}{migration_note}'
                 + _web_restart_note(target))
+
+
+def _is_pre_v2(tag: str | None) -> bool:
+    """True for an installed release older than V2 (a v1.x tag). An unknown installed tag is not a v1.x release."""
+    parsed = releases.version(tag)
+    return parsed is not None and parsed < (2, 0, 0)
+
+
+def _v2_migration_note() -> str:
+    """#127 slice 2 step 3: what a v1.x -> V2 update keeps, converts and does not migrate. Printed on every such
+    update, with or without --retire-legacy-sessions. It never claims the OMO import succeeded: the import runs at
+    the first start and is skipped when its file is unreadable or a role is invalid. Read-only text."""
+    return ('\nmigration to V2 (see docs/MIGRATION.md):'
+            '\n  kept: projects, settings, checkpoints and memory.'
+            '\n  role models and variants are imported from the OMO Slim config at the first start when that file is '
+            'readable; a role whose model is not valid is skipped.'
+            '\n  NOT migrated: provider sign-in, personal MCP servers and OpenCode session history.'
+            '\n  your personal OpenCode and OMO configuration was not changed.'
+            '\n  set up the web service with the one-time token in state/web/setup-token (its path only; the value is '
+            'never printed here).'
+            '\n  check the result with `autocontroller status`; it lists native roles that still have no model.')
 
 
 RESTORE_STATE_CONFIRMATION = ('Roll back to the previous release and put back its controller state: local work and data '

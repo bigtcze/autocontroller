@@ -724,6 +724,39 @@ class V2FloorTest(Base):
         self.assertEqual(self.service.verbs, [])
         self.assertEqual(self.world.tag(), 'v1.0.0')
 
+    def test_a_v1_1_to_v2_update_always_says_what_migrates_and_what_does_not(self):
+        # #127 slice 2 step 3: the migration section is printed on every V1.1 -> V2 update, with or without
+        # --retire-legacy-sessions. It never claims the OMO import succeeded.
+        self.world.install_version('v1.1.0', self.world.commits['v1.1.0'])
+        self.world.gh.publish('v2.0.0', self.world.commits['v1.1.0'])
+        result = self.update(tag='v2.0.0')
+        self.assertIn('v1.1.0 -> v2.0.0', result)
+        self.assertIn('migration to V2 (see docs/MIGRATION.md)', result)
+        self.assertIn('kept: projects, settings, checkpoints and memory', result)
+        self.assertIn('role models and variants are imported from the OMO Slim config at the first start', result)
+        self.assertIn('NOT migrated: provider sign-in, personal MCP servers and OpenCode session history', result)
+        self.assertIn('your personal OpenCode and OMO configuration was not changed', result)
+        self.assertIn('state/web/setup-token', result)
+        self.assertIn('autocontroller status', result)
+        self.assertNotIn('imported successfully', result)
+        self.assertNotIn('import succeeded', result)
+
+    def test_the_migration_section_names_the_setup_token_path_only_not_its_value(self):
+        self.world.install_version('v1.1.0', self.world.commits['v1.1.0'])
+        self.world.gh.publish('v2.0.0', self.world.commits['v1.1.0'])
+        token_path = self.world.install / 'state' / 'web' / 'setup-token'
+        token_path.parent.mkdir(parents=True, exist_ok=True)
+        token_path.write_text('SECRET-TOKEN-VALUE\n', encoding='utf-8')
+        result = self.update(tag='v2.0.0')
+        self.assertIn('state/web/setup-token', result)
+        self.assertNotIn('SECRET-TOKEN-VALUE', result)
+
+    def test_a_v1_0_to_v1_1_update_shows_no_migration_section(self):
+        # The section is for the V2 target only: a v1.x -> v1.x update keeps its existing result.
+        result = self.update(yes=True)
+        self.assertIn('v1.0.0 -> v1.1.0', result)
+        self.assertNotIn('migration to V2', result)
+
     def test_a_v2_target_is_allowed_from_v1_1_x_without_the_flag(self):
         self.world.install_version('v1.1.0', self.world.commits['v1.1.0'])
         self.world.gh.publish('v2.0.0', self.world.commits['v1.1.0'])
@@ -1422,6 +1455,14 @@ class LegacyUpdateTest(Base):
         self.assertIn('start', self.service.verbs[verbs_before:],
                       'an activating V2 unit is stopped and the restored V1.1 controller is started by the rollback')
         self.assertTrue(self.service.is_active(), 'the restored V1.1 controller is running after the rollback')
+
+    def test_the_migration_section_shows_with_the_retire_flag_and_does_not_repeat_its_note(self):
+        self.world.install_version('v1.1.0', self.world.commits['v1.1.0'])
+        self.world.gh.publish('v2.0.0', self.world.commits['v1.1.0'])
+        self.seed_marker('alpha')
+        result = self.update(tag='v2.0.0', retire_legacy_sessions=True, yes=True)
+        self.assertIn('migration to V2 (see docs/MIGRATION.md)', result)
+        self.assertEqual(result.count('NOT migrated'), 2, 'the retired-sessions note and the migration section, once each')
 
     def test_a_successful_flagged_update_result_states_that_history_is_not_migrated(self):
         # #127 V2 2d item 3: with --yes there is no confirmation to read, so the result itself must say it.
