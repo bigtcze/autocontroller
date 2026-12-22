@@ -913,6 +913,69 @@ def remove_unit_links(unit_dir: Path, target: Path, names) -> None:
             link.unlink()
 
 
+WANTS_DIR = 'default.target.wants'  # where `systemctl --user enable` links a unit for the user's default target
+
+
+def _owned_wants_link(wants: Path, unit_dir: Path, unit: str, target: Path) -> bool:
+    """An enablement link is ours when it resolves into this install. Once its unit link is gone it dangles, and it is
+    still ours when it names this install's own unit path (the path `enable` was given), exactly."""
+    if _owned_link(wants, target):
+        return True
+    if os.path.lexists(unit_dir / unit) or not wants.is_symlink():
+        return False  # a unit link that is present decides for the enablement link through it, never this fallback
+    return os.readlink(wants) in (str(unit_dir / unit), str(target / unit))
+
+
+def _retire_undeclared_units(unit_dir: Path, target: Path) -> list[str]:
+    """#127: after a committed transition, retire the runtime and web units the INSTALLED tree does not declare.
+
+    A rollback to a v1.1.x tree leaves no program file for those units, so their links would dangle and their
+    processes would run deleted code. For each such unit with a link of ours (its unit link, or its enablement link in
+    default.target.wants): stop it, remove the enablement link, then the unit link. The enablement link goes first
+    because it may resolve through the unit link. One daemon-reload runs after any removal. Foreign files and links are
+    never touched. Failures are warnings that name the command to run by hand; they never fail the committed transition.
+    A rerun finishes a half-done retirement, since a unit whose unit link is gone but whose enablement link is ours is
+    still handled.
+    """
+    try:
+        declared = tree_units(installed_program(target))
+    except LifecycleError as exc:
+        return [f'the runtime and web unit links were not checked ({exc}); check them by hand: '
+                f'ls -l {unit_dir} {unit_dir / WANTS_DIR}']
+    warnings: list[str] = []
+    removed = False
+    for unit in (RUNTIME_UNIT, WEB_UNIT):
+        if unit in declared:
+            continue
+        link = unit_dir / unit
+        wants = unit_dir / WANTS_DIR / unit
+        unit_ours = _owned_link(link, target)
+        wants_ours = _owned_wants_link(wants, unit_dir, unit, target)
+        if not unit_ours and not wants_ours:
+            continue
+        try:
+            stopped = systemctl('stop', unit=unit) == 0
+        except LifecycleError:
+            stopped = False
+        if not stopped:
+            warnings.append(f'systemctl --user stop {unit} failed; the unit may still be running the old code; '
+                            f'run it by hand: systemctl --user stop {unit}')
+        for path, ours in ((wants, wants_ours), (link, unit_ours)):
+            if not ours:
+                continue
+            try:
+                path.unlink()
+                removed = True
+            except OSError as exc:
+                warnings.append(f'could not remove {path} ({exc}); remove it by hand: rm {path}')
+    if removed:
+        try:
+            _daemon_reload()
+        except LifecycleError:
+            warnings.append('systemctl --user daemon-reload failed; run it by hand: systemctl --user daemon-reload')
+    return warnings
+
+
 def ensure_web_unit_link(unit_dir: Path, target: Path) -> tuple[str | None, bool]:
     """Link the web unit into the user unit directory when the install lacks it (install.sh's link). Never replaces
     a file or link that is not ours. Returns (warning, created): a warning for the caller or None, and whether this
@@ -1767,10 +1830,13 @@ def _transition(target: Path, action: str, source_tree: Path, source_program: di
     if ok:
         _write_transition(target, {**doc, 'phase': 'committing', 'links': created_links})  # links actually created; programs kept
         commit_swap(target)
+        # #127: units the installed tree no longer declares are retired before the record goes, so a crash here is
+        # finished by recover. Their warnings never fail the committed transition (see _retire_undeclared_units).
+        retired = _retire_undeclared_units(unit_dir, target) if unit_dir is not None else []
         append_history(target, {'action': action, 'from': from_tag, 'to': to_tag, 'result': 'ok'})
         _remove(record)
         prune_runtime_packages(target)
-        return _enable_new_units(created_links) if unit_dir is not None else []
+        return (retired + _enable_new_units(created_links)) if unit_dir is not None else []
     reason = '; '.join(reasons) or 'health check failed'
     _stop_unhealthy(target, units=new_units)
     remove_legacy_request(target)  # the restored release's state must not carry a retirement for the failed one
@@ -2144,9 +2210,12 @@ def recover(target: Path, *, yes: bool = False, environ, ask=input, drain_timeou
                                          f'({"; ".join(reasons) or "health check failed"}); '
                                          'transition record kept; inspect before retrying')
             # A crash after commit may have skipped the enable of the units this transition linked (item 3).
+            # #127: a crash after commit_swap skipped the retirement of the units the installed tree does not declare.
             enable_notes = ''
+            if unit_dir is not None:
+                enable_notes += ''.join(f'\nwarning: {w}' for w in _retire_undeclared_units(unit_dir, target))
             if unit_dir is not None and doc.get('links'):
-                enable_notes = ''.join(f'\nwarning: {w}' for w in _enable_new_units(doc['links']))
+                enable_notes += ''.join(f'\nwarning: {w}' for w in _enable_new_units(doc['links']))
             record_path.unlink(missing_ok=True)
             _remove(aside)
             append_history(target, {'action': doc['action'], 'from': doc.get('from'),

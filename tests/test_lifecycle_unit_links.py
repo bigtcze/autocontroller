@@ -297,5 +297,193 @@ class NoUnitDirTest(UnitLinkBase):
         self.assertEqual(self.world.tag(), 'v1.1.0')
 
 
+class SimulatedCrash(BaseException):
+    """A process death between two steps: not an error the transition handles, so nothing below it runs."""
+
+
+class CommittedRollbackTest(UnitLinkBase):
+    """#127: a committed rollback to a tree that does not declare the runtime or web unit retires those units.
+
+    Migrating to V2 creates both unit links. The enablement that `systemctl --user enable` leaves in default.target.wants
+    is written by hand here, as systemd writes it (the enable itself is recorded, never run). The rollback restores the
+    v1.1.x tree, which declares only the controller unit. The units it does not declare are stopped, their wants link
+    and then their unit link are removed, and daemon-reload runs once after that. Only the controller is started.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.wants = self.unit_dir / 'default.target.wants'
+        self.stop_codes: dict[str, int] = {}  # unit -> exit code of its `stop` (default 0)
+        real_systemctl = lc.systemctl
+        self.addCleanup(setattr, lc, 'systemctl', real_systemctl)
+
+        def fake_systemctl(*verb, timeout=120, unit=lc.UNIT):
+            self.events.append(('systemctl', verb[0], unit, os.path.lexists(self.link(unit))))
+            return self.stop_codes.get(unit, 0) if verb == ('stop',) else 0
+        lc.systemctl = fake_systemctl
+
+    def enable_by_hand(self, unit: str, through_unit_link: bool = True):
+        self.wants.mkdir(parents=True, exist_ok=True)
+        os.symlink(self.link(unit) if through_unit_link else self.world.install / unit, self.wants / unit)
+
+    def migrate_to_v2(self):
+        self.make_v1_1_1_install()
+        self.update()
+        self.assertEqual(self.world.tag(), 'v1.1.0')
+        for unit in (RUNTIME, WEB):
+            self.enable_by_hand(unit)
+        self.events.clear()
+
+    def roll_back(self, unit_dir=True):
+        extra = {'unit_dir': self.unit_dir} if unit_dir else {}
+        return lc.rollback(self.world.install, **self.world.rollback_kw(**extra))
+
+    def stops(self):
+        return [e for e in self.events if e[0] == 'systemctl' and e[1] == 'stop']
+
+    def recover(self):
+        return lc.recover(self.world.install, yes=True, environ={}, drain_timeout=60, health_seconds=2,
+                          sleep=self.world.answering_sleep, clock=self.world.clock, check=lambda: True,
+                          ask=lambda prompt: 'y', unit_dir=self.unit_dir)
+
+    def crash_after_commit(self):
+        """The rollback commits, then the process dies before the unit cleanup starts."""
+        with mock.patch.object(lc, '_retire_undeclared_units', side_effect=SimulatedCrash):
+            with self.assertRaises(SimulatedCrash):
+                self.roll_back()
+        self.assertEqual(self.world.tag(), 'v1.0.0', 'the rollback is committed')
+        self.assertTrue((self.world.install / storage.TRANSITION_RECORD).exists(), 'the record is kept for recover')
+
+    def assert_retired(self, units=(RUNTIME, WEB)):
+        for unit in units:
+            self.assertFalse(self.link(unit).is_symlink(), f'{unit}: unit link removed')
+            self.assertFalse((self.wants / unit).is_symlink(), f'{unit}: enablement link removed')
+
+    def test_committed_rollback_to_a_v1_1_x_tree_removes_the_units_it_does_not_declare(self):
+        self.migrate_to_v2()
+        unlinks: list[str] = []
+        real_unlink = Path.unlink
+
+        def recording_unlink(path, missing_ok=False):
+            if path.parent in (self.unit_dir, self.wants):
+                unlinks.append(path.relative_to(self.unit_dir).as_posix())
+            real_unlink(path, missing_ok=missing_ok)
+
+        with mock.patch.object(Path, 'unlink', recording_unlink):
+            result = self.roll_back()
+        self.assertEqual(self.world.tag(), 'v1.0.0')
+        self.assertNotIn('warning', result)
+        self.assert_retired()
+        for unit in (RUNTIME, WEB):
+            self.assertLess(unlinks.index(f'default.target.wants/{unit}'), unlinks.index(unit),
+                            f'{unit}: the wants link goes before the unit link')
+        stops = self.stops()
+        self.assertEqual(sorted(e[2] for e in stops), sorted([RUNTIME, WEB]))
+        self.assertTrue(all(e[3] for e in stops), 'each unit is stopped while its unit link still exists')
+        last_stop = max(i for i, e in enumerate(self.events) if e[0] == 'systemctl')
+        self.assertGreater(max(i for i, e in enumerate(self.events) if e == ('daemon-reload',)), last_stop,
+                           'daemon-reload follows the removal')
+        self.assertTrue(self.starts())
+        for units in self.starts():
+            self.assertEqual(units, (CONTROLLER,), 'only the controller unit is started')
+        self.assertFalse([e for e in self.events if e[0] == 'systemctl' and e[1] == 'start'])
+        self.assertEqual(self.history()[-1]['result'], 'ok')
+
+    def test_v2_to_v2_rollback_keeps_both_units_linked_and_stops_neither(self):
+        self.update()  # the World's v1.0.0 (both units declared) to v1.1.0 (both declared): links created
+        for unit in (RUNTIME, WEB):
+            self.enable_by_hand(unit)
+        self.events.clear()
+        self.roll_back()
+        self.assertEqual(self.world.tag(), 'v1.0.0')
+        self.assertTrue(self.link(RUNTIME).is_symlink())
+        self.assertTrue(self.link(WEB).is_symlink())
+        self.assertTrue((self.wants / RUNTIME).is_symlink())
+        self.assertTrue((self.wants / WEB).is_symlink())
+        self.assertEqual([e for e in self.events if e[0] == 'systemctl'], [], 'no unit is stopped through the helper')
+        self.assertEqual(self.history()[-1]['result'], 'ok')
+
+    def test_foreign_unit_link_and_foreign_enablement_link_are_never_touched(self):
+        self.migrate_to_v2()
+        elsewhere = self.world.install.parent / 'elsewhere.service'
+        elsewhere.write_text('[Unit]\n', encoding='utf-8')
+        os.unlink(self.link(RUNTIME))
+        os.symlink(elsewhere, self.link(RUNTIME))  # a foreign unit link: the runtime unit's wants link resolves through it
+        os.unlink(self.wants / WEB)
+        os.symlink(elsewhere, self.wants / WEB)  # a foreign enablement link; the web unit link is still ours
+        self.roll_back()
+        self.assertEqual(os.readlink(self.link(RUNTIME)), str(elsewhere))
+        self.assertEqual(os.readlink(self.wants / WEB), str(elsewhere))
+        self.assertEqual([e[2] for e in self.stops()], [WEB], 'only the unit with an owned link is stopped')
+        self.assertFalse(self.link(WEB).is_symlink(), 'the web unit link is ours and goes')
+        self.assertEqual(self.world.tag(), 'v1.0.0')
+
+    def test_a_failed_stop_still_removes_the_links_warns_and_the_rollback_stays_committed(self):
+        self.migrate_to_v2()
+        self.stop_codes[RUNTIME] = 5
+        result = self.roll_back()
+        self.assertEqual(self.world.tag(), 'v1.0.0')
+        self.assertIn(f'warning: systemctl --user stop {RUNTIME} failed', result)
+        self.assertIn('run it by hand', result)
+        self.assert_retired()
+        self.assertEqual(self.history()[-1]['result'], 'ok')
+
+    def test_a_failed_daemon_reload_after_the_removal_warns_and_the_rollback_stays_committed(self):
+        self.migrate_to_v2()
+
+        def reload_fails_once_the_units_are_gone():
+            self.events.append(('daemon-reload',))
+            if not os.path.lexists(self.link(RUNTIME)):
+                raise lc.LifecycleError('systemctl daemon-reload failed; run it manually')
+        lc._daemon_reload = reload_fails_once_the_units_are_gone
+        result = self.roll_back()
+        self.assertEqual(self.world.tag(), 'v1.0.0')
+        self.assertIn('warning: systemctl --user daemon-reload failed', result)
+        self.assert_retired()
+        self.assertEqual(self.history()[-1]['result'], 'ok')
+
+    def test_a_crash_after_commit_is_finished_by_recover(self):
+        self.migrate_to_v2()
+        self.crash_after_commit()
+        self.assertTrue(self.link(RUNTIME).is_symlink(), 'the crash left the links in place')
+        self.events.clear()
+        result = self.recover()
+        self.assertNotIn('warning', result)
+        self.assert_retired()
+        self.assertEqual([e[2] for e in self.stops()], [RUNTIME, WEB])
+        self.assertFalse((self.world.install / storage.TRANSITION_RECORD).exists())
+        self.assertEqual(self.history()[-1]['result'], 'recovered')
+
+    def test_recover_finishes_a_cleanup_with_one_unit_half_removed(self):
+        self.migrate_to_v2()
+        self.crash_after_commit()
+        os.unlink(self.wants / RUNTIME)  # the crash came between RUNTIME's wants link and its unit link
+        self.recover()
+        self.assert_retired()
+        self.assertFalse((self.world.install / storage.TRANSITION_RECORD).exists())
+
+    def test_recover_finishes_a_unit_whose_unit_link_is_gone_but_whose_enablement_link_is_still_ours(self):
+        self.migrate_to_v2()
+        self.crash_after_commit()
+        os.unlink(self.wants / RUNTIME)
+        os.unlink(self.link(RUNTIME))
+        os.symlink(self.world.install / RUNTIME, self.wants / RUNTIME)  # ours: it resolves into this install
+        self.events.clear()
+        self.recover()
+        self.assertFalse((self.wants / RUNTIME).is_symlink())
+        self.assertIn(RUNTIME, [e[2] for e in self.stops()], 'a unit with an owned enablement link is stopped')
+        self.assertFalse(self.link(WEB).is_symlink())
+
+    def test_a_rollback_without_a_unit_dir_changes_no_unit_link_and_runs_no_systemctl(self):
+        self.migrate_to_v2()
+        result = self.roll_back(unit_dir=False)
+        self.assertEqual(self.world.tag(), 'v1.0.0')
+        self.assertNotIn('warning', result)
+        self.assertTrue(self.link(RUNTIME).is_symlink())
+        self.assertTrue(self.link(WEB).is_symlink())
+        self.assertTrue((self.wants / RUNTIME).is_symlink())
+        self.assertEqual([e for e in self.events if e[0] in ('systemctl', 'daemon-reload')], [])
+
+
 if __name__ == '__main__':
     unittest.main()
