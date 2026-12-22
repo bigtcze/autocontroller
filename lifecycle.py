@@ -1179,6 +1179,12 @@ def current_schema_version(target: Path) -> int | None:
     db = target / 'state' / storage.DB_NAME
     if not db.exists():
         return None
+    return _db_user_version(db)
+
+
+def _db_user_version(db: Path) -> int:
+    """user_version of a SQLite file, read-only. Raw open: storage.connect would refuse a version this code cannot read,
+    and the refusal must name the range instead. Unreadable refuses (LifecycleError)."""
     # Raw read-only open: storage.connect would refuse a version this code cannot read, and the
     # refusal must name the target's range instead.
     try:
@@ -1935,11 +1941,27 @@ def recover(target: Path, *, yes: bool = False, environ, ask=input, drain_timeou
                 # schema, read from the snapshot record), not the live one. Without a copy the live database is gated.
                 state_copy = _complete_state_copy(incoming)
             if state_copy is not None:
-                copied = snapshot_state(incoming)['state_db_schema']
-                allowed = target_schema_read_write(incoming)
-                if copied is not None and (allowed is None or copied not in allowed):
-                    raise LifecycleError(f'recover refused: the incoming release cannot read the state copy\'s '
-                                         f'controller.db schema {copied}; nothing was stopped')
+                # N2: the gate reads the copy's own controller.db, not the schema the snapshot recorded (which is
+                # only what the live database said when the copy was taken). A disagreement, or a copy database that
+                # cannot be read, refuses before anything is stopped.
+                recorded = snapshot_state(incoming)['state_db_schema']
+                copy_db = state_copy / storage.DB_NAME
+                actual = None  # no controller.db in the copy (a fresh install copied before any database existed)
+                if copy_db.exists():
+                    try:
+                        actual = _db_user_version(copy_db)
+                    except LifecycleError as exc:
+                        raise LifecycleError(f'recover refused: cannot read the state copy\'s controller.db ({exc}); '
+                                             'nothing was stopped') from exc
+                if actual != recorded:
+                    raise LifecycleError(f'recover refused: the state copy\'s controller.db is '
+                                         f'{"absent" if actual is None else f"schema {actual}"} but its snapshot records '
+                                         f'{recorded}; nothing was stopped')
+                if actual is not None:
+                    allowed = target_schema_read_write(incoming)
+                    if allowed is None or actual not in allowed:
+                        raise LifecycleError(f'recover refused: the incoming release cannot read the state copy\'s '
+                                             f'controller.db schema {actual}; nothing was stopped')
             else:
                 ensure_database_compatible(target, incoming, 'recover')
         # Decision 1 (verifier M3): recover stops the controller, so a loaded apply or onboarding run refuses first.

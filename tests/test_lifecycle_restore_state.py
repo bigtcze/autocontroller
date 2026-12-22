@@ -297,6 +297,27 @@ class RecoverStateRulesTest(StateBase):
         self.assertEqual(self.world.tag(), 'v1.1.0')
         self.assertEqual(self.db_version(), 1, 'the copied schema is back before the service starts')
 
+    def test_recover_gates_the_copy_database_not_the_snapshot_record(self):
+        # N2: the gate reads the copy's own controller.db. A SNAPSHOT that claims a readable schema over a copy whose
+        # database is schema 99 (which no release reads) is refused; so is a copy database that cannot be read at all.
+        self.set_schema(99)
+        self.interrupt_rollback_after_install()  # the snapshot records state_db_schema 99 from the live DB
+        copy_db = self.incoming / 'STATE' / 'controller.db'
+        self.assertEqual(sqlite3.connect(copy_db).execute('PRAGMA user_version').fetchone()[0], 99)
+        doc_path = self.incoming / lc.SNAPSHOT_RECORD
+        doc = json.loads(doc_path.read_text(encoding='utf-8'))
+        doc['state_db_schema'] = 1  # the record now disagrees with the copy
+        doc_path.write_text(json.dumps(doc), encoding='utf-8')
+        with self.assertRaisesRegex(lc.LifecycleError, "recover refused: the state copy's controller.db is schema 99 "
+                                                      "but its snapshot records 1"):
+            self.recover()
+        self.assertEqual(self.service.verbs, [], 'nothing may be stopped')
+        self.assertTrue(self.record.exists() and self.incoming.exists())
+        copy_db.write_bytes(b'not a database')  # an unreadable copy database
+        with self.assertRaisesRegex(lc.LifecycleError, "cannot read the state copy's controller.db"):
+            self.recover()
+        self.assertEqual(self.service.verbs, [], 'nothing may be stopped')
+
     def test_bare_incoming_without_a_record_restores_program_files_only(self):
         # M2: no transition record: the leftover incoming is program files only. Its state copy is never restored.
         prev_program, prev_absent = lc.snapshot_program(self.previous())
