@@ -1624,7 +1624,7 @@ class LegacyProcessTest(unittest.TestCase):
     def test_a_scan_that_cannot_run_names_that_in_the_kept_line(self):
         # G3: with no pid to name (the /proc root is missing), the kept line says the scan could not run, not 'pid None'.
         marker = {'pid': 4242, 'session_id': 'ses_alpha', 'title': 'alpha cycle'}
-        missing = Path(tempfile.mkdtemp(prefix='no-proc-')) / 'absent'
+        missing = self.proc / 'absent'
         self.assertEqual(lc._legacy_child_evidence(marker, missing), ('unknown', None))
         cause = lc._child_cause(marker, 'unknown', None, missing)
         self.assertIn('the local process scan could not run', cause)
