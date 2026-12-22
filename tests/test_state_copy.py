@@ -151,6 +151,121 @@ class PlanTest(unittest.TestCase):
             sc.plan(self.root)
 
 
+class ThirdPartyAreaTest(unittest.TestCase):
+    """#127 R3/R5/R6: the third-party runtime areas (runtime/home, runtime/data) skip symlinks and copy a non-SQLite
+    *.db as a plain file; the npm cache is excluded; a vanished entry is skipped. Everywhere else stays strict."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self._tmp.name)
+        self.root = self.base / 'install'
+        write(self.root / 'config.json', '{"v": 1}')
+        write(self.root / 'state' / 'secrets.json', 'keep')
+        self.outside = write(self.base / 'outside.txt', 'elsewhere')
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def plan_names(self):
+        return rel(sc.plan(self.root))
+
+    def test_npm_cache_under_runtime_home_is_excluded(self):
+        write(self.root / 'state' / 'runtime' / 'home' / '.npm' / '_cacache' / 'blob', 'cache')
+        write(self.root / 'state' / 'runtime' / 'home' / 'keep.txt', 'k')
+        names = self.plan_names()
+        self.assertNotIn('runtime/home/.npm/_cacache/blob', names)
+        self.assertIn('runtime/home/keep.txt', names)
+
+    def test_symlink_under_runtime_home_is_skipped_not_refused(self):
+        home = self.root / 'state' / 'runtime' / 'home'
+        write(home / 'real.txt', 'r')
+        os.symlink(self.outside, home / 'link')
+        names = self.plan_names()  # must not raise
+        self.assertIn('runtime/home/real.txt', names)
+        self.assertNotIn('runtime/home/link', names)
+
+    def test_symlink_under_runtime_data_is_skipped_not_refused(self):
+        data = self.root / 'state' / 'runtime' / 'data' / 'other-tool'
+        write(data / 'real.txt', 'r')
+        os.symlink(self.outside, data / 'link')
+        names = self.plan_names()
+        self.assertIn('runtime/data/other-tool/real.txt', names)
+        self.assertNotIn('runtime/data/other-tool/link', names)
+
+    def test_symlink_under_runtime_data_opencode_still_refuses(self):
+        # runtime/data/opencode is the managed runtime's own state: a symlink there is not third-party.
+        opencode = self.root / 'state' / 'runtime' / 'data' / 'opencode'
+        opencode.mkdir(parents=True)
+        os.symlink(self.outside, opencode / 'link')
+        with self.assertRaisesRegex(sc.StateCopyError, 'symlink'):
+            self.plan_names()
+
+    def test_symlink_under_runtime_config_still_refuses(self):
+        config = self.root / 'state' / 'runtime' / 'config'
+        config.mkdir(parents=True)
+        os.symlink(self.outside, config / 'link.json')
+        with self.assertRaisesRegex(sc.StateCopyError, 'symlink'):
+            self.plan_names()
+
+    def test_non_sqlite_db_under_third_party_is_copied_as_a_file(self):
+        # R5: a non-empty *.db that is not SQLite is an ordinary file in a third-party area.
+        db = self.root / 'state' / 'runtime' / 'home' / 'tool.db'
+        write(db, 'not a database at all')
+        kinds = {'/'.join(e.parts): e.kind for e in sc.plan(self.root)}
+        self.assertEqual(kinds['runtime/home/tool.db'], 'file')
+
+    def test_empty_db_under_third_party_stays_a_database(self):
+        db = self.root / 'state' / 'runtime' / 'home' / 'empty.db'
+        db.parent.mkdir(parents=True)
+        db.write_bytes(b'')
+        kinds = {'/'.join(e.parts): e.kind for e in sc.plan(self.root)}
+        self.assertEqual(kinds['runtime/home/empty.db'], 'db')
+
+    def test_damaged_controller_db_still_refuses_or_is_a_database(self):
+        # R5 is limited to the third-party area: a damaged state database stays a database (and so the copy refuses
+        # it at read time, not here). Its kind is 'db', never 'file'.
+        write(self.root / 'state' / 'controller.db', 'garbage, not sqlite')
+        kinds = {'/'.join(e.parts): e.kind for e in sc.plan(self.root)}
+        self.assertEqual(kinds['controller.db'], 'db')
+
+    def test_damaged_engram_db_under_memory_stays_a_database(self):
+        write(self.root / 'state' / 'memory' / 'active.json', json.dumps({'generation': 'gen-0123456789abcdef'}))
+        write(self.root / 'state' / 'memory' / 'gen-0123456789abcdef' / 'data' / 'engram.db', 'garbage')
+        kinds = {'/'.join(e.parts): e.kind for e in sc.plan(self.root)}
+        self.assertEqual(kinds['memory/gen-0123456789abcdef/data/engram.db'], 'db')
+
+    def test_vanished_entry_during_plan_is_skipped(self):
+        # R6: an entry that vanishes between listing and stat is skipped, not a refusal.
+        import unittest.mock as um
+        real_lstat = Path.lstat
+        victim = self.root / 'state' / 'runtime' / 'home' / 'gone.txt'
+        write(victim, 'soon gone')
+
+        def lstat(path, *args, **kwargs):
+            if path == victim:
+                raise FileNotFoundError(path)
+            return real_lstat(path, *args, **kwargs)
+
+        with um.patch.object(Path, 'lstat', lstat):
+            names = self.plan_names()
+        self.assertNotIn('runtime/home/gone.txt', names)
+        self.assertIn('secrets.json', ' '.join(names), 'the rest of the plan is unaffected')
+
+    def test_other_os_error_during_plan_becomes_a_state_copy_error(self):
+        import unittest.mock as um
+        real_lstat = Path.lstat
+        target = self.root / 'state' / 'secrets.json'
+
+        def lstat(path, *args, **kwargs):
+            if path == target:
+                raise PermissionError(13, 'denied', str(path))
+            return real_lstat(path, *args, **kwargs)
+
+        with um.patch.object(Path, 'lstat', lstat):
+            with self.assertRaisesRegex(sc.StateCopyError, 'cannot be read'):
+                self.plan_names()
+
+
 class SpaceTest(unittest.TestCase):
     def test_required_space_is_state_plus_margin(self):
         entries = [sc.Entry(('controller.db',), Path('/x'), 'db', 1000, 0o600)]

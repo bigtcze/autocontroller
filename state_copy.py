@@ -42,7 +42,11 @@ SPACE_MARGIN_BYTES = 64 * 1024 * 1024
 GENERATION = re.compile(r'gen-[a-f0-9]{16}')
 EXCLUDED_TOP = frozenset({'web', 'updates'})
 EXCLUDED_NAMES = frozenset({'logs'})
-EXCLUDED_RUNTIME = (('runtime', 'cache'), ('runtime', 'data', 'opencode', 'log'))
+EXCLUDED_RUNTIME = (('runtime', 'cache'), ('runtime', 'data', 'opencode', 'log'), ('runtime', 'home', '.npm'))
+# #127 R3: third-party areas. A symlink under these is skipped, never followed and never copied (restore leaves anything
+# outside the manifest alone). Everywhere else a symlink still refuses. runtime/data/opencode is not third-party.
+THIRD_PARTY_PREFIXES = (('runtime', 'home'), ('runtime', 'data'))
+OWN_RUNTIME_PREFIX = ('runtime', 'data', 'opencode')
 TRANSIENT_NAMES = frozenset({'ready.json', 'drain.request', 'drain.ready',
                              'legacy-retire.request'})  # #127 V2 2d: a transition's request is never part of a copy
 TRANSIENT_SUFFIXES = ('.lock', '.pid', '.log', '-wal', '-shm', '-journal')
@@ -61,6 +65,21 @@ class Entry(NamedTuple):
     kind: str  # 'file' | 'db' | 'dir'
     size: int
     mode: int
+
+
+def _third_party(parts: tuple[str, ...]) -> bool:
+    """True inside runtime/home and runtime/data, except runtime/data/opencode (the managed runtime's own state)."""
+    if parts[:len(OWN_RUNTIME_PREFIX)] == OWN_RUNTIME_PREFIX:
+        return False
+    return any(parts[:len(prefix)] == prefix for prefix in THIRD_PARTY_PREFIXES)
+
+
+def _has_sqlite_header(path: Path, st: os.stat_result) -> bool:
+    """A *.db is a database when it is empty or starts with the SQLite header. Only a non-empty file without the header
+    is not one (R5, third-party areas only). Read without following a symlink; a symlink is never reached here."""
+    if st.st_size == 0:
+        return True
+    return _is_sqlite_file(path)
 
 
 def _permission_bits(st: os.stat_result) -> int:
@@ -82,15 +101,25 @@ def _collect(base: Path, rel: tuple[str, ...], out: list[Entry]) -> None:
     """Append the entries under base (a directory of the install), refusing what cannot be copied safely."""
     try:
         children = sorted(base.iterdir())
+    except FileNotFoundError:
+        return  # #127 R6: a directory that vanished before it was listed has nothing left to copy
     except OSError as exc:
         raise StateCopyError(f'state/{"/".join(rel) or "."} cannot be listed ({exc})') from exc
     for child in children:
         parts = (*rel, child.name)
         if _excluded(parts):
             continue
-        st = child.lstat()
+        try:
+            st = child.lstat()
+        except FileNotFoundError:
+            continue  # #127 R6: vanished between listing and stat (a short-lived third-party file)
+        except OSError as exc:
+            raise StateCopyError(f'state/{"/".join(parts)} cannot be read ({exc})') from exc
         shown = '/'.join(parts)
+        third_party = _third_party(parts)
         if stat.S_ISLNK(st.st_mode):
+            if third_party:
+                continue  # #127 R3: never followed, never copied; restore leaves it alone
             raise StateCopyError(f'state/{shown} is a symlink; the state copy refuses unknown links')
         if stat.S_ISDIR(st.st_mode):
             if parts == ('memory',):
@@ -101,6 +130,8 @@ def _collect(base: Path, rel: tuple[str, ...], out: list[Entry]) -> None:
             _collect(child, parts, out)
         elif stat.S_ISREG(st.st_mode):
             kind = 'db' if child.name.endswith('.db') else 'file'
+            if kind == 'db' and third_party and not _has_sqlite_header(child, st):
+                kind = 'file'  # #127 R5: a third-party *.db that is not a SQLite database is copied as a plain file
             out.append(Entry(parts, child, kind, st.st_size, _permission_bits(st)))
         else:
             raise StateCopyError(f'state/{shown} is a special file; the state copy refuses it')
