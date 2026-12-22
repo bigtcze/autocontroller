@@ -542,5 +542,195 @@ class RoundTripTest(unittest.TestCase):
             self.take()
 
 
+def tree_entries(root: Path) -> dict:
+    """Every entry under root: a link's target text, a directory's marker, or a file's bytes. Never follows a link."""
+    out = {}
+    for dirpath, dirnames, filenames in os.walk(root):
+        for name in dirnames + filenames:
+            path = Path(dirpath) / name
+            key = path.relative_to(root).as_posix()
+            if path.is_symlink():
+                out[key] = ('link', os.readlink(path))
+            elif path.is_dir():
+                out[key] = ('dir',)
+            else:
+                out[key] = ('file', path.read_bytes())
+    return out
+
+
+class ReplaceableDestinationTest(unittest.TestCase):
+    """#127 B1/B2/C: under runtime/home and runtime/data (not runtime/data/opencode) a link, file or directory in the way
+    of a copied path is replaced, and a link's target is never touched. Anywhere else the same conflict refuses before
+    anything is written. A read-only leftover temp file does not block a rerun."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self._tmp.name)
+        self.root = self.base / 'install'
+        write(self.root / 'config.json', '{"v": 1}')
+        write(self.root / 'state' / 'secrets.json', 'keep')
+        write(self.root / 'state' / 'extra' / 'a.txt', 'ordinary')
+        write(self.root / 'state' / 'runtime' / 'home' / 'tool.txt', 'copied')
+        write(self.root / 'state' / 'runtime' / 'home' / 'sub' / 'nested' / 'x.txt', 'nested')
+        make_db(self.root / 'state' / 'runtime' / 'home' / 'sub' / 'nested' / 'keep.db', ['kept'])
+        write(self.root / 'state' / 'runtime' / 'data' / 'opencode' / 'mine.txt', 'own')
+        self.copy = self.base / 'rollback' / 'incoming' / 'STATE'
+        self.outside_dir = self.base / 'outside'
+        self.outside = write(self.outside_dir / 'elsewhere.txt', 'outside')
+        self.take()
+
+    def tearDown(self):
+        for dirpath, _dirnames, _filenames in os.walk(self.base):
+            if not os.path.islink(dirpath):
+                os.chmod(dirpath, 0o700)  # a read-only fixture directory must not block the cleanup
+        self._tmp.cleanup()
+
+    def take(self):
+        self.copy.parent.mkdir(parents=True, exist_ok=True)
+        sc.write_copy(sc.plan(self.root), self.copy)
+
+    def state(self, *parts: str) -> Path:
+        return self.root.joinpath('state', *parts)
+
+    def test_read_only_leftover_restore_temp_does_not_block_a_rerun(self):
+        # B1: the copy holds a 0444 file. A crash between chmod(tmp) and os.replace leaves .NAME.restore read-only.
+        import unittest.mock
+        real_replace = os.replace
+
+        def crash_on_secrets(src, dst, *args, **kwargs):
+            if Path(dst).name == 'secrets.json':
+                raise OSError('injected crash between chmod(tmp) and os.replace')
+            return real_replace(src, dst, *args, **kwargs)
+
+        os.chmod(self.state('secrets.json'), 0o444)
+        shutil.rmtree(self.copy)
+        self.take()
+        os.chmod(self.state('secrets.json'), 0o600)
+        write(self.state('secrets.json'), 'changed')
+        os.chmod(self.state('secrets.json'), 0o444)
+        with unittest.mock.patch.object(sc.os, 'replace', side_effect=crash_on_secrets):
+            with self.assertRaises(OSError):
+                sc.restore(self.root, self.copy)
+        temp = self.state('.secrets.json.restore')
+        self.assertEqual(temp.stat().st_mode & 0o777, 0o444, 'the crash left a read-only temp file')
+        sc.restore(self.root, self.copy)  # the rerun must not fail on the leftover
+        self.assertEqual(self.state('secrets.json').read_text(encoding='utf-8'), 'keep')
+        self.assertFalse(temp.exists())
+
+    def test_third_party_file_replaced_by_a_symlink_is_unlinked_and_restored(self):
+        target = self.state('runtime', 'home', 'tool.txt')
+        target.unlink()
+        os.symlink(self.outside, target)
+        sc.restore(self.root, self.copy)
+        self.assertFalse(target.is_symlink())
+        self.assertEqual(target.read_text(encoding='utf-8'), 'copied')
+        self.assertEqual(self.outside.read_text(encoding='utf-8'), 'outside', 'the link target is never touched')
+
+    def test_third_party_file_replaced_by_a_directory_is_removed_and_restored(self):
+        target = self.state('runtime', 'home', 'tool.txt')
+        target.unlink()
+        write(target / 'inner.txt', 'x')
+        sc.restore(self.root, self.copy)
+        self.assertEqual(target.read_text(encoding='utf-8'), 'copied')
+
+    def test_third_party_directory_replaced_by_a_symlink_keeps_the_outside_database(self):
+        # The outside directory holds a real database in a subdirectory the copy covered. The restore must not walk
+        # through the link and delete it; the tree is restored as real directories.
+        sub = self.state('runtime', 'home', 'sub')
+        shutil.rmtree(sub)
+        outside_nested = self.outside_dir / 'sub' / 'nested'
+        write(outside_nested / 'x.txt', 'outside')
+        make_db(outside_nested / 'outside.db', ['outside'])
+        os.symlink(self.outside_dir / 'sub', sub)
+        sc.restore(self.root, self.copy)
+        self.assertFalse(sub.is_symlink())
+        self.assertTrue(sub.is_dir())
+        self.assertEqual(db_rows(outside_nested / 'outside.db'), ['outside'], 'the outside database survives')
+        self.assertEqual(db_rows(self.state('runtime', 'home', 'sub', 'nested', 'keep.db')), ['kept'])
+
+    def test_third_party_directory_replaced_by_a_file_is_removed_and_restored(self):
+        sub = self.state('runtime', 'home', 'sub')
+        shutil.rmtree(sub)
+        write(sub, 'a file in the way')
+        sc.restore(self.root, self.copy)
+        self.assertTrue(sub.is_dir() and not sub.is_symlink())
+        self.assertEqual(db_rows(self.state('runtime', 'home', 'sub', 'nested', 'keep.db')), ['kept'])
+
+    def test_a_replacement_inside_the_tree_leaves_other_entries_alone(self):
+        # Only the conflicting path is replaced; the rest of the third-party tree is not reset.
+        write(self.state('runtime', 'home', 'unrelated.txt'), 'leave me')
+        self.state('runtime', 'home', 'tool.txt').unlink()
+        os.symlink(self.outside, self.state('runtime', 'home', 'tool.txt'))
+        sc.restore(self.root, self.copy)
+        self.assertEqual(self.state('runtime', 'home', 'unrelated.txt').read_text(encoding='utf-8'), 'leave me')
+
+    def assert_refused_and_unchanged(self, mutate, pattern):
+        mutate()
+        before = tree_entries(self.root)  # the state as the mutation left it; restore must not touch it
+        with self.assertRaisesRegex(sc.StateCopyError, pattern) as ctx:
+            sc.restore(self.root, self.copy)
+        self.assertIn('nothing was written', str(ctx.exception))
+        self.assertEqual(tree_entries(self.root), before, 'a refusal writes nothing')
+        self.assertEqual(self.outside.read_text(encoding='utf-8'), 'outside')
+
+    def test_the_same_conflicts_refuse_in_an_ordinary_state_path(self):
+        def link_secrets():
+            self.state('secrets.json').unlink()
+            os.symlink(self.outside, self.state('secrets.json'))
+        self.assert_refused_and_unchanged(link_secrets, 'secrets.json is a symlink')
+
+        def dir_for_secrets():
+            self.state('secrets.json').unlink()
+            write(self.state('secrets.json') / 'x', 'x')
+        self.assert_refused_and_unchanged(dir_for_secrets, 'secrets.json is a directory')
+
+        def file_for_extra_dir():
+            shutil.rmtree(self.state('extra'))
+            write(self.state('extra'), 'a file')
+        self.assert_refused_and_unchanged(file_for_extra_dir, 'extra is a file')
+
+    def test_the_same_conflicts_refuse_under_runtime_data_opencode(self):
+        def link_own_file():
+            self.state('runtime/data/opencode/mine.txt').unlink()
+            os.symlink(self.outside, self.state('runtime/data/opencode/mine.txt'))
+        self.assert_refused_and_unchanged(link_own_file, 'runtime/data/opencode/mine.txt is a symlink')
+
+        def dir_for_own_file():
+            self.state('runtime/data/opencode/mine.txt').unlink()
+            write(self.state('runtime/data/opencode/mine.txt') / 'x', 'x')
+        self.assert_refused_and_unchanged(dir_for_own_file, 'mine.txt is a directory')
+
+        def file_for_own_dir():
+            shutil.rmtree(self.state('runtime/data/opencode'))
+            write(self.state('runtime/data/opencode'), 'a file')
+        self.assert_refused_and_unchanged(file_for_own_dir, 'runtime/data/opencode is a file')
+
+    def test_runtime_home_and_data_themselves_are_not_replaceable(self):
+        # runtime/home and runtime/data may not be replaced as a whole: a link there refuses.
+        home = self.state('runtime/home')
+        shutil.rmtree(home)
+        os.symlink(self.outside_dir, home)
+        before = tree_entries(self.root)
+        with self.assertRaisesRegex(sc.StateCopyError, 'runtime/home is a symlink'):
+            sc.restore(self.root, self.copy)
+        self.assertEqual(tree_entries(self.root), before)
+
+    def test_fifo_under_runtime_home_is_skipped_and_under_runtime_data_opencode_refuses(self):
+        os.mkfifo(self.state('runtime', 'home', 'pipe'))
+        names = rel(sc.plan(self.root))
+        self.assertNotIn('runtime' + '/home/' + 'pipe', names)
+        os.mkfifo(self.state('runtime/data/opencode/pipe'))
+        with self.assertRaisesRegex(sc.StateCopyError, 'special file'):
+            sc.plan(self.root)
+
+    def test_socket_under_runtime_home_is_skipped(self):
+        import socket
+        path = self.state('runtime', 'home', 'live.sock')
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(listener.close)
+        listener.bind(str(path))
+        self.assertNotIn('runtime' + '/home/' + 'live.sock', rel(sc.plan(self.root)))
+
+
 if __name__ == '__main__':
     unittest.main()

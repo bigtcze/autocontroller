@@ -1385,12 +1385,12 @@ def _checked_state_copy(target: Path, snap: Path, refusal: str) -> Path | None:
     try:
         records = sc.read_complete(copy)
         sc.check_copy_files(copy, records)
-    except sc.StateCopyError as exc:
+    except (sc.StateCopyError, OSError) as exc:
         raise LifecycleError(f'{refusal}: {snap.name} records a state copy but the copy at {copy} is not complete '
                              f'({exc}); nothing was stopped or changed') from exc
     try:
         sc.check_destinations(target, records)
-    except sc.StateCopyError as exc:
+    except (sc.StateCopyError, OSError) as exc:
         raise LifecycleError(f'{refusal}: {snap.name} records a state copy at {copy} that cannot be restored into the '
                              f'install ({exc}); nothing was stopped or changed') from exc
     return copy
@@ -1433,7 +1433,7 @@ def restore_state_copy(target: Path, copy: Path, failure: str):
     sc = _state_copy_module()
     try:
         sc.restore(target, copy)
-    except sc.StateCopyError as exc:
+    except (sc.StateCopyError, OSError) as exc:
         raise LifecycleError(f'{failure} ({exc})') from exc
 
 

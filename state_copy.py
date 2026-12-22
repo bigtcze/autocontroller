@@ -32,6 +32,8 @@ import stat
 from pathlib import Path
 from typing import NamedTuple
 
+import storage
+
 STATE_COPY = 'STATE'
 MANIFEST = 'MANIFEST.json'
 COMPLETE = 'COMPLETE'
@@ -133,6 +135,8 @@ def _collect(base: Path, rel: tuple[str, ...], out: list[Entry]) -> None:
             if kind == 'db' and third_party and not _has_sqlite_header(child, st):
                 kind = 'file'  # #127 R5: a third-party *.db that is not a SQLite database is copied as a plain file
             out.append(Entry(parts, child, kind, st.st_size, _permission_bits(st)))
+        elif third_party:
+            continue  # #127 C: a FIFO or socket in a third-party area is skipped, like a symlink there
         else:
             raise StateCopyError(f'state/{shown} is a special file; the state copy refuses it')
 
@@ -353,6 +357,8 @@ def _remove_databases_created_after_copy(root: Path, copy_dir: Path) -> None:
         directory, rel = stack.pop()
         if rel in seen or not directory.is_dir() or directory.is_symlink():
             continue
+        if _has_symlink_component(state, directory):
+            continue  # #127 B2 guard: a covered directory reached through a link is never walked, even one not yet cleared
         seen.add(rel)
         for child in directory.iterdir():
             key = child.name if rel == '.' else f'{rel}/{child.name}'
@@ -369,6 +375,18 @@ def _remove_databases_created_after_copy(root: Path, copy_dir: Path) -> None:
                     side = child.with_name(child.name + suffix)
                     if side.is_symlink() or side.exists():
                         side.unlink()
+
+
+def _has_symlink_component(base: Path, path: Path) -> bool:
+    """True when any component of path, below base (base itself included), is a symlink."""
+    current = base
+    if current.is_symlink():
+        return True
+    for part in path.relative_to(base).parts:
+        current = current / part
+        if current.is_symlink():
+            return True
+    return False
 
 
 def _is_sqlite_file(path: Path) -> bool:
@@ -392,22 +410,59 @@ def _skip_untaken_generation(key: str, covered: set[str]) -> bool:
     return is_generation and key not in covered
 
 
+def _replaceable(parts: tuple[str, ...]) -> bool:
+    """#127 B2: True only strictly below runtime/home or runtime/data, and not at or below runtime/data/opencode.
+    runtime/home and runtime/data themselves are not replaceable. parts is relative to the install's state/."""
+    if parts[:len(OWN_RUNTIME_PREFIX)] == OWN_RUNTIME_PREFIX:
+        return False
+    return any(len(parts) > len(prefix) and parts[:len(prefix)] == prefix for prefix in THIRD_PARTY_PREFIXES)
+
+
 def _destination(root: Path, parts: tuple[str, ...]) -> Path:
     if parts[0] == ROOT_SLOT:
         return root / '/'.join(parts[1:])
     return root / 'state' / Path(*parts)
 
 
-def _check_destination(root: Path, dest: Path) -> None:
-    """Refuse before any write when a component of dest, below the install root, is a symlink (a write would go
-    through it and land outside the install). Missing components are fine: they are created as real directories."""
-    rel = dest.relative_to(root)
+def _replaceable_root(rel: tuple[str, ...]) -> bool:
+    """_replaceable for a path relative to the install root (state/ is its first part; anything else is not replaceable)."""
+    return rel[:1] == ('state',) and _replaceable(rel[1:])
+
+
+def _describe(path: Path) -> str:
+    if path.is_symlink():
+        return 'a symlink'
+    return 'a directory' if path.is_dir() else 'a file'
+
+
+def _check_destination(root: Path, dest: Path, kind: str) -> None:
+    """Refuse before any write when a component of dest, below the install root, is in the way of the copy. A symlink
+    refuses unless its component is replaceable (#127 B2): a write would go through it and land outside the install.
+    A type conflict also refuses unless replaceable: an ancestor, or the destination of a 'dir' record, that exists and
+    is not a real directory, or the destination of a 'file' or 'db' record that is a real directory. Missing components
+    are fine: they are created as real directories. Writes nothing."""
+    rel = dest.relative_to(root).parts
     current = root
-    for part in rel.parts:
+    for index, part in enumerate(rel):
         current = current / part
-        if current.is_symlink():
-            raise StateCopyError(f'restore refused: {current.relative_to(root)} is a symlink in the install; '
-                                 'nothing was written')
+        shown = current.relative_to(root)
+        replaceable = _replaceable_root(rel[:index + 1])
+        if current.is_symlink() and not replaceable:
+            raise StateCopyError(f'restore refused: {shown} is a symlink in the install; nothing was written')
+        last = index == len(rel) - 1
+        exists = current.is_symlink() or current.exists()
+        real_dir = current.is_dir() and not current.is_symlink()
+        if last:
+            conflict = (exists and not real_dir) if kind == 'dir' else real_dir
+            needs = 'a directory' if kind == 'dir' else 'a file'
+        else:
+            conflict = exists and not real_dir
+            needs = 'a directory'
+        if conflict:
+            if not replaceable:
+                raise StateCopyError(f'restore refused: {shown} is {_describe(current)} in the install, where the copy '
+                                     f'needs {needs}; nothing was written')
+            return  # a replaceable conflict is cleared before any write; deeper components are not reached through it
 
 
 def check_copy_files(copy_dir: Path, records: list[dict]) -> None:
@@ -426,7 +481,38 @@ def check_destinations(root: Path, records: list[dict]) -> None:
     """No destination of a manifest record, below the install root, may pass through a symlink. Read-only; raises
     StateCopyError naming the first one (#127 G1). Writes nothing."""
     for rec in records:
-        _check_destination(root, _destination(root, tuple(rec['path'].split('/'))))
+        _check_destination(root, _destination(root, tuple(rec['path'].split('/'))), rec['kind'])
+
+
+def _clear_replaceable_conflicts(root: Path, records: list[dict]) -> None:
+    """#127 B2: before any write, clear each conflict at a replaceable component of a record's destination: a symlink
+    is unlinked itself (its target is never touched), a non-directory where a directory is needed is unlinked, and a
+    real directory where a file is needed is removed with its contents (storage.remove_tree). Runs after the checks and
+    before _remove_databases_created_after_copy, so a linked ancestor is gone before that function walks the install."""
+    for rec in records:
+        parts = tuple(rec['path'].split('/'))
+        dest = _destination(root, parts)
+        rel = dest.relative_to(root).parts
+        current = root
+        for index, part in enumerate(rel):
+            current = current / part
+            if not _replaceable_root(rel[:index + 1]):
+                continue  # not replaceable: check_destinations already refused any conflict here
+            last = index == len(rel) - 1
+            if current.is_symlink():
+                current.unlink()  # the link itself, never its target
+                break
+            if not current.exists():
+                break
+            if current.is_dir():
+                if last and rec['kind'] != 'dir':
+                    storage.remove_tree(current)  # a real directory where a file or database is needed
+                    break
+                continue  # a real directory where one is needed: keep walking
+            # an existing non-directory: a wrong type wherever a directory is needed, or above the last component
+            if not last or rec['kind'] == 'dir':
+                current.unlink()
+                break
 
 
 def restore(root: Path, copy_dir: Path) -> list[str]:
@@ -439,6 +525,7 @@ def restore(root: Path, copy_dir: Path) -> list[str]:
     check_destinations(root, records)
     restored = []
     dir_modes: list[tuple[Path, int]] = []
+    _clear_replaceable_conflicts(root, records)  # #127 B2: before the database walk, which must never see a linked ancestor
     _remove_databases_created_after_copy(root, copy_dir)
     for rec in records:
         parts = tuple(rec['path'].split('/'))
@@ -456,6 +543,7 @@ def restore(root: Path, copy_dir: Path) -> list[str]:
                 if side.is_symlink() or side.exists():
                     side.unlink()
         tmp = dest.with_name(f'.{dest.name}.restore')
+        tmp.unlink(missing_ok=True)  # #127 B1: a read-only leftover from a crashed run must not block a rerun
         shutil.copyfile(src, tmp)
         os.chmod(tmp, rec['mode'])
         _fsync_path(tmp)

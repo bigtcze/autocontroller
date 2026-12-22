@@ -477,6 +477,49 @@ class PreStopCopyCheckRollbackTest(StateBase):
             self.assertEqual(outside.read_text(encoding='utf-8'), 'outside the install\n')
 
 
+class ThirdPartyLinkRecoverTest(StateBase):
+    """#127 B2: a third-party file that became a symlink after the copy does not block recover, and an OSError during
+    the restore is re-raised as the lifecycle's own refusal, with the recovery text."""
+
+    def setUp(self):
+        super().setUp()
+        self.update()
+        self.service.verbs.clear()
+        self.record = self.world.install / storage.TRANSITION_RECORD
+        self.incoming = self.world.install / storage.ROLLBACK_INCOMING
+        self.marker_dir = self.world.install / 'state' / 'runtime' / 'home'
+        self.marker_dir.mkdir(parents=True)
+        (self.marker_dir / 'tool.txt').write_text('copied\n', encoding='utf-8')
+
+    def recover(self):
+        return lc.recover(self.world.install, environ={}, yes=True, ask=lambda prompt: 'y', drain_timeout=60,
+                          sleep=self.world.answering_sleep, clock=self.world.clock, check=lambda: True)
+
+    def test_recover_completes_when_a_third_party_file_became_a_symlink(self):
+        RecoverStateRulesTest.interrupt_rollback_after_install(self)
+        # The interrupted rollback's snapshot holds the third-party tool file; it is now a link to an outside file.
+        outside = self.world.install.parent / 'outside.txt'
+        outside.write_text('outside\n', encoding='utf-8')
+        (self.marker_dir / 'tool.txt').unlink(missing_ok=True)
+        os.symlink(outside, self.marker_dir / 'tool.txt')
+        self.assertIn('recovered', self.recover())
+        self.assertFalse((self.marker_dir / 'tool.txt').is_symlink())
+        self.assertEqual((self.marker_dir / 'tool.txt').read_text(encoding='utf-8'), 'copied\n')
+        self.assertEqual(outside.read_text(encoding='utf-8'), 'outside\n', 'the link target is never touched')
+        self.assertFalse(self.record.exists())
+
+    def test_os_error_during_restore_is_a_lifecycle_error_with_the_recovery_text(self):
+        RecoverStateRulesTest.interrupt_rollback_after_install(self)
+        import state_copy as sc
+        with unittest.mock.patch.object(sc, 'restore', side_effect=PermissionError(13, 'denied', 'x')):
+            with self.assertRaisesRegex(lc.LifecycleError, 'recover could not restore the controller state') as ctx:
+                self.recover()
+        self.assertIn('transition record kept', str(ctx.exception))
+        self.assertIn('denied', str(ctx.exception))
+        self.assertFalse(self.service.active, 'the service stays stopped')
+        self.assertTrue(self.record.exists(), 'the record is kept for recover')
+
+
 class IncomingDeletionCrashTest(StateBase):
     """#127 R2: abort_swap renames incoming to rollback/incoming.done before it deletes it. A crash during that deletion
     leaves a half-deleted incoming.done with the record still staged; the next recover finishes it, and a second

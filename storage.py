@@ -24,7 +24,9 @@ import json
 import logging
 import os
 import re
+import shutil
 import sqlite3
+import stat
 import threading
 import time
 from contextlib import contextmanager
@@ -2454,6 +2456,28 @@ ROLLBACK_INCOMING = Path("rollback") / "incoming"
 # #127 R2: abort_swap renames incoming here before it deletes it, so a crash mid-deletion leaves no half-removed
 # incoming. Leftover *done* is never a pending transition (transition_pending ignores it); lifecycle removes it.
 ROLLBACK_INCOMING_DONE = Path("rollback") / "incoming.done"
+
+
+def _grant_owner_rwx_below(directory: Path) -> None:
+    """Add owner rwx to every REAL directory under directory, top-down, before each one is listed. Symlinks are never
+    followed or changed; a link's target keeps its mode and contents."""
+    st = directory.lstat()
+    if not stat.S_ISDIR(st.st_mode):
+        return  # a symlink (or anything not a directory) is left alone
+    if stat.S_IMODE(st.st_mode) & 0o700 != 0o700:
+        os.chmod(directory, stat.S_IMODE(st.st_mode) | 0o700)
+    for child in directory.iterdir():
+        _grant_owner_rwx_below(child)
+
+
+def remove_tree(path: Path) -> None:
+    """shutil.rmtree, except that a read-only real directory (a PermissionError) gets owner rwx first, so the tree
+    can be deleted. Only on PermissionError: a second failure propagates. Never follows a symlink."""
+    try:
+        shutil.rmtree(path)
+    except PermissionError:
+        _grant_owner_rwx_below(path)
+        shutil.rmtree(path)
 
 
 def _lock_held(lock_path: Path) -> bool:
