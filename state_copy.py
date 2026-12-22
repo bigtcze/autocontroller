@@ -9,8 +9,10 @@ Copy layout (the directory is rollback/incoming/STATE or rollback/previous/STATE
   <path relative to state/>  each included file; every *.db is written by the SQLite backup API
   ROOT/config.json           the install root's config.json (the only file outside state/)
   MANIFEST.json              the copied files (path, kind file|db|dir, mode), the databases it holds (dbs) and the
-                             directories it covers (dirs); a restore's removal scope is these two lists, fixed at copy
-                             time, never the live state
+                             directories it covers (dirs). A restore removes each database not in dbs found anywhere
+                             beneath a covered directory, including a new subdirectory created since the copy; it skips
+                             excluded paths and memory generations the copy did not take, follows no symlink, and
+                             reads the scope from these lists, never from the live state
   COMPLETE                   written last and fsynced; a copy without it is never restored
 
 Excluded from the copy, and why: web/ (the web login: never restored), updates/ (transition records and staging),
