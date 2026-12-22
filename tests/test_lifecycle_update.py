@@ -1621,6 +1621,16 @@ class LegacyProcessTest(unittest.TestCase):
         only_title = {'session_id': None, 'title': 'alpha cycle [guard:1-9]'}
         self.assertEqual(lc._legacy_child_evidence(only_title, proc), ('live', 4243))
 
+    def test_a_scan_that_cannot_run_names_that_in_the_kept_line(self):
+        # G3: with no pid to name (the /proc root is missing), the kept line says the scan could not run, not 'pid None'.
+        marker = {'pid': 4242, 'session_id': 'ses_alpha', 'title': 'alpha cycle'}
+        missing = Path(tempfile.mkdtemp(prefix='no-proc-')) / 'absent'
+        self.assertEqual(lc._legacy_child_evidence(marker, missing), ('unknown', None))
+        cause = lc._child_cause(marker, 'unknown', None, missing)
+        self.assertIn('the local process scan could not run', cause)
+        self.assertNotIn('None', cause)
+        self.assertIn('its guard pid 4242 is not running', cause)
+
     def test_a_process_that_exited_during_the_scan_is_skipped(self):
         # ESRCH: the entry is listed, then the process exits before its cmdline is read.
         proc = self.fake_proc({4242: {'cmdline': ['sleep', '1']}})

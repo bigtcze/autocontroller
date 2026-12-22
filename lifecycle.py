@@ -3059,6 +3059,9 @@ def _child_cause(marker: dict, verdict: str, pid: int | None, proc: Path = Path(
                  if v and str(v) in argv]
         return (f'a local process (pid {pid}) names its {" and ".join(kinds) or "session"}; '
                 f'its guard pid {marker.get("pid")} is not running')
+    if pid is None:  # the scan itself could not run: /proc unreadable, or no session id or title recorded
+        return (f'the local process scan could not run (/proc unreadable, or no session id or title recorded); '
+                f'its guard pid {marker.get("pid")} is not running')
     return f'the /proc entry of pid {pid} cannot be read; its guard pid {marker.get("pid")} is not running'
 
 
