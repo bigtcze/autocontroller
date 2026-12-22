@@ -28,7 +28,6 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import ai_quota
-import native_agents
 import release_artifacts as ra
 import release_policy as releases
 import sqlite3
@@ -2671,6 +2670,7 @@ def _agents_status_line(target: Path) -> str:
     """
     try:
         import management  # lazy: management imports lifecycle at module level
+        import native_agents  # lazy: a tree without native_agents.py must still load lifecycle (update recovery)
         rows = storage.read_role_models_checked(target / 'state' / storage.DB_NAME)
         _raw, doc = management._read_managed(target)
         if rows is None:
