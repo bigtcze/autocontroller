@@ -40,6 +40,8 @@ A failed activation while the service is running is fatal: the controller exits 
 
 ## Release updates with `update`
 
+Upgrading from v1.x to V2 has its own checklist: [MIGRATION.md](MIGRATION.md).
+
 `autocontroller update` installs the latest stable release from `update_repository` (see [CONFIGURATION.md](CONFIGURATION.md)), or the release given by `--tag vX.Y.Z`. `autocontroller update --install-root DIR [--tag vX.Y.Z] [--yes]` runs the same update against the install in `DIR` instead of the release this command belongs to. `DIR` is validated the same way as for `--recover` (it must contain `config.json` and `VERSION` or `rollback/`). The repository is read from `DIR/config.json`.
 
 Every release's `PROGRAM.json` is schema 2 (the same three lists: executable, data and directories). Schema 1 releases (v1.0.0 to v1.1.1) are read as before. The v1.0.0 and v1.1.1 updaters refuse a schema-2 release before they stop anything, so **an installed v1.0.x must first be updated to v1.1.x, and only then to V2**.
