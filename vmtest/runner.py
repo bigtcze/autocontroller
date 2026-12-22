@@ -64,6 +64,7 @@ class Context:
 @dataclass
 class Report:
     distro: str
+    scenario: str = 'fresh'           # scenario name from harness.SCENARIOS (fresh or upgrade)
     accel: str | None = None          # resolved accelerator: kvm or tcg
     qemu_version: str | None = None   # first line of `qemu-system-x86_64 --version`
     results: list[StepResult] = field(default_factory=list)
@@ -71,6 +72,7 @@ class Report:
     def to_dict(self) -> dict:
         return {
             'distro': self.distro,
+            'scenario': self.scenario,
             'accel': self.accel,
             'qemu_version': self.qemu_version,
             'integration': INTEGRATION,

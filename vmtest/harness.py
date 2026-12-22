@@ -2,7 +2,7 @@
 
   python3 -m vmtest.harness validate-manifest
   python3 -m vmtest.harness prepare-packages --commit SHA --web-dist DIR --out DIR [--cache DIR]
-  python3 -m vmtest.harness run --distro debian-13 --artifacts DIR --packages DIR [--cache DIR] [--accel auto|kvm|tcg]
+  python3 -m vmtest.harness run --distro debian-13 --artifacts DIR --packages DIR [--scenario fresh|upgrade] [--cache DIR] [--accel auto|kvm|tcg]
 
 `prepare-packages` builds the candidate archives from the checked-out commit on the host and fetches the pinned
 baseline (the only network use). `run` loads that directory before any guest boots.
@@ -51,7 +51,7 @@ def transfer(ctx) -> str:
     return f'{len(archive)} bytes of source tree to {scenario.REPO_SRC}'
 
 
-def steps() -> list[runner.Step]:
+def fresh_steps() -> list[runner.Step]:
     S = runner.Step
     return [
         S('boot: SSH as vmadmin with pinned host key', wait_ssh),
@@ -73,6 +73,13 @@ def steps() -> list[runner.Step]:
     ]
 
 
+SCENARIOS = {'fresh': fresh_steps}
+
+
+def steps(scenario_name: str = 'fresh') -> list[runner.Step]:
+    return SCENARIOS[scenario_name]()
+
+
 def _fail(report, report_path, name: str, exc: Exception) -> int:
     report.results.append(runner.StepResult(name, 'failed', 0.0, f'{type(exc).__name__}: {exc}'[:2000]))
     report.write(report_path)
@@ -88,10 +95,10 @@ def _qemu_version() -> str:
         return f'unavailable: {exc}'[:200]
 
 
-def run(distro: str, artifacts: str, cache: str, accel: str, packages_dir: str) -> int:
+def run(distro: str, artifacts: str, cache: str, accel: str, packages_dir: str, scenario_name: str = 'fresh') -> int:
     art = Path(artifacts)
     art.mkdir(parents=True, exist_ok=True)
-    report = runner.Report(distro=distro)
+    report = runner.Report(distro=distro, scenario=scenario_name)
     report_path = art / 'report.json'
     try:
         base = fetch.ensure_base_image(distro, Path(cache))
@@ -105,8 +112,8 @@ def run(distro: str, artifacts: str, cache: str, accel: str, packages_dir: str) 
         return _fail(report, report_path, 'setup: candidate and baseline packages', exc)
     report.accel = resolved
     report.qemu_version = _qemu_version()
-    (art / 'run.json').write_text(json.dumps({'distro': distro, 'accel': resolved, 'image': image,
-                                              'base_image': base.name,
+    (art / 'run.json').write_text(json.dumps({'distro': distro, 'scenario': scenario_name, 'accel': resolved,
+                                              'image': image, 'base_image': base.name,
                                               'qemu_version': report.qemu_version}, indent=2, sort_keys=True) + '\n')
     ok = False
     with tempfile.TemporaryDirectory(prefix='vmtest-run-') as tmp:
@@ -125,11 +132,12 @@ def run(distro: str, artifacts: str, cache: str, accel: str, packages_dir: str) 
                     guest.start()
                     gs = ssh.GuestSsh.create(guest.ssh_port, client_priv, host_pub, work)
                     ctx = runner.Context(distro=distro, repo_root=ROOT, artifacts=art, ssh=gs, guest=guest)
+                    ctx.data['scenario'] = scenario_name
                     ctx.data['boot_timeout'] = BOOT_TIMEOUT[resolved]
                     ctx.data['wait_factor'] = WAIT_FACTOR[resolved]
                     ctx.data['packages'] = package_set  # candidate archives and digests, from load_packages()
                     ctx.data['baseline'] = package_set['baseline']
-                    ok = runner.execute(steps(), ctx, report, report_path)
+                    ok = runner.execute(steps(scenario_name), ctx, report, report_path)
                 except Exception as exc:
                     _fail(report, report_path, 'setup: start guest', exc)
                 finally:
@@ -161,6 +169,8 @@ def main(argv: list[str] | None = None) -> int:
     run_p.add_argument('--artifacts', required=True)
     run_p.add_argument('--packages', required=True,
                        help='directory written by prepare-packages (candidate archives and pinned baseline)')
+    run_p.add_argument('--scenario', default='fresh', choices=sorted(SCENARIOS),
+                       help='lifecycle scenario to run in one guest (default: fresh)')
     run_p.add_argument('--cache', default=str(DEFAULT_CACHE))
     run_p.add_argument('--accel', default='auto', choices=qemu.ACCELS)
     prep = sub.add_parser('prepare-packages', help='build v2.0.0/v2.0.1 from --commit and fetch the pinned baseline')
@@ -180,7 +190,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.cmd == 'prepare-packages':
         return prepare_packages_cli(args.commit, args.web_dist, args.out, args.cache)
-    return run(args.distro, args.artifacts, args.cache, args.accel, args.packages)
+    return run(args.distro, args.artifacts, args.cache, args.accel, args.packages, args.scenario)
 
 
 if __name__ == '__main__':

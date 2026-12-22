@@ -381,8 +381,37 @@ class RunnerSemanticsTests(TempDirTest):
     def test_empty_report_is_failed(self):
         self.assertEqual(runner.Report(distro='debian-13').to_dict()['overall'], 'failed')
 
+    def test_report_records_the_scenario_and_defaults_to_fresh(self):
+        self.assertEqual(runner.Report(distro='debian-13').to_dict()['scenario'], 'fresh')
+        self.assertEqual(runner.Report(distro='debian-13', scenario='upgrade').to_dict()['scenario'], 'upgrade')
+        ok, data = self._run([runner.Step('a', lambda ctx: 'fine')])
+        self.assertEqual(data['scenario'], 'fresh')
+        self.assertEqual(data['distro'], 'debian-13')
+
 
 class HarnessWiringTests(unittest.TestCase):
+    def test_steps_default_to_the_fresh_scenario(self):
+        names = [s.name for s in harness.steps()]
+        self.assertEqual(names, [s.name for s in harness.steps('fresh')])
+        self.assertEqual(names, [s.name for s in harness.fresh_steps()])
+        self.assertEqual(sorted(harness.SCENARIOS), ['fresh'])  # upgrade is registered by its own task
+
+    def test_run_scenario_defaults_to_fresh_and_is_passed_through(self):
+        with mock.patch.object(harness, 'run', return_value=0) as run:
+            self.assertEqual(harness.main(['run', '--distro', 'debian-13', '--artifacts', 'a', '--packages', 'p']), 0)
+            self.assertEqual(run.call_args.args[-1], 'fresh')
+            harness.main(['run', '--distro', 'debian-13', '--artifacts', 'a', '--packages', 'p',
+                          '--scenario', 'fresh'])
+            self.assertEqual(run.call_args.args[-1], 'fresh')
+
+    def test_unknown_scenario_is_refused_by_argparse(self):
+        with mock.patch('sys.stderr', new_callable=io.StringIO), \
+                mock.patch.object(harness, 'run', side_effect=AssertionError('must not run')), \
+                self.assertRaises(SystemExit) as caught:
+            harness.main(['run', '--distro', 'debian-13', '--artifacts', 'a', '--packages', 'p',
+                          '--scenario', 'intruder'])
+        self.assertEqual(caught.exception.code, 2)
+
     def test_only_the_final_collect_step_is_flagged_and_it_is_last(self):
         steps = harness.steps()
         self.assertEqual(sum(1 for s in steps if s.collect), 1)
@@ -865,6 +894,7 @@ class HarnessPackagesSetupTests(TempDirTest):
         self.assertEqual([s['name'] for s in report['steps']], ['setup: candidate and baseline packages'])
         self.assertEqual(report['steps'][0]['status'], 'failed')
         self.assertIn('packages.json', report['steps'][0]['detail'])
+        self.assertEqual(report['scenario'], 'fresh')
 
     def test_run_requires_the_packages_argument(self):
         with mock.patch('sys.stderr', new_callable=io.StringIO), self.assertRaises(SystemExit) as caught:
