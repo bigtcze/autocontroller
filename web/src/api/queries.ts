@@ -784,11 +784,11 @@ export const UPDATES_STATUS_KEY = ['updates', 'status'] as const;
  * holds for the latest data. A failed poll keeps the last good data and the interval keeps going, so a short web
  * outage or restart resolves by itself.
  */
-export function useUpdatesStatus(pollWhile: (data: UpdatesStatusResponse | undefined, updates: number) => boolean) {
+export function useUpdatesStatus(pollWhile: (data: UpdatesStatusResponse | undefined, updatedAt: number) => boolean) {
   return useQuery({
     queryKey: UPDATES_STATUS_KEY,
     queryFn: ({ signal }) => unwrap<UpdatesStatusResponse>(api.GET('/api/v1/updates/status', { signal })),
-    refetchInterval: (query) => (pollWhile(query.state.data, query.state.dataUpdateCount) ? LIVE_POLL_MS : false),
+    refetchInterval: (query) => (pollWhile(query.state.data, query.state.dataUpdatedAt) ? LIVE_POLL_MS : false),
     retry: false,
   });
 }
