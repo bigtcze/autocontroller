@@ -1444,6 +1444,34 @@ class LegacyProcessTest(unittest.TestCase):
         self.assertEqual(request['projects'][0]['name'], 'alpha')  # the rewrite itself landed on the real request
         self.assertFalse(tmp.is_symlink())  # the stale link was replaced, not kept
 
+    def test_a_sigkilled_guard_whose_opencode_child_still_runs_is_kept(self):
+        # #127 V2 2d item 5: the v1.1.x guard is SIGKILLed but its OpenCode child survives. guard_liveness alone says
+        # 'not running'; the /proc child scan must keep the entry. The child is a real process with the session id in
+        # its command line, so the scan reads the real /proc.
+        import subprocess
+        import sys
+        identity = self.seed('alpha')  # the session id is ses_alpha
+        self.request(identity)
+        child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)', 'ses_alpha'])
+        self.addCleanup(child.kill)
+        try:
+            lines = lc.process_legacy_request(self.state)
+        finally:
+            child.kill()
+            child.wait()
+        self.assertIsNotNone(self.marker('alpha'), 'a live OpenCode child keeps the marker')
+        request, problem = lc.read_legacy_request(self.target)
+        self.assertIsNone(problem)
+        self.assertEqual([p['name'] for p in request['projects']], ['alpha'])
+        self.assertTrue(any('guard is live' in line for line in lines))
+
+    def test_a_guard_and_child_that_are_both_gone_release_the_marker(self):
+        # The counterpart: with no process naming the session, the same not-running guard releases the marker.
+        identity = self.seed('alpha')
+        self.request(identity)
+        lc.process_legacy_request(self.state)  # no process carries ses_alpha, and the guard pid is gone
+        self.assertIsNone(self.marker('alpha'))
+
     def test_live_or_unknown_guard_keeps_the_marker_and_the_entry(self):
         identity = self.seed('alpha')
         self.request(identity)

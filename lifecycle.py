@@ -2984,6 +2984,39 @@ def guard_liveness(marker: dict) -> str:
     return 'live' if GUARD_PROCESS_MARK in cmdline.replace(b'\0', b' ') else 'not running'
 
 
+def legacy_child_alive(marker: dict) -> str:
+    """#127 V2 2d item 5: 'live' when a process whose command line names the marker's session is still running.
+
+    A v1.1.x guard starts OpenCode as an ordinary child (no new session, no parent-death handling). A guard killed with
+    SIGKILL therefore leaves its OpenCode process running, and guard_liveness, which checks only the guard pid, says
+    'not running'. This read-only /proc scan closes that gap: it matches the recorded session id, or the recorded
+    title when no session id is known, and never signals. A /proc entry that cannot be read is 'unknown' (fail closed),
+    never 'not running'. Personal OpenCode is never contacted.
+    """
+    session_id = marker.get('session_id')
+    title = marker.get('title')
+    needles = [str(v).encode('utf-8') for v in (session_id, title) if v]
+    if not needles:
+        return 'unknown'  # nothing to match: the child cannot be ruled out
+    me = os.getpid()
+    try:
+        entries = os.listdir('/proc')
+    except OSError:
+        return 'unknown'
+    for entry in entries:
+        if not entry.isdigit() or int(entry) == me:
+            continue
+        try:
+            cmdline = Path(f'/proc/{entry}/cmdline').read_bytes()
+        except FileNotFoundError:
+            continue  # exited between the listing and the read
+        except OSError:
+            return 'unknown'
+        if any(needle in cmdline for needle in needles):
+            return 'live'
+    return 'not running'
+
+
 def _next_step(problems: list[str], task, retry_wait, backoff_wait, quota_blocked: bool, recovery,
                pending_request: bool = False) -> str:
     """One deterministic action line, from the first matching condition."""
@@ -3481,7 +3514,11 @@ def process_legacy_request(state_dir: Path) -> list[str]:
                 lines.append(f'legacy retire skipped for {name}: the pending execution no longer matches the request')
                 continue
             project = str(row[4])
-            verdict = guard_liveness(_execution_marker(store, entry['execution_id']))
+            marker = _execution_marker(store, entry['execution_id'])
+            verdict = guard_liveness(marker)
+            if verdict == 'not running':
+                # #127 V2 2d item 5: a SIGKILLed guard leaves its OpenCode child running; that child is live too.
+                verdict = legacy_child_alive(marker)
             if verdict != 'not running':
                 lines.append(f'legacy retire kept for {name}: its guard is {verdict}; the request is retried at the next start')
                 pending.append(entry)
