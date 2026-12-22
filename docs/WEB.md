@@ -539,7 +539,7 @@ public TLS terminates there.
   refused through settings.
 - Numeric settings are checked against the controller's own rules before anything is written; an unusable value is
   refused with `422 invalid_settings` and `config.json` is left unchanged.
-- Settings writes refuse while `lifecycle.lock` is held (409) and while onboarding runs, and check the revision
+- Settings writes refuse while `lifecycle.lock` is held (409), while a version transition is pending (409 `busy`), and while onboarding runs, and check the revision
   (409 on conflict). Writes are atomic, 0600.
 - Recovery and apply only submit requests or launch the apply unit. The running controller executes project recovery.
 
@@ -661,7 +661,7 @@ runs its command as the operator's account, so the MCP API is for the signed-in 
 The provider list comes from the pinned OpenCode runtime (`GET /api/integration`), never from a hardcoded list. Each
 provider shows its sign-in methods and its connections; the GUI never receives a credential value. Keys and OAuth
 sign-ins go to OpenCode's own credential store through its API; this service stores no credentials of its own.
-Environment connections are read-only here.
+Environment connections are read-only here. While a version transition is pending, a key, a sign-in start or completion, an external connection and a disconnect are refused with 409 `busy` before the runtime is called; reading or cancelling an existing attempt still works.
 
 - **Connect.** A key is sent once to the runtime and not echoed. OAuth starts an attempt; a pasted code or redirect
   URL completes it (remote hosts use the paste flow). Device flows need network access to the provider. The GUI polls
@@ -736,7 +736,7 @@ Environment connections are read-only here.
 - **Errors.** `runtime_unavailable` (503) when the runtime is not running; `provider_error` (422) when the runtime or the
   endpoint refuses, with its message in `detail`. That `detail` is the runtime's own message, passed through as is. A runtime that is still loading its catalog answers 503 for a moment.
 
-Errors use `{"error": <code>, "detail": <text>}`. Common codes: `busy` (409, a lock is held), `conflict` (409,
+Errors use `{"error": <code>, "detail": <text>}`. Common codes: `busy` (409, a lock is held or a version transition is pending), `conflict` (409,
 revision changed), `refused` (409, a role or the default model still uses the provider), `credentials_would_move` (409,
 a stored credential would be sent elsewhere; confirm with `keep_credentials`), `json_required` (415), `bad_origin` (403),
 `runtime_unavailable` (503). The full list per route is
