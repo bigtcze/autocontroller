@@ -3633,7 +3633,7 @@ def submit_project_recovery(target: Path, project: str, *, now: float | None = N
 # ~/repositories plus state/projects/<name>. state/memory is never touched.
 
 REMOVE_REPO = re.compile(r'(?:https://github\.com/)?([A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+?)(?:\.git)?/?', re.I)
-PROJECT_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}')
+PROJECT_NAME = storage.PROJECT_NAME_RE  # #127 V2 2d item 9: one rule, the controller's validate_config rule
 LOCAL_GIT_TIMEOUT = 120
 
 

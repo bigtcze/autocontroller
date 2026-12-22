@@ -1211,6 +1211,15 @@ class LegacyRequestStepTest(unittest.TestCase):
         self.assertIsNone(request)
         self.assertIsNotNone(reason)
 
+    def test_a_request_names_only_projects_the_controller_accepts(self):
+        # #127 V2 2d item 9: the lifecycle uses the controller's project-name rule, so a dotted name is refused.
+        identity = {'execution_id': 1, 'session_id': 'ses_a', 'started_at': 1000.0}
+        doc = {'schema': 1, 'transition_id': 'a1b2c3d4e5f60718', 'projects': [{'name': 'alpha.beta', **identity}]}
+        with self.assertRaises(lc.LifecycleError):
+            lc.validate_legacy_request(json.dumps(doc).encode('utf-8'))
+        doc['projects'][0]['name'] = 'alpha-beta'
+        self.assertEqual(lc.validate_legacy_request(json.dumps(doc).encode('utf-8'))['projects'][0]['name'], 'alpha-beta')
+
 
 class LegacyUpdateTest(Base):
     """#127 V2 2d step 2: a V1.1 install's pending marker refuses the update before any stop, unless the flag is set.
