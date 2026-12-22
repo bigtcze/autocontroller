@@ -457,6 +457,58 @@ class InterruptOwnedTests(_Base):
 
 
 class ResumeTests(_Base):
+    def _no_model_root(self):
+        """A managed config with no role row and no top-level default model (the operator has not assigned one)."""
+        self.rt.set_roles({})
+        config = self.rt.state / 'config' / 'opencode.json'
+        doc = json.loads(config.read_text(encoding='utf-8'))
+        doc.pop('model', None)
+        config.write_text(json.dumps(doc), encoding='utf-8')
+        self.rt.start()
+        _seed_owned_task(self.rt)
+
+    def test_no_model_run_keeps_its_root_and_marker_and_makes_no_model_request(self):
+        # Case (a) of #127 slice 2 step 1: the wrapper starts a guarded root, OpenCode falls back to its built-in
+        # model, and the fallback cannot reach its provider. Measured, not inferred: exit 78, no fixture request,
+        # the marker is kept with its root session, and no GitHub write follows (the wrapper never reaches one).
+        self._no_model_root()
+        self.rt.fixture.script({'text': 'NEVER-REQUESTED'})
+        result = self.rt.wrapper(title='NM', prompt='long task')
+        self.assertEqual(result.returncode, 78, result.stdout + result.stderr)
+        self.assertEqual(len(self.rt.fixture.requests), 0, 'no request reached the fixture')
+        marker = cdb.read_marker(self.rt.base, 'alpha')
+        self.assertIsNotNone(marker, 'the failed root keeps its pending marker')
+        self.assertEqual(marker['status'], 'running')
+        roots = [s for s in _data(self.rt, '/api/session') if s['title'].startswith('NM [guard:')]
+        self.assertEqual([s['id'] for s in roots], [marker['session_id']])
+
+    def test_a_no_model_root_resumes_in_the_same_session_once_the_model_is_assigned(self):
+        # Case (a), resume: the operator assigns the model and restarts the runtime; the next cycle continues the
+        # same root (no second root, one recovery turn) and releases the marker.
+        self._no_model_root()
+        self.rt.fixture.script({'text': 'NEVER-REQUESTED'})
+        first = self.rt.wrapper(title='NM', prompt='long task')
+        self.assertEqual(first.returncode, 78, first.stdout + first.stderr)
+        marker = cdb.read_marker(self.rt.base, 'alpha')
+        self.assertIsNotNone(marker)
+        root_id = marker['session_id']
+        store = storage.Store(self.rt.base / storage.DB_NAME)
+        try:
+            with store.write() as tx:
+                tx.set_role_model('orchestrator', 'fixture/fixture', None)  # the operator's `roles set`
+        finally:
+            store.close()
+        self.rt.stop()
+        self.rt.start()
+        self.rt.fixture.script({'text': 'RECOVERED {NONCE}'})
+        rerun = self.rt.wrapper(title='NM', prompt='long task')
+        self.assertEqual(rerun.returncode, 0, rerun.stdout + rerun.stderr)
+        roots = [s for s in _data(self.rt, '/api/session') if s['title'].startswith('NM [guard:')]
+        self.assertEqual([s['id'] for s in roots], [root_id], 'the same root resumes: no duplicate session')
+        self.assertEqual(roots[0]['outcome'], 'succeeded')
+        self.assertIsNone(cdb.read_marker(self.rt.base, 'alpha'), 'the recovered cycle releases its marker')
+        self.assertEqual(len(self.rt.fixture.agent_requests('Resume and reconcile the interrupted')), 1)
+
     def test_interrupted_guarded_run_recovers_in_the_same_session_after_a_runtime_restart(self):
         self.rt.set_roles({'orchestrator': ('fixture/fixture-alt', 'high')})
         self.rt.start()
