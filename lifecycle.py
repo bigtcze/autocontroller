@@ -2293,6 +2293,7 @@ def diagnose(target: Path, *, unit_dir: Path, bin_dir: Path) -> tuple[list[str],
                             f'remove it with: rm {request}')
     if (target / 'state' / 'memory' / 'failure').exists():
         warnings.append('memory failure marker recorded (state/memory/failure); memory is blocked')
+    warnings.extend(legacy_request_lines(target))  # #127 V2 2d: pending until the V2 controller's next start
     db_failures, db_warnings = _db_problems(target)
     failures.extend(db_failures)
     warnings.extend(db_warnings)
@@ -2553,6 +2554,7 @@ def status_lines(target: Path, *, active: bool | None, unit: dict | None = None)
         if isinstance(doc, dict):
             lines.append(f'transition record: action={doc.get("action")} phase={doc.get("phase")} '
                          f'from={doc.get("from")} to={doc.get("to")}')
+    lines.extend(legacy_request_lines(target))
     lines.extend(_db_status_lines(target, _disabled_projects(target)))
     drain = [n for n in (DRAIN_REQUEST, DRAIN_READY) if (target / 'state' / n).exists()]
     lines.append(f'drain files: {", ".join(drain) or "none"}')
@@ -3472,6 +3474,18 @@ def process_legacy_request(state_dir: Path) -> list[str]:
     else:
         remove_legacy_request(target)
     return lines
+
+
+def legacy_request_lines(target: Path) -> list[str]:
+    """Status lines for a pending legacy-retire request: read-only, empty when none. The V2 controller processes it."""
+    request, problem = read_legacy_request(target)
+    if problem is not None:
+        return [f'legacy V1.1 retirement: request unusable ({problem}); the controller refuses to start with it present']
+    if request is None:
+        return []
+    names = ', '.join(p['name'] for p in request['projects'])
+    return [f'legacy V1.1 retirement: pending for {names} (transition {request["transition_id"]}); the V2 controller '
+            'releases each marker at its next start unless its guard is still running (see docs/OPERATIONS.md)']
 
 
 def read_legacy_request(target: Path) -> tuple[dict | None, str | None]:

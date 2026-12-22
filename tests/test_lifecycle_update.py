@@ -1169,6 +1169,20 @@ class LegacyRequestStepTest(unittest.TestCase):
         self.assertIsNone(request)
         self.assertEqual(reason, 'request is not a regular file')
 
+    def test_status_and_doctor_show_a_pending_request_and_nothing_without_one(self):
+        self.assertEqual(lc.legacy_request_lines(self.target), [])
+        identity = {'name': 'alpha', 'execution_id': 7, 'session_id': 'ses_a', 'started_at': 1000.0}
+        lc.write_legacy_request(self.target, 'a1b2c3d4e5f60718', [identity])
+        lines = lc.legacy_request_lines(self.target)
+        self.assertEqual(len(lines), 1)
+        self.assertIn('pending for alpha', lines[0])
+        self.assertIn('a1b2c3d4e5f60718', lines[0])
+        status = lc.status_lines(self.target, active=False)
+        self.assertTrue(any('pending for alpha' in line for line in status))
+        failures, warnings = lc.diagnose(self.target, unit_dir=self.target / 'units', bin_dir=self.target / 'bin')
+        self.assertTrue(any('pending for alpha' in w for w in warnings))
+        self.assertFalse(any('pending for alpha' in f for f in failures))  # pending is normal state, never a failure
+
     def test_malformed_request_is_reported_not_trusted(self):
         lc.legacy_request_path(self.target).write_text('{"schema": 1, "transition_id": "x", "projects": []}')
         request, reason = lc.read_legacy_request(self.target)
