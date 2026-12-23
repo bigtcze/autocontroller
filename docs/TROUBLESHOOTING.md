@@ -66,6 +66,9 @@ Repositories that cannot use branch protection or rulesets cannot be onboarded u
 - **Readiness timeout.** The controller did not publish `state/ready.json` in time. A rollback to a pre-readiness release always times out; reinstall that release instead. See [OPERATIONS.md](OPERATIONS.md#health-checks).
 - **Drain timeout.** Workers did not park in time, so nothing was replaced. Wait for the cycle to finish, or retry with a longer `--drain-timeout`.
 - **`--check failed`.** The new program's `--check` (config, paths and GitHub Project permissions) refused. The restore runs automatically; read the output for the reason.
+- **`PROGRAM.json is not schema 1 ...`**, or `--install-root` or `--retire-legacy-sessions` is not accepted. The installed v1.x command cannot install V2. Start the update from the extracted V2 release ([MIGRATION.md](MIGRATION.md#the-update-command)).
+- **`Engram vX is active but vY pins Engram vZ`.** The active Engram is newer than the one that release pins. Nothing was stopped. Update to a release that pins at least the active version.
+- **`web venv build failed`.** Nothing was changed. On Debian and Ubuntu, install `python3-venv` and run the update again.
 - **Digest or downgrade refusal.** The archive or checksum did not match, or the requested tag is older than the installed one. Check the release and do not force it.
 
 ## `doctor` reports a leftover operation

@@ -6,8 +6,12 @@ changes, what you must do yourself, and how to check the result. The steps to go
 
 ## Before you start
 
-- **Your installed release must be v1.1.x.** A v1.0.x install must first be updated to v1.1.x. An update from v1.0.x
-  straight to V2 is refused before anything is stopped, and the refusal names the release to go through first.
+- **Your installed release must be v1.1.x.** Update a v1.0.x install first with `autocontroller update --tag v1.1.1`.
+  Name the tag: without it the command picks the latest release. An update from v1.0.x straight to V2 is refused before
+  anything is stopped.
+- **Your Engram must not be newer than the one V2 pins.** v1.1.x installs the latest Engram by itself, so it can be ahead
+  of the V2 release. The update then refuses before anything is stopped and names both versions. Use a V2 release that
+  pins that Engram version or a newer one. The pin is in the release's `runtime.lock.json`.
 - **Stop your personal OpenCode sessions.** A v1.1.x controller runs each task in your personal OpenCode. V2 cannot
   see or stop those sessions. The update refuses while a pending task exists, and the refusal says a session may still
   be running after its controller stops, so stop it in your personal OpenCode first. See [OPERATIONS.md](OPERATIONS.md#release-updates-with-update) for the pending-work rules.
@@ -26,11 +30,16 @@ install is unchanged in that case; install the package and run the update again.
 
 ## The update command
 
+Start the update from the V2 release, not with the installed `autocontroller` command. The v1.1.x command refuses every
+V2 release, and it does not know the options below. Download, check and extract the V2 archive as described in
+[INSTALLATION.md](INSTALLATION.md#install-from-a-published-release-recommended), but do not run `install.sh`. Then run:
+
 ```sh
-autocontroller update --install-root DIR
+python3 <extracted-release>/onboarding.py update --install-root ~/scripts/autocontroller
 ```
 
-`DIR` is your installed controller directory. If a v1.1.x task is still pending, the update refuses, changes nothing,
+`--install-root` names your installed controller directory. The command downloads and checks the release again before it
+changes anything. It installs the latest stable release; add `--tag vX.Y.Z` to choose the one you extracted. If a v1.1.x task is still pending, the update refuses, changes nothing,
 and names the project. Add `--retire-legacy-sessions` to confirm that those personal sessions are stopped; the update
 then goes ahead. Its result states that the personal OpenCode session history of those projects is not migrated.
 

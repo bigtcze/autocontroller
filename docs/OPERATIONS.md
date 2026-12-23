@@ -46,7 +46,11 @@ Upgrading from v1.x to V2 has its own checklist: [MIGRATION.md](MIGRATION.md).
 
 `autocontroller update` installs the latest stable release from `update_repository` (see [CONFIGURATION.md](CONFIGURATION.md)), or the release given by `--tag vX.Y.Z`. `autocontroller update --install-root DIR [--tag vX.Y.Z] [--yes]` runs the same update against the install in `DIR` instead of the release this command belongs to. `DIR` is validated the same way as for `--recover` (it must contain `config.json` and `VERSION` or `rollback/`). The repository is read from `DIR/config.json`.
 
-Every release's `PROGRAM.json` is schema 2 (the same three lists: executable, data and directories). Schema 1 releases (v1.0.0 to v1.1.1) are read as before. The v1.0.0 and v1.1.1 updaters refuse a schema-2 release before they stop anything, so **an installed v1.0.x must first be updated to v1.1.x, and only then to V2**.
+Every release's `PROGRAM.json` is schema 2 (the same three lists: executable, data and directories). Schema 1 releases (v1.0.0 to v1.1.1) are read as before. The v1.0.0 and v1.1.1 updaters refuse a schema-2 release before they stop anything. So **an installed v1.0.x must first be updated to v1.1.x (`autocontroller update --tag v1.1.1`), and the update from v1.1.x to V2 is started from the extracted V2 release**, not with the installed command:
+
+```sh
+python3 <extracted-release>/onboarding.py update --install-root ~/scripts/autocontroller
+```
 
 1. **Confirm.** It asks for confirmation unless `--yes` is given.
 2. **Verify before stopping anything.** It downloads the archive and `SHA256SUMS`. It checks each against the digest GitHub reports for the asset, and checks the archive's `MANIFEST.sha256`. It then fetches the pinned runtime archives named by the new release's `runtime.lock.json`, checks them and installs them under `runtime/` (see [RUNTIME.md](RUNTIME.md)). A failure here stops the update with nothing changed.
@@ -60,7 +64,7 @@ A successful update keeps exactly one previous release in `rollback/previous/`.
 
 **Pending V1.1 work (#127 V2).** A V1.1.x controller keeps its running task in your personal OpenCode, under its own pending marker in `state/controller.db`. V2 cannot see or interrupt that session, and V2 never contacts it. So an update from a release older than V2 refuses when such a marker is pending, before anything is stopped. The refusal names each affected project and the flag, and says that nothing was changed.
 
-- `autocontroller update --retire-legacy-sessions` retires those markers. Its confirmation states that the personal OpenCode session history is **not migrated**, and that each task restarts in a new managed session from its checkpoint.
+- `--retire-legacy-sessions`, added to the command above (run from the extracted V2 release), retires those markers. The v1.1.x command does not have this option. Its confirmation states that the personal OpenCode session history is **not migrated**, and that each task restarts in a new managed session from its checkpoint.
 - The update writes `state/legacy-retire.request` (mode 0600, one per transition). It records each project's marker identity (the execution row, its session id and start time) and the transition id. It is written after the state copy and before the program files are installed. A failed transition, including a failed health check, removes it. A rollback removes it too, so a later update can write a fresh one.
 - The V2 controller processes the request at its start, under `lifecycle.lock` and before any worker starts, for every named project, enabled or disabled. For each entry it releases the marker only when the row still has the recorded identity, and only when the marker's guard process is not running. It keeps the checkpoint, its branch, checkout and pull request references, and records the retry reason `legacy V1.1 session retired at V2 migration; task restarts in a new session`. The normal flow then starts the task in a new managed session, which resumes from the checkpoint and the live GitHub branch and pull request state. The controller removes the request when every entry is settled.
 - **A mismatched entry is skipped.** If the marker changed after detection (for example, a rollback to V1.1 ran new sessions, or the project was removed), the entry is logged and not released. A stale request is therefore harmless.
@@ -89,7 +93,7 @@ So the flag is the statement that matters. `--retire-legacy-sessions` confirms t
 1. `autocontroller stop`, then confirm the V2 unit is inactive. Stopping first matters: a V2 unit in its auto-restart wait (`activating`, after an unusable request) or running counts as needing a stop, so `rollback --restore-state` would otherwise start the restored V1.1 controller while its pending session still exists on the checkout.
 2. Stop the personal OpenCode sessions the markers name, in your personal OpenCode (see above). The session ids are shown in two places: the refusal that `update` gives without `--retire-legacy-sessions` while a V1.1 release is installed with markers pending (it lists each project with its session id, or its title when there is none), and the request file `state/legacy-retire.request`, if it is still readable (read it; do not edit it). `status` and `doctor` do not show session ids. They show the project names and the transition id only.
 3. `autocontroller rollback --restore-state`, to the V1.1 release.
-4. `autocontroller update --retire-legacy-sessions`, which writes a fresh, valid request.
+4. `python3 <extracted-release>/onboarding.py update --install-root ~/scripts/autocontroller --retire-legacy-sessions`, run from the extracted V2 release, which writes a fresh, valid request. The installed command is v1.1.x again at this point and cannot do it.
 5. `autocontroller start`. An update of a stopped service does not start it, so the V2 controller starts only on this step.
 
 **This remedy loses work.** `--restore-state` puts back the state copy from the update, so everything the V2 controller recorded since that update is lost. A request that was unusable from the V2 controller's first start means the controller never started its workers. A valid request can also be kept (for a live or `unknown` guard) while V2 runs its other projects, and become unusable later. In that case V2 did run work after the update, and that work is lost. Check `status` and the controller log before you start.
@@ -234,7 +238,7 @@ Limits:
 
 ## Memory and the daily startup
 
-Memory is mandatory. If Engram becomes unusable, development stops and checkpoints are preserved. No separate backup job is installed. The updater does not keep a copy of `state/controller.db`, so the release archive is not a backup of state. See [MEMORY.md](MEMORY.md).
+Memory is mandatory. If Engram becomes unusable, development stops and checkpoints are preserved. No separate backup job is installed. An update or rollback keeps one copy of the controller state with the previous release, for `rollback --restore-state` (see [Rollback](#rollback-with-rollback)). It is not a backup: the next update replaces it. See [MEMORY.md](MEMORY.md).
 
 ## Startup config changes
 

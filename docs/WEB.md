@@ -312,7 +312,7 @@ opener); every other value, including the title and the record text, is plain te
   Retry, and the rest of the console keeps working.
 
 The page reads through a read-only adapter over the Engram store that the controller owns. The pinned Engram 3.9.0
-observation list and search have no offset or cursor (its `offset` is on the conflict lists only), so the page cannot page through Engram's own API; the adapter reads the
+observation list and search have no offset or cursor, so the page cannot page through Engram's own API; the adapter reads the
 active generation's database with a read-only connection, and never creates, migrates or repairs it. Writes go through
 Engram's own `PATCH` and `DELETE` with an `expected_project` check, so a record of another project is refused. Each
 write holds the adapter lock (`state/memory/adapter.lock`) and is refused while the memory failure marker
@@ -792,7 +792,7 @@ at once, and a successful reload clears `pending.providers`.
 - The GUI covers Overview, Projects, Project detail, Sessions, Troubleshooting, Logs, Memory, AI Providers, Models, AI Agents, MCP Servers, Releases, Settings and the account screens in this release. `web/dist`
   is served same-origin only when present, and the not-installed page is shown otherwise (a release archive includes it; a source checkout does not).
   No OIDC, multi-user accounts, RBAC or second controller.
-- Not verified against live systemd: the web unit, `systemd-run` launch of the apply unit, the `apply` restart path
+- Not verified against live systemd: the `systemd-run` launch of the apply unit, the `apply` restart path
   on a real unit, and `systemctl`-based status. These are covered only by fake-systemctl tests and the offline
   regression suite.
 - Not verified against a remote reverse proxy host; the proxy behaviour is tested with a local stdlib proxy.

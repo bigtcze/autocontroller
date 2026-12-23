@@ -44,7 +44,8 @@ This file is the release contract. The implemented flow is described in
   - no partial release, such as source code without verified artifacts.
 - A feature release additionally needs a successful product-qualification run on
   the exact candidate. By default, in AutoController's own repository, that is
-  `vm-lifecycle.yml` with its four VM jobs. Other repositories set
+  `vm-lifecycle.yml` with its four VM jobs. Each job runs the fresh-install scenario and the
+  v1.1.1 upgrade and rollback scenario. Other repositories set
   `release.qualification_workflow` and `release.qualification_jobs`, or get none.
 - Deterministic fixtures and simulations never substitute for real product
   qualification. Real GitHub and AI live behaviour is not a release gate.

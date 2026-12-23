@@ -34,7 +34,7 @@ cd "${archive%.tar.gz}" &&
 bash install.sh
 ```
 
-The chain stops if any step, including the checksum, fails. GitHub also reports a digest for each uploaded asset. Later releases are installed with `autocontroller update` (see [OPERATIONS.md](OPERATIONS.md)), not by repeating these steps. Release publication rules are in [USAGE.md](USAGE.md#releases).
+The chain stops if any step, including the checksum, fails. GitHub also reports a digest for each uploaded asset. Later releases are installed with `autocontroller update` (see [OPERATIONS.md](OPERATIONS.md)), not by repeating these steps. To move an installed v1.x to V2, follow [MIGRATION.md](MIGRATION.md) instead. Release publication rules are in [USAGE.md](USAGE.md#releases).
 
 ## Install from source (alternative)
 

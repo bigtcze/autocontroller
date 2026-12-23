@@ -101,15 +101,15 @@ Git config, removes GitHub/provider tokens, and puts failing shims for `gh`,
 
 ## Inherited gaps (not covered by automation)
 
-- Installer and systemd lifecycle on fresh VMs, reboot survival, lingering.
+- Installer, systemd lifecycle, reboot survival and lingering are not covered by the offline suite or PR CI. `vm-lifecycle.yml` covers them, and the v1.1.1 to V2 upgrade and rollback (see `docs/VM_TESTING.md`).
 - Live GitHub: device authorization, Project provisioning, branch protection,
   merge methods, real CI interaction, Renovate App behaviour.
 - Live OpenCode sessions with real models and provider quotas. The pinned OpenCode server itself (sessions, tools, events, interrupts, typed provider errors) is covered offline by `tests/test_real_runtime_e2e.py` (see `docs/RUNTIME.md`); real provider behaviour, real subagent timing under load and the real `/proc` cmdline of a launched guard are not.
 - Live agent follow-up admission (orchestrator `item-add` / `item-edit` / verification of Issues it creates): only the work-prompt contract and a simulated admission in the E2E double are tested.
 - Release workflow publication: has run on GitHub (first with v1.0.0, see `docs/VALIDATION.md`); changes to the publish path are simulated offline until a release runs them.
-- Managed `update` and `rollback` between two real published releases: not yet exercised; otherwise simulated (fake GitHub API and `gh`, local archives).
-- Web service (#119): the web unit, the `systemd-run` launch of the apply unit and the apply restart path are not run against live systemd (fake `systemctl`/`systemd-run` only). A remote reverse-proxy host is not live-tested; proxy headers are tested with a local stdlib proxy. The manual password-reset path (delete `auth.json`) is not tested.
+- Managed `update` and `rollback` between two real published releases: not yet exercised. Offline tests simulate GitHub and `systemctl`; the VM suite uses real systemd and packaged archives with a stand-in `gh`.
+- Web service (#119): the `systemd-run` launch of the apply unit and the apply restart path are not run against live systemd (fake `systemctl`/`systemd-run` only). The VM suite runs the web unit and the update unit. A remote reverse-proxy host is not live-tested; proxy headers are tested with a local stdlib proxy. The manual password-reset path (delete `auth.json`) is not tested.
 - Pending-execution deadlock after a runtime crash (issue #170): a crashed runtime can leave a background subagent job listed forever, so observation stays `unresolved`, the interrupt never drains and retirement refuses. The pending-deadline tests (issue #163) cover a verified interrupt and an ignored interrupt that fails closed; this crash-orphaned stuck case is not reproduced by automation. Model-stall recovery (issue #162) is verified only against fake SSE frames and fake OpenCode commands; the inactivity thresholds are OpenCode 2.5.1 native defaults read from source, and live provider stall timing is not verified.
-- Startup readiness (`state/ready.json`): live systemd verification is not automated. Offline tests use a fake service and simulated `/proc` start ticks; they prove the health rule, not that a real controller publishes the marker under systemd.
+- Startup readiness (`state/ready.json`): the VM suite checks under live systemd that the marker names the current controller process. The failure and timeout cases are offline only, with a fake service and simulated `/proc` start ticks.
 
 These are tracked in `docs/VALIDATION.md` and dedicated Issues.

@@ -58,7 +58,7 @@ record. Edits and deletes use the revision the record was loaded at; a changed r
 page's text search matches the title, trigger, lesson and proof only.
 Deleting is a soft delete: the record is hidden from the browser and no longer returned to agents by `search`. Writes
 are refused while the memory failure marker exists, and the page never creates records. The page reads the store through
-a read-only adapter, because the Engram 3.9.0 observation list and search routes take no offset or cursor (search takes only `q`, `type`, `scope`, `org`, `limit`, `match_mode` and `response_format`; `offset` appears only on the conflict list routes).
+a read-only adapter, because the Engram 3.9.0 observation list and search routes take no offset or cursor.
 An edit keeps the record's key, which was derived from the trigger and lesson when the record was made. A later agent `record` of the edited lesson therefore does not match it by key and may create a new candidate. Shared-scope edits use the same field rules (cleaning and length limits) but not the record-time check that shared text must not name its source repository: the operator is responsible for that wording.
 
 ### Diagnostics record
