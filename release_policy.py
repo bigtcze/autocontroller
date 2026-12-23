@@ -984,8 +984,9 @@ def notes_documents(repo: str, sha: str, files: Any, gh_json: Callable) -> tuple
 
     Documentation: the root README, then the documentation files this release changed (most changed first), skipping
     dot-directories and test directories, and skipping any document whose tree size is unknown or over
-    NOTES_BLOB_BYTES before it is read; at most NOTES_DOC_LIMIT. Images are never read, whatever their size. Screenshots: existing image files whose name
-    appears in a read document, or that this release changed; each row carries the document line that mentions it
+    NOTES_BLOB_BYTES before it is read; at most NOTES_DOC_LIMIT. Images are never read, whatever their size.
+    Screenshots: existing image files whose name appears in a read document, or that this release changed; each row
+    carries the document line that mentions it
     (the model cannot see the image). `files` is the raw compare list. Any malformed answer raises.
     """
     blobs = _candidate_blobs(repo, sha, gh_json)
@@ -1003,10 +1004,11 @@ def notes_documents(repo: str, sha: str, files: Any, gh_json: Callable) -> tuple
     def readable(path: str) -> bool:
         # A document is read only when its tree size is known and within the limit; an oversized README is skipped.
         size = blobs[path][1]
-        return usable(path, NOTES_DOC_SUFFIXES) and size is not None and size <= NOTES_BLOB_BYTES
+        return size is not None and size <= NOTES_BLOB_BYTES
 
     readme = sorted(p for p in blobs if '/' not in p and README_NAME.fullmatch(p) and readable(p))[:1]
-    changed_docs = sorted((p for p in changed if p in blobs and readable(p) and p not in readme),
+    changed_docs = sorted((p for p in changed
+                           if p in blobs and usable(p, NOTES_DOC_SUFFIXES) and readable(p) and p not in readme),
                           key=lambda p: (-changed[p], p))
     selected = (readme + changed_docs)[:NOTES_DOC_LIMIT]
     texts = {p: _blob_text(repo, blobs[p][0], gh_json) for p in selected}

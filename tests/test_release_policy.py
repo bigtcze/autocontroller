@@ -526,6 +526,11 @@ class ReleasePolicyTests(unittest.TestCase):
                {'filename':'docs/exact.md','additions':1,'deletions':0}]
         docs,shots=rp.notes_documents(REPO,SHA,files,gh)
         self.assertEqual([d['path'] for d in docs],['README.md','docs/guide.md','docs/exact.md'])
+        # A root README without an extension is the README too: README_NAME allows it, and its size alone gates the read.
+        plain={'truncated':False,'tree':[{'path':'README','type':'blob','mode':'100644','sha':'p'*40,'size':6}]}
+        plain_blob={'encoding':'base64','content':base64.b64encode(b'Plain\n').decode()}
+        plain_docs,_=rp.notes_documents(REPO,SHA,[],lambda *a: plain if 'git/trees' in a[1] else plain_blob)
+        self.assertEqual([d['path'] for d in plain_docs],['README'],'an extensionless root README is read as the README')
         self.assertEqual(docs[0]['url'],f'https://github.com/{REPO}/blob/{SHA}/README.md')
         self.assertEqual({s['path'] for s in shots},{'docs/logo.png','docs/shot.png','docs/big.png','docs/nosize.png'},
                          'screenshots named by a read document; unused, unlinked images are not sent, and a changed '
