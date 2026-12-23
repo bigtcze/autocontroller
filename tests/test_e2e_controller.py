@@ -1338,7 +1338,7 @@ class RenovateDeterministicMergeTests(E2EBase):
         return pr
 
     def _route(self, pr: int) -> str:
-        return self.restart().renovate_route(pr, self.gh.pr(R, pr))
+        return self.restart().renovate_route(pr, ew.ctl.gh_json('api', f'repos/{R}/pulls/{pr}'))
 
     def _blocked(self):
         return unittest.mock.patch.object(ew.ctl.ProjectWorker, 'quota_blocked', return_value=True)
@@ -1364,11 +1364,12 @@ class RenovateDeterministicMergeTests(E2EBase):
     def test_pending_missing_or_protected_pr_waits_without_agent_merge_or_task_ownership(self):
         pr = self._original(None)
         for rows, state in ((None, None), (self.PENDING, None), ([{'name': 'other', 'bucket': 'pass'}], None),
-                            (self.GREEN, 'blocked')):
+                            (self.GREEN, 'blocked'), (self.GREEN, 'unknown'), (self.GREEN, ''),
+                            (self.GREEN, 'some-new-state')):
             with self.subTest(rows=rows, state=state):
                 if rows is not None:
                     self.gh.set_checks(R, pr, RENOVATE_HEAD, rows)
-                if state:
+                if state is not None:
                     self.gh.set_mergeable_state(R, pr, state)
                 self.restart().one_iteration()
                 with unittest.mock.patch.object(ew.ctl.time, 'time', return_value=ew.ctl.time.time() + 7200):
@@ -1408,6 +1409,15 @@ class RenovateDeterministicMergeTests(E2EBase):
         for name, case in cases.items():
             with self.subTest(name):
                 self.assertEqual(self._route(self._original(case.pop('rows', self.GREEN), **case)), 'agent')
+        with self.subTest('retry entry of an agent task without a finished row'):
+            pr = self._original(self.GREEN)
+            cdb.seed_retry(self.restart(), f'renovate:{pr}', {'failures': 1, 'until': 0, 'reason': 'OpenCode exit 1'})
+            self.assertEqual(self._route(pr), 'agent')
+        for state in ('unstable', 'has_hooks'):
+            with self.subTest(state):
+                pr = self._original(self.GREEN)
+                self.gh.set_mergeable_state(R, pr, state)
+                self.assertEqual(self._route(pr), 'merge')
         for state in ('dirty', 'behind'):
             with self.subTest(state):
                 pr = self._original(self.GREEN)
@@ -1441,6 +1451,8 @@ class RenovateDeterministicMergeTests(E2EBase):
             self.assertIsNone(self.checkpoint())
             self.assertEqual((self.merges(), self.sessions()), ([], []))
 
+        run(lambda: self.gh.set_mergeable_state(R, pr, 'unknown'))  # the base moved
+        self.gh.set_mergeable_state(R, pr, 'clean')
         run(lambda: self.gh.set_checks(R, pr, RENOVATE_HEAD, self.PENDING))
         self.gh.set_checks(R, pr, RENOVATE_HEAD, self.GREEN)
         run(lambda: self.gh.set_head(R, pr, SHA_RENOVATE, [eg.renovate_commit(SHA_RENOVATE)]))  # Renovate rebased

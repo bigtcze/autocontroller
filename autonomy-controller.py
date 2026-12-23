@@ -373,6 +373,9 @@ CI_WAIT_VERDICT = re.compile(r"^AUTOCONTROLLER_CI_WAIT: (legitimate|remediated|b
 CI_WAIT_FINDINGS_CAP = 1500
 # Outcome of an AI-free Renovate merge task given back to selection before any agent ran on it (issue #230).
 RENOVATE_REQUEUED = "renovate-requeued"
+# GitHub's merge states that permit a merge. `unknown`, a missing or a new state is not permission: wait for a real one.
+# `unstable` only says that some check is not green, and pr_ci_state already requires every reported check to pass.
+MERGE_PERMITTED_STATES = ("clean", "unstable", "has_hooks")
 # Renovate's own configuration PRs (onboarding, config migration) are not dependency updates.
 RENOVATE_CONFIG_BRANCHES = ("configure", "migrate-config")
 # Agent-reported external dependency (issue #185): the last line of the final message, `until` UTC ISO-8601 or unknown.
@@ -5371,7 +5374,8 @@ class ProjectWorker:
         """
         history = self.db.load_latest_finished_checkpoint(self.name, "renovate", number)
         head = pr.get("head") or {}
-        if (history and history.get("outcome") != RENOVATE_REQUEUED
+        # A retry entry also proves earlier agent work: tasks handed off by v1.0.0 were imported without a finished row.
+        if (history and history.get("outcome") != RENOVATE_REQUEUED or f"renovate:{number}" in self.retry_map()
                 or pr.get("state") != "open" or pr.get("draft") is not False or not is_renovate(pr, self.repo)
                 or (pr.get("base") or {}).get("ref") != self.base_branch
                 or str(head.get("ref") or "").rpartition("/")[2] in RENOVATE_CONFIG_BRANCHES
@@ -5384,11 +5388,13 @@ class ProjectWorker:
         ci = pr_ci_state(self.repo, number, self.cfg.get("required_check", "required"))
         if ci == "failed" or (ci == "passed" and branch_divergence(pr)):
             return "agent"
-        if ci == "passed" and mergeable_state(pr) != "blocked":
+        state = mergeable_state(pr)
+        if ci == "passed" and state in MERGE_PERMITTED_STATES:
             return "merge"
         self.notice(f"renovate-wait:{number}", f"Renovate PR #{number} waits without AI: " + (
-            "repository protection does not permit the merge yet" if ci == "passed"
-            else "checks are pending or the required check is missing"), warning=False)
+            "checks are pending or the required check is missing" if ci != "passed"
+            else "repository protection does not permit the merge yet" if state == "blocked"
+            else "GitHub has not confirmed that it can be merged"), warning=False)
         return "wait"
 
     def run_renovate(self, prs: list[dict], *, ai_allowed: bool = True) -> bool:

@@ -32,8 +32,9 @@ repositories. Relevant threats:
 - Review exception (issue #230): only an original Renovate update may merge
   without native `oracle` evidence. It needs the identity above, exactly one
   commit that is the head and that GitHub signed for the Renovate App, no
-  recorded agent task, and green checks, all re-read right before the exact-SHA
-  merge. Anything else, including unreadable evidence, keeps the review gate.
+  recorded agent task or retry, green checks and a merge state in which GitHub
+  permits the merge, all re-read right before the exact-SHA merge. Pending or
+  unknown state waits; any other candidate keeps the review gate.
 - Linked and repair PRs are considered only when their
   head is in the same repository; fork PRs are ignored.
 - Merges require the exact reviewed head SHA (for the review exception above, the exact verified head SHA), green `required` and no admin

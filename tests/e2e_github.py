@@ -1112,6 +1112,7 @@ class FakeGitHub:
     def _public_pr(p: dict) -> dict:
         out = {k: v for k, v in p.items() if k not in ('checks', 'commits')}
         out['state'] = p['state']
+        out.setdefault('mergeable_state', 'clean')
         return out
 
 

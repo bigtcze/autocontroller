@@ -228,11 +228,11 @@ def renovate_pr(pr: dict, repo: str) -> bool:
 
 
 def original_renovate_commit(commits: Any, head_sha: str) -> bool:
-    """True only when `commits` (the PR's commit list) is the one commit the Renovate App itself created at `head_sha`.
+    """True only when `commits` (the PR's commit list) is one commit GitHub created and signed for Renovate at `head_sha`.
 
-    An author name or email is free text. The proof is GitHub's own signature: GitHub signs an API commit as `web-flow`
-    for the authenticated app, and does not sign one with a custom author. Any further, unsigned, differently signed or
-    unreadable commit is not the original candidate.
+    An author name or email is free text, so GitHub's own `web-flow` signature is required too. Any further, unsigned,
+    differently signed or unreadable commit is not the original candidate. Limit: GitHub also signs the squash merge of
+    a Renovate PR this way, so someone with write access could push such a commit to another Renovate branch.
     """
     if not head_sha or not isinstance(commits, list) or len(commits) != 1 or not isinstance(commits[0], dict):
         return False

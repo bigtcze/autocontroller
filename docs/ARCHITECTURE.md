@@ -149,21 +149,21 @@ The PR qualifies only when all of these hold:
 
 - its author is the verified `renovate[bot]` identity, its head is a branch of the same repository, it targets the base branch and it is not a draft;
 - it holds exactly one commit, which is the current head, has one parent, is authored by the `renovate[bot]` account, and carries GitHub's own valid signature (committer `web-flow`). An author name or email is free text and proves nothing. A further commit from a person or agent, or an unsigned or unreadable commit, does not qualify;
-- no agent task for this PR is recorded in `state/controller.db`. A PR that entered repair or review stays in the normal workflow, even if it later turns green;
+- no agent task or retry for this PR is recorded in `state/controller.db`. A PR that entered repair or review stays in the normal workflow, even if it later turns green;
 - it is not Renovate's own onboarding or configuration-migration PR (`configure` and `migrate-config` branches).
 
 | State of a qualifying PR | Action |
 | --- | --- |
-| Every reported check passed, including the required check, and GitHub does not report it blocked, behind or conflicting | Merge at the verified head SHA with the configured method. |
+| Every reported check passed, including the required check, and GitHub reports a merge state that permits the merge (`clean`, `unstable` or `has_hooks`) | Merge at the verified head SHA with the configured method. |
 | A check is pending (for example `renovate/stability-days`) or the required check is missing | Wait. No agent, no hourly wait assessment, no checkpoint. |
-| Repository protection blocks the merge | Wait until GitHub permits it. No bypass. |
+| Repository protection blocks the merge, or GitHub has not computed the merge state (`unknown`, missing or unrecognised) | Wait until GitHub permits it. No bypass. |
 | A check failed, or the PR conflicts or is behind after green CI | Normal agent workflow, with review. |
 
 The `merge` phase reads the PR, its commits and its checks again right before the merge call, which is pinned to that head. If anything changed, the task ends without a merge and the next pass decides from the beginning. After the merge, `postmerge` applies as usual, and a red main goes to the normal reviewed repair.
 
 While the AI quota is blocked and no checkpoint is active, workers still look for such PRs once per `poll_seconds`. PRs that need an agent wait for the quota.
 
-This path trusts Renovate, its configuration and the repository's checks. It does not assess the content of an update. An owner who wants a person to approve updates can require reviews in branch protection.
+This path trusts Renovate, its configuration and the repository's checks. It does not assess the content of an update. An owner who wants a person to approve updates can require reviews in branch protection. If a stability period matters, make `renovate/stability-days` a required check: the controller cannot tell that a check Renovate has not posted yet is missing.
 
 ## Shared quota recovery
 
