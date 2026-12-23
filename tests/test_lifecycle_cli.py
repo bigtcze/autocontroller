@@ -69,23 +69,15 @@ def git(cwd, *args) -> str:
                           check=True, timeout=120).stdout.strip()
 
 
-_TEMPLATE: dict = {}  # process-wide published source and assets, built on first use (see CliWorld._template)
-
-
-def _remove_template():
-    if 'tmp' in _TEMPLATE:
-        _TEMPLATE.pop('tmp').cleanup()
-
-
-atexit.register(_remove_template)
+_TEMPLATE: dict = {}  # process-wide published source and assets, stored only after a successful build (see _template)
 
 
 class CliWorld(World):
     """World plus a published update source served through fake gh."""
 
     def __init__(self):
+        template = self._template()  # before super(): a failed build leaves no World directory behind
         super().__init__()
-        template = self._template()
         self.src = self.root / 'source'
         self.asset_dir = self.root / 'assets'
         shutil.copytree(template['source'], self.src, symlinks=True)  # private copy: no shared git state
@@ -99,14 +91,14 @@ class CliWorld(World):
     def _template() -> dict:
         """Build the two published releases once per process; every CliWorld copies the source repo and assets.
 
-        The template lives in its own temporary directory, removed at exit. A finished build is marked by its
-        'assets' key, so a failed build is never reused.
+        The template is stored only after a successful build, so a failed build is retried by the next CliWorld in
+        a new directory. Each attempt's directory is removed at exit.
         """
         if 'assets' in _TEMPLATE:
             return _TEMPLATE
-        if 'tmp' not in _TEMPLATE:  # registered before building, so the directory is removed at exit even on failure
-            _TEMPLATE['tmp'] = tempfile.TemporaryDirectory(prefix='cli-template-')
-        base = Path(_TEMPLATE['tmp'].name)
+        tmp = tempfile.TemporaryDirectory(prefix='cli-template-')
+        atexit.register(tmp.cleanup)
+        base = Path(tmp.name)
         src = base / 'source'
         asset_dir = base / 'assets'
         src.mkdir()

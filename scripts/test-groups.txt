@@ -1,6 +1,7 @@
 # Offline test groups for scripts/offline-tests.sh and the CI `tests` matrix (.github/workflows/regression.yml).
 # One group per line: `name: module, module`. Modules are tests/<module>.py. `rest` is not listed: it is every other
-# tests/test_*.py, so a new module is always run. Groups are balanced from measured CI module times, not by hand.
+# tests/test_*.py, so a new module is always run. Groups were chosen from measured CI module times (PR #241)
+# and are edited by hand when they drift.
 settled: test_e2e_settled_completion, test_e2e_memory_cli
 active: test_e2e_active_sessions, test_e2e_review_evidence
 real-runtime: test_real_runtime_e2e, test_e2e_real_wrapper

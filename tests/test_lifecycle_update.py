@@ -238,15 +238,7 @@ class FakeGitHub:
         return self.tags.get(tag)
 
 
-_TEMPLATE: dict = {}  # process-wide pristine state, built on first use (see World._template)
-
-
-def _remove_template():
-    if 'tmp' in _TEMPLATE:
-        _TEMPLATE.pop('tmp').cleanup()
-
-
-atexit.register(_remove_template)
+_TEMPLATE: dict = {}  # process-wide pristine state, stored only after a successful build (see World._template)
 
 
 class World:
@@ -277,13 +269,14 @@ class World:
         """Build the pristine v1.0.0 (installed) and v1.1.0 state once per process; every World copies it.
 
         The template is built the first time any World is created, through the same code the tests use, so a
-        World's state is the same as a fresh build. It lives in its own temporary directory, removed at exit.
+        World's state is the same as a fresh build. A failed build leaves nothing in _TEMPLATE, so the next World
+        tries again in a new directory. Each attempt's directory is removed at exit.
         """
         if 'install' in _TEMPLATE:
             return _TEMPLATE
-        if 'tmp' not in _TEMPLATE:  # registered before building, so the directory is removed at exit even on failure
-            _TEMPLATE['tmp'] = tempfile.TemporaryDirectory(prefix='lifecycle-template-')
-        base = Path(_TEMPLATE['tmp'].name)
+        tmp = tempfile.TemporaryDirectory(prefix='lifecycle-template-')
+        atexit.register(tmp.cleanup)
+        base = Path(tmp.name)
         install, src_repo, dist = base / 'install', base / 'source', base / 'dist'
         for path in (install, src_repo):
             path.mkdir(mode=0o700)
