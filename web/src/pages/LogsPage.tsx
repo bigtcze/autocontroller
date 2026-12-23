@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { Badge, Button, Checkbox, Code, Group, MultiSelect, Select, Stack, Table, Text, TextInput, Title } from '@mantine/core';
 import { useTranslation } from 'react-i18next';
 import { useLogFollow, useLogPages, useProjects, type LogQuery } from '../api/queries';
@@ -77,9 +77,10 @@ export function toEntries(rows: unknown): Entry[] {
 
 /**
  * The entries to show: `fresh` (newest first) ahead of `older` (newest first), duplicates by cursor dropped (the first
- * occurrence wins), capped at BUFFER_MAX. Order is preserved; nothing is re-sorted by time.
+ * occurrence wins), capped at `limit` (BUFFER_MAX unless a test injects a smaller cap). Order is preserved; nothing is
+ * re-sorted by time.
  */
-export function mergeEntries(fresh: Entry[], prev: Entry[], older: Entry[]): Entry[] {
+export function mergeEntries(fresh: Entry[], prev: Entry[], older: Entry[], limit = BUFFER_MAX): Entry[] {
   const seen = new Set<string>();
   const out: Entry[] = [];
   for (const entry of [...fresh, ...prev, ...older]) {
@@ -88,7 +89,7 @@ export function mergeEntries(fresh: Entry[], prev: Entry[], older: Entry[]): Ent
       out.push(entry);
     }
   }
-  return out.slice(0, BUFFER_MAX);
+  return out.slice(0, limit);
 }
 
 /** A stable identity for a query: two objects with the same fields are the same filter. */
@@ -138,6 +139,44 @@ export function buildQuery(filter: Filter): LogQuery | null {
 }
 
 /**
+ * The rows of the log table. Memoized: a filter keystroke or a limit change re-renders the page, not every row.
+ */
+const LogTable = memo(function LogTable({ entries }: { entries: Entry[] }) {
+  const { t } = useTranslation();
+  return (
+    <Table.ScrollContainer minWidth={760}>
+      <Table verticalSpacing="xs">
+        <Table.Thead>
+          <Table.Tr>
+            <Table.Th>{t('logs.colTime')}</Table.Th>
+            <Table.Th>{t('logs.colSource')}</Table.Th>
+            <Table.Th>{t('logs.colLevel')}</Table.Th>
+            <Table.Th>{t('logs.colMessage')}</Table.Th>
+          </Table.Tr>
+        </Table.Thead>
+        <Table.Tbody>
+          {entries.map((entry) => (
+            <Table.Tr key={entry.cursor}>
+              <Table.Td>
+                <Text size="xs" ff="monospace">
+                  {entry.time !== null ? new Date(entry.time / 1000).toLocaleString() : t('logs.noTime')}
+                </Text>
+              </Table.Td>
+              <Table.Td><Text size="xs">{entry.source ?? ''}</Text></Table.Td>
+              <Table.Td><Text size="xs">{entry.level ?? t('logs.noLevel')}</Text></Table.Td>
+              <Table.Td>
+                <Code block style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{entry.message}</Code>
+                {entry.truncated ? <Text size="xs" c="orange">{t('logs.truncated')}</Text> : null}
+              </Table.Td>
+            </Table.Tr>
+          ))}
+        </Table.Tbody>
+      </Table>
+    </Table.ScrollContainer>
+  );
+});
+
+/**
  * The unified log viewer, newest first.
  *  - Filters build the query; Apply runs it. Clear resets it.
  *  - "Load older" fetches the next page with the `older` cursor of the oldest shown page (infinite query).
@@ -145,8 +184,9 @@ export function buildQuery(filter: Filter): LogQuery | null {
  *    entries. The cursor moves with each response's `newest` and is held in a ref, so the poll key stays stable.
  *    The `after` query never carries `older`.
  *  - `available: false` shows the reason, not an error. Entries are plain text in a Code block.
+ *  - `bufferMax` is the cap on shown entries; the route uses the default, tests inject a small one.
  */
-export function LogsPage() {
+export function LogsPage({ bufferMax = BUFFER_MAX }: { bufferMax?: number }) {
   const { t } = useTranslation();
   const projects = useProjects();
   const [sources, setSources] = useState<string[]>([...SOURCES]);
@@ -204,19 +244,19 @@ export function LogsPage() {
       setCatchUp(data.truncated === true);
       const fetched = toEntries(data.items);
       if (fetched.length > 0) {
-        setNewer((prev) => mergeEntries(fetched, prev, latestLoaded.current));
+        setNewer((prev) => mergeEntries(fetched, prev, latestLoaded.current, bufferMax));
       }
     },
   });
 
-  const shown = useMemo(() => mergeEntries(newer, [], loaded), [newer, loaded]);
+  const shown = useMemo(() => mergeEntries(newer, [], loaded, bufferMax), [newer, loaded, bufferMax]);
 
   // The list is capped: when the cap cuts entries, or Load older would go past it, the page says so.
   useEffect(() => {
-    if (shown.length >= BUFFER_MAX) {
+    if (shown.length >= bufferMax) {
       setLimitHit(true);
     }
-  }, [shown.length]);
+  }, [shown.length, bufferMax]);
 
   const apply = () => {
     const query = buildQuery({ sources, project, severity, since, until });
@@ -250,7 +290,7 @@ export function LogsPage() {
   };
 
   const hasOlder = pages.hasNextPage === true;
-  const loadOlderBlocked = hasOlder && shown.length >= BUFFER_MAX;
+  const loadOlderBlocked = hasOlder && shown.length >= bufferMax;
 
   return (
     <Stack gap="lg">
@@ -315,37 +355,7 @@ export function LogsPage() {
       ) : null}
 
       {pages.data && !unavailable && shown.length === 0 ? <EmptyState message={t('logs.empty')} /> : null}
-      {shown.length > 0 ? (
-        <Table.ScrollContainer minWidth={760}>
-          <Table verticalSpacing="xs">
-            <Table.Thead>
-              <Table.Tr>
-                <Table.Th>{t('logs.colTime')}</Table.Th>
-                <Table.Th>{t('logs.colSource')}</Table.Th>
-                <Table.Th>{t('logs.colLevel')}</Table.Th>
-                <Table.Th>{t('logs.colMessage')}</Table.Th>
-              </Table.Tr>
-            </Table.Thead>
-            <Table.Tbody>
-              {shown.map((entry) => (
-                <Table.Tr key={entry.cursor}>
-                  <Table.Td>
-                    <Text size="xs" ff="monospace">
-                      {entry.time !== null ? new Date(entry.time / 1000).toLocaleString() : t('logs.noTime')}
-                    </Text>
-                  </Table.Td>
-                  <Table.Td><Text size="xs">{entry.source ?? ''}</Text></Table.Td>
-                  <Table.Td><Text size="xs">{entry.level ?? t('logs.noLevel')}</Text></Table.Td>
-                  <Table.Td>
-                    <Code block style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{entry.message}</Code>
-                    {entry.truncated ? <Text size="xs" c="orange">{t('logs.truncated')}</Text> : null}
-                  </Table.Td>
-                </Table.Tr>
-              ))}
-            </Table.Tbody>
-          </Table>
-        </Table.ScrollContainer>
-      ) : null}
+      {shown.length > 0 ? <LogTable entries={shown} /> : null}
 
       {hasOlder ? (
         <Group>
@@ -355,7 +365,7 @@ export function LogsPage() {
           </Button>
         </Group>
       ) : null}
-      {limitHit ? <Notice tone="info">{t('logs.bufferFull', { count: BUFFER_MAX })}</Notice> : null}
+      {limitHit ? <Notice tone="info">{t('logs.bufferFull', { count: bufferMax })}</Notice> : null}
     </Stack>
   );
 }

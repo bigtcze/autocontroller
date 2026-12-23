@@ -312,11 +312,32 @@ describe('Logs page', () => {
   });
 
   it('shows the display-limit notice when the list reaches the buffer cap', async () => {
-    const many = Array.from({ length: BUFFER_MAX }, (_, i) => entry(`c${i}`, `line ${i}`));
-    mockApi(logsRoutes({ available: true, reason: null, items: many, older: 'c0', newest: 'c1999', truncated: true }));
-    renderApp(<LogsPage />, '/logs');
-    expect(await screen.findByText(/Display limit of 2000 entries reached/)).toBeTruthy();
+    // A small injected cap: the real 2,000 rows made this test slow on hosted runners. The cap logic is the same.
+    const cap = 3;
+    const many = Array.from({ length: cap }, (_, i) => entry(`c${i}`, `line ${i}`));
+    mockApi(logsRoutes({ available: true, reason: null, items: many, older: 'c0', newest: 'c2', truncated: true }));
+    renderApp(<LogsPage bufferMax={cap} />, '/logs');
+    expect(await screen.findByText(new RegExp(`Display limit of ${cap} entries reached`))).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Load older' }).hasAttribute('disabled')).toBe(true);
+  });
+
+  it('typing in a filter does not re-render the log rows (one toLocaleString per row)', async () => {
+    // Each rendered row formats its time once. A keystroke in the Since field must not format any row again.
+    mockApi(logsRoutes({
+      available: true, reason: null, items: [entry('c3', 'line 3'), entry('c2', 'line 2'), entry('c1', 'line 1')],
+      older: 'c1', newest: 'c3', truncated: false,
+    }));
+    const spy = vi.spyOn(Date.prototype, 'toLocaleString');
+    try {
+      renderApp(<LogsPage />, '/logs');
+      await screen.findByText('line 1');
+      expect(spy).toHaveBeenCalled();
+      spy.mockClear();
+      await userEvent.type(screen.getByRole('textbox', { name: 'Since' }), '2026-12-19 08:00');
+      expect(spy).not.toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it('shows a non-blocking notice when a follow poll fails, and keeps the list', async () => {
