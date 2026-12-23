@@ -1,6 +1,5 @@
 """Offline release tests: human gate is only for feature publication."""
 import base64
-import hashlib
 import importlib.util
 import json
 import unittest.mock
@@ -21,10 +20,6 @@ PREV={'tag_name':'v1.2.4','published_at':'2026-11-01T14:00:00Z'}
 RENOVATE_BOT={'login':'renovate[bot]','type':'Bot','id':29139614}
 REPO='org/repo'
 
-
-def ctl_blob(path, content):
-    """A stand-in blob id: stable per (path, content), as the tree and blob fakes derive it."""
-    return hashlib.sha1(f'blob|{path}|{content}'.encode()).hexdigest()
 
 def pr(n, user='renovate[bot]', labels=None, merged='2026-11-15T00:00:00Z'):
     """Live-shaped merged PR: genuine Renovate bot user is the only Renovate identity."""
@@ -434,6 +429,9 @@ class ReleasePolicyTests(unittest.TestCase):
              'fabricated PR':good.replace('(#2)','(#9)'),
              'missing introduction':good.replace('This release adds the thing.\n\n',''),
              'introduction is a heading':good.replace('This release adds the thing.','## Highlights'),
+             'introduction is a bare version line':good.replace('This release adds the thing.','Release v2.0.0'),
+             'introduction is an HTML comment':good.replace('This release adds the thing.','<!-- note -->'),
+             'introduction is an image':good.replace('This release adds the thing.','![shot](https://github.com/org/repo/raw/x/a.png)'),
              'bare title list':'# v2.0.0\n\n- Add the thing (#1)\n- Bump pkg (#2)\n\n'+link+'\n',
              'compare link wrong':good.replace('v1.2.4...v2.0.0','v1.2.3...v2.0.0')}
         for name,text in bad.items():
@@ -445,8 +443,7 @@ class ReleasePolicyTests(unittest.TestCase):
         grouped='# v2.0.0\n\nIntro.\n\n## Fixes\n- Fixed the crash and the lock (#1, #2)\n- Added the parser (#12)\n'
         self.assertEqual(rp.release_notes_errors(grouped,'v2.0.0',None,scope,REPO),[])
         placeholder=rp.release_notes_errors('# v2.0.0\n\nRelease v2.0.0\n','v2.0.0',None,scope,REPO)
-        self.assertTrue(any('no release-note content' in e or 'introduction' in e for e in placeholder))
-        self.assertTrue(rp.release_notes_errors('# v2.0.0\n\n## Fixes\n- Fixed (#1)\n','v2.0.0',None,scope,REPO))
+        self.assertTrue(any('no release-note content' in e for e in placeholder))
 
     def test_fabricated_pr_reference_and_unsupported_cve_are_refused(self):
         scope=[{'number':1,'title':'Bump lib','body':'Fixes GHSA-aaaa-bbbb-cccc'}]
@@ -476,59 +473,48 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertIn('title 59',prompt)
         self.assertNotIn('x'*5000,prompt)
 
-    def test_bodies_step_down_instead_of_vanishing_when_the_evidence_is_large(self):
-        # 73 PRs with 1000-char bodies (about 73 KB) fit at 1000 or 500 chars, not as titles only.
-        big=[{'number':n,'title':f'title {n}','body':f'body-{n}-'+'x'*2000,'renovate':False} for n in range(1,74)]
-        prompt=rp.notes_prompt('S','v2.0.0','v1.2.4',{'pull_requests':big,'closed_issues':[]})
+    def test_bodies_and_excerpts_step_down_to_fit_instead_of_vanishing(self):
+        # 110 PRs with 1000-char bodies are about 117 KB, over the 96 KiB budget at the first limit, so the bodies and
+        # the documentation excerpts step down (500 here) and still fit. Titles, numbers and doc URLs stay whole.
+        big=[{'number':n,'title':f'title {n}','body':f'body-{n}-'+'x'*2000,'renovate':False} for n in range(1,111)]
+        docs=[{'path':f'd{i}.md','url':f'https://github.com/{REPO}/blob/{SHA}/d{i}.md','excerpt':'e'*4000}
+              for i in range(12)]
+        prompt=rp.notes_prompt('S','v2.0.0','v1.2.4',{'pull_requests':big,'closed_issues':[],'documentation':docs})
         self.assertLessEqual(len(prompt.encode('utf-8')),rp.NOTES_PROMPT_MAX_BYTES)
         evidence=json.loads(prompt[prompt.index('Evidence (JSON):')+len('Evidence (JSON):'):])
+        self.assertEqual(len(evidence['pull_requests']),110, 'no PR row is dropped')
         bodies=[p['body'] for p in evidence['pull_requests']]
-        self.assertTrue(all(b.startswith('body-') for b in bodies), 'bodies are kept, shortened')
-        self.assertTrue(all(len(b)<=rp.NOTES_PR_BODY_CHARS for b in bodies))
-        self.assertEqual(len(evidence['pull_requests']),73)
-        self.assertTrue(any(len(b)>0 for b in bodies))
-
-    def test_evidence_fields_reach_the_prompt_and_docs_shrink_with_the_body_limit(self):
-        docs=[{'path':'README.md','url':f'https://github.com/{REPO}/blob/{SHA}/README.md','excerpt':'e'*2000}]
-        shots=[{'path':'docs/a.png','url':f'https://github.com/{REPO}/raw/{SHA}/docs/a.png','context':'![a](a.png)'}]
-        checks={'required_workflow':'required.yml','main_ci':'passed'}
-        prompt=rp.notes_prompt('S','v2.0.0','v1.2.4',{'pull_requests':[],'closed_issues':[],'documentation':docs,
-                                                     'screenshots':shots,'checks':checks,'release_assets':['a.tgz']})
-        evidence=json.loads(prompt[prompt.index('Evidence (JSON):')+len('Evidence (JSON):'):])
-        self.assertEqual(evidence['documentation'][0]['url'],docs[0]['url'])
-        self.assertEqual(evidence['screenshots'][0]['url'],shots[0]['url'])
-        self.assertEqual(evidence['checks'],checks)
-        self.assertEqual(evidence['release_assets'],['a.tgz'])
-        huge=[{'number':1,'title':'t','body':'','renovate':False}]+[
-            {'number':n,'title':f'title {n}','body':'x'*1000,'renovate':False} for n in range(2,80)]
-        big_docs=[{'path':f'd{i}.md','url':f'https://github.com/{REPO}/blob/{SHA}/d{i}.md','excerpt':'e'*2000}
-                  for i in range(12)]
-        prompt=rp.notes_prompt('S','v2.0.0','v1.2.4',{'pull_requests':huge,'closed_issues':[],'documentation':big_docs})
-        self.assertLessEqual(len(prompt.encode('utf-8')),rp.NOTES_PROMPT_MAX_BYTES)
-        evidence=json.loads(prompt[prompt.index('Evidence (JSON):')+len('Evidence (JSON):'):])
-        self.assertEqual([d['path'] for d in evidence['documentation']],[d['path'] for d in big_docs],
-                         'document paths and URLs are never dropped')
-        self.assertTrue(all(len(d['excerpt'])<=2*rp.NOTES_PR_BODY_CHARS for d in evidence['documentation']))
+        self.assertTrue(all(b.startswith('body-') for b in bodies), 'the bodies are kept, shortened')
+        self.assertTrue(all(0<len(b)<rp.NOTES_PR_BODY_CHARS for b in bodies),
+                        'shorter than the first limit, not emptied')
+        self.assertEqual([d['url'] for d in evidence['documentation']],[d['url'] for d in docs])
+        self.assertTrue(all(0<len(d['excerpt'])<=2*rp.NOTES_PR_BODY_CHARS for d in evidence['documentation']),
+                        'the excerpt steps down with the body limit (2x)')
 
     def test_notes_documents_select_readme_and_changed_docs_and_screenshots_from_the_candidate_tree(self):
         blobs={'README.md':'Intro\n![logo](docs/logo.png)\n','docs/guide.md':'Guide with docs/shot.png here\n',
                'docs/logo.png':'PNG','docs/shot.png':'PNG','docs/unused.png':'PNG','.github/x.md':'hidden',
-               'tests/t.md':'test doc','src/app.py':'code','docs/link.md':'link'}
-        tree={'truncated':False,'tree':[{'path':p,'type':'blob','mode':'100644','sha':ctl_blob(p,c)} for p,c in blobs.items()]
+               'tests/t.md':'test doc','src/app.py':'code','docs/link.md':'link',
+               'tests/fixtures/changed.png':'PNG','.github/changed.png':'PNG'}
+        tree={'truncated':False,'tree':[{'path':p,'type':'blob','mode':'100644','sha':p} for p in blobs]
               +[{'path':'docs/bad','type':'blob','mode':'120000','sha':'0'*40}]}
-        by_sha={ctl_blob(p,c):c for p,c in blobs.items()}
+        by_sha=dict(blobs)  # the blob id is the path; the content is looked up by it
         calls=[]
         def gh(*args):
             calls.append(args)
             if 'git/trees' in args[1]:
                 return tree
-            return {'encoding':'base64','content':base64.b64encode(by_sha[args[1].rsplit('/',1)[-1]].encode()).decode()}
-        files=[{'filename':'docs/guide.md','additions':5,'deletions':1},{'filename':'src/app.py','additions':9,'deletions':0}]
+            blob = args[1].partition('git/blobs/')[2]
+            return {'encoding':'base64','content':base64.b64encode(by_sha[blob].encode()).decode()}
+        files=[{'filename':'docs/guide.md','additions':5,'deletions':1},{'filename':'src/app.py','additions':9,'deletions':0},
+               {'filename':'tests/fixtures/changed.png','additions':0,'deletions':0},
+               {'filename':'.github/changed.png','additions':0,'deletions':0}]
         docs,shots=rp.notes_documents(REPO,SHA,files,gh)
         self.assertEqual([d['path'] for d in docs],['README.md','docs/guide.md'])
         self.assertEqual(docs[0]['url'],f'https://github.com/{REPO}/blob/{SHA}/README.md')
         self.assertEqual({s['path'] for s in shots},{'docs/logo.png','docs/shot.png'},
-                         'screenshots named by a read document; unused, unlinked images are not sent')
+                         'screenshots named by a read document; unused, unlinked images are not sent, and a changed '
+                         'image in a test or dot directory is not offered')
         logo=next(s for s in shots if s['path']=='docs/logo.png')
         self.assertEqual(logo['url'],f'https://github.com/{REPO}/raw/{SHA}/docs/logo.png')
         self.assertIn('logo', logo['context'])
@@ -546,22 +532,43 @@ class ReleasePolicyTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             rp.notes_documents(REPO,SHA,[],bad_blob)
 
-    def test_notes_links_and_images_must_come_from_the_evidence(self):
-        prompt=('SKILL\nEvidence (JSON):\n{"documentation":[{"url":"https://github.com/org/repo/blob/%s/README.md"}],'
-                '"screenshots":[{"url":"https://github.com/org/repo/raw/%s/docs/a.png"}]}' % (SHA,SHA))
-        shot=f'https://github.com/{REPO}/raw/{SHA}/docs/a.png'
-        doc=f'https://github.com/{REPO}/blob/{SHA}/README.md'
-        ok=(f'# v2.0.0\n\nIntro with [the guide]({doc}).\n\n![shot]({shot})\n\n'
+    def test_notes_links_and_images_must_come_from_the_documentation_and_screenshot_evidence(self):
+        doc_url=f'https://github.com/{REPO}/blob/{SHA}/README.md'
+        docs=[{'path':'README.md','url':doc_url,'excerpt':'Spec at https://example.org/spec and https://example.org/a_b'},
+              {'path':'docs/E2E_TESTING.md','url':f'https://github.com/{REPO}/blob/{SHA}/docs/E2E_TESTING.md','excerpt':''}]
+        shots=[{'path':'docs/a.png','url':f'https://github.com/{REPO}/raw/{SHA}/docs/a.png','context':''}]
+        shot=shots[0]['url']
+        ok=(f'# v2.0.0\n\nIntro with [the guide]({doc_url}).\n\n![shot]({shot})\n\n'
             f'Full changelog: https://github.com/{REPO}/compare/v1.2.4...v2.0.0\n')
-        self.assertEqual(rp.notes_link_errors(ok,REPO,'v2.0.0','v1.2.4',prompt,[shot]),[])
-        fabricated=f'# v2.0.0\n\nSee https://github.com/{REPO}/blob/{SHA}/docs/other.md (#1).\n'
-        self.assertTrue(rp.notes_link_errors(fabricated,REPO,'v2.0.0',None,prompt,[shot]))
-        unsupplied_image=f'# v2.0.0\n\nIntro.\n\n![x](https://github.com/{REPO}/raw/{SHA}/docs/b.png)\n'
-        self.assertTrue(rp.notes_link_errors(unsupplied_image,REPO,'v2.0.0',None,prompt,[shot]))
-        relative='# v2.0.0\n\nIntro, see [the guide](docs/guide.md).\n'
-        self.assertTrue(rp.notes_link_errors(relative,REPO,'v2.0.0',None,prompt,[shot]))
-        pr_link=f'# v2.0.0\n\nIntro, fixed in https://github.com/{REPO}/pull/1.\n'
-        self.assertEqual(rp.notes_link_errors(pr_link,REPO,'v2.0.0',None,prompt,[shot]),[])
+        self.assertEqual(rp.notes_link_errors(ok,REPO,'v2.0.0','v1.2.4',docs,shots),[])
+        refused={
+            'fabricated repo doc URL': f'# v2.0.0\n\nIntro. See https://github.com/{REPO}/blob/{SHA}/docs/other.md.\n',
+            'unsupplied image': f'# v2.0.0\n\nIntro.\n\n![x](https://github.com/{REPO}/raw/{SHA}/docs/b.png)\n',
+            'relative link': '# v2.0.0\n\nIntro, see [the guide](docs/guide.md).\n',
+            'third-party URL': '# v2.0.0\n\nIntro, see https://evil.example/post.\n',
+            'invented URL sharing the prefix before an underscore': f'# v2.0.0\n\nIntro, see https://github.com/{REPO}/blob/{SHA}/docs/E2E_invented.md.\n',
+            'invented URL sharing the prefix before an underscore in an excerpt': '# v2.0.0\n\nIntro, see https://example.org/a_other.\n',
+            'raw HTML image': '# v2.0.0\n\nIntro.\n\n<img src="https://evil.example/t.png">\n',
+            'raw HTML link': '# v2.0.0\n\nIntro.\n\n<a href="https://evil.example/t">x</a>\n',
+            'reference image': '# v2.0.0\n\nIntro.\n\n![x][a]\n\n[a]: https://evil.example/t.png\n',
+            'reference link to a relative path': '# v2.0.0\n\nIntro.\n\n[g][a]\n\n[a]: docs/x.md\n',
+        }
+        for name,text in refused.items():
+            with self.subTest(name):
+                self.assertTrue(rp.notes_link_errors(text,REPO,'v2.0.0',None,docs,shots))
+        accepted={
+            'PR URL of this repository': f'# v2.0.0\n\nIntro, fixed in https://github.com/{REPO}/pull/1.\n',
+            'URL inside a documentation excerpt': '# v2.0.0\n\nIntro, see https://example.org/spec.\n',
+            'URL in backticks': f'# v2.0.0\n\nIntro, see `{doc_url}`.\n',
+            'URL in bold': f'# v2.0.0\n\nIntro, see **{doc_url}**.\n',
+            'URL in a table cell': f'# v2.0.0\n\nIntro.\n\n| docs | {doc_url} |\n',
+            'underscore path, as a Markdown link': f'# v2.0.0\n\nIntro, see [testing](https://github.com/{REPO}/blob/{SHA}/docs/E2E_TESTING.md).\n',
+            'underscore URL in an excerpt': '# v2.0.0\n\nIntro, see https://example.org/a_b.\n',
+            'underscore URL in emphasis': '# v2.0.0\n\nIntro, see _https://example.org/a_b_.\n',
+        }
+        for name,text in accepted.items():
+            with self.subTest(name):
+                self.assertEqual(rp.notes_link_errors(text,REPO,'v2.0.0',None,docs,shots),[])
 
     def test_closing_keywords_and_changed_files_are_bounded(self):
         self.assertEqual(rp.closing_issue_numbers('Fixes #4 and resolved #5; see #6, owner/repo#7'),{4,5})

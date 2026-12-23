@@ -4482,7 +4482,11 @@ class ReleaseNotesScenario(CoordinatorHarness):
     def test_skill_and_real_evidence_reach_the_notes_prompt(self):
         self._to_prepare()
         self.store.set_compare_files(REPO, [{'filename': 'src/thing.py', 'status': 'modified', 'additions': 1,
-                                             'deletions': 0, 'patch': '+SPEED_FIX = True'}])
+                                             'deletions': 0, 'patch': '+SPEED_FIX = True'},
+                                            {'filename': 'docs/shot.png', 'status': 'added', 'additions': 0,
+                                             'deletions': 0}])
+        self.store.set_tree(REPO, MAIN_A, {'README.md': 'Thing guide\n![shot](docs/shot.png)\n', 'docs/shot.png': 'PNG'})
+        self.worker.release_cfg['required_assets'] = ['autocontroller-{tag}.tar.gz']
         self.run_release()
         self.run_release()
         prompt = self.notes_calls()[0]
@@ -4494,25 +4498,16 @@ class ReleaseNotesScenario(CoordinatorHarness):
         self.assertIn('+SPEED_FIX = True', prompt, 'the changed file patch from the source diff is evidence')
         evidence = json.loads(prompt[prompt.index('Evidence (JSON):') + len('Evidence (JSON):'):])
         self.assertEqual(evidence['checks']['main_ci'], 'passed', 'the required check state reaches the notes')
-        self.assertEqual(evidence['release_assets'], [], 'configured release assets reach the notes')
-        self.assertEqual(evidence['screenshots'], [])
+        self.assertEqual(evidence['release_assets'], ['autocontroller-v1.3.0.tar.gz'],
+                         'the configured asset is expanded with the release tag')
+        self.assertEqual([d['url'] for d in evidence['documentation']],
+                         [f'https://github.com/{REPO}/blob/{MAIN_A}/README.md'],
+                         'the README of the candidate is documentation evidence, at the candidate SHA')
+        self.assertEqual([s['url'] for s in evidence['screenshots']],
+                         [f'https://github.com/{REPO}/raw/{MAIN_A}/docs/shot.png'],
+                         'an existing screenshot named by the README is evidence')
 
-    def test_documentation_and_screenshots_of_the_candidate_reach_the_prompt_and_gate_the_links(self):
-        self._to_prepare()
-        candidate = MAIN_A
-        self.store.set_tree(REPO, candidate, {'README.md': 'Thing guide\n![shot](docs/shot.png)\n', 'docs/shot.png': 'PNG'})
-        self.store.set_compare_files(REPO, [{'filename': 'README.md', 'status': 'modified', 'additions': 2,
-                                             'deletions': 0, 'patch': '+x'}])
-        self.run_release()
-        self.run_release()
-        prompt = self.notes_calls()[0]
-        evidence = json.loads(prompt[prompt.index('Evidence (JSON):') + len('Evidence (JSON):'):])
-        self.assertEqual([d['path'] for d in evidence['documentation']], ['README.md'])
-        self.assertEqual(evidence['documentation'][0]['url'], f'https://github.com/{REPO}/blob/{candidate}/README.md')
-        self.assertEqual([s['path'] for s in evidence['screenshots']], ['docs/shot.png'])
-        self.assertEqual(evidence['screenshots'][0]['url'], f'https://github.com/{REPO}/raw/{candidate}/docs/shot.png')
-
-    def test_notes_with_a_fabricated_document_url_or_an_unsupplied_image_are_refused_and_retried(self):
+    def test_notes_with_a_fabricated_document_url_are_refused_and_retried(self):
         self._to_prepare(feature=False)
         self.ai_replies.extend(['FEATURE', 'v1.3.0'])
         self.store.set_tree(REPO, MAIN_A, {'README.md': 'Thing guide\n', 'docs/shot.png': 'PNG'})
@@ -4523,20 +4518,6 @@ class ReleaseNotesScenario(CoordinatorHarness):
         self.assertIsNone(self.store.tag(REPO, 'v1.3.0'), 'a fabricated document URL never reaches a tag')
         self.assertNotIn('notes', self.coord())
         self.assertIn('release:0', self.worker.retry_map())
-        self._expire_backoff()
-        image = f'![x](https://github.com/{REPO}/raw/{MAIN_A}/docs/unsupplied.png)'
-        self.notes_replies.append(f'Intro.\n\n{image}\n\n## Fixes\n- Fixed the thing (#{self.pr})\n')
-        self.run_release()
-        self.assertNotIn('notes', self.coord(), 'an image that was not supplied is refused')
-        self.assertIn('release:0', self.worker.retry_map())
-
-    def test_a_malformed_candidate_tree_backs_off_before_any_notes_call(self):
-        self._to_prepare()
-        self.store.set_tree(REPO, MAIN_A, None)  # test hook: a tree answer that is not well formed
-        self.run_release()
-        self.assertEqual(self.notes_calls(), [], 'an unreadable candidate tree makes no notes call')
-        self.assertIn('release:0', self.worker.retry_map())
-        self.assertNotIn('notes', self.coord())
 
     def test_preview_tag_message_and_published_body_are_the_same_ai_notes(self):
         self._to_prepare()

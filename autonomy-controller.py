@@ -3981,8 +3981,8 @@ class ProjectWorker:
             return None
         notes = releases.compose_notes(tag, base_tag, self.repo, reply)
         errors = releases.release_notes_errors(notes, tag, base_tag, prs, self.repo)
-        errors += releases.notes_link_errors(notes, self.repo, tag, base_tag, prompt,
-                                             [s["url"] for s in evidence["screenshots"]])
+        errors += releases.notes_link_errors(notes, self.repo, tag, base_tag, evidence["documentation"],
+                                             evidence["screenshots"])
         if errors:
             self.retry("release:0", "release notes invalid: " + "; ".join(errors))
             self.save_release_state(state)

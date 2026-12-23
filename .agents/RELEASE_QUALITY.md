@@ -11,7 +11,9 @@ This file is the release contract. The implemented flow is described in
   tag triggers publication.
 - Release notes are AI-authored from the bundled `skills/github-release/SKILL.md`
   and bounded, untrusted evidence (merged PRs, closed Issues, source diff,
-  verified advisories). The controller validates them before any tag push
+  project documentation and existing screenshots at the candidate commit,
+  required check state, configured release assets, verified advisories). The
+  controller validates them before any tag push
   (`release_policy.release_notes_errors`): the `# tag` title, the exact compare
   link, no level-1 heading, a brief introduction, meaningful content, PR
   references only within the release scope, and no advisory that no release PR
