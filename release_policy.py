@@ -727,6 +727,7 @@ def notes_content(text: Any) -> list[str]:
 
 
 NOTES_MAX_CHARS = 20_000
+NOTES_PROMPT_CHARS = NOTES_MAX_CHARS - 1_000  # the model's budget: the title and compare line are added on top
 NOTES_PROMPT_MAX_BYTES = 96 * 1024  # the prompt is one argv element; Linux caps a single argument at 128 KiB
 NOTES_PR_BODY_CHARS = 1_000
 NOTES_TITLE_CHARS = 200
@@ -752,6 +753,9 @@ Output contract (the controller adds the `# {tag}` title and the compare link; d
 - Do not write any other URL, even inside inline code, and do not write `www.` addresses or a link with a different
   scheme or case. No image wrapped in a link, no `][` sequence (such as `a[0][1]`), no raw HTML tags, no
   reference-style links or definitions, and no relative links.
+- Do not link to an excerpt URL that contains `@`, or to `#N` or `/pull/N` of another repository. Never write `](`
+  inside inline code: describe such a call in words, such as "the handler lookup", instead.
+- Keep the whole notes under {max_chars} characters, including the title and compare line that the controller adds.
 - Embed an image only with `![text](url)`, where url is a `url` field of screenshots.
 - State a check as passed only when checks says it passed. Product qualification, artifact building and
   publication happen after these notes are written, so never claim their results.
@@ -857,8 +861,14 @@ NOTES_TRAILING = '.,;:!?*_'
 NOTES_INLINE_TARGET = re.compile(r'\]\(\s*(?:<([^<>\n]*)>|([^\s()<>]+))(?:\s+(?:"[^"\n]*"|\'[^\'\n]*\'))?\s*\)')
 NOTES_LINK_OPEN = re.compile(r'\]\(')
 NOTES_IMAGE_IN_LINK = re.compile(r'\[\s*!\[')
-NOTES_RAW_HTML = re.compile(r'<\s*(?:img|a)\b', re.IGNORECASE)
-NOTES_REFERENCE_DEF = re.compile(r'^\s{0,3}\[[^\]]+\]:', re.MULTILINE)
+# Raw HTML that loads or links a URL: `<img>`/`<a>`, or any tag with a URL-bearing attribute (`<video src=...>`).
+# Plain placeholders such as `update <version>` carry no attribute and are not refused.
+NOTES_RAW_HTML = re.compile(r'<\s*(?:img|a)\b|<\s*[a-z][\w-]*\b[^<>]*\s(?:src|srcset|href|poster|data|action|style|'
+                            r'background)\s*=', re.IGNORECASE)
+# An angle-bracket URL needs `//` after its scheme: `<https://...>` is accepted, `<http:evil.example/x>` is refused.
+NOTES_ANGLE_SCHEME = re.compile(r'<\s*[a-z][a-z0-9+.\-]*:(?!//)', re.IGNORECASE)
+# A reference definition is refused wherever it sits (quotes, list items, escaped labels): any `]:`.
+NOTES_REFERENCE_DEF = re.compile(r'\]\s*:')
 NOTES_REFERENCE_USE = re.compile(r'\]\[')
 
 
@@ -873,7 +883,8 @@ def notes_link_errors(notes: Any, repo: str, tag: str, base_tag: str | None, doc
 
     Allowed http(s) URLs are only: the compare link of this range, `https://github.com/{repo}/pull/N`, the `url` of
     each documentation row and every URL inside its excerpt, and the `url` of each screenshot row. Markdown images
-    must target a screenshot URL. Raw HTML `<img`/`<a` tags, reference definitions and reference-style links are
+    must target a screenshot URL. Raw HTML that loads or links a URL (`<img>`, `<a>`, or a tag with a src, href or
+    similar attribute), angle-bracket URLs without `//`, reference definitions (any `]:`) and reference-style links are
     refused, as are relative Markdown link targets (they break on a release page). Runs once at generation: stored
     notes are bound to their candidate, so publication does not repeat it.
     """
@@ -890,7 +901,9 @@ def notes_link_errors(notes: Any, repo: str, tag: str, base_tag: str | None, doc
 
     errors = []
     if NOTES_RAW_HTML.search(text):
-        errors.append('raw HTML <img> or <a> tags are not allowed; use inline Markdown links and images')
+        errors.append('raw HTML that loads or links a URL is not allowed; use inline Markdown links and images')
+    if NOTES_ANGLE_SCHEME.search(text):
+        errors.append('angle-bracket URLs must be written with // after the scheme')
     if NOTES_REFERENCE_DEF.search(text) or NOTES_REFERENCE_USE.search(text):
         errors.append('reference-style links and definitions are not allowed; use inline Markdown links and images')
     # Every URL token, in any case and bare `www.` included, must be a permitted exact URL, even inside code.
@@ -907,9 +920,10 @@ def notes_link_errors(notes: Any, repo: str, tag: str, base_tag: str | None, doc
     for m in parsed:
         target = m.group(1) if m.group(1) is not None else m.group(2)
         targets.append(target)
-        # `![label](target)`: the `!` sits before the label's `[`, which precedes the `](` this match starts at.
-        label_start = text.rfind('[', 0, m.start())
-        if label_start > 0 and text[label_start - 1] == '!':
+        # An image is any `![` on the same line with no `](` between it and this target, so a label with its own
+        # brackets (`![a [b] c](url)`) is still an image and its target must be a screenshot.
+        opener = text.rfind('![', text.rfind('\n', 0, m.start()) + 1, m.start())
+        if opener != -1 and '](' not in text[opener:m.start()]:
             images.add(target)
     if images - shots:
         errors.append(f'embeds images that were not supplied: {sorted(images - shots)[:5]}')
@@ -979,6 +993,17 @@ def _blob_text(repo: str, blob_sha: str, gh_json: Callable) -> str:
     return base64.b64decode(data['content']).decode('utf-8', errors='replace')
 
 
+def cut_at_space(text: str, limit: int) -> str:
+    """The first `limit` characters, cut back to the last whitespace so that no token, such as a URL, is split. When
+    there is no whitespace within reach the result is empty rather than a fragment."""
+    if len(text) <= limit:
+        return text
+    if text[limit].isspace():
+        return text[:limit].rstrip()
+    breaks = [i for i in range(limit) if text[i].isspace()]
+    return text[:breaks[-1]].rstrip() if breaks else ''
+
+
 def notes_documents(repo: str, sha: str, files: Any, gh_json: Callable) -> tuple[list[dict], list[dict]]:
     """(documentation, screenshots) evidence read from the candidate `sha` (the tag does not exist yet).
 
@@ -1013,15 +1038,16 @@ def notes_documents(repo: str, sha: str, files: Any, gh_json: Callable) -> tuple
     selected = (readme + changed_docs)[:NOTES_DOC_LIMIT]
     texts = {p: _blob_text(repo, blobs[p][0], gh_json) for p in selected}
     documentation = [{'path': p, 'url': f'https://github.com/{repo}/blob/{sha}/{quote(p)}',
-                      'excerpt': texts[p][:NOTES_DOC_CHARS]} for p in selected]
+                      'excerpt': cut_at_space(texts[p], NOTES_DOC_CHARS)} for p in selected]
 
     screenshots = []
     images = sorted(p for p in blobs if usable(p, NOTES_IMAGE_SUFFIXES))
     for path in images:
         name = path.rsplit('/', 1)[-1]
         mention = re.compile(rf'(?<![\w.-]){re.escape(name)}(?![\w.-])')
-        context = next((line.strip() for text in texts.values() for line in text.splitlines()
-                        if mention.search(line)), None)
+        # `name in text` is a cheap necessary test: the line scan runs only for a document that names the image at all.
+        context = next((line.strip() for text in texts.values() if name in text
+                        for line in text.splitlines() if mention.search(line)), None)
         if context is None and path not in changed:
             continue
         screenshots.append((context is None, path, {'path': path, 'url': f'https://github.com/{repo}/raw/{sha}/{quote(path)}',
@@ -1042,7 +1068,7 @@ def notes_prompt(skill_text: str, tag: str, base_tag: str | None, evidence: dict
                 'body': str(row.get('body') or '')[:body_chars]}
 
     def docs(rows: list, excerpt_chars: int) -> list[dict]:
-        return [{**d, 'excerpt': str(d.get('excerpt') or '')[:excerpt_chars]} for d in rows]
+        return [{**d, 'excerpt': cut_at_space(str(d.get('excerpt') or ''), excerpt_chars)} for d in rows]
 
     # Each attempt keeps titles and numbers; the diff shrinks first, then the bodies step down together with the
     # documentation excerpts (2x the body limit).
@@ -1061,7 +1087,7 @@ def notes_prompt(skill_text: str, tag: str, base_tag: str | None, evidence: dict
                 'checks': evidence.get('checks') or {},
                 'release_assets': list(evidence.get('release_assets') or []),
                 'verified_advisories': list(evidence.get('verified_advisories') or [])}
-        text = NOTES_PROMPT.format(tag=tag, base=base_tag or 'none', skill=skill_text,
+        text = NOTES_PROMPT.format(tag=tag, base=base_tag or 'none', skill=skill_text, max_chars=NOTES_PROMPT_CHARS,
                                    evidence=json.dumps(data, ensure_ascii=False, sort_keys=True))
         if len(text.encode('utf-8')) <= NOTES_PROMPT_MAX_BYTES:
             return text

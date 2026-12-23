@@ -475,12 +475,30 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertIn('SKILL TEXT',prompt)
         self.assertIn('title 59',prompt)
         self.assertNotIn('x'*5000,prompt)
+        # The prompt states the length budget (the real limit less the title and compare line) and the new rules.
+        self.assertIn(f'under {rp.NOTES_PROMPT_CHARS} characters',prompt)
+        self.assertLess(rp.NOTES_PROMPT_CHARS,rp.NOTES_MAX_CHARS)
+        self.assertIn('`](`',prompt)
+        self.assertIn('@',prompt)
+
+    def test_excerpts_are_cut_at_a_whitespace_boundary_and_never_split_a_url(self):
+        url='https://example.org/long/path/to/the/spec'
+        text=('word '*100)+url+' tail'
+        for limit in (100,len(text)-5,len(text)):
+            with self.subTest(limit=limit):
+                cut=rp.cut_at_space(text,limit)
+                self.assertLessEqual(len(cut),limit)
+                self.assertTrue(text.startswith(cut))
+                # The cut never ends inside a token: the next character is whitespace, or the text is whole.
+                self.assertTrue(len(cut)==len(text) or text[len(cut)].isspace() or cut=='',
+                                f'the cut at {limit} splits a token')
+        self.assertEqual(rp.cut_at_space('abcdefghij',4),'')
 
     def test_bodies_and_excerpts_step_down_to_fit_instead_of_vanishing(self):
         # 110 PRs with 1000-char bodies are about 117 KB, over the 96 KiB budget at the first limit, so the bodies and
         # the documentation excerpts step down (500 here) and still fit. Titles, numbers and doc URLs stay whole.
         big=[{'number':n,'title':f'title {n}','body':f'body-{n}-'+'x'*2000,'renovate':False} for n in range(1,111)]
-        docs=[{'path':f'd{i}.md','url':f'https://github.com/{REPO}/blob/{SHA}/d{i}.md','excerpt':'e'*4000}
+        docs=[{'path':f'd{i}.md','url':f'https://github.com/{REPO}/blob/{SHA}/d{i}.md','excerpt':'e '*2000}
               for i in range(12)]
         prompt=rp.notes_prompt('S','v2.0.0','v1.2.4',{'pull_requests':big,'closed_issues':[],'documentation':docs})
         self.assertLessEqual(len(prompt.encode('utf-8')),rp.NOTES_PROMPT_MAX_BYTES)
@@ -600,6 +618,12 @@ class ReleasePolicyTests(unittest.TestCase):
             'image wrapped in a link': f'# v2.0.0\n\nIntro.\n\n[![shot]({shot})](https://evil.example/x)\n',
             'a bracket index pair': '# v2.0.0\n\nIntro, a[0][1] is not a link.\n',
             'a target with an unbalanced quote': f'# v2.0.0\n\nIntro, see [x]({doc_url} "title).\n',
+            'image whose label holds brackets, with an unsupplied URL': '# v2.0.0\n\nIntro.\n\n![a [b] c](https://img.example/b.svg)\n',
+            'a reference definition behind a list marker': '# v2.0.0\n\nIntro.\n\n- [guide]: //evil.example/x\n',
+            'a reference definition behind a quote marker': '# v2.0.0\n\nIntro.\n\n> [guide]: //evil.example/x\n',
+            'a reference definition with an escaped bracket in its label': '# v2.0.0\n\nIntro.\n\n[a\\]b]: //evil.example/x\n',
+            'an angle-bracket URL without the slashes': '# v2.0.0\n\nIntro, see <http:evil.example/x>.\n',
+            'a video tag with a source attribute': '# v2.0.0\n\nIntro.\n\n<video src="//evil.example/x"></video>\n',
         }
         for name,text in refused.items():
             with self.subTest(name):
@@ -618,6 +642,8 @@ class ReleasePolicyTests(unittest.TestCase):
             'inline link with a double-quoted title': f'# v2.0.0\n\nIntro, see [the guide]({doc_url} "Guide").\n',
             'inline link with a single-quoted title': f'# v2.0.0\n\nIntro, see [the guide]({doc_url} \'Guide\').\n',
             'image with a title': f'# v2.0.0\n\nIntro.\n\n![shot]({shot} "Shot")\n',
+            'https angle-bracket URL with its slashes': '# v2.0.0\n\nIntro, see <https://example.org/spec>.\n',
+            'a placeholder without an attribute': '# v2.0.0\n\nIntro, run `update <version>` first.\n',
         }
         for name,text in accepted.items():
             with self.subTest(name):
