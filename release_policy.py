@@ -948,18 +948,17 @@ NOTES_IMAGE_SUFFIXES = ('.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg')
 NOTES_TEST_DIRS = ('test', 'tests', '__tests__', 'spec', 'specs')
 NOTES_DOC_LIMIT = 12
 NOTES_SCREENSHOT_LIMIT = 8
-NOTES_BLOB_BYTES = 1024 * 1024  # a candidate file over 1 MiB (by tree size) is never read as evidence
+NOTES_BLOB_BYTES = 1024 * 1024  # a document over 1 MiB (by tree size) or of unknown size is never read as evidence
 NOTES_DOC_CHARS = 2_000
 NOTES_CONTEXT_CHARS = 300
 README_NAME = re.compile(r'readme(?:\.(?:md|rst|adoc|markdown))?', re.IGNORECASE)
 REGULAR_BLOB_MODES = ('100644', '100755')  # no symlinks (120000) or submodules (160000)
 
 
-def _candidate_blobs(repo: str, sha: str, gh_json: Callable) -> dict[str, str]:
-    """Regular file path -> blob sha of the candidate tree. A malformed or truncated tree raises (fail closed).
-
-    A regular blob whose tree `size` is missing or over NOTES_DOC_BYTES is left out before its blob is ever read, so a
-    huge file is never downloaded for the evidence."""
+def _candidate_blobs(repo: str, sha: str, gh_json: Callable) -> dict[str, tuple[str, int | None]]:
+    """Regular file path -> (blob sha, tree size or None) of the candidate tree. A malformed or truncated tree raises
+    (fail closed). Sizes are only recorded here: notes_documents reads a document only when its size is known and within
+    NOTES_BLOB_BYTES; images are never read, so their size does not matter."""
     tree = gh_json('api', f'repos/{repo}/git/trees/{sha}?recursive=1')
     if not isinstance(tree, dict) or tree.get('truncated') is not False or not isinstance(tree.get('tree'), list):
         raise ValueError('candidate tree is malformed or truncated')
@@ -969,8 +968,7 @@ def _candidate_blobs(repo: str, sha: str, gh_json: Callable) -> dict[str, str]:
             raise ValueError('candidate tree row is malformed')
         if row.get('type') == 'blob' and row.get('mode') in REGULAR_BLOB_MODES:
             size = row.get('size')
-            if isinstance(size, int) and not isinstance(size, bool) and size <= NOTES_BLOB_BYTES:
-                blobs[row['path']] = row['sha']
+            blobs[row['path']] = (row['sha'], size if isinstance(size, int) and not isinstance(size, bool) else None)
     return blobs
 
 
@@ -985,7 +983,8 @@ def notes_documents(repo: str, sha: str, files: Any, gh_json: Callable) -> tuple
     """(documentation, screenshots) evidence read from the candidate `sha` (the tag does not exist yet).
 
     Documentation: the root README, then the documentation files this release changed (most changed first), skipping
-    dot-directories and test directories; at most NOTES_DOC_LIMIT. Screenshots: existing image files whose name
+    dot-directories and test directories, and skipping any document whose tree size is unknown or over
+    NOTES_BLOB_BYTES before it is read; at most NOTES_DOC_LIMIT. Images are never read, whatever their size. Screenshots: existing image files whose name
     appears in a read document, or that this release changed; each row carries the document line that mentions it
     (the model cannot see the image). `files` is the raw compare list. Any malformed answer raises.
     """
@@ -1001,11 +1000,16 @@ def notes_documents(repo: str, sha: str, files: Any, gh_json: Callable) -> tuple
         return (not any(p.startswith('.') or p.lower() in NOTES_TEST_DIRS for p in parts[:-1])
                 and path.lower().endswith(suffixes))
 
-    readme = sorted(p for p in blobs if '/' not in p and README_NAME.fullmatch(p))[:1]
-    changed_docs = sorted((p for p in changed if p in blobs and usable(p, NOTES_DOC_SUFFIXES) and p not in readme),
+    def readable(path: str) -> bool:
+        # A document is read only when its tree size is known and within the limit; an oversized README is skipped.
+        size = blobs[path][1]
+        return usable(path, NOTES_DOC_SUFFIXES) and size is not None and size <= NOTES_BLOB_BYTES
+
+    readme = sorted(p for p in blobs if '/' not in p and README_NAME.fullmatch(p) and readable(p))[:1]
+    changed_docs = sorted((p for p in changed if p in blobs and readable(p) and p not in readme),
                           key=lambda p: (-changed[p], p))
     selected = (readme + changed_docs)[:NOTES_DOC_LIMIT]
-    texts = {p: _blob_text(repo, blobs[p], gh_json) for p in selected}
+    texts = {p: _blob_text(repo, blobs[p][0], gh_json) for p in selected}
     documentation = [{'path': p, 'url': f'https://github.com/{repo}/blob/{sha}/{quote(p)}',
                       'excerpt': texts[p][:NOTES_DOC_CHARS]} for p in selected]
 

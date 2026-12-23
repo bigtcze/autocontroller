@@ -4580,6 +4580,16 @@ class ReleaseNotesScenario(CoordinatorHarness):
     def test_a_feature_pr_indexed_after_the_notes_were_approved_regenerates_them_before_the_tag(self):
         # The FEATURE scope grows after the notes were generated and approved (search lag, issue #194): the notes must
         # never be tagged without the late PR, and the regenerated notes are the ones tagged.
+        self._grown_scope_regenerates_once(target_version=None)
+
+    def test_a_grown_scope_with_a_configured_target_version_regenerates_once_without_a_version_call(self):
+        # The same scope growth on the target_version path: choose_tag returns the configured tag, so no version call
+        # is made, and the stored scope must still be set on that path or publish would loop.
+        self._grown_scope_regenerates_once(target_version='v1.3.0')
+
+    def _grown_scope_regenerates_once(self, *, target_version: str | None):
+        if target_version:
+            self.worker.release_cfg['target_version'] = target_version
         self._to_prepare()
         late = self.store.add_merged_pr(REPO, days_ago=0.2, user={'login': 'example-dev', 'type': 'User', 'id': 3003},
                                         title='feat: late feature')
@@ -4598,12 +4608,14 @@ class ReleaseNotesScenario(CoordinatorHarness):
             self.assertIsNone(self.store.tag(REPO, 'v1.3.0'), 'no tag is pushed with the notes of the old scope')
         self.assertEqual(self.coord()['phase'], 'prepare', 'publish sends the grown scope back to prepare')
         self.assertEqual(len(self.notes_calls()), 1, 'publish only goes back to prepare; it makes no notes call')
-        # The grown scope asks for a version again (FEATURE rule of choose_tag), then prepare regenerates the notes once.
-        self.ai_replies.append('v1.3.0')
         versions = sum(1 for _, title in self.ai_calls if title == 'version proposal')
-        self.run_release()                               # prepare: one version proposal, one regeneration, qualify
-        self.assertEqual(sum(1 for _, title in self.ai_calls if title == 'version proposal'), versions + 1,
-                         'the grown scope asks for one version proposal')
+        if target_version is None:
+            # The grown scope asks for a version again (FEATURE rule of choose_tag), then prepare regenerates once.
+            self.ai_replies.append('v1.3.0')
+        self.run_release()                               # prepare: regeneration, then qualify
+        version_calls = sum(1 for _, title in self.ai_calls if title == 'version proposal') - versions
+        self.assertEqual(version_calls, 0 if target_version else 1,
+                         'a configured target makes no version call; the AI path asks for one')
         self.assertEqual(len(self.notes_calls()), 2, 'exactly one regeneration, for the grown scope')
         self.assertIn(f'"number": {late}', self.notes_calls()[-1], 'the late PR reaches the notes prompt evidence')
         regenerated = self.coord()['notes']

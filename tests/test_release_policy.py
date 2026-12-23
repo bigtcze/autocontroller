@@ -501,8 +501,13 @@ class ReleasePolicyTests(unittest.TestCase):
                'tests/fixtures/changed.png':'PNG','.github/changed.png':'PNG'}
         # Changed documents with a size over 1 MiB, with no size, and exactly 1 MiB: the first two are never read (a
         # missing size does not crash); the third is at the limit and is read.
-        sizes={'docs/huge.md':rp.NOTES_BLOB_BYTES+1,'docs/nosize.md':None,'docs/exact.md':rp.NOTES_BLOB_BYTES}
-        blobs.update({'docs/huge.md':'x','docs/nosize.md':'x','docs/exact.md':'# exact'})
+        sizes={'docs/huge.md':rp.NOTES_BLOB_BYTES+1,'docs/nosize.md':None,'docs/exact.md':rp.NOTES_BLOB_BYTES,
+               'docs/big.png':rp.NOTES_BLOB_BYTES*3//2,'docs/nosize.png':None}
+        blobs.update({'docs/huge.md':'x','docs/nosize.md':'x','docs/exact.md':'# exact',
+                      'docs/big.png':'PNG','docs/nosize.png':'PNG'})
+        # The README mentions an image over 1 MiB and one with no size: both are offered as screenshots (only
+        # documents are read, so an image is never downloaded), and the image size does not drop them.
+        blobs['README.md']='Intro\n![logo](docs/logo.png)\n![big](docs/big.png)\n![n](docs/nosize.png)\n'
         tree={'truncated':False,'tree':[{'path':p,'type':'blob','mode':'100644','sha':p,
                                          **({} if sizes.get(p, 1) is None else {'size':sizes.get(p, 1)})} for p in blobs]
               +[{'path':'docs/bad','type':'blob','mode':'120000','sha':'0'*40}]}
@@ -522,7 +527,7 @@ class ReleasePolicyTests(unittest.TestCase):
         docs,shots=rp.notes_documents(REPO,SHA,files,gh)
         self.assertEqual([d['path'] for d in docs],['README.md','docs/guide.md','docs/exact.md'])
         self.assertEqual(docs[0]['url'],f'https://github.com/{REPO}/blob/{SHA}/README.md')
-        self.assertEqual({s['path'] for s in shots},{'docs/logo.png','docs/shot.png'},
+        self.assertEqual({s['path'] for s in shots},{'docs/logo.png','docs/shot.png','docs/big.png','docs/nosize.png'},
                          'screenshots named by a read document; unused, unlinked images are not sent, and a changed '
                          'image in a test or dot directory is not offered')
         logo=next(s for s in shots if s['path']=='docs/logo.png')
@@ -530,9 +535,24 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertIn('logo', logo['context'])
         self.assertTrue(all(c[1].startswith(f'repos/{REPO}/git/') for c in calls))
         read = [c[1].partition('git/blobs/')[2] for c in calls if 'git/blobs/' in c[1]]
-        self.assertNotIn('docs/huge.md', read, 'a file over 1 MiB is never downloaded')
-        self.assertNotIn('docs/nosize.png', read, 'a file without a tree size is never downloaded')
-        self.assertIn('docs/exact.md', read, 'a file of exactly 1 MiB is still within the limit')
+        self.assertNotIn('docs/huge.md', read, 'a document over 1 MiB is never downloaded')
+        self.assertNotIn('docs/nosize.md', read, 'a document without a tree size is never downloaded')
+        self.assertIn('docs/exact.md', read, 'a document of exactly 1 MiB is still within the limit')
+        self.assertNotIn('docs/big.png', read, 'an image is linked, never downloaded')
+        self.assertIn('docs/big.png', {s['path'] for s in shots},
+                      'an image over 1 MiB that a read document mentions is still offered as a screenshot')
+        self.assertIn('docs/nosize.png', {s['path'] for s in shots},
+                      'an image with no tree size is still offered as a screenshot')
+        # An oversized README is not read and does not crash the evidence: it is simply not a document.
+        big_readme={'truncated':False,'tree':[{'path':'README.md','type':'blob','mode':'100644','sha':'r'*40,
+                                              'size':rp.NOTES_BLOB_BYTES+1}]}
+        def gh_big(*args):
+            if 'git/trees' in args[1]:
+                return big_readme
+            raise AssertionError('an oversized README must not be read')
+        big_docs, big_shots = rp.notes_documents(REPO,SHA,[],gh_big)
+        self.assertEqual(big_docs,[])
+        self.assertEqual(big_shots,[])
 
     def test_malformed_candidate_tree_or_blob_raises_for_the_evidence_backoff(self):
         with self.assertRaises(ValueError):
