@@ -1502,7 +1502,7 @@ REPO_B = 'example-owner/beta'
 
 
 class MemoryBrowserEngramTests(unittest.TestCase):
-    """The operator memory browser (issue #137) against the pinned Engram 3.7.2 serving a real store: server-side
+    """The operator memory browser (issue #137) against the pinned Engram 3.9.0 serving a real store: server-side
     pagination, scope isolation, validation, locked edit and delete, and the agent-facing search after a delete."""
 
     def setUp(self):

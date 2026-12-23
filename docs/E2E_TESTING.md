@@ -131,10 +131,10 @@ checksum list, and point the suite at a copy:
 ```sh
 # Download the release archive and checksums.txt from the upstream release page.
 sha256sum -c --ignore-missing checksums.txt        # must print "OK" for the archive
-tar -xzf engram_3.7.2_linux_amd64.tar.gz engram
+tar -xzf engram_3.9.0_linux_amd64.tar.gz engram
 install -d -m 700 /path/to/engram-copy
 cp engram /path/to/engram-copy/engram && chmod 700 /path/to/engram-copy/engram
-E2E_ENGRAM_BINARY=/path/to/engram-copy/engram E2E_ENGRAM_VERSION=3.7.2 bash scripts/offline-tests.sh
+E2E_ENGRAM_BINARY=/path/to/engram-copy/engram E2E_ENGRAM_VERSION=3.9.0 bash scripts/offline-tests.sh
 ```
 
 The supported entry point is `scripts/offline-tests.sh`, which runs the suite with a

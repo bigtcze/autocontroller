@@ -696,14 +696,14 @@ class EngramDiagnosticsTest(unittest.TestCase):
         self.sock = self.sock_dir / 'engram.sock'
         sock_patch = unittest.mock.patch.object(memory, 'socket_path', return_value=self.sock)
         sock_patch.start(); self.addCleanup(sock_patch.stop)
-        self.pinned_tag = 'v3.7.2'
+        self.pinned_tag = 'v3.9.0'
 
     def record(self, phase, *, controller_pid=None, probe='ok', last_failure=None, engram_pid=None):
         pid = controller_pid or os.getpid()
         doc = {'schema': 1, 'phase': phase,
                'controller': {'pid': pid, 'start_ticks': lc.process_start_ticks(pid)},
                'engram': None if engram_pid is None else {'pid': engram_pid, 'start_ticks': lc.process_start_ticks(engram_pid)},
-               'active_version': 'v3.7.2', 'retry': None,
+               'active_version': 'v3.9.0', 'retry': None,
                'probe': {'result': probe, 'at': self.NOW - 5} if probe else None,
                'last_failure': last_failure}
         (self.root / 'health.json').write_text(json.dumps(doc))

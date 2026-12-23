@@ -51,8 +51,8 @@ license texts are in `licenses/`, and each installed package carries its
 
 - OpenCode 2.5.1 (https://github.com/anomalyco/opencode, tag `v2.5.1`):
   MIT License, Copyright (c) 2025 opencode. See `licenses/opencode.txt`.
-- Engram 3.7.2 (https://github.com/Gentleman-Programming/engram, tag
-  `v3.7.2`): MIT License, Copyright (c) 2026 Alan Buscaglia. See
+- Engram 3.9.0 (https://github.com/Gentleman-Programming/engram, tag
+  `v3.9.0`): MIT License, Copyright (c) 2026 Alan Buscaglia. See
   `licenses/engram.txt`.
 - ast-grep 0.51.4 (https://github.com/ast-grep/ast-grep, tag `0.51.4`): MIT
   License, Copyright (c) 2022 Herrington Darkholme. See `licenses/ast-grep.txt`.

@@ -50,8 +50,8 @@ Status: stable releases are published on GitHub (see the Releases page). Develop
   repository and shared knowledge records with server-side paging, scope and status filters and text search, shows one
   record in full, and edits its title, trigger, lesson and (repository records) proof, or soft-deletes it after a
   confirmation. Writes send the loaded revision (a changed record is refused, never overwritten) and go through Engram's
-  own PATCH and DELETE under the adapter lock; reads use a read-only adapter because Engram 3.7.2 has no list offset or
-  cursor. No bulk actions and no manual create.
+  own PATCH and DELETE under the adapter lock; reads use a read-only adapter because the Engram 3.9.0 observation list and
+  search routes have no offset or cursor. No bulk actions and no manual create.
 - **Setup wizard** (issue #126, see [docs/WEB.md](../docs/WEB.md)): a first-run `/setup` stepper (GitHub, AI providers,
   models, agents, optional MCP servers, first project, finish) that reuses the existing pages and onboarding, derives its
   step from server state only, and blocks the project step until the required steps are done. An install with a configured

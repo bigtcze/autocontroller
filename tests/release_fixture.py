@@ -19,10 +19,10 @@ import release_artifacts as ra
 # component -> (asset name, member name in the archive, license file under licenses/)
 LOCK_ASSETS = {
     'opencode': ('opencode-linux-x64.tar.gz', 'opencode', 'licenses/opencode.txt'),
-    'engram': ('engram_3.7.2_linux_amd64.tar.gz', 'engram', 'licenses/engram.txt'),
+    'engram': ('engram_3.9.0_linux_amd64.tar.gz', 'engram', 'licenses/engram.txt'),
     'ast-grep': ('app-x86_64-unknown-linux-gnu.zip', 'ast-grep', 'licenses/ast-grep.txt'),
 }
-VERSIONS = {'opencode': '2.5.1', 'engram': '3.7.2', 'ast-grep': '0.51.4'}
+VERSIONS = {'opencode': '2.5.1', 'engram': '3.9.0', 'ast-grep': '0.51.4'}
 COMMIT = 'a' * 40
 
 

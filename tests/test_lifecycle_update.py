@@ -777,7 +777,7 @@ class V2FloorTest(Base):
 
 class EngramPinGateTest(Base):
     """#127 V2 item 4: refuse before any stop when state/memory/active.json names an Engram newer than the target
-    release's runtime.lock.json pin. The World's releases pin Engram v3.7.2 (release_fixture.VERSIONS)."""
+    release's runtime.lock.json pin. The World's releases pin Engram v3.9.0 (release_fixture.VERSIONS)."""
 
     def set_active(self, version):
         path = self.world.install / 'state' / 'memory' / 'active.json'
@@ -785,8 +785,8 @@ class EngramPinGateTest(Base):
         path.write_text(json.dumps({'generation': 'gen-0123456789abcdef', 'version': version}))
 
     def test_active_engram_newer_than_the_target_pin_refuses_before_any_stop(self):
-        self.set_active('v3.8.0')
-        with self.assertRaisesRegex(lc.LifecycleError, 'Engram v3.8.0 is active but v1.1.0 pins Engram v3.7.2'):
+        self.set_active('v3.10.0')
+        with self.assertRaisesRegex(lc.LifecycleError, 'Engram v3.10.0 is active but v1.1.0 pins Engram v3.9.0'):
             self.update(tag='v1.1.0')
         self.assertEqual(self.service.verbs, [])
         self.assertEqual(self.world.tag(), 'v1.0.0')
@@ -794,7 +794,9 @@ class EngramPinGateTest(Base):
         self.assertFalse((self.world.install / 'rollback' / 'incoming').exists())
 
     def test_the_comparison_is_numeric_not_textual(self):
-        for version in ('v3.10.0', 'v3.7.10'):  # textually smaller than v3.7.2, numerically newer
+        # Against the pin v3.9.0 these are textually smaller ('1' sorts before '9') and numerically newer. v3.9.10 is
+        # not usable here: as a string it is larger than v3.9.0, so it would not test the textual-order mistake.
+        for version in ('v3.10.0', 'v3.11.0'):
             with self.subTest(version=version):
                 self.set_active(version)
                 with self.assertRaisesRegex(lc.LifecycleError, f'Engram {version} is active'):
@@ -811,6 +813,18 @@ class EngramPinGateTest(Base):
                 self.set_active(version)
                 lc.engram_pin_gate(self.world.install, stage_src, 'v1.1.0')  # no raise: allowed
         self.assertIn('v1.0.0 -> v1.1.0', self.update(tag='v1.1.0'))  # and the real update path too
+
+    def test_active_v3_8_0_and_v3_9_0_are_accepted_by_the_real_runtime_lock(self):
+        # The reason for the v3.9.0 pin: V1.1.1 always installs the latest Engram, so real hosts run v3.8.0 or v3.9.0.
+        # This reads the checkout's own runtime.lock.json (not a fixture), so it fails if the pin goes back to v3.7.2.
+        # Not a tag equality check: it must keep passing on later pin bumps, as long as the pin is at least v3.9.0.
+        for version in ('v3.8.0', 'v3.9.0'):
+            with self.subTest(version=version):
+                self.set_active(version)
+                try:
+                    lc.engram_pin_gate(self.world.install, ROOT, 'v2.0.0')
+                except lc.LifecycleError as exc:
+                    self.fail(f'the real runtime.lock.json refuses active {version}: {exc}')
 
     def test_unreadable_active_json_refuses_before_any_stop(self):
         path = self.world.install / 'state' / 'memory' / 'active.json'

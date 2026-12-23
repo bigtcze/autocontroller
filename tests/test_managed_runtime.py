@@ -24,7 +24,7 @@ import storage
 ROOT = Path(__file__).resolve().parents[1]
 SHELL = ROOT / 'managed-runtime-shell'
 OC_ASSET = 'opencode-linux-x64.tar.gz'
-EG_ASSET = 'engram_3.7.2_linux_amd64.tar.gz'
+EG_ASSET = 'engram_3.9.0_linux_amd64.tar.gz'
 AG_ASSET = 'app-x86_64-unknown-linux-gnu.zip'
 OC_BIN = b'#!/bin/sh\necho fake-opencode\n' + b'x' * 64
 EG_BIN = b'#!/bin/sh\necho fake-engram\n' + b'y' * 64
@@ -91,7 +91,7 @@ def make_root(base, *, oc_archive=None, eg_archive=None, ag_archive=None, writte
     ag = ag_archive if ag_archive is not None else _zip([('LICENSE', b'x'), ('ast-grep', AG_BIN)])
     lock = {'schema': 1, 'platform': 'linux-amd64', 'components': {
         'opencode': _entry('opencode', '2.5.1', OC_ASSET, 'opencode', oc, OC_BIN, 'licenses/opencode.txt'),
-        'engram': _entry('engram', '3.7.2', EG_ASSET, 'engram', eg, EG_BIN, 'licenses/engram.txt'),
+        'engram': _entry('engram', '3.9.0', EG_ASSET, 'engram', eg, EG_BIN, 'licenses/engram.txt'),
         'ast-grep': _entry('ast-grep', '0.51.4', AG_ASSET, 'ast-grep', ag, AG_BIN, 'licenses/ast-grep.txt'),
     }}
     if lock_edit is not None:

@@ -311,8 +311,8 @@ opener); every other value, including the title and the record text, is plain te
 - **Empty and unavailable.** No records shows an empty state. A `memory_unavailable` (503) answer shows a message with
   Retry, and the rest of the console keeps working.
 
-The page reads through a read-only adapter over the Engram store that the controller owns. The pinned Engram 3.7.2
-list and search have no offset or cursor, so the page cannot page through Engram's own API; the adapter reads the
+The page reads through a read-only adapter over the Engram store that the controller owns. The pinned Engram 3.9.0
+observation list and search have no offset or cursor (its `offset` is on the conflict lists only), so the page cannot page through Engram's own API; the adapter reads the
 active generation's database with a read-only connection, and never creates, migrates or repairs it. Writes go through
 Engram's own `PATCH` and `DELETE` with an `expected_project` check, so a record of another project is refused. Each
 write holds the adapter lock (`state/memory/adapter.lock`) and is refused while the memory failure marker
