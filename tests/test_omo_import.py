@@ -262,6 +262,19 @@ class OmoImportTests(unittest.TestCase):
                 self.assertEqual(self.activate_upgrade()["oracle"]["model"], "example-provider/big")
         self.assertIn("restart it by hand", "\n".join(logs.output))
 
+    def test_a_restart_request_ended_by_the_restart_itself_is_not_reported_as_a_failure(self):
+        # Seen in the VM upgrade: the queued restart stops this controller too, and systemd's SIGTERM reaches the
+        # `systemctl` child in the same cgroup before it exits.
+        self.real_restart()
+        self.write_omo(preset_doc("main", {"oracle": {"model": "example-provider/big"}}))
+        with mock.patch.object(ctl.subprocess, "run", return_value=mock.Mock(returncode=-15)):
+            with self.assertLogs("autonomous-dev", level=logging.INFO) as logs:
+                self.assertEqual(self.activate_upgrade()["oracle"]["model"], "example-provider/big")
+        self.assertFalse([r for r in logs.records if r.levelno >= logging.ERROR], logs.output)
+        text = "\n".join(logs.output)
+        self.assertIn("is being stopped while it restarts", text)
+        self.assertNotIn("INFO:autonomous-dev:restarted", text)  # not claimed: the outcome is unconfirmed
+
     def test_no_import_means_no_runtime_restart(self):
         self.real_restart()
         self.write_omo(preset_doc("main", {}))

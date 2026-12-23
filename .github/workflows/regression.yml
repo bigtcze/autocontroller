@@ -46,7 +46,7 @@ jobs:
   distro:
     name: distro (${{ matrix.distro }})
     runs-on: ubuntu-26.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       # Images are pinned to multi-arch index digests (each contains linux/amd64); Renovate maintains them.
@@ -110,7 +110,7 @@ jobs:
   mise:
     name: mise ci
     runs-on: ubuntu-26.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:

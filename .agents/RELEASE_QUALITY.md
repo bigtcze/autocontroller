@@ -44,7 +44,8 @@ This file is the release contract. The implemented flow is described in
   - no partial release, such as source code without verified artifacts.
 - A feature release additionally needs a successful product-qualification run on
   the exact candidate. By default, in AutoController's own repository, that is
-  `vm-lifecycle.yml` with its four VM jobs. Other repositories set
+  `vm-lifecycle.yml` with its four VM jobs. Each job runs the fresh-install scenario and the
+  v1.1.1 upgrade and rollback scenario. Other repositories set
   `release.qualification_workflow` and `release.qualification_jobs`, or get none.
 - Deterministic fixtures and simulations never substitute for real product
   qualification. Real GitHub and AI live behaviour is not a release gate.
@@ -65,10 +66,15 @@ This file is the release contract. The implemented flow is described in
     requires a completed, successful `required.yml` push run on the exact tag
     commit and, for feature releases, a successful `vm-lifecycle.yml` run on that
     commit with all four `vm (<distro>)` jobs. It reads no Issues.
-  - `artifacts` builds `autocontroller-<tag>.tar.gz` and `SHA256SUMS` in
+  - `artifacts` first builds the compiled GUI once with the mise-pinned Node (`npm ci --ignore-scripts`, `npm run build`;
+    the lockfile's only install script is the darwin-only `fsevents`, and the Linux build with `--ignore-scripts` gave a
+    byte-identical `web/dist`), then passes
+    it read-only into each container as `--web-dist`. The archive carries `web/dist/` and `BUNDLE.json`; a commit that
+    declares the `web` program dir fails closed without the dist. `artifacts` builds `autocontroller-<tag>.tar.gz` and `SHA256SUMS` in
     `debian:12`, `debian:13`, `ubuntu:24.04` and `ubuntu:26.04` containers, all
     digest-pinned. The four builds must be byte-identical.
-  - `publish` rebuilds on the runner, must match the artifact digest, creates a
+  - `publish` rebuilds the GUI on the runner (no artifact is trusted across jobs; the archive digest comparison
+    fails closed if its output differs) and rebuilds the archive, must match the artifact digest, creates a
     draft with the annotated-tag notes and the source archive, `SHA256SUMS`
     and the lock-pinned runtime archives, checks each asset's GitHub digest
     against the local SHA256 values and only then publishes by release ID. It
@@ -122,10 +128,12 @@ This file is the release contract. The implemented flow is described in
   - Restart risk (not tested live): onboarding enables `autocontroller.service`.
     A swap stops the unit first, but if the machine reboots while a swap is in
     progress, the enabled unit can start on a partly replaced tree. `doctor`
-    reports a leftover transition record or `rollback/incoming`, and
-    `update --recover` finishes or undoes it. A leftover v1.0.0 `rollback/swap` is
-    resolved by the installed release's `rollback --recover`. Nothing here prevents
-    a boot-time start.
+    reports a leftover transition record or `rollback/incoming`. Recover it with
+    `onboarding.py update --recover --install-root <install>` run from the extracted,
+    verified archive of the newer of the two releases named in the record, not with
+    the installed command (see [docs/OPERATIONS.md](../docs/OPERATIONS.md#recovering-an-interrupted-update)).
+    A leftover v1.0.0 `rollback/swap` is resolved by the installed release's
+    `rollback --recover`. Nothing here prevents a boot-time start.
 - `required_assets` entries may use the `{tag}` placeholder.
 
 Known limitation: `update` and `rollback` have not yet been exercised between two

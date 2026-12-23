@@ -6,7 +6,8 @@ import { ApiError, api, csrfHeaders, unwrap, type CsrfResponse, type EngramRespo
   type SessionState, type SetupState, type StatusResponse, type GithubStatus, type GithubConnect, type GithubAttempt,
   type GithubRepositories, type GithubProjects, type OnboardingState, type OnboardingLaunch, type BacklogResponse,
   type RecoveryResponse, type ReleasesResponse, type GithubReleasesResponse, type SettingsResponse,
-  type ApplyLaunch, type DiagnosticsResponse, type RecoveryRequestResponse, type SessionListResponse,
+  type ApplyLaunch, type UpdatesStatusResponse, type UpdatesAvailableResponse, type UpdateLaunch,
+  type DiagnosticsResponse, type RecoveryRequestResponse, type SessionListResponse,
   type SessionDetailResponse, type SessionMessagesResponse, type SessionDiffResponse, type TroubleshootingResponse,
   type LogsResponse, type MemoryDeletedResponse, type MemoryDetailResponse, type MemoryEdit, type MemoryListResponse,
   type MemoryStatus } from './client';
@@ -771,6 +772,53 @@ export function useApply(csrfToken: string | null) {
   return useMutation({
     mutationFn: () => unwrap<ApplyLaunch>(api.POST('/api/v1/apply', { headers: csrfHeaders('POST', csrfToken) })),
     onSuccess: () => void queryClient.invalidateQueries({ queryKey: queryKeys.status }),
+  });
+}
+
+// ---- AutoController release lifecycle (#127 slice 3). The status is local; the available release is a live GitHub read.
+
+export const UPDATES_STATUS_KEY = ['updates', 'status'] as const;
+
+/**
+ * Local update state (installed tag, rollback candidate, progress record). Polls every LIVE_POLL_MS while `pollWhile`
+ * holds for the latest data. A failed poll keeps the last good data and the interval keeps going, so a short web
+ * outage or restart resolves by itself.
+ */
+export function useUpdatesStatus(pollWhile: (data: UpdatesStatusResponse | undefined, updatedAt: number) => boolean) {
+  return useQuery({
+    queryKey: UPDATES_STATUS_KEY,
+    queryFn: ({ signal }) => unwrap<UpdatesStatusResponse>(api.GET('/api/v1/updates/status', { signal })),
+    refetchInterval: (query) => (pollWhile(query.state.data, query.state.dataUpdatedAt) ? LIVE_POLL_MS : false),
+    retry: false,
+  });
+}
+
+/** The latest published stable release. Not polled: it is a GitHub read the page asks for once per visit. */
+export function useUpdatesAvailable() {
+  return useQuery({
+    queryKey: ['updates', 'available'],
+    queryFn: ({ signal }) => unwrap<UpdatesAvailableResponse>(api.GET('/api/v1/updates/available', { signal })),
+    retry: false,
+  });
+}
+
+/** Starts `update --tag TAG` in the update unit. The caller passes the exact tag it showed and confirmed. */
+export function useStartUpdate(csrfToken: string | null) {
+  return useMutation({
+    mutationFn: (tag: string) => unwrap<UpdateLaunch>(api.POST('/api/v1/updates/update', {
+      body: { tag },
+      headers: csrfHeaders('POST', csrfToken),
+    })),
+  });
+}
+
+/** Starts a rollback. `restore_state` is always sent explicitly; the caller sets it only from a confirmed choice. */
+export function useStartRollback(csrfToken: string | null) {
+  return useMutation({
+    mutationFn: (restoreState: boolean) => unwrap<UpdateLaunch>(api.POST('/api/v1/updates/rollback', {
+      body: { restore_state: restoreState },
+      headers: csrfHeaders('POST', csrfToken),
+    })),
   });
 }
 

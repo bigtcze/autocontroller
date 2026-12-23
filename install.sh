@@ -56,7 +56,7 @@ fi
 # Web service venv (hash-pinned, private to runtime/web-<sha12>): built before any program file is copied, with the
 # same failure semantics as the runtime. The web service is independent of the controller and runtime units.
 python3 "$SOURCE/management.py" web-env install --target "$TARGET"
-for file in autonomy-controller.py opencode-project-safe.py opencode_probe.py ai_quota.py release_policy.py release_artifacts.py memory.py bootstrap_policy.py github_api.py onboarding.py lifecycle.py storage.py install.sh managed_runtime.py managed-runtime-shell native_agents.py task_tools.py ast_grep_tools.py management.py web_app.py; do
+for file in autonomy-controller.py opencode-project-safe.py opencode_probe.py ai_quota.py release_policy.py release_artifacts.py memory.py bootstrap_policy.py github_api.py onboarding.py lifecycle.py storage.py state_copy.py install.sh managed_runtime.py managed-runtime-shell native_agents.py task_tools.py ast_grep_tools.py management.py web_app.py; do
  [[ "$SOURCE/$file" == "$TARGET/$file" ]] || install -m 700 "$SOURCE/$file" "$TARGET/$file"
 done
 for file in README.md config.example.json autocontroller.service autocontroller-runtime.service autocontroller-web.service web-requirements.txt runtime.lock.json LICENSE THIRD_PARTY.md; do
@@ -64,7 +64,7 @@ for file in README.md config.example.json autocontroller.service autocontroller-
 done
 # Release archives carry VERSION and MANIFEST.sha256; source checkouts do not. A source
 # install must never keep a stale release version from an earlier archive install.
-for file in VERSION MANIFEST.sha256 PROGRAM.json; do
+for file in VERSION MANIFEST.sha256 PROGRAM.json BUNDLE.json; do
  if [[ -f "$SOURCE/$file" ]]; then
   [[ "$SOURCE/$file" == "$TARGET/$file" ]] || install -m 600 "$SOURCE/$file" "$TARGET/$file"
  else
@@ -75,6 +75,19 @@ for dir in skills standards tests licenses; do
  mkdir -p "$TARGET/$dir"
  if [[ "$SOURCE" != "$TARGET" ]]; then cp -R "$SOURCE/$dir/." "$TARGET/$dir/"; fi
 done
+# web: only the compiled frontend (web/dist) is installed, never the source checkout's web/ (sources, node_modules).
+# A release archive carries web/dist; a source checkout gets it only after `npm run build`. Neither makes it a failure:
+# without web/dist the GUI shows its not-installed page and the CLI setup still works.
+if [[ "$SOURCE" != "$TARGET" ]]; then
+ if [[ -f "$SOURCE/web/dist/index.html" ]]; then
+  rm -rf "$TARGET/web/dist"
+  mkdir -p "$TARGET/web"
+  cp -R "$SOURCE/web/dist" "$TARGET/web/dist"
+ else
+  # No stale GUI from an earlier install: without a built web/dist the installed copy must not keep one.
+  rm -rf "$TARGET/web/dist"
+ fi
+fi
 if [[ ! -e "$TARGET/config.json" ]]; then
  install -m 600 "$SOURCE/config.example.json" "$TARGET/config.json"
 else

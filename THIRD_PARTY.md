@@ -51,20 +51,56 @@ license texts are in `licenses/`, and each installed package carries its
 
 - OpenCode 2.5.1 (https://github.com/anomalyco/opencode, tag `v2.5.1`):
   MIT License, Copyright (c) 2025 opencode. See `licenses/opencode.txt`.
-- Engram 3.7.2 (https://github.com/Gentleman-Programming/engram, tag
-  `v3.7.2`): MIT License, Copyright (c) 2026 Alan Buscaglia. See
+- Engram 3.9.0 (https://github.com/Gentleman-Programming/engram, tag
+  `v3.9.0`): MIT License, Copyright (c) 2026 Alan Buscaglia. See
   `licenses/engram.txt`.
 - ast-grep 0.51.4 (https://github.com/ast-grep/ast-grep, tag `0.51.4`): MIT
   License, Copyright (c) 2022 Herrington Darkholme. See `licenses/ast-grep.txt`.
 
 No third-party binaries are committed to this repository.
 
-## Web GUI fonts (build-time, bundled into `web/dist`)
+## Web GUI (release archive `web/dist/`)
 
-- Inter (https://github.com/rsms/inter) via `@fontsource/inter`: SIL Open Font License 1.1.
-- JetBrains Mono (https://github.com/JetBrains/JetBrainsMono) via `@fontsource/jetbrains-mono`: SIL Open Font License 1.1.
+The compiled GUI is built once per release from the exact `web/package-lock.json` with `vite build`. Its
+bundled npm dependencies (JavaScript and fonts) and their licence texts are emitted by Vite into
+`web/dist/THIRD_PARTY_LICENSES.md` (`build.license` in `web/vite.config.ts`); that file is the authoritative
+per-package list for the GUI. At the time of writing it covers 28 packages, all MIT except:
 
-Both are self-hosted; the GUI loads no fonts from a remote origin.
+- `@fontsource/inter` 5.3.2 and `@fontsource/jetbrains-mono` 5.3.1: SIL Open Font License 1.1
+  (Inter: https://github.com/rsms/inter; JetBrains Mono: https://github.com/JetBrains/JetBrainsMono).
+  Their OFL texts are in that same file.
+- `lucide-react` 1.94.0: ISC License.
+- `tslib` 2.9.1: 0BSD.
+
+Fonts are self-hosted; the GUI loads no fonts from a remote origin. No npm license text is duplicated under
+`licenses/`: the generated file already carries every text the bundle needs.
+
+## Web service Python packages (`web-requirements.txt`, private venv)
+
+The web service's hash-pinned FastAPI/uvicorn venv (`runtime/web-<sha12>/`, see `docs/WEB.md`) is installed
+from `web-requirements.txt` only, and a release archive does not contain that venv. The packages and their
+licences, read from each installed wheel's own metadata for the matching pin set:
+
+| Package | Version | Licence |
+| --- | --- | --- |
+| fastapi | 0.168.3 | MIT |
+| uvicorn | 0.58.0 | BSD-3-Clause |
+| starlette | 1.11.2 | BSD-3-Clause |
+| pydantic | 2.14.4 | MIT |
+| pydantic-core | 2.50.5 | MIT |
+| anyio | 4.16.0 | MIT |
+| h11 | 0.16.0 | MIT |
+| click | 8.5.1 | BSD-3-Clause |
+| typing-extensions | 4.16.0 | PSF-2.0 |
+| annotated-types | 0.8.0 | MIT |
+| typing-inspection | 0.4.5 | MIT |
+| idna | 3.22 | BSD-3-Clause |
+| annotated-doc | 0.0.7 | MIT |
+| opentelemetry-api | 1.46.2 | Apache-2.0 |
+
+Open item: the BSD-3-Clause, Apache-2.0, MIT and PSF-2.0 licences of these wheels require their notice to
+accompany redistribution. This slice does not copy them into the archive, so a release does not yet carry these
+notices. They stay in each wheel's `LICENSE` on an installed machine. Shipping them is for a later slice.
 
 ## External dependencies (not bundled)
 

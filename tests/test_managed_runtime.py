@@ -3,6 +3,7 @@ client injection, the managed shell wrapper and the user unit.
 
 Temporary roots and tiny fake tar.gz archives only: no network, no real OpenCode or Engram binaries.
 """
+import contextlib
 import hashlib
 import io
 import json
@@ -23,7 +24,7 @@ import storage
 ROOT = Path(__file__).resolve().parents[1]
 SHELL = ROOT / 'managed-runtime-shell'
 OC_ASSET = 'opencode-linux-x64.tar.gz'
-EG_ASSET = 'engram_3.7.2_linux_amd64.tar.gz'
+EG_ASSET = 'engram_3.9.0_linux_amd64.tar.gz'
 AG_ASSET = 'app-x86_64-unknown-linux-gnu.zip'
 OC_BIN = b'#!/bin/sh\necho fake-opencode\n' + b'x' * 64
 EG_BIN = b'#!/bin/sh\necho fake-engram\n' + b'y' * 64
@@ -90,7 +91,7 @@ def make_root(base, *, oc_archive=None, eg_archive=None, ag_archive=None, writte
     ag = ag_archive if ag_archive is not None else _zip([('LICENSE', b'x'), ('ast-grep', AG_BIN)])
     lock = {'schema': 1, 'platform': 'linux-amd64', 'components': {
         'opencode': _entry('opencode', '2.5.1', OC_ASSET, 'opencode', oc, OC_BIN, 'licenses/opencode.txt'),
-        'engram': _entry('engram', '3.7.2', EG_ASSET, 'engram', eg, EG_BIN, 'licenses/engram.txt'),
+        'engram': _entry('engram', '3.9.0', EG_ASSET, 'engram', eg, EG_BIN, 'licenses/engram.txt'),
         'ast-grep': _entry('ast-grep', '0.51.4', AG_ASSET, 'ast-grep', ag, AG_BIN, 'licenses/ast-grep.txt'),
     }}
     if lock_edit is not None:
@@ -836,6 +837,63 @@ class ClientInjectionTests(unittest.TestCase):
                 code, call = self._run([head])
                 self.assertEqual(code, 2)
                 self.assertIsNone(call)
+
+    def _pending_transition(self):
+        """A pending transition in this root, as an interrupted update leaves it: rollback/incoming exists."""
+        (self.root / 'rollback' / 'incoming').mkdir(parents=True, exist_ok=True)
+
+    def test_credential_and_config_writes_are_refused_while_a_transition_is_pending(self):
+        # #127 R4 (G4): each write below changes the runtime's credential store or config (both in the state copy).
+        # Refused before the exec, with the recover command in the message.
+        self._server()
+        self._pending_transition()
+        writes = (['auth', 'login'], ['auth', 'logout', 'cred'], ['auth', 'import'], ['auth', 'switch'],
+                  ['mcp', 'add', 'name', '--', 'cmd'], ['mcp', 'auth', 'name'], ['mcp', 'logout', 'name'],
+                  ['plugin', 'add', 'pkg'], ['plugin', 'remove', 'pkg'], ['plugin', 'update'])
+        for argv in writes:
+            with self.subTest(argv=' '.join(argv)):
+                stderr = io.StringIO()
+                with mock.patch.object(mr.os, 'execve') as execve, contextlib.redirect_stderr(stderr):
+                    code = mr.main(argv, root=self.root)  # main prints a ManagedRuntimeError and returns 1
+                execve.assert_not_called()
+                self.assertEqual(code, 1)
+                self.assertIn('rollback/incoming exists', stderr.getvalue())
+                self.assertIn('--recover', stderr.getvalue())
+
+    def test_a_global_flag_before_a_gated_write_is_refused_while_a_transition_is_pending(self):
+        # #127 H: a global flag in front of the head, or a flag between the head and its subcommand, does not hide the
+        # write. The refusal names the matched head and subcommand.
+        self._server()
+        self._pending_transition()
+        for argv, named in ((['--print-logs', 'auth', 'login'], 'auth login'),
+                            (['--log-level', 'DEBUG', 'auth', 'login'], 'auth login'),
+                            (['auth', '--print-logs', 'login'], 'auth login')):
+            with self.subTest(argv=' '.join(argv)):
+                stderr = io.StringIO()
+                with mock.patch.object(mr.os, 'execve') as execve, contextlib.redirect_stderr(stderr):
+                    code = mr.main(argv, root=self.root)
+                execve.assert_not_called()
+                self.assertEqual(code, 1)
+                self.assertIn(named, stderr.getvalue())
+                self.assertIn('rollback/incoming exists', stderr.getvalue())
+
+    def test_reads_and_other_passthroughs_still_exec_while_a_transition_is_pending(self):
+        # The gate is narrow: a read (auth list, auth export) and `run` are not credential or config writes.
+        self._server()
+        self._pending_transition()
+        for argv in (['auth', 'list'], ['auth', 'export'], ['run', 'prompt'], ['session', 'list'],
+                     ['run', 'auth', 'login'], ['--print-logs', 'auth', 'list'], ['--print-logs', 'session', 'list']):
+            with self.subTest(argv=' '.join(argv)):
+                code, call = self._run(argv)
+                self.assertIsNone(code)
+                self.assertIsNotNone(call, 'a read or another passthrough must still exec')
+
+    def test_credential_writes_exec_when_no_transition_is_pending(self):
+        # The refusal is the pending state only: with no transition, the same write execs as before.
+        self._server()
+        code, call = self._run(['auth', 'logout', 'cred'])
+        self.assertIsNone(code)
+        self.assertIsNotNone(call)
 
 
 class ManagedShellTests(unittest.TestCase):

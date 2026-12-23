@@ -21,7 +21,7 @@ The controller does not modify or upgrade any OpenCode installation of your own.
 
 ## Install from a published release (recommended)
 
-Stable releases are published on the [Releases page](https://github.com/bigtcze/autocontroller/releases/latest). Each one has `autocontroller-<tag>.tar.gz`, `SHA256SUMS`, and the pinned OpenCode, Engram and ast-grep runtime archives named in `runtime.lock.json`. `SHA256SUMS` lists only the source archive. These commands always fetch the latest stable release and need `curl` beforehand:
+Stable releases are published on the [Releases page](https://github.com/bigtcze/autocontroller/releases/latest). Each one has `autocontroller-<tag>.tar.gz`, `SHA256SUMS`, and the pinned OpenCode, Engram and ast-grep runtime archives named in `runtime.lock.json`. The archive is the complete native bundle: the program files, the compiled web GUI (`web/dist/`), `BUNDLE.json` (the bundled runtime versions, the web requirement pins and a digest of `web/dist`) and `THIRD_PARTY_LICENSES.md` inside `web/dist/`. `SHA256SUMS` lists only the source archive. These commands always fetch the latest stable release and need `curl` beforehand:
 
 ```sh
 base=https://github.com/bigtcze/autocontroller/releases/latest/download
@@ -34,7 +34,7 @@ cd "${archive%.tar.gz}" &&
 bash install.sh
 ```
 
-The chain stops if any step, including the checksum, fails. GitHub also reports a digest for each uploaded asset. Later releases are installed with `autocontroller update` (see [OPERATIONS.md](OPERATIONS.md)), not by repeating these steps. Release publication rules are in [USAGE.md](USAGE.md#releases).
+The chain stops if any step, including the checksum, fails. GitHub also reports a digest for each uploaded asset. Later releases are installed with `autocontroller update` (see [OPERATIONS.md](OPERATIONS.md)), not by repeating these steps. To move an installed v1.x to V2, follow [MIGRATION.md](MIGRATION.md) instead. Release publication rules are in [USAGE.md](USAGE.md#releases).
 
 ## Install from source (alternative)
 
@@ -60,7 +60,7 @@ What `install.sh` does:
 
 The installer also installs the pinned OpenCode, Engram and ast-grep runtime packages under `~/scripts/autocontroller/runtime/`, checksum-verified against `runtime.lock.json`. It enables and starts `autocontroller-runtime.service`. When a repository is already configured, it also enables and starts `autocontroller.service`, which requires the runtime unit. Engram is staged from that package on the first service start. See [RUNTIME.md](RUNTIME.md).
 
-A fresh install finishes in the browser. Open the web GUI on port 8790 (`http://<this host>:8790/`, or through your reverse proxy) and complete the setup wizard. The one-time setup token is in `~/scripts/autocontroller/state/web/setup-token`; it is removed once the admin account exists. The controller does not start until onboarding completes. The wizard needs the built GUI (`web/dist`); until release archives include it (issue #127), a release install shows a "GUI not installed" page, so use `autocontroller add` from a normal terminal instead.
+A fresh install finishes in the browser. Open the web GUI on port 8790 (`http://<this host>:8790/`, or through your reverse proxy) and complete the setup wizard. The one-time setup token is in `~/scripts/autocontroller/state/web/setup-token`; it is removed once the admin account exists. The controller does not start until onboarding completes. The wizard needs the built GUI (`web/dist`), which release archives include. A source checkout without a built `web/dist` shows a "GUI not installed" page, so use `autocontroller add` from a normal terminal instead.
 
 ## Onboarding
 
@@ -106,6 +106,8 @@ autocontroller start
 ```
 
 Release archives are updated with `autocontroller update`, not with `--install-only`. Existing in-flight projects are not automatically re-bootstrapped. See [OPERATIONS.md](OPERATIONS.md).
+
+`update`, `rollback`, `recover` and `uninstall` refuse a target that is a git checkout (its root holds `.git`), because they replace or remove the program dirs, including `web/`. Keep the install root separate from any checkout: run `install.sh` from the checkout, which copies into `~/scripts/autocontroller`, and manage that install root with those commands.
 
 ## Adding repositories later
 

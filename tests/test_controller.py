@@ -165,7 +165,7 @@ class WorkerTests(unittest.TestCase):
         global_cfg={"state_dir":self.tmp.name,"wrapper":"/tmp/wrapper","opencode":"/tmp/opencode"}
         import threading
         self.w=m.ProjectWorker(cfg,global_cfg,threading.Event(),threading.Lock())
-        cdb.register_project(Path(self.tmp.name),"example-project","example-owner/example-project",cfg["directory"])
+        cdb.assign_roles(cdb.register_project(Path(self.tmp.name),"example-project","example-owner/example-project",cfg["directory"]))
         self.addCleanup(self.w.close)
         self.checkout=patch.object(self.w,"checkout_neutral",return_value=True)
         self.checkout.start();self.addCleanup(self.checkout.stop)

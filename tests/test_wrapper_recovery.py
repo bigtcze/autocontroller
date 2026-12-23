@@ -19,6 +19,7 @@ class WrapperRecoveryTests(unittest.TestCase):
         subprocess.run(['git','init','-q','-b','main',str(self.repo)],check=True)
         self.state=root/'state'
         cdb.register_project(root/'state','test','own/repo',self.repo)
+        cdb.assign_roles(root/'state'/storage.DB_NAME)
         cdb.ensure_owned_task(root/'state','test')
         self.fake=root/'fake-opencode'
         self.fake.write_text('''#!/usr/bin/env python3
@@ -32,9 +33,11 @@ if args[:1]==['api']:
     # The native-agent gate reads the five roles before any guarded run: answer the derived definitions.
     role=path.split('?')[0].rsplit('/',1)[-1]
     if path.startswith('/api/agent/') and role in ('orchestrator','fixer','oracle','designer','explorer'):
-        import native_agents
-        want=native_agents.derived_agents({})[role]
-        data={'mode':want['mode'],'system':want['prompt'],'model':{}}
+        import native_agents,storage,os
+        want=native_agents.derived_agents(storage.read_role_models(os.environ['AUTONOMY_CONTROLLER_DB']))[role]
+        m=want.get('model')
+        model={} if m is None else {'providerID':m.partition('/')[0],'id':m.partition('/')[2],'variant':want.get('variant')}
+        data={'mode':want['mode'],'system':want['prompt'],'model':model}
     if data is None:
         print('not found',file=sys.stderr);sys.exit(1)
     print(json.dumps({'data':data}));sys.exit(0)

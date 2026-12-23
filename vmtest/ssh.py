@@ -99,11 +99,6 @@ class GuestSsh:
         return subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                 stderr=subprocess.DEVNULL, start_new_session=True)
 
-    def put(self, user: str, remote_dir: str, data: bytes, *, timeout: float) -> None:
-        """Stream a gzip tar archive into remote_dir (created first)."""
-        self.run(user, ['mkdir', '-p', '--', remote_dir], timeout=timeout)
-        self.run(user, ['tar', '-xzf', '-', '-C', remote_dir], timeout=timeout, stdin=data)
-
     def wait(self, user: str, *, timeout: float, interval: float = 5.0) -> None:
         """Bounded wait until `true` succeeds over SSH."""
         deadline = time.monotonic() + timeout

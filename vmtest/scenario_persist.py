@@ -8,7 +8,7 @@ import json
 import time
 
 from . import vm
-from .scenario import (BOOT_ID_CMD, GUEST_HOME, INSTALL, PROJECT_DIR, REPO_SRC, RUNTIME_SERVICE, SERVICE,
+from .scenario import (BOOT_ID_CMD, GUEST_HOME, INSTALL, PROJECT_DIR, CANDIDATE_RELEASE_DIR, RUNTIME_SERVICE, SERVICE,
                        require, root_run, save, ssh_out, sudo_out, user_unit_state)
 
 STATE = f'{INSTALL}/state'
@@ -139,7 +139,7 @@ def step_engram_first_install_failure(ctx) -> str:
     recovers.
     """
     active_path = f'{MEMORY}/active.json'
-    proc = ctx.ssh.run('tester', ['sh', '-c', f'cd {REPO_SRC} && bash install.sh </dev/null'],
+    proc = ctx.ssh.run('tester', ['sh', '-c', f'cd {CANDIDATE_RELEASE_DIR} && bash install.sh </dev/null'],
                        timeout=900, check=False)
     save(ctx, 'install-repeat-no-engram.stdout.txt', proc.stdout.decode('utf-8', 'replace'))
     save(ctx, 'install-repeat-no-engram.stderr.txt', proc.stderr.decode('utf-8', 'replace'))

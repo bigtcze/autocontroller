@@ -29,6 +29,7 @@ import lifecycle as lc  # noqa: E402
 import memory  # noqa: E402
 import onboarding  # noqa: E402
 import release_artifacts as ra  # noqa: E402
+import release_fixture as rf  # noqa: E402
 from test_lifecycle_update import World  # noqa: E402
 import storage  # noqa: E402
 import controller_db as cdb  # noqa: E402
@@ -56,6 +57,7 @@ class OwnProgramSetCoverageTest(unittest.TestCase):
     """
     V1_EXECUTABLE = ('autonomy-controller.py', 'opencode-project-safe.py', 'release_policy.py', 'release_artifacts.py',
                      'memory.py', 'bootstrap_policy.py', 'onboarding.py', 'lifecycle.py', 'install.sh')
+    # A v1.0.0 tree has no state_copy.py: V1_EXECUTABLE is a historical shape and must not grow with the release list.
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix='own-program-')
@@ -256,10 +258,14 @@ class RealArchiveInstallTest(unittest.TestCase):
                       'autocontroller.service': '[Unit]\n', 'install.sh': '#!/usr/bin/env bash\n'}
         for name in ra.EXECUTABLE_PROGRAM_FILES + ra.DATA_PROGRAM_FILES:
             repo_files.setdefault(name, f'# {name}\n')
+        # BUNDLE.json describes the runtime lock, so the lock must be a real document (not the placeholder above).
+        _, lock = rf.runtime_packages('status')
+        repo_files['runtime.lock.json'] = json.dumps(lock, sort_keys=True, indent=2) + '\n'
         # N6: a release must declare its program lists as literals; build reads them from this file.
         repo_files['release_artifacts.py'] = (ROOT / 'release_artifacts.py').read_text(encoding='utf-8')
         for name in ra.DATA_PROGRAM_DIRS:
-            repo_files[f'{name}/marker.txt'] = f'{name}\n'
+            if name != ra.WEB_PROGRAM_DIR:  # web/ is supplied to the build as a dist, never from the tree
+                repo_files[f'{name}/marker.txt'] = f'{name}\n'
         repo_files['docs/VALIDATION.md'] = 'docs\n'
         repo_files['vmtest/harness.py'] = '# harness\n'
         for rel, text in repo_files.items():
@@ -270,7 +276,7 @@ class RealArchiveInstallTest(unittest.TestCase):
         self.git(src, 'commit', '-q', '-m', 'release')
         commit = self.git(src, 'rev-parse', 'HEAD')
         dist = base / 'dist'
-        ra.build(src, 'v9.9.9', commit, dist)
+        ra.build(src, 'v9.9.9', commit, dist, rf.web_dist(base / 'web-dist'))
         self.install = base / 'install'
         self.install.mkdir(mode=0o700)
         extracted = base / 'extracted'
@@ -455,6 +461,82 @@ class StatusTest(unittest.TestCase):
         self.assertIn('project state: controller.db not activated yet', lines)
         self.assertFalse(any(line.startswith('project legacy-1') for line in lines), lines)
 
+    def _clear_roles(self):
+        """A fresh controller.db (the disposable install has none) with the role table present and no rows."""
+        path = cdb.ensure_db(self.target / 'state' / storage.DB_NAME)
+        store = storage.Store(path)
+        try:
+            with store.write() as tx:
+                for role in storage.ROLES:
+                    tx.set_role_model(role, None)
+        finally:
+            store.close()
+
+    def _managed(self, doc):
+        path = self.target / 'state' / 'runtime' / 'config' / 'opencode.json'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(doc), encoding='utf-8')
+
+    def _agents(self, lines):
+        return [line for line in lines if line.startswith('native agents')]
+
+    def test_status_names_every_unassigned_role_and_the_remedy(self):
+        # #127 slice 2 step 3: no role rows and no managed default -> one line naming the roles and the fix.
+        self._clear_roles()
+        self._managed({})
+        agents = self._agents(self.lines())
+        self.assertEqual(len(agents), 1, agents)
+        self.assertIn('native agents without a model: orchestrator, fixer, oracle, designer, explorer', agents[0])
+        self.assertIn('autocontroller roles set ROLE MODEL', agents[0])
+
+    def test_status_prints_nothing_for_agents_when_every_role_is_assigned(self):
+        cdb.assign_roles(self.target / 'state' / storage.DB_NAME)
+        self._managed({})
+        self.assertEqual(self._agents(self.lines()), [])
+
+    def test_a_default_model_in_the_managed_config_means_nothing_is_unassigned(self):
+        self._clear_roles()
+        self._managed({'model': 'example-provider/default'})
+        self.assertEqual(self._agents(self.lines()), [])
+
+    def test_status_says_unknown_when_controller_db_is_missing_not_all_roles(self):
+        # A missing database is not "every role unassigned": the rows cannot be known.
+        self._managed({})
+        agents = self._agents(self.lines())
+        self.assertEqual(len(agents), 1, agents)
+        self.assertIn('native agents: unknown', agents[0])
+        self.assertNotIn('without a model', agents[0])
+
+    def test_status_says_unknown_for_a_schema_one_database_not_all_roles(self):
+        # Before the import runs (schema 1), the table is absent: unknown, not "every role unassigned".
+        path = self.target / 'state' / storage.DB_NAME
+        import sqlite3 as _sqlite3
+        conn = _sqlite3.connect(path)
+        conn.execute('DROP TABLE IF EXISTS role_models')
+        conn.commit()
+        conn.close()
+        self._managed({})
+        agents = self._agents(self.lines())
+        self.assertEqual(len(agents), 1, agents)
+        self.assertIn('native agents: unknown', agents[0])
+
+    def test_an_unreadable_managed_config_says_unknown_and_status_still_returns(self):
+        self._clear_roles()
+        path = self.target / 'state' / 'runtime' / 'config' / 'opencode.json'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('{not json', encoding='utf-8')
+        agents = self._agents(self.lines())
+        self.assertEqual(len(agents), 1, agents)
+        self.assertIn('native agents: unknown', agents[0])
+
+    def test_status_read_of_controller_db_is_read_only_for_roles(self):
+        path = self.target / 'state' / storage.DB_NAME
+        cdb.assign_roles(path, roles=[])
+        before = path.read_bytes()
+        self._managed({})
+        self.lines()
+        self.assertEqual(path.read_bytes(), before, 'status never writes controller.db')
+
     def test_pending_transition_is_reported_in_status_and_doctor(self):
         (self.target / 'updates').mkdir(exist_ok=True)
         (self.target / 'updates' / 'transition.json').write_text('{}')
@@ -481,8 +563,9 @@ class StatusTest(unittest.TestCase):
         (self.target / 'rollback' / 'incoming').mkdir()
         lines = self.lines()
         self.assertIn('previous kept for rollback: v0.9.0', lines)
-        self.assertIn('rollback/incoming: present (an earlier transition did not finish; '
-                      'run `autocontroller update --recover`)', lines)
+        joined = ' '.join(lines)
+        self.assertIn('rollback/incoming: present (an earlier transition did not finish; recover it with '
+                      '`onboarding.py update --recover --install-root', joined)
 
 
 class ProjectDiagnosticsTest(unittest.TestCase):
@@ -613,14 +696,14 @@ class EngramDiagnosticsTest(unittest.TestCase):
         self.sock = self.sock_dir / 'engram.sock'
         sock_patch = unittest.mock.patch.object(memory, 'socket_path', return_value=self.sock)
         sock_patch.start(); self.addCleanup(sock_patch.stop)
-        self.pinned_tag = 'v3.7.2'
+        self.pinned_tag = 'v3.9.0'
 
     def record(self, phase, *, controller_pid=None, probe='ok', last_failure=None, engram_pid=None):
         pid = controller_pid or os.getpid()
         doc = {'schema': 1, 'phase': phase,
                'controller': {'pid': pid, 'start_ticks': lc.process_start_ticks(pid)},
                'engram': None if engram_pid is None else {'pid': engram_pid, 'start_ticks': lc.process_start_ticks(engram_pid)},
-               'active_version': 'v3.7.2', 'retry': None,
+               'active_version': 'v3.9.0', 'retry': None,
                'probe': {'result': probe, 'at': self.NOW - 5} if probe else None,
                'last_failure': last_failure}
         (self.root / 'health.json').write_text(json.dumps(doc))

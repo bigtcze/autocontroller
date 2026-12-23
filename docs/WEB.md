@@ -63,8 +63,10 @@ Node is pinned in `mise.toml` for this purpose only. The release output is stati
 never a runtime dependency of the controller or the web service. Fonts (Inter, JetBrains Mono, both SIL OFL 1.1) are
 self-hosted from `@fontsource` packages and bundled into `web/dist`.
 
-Packaging: the GUI is not yet part of the release artifacts. An installed controller serves `web/dist` only if it is
-present under the install root, and until Issue #127 packages it an installed controller shows the not-installed page.
+Packaging: each release archive carries the compiled GUI as `web/dist/` (built once by `release.yml` with the
+mise-pinned Node, see [RELEASE_QUALITY](../.agents/RELEASE_QUALITY.md)), and `install.sh` installs it from the archive.
+An installed controller serves `web/dist` when it is present under the install root. A source checkout has no
+`web/dist` until `npm run build` runs, so its installed controller shows the not-installed page.
 
 Content Security Policy: `default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'`.
 Scripts are limited to same-origin files (no inline scripts, no `eval`, which is why the colour scheme is applied by the
@@ -309,8 +311,8 @@ opener); every other value, including the title and the record text, is plain te
 - **Empty and unavailable.** No records shows an empty state. A `memory_unavailable` (503) answer shows a message with
   Retry, and the rest of the console keeps working.
 
-The page reads through a read-only adapter over the Engram store that the controller owns. The pinned Engram 3.7.2
-list and search have no offset or cursor, so the page cannot page through Engram's own API; the adapter reads the
+The page reads through a read-only adapter over the Engram store that the controller owns. The pinned Engram 3.9.0
+observation list and search have no offset or cursor, so the page cannot page through Engram's own API; the adapter reads the
 active generation's database with a read-only connection, and never creates, migrates or repairs it. Writes go through
 Engram's own `PATCH` and `DELETE` with an `expected_project` check, so a record of another project is refused. Each
 write holds the adapter lock (`state/memory/adapter.lock`) and is refused while the memory failure marker
@@ -374,6 +376,16 @@ approves on GitHub** by posting that phrase; the console has no approve button a
 of one project load on demand from GitHub, and the first one that is neither a draft nor a pre-release is shown as the
 latest release.
 
+**AutoController** (on the same page) shows the installed controller release, the latest published stable release and its
+notes as plain text, and the rollback candidate. An update is offered only when GitHub reports the latest release as
+newer; if the check cannot be made, the page says so with the reason and never shows "up to date". The update
+confirmation names the exact tag it starts, and that same tag is sent. A rollback confirmation offers the explicit
+`restore_state` choice only when the server reports it possible; it is off by default. When the kept release is known to have no web unit (a v1.1.x release), the confirmation warns that this rollback stops the web interface and removes it, and that the controller must afterwards be managed from the command line on the server. The status reports `web_unit` for the rollback candidate: `true` or `false` from that release's own program set, and `null` when it cannot be read, in which case the page claims neither. Both actions run on the server in a
+transient unit, and the page reads their progress back from the server's record of this launch. An older record is never
+shown as the result of a new launch. Both actions are disabled while another lifecycle action holds the lock or a
+transition is pending. Progress polling survives a short web outage or restart, and a reload while an update is running
+resumes it.
+
 Release evidence is the qualification CI run plus the request and approval comments on the coordinator Issue. Oracle
 review evidence belongs to pull requests, not releases, so the release page does not show it.
 
@@ -411,7 +423,7 @@ python3 management.py web-env verify      # offline check that the venv imports 
 `install.sh` builds the same venv, links `autocontroller-web.service` into the user unit directory, and **enables and starts**
 the web unit (outside `--install-only`). A failure to enable or start it prints a warning and never blocks the
 controller. Under `--install-only` the installer only restarts a running web unit (`systemctl --user try-restart`) and
-never enables it. When an update adds the web unit to an install that lacks it, the update links the unit, runs `systemctl --user daemon-reload`, and runs `systemctl --user enable --now autocontroller-web.service`. If either fails, the update still succeeds and prints a warning with the command to run by hand.
+never enables it. When an update adds the web unit to an install that lacks it, the update links the unit, runs `systemctl --user daemon-reload`, and runs `systemctl --user enable --now autocontroller-web.service`. If either fails, the update still succeeds and prints a warning with the command to run by hand. A committed rollback to a release that lacks the web unit does the reverse: it stops the web unit, removes its unit link and enablement link, and reloads systemd, so the web interface ends (see [OPERATIONS.md](OPERATIONS.md#rollback-with-rollback)).
 `python3-venv` is a prerequisite for the venv build, including for `--install-only`; on Debian and
 Ubuntu install it with `apt-get install python3-venv`. The venv build downloads the hash-pinned wheels from PyPI. It runs
 pip with `--isolated`, which ignores pip configuration (`pip.conf`) and pip environment variables such as
@@ -527,7 +539,7 @@ public TLS terminates there.
   refused through settings.
 - Numeric settings are checked against the controller's own rules before anything is written; an unusable value is
   refused with `422 invalid_settings` and `config.json` is left unchanged.
-- Settings writes refuse while `lifecycle.lock` is held (409) and while onboarding runs, and check the revision
+- Settings writes refuse while `lifecycle.lock` is held (409), while a version transition is pending (409 `busy`), and while onboarding runs, and check the revision
   (409 on conflict). Writes are atomic, 0600.
 - Recovery and apply only submit requests or launch the apply unit. The running controller executes project recovery.
 
@@ -649,7 +661,7 @@ runs its command as the operator's account, so the MCP API is for the signed-in 
 The provider list comes from the pinned OpenCode runtime (`GET /api/integration`), never from a hardcoded list. Each
 provider shows its sign-in methods and its connections; the GUI never receives a credential value. Keys and OAuth
 sign-ins go to OpenCode's own credential store through its API; this service stores no credentials of its own.
-Environment connections are read-only here.
+Environment connections are read-only here. While a version transition is pending, a key, a sign-in start or completion, an external connection and a disconnect are refused with 409 `busy` before the runtime is called; reading or cancelling an existing attempt still works.
 
 - **Connect.** A key is sent once to the runtime and not echoed. OAuth starts an attempt; a pasted code or redirect
   URL completes it (remote hosts use the paste flow). Device flows need network access to the provider. The GUI polls
@@ -724,7 +736,7 @@ Environment connections are read-only here.
 - **Errors.** `runtime_unavailable` (503) when the runtime is not running; `provider_error` (422) when the runtime or the
   endpoint refuses, with its message in `detail`. That `detail` is the runtime's own message, passed through as is. A runtime that is still loading its catalog answers 503 for a moment.
 
-Errors use `{"error": <code>, "detail": <text>}`. Common codes: `busy` (409, a lock is held), `conflict` (409,
+Errors use `{"error": <code>, "detail": <text>}`. Common codes: `busy` (409, a lock is held or a version transition is pending), `conflict` (409,
 revision changed), `refused` (409, a role or the default model still uses the provider), `credentials_would_move` (409,
 a stored credential would be sent elsewhere; confirm with `keep_credentials`), `json_required` (415), `bad_origin` (403),
 `runtime_unavailable` (503). The full list per route is
@@ -778,9 +790,9 @@ at once, and a successful reload clears `pending.providers`.
   (`127.0.0.1`); for one on another host, bind the private interface and list only that proxy in `trusted_proxies`
   (see Reverse proxy). Otherwise firewall the port.
 - The GUI covers Overview, Projects, Project detail, Sessions, Troubleshooting, Logs, Memory, AI Providers, Models, AI Agents, MCP Servers, Releases, Settings and the account screens in this release. `web/dist`
-  is served same-origin only when present, and the not-installed page is shown otherwise (packaging is Issue #127).
+  is served same-origin only when present, and the not-installed page is shown otherwise (a release archive includes it; a source checkout does not).
   No OIDC, multi-user accounts, RBAC or second controller.
-- Not verified against live systemd: the web unit, `systemd-run` launch of the apply unit, the `apply` restart path
+- Not verified against live systemd: the `systemd-run` launch of the apply unit, the `apply` restart path
   on a real unit, and `systemctl`-based status. These are covered only by fake-systemctl tests and the offline
   regression suite.
 - Not verified against a remote reverse proxy host; the proxy behaviour is tested with a local stdlib proxy.

@@ -131,7 +131,7 @@ class UninstallEffectsTest(UninstallBase):
     def test_stop_failure_refuses_and_leaves_program_files_in_place(self):
         # The fake service's stop succeeds; a failing systemctl stop must refuse before any removal.
         saved = lc.stop_service
-        lc.stop_service = lambda: (_ for _ in ()).throw(lc.LifecycleError('systemctl stop failed'))
+        lc.stop_service = lambda units=None: (_ for _ in ()).throw(lc.LifecycleError('systemctl stop failed'))
         self.addCleanup(setattr, lc, 'stop_service', saved)
         self.service.active = True
         with self.assertRaisesRegex(lc.LifecycleError, 'systemctl stop failed'):

@@ -12,6 +12,7 @@
 | `release_policy.py` | Pure release decisions (SemVer, release-type gates, approval identity, maintenance eligibility, Renovate identity, qualification validation and repair-label provisioning); release-notes prompt, output normalisation and validation |
 | `release_artifacts.py` | Reproducible `autocontroller-<tag>.tar.gz` and `SHA256SUMS` from a git commit; validated extraction and verification; `qualify` CLI for the release workflow |
 | `lifecycle.py` | Installed-controller lifecycle: agent guard, locks, drain handshake, verified update and rollback, remove, uninstall, status, doctor and memory inspect helpers |
+| `state_copy.py` | Update-safety copy of controller state (plan, space check, SQLite backup, restore of exactly the copied files; refuses links and special files); called only by `lifecycle.py` |
 | `bootstrap_policy.py` | Golden Standard prompt and exact-commit contract verification |
 | `management.py` | Web service management (stdlib only): `web-env install|verify` for the private hash-pinned venv, `serve` (replaces the process with the venv's `web_app.py`); config validation for `web`; the stdlib services (status, projects, logs, settings, roles, apply launch) and auth/session/CSRF logic |
 | `web_app.py` | FastAPI/uvicorn adapter (venv only, `web-requirements.txt`): routes, sessions, security headers and SSE. Holds no business logic; errors map to HTTP in one place |

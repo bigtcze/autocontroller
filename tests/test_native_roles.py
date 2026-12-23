@@ -2,7 +2,9 @@
 import importlib.util
 import os
 from pathlib import Path
+import tempfile
 import unittest
+from unittest import mock
 
 spec=importlib.util.spec_from_file_location('native_controller',str(Path(__file__).resolve().parents[1]/'autonomy-controller.py'))
 mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(mod)
@@ -217,10 +219,81 @@ class OpencodeExecutableRule(unittest.TestCase):
     def test_explicit_test_override_is_honored(self):
         self.assertEqual(mod.resolve_opencode({'opencode': '/tmp/fake-opencode'}), '/tmp/fake-opencode')
 
+    def test_a_checkout_has_no_version_file_so_the_override_is_honored(self):
+        self.assertFalse(mod.is_installed_release())  # this test tree is a source checkout
+        self.assertEqual(mod.resolve_opencode({'opencode': '/tmp/fake-opencode'}), '/tmp/fake-opencode')
+
+    def test_an_installed_release_runs_the_launcher_for_a_non_legacy_absolute_path(self):
+        # An install (VERSION beside the code) ignores a personal binary elsewhere on PATH, with a warning.
+        with mock.patch.object(mod, 'is_installed_release', return_value=True), \
+             self.assertLogs('autonomous-dev', level='WARNING') as logs:
+            self.assertEqual(mod.resolve_opencode({'opencode': '/usr/local/bin/opencode'}), self.LAUNCHER)
+        self.assertIn('ignoring opencode=/usr/local/bin/opencode in an installed release', logs.output[0])
+
+    def test_an_install_resolves_quietly_when_main_stores_the_launcher_back(self):
+        # main() stores resolve_opencode's result in config and every worker and the probe resolve it again. In an
+        # install that second value is the launcher itself: no warning, and no warning for a config that never set it.
+        with mock.patch.object(mod, 'is_installed_release', return_value=True):
+            with self.assertNoLogs('autonomous-dev', level='WARNING'):
+                config = {}
+                config['opencode'] = mod.resolve_opencode(config)  # as main() does
+                self.assertEqual(mod.resolve_opencode(config), self.LAUNCHER)  # as a worker or the probe does
+                self.assertEqual(mod.resolve_opencode({'opencode': self.LAUNCHER}), self.LAUNCHER)
+        with mock.patch.object(mod, 'is_installed_release', return_value=True), \
+             self.assertLogs('autonomous-dev', level='WARNING') as logs:
+            config = {'opencode': '/usr/local/bin/opencode'}
+            config['opencode'] = mod.resolve_opencode(config)  # a foreign path: one warning, then the launcher
+            self.assertEqual(mod.resolve_opencode(config), self.LAUNCHER)  # the launcher is now quiet
+        self.assertEqual(len(logs.output), 1, logs.output)
+
+    def test_an_installed_release_still_fails_closed_on_an_invalid_value(self):
+        with mock.patch.object(mod, 'is_installed_release', return_value=True):
+            for bad in ('', '   ', 7):
+                with self.subTest(value=bad), self.assertRaises(mod.ControllerError):
+                    mod.resolve_opencode({'opencode': bad})
+
+    def test_version_beside_the_code_marks_an_install(self):
+        # The real check: a VERSION file in the controller's own directory is an install, its absence a checkout.
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(mod, '__file__', str(Path(tmp) / 'autonomy-controller.py')):
+                self.assertFalse(mod.is_installed_release())
+                (Path(tmp) / 'VERSION').write_text('{}', encoding='utf-8')
+                self.assertTrue(mod.is_installed_release())
+
     def test_empty_or_non_string_value_fails_closed(self):
         for bad in ('', '   ', 7):
             with self.subTest(value=bad), self.assertRaises(mod.ControllerError):
                 mod.resolve_opencode({'opencode': bad})
+
+
+class UnassignedRolesRule(unittest.TestCase):
+    """#127 slice 2 step 3: the one rule the onboarding gate and `status` share (native_agents.unassigned_roles)."""
+
+    ROWS_ALL = {role: {'model': 'example-provider/m', 'variant': None} for role in ('orchestrator', 'fixer', 'oracle', 'designer', 'explorer')}
+
+    def setUp(self):
+        import native_agents
+        self.na = native_agents
+
+    def test_a_non_empty_default_model_covers_every_role(self):
+        self.assertEqual(self.na.unassigned_roles({}, {'model': 'example-provider/default'}), [])
+
+    def test_a_blank_default_model_does_not_cover_any_role(self):
+        self.assertEqual(self.na.unassigned_roles({}, {'model': '  '}), list(self.na.ROLES))
+
+    def test_no_rows_and_no_default_leaves_every_role_unassigned(self):
+        self.assertEqual(self.na.unassigned_roles({}, {}), list(self.na.ROLES))
+
+    def test_only_the_roles_without_a_model_are_listed_in_role_order(self):
+        rows = {'oracle': {'model': 'example-provider/o', 'variant': None}, 'fixer': {'model': None, 'variant': None}}
+        expected = [r for r in self.na.ROLES if r not in ('oracle',)]
+        self.assertEqual(self.na.unassigned_roles(rows, {}), expected)
+
+    def test_every_assigned_role_leaves_nothing_unassigned(self):
+        self.assertEqual(self.na.unassigned_roles(self.ROWS_ALL, {}), [])
+
+    def test_a_non_string_default_model_does_not_cover_the_roles(self):
+        self.assertEqual(self.na.unassigned_roles({}, {'model': 3}), list(self.na.ROLES))
 
 
 class ReleaseDecisionModelRegex(unittest.TestCase):

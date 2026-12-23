@@ -97,6 +97,8 @@ class CliWorld(World):
             for name in ra.DATA_PROGRAM_DIRS:
                 if (self.src / name).exists():
                     shutil.rmtree(self.src / name)
+                if name == ra.WEB_PROGRAM_DIR:
+                    continue  # the compiled GUI is supplied to the build below, never copied from the checkout
                 shutil.copytree(ROOT / name, self.src / name)
                 (self.src / name / 'marker.txt').write_text(f'{name} {text}\n')
             git(self.src, 'add', '-A')
@@ -107,7 +109,7 @@ class CliWorld(World):
             out.mkdir(parents=True)
             for name, data in self.runtime_assets[tag].items():
                 (out / name).write_bytes(data)
-            ra.build(self.src, tag, commit, out)
+            rf.build_release(self.src, tag, commit, out, self.asset_dir / f'web-dist-{tag}', marker=text)
         self.mutate_gh(self._publish_all)
 
     def _publish_all(self, state: dict):
@@ -231,6 +233,15 @@ class LifecycleCliTest(unittest.TestCase):
         proc = self.run_cli('rollback', '--yes', '--tag', 'v1.0.0')
         self.assertEqual(proc.returncode, 1)
         self.assertIn('applies to update only', proc.stderr)
+
+    def test_restore_state_applies_to_rollback_only_and_not_to_recover(self):
+        # #127 2c decision 6: --restore-state is a rollback choice; it is refused on update and never reaches --recover.
+        proc = self.run_cli('update', '--yes', '--restore-state')
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn('--restore-state applies to rollback only', proc.stderr)
+        proc = self.run_cli('rollback', '--yes', '--recover', '--restore-state')
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn('does not apply to --recover', proc.stderr)
 
     def test_update_uses_no_token_and_reaches_only_fake_gh(self):
         self.run_cli('update', '--yes', '--health-seconds', '0.5', env={'GH_TOKEN': 'secret'})

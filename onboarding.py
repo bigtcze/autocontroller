@@ -494,6 +494,9 @@ def import_issues(project):
 
 
 def onboard(url=None, *, yes=False, add_ruleset=False, project_number=None):
+    # #127 R4: onboarding writes config.json and controller.db. A pending version transition refuses before any remote
+    # mutation or local write (the same check the web and the settings writes use).
+    lifecycle.refuse_while_transition_pending(ROOT, 'onboarding')
     binary=opencode_binary()
     user=authorize()
     requested=repo_url(url or input('GitHub repository URL: '))
@@ -553,7 +556,7 @@ def onboard(url=None, *, yes=False, add_ruleset=False, project_number=None):
 
 
 def install_root_arg(value):
-    """--install-root DIR (recovery only): an existing directory with config.json and VERSION or rollback/."""
+    """--install-root DIR (update/rollback --recover, and update): an existing directory with config.json and VERSION or rollback/."""
     path=Path(value).expanduser().resolve()
     if not path.is_dir() or not (path/'config.json').is_file() or not ((path/'VERSION').exists() or (path/'rollback').is_dir()):
         raise ValueError('--install-root must name an existing install directory (config.json and VERSION or rollback/)')
@@ -566,21 +569,28 @@ def lifecycle_action(action, args):
     if args.recover:
         if args.tag: raise ValueError('--tag does not apply to --recover')
         root=args.install_root or ROOT
+        # #127 V2 (item 3): the real per-user unit dir, so an interrupted transition's links are handled.
         return lifecycle.recover(root,yes=args.yes,environ=os.environ,drain_timeout=args.drain_timeout,
-                                 health_seconds=args.health_seconds)
+                                 health_seconds=args.health_seconds,unit_dir=unit_and_bin_dirs()[0])
     if action=='rollback':
         if args.tag: raise ValueError('--tag applies to update only')
         return lifecycle.rollback(ROOT,yes=args.yes,environ=os.environ,health_seconds=args.health_seconds,
-                                  drain_timeout=args.drain_timeout)
+                                  drain_timeout=args.drain_timeout,unit_dir=unit_and_bin_dirs()[0],
+                                  restore_state=args.restore_state,record=True)
     tag=args.tag
     if tag is not None and not releases.version(tag): raise ValueError('--tag must be a stable vX.Y.Z release')
-    config=c.json_read(CONFIG,c.json_read(ROOT/'config.example.json'))
+    # #127 V2: `update --install-root DIR` targets DIR (validated by install_root_arg). Without it, the release this
+    # command belongs to (ROOT) is the target, as before. Every target-relative path is read from the target.
+    target=args.install_root or ROOT
+    config=c.json_read(target/'config.json',c.json_read(ROOT/'config.example.json'))
     repo=config.get('update_repository','bigtcze/autocontroller')
     if not isinstance(repo,str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*',repo):
         raise ValueError('update_repository must be OWNER/REPOSITORY')
     unit_dir,_bin_dir=unit_and_bin_dirs()
-    return lifecycle.update(ROOT,repo,gh=lifecycle.LiveGitHub(),tag=tag,yes=args.yes,environ=os.environ,
-                            health_seconds=args.health_seconds,drain_timeout=args.drain_timeout,unit_dir=unit_dir)
+    return lifecycle.update(target,repo,gh=lifecycle.LiveGitHub(),tag=tag,yes=args.yes,environ=os.environ,
+                            health_seconds=args.health_seconds,drain_timeout=args.drain_timeout,unit_dir=unit_dir,
+                            enforce_v2_floor=args.install_root is not None,  # plain `update` is unchanged
+                            retire_legacy_sessions=args.retire_legacy_sessions,record=args.install_root is None)
 
 
 def unit_and_bin_dirs():
@@ -782,6 +792,9 @@ def apply_action(*, yes=False, environ=None, ask=input, clock=time.time, sleep=t
     began = False
     try:
         with lifecycle.operation(ROOT):
+            # #127 R4 (G2): a pending transition refuses before the apply record is written and before any systemctl
+            # call. This runs under lifecycle.lock, which the shared check ignores (its own reason, not a transition).
+            lifecycle.refuse_while_transition_pending(ROOT, 'apply')
             _write_apply(state_dir, 'applying', 'applying', clock())
             began = True
             message = _apply_under_lock(drain_timeout=drain_timeout, health_seconds=health_seconds,
@@ -914,8 +927,10 @@ def main():
     parser.add_argument('--tag',help='update to this stable vX.Y.Z release instead of the latest')
     parser.add_argument('--health-seconds',type=_positive_seconds,default=30,help='seconds the service must stay active after update/rollback (finite, > 0)')
     parser.add_argument('--purge',action='store_true',help='uninstall: also delete config.json and state/ (requires typing "purge")')
-    parser.add_argument('--install-root',type=install_root_arg,default=None,help='update/rollback --recover only: run recovery against this install directory (default: the release this command belongs to)')
+    parser.add_argument('--install-root',type=install_root_arg,default=None,help='update (with or without --recover) or rollback --recover: target this install directory (default: the release this command belongs to)')
     parser.add_argument('--recover',action='store_true',help='update/rollback: finish or undo an interrupted version transition (updates/transition.json)')
+    parser.add_argument('--retire-legacy-sessions',action='store_true',help='update from a release before V2 with pending V1.1 work. Confirms that those personal OpenCode sessions are STOPPED (stop them there first: a session left running could work on the same checkout). V2 retires the markers at its next start; the personal OpenCode history is not migrated and each task restarts in a new managed session from its checkpoint')
+    parser.add_argument('--restore-state',action='store_true',help='rollback only: also put the previous release\'s controller state back from its copy (local work and data since the update is lost)')
     parser.add_argument('--drain-timeout',type=_positive_seconds,default=lifecycle.DEFAULT_DRAIN_TIMEOUT,help='update/rollback/remove/uninstall: seconds to wait for workers to drain before stopping (default 3600; finite, > 0)')
     args=parser.parse_args()
     os.umask(0o077)
@@ -925,8 +940,16 @@ def main():
         raise ValueError('--add-ruleset and --project-number apply only to add')
     if args.recover and args.action not in ('update','rollback'):
         raise ValueError('--recover applies to update and rollback only')
-    if args.install_root is not None and not (args.recover and args.action in ('update','rollback')):
-        raise ValueError('--install-root applies only to update or rollback with --recover')
+    if args.restore_state and args.action!='rollback':
+        raise ValueError('--restore-state applies to rollback only')
+    if args.restore_state and args.recover:
+        raise ValueError('--restore-state does not apply to --recover (recover restores the copy the transition itself took)')
+    if args.retire_legacy_sessions and not (args.action=='update' and not args.recover):
+        raise ValueError('--retire-legacy-sessions applies only to a plain update')
+    # #127 V2: --install-root also targets a plain `update` (not rollback, which keeps its own target).
+    if args.install_root is not None and not ((args.recover and args.action in ('update','rollback'))
+                                              or (args.action=='update' and not args.recover)):
+        raise ValueError('--install-root applies only to update (with or without --recover) or rollback --recover')
     if args.action in ('update','rollback'):
         print(lifecycle_action(args.action,args)); return
     if args.action=='uninstall':

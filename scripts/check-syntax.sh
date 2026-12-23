@@ -34,7 +34,7 @@ for file in install.sh scripts/*.sh vmtest/guest/gh vmtest/guest/opencode; do
   echo "bash -n ok: $file"
 done
 
-for file in renovate.json config.example.json vmtest/images.json; do
+for file in renovate.json config.example.json vmtest/images.json vmtest/baseline.json; do
   python3 -m json.tool --no-ensure-ascii -- "$file" > /dev/null
   echo "json ok: $file"
 done

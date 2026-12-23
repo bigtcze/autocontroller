@@ -19,15 +19,37 @@ import release_artifacts as ra
 # component -> (asset name, member name in the archive, license file under licenses/)
 LOCK_ASSETS = {
     'opencode': ('opencode-linux-x64.tar.gz', 'opencode', 'licenses/opencode.txt'),
-    'engram': ('engram_3.7.2_linux_amd64.tar.gz', 'engram', 'licenses/engram.txt'),
+    'engram': ('engram_3.9.0_linux_amd64.tar.gz', 'engram', 'licenses/engram.txt'),
     'ast-grep': ('app-x86_64-unknown-linux-gnu.zip', 'ast-grep', 'licenses/ast-grep.txt'),
 }
-VERSIONS = {'opencode': '2.5.1', 'engram': '3.7.2', 'ast-grep': '0.51.4'}
+VERSIONS = {'opencode': '2.5.1', 'engram': '3.9.0', 'ast-grep': '0.51.4'}
 COMMIT = 'a' * 40
 
 
 def _sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def web_dist(dest: Path, marker: str = '') -> Path:
+    """A minimal compiled GUI (index.html plus one asset) for a release build; returns dest.
+
+    A release commit that declares the web program dir must be built with a dist (release_artifacts refuses
+    otherwise). `marker` changes the asset bytes so two releases in one test have different web/dist trees.
+    """
+    (dest / 'assets').mkdir(parents=True, exist_ok=True)
+    (dest / 'index.html').write_text('<!doctype html>\n<title>fixture</title>\n', encoding='utf-8')
+    (dest / 'assets' / 'app.js').write_text(f'// fixture bundle {marker}\n', encoding='utf-8')
+    return dest
+
+
+def build_release(repo, tag: str, commit: str, out, scratch: Path, marker: str = ''):
+    """ra.build for a fixture commit whose declaration may vary: a dist is supplied exactly when it declares web.
+
+    Production refusals (declared without a dist, a dist for a commit that does not declare web) are tested in
+    tests/test_release_artifacts.py; fixtures must not hide them, so this helper only chooses the right argument.
+    """
+    declares = 'web' in ra._committed_program_lists(Path(repo), commit)['DATA_PROGRAM_DIRS']
+    return ra.build(repo, tag, commit, out, web_dist(scratch, marker) if declares else None)
 
 
 def _tar_gz(member: str, body: bytes) -> bytes:

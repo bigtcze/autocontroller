@@ -42,7 +42,7 @@ class Regressions(unittest.TestCase):
         cfg={'name':'example','repo':'own/repo','directory':str(self.repo),'project_owner':'own','project_number':1}
         global_cfg={'state_dir':str(Path(self.tmp.name)/'state'),'wrapper':str(Path(self.tmp.name)/'wrapper.py'),'opencode':str(Path(self.tmp.name)/'opencode')}
         self.w=m.ProjectWorker(cfg,global_cfg,threading.Event(),threading.Lock())
-        cdb.register_project(Path(self.tmp.name)/'state','example','own/repo',self.repo)
+        cdb.assign_roles(cdb.register_project(Path(self.tmp.name)/'state','example','own/repo',self.repo))
         self.addCleanup(lambda: self.w._db and self.w._db.close())
         self.w.pdir.mkdir(parents=True)
         # The one-time legacy reconciliation has its own offline tests (test_release_coordinator.py).
@@ -208,7 +208,7 @@ class FreshRootFlagTests(unittest.TestCase):
                     'opencode':str(Path(self.tmp.name)/'opencode'),'cycle_timeout_seconds':1}
         self.stop=threading.Event()
         self.w=m.ProjectWorker(cfg,global_cfg,self.stop,threading.Lock())
-        cdb.register_project(Path(self.tmp.name)/'state','example','own/repo',self.repo)
+        cdb.assign_roles(cdb.register_project(Path(self.tmp.name)/'state','example','own/repo',self.repo))
         self.addCleanup(lambda: self.w._db and self.w._db.close())
         cdb.seed_checkpoint(self.w,{'kind':'issue','number':1,'url':'https://github.com/own/repo/issues/1'})
         self.w.pdir.mkdir(parents=True)
@@ -314,7 +314,7 @@ class SameRootRecoveryBudgetTests(unittest.TestCase):
         self.real_run=subprocess.run
         self.real_popen=subprocess.Popen
         self.retires=[]
-        cdb.register_project(Path(self.tmp.name)/'state','example','own/repo',self.repo)
+        cdb.assign_roles(cdb.register_project(Path(self.tmp.name)/'state','example','own/repo',self.repo))
         self.addCleanup(lambda: self.w._db and self.w._db.close())
         self.w=self.worker()
         self.w.pdir.mkdir(parents=True)

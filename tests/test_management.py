@@ -497,6 +497,33 @@ class SettingsTests(unittest.TestCase):
             mgmt.patch_settings(self.root, current['revision'], {'poll_seconds': 90})
         self.assertEqual((self.root / 'config.json').read_bytes(), before)
 
+    def test_pending_rollback_incoming_refuses_settings_writes_with_busy_and_writes_nothing(self):
+        # #127 R4: a leftover rollback/incoming is a pending transition. A settings write is refused (409 busy) before
+        # any change, and names the recover command.
+        current = mgmt.read_settings(self.root)
+        before = (self.root / 'config.json').read_bytes()
+        (self.root / 'rollback' / 'incoming').mkdir(parents=True)
+        with self.assertRaisesRegex(mgmt.SettingsBusy, 'settings cannot be changed now: rollback/incoming exists') as ctx:
+            mgmt.patch_settings(self.root, current['revision'], {'poll_seconds': 90})
+        self.assertIn('--recover', str(ctx.exception), 'the refusal names the recover command')
+        self.assertEqual((self.root / 'config.json').read_bytes(), before)
+
+    def test_pending_transition_record_refuses_settings_writes_with_busy_and_writes_nothing(self):
+        current = mgmt.read_settings(self.root)
+        before = (self.root / 'config.json').read_bytes()
+        (self.root / 'updates').mkdir(parents=True, exist_ok=True)
+        (self.root / 'updates' / 'transition.json').write_text('{"phase": "staged"}', encoding='utf-8')
+        with self.assertRaisesRegex(mgmt.SettingsBusy, 'updates/transition.json exists'):
+            mgmt.patch_settings(self.root, current['revision'], {'poll_seconds': 90})
+        self.assertEqual((self.root / 'config.json').read_bytes(), before)
+
+    def test_leftover_incoming_done_does_not_refuse_settings_writes(self):
+        # #127 R4: incoming.done alone is not pending; settings writes stay open.
+        current = mgmt.read_settings(self.root)
+        (self.root / 'rollback' / 'incoming.done').mkdir(parents=True)
+        mgmt.patch_settings(self.root, current['revision'], {'poll_seconds': 90})
+        self.assertEqual(mgmt.read_settings(self.root)['config']['poll_seconds'], 90)
+
     def test_a_null_in_a_patch_removes_the_key_at_any_depth_and_the_result_validates(self):
         # Item 1 (RFC 7396): null deletes the key so the controller's default applies; storing null broke pr_ci_state.
         self.write({**self.config, 'projects': [{**_project(), 'required_check': 'ci',
@@ -892,6 +919,19 @@ class ApplyOperationTests(unittest.TestCase):
         self.assertEqual(record['status'], 'failed')
         self.assertIn('drain timed out', record['message'])
 
+    def test_apply_refuses_while_a_transition_is_pending_before_any_write_or_systemctl(self):
+        # #127 R4 (G2): with a pending rollback/incoming, apply refuses inside the real lifecycle.operation (which holds
+        # lifecycle.lock). The shared check ignores the lock reason, so the refusal names the transition and the recover
+        # command, and nothing is written or stopped.
+        import lifecycle
+        (self.root / lifecycle.storage.ROLLBACK_INCOMING).mkdir(parents=True)
+        result = self.run_apply(running=True, runtime_active=True)
+        self.assertIsInstance(result, lifecycle.LifecycleError)
+        self.assertIn('rollback/incoming exists', str(result))
+        self.assertIn('--recover', str(result), 'the message names the recover command')
+        self.assertFalse(self.record.exists(), 'no apply.json is written while a transition is pending')
+        self.assertEqual(self.calls, [], 'no systemctl, stop or health call may run')
+
     def test_unexpected_exception_is_recorded_as_failed_and_reraised(self):
         # NB5: any BaseException, not only LifecycleError/OSError, is recorded as failed before it propagates.
         import json as _json
@@ -932,6 +972,18 @@ class ApplyOperationTests(unittest.TestCase):
         self.assertEqual(doc['schema'], 1)
 
 
+
+def _unit_absent_except_update(unit_base_none):
+    """unit_state stand-in: the launch under test reads as None (as before), while the update unit reads as inactive.
+
+    #127 slice 3: _transient_launch also reads the update unit (mutual exclusion), and an unreadable update-unit state
+    now refuses (fail closed). Tests that model every unit as unreadable still need that unit answered as not loaded."""
+    def read(unit, timeout=None):
+        if unit == 'autocontroller-update.service':
+            return {'ActiveState': 'inactive', 'SubState': 'dead', 'MainPID': 0, 'NRestarts': 0}
+        return None
+    return read
+
 class ApplyLaunchTests(unittest.TestCase):
     """The launch timeout is bounded (argv, busy and unavailable are checked over HTTP in test_web_service)."""
 
@@ -946,7 +998,7 @@ class ApplyLaunchTests(unittest.TestCase):
             seen['timeout'] = kw.get('timeout')
             raise subprocess.TimeoutExpired('systemd-run', kw.get('timeout'))
 
-        with mock.patch.object(mgmt, 'unit_state', return_value=None), \
+        with mock.patch.object(mgmt, 'unit_state', side_effect=_unit_absent_except_update(None)), \
              mock.patch.object(mgmt.subprocess, 'run', side_effect=timed_out):
             with self.assertRaises(mgmt.RuntimeUnavailable):
                 mgmt.apply_launch(root)
@@ -962,9 +1014,16 @@ class ApplyLaunchTests(unittest.TestCase):
         clock = [0.0]
         reads = []
 
+        # Each read advances the fake clock by 9 s, so every read's timeout must be bounded by what was left when it was
+        # made (never a fresh budget), with the 0.1 s floor in left() as the only allowance.
+        budget_at_read = []
+
         def read(unit, timeout):
+            budget_at_read.append(mgmt.WEB_BUDGET_SECONDS - clock[0])
             reads.append(timeout)
-            clock[0] += 9.0  # the first read and the failed launch together spend most of the budget
+            clock[0] += 9.0
+            if unit == 'autocontroller-update.service':  # #127 slice 3: the update unit is read too, and reads inactive
+                return {'ActiveState': 'inactive', 'SubState': 'dead', 'MainPID': 0, 'NRestarts': 0}
             return None
 
         failed = subprocess.CompletedProcess(['systemd-run'], 1, '', 'refused')
@@ -973,14 +1032,23 @@ class ApplyLaunchTests(unittest.TestCase):
              mock.patch.object(mgmt.subprocess, 'run', return_value=failed):
             with self.assertRaises(mgmt.RuntimeUnavailable):
                 mgmt._transient_launch(mgmt.APPLY_UNIT, ['true'], 'an apply', deadline=mgmt.WEB_BUDGET_SECONDS)
-        self.assertEqual(len(reads), 2)
-        self.assertLessEqual(reads[1], mgmt.WEB_BUDGET_SECONDS - 9.0 + 1e-6)
+        # The apply-unit read, the update-unit read (#127 slice 3) and the post-failure read.
+        self.assertEqual(len(reads), 3)
+        # The timeline (budget 13 s, 9 s per read): read 1 at t=0 with 13 s left, its timeout is capped by UNIT_TIMEOUT
+        # (10 s). Read 2 at t=9 with 4 s left. The failed systemd-run then runs at t=18, where nothing is left, so the
+        # post-failure read gets the 0.1 s floor. Each read is checked against the budget left when it was made.
+        for index, (timeout, left_then) in enumerate(zip(reads, budget_at_read, strict=True)):
+            self.assertLessEqual(timeout, max(0.1, left_then) + 1e-6, f'read {index + 1} exceeded its remaining budget')
+            self.assertGreater(timeout, 0, f'read {index + 1} has no time')
+        self.assertAlmostEqual(reads[0], min(mgmt.UNIT_TIMEOUT, mgmt.WEB_BUDGET_SECONDS), places=6)
+        self.assertAlmostEqual(reads[1], mgmt.WEB_BUDGET_SECONDS - 9.0, places=6)
+        self.assertAlmostEqual(reads[2], 0.1, places=6)
 
     def test_missing_systemd_run_is_unavailable_not_a_crash(self):
         from unittest import mock
         root = Path(tempfile.mkdtemp(prefix='ac-apply-launch-'))
         self.addCleanup(shutil.rmtree, root, True)
-        with mock.patch.object(mgmt, 'unit_state', return_value=None), \
+        with mock.patch.object(mgmt, 'unit_state', side_effect=_unit_absent_except_update(None)), \
              mock.patch.object(mgmt.subprocess, 'run', side_effect=FileNotFoundError('systemd-run')):
             with self.assertRaises(mgmt.RuntimeUnavailable):
                 mgmt.apply_launch(root)
@@ -1742,6 +1810,52 @@ class SessionEventScopeCacheTests(unittest.TestCase):
         self.assertEqual(out, [{'type': 'connected'}, {'type': 'session.updated', 'sessionID': self.IN}] + [None] * 6
                          + [{'type': 'session.updated', 'sessionID': self.IN}, {'type': 'unavailable'}],
                          'each heartbeat is forwarded as a keepalive tick; both events are forwarded; the close ends it')
+
+
+class ProviderCredentialTransitionGateTests(ProviderRuntimeFixture):
+    """#127 R4 (G3): the provider credential writes are refused while a version transition is pending. The runtime's
+    credential store is in the state copy, so a write made then would be reverted by recover. Each refusal happens
+    before any runtime call. The two read-side routes (oauth status and cancel) stay ungated."""
+
+    def setUp(self):
+        super().setUp()
+        self.pending = self.root / 'rollback' / 'incoming'
+        self.pending.mkdir(parents=True)
+        self.credentials = [{'id': 'cred-1', 'integrationID': 'groq'}]
+
+    def refused(self, fn, *args):
+        """Run one write under a pending transition. Asserts the refusal is SettingsBusy (409 busy over HTTP), names
+        the recover command, and made no runtime call."""
+        with mock.patch.object(mgmt, 'runtime_call', side_effect=self.stub_runtime):
+            with self.assertRaises(mgmt.SettingsBusy) as ctx:
+                fn(self.root, *args)
+        self.assertIn('rollback/incoming exists', str(ctx.exception))
+        self.assertIn('--recover', str(ctx.exception))
+        self.assertEqual(self.calls, [], 'no runtime call may run while a transition is pending')
+        self.assertEqual(self.credentials, [{'id': 'cred-1', 'integrationID': 'groq'}], 'the store is unchanged')
+
+    def test_connect_key_is_refused(self):
+        self.refused(mgmt.provider_connect_key, 'groq', 'sk-new-key')
+
+    def test_oauth_start_is_refused(self):
+        self.refused(mgmt.provider_oauth_start, 'groq', 'browser')
+
+    def test_oauth_complete_is_refused(self):
+        self.refused(mgmt.provider_oauth_complete, 'groq', 'att-1', 'pasted-code')
+
+    def test_connect_external_is_refused(self):
+        self.refused(mgmt.provider_connect_external, 'groq', 'env')
+
+    def test_disconnect_is_refused(self):
+        self.refused(mgmt.provider_disconnect, 'groq', 'cred-1')
+
+    def test_oauth_status_and_cancel_are_not_gated(self):
+        """A read of an attempt and its cancel are not credential writes, so a pending transition does not refuse them."""
+        with mock.patch.object(mgmt, 'runtime_call', return_value={'data': {'status': 'pending'}}) as call:
+            mgmt.provider_oauth_status(self.root, 'groq', 'att-1')
+            mgmt.provider_oauth_cancel(self.root, 'groq', 'att-1')
+        self.assertEqual(call.call_count, 2)
+
 
 
 class ProviderSecretGuardTests(ProviderRuntimeFixture):
@@ -3353,6 +3467,375 @@ sys.exit(4)
 '''
 
 
+class UpdateLaunchTests(unittest.TestCase):
+    """#127 slice 3: the web-started update and rollback. Argv, tag validation, the 409 gates in both directions and the
+    progress-record view. No unit is started by these tests: systemd-run is always a mock."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix='ac-update-launch-'))
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.install = self.root / 'install'
+        self.install.mkdir()
+        self.states = {}  # unit name -> unit_state dict, or None (unreadable); absent means inactive
+
+        def read(unit, timeout=None):
+            if unit in self.states:
+                return self.states[unit]
+            return {'ActiveState': 'inactive', 'SubState': 'dead', 'MainPID': 0, 'NRestarts': 0}
+
+        self.patches = [mock.patch.object(mgmt, 'unit_state', side_effect=read),
+                        mock.patch.object(mgmt.subprocess, 'run',
+                                          return_value=subprocess.CompletedProcess(['systemd-run'], 0, '', '')),
+                        mock.patch.dict(os.environ, {'PATH': '/usr/bin:/bin'})]
+        started = []
+        for patch in self.patches:
+            started.append(patch.start())
+            self.addCleanup(patch.stop)
+        self.run = started[1]  # the systemd-run mock (start() returns the mock, not the patcher)
+
+    def launched(self):
+        return [c.args[0] for c in self.run.call_args_list if c.args and c.args[0][:1] == ['systemd-run']]
+
+    def test_update_argv_names_the_exact_tag_as_one_element_and_nothing_else(self):
+        mgmt.update_launch(self.install, 'v1.2.3')
+        [argv] = self.launched()
+        self.assertEqual(argv, ['systemd-run', '--user', '--unit=autocontroller-update', '--collect', '--quiet',
+                                f'--setenv=PATH={os.environ["PATH"]}', '--', mgmt.SYSTEM_PYTHON,
+                                str(self.install / 'onboarding.py'), 'update', '--tag', 'v1.2.3', '--yes'])
+
+    def keep_candidate(self, state_copy=True):
+        """A kept rollback candidate (rollback/previous) with its SNAPSHOT.json state_copy flag, as an update leaves it."""
+        previous = self.install / 'rollback' / 'previous'
+        previous.mkdir(parents=True, exist_ok=True)
+        (previous / 'SNAPSHOT.json').write_text(json.dumps({'state_copy': state_copy}), encoding='utf-8')
+
+    def test_rollback_argv_without_and_with_restore_state(self):
+        self.keep_candidate(state_copy=True)
+        mgmt.rollback_launch(self.install, False)
+        mgmt.rollback_launch(self.install, True)
+        plain, restore = [argv[argv.index('--') + 1:] for argv in self.launched()]
+        self.assertEqual(plain, [mgmt.SYSTEM_PYTHON, str(self.install / 'onboarding.py'), 'rollback', '--yes'])
+        self.assertEqual(restore, plain + ['--restore-state'])
+
+    def test_a_missing_rollback_candidate_is_409_refused_and_never_calls_systemd_run(self):
+        # The CLI would refuse this before operation() and write no record: the launch must refuse first.
+        for restore in (False, True):
+            with self.assertRaises(mgmt.LifecycleRefusal, msg=f'restore_state={restore}') as ctx:
+                mgmt.rollback_launch(self.install, restore)
+            self.assertIn('no previous release is kept', str(ctx.exception))
+        self.assertEqual(self.launched(), [], 'a missing candidate must not start the unit')
+
+    def test_restore_state_without_a_state_copy_is_refused_and_never_calls_systemd_run(self):
+        previous = self.install / 'rollback' / 'previous'
+        previous.mkdir(parents=True)
+        (previous / 'SNAPSHOT.json').write_text(json.dumps({'state_copy': False}), encoding='utf-8')
+        with self.assertRaisesRegex(mgmt.LifecycleRefusal, 'kept no controller state copy'):
+            mgmt.rollback_launch(self.install, True)
+        self.assertEqual(self.launched(), [])
+        # The plain rollback needs no state copy, so it still launches.
+        mgmt.rollback_launch(self.install, False)
+        self.assertEqual(len(self.launched()), 1)
+
+    def test_restore_state_with_a_state_copy_launches(self):
+        previous = self.install / 'rollback' / 'previous'
+        previous.mkdir(parents=True)
+        (previous / 'SNAPSHOT.json').write_text(json.dumps({'state_copy': True}), encoding='utf-8')
+        mgmt.rollback_launch(self.install, True)
+        self.assertEqual(len(self.launched()), 1)
+
+    def test_rollback_restore_state_must_be_a_real_boolean(self):
+        for bad in ('yes', 1, None, 'true'):
+            with self.assertRaises(mgmt.ManagementError):
+                mgmt.rollback_launch(self.install, bad)
+        self.assertEqual(self.launched(), [])
+
+    def test_rejected_tags_refuse_before_any_unit_starts(self):
+        for bad in (None, 'v1.2.3-rc1', '-v1.2.3', 'v1.2.3\n', 'v1.2', '1.2.3', 'v1.2.3 ; rm', '', 'v1.2.3\nv9.9.9'):
+            with self.assertRaises(mgmt.ManagementError, msg=repr(bad)):
+                mgmt.update_launch(self.install, bad)
+        self.assertEqual(self.launched(), [], 'a rejected tag must not reach systemd-run')
+
+    def test_a_held_lifecycle_lock_refuses_both_launches_and_starts_nothing(self):
+        import lifecycle
+        with mock.patch.object(lifecycle, '_lifecycle_lock_held', return_value=True):
+            with self.assertRaises(mgmt.SettingsBusy):
+                mgmt.update_launch(self.install, 'v1.2.3')
+            with self.assertRaises(mgmt.SettingsBusy):
+                mgmt.rollback_launch(self.install, False)
+        self.assertEqual(self.launched(), [])
+
+    def test_a_held_onboarding_lock_refuses_both_launches_and_starts_nothing(self):
+        # #127 F3: a real flock held by another process-equivalent fd, so the preflight's probe is what refuses.
+        import fcntl
+        import lifecycle
+        lock = self.install / lifecycle.ONBOARDING_LOCK
+        with lock.open('a') as holder:
+            fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with self.assertRaises(mgmt.SettingsBusy):
+                mgmt.update_launch(self.install, 'v1.2.3')
+            with self.assertRaises(mgmt.SettingsBusy):
+                mgmt.rollback_launch(self.install, True)
+            fcntl.flock(holder, fcntl.LOCK_UN)
+        self.assertEqual(self.launched(), [])
+
+    def test_the_preflight_probe_never_creates_the_onboarding_lock_or_its_directory(self):
+        # #127 F3: "reads only". A missing lock file is not held, and the probe must not create it (or a parent dir).
+        import lifecycle
+        missing_root = self.root / 'fresh' / 'install'
+        self.assertFalse(missing_root.exists())
+        mgmt._update_preflight(missing_root)
+        self.assertFalse((missing_root / lifecycle.ONBOARDING_LOCK).exists(), 'the probe created onboarding.lock')
+        self.assertFalse(missing_root.exists(), 'the probe created the install directory')
+
+    def test_a_held_lifecycle_lock_refuses_the_preflight_without_creating_anything(self):
+        # The lifecycle probe is the same non-creating read; a held lock refuses with the same SettingsBusy.
+        import fcntl
+        import lifecycle
+        lock = self.install / lifecycle.LIFECYCLE_LOCK
+        with lock.open('a') as holder:
+            fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with self.assertRaises(mgmt.SettingsBusy):
+                mgmt._update_preflight(self.install)
+            fcntl.flock(holder, fcntl.LOCK_UN)
+
+    def test_a_leftover_transition_record_refuses_with_the_recover_hint(self):
+        import storage
+        (self.install / storage.TRANSITION_RECORD).parent.mkdir(parents=True)
+        (self.install / storage.TRANSITION_RECORD).write_text('{}', encoding='utf-8')
+        with self.assertRaisesRegex(mgmt.LifecycleRefusal, '--recover'):
+            mgmt.update_launch(self.install, 'v1.2.3')
+        with self.assertRaises(mgmt.LifecycleRefusal):
+            mgmt.rollback_launch(self.install, False)
+        self.assertEqual(self.launched(), [])
+
+    def test_apply_and_onboarding_refuse_while_the_update_unit_is_loaded(self):
+        self.states['autocontroller-update.service'] = {'ActiveState': 'active', 'SubState': 'running', 'MainPID': 9,
+                                                       'NRestarts': 0}
+        with self.assertRaisesRegex(mgmt.ApplyBusy, 'autocontroller-update.service is active'):
+            mgmt.apply_launch(self.install)
+        with mock.patch.object(mgmt, '_onboarding_agents_gate', return_value=None), \
+             mock.patch.object(mgmt, 'github_status', return_value={'ok': True}):
+            with self.assertRaises(mgmt.ApplyBusy):
+                mgmt.onboarding_launch(self.install, 'https://github.com/example-owner/one')
+        self.assertEqual(self.launched(), [])
+
+    def test_the_update_launch_refuses_while_apply_or_onboarding_is_loaded(self):
+        self.keep_candidate(state_copy=False)  # a candidate exists, so the exclusion check is what refuses
+        for unit in ('autocontroller-apply.service', 'autocontroller-onboarding.service'):
+            self.states = {unit: {'ActiveState': 'activating', 'SubState': 'start', 'MainPID': 0, 'NRestarts': 0}}
+            with self.assertRaises(mgmt.ApplyBusy, msg=unit):
+                mgmt.update_launch(self.install, 'v1.2.3')
+            with self.assertRaises(mgmt.ApplyBusy, msg=unit):
+                mgmt.rollback_launch(self.install, False)
+        self.assertEqual(self.launched(), [])
+
+    def test_an_unreadable_update_unit_state_refuses_the_apply_launch_fail_closed(self):
+        self.states['autocontroller-update.service'] = None
+        with self.assertRaisesRegex(mgmt.ApplyBusy, 'cannot be read'):
+            mgmt.apply_launch(self.install)
+        self.assertEqual(self.launched(), [])
+
+    def test_a_launch_is_not_refused_by_its_own_unit_name(self):
+        # The self-skip: the update launch compares the other units only. Its own unit reading as not loaded lets the
+        # launch proceed; the same unit loaded is the separate own-unit busy check (already running), never a silent pass.
+        self.states.clear()  # everything inactive: nothing else refuses
+        mgmt.update_launch(self.install, 'v1.2.3')
+        self.assertEqual(len(self.launched()), 1)
+        self.states['autocontroller-update.service'] = {'ActiveState': 'active', 'SubState': 'running', 'MainPID': 9,
+                                                       'NRestarts': 0}
+        with self.assertRaisesRegex(mgmt.ApplyBusy, 'already running'):
+            mgmt.update_launch(self.install, 'v1.2.3')
+        self.assertEqual(len(self.launched()), 1)
+
+    def test_updates_status_reports_the_installed_and_kept_versions_without_github(self):
+        (self.install / 'VERSION').write_text(json.dumps({'tag': 'v1.1.0', 'commit': 'a' * 40}), encoding='utf-8')
+        previous = self.install / 'rollback' / 'previous'
+        previous.mkdir(parents=True)
+        (previous / 'VERSION').write_text(json.dumps({'tag': 'v1.0.0', 'commit': 'b' * 40}), encoding='utf-8')
+        (previous / 'SNAPSHOT.json').write_text(json.dumps({'state_copy': True}), encoding='utf-8')
+        with mock.patch.object(mgmt.subprocess, 'run') as run:
+            doc = mgmt.updates_status(self.install)
+        self.assertFalse(run.called, 'the local status must not call gh or systemd-run')
+        self.assertEqual(doc['installed'], {'tag': 'v1.1.0'})
+        self.assertEqual(doc['rollback'], {'available': True, 'tag': 'v1.0.0', 'state_copy': True,
+                                           'restore_state_possible': True, 'web_unit': None})
+        self.assertIsNone(doc['record'])
+        self.assertIsNone(doc['recovery'])
+
+    def kept_release_program(self, data_names, *, present=True):
+        """A kept release whose PROGRAM.json declares `data_names` (#127 F5). present=False keeps no PROGRAM.json."""
+        previous = self.install / 'rollback' / 'previous'
+        previous.mkdir(parents=True, exist_ok=True)
+        (previous / 'VERSION').write_text(json.dumps({'tag': 'v1.0.0', 'commit': 'b' * 40}), encoding='utf-8')
+        if present:
+            # A real program set must list release_artifacts.py among its executables (lifecycle._check_program).
+            program = {'schema': 2, 'executable': ['release_artifacts.py'], 'data': list(data_names), 'dirs': []}
+            (previous / 'PROGRAM.json').write_text(json.dumps(program), encoding='utf-8')
+
+    def test_updates_status_reports_the_kept_release_has_no_web_unit_when_its_program_set_lacks_it(self):
+        self.kept_release_program(['autocontroller.service', 'autocontroller-runtime.service'])
+        doc = mgmt.updates_status(self.install)
+        self.assertIs(doc['rollback']['web_unit'], False)
+
+    def test_updates_status_reports_the_kept_release_has_the_web_unit_when_its_program_set_lists_it(self):
+        self.kept_release_program(['autocontroller.service', 'autocontroller-runtime.service',
+                                   'autocontroller-web.service'])
+        doc = mgmt.updates_status(self.install)
+        self.assertIs(doc['rollback']['web_unit'], True)
+
+    def test_updates_status_reports_null_when_the_kept_release_program_set_cannot_be_read(self):
+        self.kept_release_program(['autocontroller.service'], present=False)
+        doc = mgmt.updates_status(self.install)
+        self.assertIsNone(doc['rollback']['web_unit'], 'unreadable: neither absent nor present is claimed')
+        self.assertTrue(doc['rollback']['available'], 'the candidate itself is still reported')
+
+    def test_updates_status_reports_null_when_the_kept_program_set_is_malformed(self):
+        self.kept_release_program(['autocontroller.service'], present=False)
+        (self.install / 'rollback' / 'previous' / 'PROGRAM.json').write_text('{"executable": "nope"}', encoding='utf-8')
+        doc = mgmt.updates_status(self.install)
+        self.assertIsNone(doc['rollback']['web_unit'])
+
+    def test_a_running_record_with_no_unit_and_no_lock_reads_as_interrupted(self):
+        lc = __import__('lifecycle')
+        lc.write_action_record(self.install, 'update', 'running', from_tag='v1.0.0', to_tag='v1.1.0',
+                               message='update is running', started=1.0)
+        doc = mgmt.updates_status(self.install)
+        self.assertEqual(doc['record']['status'], 'interrupted')
+        self.assertIsNotNone(doc['recovery'])
+        self.assertIn('could not be confirmed', doc['recovery'])
+        self.assertNotIn('stopped before', doc['recovery'])
+
+    def test_a_running_record_with_an_unreadable_unit_is_unknown_not_interrupted(self):
+        # #127 F2: an unreadable unit proves nothing. The record is unknown, and no interrupted recovery text is shown.
+        lc = __import__('lifecycle')
+        lc.write_action_record(self.install, 'update', 'running', from_tag='v1.0.0', to_tag='v1.1.0',
+                               message='update is running', started=1.0)
+        self.states['autocontroller-update.service'] = None
+        doc = mgmt.updates_status(self.install)
+        self.assertEqual(doc['record']['status'], 'unknown')
+        self.assertEqual(doc['update_unit'], {'state': 'unknown'})
+        self.assertIsNone(doc['recovery'])
+
+    def test_a_running_record_with_an_inactive_unit_and_no_lock_is_still_interrupted(self):
+        # The readable side of F2: a unit that was read and is not loaded still ends the run as interrupted.
+        lc = __import__('lifecycle')
+        lc.write_action_record(self.install, 'update', 'running', from_tag='v1.0.0', to_tag='v1.1.0',
+                               message='update is running', started=1.0)
+        self.states['autocontroller-update.service'] = {'ActiveState': 'inactive', 'SubState': 'dead', 'MainPID': 0,
+                                                       'NRestarts': 0}
+        doc = mgmt.updates_status(self.install)
+        self.assertEqual(doc['record']['status'], 'interrupted')
+        self.assertIn('could not be confirmed', doc['recovery'])
+        self.assertNotIn('stopped before', doc['recovery'])
+
+    def test_a_pending_transition_says_the_recovery_runs_on_the_server(self):
+        # #127 F7: the GUI does not run the command, so the text says where it runs. RECOVER_HINT itself is unchanged.
+        import storage
+        import lifecycle
+        (self.install / storage.TRANSITION_RECORD).parent.mkdir(parents=True)
+        (self.install / storage.TRANSITION_RECORD).write_text('{}', encoding='utf-8')
+        doc = mgmt.updates_status(self.install)
+        self.assertTrue(doc['recovery'].startswith('on the server, '), doc['recovery'])
+        self.assertIn(lifecycle.RECOVER_HINT, doc['recovery'])
+
+    def test_a_running_record_with_the_update_unit_loaded_stays_running(self):
+        lc = __import__('lifecycle')
+        lc.write_action_record(self.install, 'update', 'running', from_tag='v1.0.0', to_tag='v1.1.0',
+                               message='update is running', started=1.0)
+        self.states['autocontroller-update.service'] = {'ActiveState': 'active', 'SubState': 'running', 'MainPID': 9,
+                                                       'NRestarts': 0}
+        self.assertEqual(mgmt.updates_status(self.install)['record']['status'], 'running')
+
+    def test_a_refused_launch_leaves_an_older_completed_record_as_the_older_result(self):
+        # A launch refused up front never writes the record: the older finished result stays, labelled with its own
+        # action and times, and the refusal is what the POST returned (not a new record for this launch).
+        lc = __import__('lifecycle')
+        lc.write_action_record(self.install, 'update', 'completed', from_tag='v1.0.0', to_tag='v1.1.0',
+                               message='updated v1.0.0 -> v1.1.0', started=1.0, finished=2.0)
+        self.states['autocontroller-apply.service'] = {'ActiveState': 'active', 'SubState': 'running', 'MainPID': 9,
+                                                       'NRestarts': 0}
+        with self.assertRaises(mgmt.ApplyBusy):
+            mgmt.update_launch(self.install, 'v1.2.3')
+        doc = mgmt.updates_status(self.install)
+        self.assertEqual((doc['record']['status'], doc['record']['message']), ('completed', 'updated v1.0.0 -> v1.1.0'))
+        self.assertEqual(doc['record']['finished'], 2.0)
+
+    def test_the_record_message_is_scrubbed_before_it_reaches_the_browser(self):
+        lc = __import__('lifecycle')
+        secret = 'ghp_' + 'A' * 36
+        lc.write_action_record(self.install, 'update', 'failed', from_tag='v1.0.0', to_tag='v1.2.3',
+                               message=f'gh failed with token {secret} at {self.install}/state', started=1.0,
+                               finished=2.0)
+        doc = mgmt.updates_status(self.install)
+        self.assertNotIn(secret, json.dumps(doc))
+        self.assertIn(mgmt.REDACTED, doc['record']['message'])
+
+
+class UpdateAvailableTests(unittest.TestCase):
+    """#127 slice 3: the live GitHub read. A failure is unavailable, never 'up to date'; notes are untrusted text."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix='ac-update-available-'))
+        self.addCleanup(shutil.rmtree, self.root, True)
+        (self.root / 'VERSION').write_text(json.dumps({'tag': 'v1.1.0', 'commit': 'a' * 40}), encoding='utf-8')
+
+    def release(self, **fields):
+        base = {'tag_name': 'v1.2.0', 'published_at': '2026-12-01T00:00:00Z', 'draft': False, 'prerelease': False,
+                'html_url': 'https://github.com/bigtcze/autocontroller/releases/tag/v1.2.0',
+                'body': 'Fixed things.'}
+        base.update(fields)
+        return base
+
+    def test_a_newer_stable_release_is_reported_with_plain_notes(self):
+        with mock.patch.object(mgmt, '_gh_json', return_value=self.release()):
+            doc = mgmt.updates_available(self.root)
+        self.assertEqual(doc['installed'], 'v1.1.0')
+        self.assertIsNone(doc['reason'])
+        self.assertEqual(doc['available']['tag'], 'v1.2.0')
+        self.assertTrue(doc['available']['newer'])
+        self.assertEqual(doc['available']['notes'], 'Fixed things.')
+
+    def test_the_same_or_older_release_is_not_newer(self):
+        with mock.patch.object(mgmt, '_gh_json', return_value=self.release(tag_name='v1.1.0')):
+            self.assertFalse(mgmt.updates_available(self.root)['available']['newer'])
+
+    def test_a_github_outage_is_unavailable_not_up_to_date(self):
+        with mock.patch.object(mgmt, '_gh_json', side_effect=mgmt.GitHubError('gh api failed (exit 1)')):
+            doc = mgmt.updates_available(self.root)
+        self.assertIsNone(doc['available'])
+        self.assertIn('failed', doc['reason'])
+        self.assertEqual(doc['installed'], 'v1.1.0', 'the installed version still comes from the local read')
+
+    def test_a_prerelease_or_draft_or_non_stable_latest_is_not_offered(self):
+        for fields in ({'prerelease': True}, {'draft': True}, {'tag_name': 'v1.2.0-rc1'}, {'published_at': None}):
+            with mock.patch.object(mgmt, '_gh_json', return_value=self.release(**fields)):
+                doc = mgmt.updates_available(self.root)
+            self.assertIsNone(doc['available'], fields)
+            self.assertIsNotNone(doc['reason'], fields)
+
+    def test_an_invalid_update_repository_refuses_the_live_read_and_never_checks_another_repo(self):
+        # The last two are names `onboarding.py update` refuses, so the GUI must not offer an update from them.
+        for repo in ('not a repo; rm -rf', '.owner/controller', 'example-owner/-controller'):
+            with self.subTest(repo=repo):
+                (self.root / 'config.json').write_text(json.dumps({'update_repository': repo}), encoding='utf-8')
+                with mock.patch.object(mgmt, '_gh_json', return_value=self.release()) as call:
+                    doc = mgmt.updates_available(self.root)
+                call.assert_not_called()
+                self.assertIsNone(doc['available'])
+
+    def test_the_default_repository_is_the_one_onboarding_checks(self):
+        with mock.patch.object(mgmt, '_gh_json', return_value=self.release()) as call:
+            mgmt.updates_available(self.root)
+        self.assertEqual(call.call_args.args[0][-1], 'repos/bigtcze/autocontroller/releases/latest')
+
+    def test_notes_are_bounded_and_scrubbed_as_untrusted_text(self):
+        body = 'x' * 10_000 + ' ghp_' + 'B' * 36
+        with mock.patch.object(mgmt, '_gh_json', return_value=self.release(body=body)):
+            notes = mgmt.updates_available(self.root)['available']['notes']
+        self.assertLessEqual(len(notes), mgmt._NOTES_LIMIT)
+        self.assertNotIn('B' * 36, notes)
+
+
 class GitHubManagementTests(unittest.TestCase):
     """GitHub status, device flow, repositories, projects and releases through a fake gh on PATH (never the real CLI)."""
 
@@ -3464,7 +3947,7 @@ class GitHubManagementTests(unittest.TestCase):
             return subprocess.CompletedProcess(argv, 0, '', '')
 
         with mock.patch.object(mgmt, 'github_status', side_effect=slow_status), \
-             mock.patch.object(mgmt, 'unit_state', return_value=None), \
+             mock.patch.object(mgmt, 'unit_state', side_effect=_unit_absent_except_update(None)), \
              mock.patch.object(mgmt.time, 'monotonic', side_effect=lambda: clock[0]), \
              mock.patch.object(mgmt.subprocess, 'run', side_effect=record):
             mgmt.onboarding_launch(root, 'https://github.com/example-owner/one')
@@ -3616,7 +4099,7 @@ class GitHubManagementTests(unittest.TestCase):
             seen['argv'] = argv
             return subprocess.CompletedProcess(argv, 0, '', '')
 
-        with mock.patch.object(mgmt, 'unit_state', return_value=None), \
+        with mock.patch.object(mgmt, 'unit_state', side_effect=_unit_absent_except_update(None)), \
              mock.patch.object(mgmt, 'github_status', return_value={'ok': True}), \
              mock.patch.object(mgmt.subprocess, 'run', side_effect=record):
             out = mgmt.onboarding_launch(root, 'https://github.com/example-owner/one', add_ruleset=True, project_number=3)
@@ -3637,7 +4120,7 @@ class GitHubManagementTests(unittest.TestCase):
             seen['argv'] = argv
             return subprocess.CompletedProcess(argv, 0, '', '')
 
-        with mock.patch.object(mgmt, 'unit_state', return_value=None), \
+        with mock.patch.object(mgmt, 'unit_state', side_effect=_unit_absent_except_update(None)), \
              mock.patch.object(mgmt.subprocess, 'run', side_effect=record):
             mgmt.apply_launch(root)
         self.assertNotIn('--setenv=PATH=' + os.environ['PATH'], seen['argv'])
@@ -3662,7 +4145,7 @@ class GitHubManagementTests(unittest.TestCase):
         # under test.
         import controller_db as cdb
         cdb.assign_roles(root / 'state' / storage.DB_NAME)
-        with mock.patch.object(mgmt, 'unit_state', return_value=None), \
+        with mock.patch.object(mgmt, 'unit_state', side_effect=_unit_absent_except_update(None)), \
              mock.patch.object(mgmt.subprocess, 'run') as run:
             with self.assertRaisesRegex(mgmt.GitHubRefusal, 'connect GitHub first'):
                 mgmt.onboarding_launch(root, 'https://github.com/example-owner/one')
@@ -3674,7 +4157,7 @@ class GitHubManagementTests(unittest.TestCase):
         root = self.root / 'install-agents'
         (root / 'state').mkdir(parents=True)
         cdb.assign_roles(root / 'state' / storage.DB_NAME, roles=['orchestrator', 'fixer', 'oracle', 'designer'])
-        with mock.patch.object(mgmt, 'unit_state', return_value=None), \
+        with mock.patch.object(mgmt, 'unit_state', side_effect=_unit_absent_except_update(None)), \
              mock.patch.object(mgmt, 'github_status', return_value={'ok': True}), \
              mock.patch.object(mgmt.subprocess, 'run') as run:
             with self.assertRaises(mgmt.LifecycleRefusal) as caught:
@@ -3688,7 +4171,7 @@ class GitHubManagementTests(unittest.TestCase):
         root = self.root / 'install-five'
         (root / 'state').mkdir(parents=True)
         cdb.assign_roles(root / 'state' / storage.DB_NAME)
-        with mock.patch.object(mgmt, 'unit_state', return_value=None), \
+        with mock.patch.object(mgmt, 'unit_state', side_effect=_unit_absent_except_update(None)), \
              mock.patch.object(mgmt, 'github_status', return_value={'ok': True}), \
              mock.patch.object(mgmt.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, '', '')) as run:
             out = mgmt.onboarding_launch(root, 'https://github.com/example-owner/one')
@@ -3711,13 +4194,13 @@ class GitHubManagementTests(unittest.TestCase):
         for role in ('orchestrator', 'fixer', 'oracle', 'designer'):
             mgmt.roles_set(root, role, 'example-provider/big')
         with mock.patch.object(mgmt, 'github_status', return_value={'ok': True}), \
-             mock.patch.object(mgmt, 'unit_state', return_value=None), \
+             mock.patch.object(mgmt, 'unit_state', side_effect=_unit_absent_except_update(None)), \
              mock.patch.object(mgmt.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, '', '')):
             with self.assertRaises(mgmt.LifecycleRefusal):
                 mgmt.onboarding_launch(root, 'https://github.com/example-owner/one')  # explorer still unassigned
         mgmt.roles_set(root, 'explorer', 'example-provider/big', 'high')
         with mock.patch.object(mgmt, 'github_status', return_value={'ok': True}), \
-             mock.patch.object(mgmt, 'unit_state', return_value=None), \
+             mock.patch.object(mgmt, 'unit_state', side_effect=_unit_absent_except_update(None)), \
              mock.patch.object(mgmt.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, '', '')) as run:
             out = mgmt.onboarding_launch(root, 'https://github.com/example-owner/one')
         self.assertEqual(out, {'unit': 'autocontroller-onboarding.service', 'started': True})
@@ -3739,7 +4222,7 @@ class GitHubManagementTests(unittest.TestCase):
         config = root / 'state' / 'runtime' / 'config' / 'opencode.json'
         config.parent.mkdir(parents=True)
         config.write_text(json.dumps({'model': 'example-provider/big'}), encoding='utf-8')
-        with mock.patch.object(mgmt, 'unit_state', return_value=None), \
+        with mock.patch.object(mgmt, 'unit_state', side_effect=_unit_absent_except_update(None)), \
              mock.patch.object(mgmt, 'github_status', return_value={'ok': True}), \
              mock.patch.object(mgmt.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, '', '')) as run:
             out = mgmt.onboarding_launch(root, 'https://github.com/example-owner/one')
@@ -3750,7 +4233,7 @@ class GitHubManagementTests(unittest.TestCase):
         root = self.root / 'install'
         (root / 'state').mkdir(parents=True)
         (root / 'state' / 'onboarding.json').write_text(json.dumps({'schema': 1, 'status': 'completed'}), encoding='utf-8')
-        with mock.patch.object(mgmt, 'unit_state', return_value=None):
+        with mock.patch.object(mgmt, 'unit_state', side_effect=_unit_absent_except_update(None)):
             out = mgmt.onboarding_status(root)
         self.assertEqual(out['record']['status'], 'completed')
         self.assertEqual(out['unit'], {'state': 'unknown'})

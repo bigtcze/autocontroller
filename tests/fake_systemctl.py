@@ -48,7 +48,10 @@ def main(argv):
         rc = 0
         verb = argv[1] if len(argv) >= 2 else ''
         # `show` takes the unit and then -p properties, so the unit is not always last.
-        valid = verb in VERBS and (verb == 'daemon-reload' and len(argv) == 2 or UNIT in argv[2:] or RUNTIME_UNIT in argv[2:])
+        # Real `show` on a name that is not loaded exits 0 with ActiveState=inactive (LoadState=not-found); the
+        # transient apply and onboarding units are probed that way before a transition. Other verbs fail closed.
+        valid = verb in VERBS and (verb == 'daemon-reload' and len(argv) == 2 or UNIT in argv[2:] or RUNTIME_UNIT in argv[2:]
+                                   or verb == 'show' and len(argv) > 2)
         if len(argv) < 2 or argv[0] != '--user' or not valid:
             rc, message = 4, f'fake systemctl: unsupported invocation: {" ".join(argv)}'
             sys.stderr.write(message + '\n')
@@ -68,7 +71,9 @@ def main(argv):
             if rc == 0 and RUNTIME_UNIT in argv[2:]:
                 pass  # runtime verbs succeed without changing the modelled controller unit
             elif rc == 0:
-                unit = {**DEFAULT_UNIT, **state.get('unit', {})}
+                # Only the controller's state is modelled. Any other name `show` reads is not loaded: inactive.
+                tracked = verb != 'show' or UNIT in argv[2:]
+                unit = {**DEFAULT_UNIT, **state.get('unit', {})} if tracked else dict(DEFAULT_UNIT)
                 if verb in ACTIVATES or verb == 'enable' and '--now' in argv:
                     state['active'] = True
                     # A started unit has a live process; a new PID each start keeps restarts visible.

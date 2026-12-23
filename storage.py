@@ -24,7 +24,9 @@ import json
 import logging
 import os
 import re
+import shutil
 import sqlite3
+import stat
 import threading
 import time
 from contextlib import contextmanager
@@ -33,6 +35,9 @@ from pathlib import Path
 LOG = logging.getLogger("autocontroller.storage")
 
 DB_NAME = "controller.db"
+# The purposes that count as an unreleased owner-bearing marker (the wrapper's pending execution). A 'release-decision'
+# row is an evidence record and is never a pending marker. Every marker read and the legacy retirement use this set.
+MARKER_PURPOSES = ('task', 'release', 'legacy')
 DB_ENV = "AUTOCONTROLLER_DB"
 
 
@@ -755,7 +760,7 @@ class Store:
         cursor = self._conn().execute(
             "SELECT e.* FROM executions e JOIN projects p ON p.id = e.project_id "
             "WHERE p.name = ? AND p.removed_at IS NULL AND e.released_at IS NULL "
-            "AND e.purpose IN ('task', 'release', 'legacy')", (project,))
+            f"AND e.purpose IN {MARKER_PURPOSES}", (project,))
         row = cursor.fetchone()
         if row is None:
             return None
@@ -1249,6 +1254,21 @@ class Tx:
         if cur.rowcount != 1:
             raise StorageError(f"no pending marker for {project!r}")
 
+    def release_execution_matching(self, execution_id: int, session_id, started_at) -> str | None:
+        """Release one unreleased execution by row id, only when its session id and start also match.
+
+        Identity is the row id (unique for the life of the database), never a project name, so a project renamed
+        after the identity was recorded still matches. Returns the owning project's name, or None when nothing matched.
+        """
+        row = self.conn.execute(
+            "SELECT e.project_id, p.name, e.session_id, e.started_at FROM executions e "
+            "JOIN projects p ON p.id = e.project_id WHERE e.id = ? AND e.released_at IS NULL "
+            f"AND e.purpose IN {MARKER_PURPOSES}", (int(execution_id),)).fetchone()
+        if row is None or row[2] != session_id or row[3] != started_at:
+            return None
+        self.conn.execute("UPDATE executions SET released_at = ? WHERE id = ?", (time.time(), int(execution_id)))
+        return str(row[1])
+
     def _unreleased_exists(self, pid: int) -> bool:
         return self.conn.execute("SELECT 1 FROM executions WHERE project_id = ? AND released_at IS NULL",
                                  (pid,)).fetchone() is not None
@@ -1675,9 +1695,13 @@ def _import_checkpoint(project: str, pdir: Path, tx: "Tx", summary: dict, *, pen
         cp["legacy_hold_reason"] = "release-verify"
         summary["release_verify_holds"] = summary.get("release_verify_holds", 0) + 1
     elif cp["kind"] == "maintenance" or cp["phase"] in ("release-approval", "release-publish"):
-        # No tag was pushed before verify: the checkpoint and its retry are dropped (migrate_legacy_release).
+        # #127: no tag was pushed before release-verify, so the checkpoint and its retry are dropped
+        # without resuming. The drop is reported once per activation through the import summary's notes (the channel
+        # every other import drop uses, read back from meta.import_summary), naming the project and what was dropped.
         # The legacy file is left in place; the import never mutates the source state directory.
         summary["dropped_legacy_release"] = summary.get("dropped_legacy_release", 0) + 1
+        summary["notes"].append(f"{project}: dropped legacy {cp['kind']} checkpoint in phase {cp['phase']} "
+                                f"({cp['kind']}:{cp['number']}) and its retry; no tag was pushed, nothing resumes")
         return None, clear_key
     if cp["phase"] == "review":
         # migrate_legacy_review: fresh independent review in code phase; keep bounded feedback.
@@ -2370,6 +2394,29 @@ def read_role_models(path) -> dict:
     return {role: {"model": model, "variant": variant} for role, model, variant in rows}
 
 
+def read_role_models_checked(path) -> dict | None:
+    """Like read_role_models, but None when the rows cannot be known: the database is missing, unreadable, or still
+    schema 1 (no role_models table, so the import has not run). An empty dict means the table exists and has no rows.
+    Read-only; used by status, which must not report every role unassigned for a database it could not read."""
+    path = Path(path)
+    if not path.is_file():
+        return None
+    try:
+        conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=BUSY_TIMEOUT_MS / 1000)
+    except sqlite3.Error:
+        return None
+    try:
+        present = conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'role_models'").fetchone()
+        if present is None:
+            return None
+        rows = conn.execute("SELECT role, model, variant FROM role_models").fetchall()
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
+    return {role: {"model": model, "variant": variant} for role, model, variant in rows}
+
+
 def read_model_catalog(path) -> dict:
     """{(provider, model): normalized metadata + "refreshed_at"} from a read-only open. {} when the database is missing,
     below schema 4 (no table) or unreadable: the catalog is empty until the runtime has been refreshed."""
@@ -2406,6 +2453,31 @@ def read_model_catalog(path) -> dict:
 LIFECYCLE_LOCK_NAME = "lifecycle.lock"
 TRANSITION_RECORD = Path("updates") / "transition.json"
 ROLLBACK_INCOMING = Path("rollback") / "incoming"
+# #127 R2: abort_swap renames incoming here before it deletes it, so a crash mid-deletion leaves no half-removed
+# incoming. Leftover *done* is never a pending transition (transition_pending ignores it); lifecycle removes it.
+ROLLBACK_INCOMING_DONE = Path("rollback") / "incoming.done"
+
+
+def _grant_owner_rwx_below(directory: Path) -> None:
+    """Add owner rwx to every REAL directory under directory, top-down, before each one is listed. Symlinks are never
+    followed or changed; a link's target keeps its mode and contents."""
+    st = directory.lstat()
+    if not stat.S_ISDIR(st.st_mode):
+        return  # a symlink (or anything not a directory) is left alone
+    if stat.S_IMODE(st.st_mode) & 0o700 != 0o700:
+        os.chmod(directory, stat.S_IMODE(st.st_mode) | 0o700)
+    for child in directory.iterdir():
+        _grant_owner_rwx_below(child)
+
+
+def remove_tree(path: Path) -> None:
+    """shutil.rmtree, except that a read-only real directory (a PermissionError) gets owner rwx first, so the tree
+    can be deleted. Only on PermissionError: a second failure propagates. Never follows a symlink."""
+    try:
+        shutil.rmtree(path)
+    except PermissionError:
+        _grant_owner_rwx_below(path)
+        shutil.rmtree(path)
 
 
 def _lock_held(lock_path: Path) -> bool:

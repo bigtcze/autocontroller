@@ -29,14 +29,20 @@ import release_policy as releases
 # Source of truth for install.sh. tests/test_release_artifacts.py checks install.sh against these lists.
 EXECUTABLE_PROGRAM_FILES = ('autonomy-controller.py', 'opencode-project-safe.py', 'opencode_probe.py', 'ai_quota.py',
                             'release_policy.py', 'release_artifacts.py', 'memory.py', 'bootstrap_policy.py',
-                            'github_api.py', 'onboarding.py', 'lifecycle.py', 'storage.py', 'install.sh',
-                            'managed_runtime.py', 'managed-runtime-shell', 'native_agents.py', 'task_tools.py',
+                            'github_api.py', 'onboarding.py', 'lifecycle.py', 'storage.py', 'state_copy.py',
+                            'install.sh', 'managed_runtime.py', 'managed-runtime-shell', 'native_agents.py', 'task_tools.py',
                             'ast_grep_tools.py', 'management.py', 'web_app.py')
 DATA_PROGRAM_FILES = ('README.md', 'config.example.json', 'autocontroller.service', 'autocontroller-runtime.service',
                       'autocontroller-web.service', 'web-requirements.txt', 'runtime.lock.json', 'LICENSE',
                       'THIRD_PARTY.md')
-DATA_PROGRAM_DIRS = ('skills', 'standards', 'tests', 'licenses')
-GENERATED_FILES = ('VERSION', 'MANIFEST.sha256', 'PROGRAM.json')
+DATA_PROGRAM_DIRS = ('skills', 'standards', 'tests', 'licenses', 'web')
+GENERATED_FILES = ('VERSION', 'MANIFEST.sha256', 'PROGRAM.json', 'BUNDLE.json')
+# The web program dir is supplied by the build (--web-dist), never taken from the git tree: the commit's web/ holds
+# sources, node_modules and package files. Only web/dist/** is archived, and only when this dir is declared.
+WEB_PROGRAM_DIR = 'web'
+WEB_DIST_PREFIX = 'web/dist/'
+WEB_REQUIREMENTS = 'web-requirements.txt'
+RUNTIME_LOCK = 'runtime.lock.json'
 PROGRAM_LISTS = ('EXECUTABLE_PROGRAM_FILES', 'DATA_PROGRAM_FILES', 'DATA_PROGRAM_DIRS')
 PROGRAM_KINDS = {'EXECUTABLE_PROGRAM_FILES': 'executable', 'DATA_PROGRAM_FILES': 'data',
                  'DATA_PROGRAM_DIRS': 'dirs'}
@@ -48,6 +54,10 @@ CREATE_LIST_ATTEMPTS = 3
 CREATE_LIST_PAUSE_SECONDS = 2.0
 MAX_MEMBERS = 5000
 MAX_TOTAL_BYTES = 256 * 1024 * 1024
+# The compiled GUI is bounded at build time: each file and the whole web/dist stay well below the archive bound, so a
+# build can never produce an archive that read_archive refuses.
+MAX_WEB_FILE_BYTES = 16 * 1024 * 1024
+MAX_WEB_DIST_BYTES = 64 * 1024 * 1024
 HEX40 = re.compile(r'[0-9a-f]{40}')
 HEX64 = re.compile(r'[0-9a-f]{64}')
 SAFE_COMPONENT = re.compile(r'[A-Za-z0-9._+@-][A-Za-z0-9._+@ -]*')
@@ -173,10 +183,13 @@ def program_lists_from_source(text: bytes | str, origin: str = 'release_artifact
     return found
 
 
+PROGRAM_JSON_SCHEMA = 2  # 2 (#127 V2): a v1.0.0/v1.1.1 updater refuses it before any stop; schema 1 is never written
+
+
 def program_json(lists: dict[str, tuple[str, ...]]) -> bytes:
     """Canonical PROGRAM.json bytes: sorted keys, the schema number, and the three lists by kind."""
     doc = {
-        'schema': 1,
+        'schema': PROGRAM_JSON_SCHEMA,
         'executable': list(lists['EXECUTABLE_PROGRAM_FILES']),
         'data': list(lists['DATA_PROGRAM_FILES']),
         'dirs': list(lists['DATA_PROGRAM_DIRS']),
@@ -200,32 +213,151 @@ def _committed_program_lists(repo: Path, commit: str) -> dict[str, tuple[str, ..
         raise ArtifactError(str(exc)) from exc
 
 
-def release_files(repo: Path, tag: str, commit: str) -> dict[str, tuple[int, bytes]]:
-    """Every archive member (relative path -> (mode, bytes)) for one tag at one commit, including generated files."""
+def _json_bytes(doc) -> bytes:
+    return (json.dumps(doc, sort_keys=True, indent=2) + '\n').encode('utf-8')
+
+
+def web_dist_files(web_dist: str | Path) -> dict[str, tuple[int, bytes]]:
+    """web/dist/** from a compiled frontend directory: regular files only, safe names, index.html required.
+
+    Modes are fixed (0o644) and names are sorted by the caller, so the archive bytes do not depend on the
+    build host. The directory is read, never written; links anywhere in it are refused.
+    """
+    root = Path(web_dist)
+    if root.is_symlink() or not root.is_dir():
+        raise ArtifactError(f'web dist must be a real directory: {web_dist}')
+    found: dict[str, tuple[int, bytes]] = {}
+    total = 0
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        for name in dirnames:
+            if (Path(dirpath) / name).is_symlink():
+                raise ArtifactError(f'web dist contains a link: {name!r}')
+        for name in filenames:
+            path = Path(dirpath) / name
+            if path.is_symlink() or not path.is_file():
+                raise ArtifactError(f'web dist entry is not a regular file: {name!r}')
+            rel = f'{WEB_DIST_PREFIX}{path.relative_to(root).as_posix()}'
+            if not _safe_name(rel):
+                raise ArtifactError(f'unsafe web dist name: {rel!r}')
+            # Hidden names (.env, .cache/...) never belong in a served bundle; refused here, not left to the archive.
+            if any(part.startswith('.') for part in rel[len(WEB_DIST_PREFIX):].split('/')):
+                raise ArtifactError(f'web dist has a hidden name: {rel!r}')
+            size = path.stat().st_size
+            if size > MAX_WEB_FILE_BYTES:
+                raise ArtifactError(f'web dist file is larger than {MAX_WEB_FILE_BYTES} bytes: {rel!r}')
+            total += size
+            if total > MAX_WEB_DIST_BYTES:
+                raise ArtifactError(f'web dist is larger than {MAX_WEB_DIST_BYTES} bytes in total')
+            found[rel] = (0o644, path.read_bytes())
+    if not found:
+        raise ArtifactError(f'web dist is empty: {web_dist}')
+    if f'{WEB_DIST_PREFIX}index.html' not in found:
+        raise ArtifactError(f'web dist has no index.html: {web_dist}')
+    return found
+
+
+def _is_web_tree_entry(name: str) -> bool:
+    return name == WEB_PROGRAM_DIR or name.startswith(WEB_PROGRAM_DIR + '/')
+
+
+def _web_requirement_pins(text: bytes) -> list[dict[str, str]]:
+    """name==version pins of web-requirements.txt (hash continuation lines are not pins)."""
+    try:
+        decoded = text.decode('utf-8')
+    except UnicodeDecodeError as exc:
+        raise ArtifactError(f'{WEB_REQUIREMENTS} is not UTF-8; cannot describe its pins') from exc
+    pins = re.findall(r'^([A-Za-z0-9][A-Za-z0-9._-]*)==([^\s\\]+)', decoded, re.MULTILINE)
+    return [{'name': name, 'version': version} for name, version in sorted(pins)]
+
+
+def bundle_doc(tag: str, commit: str, files: dict[str, bytes]) -> dict:
+    """BUNDLE.json content: the bundled runtime components, the web requirements and the web/dist digest.
+
+    Built from the archive's own runtime.lock.json, web-requirements.txt and web/dist/** bytes. Pure: the
+    same inputs always give the same document, and verify recomputes it to compare.
+    """
+    runtime = []
+    # A release from before the runtime lock has no lock file: it bundles no runtime components, and BUNDLE.json
+    # says so. A declared lock that is missing is refused by release_files before this runs.
+    if RUNTIME_LOCK in files:
+        try:
+            lock = json.loads(files[RUNTIME_LOCK].decode('utf-8'))
+            components = lock['components']
+            for name in sorted(components):
+                comp = components[name]
+                runtime.append({'name': name, 'version': comp['version'], 'asset': comp['asset'],
+                                'archive_sha256': comp['archive_sha256']})
+        except (KeyError, TypeError, ValueError, UnicodeDecodeError) as exc:
+            raise ArtifactError(f'runtime.lock.json has no usable components for BUNDLE.json: '
+                                f'{type(exc).__name__}') from exc
+    if WEB_REQUIREMENTS not in files:
+        raise ArtifactError(f'{WEB_REQUIREMENTS} is missing; cannot describe the web service dependencies')
+    web = {name: data for name, data in files.items() if name.startswith(WEB_DIST_PREFIX)}
+    return {
+        'schema': 1,
+        'tag': tag,
+        'commit': commit,
+        'runtime': runtime,
+        'web_requirements': {'sha256': hashlib.sha256(files[WEB_REQUIREMENTS]).hexdigest(),
+                             'pins': _web_requirement_pins(files[WEB_REQUIREMENTS])},
+        'web_dist': {'files': len(web), 'sha256': hashlib.sha256(_manifest_text(web)).hexdigest()},
+    }
+
+
+def release_files(repo: Path, tag: str, commit: str,
+                  web_dist: str | Path | None = None) -> dict[str, tuple[int, bytes]]:
+    """Every archive member (relative path -> (mode, bytes)) for one tag at one commit, including generated files.
+
+    When the commit declares the web program dir, the compiled frontend must be supplied as web_dist and the
+    archive's web/ holds ONLY web/dist/**: the commit's web/ sources, package files and tests are never archived.
+    A commit without the declaration keeps its tree unchanged, and web_dist is refused for it.
+    """
     _check_tag_commit(tag, commit)
     if _git(repo, 'cat-file', '-t', commit, timeout=30).strip() != b'commit':
         raise ArtifactError(f'{commit} is not a commit object in {repo}')
+    # N6: the program set comes from the building commit's own committed lists, so a tree's PROGRAM.json
+    # can never disagree with the release_artifacts.py it ships beside.
+    lists = _committed_program_lists(repo, commit)
+    declares_web = WEB_PROGRAM_DIR in lists['DATA_PROGRAM_DIRS']
+    if declares_web and web_dist is None:
+        raise ArtifactError(f'{commit} declares the {WEB_PROGRAM_DIR} program dir: supply --web-dist with the compiled frontend')
+    if not declares_web and web_dist is not None:
+        raise ArtifactError(f'--web-dist was given, but {commit} does not declare the {WEB_PROGRAM_DIR} program dir')
     files: dict[str, tuple[int, bytes]] = {}
     for mode, obj, name in tree_entries(repo, commit):
         if name in GENERATED_FILES:
             raise ArtifactError(f'commit must not contain generated file {name}')
+        if _is_web_tree_entry(name):
+            # The git tree's web/ (sources, package files, node_modules when present) is never archived. A commit that
+            # declares web takes its web/dist from --web-dist. A commit that does not declare web is refused rather than
+            # archived: no published tag carries a web/ tree (v1.0.0 to v1.1.1), so refusing changes no shipped bytes,
+            # and archiving its sources into a release would be the leak this slice exists to prevent.
+            if not declares_web:
+                raise ArtifactError(f'{commit} has a {WEB_PROGRAM_DIR}/ tree but does not declare the '
+                                    f'{WEB_PROGRAM_DIR} program dir: refusing to archive its sources')
+            continue
         files[name] = (0o755 if mode == '100755' else 0o644, _git(repo, 'cat-file', 'blob', obj))
+    if declares_web:
+        files.update(web_dist_files(web_dist))
+        data = {name: content for name, (_, content) in files.items()}
+        if RUNTIME_LOCK in lists['DATA_PROGRAM_FILES'] and RUNTIME_LOCK not in data:
+            raise ArtifactError(f'{commit} declares {RUNTIME_LOCK} but the commit does not contain it')
+        files['BUNDLE.json'] = (0o644, _json_bytes(bundle_doc(tag, commit, data)))
     version = json.dumps({'commit': commit, 'tag': tag}, sort_keys=True).encode('utf-8') + b'\n'
     files['VERSION'] = (0o644, version)
-    # N6: the program set comes from the building commit's own committed lists, so a tree's PROGRAM.json
-    # can never disagree with the release_artifacts.py it ships beside.
-    files['PROGRAM.json'] = (0o644, program_json(_committed_program_lists(repo, commit)))
+    files['PROGRAM.json'] = (0o644, program_json(lists))
     manifest_source = {name: data for name, (_, data) in files.items()}
     files['MANIFEST.sha256'] = (0o644, _manifest_text(manifest_source))
     return files
 
 
-def build(repo_dir: str | Path, tag: str, commit: str, out_dir: str | Path) -> dict[str, Path]:
+def build(repo_dir: str | Path, tag: str, commit: str, out_dir: str | Path,
+          web_dist: str | Path | None = None) -> dict[str, Path]:
     """Write autocontroller-<tag>.tar.gz and SHA256SUMS into out_dir. Returns the written paths."""
     repo = Path(repo_dir)
     _check_tag_commit(tag, commit)
     timestamp = int(_git(repo, 'show', '-s', '--format=%ct', commit, timeout=30).strip() or 0)
-    files = release_files(repo, tag, commit)
+    files = release_files(repo, tag, commit, web_dist)
     prefix = f'autocontroller-{tag}'
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -346,7 +478,43 @@ def verify(dist_dir: str | Path, tag: str, commit: str | None = None) -> dict[st
     if not HEX40.fullmatch(str(version['commit'])) or (commit is not None and version['commit'] != commit):
         raise ArtifactError('VERSION commit does not match the expected commit')
     verify_manifest(files)
+    verify_bundle(files)
     return files
+
+
+def _declared_dirs(files: dict[str, bytes]) -> tuple[str, ...]:
+    """The archive's OWN PROGRAM.json dirs (never this running code's list)."""
+    try:
+        doc = json.loads(files.get('PROGRAM.json', b'').decode('utf-8'))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ArtifactError(f'PROGRAM.json is not valid JSON: {exc}') from exc
+    dirs = doc.get('dirs') if isinstance(doc, dict) else None
+    if not isinstance(dirs, list) or not all(isinstance(d, str) for d in dirs):
+        raise ArtifactError('PROGRAM.json has no dirs list')
+    return tuple(dirs)
+
+
+def verify_bundle(files: dict[str, bytes]):
+    """A declared web program dir must be complete (web/dist/index.html) and its BUNDLE.json must match the archive.
+
+    Recomputes BUNDLE.json from the archive's own bytes and compares it exactly, so a stale or edited bundle
+    description, a missing web dist, or a web/ tree that carries sources is refused. The generated files are
+    not part of their own description: VERSION, MANIFEST.sha256, PROGRAM.json and BUNDLE.json are excluded.
+    """
+    if WEB_PROGRAM_DIR not in _declared_dirs(files):
+        return
+    if f'{WEB_DIST_PREFIX}index.html' not in files:
+        raise ArtifactError('archive declares web but has no web/dist/index.html')
+    stray = sorted(n for n in files if _is_web_tree_entry(n) and not n.startswith(WEB_DIST_PREFIX))
+    if stray:
+        raise ArtifactError(f'archive web/ holds files outside web/dist: {stray[0]}')
+    if 'BUNDLE.json' not in files:
+        raise ArtifactError('archive declares web but has no BUNDLE.json')
+    version = json.loads(files['VERSION'].decode('utf-8'))
+    covered = {n: d for n, d in files.items() if n not in GENERATED_FILES}
+    expected = _json_bytes(bundle_doc(version['tag'], version['commit'], covered))
+    if files['BUNDLE.json'] != expected:
+        raise ArtifactError('BUNDLE.json does not describe the bundled runtime, web requirements and web/dist')
 
 
 def verify_manifest(files: dict[str, bytes]):
@@ -648,6 +816,7 @@ def main(argv: list[str] | None = None) -> int:
     b.add_argument('--tag', required=True)
     b.add_argument('--commit', required=True)
     b.add_argument('--out', required=True)
+    b.add_argument('--web-dist', help='compiled frontend (web/dist) required when the commit declares the web dir')
     v = sub.add_parser('verify')
     v.add_argument('--dist', required=True)
     v.add_argument('--tag', required=True)
@@ -671,7 +840,7 @@ def main(argv: list[str] | None = None) -> int:
             print(publish(args.repo, args.tag, args.dist, notes_file=args.notes_file))
             return 0
         if args.command == 'build':
-            paths = build(args.repo, args.tag, args.commit, args.out)
+            paths = build(args.repo, args.tag, args.commit, args.out, args.web_dist)
             print(paths['sums'].read_text(encoding='utf-8'), end='')
             return 0
         if args.command == 'verify':

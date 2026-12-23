@@ -45,13 +45,13 @@ Status: stable releases are published on GitHub (see the Releases page). Develop
   native roles, and `apply` at a session boundary. One administrator with password login. The installer enables and
   starts the web unit (outside `--install-only`). The web GUI (`web/`, #120) has Overview, account, Projects, Releases,
   Settings, AI provider, agent, model and MCP pages, with Sessions, Logs, Troubleshooting and Memory (#137) as described in
-  their own sections of docs/WEB.md. Packaging it into releases is #127.
+  their own sections of docs/WEB.md. Each release archive carries the compiled GUI as `web/dist/` (see docs/WEB.md).
 - **Memory browser** (issue #137, see [docs/WEB.md](../docs/WEB.md#memory-page)): a Memory page that lists the
   repository and shared knowledge records with server-side paging, scope and status filters and text search, shows one
   record in full, and edits its title, trigger, lesson and (repository records) proof, or soft-deletes it after a
   confirmation. Writes send the loaded revision (a changed record is refused, never overwritten) and go through Engram's
-  own PATCH and DELETE under the adapter lock; reads use a read-only adapter because Engram 3.7.2 has no list offset or
-  cursor. No bulk actions and no manual create.
+  own PATCH and DELETE under the adapter lock; reads use a read-only adapter because the Engram 3.9.0 observation list and
+  search routes have no offset or cursor. No bulk actions and no manual create.
 - **Setup wizard** (issue #126, see [docs/WEB.md](../docs/WEB.md)): a first-run `/setup` stepper (GitHub, AI providers,
   models, agents, optional MCP servers, first project, finish) that reuses the existing pages and onboarding, derives its
   step from server state only, and blocks the project step until the required steps are done. An install with a configured
@@ -81,7 +81,7 @@ Status: stable releases are published on GitHub (see the Releases page). Develop
 ## Non-goals
 
 A second controller, OIDC or other external identity, multi-user accounts and RBAC (the web service is one administrator
-only; GUI packaging is #127), a database service, Docker runtime requirement, own model/provider,
+only), a database service, Docker runtime requirement, own model/provider,
 sandboxing agents, managing non-GitHub forges, desktop OSes or other Linux
 distributions, unrestricted automatic adding of Issues to the Project (admission
 is explicit; see `.agents/SECURITY.md`), bypassing protections.

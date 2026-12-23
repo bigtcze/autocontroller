@@ -22,6 +22,7 @@ ROOT = Path(__file__).resolve().parent.parent
 TESTS = ROOT / 'tests'
 sys.path.insert(0, str(ROOT))
 import release_artifacts as ra  # noqa: E402  (this release's packaging)
+import release_fixture as rf  # noqa: E402
 
 DRIVER = TESTS / 'v1_updater_driver.py'
 FIXTURE = TESTS / 'fixtures' / 'release_v1_0_0'
@@ -81,7 +82,7 @@ class V1UpdaterTest(unittest.TestCase):
         self.dist = base / 'dist'
         self.release = self._release_tree(base / 'release')
         self.release_commit = git(self.release, 'rev-parse', 'HEAD')
-        ra.build(self.release, RELEASE_TAG, self.release_commit, self.dist)
+        rf.build_release(self.release, RELEASE_TAG, self.release_commit, self.dist, base / 'web-dist')
         self._install_v1(base)
 
     def _release_tree(self, path: Path) -> Path:
@@ -104,7 +105,6 @@ class V1UpdaterTest(unittest.TestCase):
         shutil.copy2(LEGACY / 'config.json', self.install / 'config.json')
         shutil.copytree(LEGACY, self.install / 'state', dirs_exist_ok=True,
                         ignore=shutil.ignore_patterns('config.json'))
-        self.legacy_bytes = state_bytes(self.install / 'state')
 
     def run_v1_update(self, *, active: bool, health: str = 'pass') -> dict:
         proc = driver('update', json.dumps({
@@ -118,132 +118,44 @@ class V1UpdaterTest(unittest.TestCase):
     def installed_tag(self) -> str:
         return json.loads((self.install / 'VERSION').read_text())['tag']
 
-    def candidate_record(self) -> dict:
-        return json.loads((self.probes / 'check.json').read_text())
+    # The v1.0.0 updater takes its two operation locks (empty files) before it refuses. Those are the only
+    # entries it creates; they are excluded by name so every other change still fails the comparison.
+    LOCK_NAMES = ('lifecycle.lock', 'onboarding.lock')
 
-    def assert_committed_candidate_view(self, out: dict):
-        self.assertTrue(out['ok'], out)
-        self.assertEqual(out['result'], f'updated v1.0.0 -> {RELEASE_TAG}')
-        self.assertEqual(self.installed_tag(), RELEASE_TAG)
-        self.assertTrue((self.install / 'rollback' / 'previous').is_dir())
-        self.assertFalse((self.install / 'rollback' / 'incoming').exists())
-        record = self.candidate_record()
-        self.assertIsNotNone(record['pending'])  # transition pending during the health window
-        self.assertFalse(record['db_exists'])    # no controller.db before commit
-        self.assertIsNone(record['error'])       # this release's candidate gate passes
-        self.assertFalse((self.install / 'state' / 'controller.db').exists())
+    def install_snapshot(self) -> dict:
+        """Everything a refused update must leave alone: program bytes, state bytes, history and the service."""
+        programs = {p.name: p.read_bytes() for p in sorted(self.install.iterdir())
+                     if p.is_file() and p.name not in self.LOCK_NAMES}
+        history = self.install / 'updates' / 'history.json'
+        tree = sorted(str(p.relative_to(self.install)) for p in self.install.rglob('*')
+                      if p.name not in self.LOCK_NAMES and p.relative_to(self.install).parts[0] != 'updates')
+        return {'programs': programs, 'state': state_bytes(self.install / 'state'),
+                'history': history.read_bytes() if history.exists() else None, 'tree': tree}
 
-    def assert_activates_after_commit(self, *, projects: list[str]):
-        """After the v1.0.0 updater returned and its lock is released: this release activates from the legacy state."""
-        import storage
-        self.assertIsNone(storage.transition_pending(self.install))  # the lock is released, nothing is pending
-        proc = driver('activate', str(self.release), str(self.install), home=self.home)
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        view = json.loads(proc.stdout.strip().splitlines()[-1])
-        self.assertTrue((self.install / 'state' / storage.DB_NAME).exists())
-        self.assertIn(view['user_version'], storage.SCHEMA_READ_WRITE)
-        self.assertEqual(view['projects'], projects)
-        if projects:
-            self.assertIn(['alpha', 'issue', 42, 'ci', 'https://github.com/example-owner/alpha/issues/42'], view['tasks'])
-        for name in ('ai-cooldown.json', 'projects/alpha/cycle.json', 'projects/alpha/retries.json'):
-            self.assertFalse((self.install / 'state' / name).exists(), f'legacy {name} was not retired')
+    def assert_refused_before_any_stop(self, *, active: bool, before: dict):
+        """The v1.0.0 updater refuses the schema-2 PROGRAM.json in program_set, before drain or stop.
 
-    def assert_restored_v1(self, out: dict, before: dict):
+        Replaces eight success/failure/interruption tests (#127 slice 2a): with schema 2 the v1.0.0 updater can
+        no longer reach its install, so those scenarios are covered by the current updater's tests (see the
+        scenario mapping is in the #127 slice 2a report; the covering tests are in tests/test_lifecycle_update.py,
+        tests/test_lifecycle_recover.py, tests/test_lifecycle_rollback_crash.py and tests/test_controller_candidate.py).
+        """
+        out = self.run_v1_update(active=active)
         self.assertFalse(out['ok'], out)
-        self.assertIn('previous v1.0.0 restored', out['error'])
+        self.assertIn('PROGRAM.json is not schema 1 with exactly executable/data/dirs', out['error'])
+        self.assertEqual(out['active'], active)  # the service is exactly as it was: never stopped, never started
+        self.assertEqual(self.install_snapshot(), before)
         self.assertEqual(self.installed_tag(), 'v1.0.0')
         self.assertFalse((self.install / 'rollback' / 'incoming').exists())
-        self.assertFalse((self.install / 'state' / 'controller.db').exists())
-        self.assertEqual(state_bytes(self.install / 'state'), before)
+        self.assertFalse((self.install / 'updates' / 'transition.json').exists())
 
-    def test_success_with_active_service_commits_and_candidate_sees_pending(self):
-        out = self.run_v1_update(active=True)
-        self.assert_committed_candidate_view(out)
-        self.assertTrue(out['active'])  # the service the v1.0.0 updater restarted
-        self.assertEqual(state_bytes(self.install / 'state'), self.legacy_bytes)  # legacy state untouched
-        self.assert_activates_after_commit(projects=['alpha', 'beta', 'gamma'])
+    def test_v1_0_0_updater_refuses_a_schema_2_release_before_any_stop_with_active_service(self):
+        before = self.install_snapshot()
+        self.assert_refused_before_any_stop(active=True, before=before)
 
-    def test_success_with_stopped_service_commits_and_never_starts_it(self):
-        out = self.run_v1_update(active=False)
-        self.assert_committed_candidate_view(out)
-        self.assertFalse(out['active'])  # a stopped service is checked, never started
-        self.assert_activates_after_commit(projects=['alpha', 'beta', 'gamma'])
-
-    def test_no_work_install_with_empty_projects_commits_and_activates(self):
-        # No configured or legacy project: activation must still build, import nothing and retire nothing.
-        shutil.rmtree(self.install / 'state' / 'projects')
-        (self.install / 'state' / 'projects').mkdir()
-        config = json.loads((self.install / 'config.json').read_text())
-        config['projects'] = []
-        (self.install / 'config.json').write_text(json.dumps(config))
-        out = self.run_v1_update(active=True)
-        self.assert_committed_candidate_view(out)
-        self.assert_activates_after_commit(projects=[])
-
-    def test_failed_migration_restores_v1_and_leaves_legacy_bytes_alone(self):
-        cycle = self.install / 'state' / 'projects' / 'alpha' / 'cycle.json'
-        cycle.write_bytes(b'')  # truncated authoritative file: the candidate's dry run must refuse
-        before = state_bytes(self.install / 'state')
-        out = self.run_v1_update(active=True)
-        self.assert_restored_v1(out, before)
-        self.assertIsNotNone(self.candidate_record()['error'])  # this release's dry run refused the legacy state
-
-    def run_v1_update_killed(self, kill: str) -> None:
-        proc = driver('update', json.dumps({
-            'fixture': str(FIXTURE), 'install': str(self.install), 'dist': str(self.dist),
-            'release': str(self.release), 'probes': str(self.probes), 'tag': RELEASE_TAG,
-            'commit': self.release_commit, 'archive': ra.ARCHIVE_NAME.format(tag=RELEASE_TAG),
-            'active': True, 'health': 'pass', 'kill': kill}), home=self.home)
-        self.assertEqual(proc.returncode, 7, proc.stderr)  # the hard exit the driver takes at the kill point
-
-    def recover_through_cli(self, *, expect_error: str | None = None) -> dict:
-        """`update --recover --install-root <install>` through onboarding.main, with the service and check stubbed."""
-        proc = driver('recover', str(self.install), json.dumps({'expect_error': expect_error}), home=self.home)
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        return json.loads(proc.stdout.strip().splitlines()[-1])
-
-    def assert_interrupted(self):
-        import storage
-        self.assertIsNotNone(storage.transition_pending(self.install))  # the new controller stays a candidate
-        self.assertFalse((self.install / 'state' / storage.DB_NAME).exists())
-
-    def assert_recovered_to_v1(self):
-        import storage
-        self.assertEqual(self.installed_tag(), 'v1.0.0')
-        self.assertFalse((self.install / 'rollback' / 'incoming').exists())
-        self.assertIsNone(storage.transition_pending(self.install))
-        self.assertFalse((self.install / 'state' / storage.DB_NAME).exists())
-        self.assertEqual(state_bytes(self.install / 'state'), self.legacy_bytes)
-
-    def test_staged_interruption_recovers_through_the_cli_and_a_second_run_has_nothing_to_do(self):
-        self.run_v1_update_killed('staged')
-        self.assert_interrupted()
-        self.assertEqual(self.recover_through_cli(), {'ok': True})
-        self.assert_recovered_to_v1()
-        again = self.recover_through_cli(expect_error='nothing to recover')
-        self.assertEqual((again['ok'], again['expected']), (False, True), again)
-
-    def test_health_window_interruption_recovers_through_the_cli_and_a_second_run_has_nothing_to_do(self):
-        self.run_v1_update_killed('health')
-        self.assert_interrupted()
-        self.assertEqual(self.recover_through_cli(), {'ok': True})
-        self.assert_recovered_to_v1()
-        again = self.recover_through_cli(expect_error='nothing to recover')
-        self.assertEqual((again['ok'], again['expected']), (False, True), again)
-
-    def test_commit_interruption_recovers_through_the_cli_and_a_second_run_has_nothing_to_do(self):
-        self.run_v1_update_killed('commit')
-        self.assert_interrupted()
-        self.assertEqual(self.recover_through_cli(), {'ok': True})
-        self.assert_recovered_to_v1()
-        again = self.recover_through_cli(expect_error='nothing to recover')
-        self.assertEqual((again['ok'], again['expected']), (False, True), again)
-
-    def test_failed_health_restores_v1_and_leaves_legacy_bytes_alone(self):
-        before = state_bytes(self.install / 'state')
-        out = self.run_v1_update(active=True, health='fail')
-        self.assert_restored_v1(out, before)
-        self.assertTrue(out['active'])  # v1.0.0 restarted the restored release
+    def test_v1_0_0_updater_refuses_a_schema_2_release_before_any_stop_with_stopped_service(self):
+        before = self.install_snapshot()
+        self.assert_refused_before_any_stop(active=False, before=before)
 
 
 if __name__ == '__main__':

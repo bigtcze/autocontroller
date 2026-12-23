@@ -21,7 +21,7 @@ from fastapi import Depends, FastAPI, Query, Request
 from fastapi import Path as ApiPath
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 import management as mgmt
 
@@ -450,6 +450,38 @@ class SettingsOut(_Out):
 class ApplyLaunchOut(_Out):
     unit: str
     started: bool
+
+
+class UpdateIn(BaseModel):
+    # The exact stable tag the user confirmed in the GUI; the management layer validates it again (vX.Y.Z only).
+    tag: str = Field(min_length=1, max_length=64)
+
+
+class RollbackIn(BaseModel):
+    # An explicit choice from the confirmed dialog; never inferred. True puts the previous release's state copy back.
+    # StrictBool: only a JSON true/false is accepted. Lax mode would coerce "yes" or 1 to True and start a state restore.
+    restore_state: StrictBool
+
+
+class UpdateLaunchOut(_Out):
+    unit: str
+    started: bool
+
+
+class UpdatesStatusOut(_Out):
+    installed: dict[str, Any]
+    rollback: dict[str, Any]
+    update_unit: dict[str, Any]
+    lock_held: bool
+    transition_pending: bool
+    record: dict[str, Any] | None
+    recovery: str | None
+
+
+class UpdatesAvailableOut(_Out):
+    installed: str | None
+    available: dict[str, Any] | None
+    reason: str | None
 
 
 class OnboardingIn(BaseModel):
@@ -1048,6 +1080,28 @@ def create_app(install_root: Path, web: dict) -> FastAPI:
               responses={**ERR_UNAUTH, **ERR_MUTATION, **ERR_BUSY, **ERR_RUNTIME})
     def apply_post(session: Annotated[dict, Depends(_require_csrf)]):
         return _call(mgmt.apply_launch, root)
+
+    # #127 slice 3: AutoController's own update and rollback (the CLI runs in a transient unit). Reads are split: the
+    # local status never waits on GitHub, and the live release read is its own route (the GUI polls only the status).
+    @app.get(f'{API_PREFIX}/updates/status', dependencies=[Depends(_require_session)],
+             response_model=UpdatesStatusOut, responses={**ERR_UNAUTH})
+    def updates_status_get():
+        return _call(mgmt.updates_status, root)
+
+    @app.get(f'{API_PREFIX}/updates/available', dependencies=[Depends(_require_session)],
+             response_model=UpdatesAvailableOut, responses={**ERR_UNAUTH})
+    def updates_available_get():
+        return _call(mgmt.updates_available, root)
+
+    @app.post(f'{API_PREFIX}/updates/update', status_code=202, response_model=UpdateLaunchOut,
+              responses={**ERR_UNAUTH, **ERR_MUTATION, **ERR_BUSY, **ERR_RUNTIME, **ERR_SETTINGS})
+    def updates_update_post(body: UpdateIn, session: Annotated[dict, Depends(_require_csrf)]):
+        return _call(mgmt.update_launch, root, body.tag)
+
+    @app.post(f'{API_PREFIX}/updates/rollback', status_code=202, response_model=UpdateLaunchOut,
+              responses={**ERR_UNAUTH, **ERR_MUTATION, **ERR_BUSY, **ERR_RUNTIME, **ERR_SETTINGS})
+    def updates_rollback_post(body: RollbackIn, session: Annotated[dict, Depends(_require_csrf)]):
+        return _call(mgmt.rollback_launch, root, body.restore_state)
 
     @app.post(f'{API_PREFIX}/onboarding', status_code=202, response_model=OnboardingLaunchOut,
               responses={**ERR_UNAUTH, **ERR_MUTATION, **ERR_BUSY, **ERR_RUNTIME, **ERR_BODY})

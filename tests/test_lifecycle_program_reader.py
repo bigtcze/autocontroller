@@ -46,18 +46,28 @@ class StagedReaderTest(Tree):
         with self.assertRaisesRegex(lc.LifecycleError, 'unreadable'):
             lc.staged_program(self.tree)
 
-    def test_wrong_schema_or_extra_key_is_refused(self):
-        for text in (release_json(schema=2), json.dumps({'schema': 1, 'executable': [], 'data': []}),
+    def test_schema_2_is_accepted_and_reads_the_same_three_lists(self):
+        # #127 V2: release_artifacts writes schema 2 with the same lists. Schema 1 (v1.0.0 to v1.1.1) stays accepted.
+        for schema in (1, 2):
+            with self.subTest(schema=schema):
+                self.write('PROGRAM.json', release_json(schema=schema))
+                program = lc.staged_program(self.tree)
+                self.assertEqual(program['executable'], ra.EXECUTABLE_PROGRAM_FILES)
+                self.assertEqual(program['data'], ra.DATA_PROGRAM_FILES)
+                self.assertEqual(program['dirs'], ra.DATA_PROGRAM_DIRS)
+
+    def test_unknown_schema_or_extra_key_is_refused(self):
+        for text in (release_json(schema=3), release_json(schema=0), json.dumps({'schema': 1, 'executable': [], 'data': []}),
                      release_json(extra=[])):
             with self.subTest(text=text[:40]):
                 self.write('PROGRAM.json', text)
-                with self.assertRaisesRegex(lc.LifecycleError, 'schema 1'):
+                with self.assertRaisesRegex(lc.LifecycleError, 'schema 1 or 2'):
                     lc.staged_program(self.tree)
 
     def test_a_program_json_with_a_foreign_shape_is_refused_as_a_staged_release(self):
         # The snapshot record is SNAPSHOT.json and never reaches this reader; any other shape is refused here.
         self.write('PROGRAM.json', json.dumps({'absent': [], 'program': {'executable': [], 'data': [], 'dirs': []}}))
-        with self.assertRaisesRegex(lc.LifecycleError, 'schema 1'):
+        with self.assertRaisesRegex(lc.LifecycleError, 'schema 1 or 2'):
             lc.staged_program(self.tree)
 
     def test_valid_release_json_is_read_with_json_and_nothing_is_imported(self):

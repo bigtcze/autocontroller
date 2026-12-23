@@ -28,6 +28,8 @@ import controller_db as cdb
 import e2e_github
 import management as mgmt
 import memory
+import managed_runtime
+import native_agents
 import storage
 
 LOCK = rr.mr.load_lock(rr.ROOT)
@@ -457,6 +459,93 @@ class InterruptOwnedTests(_Base):
 
 
 class ResumeTests(_Base):
+    def _no_model_root(self):
+        """A managed config with no role row and no top-level default model (the operator has not assigned one)."""
+        self.rt.set_roles({})
+        config = self.rt.state / 'config' / 'opencode.json'
+        doc = json.loads(config.read_text(encoding='utf-8'))
+        doc.pop('model', None)
+        config.write_text(json.dumps(doc), encoding='utf-8')
+        self.rt.start()
+        _seed_owned_task(self.rt)
+
+    def test_a_role_without_a_model_is_refused_before_any_marker_session_or_request(self):
+        # #127 slice 2 B1 (replaces the eb0e5a3 fallback tests, which pinned the built-in model as expected).
+        # No role row and no default model: the wrapper refuses before any marker, session or model request.
+        self._no_model_root()
+        self.rt.fixture.script({'text': 'NEVER-REQUESTED'})
+        result = self.rt.wrapper(title='NM', prompt='long task')
+        self.assertEqual(result.returncode, managed_runtime.PAUSE_EXIT, result.stdout + result.stderr)
+        self.assertIn('native roles without a model', result.stdout + result.stderr)
+        self.assertEqual(len(self.rt.fixture.requests), 0, 'no request reached the fixture')
+        self.assertIsNone(cdb.read_marker(self.rt.base, 'alpha'), 'the refusal writes no marker')
+        roots = [s for s in _data(self.rt, '/api/session') if s['title'].startswith('NM [guard:')]
+        self.assertEqual(roots, [], 'the refusal creates no guarded root session')
+
+    def test_a_role_without_a_model_resumes_after_assignment_and_a_restart(self):
+        # The operator assigns every role's model and restarts the runtime; the next run succeeds in a new root.
+        self._no_model_root()
+        self.rt.fixture.script({'text': 'NEVER-REQUESTED'})
+        refused = self.rt.wrapper(title='NM', prompt='long task')
+        self.assertEqual(refused.returncode, managed_runtime.PAUSE_EXIT, refused.stdout + refused.stderr)
+        store = storage.Store(self.rt.base / storage.DB_NAME)
+        try:
+            with store.write() as tx:
+                for role in native_agents.ROLES:
+                    tx.set_role_model(role, 'fixture/fixture', None)  # the operator's `roles set`
+        finally:
+            store.close()
+        self.rt.stop()
+        self.rt.start()
+        self.rt.fixture.script({'text': 'RECOVERED {NONCE}'})
+        rerun = self.rt.wrapper(title='NM', prompt='long task')
+        self.assertEqual(rerun.returncode, 0, rerun.stdout + rerun.stderr)
+        self.assertGreater(len(self.rt.fixture.requests), 0, 'the assigned run reached the fixture')
+        marker = cdb.read_marker(self.rt.base, 'alpha')
+        self.assertEqual(marker['status'], 'settled', 'the wrapper leaves the settled marker for the controller to release')
+        roots = [s for s in _data(self.rt, '/api/session') if s['title'].startswith('NM [guard:')]
+        self.assertEqual([s['id'] for s in roots], [marker['session_id']], 'one root, and it is the one that ran')
+
+    def test_one_unassigned_non_orchestrator_role_refuses_the_run(self):
+        # All five roles count: the orchestrator delegates, so a fixer with no model blocks the whole run.
+        self.rt.set_roles({role: ('fixture/fixture', None) for role in native_agents.ROLES if role != 'fixer'})
+        config = self.rt.state / 'config' / 'opencode.json'
+        doc = json.loads(config.read_text(encoding='utf-8'))
+        doc.pop('model', None)  # set_roles writes rows only; the fixture's default model would cover fixer
+        config.write_text(json.dumps(doc), encoding='utf-8')
+        self.rt.start()
+        _seed_owned_task(self.rt)
+        self.rt.fixture.script({'text': 'NEVER-REQUESTED'})
+        result = self.rt.wrapper(title='NU', prompt='long task')
+        self.assertEqual(result.returncode, managed_runtime.PAUSE_EXIT, result.stdout + result.stderr)
+        self.assertIn('fixer', result.stdout + result.stderr)
+        self.assertEqual(len(self.rt.fixture.requests), 0, 'no request reached the fixture')
+        self.assertIsNone(cdb.read_marker(self.rt.base, 'alpha'))
+
+    def test_a_default_model_in_the_managed_config_covers_every_role(self):
+        # No role rows, but a top-level default model: every role falls back to it by the operator's choice, so the
+        # run is not refused.
+        self.rt.set_roles({})
+        config = self.rt.state / 'config' / 'opencode.json'
+        doc = json.loads(config.read_text(encoding='utf-8'))
+        doc['model'] = 'fixture/fixture'
+        config.write_text(json.dumps(doc), encoding='utf-8')
+        self.rt.start()
+        _seed_owned_task(self.rt)
+        self.rt.fixture.script({'text': 'DEFAULT-OK {NONCE}'})
+        result = self.rt.wrapper(title='DM', prompt='long task')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn('native roles without a model', result.stdout + result.stderr)
+
+    def test_an_unreadable_controller_database_refuses_the_run_before_any_request(self):
+        # The gate fails closed: a database it cannot read is not treated as all roles assigned.
+        self._no_model_root()
+        (self.rt.base / 'controller.db').write_bytes(b'not a sqlite database')
+        self.rt.fixture.script({'text': 'NEVER-REQUESTED'})
+        result = self.rt.wrapper(title='UD', prompt='long task')
+        self.assertEqual(result.returncode, 78, result.stdout + result.stderr)
+        self.assertEqual(len(self.rt.fixture.requests), 0, 'no request reached the fixture')
+
     def test_interrupted_guarded_run_recovers_in_the_same_session_after_a_runtime_restart(self):
         self.rt.set_roles({'orchestrator': ('fixture/fixture-alt', 'high')})
         self.rt.start()
@@ -1413,7 +1502,7 @@ REPO_B = 'example-owner/beta'
 
 
 class MemoryBrowserEngramTests(unittest.TestCase):
-    """The operator memory browser (issue #137) against the pinned Engram 3.7.2 serving a real store: server-side
+    """The operator memory browser (issue #137) against the pinned Engram 3.9.0 serving a real store: server-side
     pagination, scope isolation, validation, locked edit and delete, and the agent-facing search after a delete."""
 
     def setUp(self):

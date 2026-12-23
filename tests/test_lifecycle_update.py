@@ -10,17 +10,20 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 import lifecycle as lc  # noqa: E402
 import release_artifacts as ra  # noqa: E402
+import storage  # noqa: E402
 import release_fixture as rf  # noqa: E402
 
 REPO = 'example-owner/autocontroller'
@@ -123,11 +126,12 @@ class FakeService:
             return {'ActiveState': 'active', 'SubState': 'running', 'MainPID': self.pid, 'NRestarts': self.restarts}
         return {'ActiveState': 'inactive', 'SubState': 'dead', 'MainPID': 0, 'NRestarts': self.restarts}
 
-    def stop(self):
+    def stop(self, units=None):
+        # `units` is the unit set of the tree being stopped (#127 2b). The fake models only the controller's state.
         self.verbs.append('stop')
         self.active = False
 
-    def start(self) -> bool:
+    def start(self, units=None) -> bool:
         self.verbs.append('start')
         if self.installed_tag() in self.fail_start_for:
             return False
@@ -171,7 +175,7 @@ class FakeGitHub:
             runtime = self._runtime_for(commit)
         out = self.dist / tag
         out.mkdir(parents=True, exist_ok=True)
-        ra.build(self.repo_dir, tag, commit, out)
+        ra.build(self.repo_dir, tag, commit, out, rf.web_dist(self.dist / f'web-dist-{tag}'))
         assets = []
         for name in (ra.ARCHIVE_NAME.format(tag=tag), 'SHA256SUMS'):
             digest = hashlib.sha256((out / name).read_bytes()).hexdigest()
@@ -245,6 +249,7 @@ class World:
         self.state_dir.mkdir(mode=0o700)
         self.clock = FakeClock()
         self.service = FakeService(self.install)
+        self.transient_states: dict[str, str] = {}  # decision 1: per-transient-unit ActiveState (default inactive)
         self.on_sleep = None  # optional test hook, called on every virtual sleep
         git(self.src_repo, 'init', '-q', '-b', 'main')
         self.commits = {}
@@ -259,8 +264,17 @@ class World:
     def cleanup(self):
         self._tmp.cleanup()
 
+    def transient_aware_unit_state(self, unit: str = lc.UNIT, timeout: float = 120) -> dict:
+        """lc.unit_state stand-in: the controller unit follows FakeService; a transient unit reads as inactive unless a
+        test sets self.transient_states[unit] (decision 1: an apply or onboarding unit that is loaded refuses)."""
+        if unit == lc.UNIT:
+            return self.service.unit_state()
+        state = self.transient_states.get(unit, 'inactive')
+        return {'ActiveState': state, 'SubState': 'dead', 'MainPID': 0, 'NRestarts': 0}
+
     def _commit(self, text: str, *, storage_text: str | None = None, drop_storage: bool = False,
-                runtime_lock: dict | None = None, v1_runtime: bool = False) -> str:
+                runtime_lock: dict | None = None, v1_runtime: bool = False,
+                controller_only_units: bool = False) -> str:
         """Commit the program set. storage_text replaces storage.py; drop_storage removes it (a JSON-only tree).
 
         By default a release ships a runtime lock of fake archives (runtime_packages(text)). Every archive the World
@@ -273,12 +287,25 @@ class World:
                 # A release must declare real lists, so the staged set can be read and validated.
                 text = (ROOT / 'release_artifacts.py').read_text(encoding='utf-8')
                 if drop_storage:  # a JSON-only release does not declare storage.py in its own program list
-                    text = text.replace("'lifecycle.py', 'storage.py', 'install.sh'", "'lifecycle.py', 'install.sh'")
+                    before_storage = text
+                    # The list wraps: storage.py and state_copy.py end one line, install.sh starts the next.
+                    text = text.replace("'lifecycle.py', 'storage.py', 'state_copy.py',\n",
+                                        "'lifecycle.py', 'state_copy.py',\n", 1)
+                    if text == before_storage:
+                        raise AssertionError('drop_storage did not find storage.py in the committed lists')
                 if v1_runtime:  # the pre-lock program list: its PROGRAM.json declares no runtime.lock.json
                     before_lock = text
                     text = text.replace("'runtime.lock.json', 'LICENSE'", "'LICENSE'")
                     if text == before_lock:
                         raise AssertionError('v1_runtime did not find runtime.lock.json in the committed lists')
+                if controller_only_units:  # the v1.1.x shape (#127 2b): no runtime or web unit in the program set
+                    before_units = text
+                    # The list wraps across lines, so each unit name is removed with its separator wherever it sits.
+                    for unit in ('autocontroller-runtime.service', 'autocontroller-web.service'):
+                        text = re.sub(rf"'{re.escape(unit)}',\s*", '', text)
+                    if text == before_units or "'autocontroller-runtime.service'" in text \
+                            or "'autocontroller-web.service'" in text:
+                        raise AssertionError('controller_only_units did not find the runtime and web units')
                 (self.src_repo / name).write_text(text)
                 continue
             if name == 'storage.py' and drop_storage:
@@ -292,8 +319,12 @@ class World:
         for name in ra.DATA_PROGRAM_FILES:
             if name == 'runtime.lock.json':
                 continue  # a lock is JSON and only present when runtime_lock is given (below)
+            if controller_only_units and name in ('autocontroller-runtime.service', 'autocontroller-web.service'):
+                continue  # the v1.1.x shape ships no runtime or web unit file (#127 2b)
             (self.src_repo / name).write_text(f'{name} {text}\n')
         for name in ra.DATA_PROGRAM_DIRS:
+            if name == ra.WEB_PROGRAM_DIR:
+                continue  # the compiled GUI is supplied to the build (rf.web_dist), never the source tree's web/
             (self.src_repo / name).mkdir(exist_ok=True)
             (self.src_repo / name / 'marker.txt').write_text(f'{name} {text}\n')
         # Git keeps files from earlier commits, so every release removes or writes its own lock explicitly.
@@ -329,7 +360,7 @@ class World:
         """
         dist = self.dist / tag
         dist.mkdir(parents=True, exist_ok=True)
-        ra.build(self.src_repo, tag, commit, dist)
+        ra.build(self.src_repo, tag, commit, dist, rf.web_dist(self.dist / f'web-dist-{tag}'))
         ra.verify(dist, tag, commit)
         seed = self.install / '.seed'
         shutil.rmtree(seed, ignore_errors=True)
@@ -383,15 +414,33 @@ class Base(unittest.TestCase):
         self.addCleanup(self.world.cleanup)
         self.service = self.world.service
         saved = {n: getattr(lc, n) for n in ('service_active', 'unit_state', 'stop_service', 'start_service',
-                                             'process_start_ticks', '_try_restart_web', '_enable_new_web_unit')}
+                                             'process_start_ticks', '_try_restart_web', '_enable_new_web_unit',
+                                             '_daemon_reload')}
         self.addCleanup(lambda: [setattr(lc, n, v) for n, v in saved.items()])
         lc.service_active = self.service.is_active
-        lc.unit_state = self.service.unit_state  # N1: no fixture may reach the real systemctl show
+        lc.unit_state = self.world.transient_aware_unit_state  # N1: no fixture may reach the real systemctl show
         lc.stop_service = self.service.stop
         lc.start_service = self.service.start
         lc.process_start_ticks = fake_start_ticks  # startup readiness: no fixture reads the real /proc
         lc._try_restart_web = lambda: None  # NB2: no fixture reaches the real systemctl try-restart
         lc._enable_new_web_unit = lambda: []  # item 3: no fixture reaches the real daemon-reload or enable
+        lc._daemon_reload = lambda: None  # 2b: no fixture reaches the real `systemctl --user daemon-reload`
+        self.enabled_units: list[str] = []  # 2b: runtime enables are recorded, never run; web keeps its own stub
+        self.enable_verbs: list[tuple[str, str]] = []  # #127 R7: (verb, unit) for each runtime enable
+        real_enable_units = lc._enable_new_units
+
+        def record_enable(names, *, service_active=True):
+            # #127 R7: the verb the real code would run is recorded (enable --now only for an active service).
+            warnings = []
+            for name in names:
+                if name == lc.WEB_UNIT:
+                    warnings.extend(lc._enable_new_web_unit())
+                else:
+                    self.enabled_units.append(name)
+                    self.enable_verbs.append(('enable --now' if service_active else 'enable', name))
+            return warnings
+        lc._enable_new_units = record_enable
+        self.addCleanup(setattr, lc, '_enable_new_units', real_enable_units)
 
     def update(self, **kw):
         return lc.update(self.world.install, REPO, **self.world.update_kw(**kw))
@@ -429,9 +478,9 @@ class UpdateTest(Base):
         seen = {}
         original = self.service.start
 
-        def spy():
+        def spy(units=None):
             seen['request'] = (self.world.state_dir / lc.DRAIN_REQUEST).exists()
-            return original()
+            return original(units)
         lc.start_service = spy
         self.update()
         self.assertFalse(seen['request'], 'drain.request must be gone before start')
@@ -639,6 +688,243 @@ class UpdateTest(Base):
         self.assertEqual(self.world.tag(), 'v1.0.0')
 
 
+class V2FloorTest(Base):
+    """#127 V2 item 2: `update --install-root` (enforce_v2_floor) refuses an installed release older than v1.1.0
+    before any stop. The library default (enforce_v2_floor False) keeps the existing v1.0.0 -> v1.1.0 path."""
+
+    def test_v1_0_0_install_is_refused_before_any_stop_and_changes_nothing(self):
+        with self.assertRaisesRegex(lc.LifecycleError, 'older than v1.1.0; update to v1.1.x first'):
+            self.update(tag='v1.1.0', enforce_v2_floor=True)
+        self.assertEqual(self.service.verbs, [])
+        self.assertEqual(self.world.tag(), 'v1.0.0')
+        self.assertFalse((self.world.install / 'updates' / 'history.json').exists())
+        self.assertFalse((self.world.install / 'rollback' / 'previous').exists())
+        self.assertFalse((self.world.install / 'rollback' / 'incoming').exists())
+        self.assertFalse((self.world.install / 'updates' / 'transition.json').exists())
+
+    def test_library_default_still_updates_v1_0_0_to_v1_1_0(self):
+        self.assertIn('v1.0.0 -> v1.1.0', self.update(tag='v1.1.0'))
+        self.assertEqual(self.world.tag(), 'v1.1.0')
+
+    def test_v1_1_0_install_passes_the_floor_and_updates(self):
+        self.world.install_version('v1.1.0', self.world.commits['v1.1.0'])
+        self.world.gh.publish('v1.2.0', self.world.commits['v1.1.0'])
+        self.assertIn('v1.1.0 -> v1.2.0', self.update(tag='v1.2.0', enforce_v2_floor=True))
+        self.assertEqual(self.world.tag(), 'v1.2.0')
+
+    def test_unreadable_installed_version_refuses_before_any_stop(self):
+        self.world.install_version('v1.1.0', self.world.commits['v1.1.0'])
+        (self.world.install / 'VERSION').write_text('{not json')
+        with self.assertRaisesRegex(lc.LifecycleError, 'installed VERSION is unreadable'):
+            self.update(tag='v1.1.0', enforce_v2_floor=True)
+        self.assertEqual(self.service.verbs, [])
+
+    def test_a_v2_target_is_refused_from_v1_0_x_without_the_flag(self):
+        # #127 V2 item 4: the floor follows the incoming release, so plain `update` to V2 cannot skip v1.1.x.
+        self.world.gh.publish('v2.0.0', self.world.commits['v1.1.0'])
+        with self.assertRaisesRegex(lc.LifecycleError, 'older than v1.1.0; update to v1.1.x first'):
+            self.update(tag='v2.0.0')
+        self.assertEqual(self.service.verbs, [])
+        self.assertEqual(self.world.tag(), 'v1.0.0')
+
+    def test_a_v1_1_to_v2_update_always_says_what_migrates_and_what_does_not(self):
+        # #127 slice 2 step 3: the migration section is printed on every V1.1 -> V2 update, with or without
+        # --retire-legacy-sessions. It never claims the OMO import succeeded.
+        self.world.install_version('v1.1.0', self.world.commits['v1.1.0'])
+        self.world.gh.publish('v2.0.0', self.world.commits['v1.1.0'])
+        result = self.update(tag='v2.0.0')
+        self.assertIn('v1.1.0 -> v2.0.0', result)
+        self.assertIn('migration to V2 (see docs/MIGRATION.md)', result)
+        self.assertIn('kept: projects, settings, checkpoints and memory', result)
+        self.assertIn('role models and variants are imported from the OMO Slim config at the first start', result)
+        self.assertIn('NOT migrated: provider sign-in, personal MCP servers and OpenCode session history', result)
+        self.assertIn('your personal OpenCode and OMO configuration was not changed', result)
+        self.assertIn('state/web/setup-token', result)
+        self.assertIn('autocontroller status', result)
+        self.assertNotIn('imported successfully', result)
+        self.assertNotIn('import succeeded', result)
+
+    def test_the_migration_section_names_the_setup_token_path_only_not_its_value(self):
+        self.world.install_version('v1.1.0', self.world.commits['v1.1.0'])
+        self.world.gh.publish('v2.0.0', self.world.commits['v1.1.0'])
+        token_path = self.world.install / 'state' / 'web' / 'setup-token'
+        token_path.parent.mkdir(parents=True, exist_ok=True)
+        token_path.write_text('SECRET-TOKEN-VALUE\n', encoding='utf-8')
+        result = self.update(tag='v2.0.0')
+        self.assertIn('state/web/setup-token', result)
+        self.assertNotIn('SECRET-TOKEN-VALUE', result)
+
+    def test_a_v1_0_to_v1_1_update_shows_no_migration_section(self):
+        # The section is for the V2 target only: a v1.x -> v1.x update keeps its existing result.
+        result = self.update(yes=True)
+        self.assertIn('v1.0.0 -> v1.1.0', result)
+        self.assertNotIn('migration to V2', result)
+
+    def test_a_v2_target_is_allowed_from_v1_1_x_without_the_flag(self):
+        self.world.install_version('v1.1.0', self.world.commits['v1.1.0'])
+        self.world.gh.publish('v2.0.0', self.world.commits['v1.1.0'])
+        self.assertIn('v1.1.0 -> v2.0.0', self.update(tag='v2.0.0'))
+        self.assertEqual(self.world.tag(), 'v2.0.0')
+
+    def test_a_v2_target_refuses_when_the_installed_version_is_missing(self):
+        # Fail closed: no VERSION means the installed release cannot be established, so it is treated as pre-V2.
+        self.world.gh.publish('v2.0.0', self.world.commits['v1.1.0'])
+        (self.world.install / 'VERSION').unlink()
+        with self.assertRaisesRegex(lc.LifecycleError, 'installed VERSION is unreadable'):
+            self.update(tag='v2.0.0')
+        self.assertEqual(self.service.verbs, [])
+
+
+class EngramPinGateTest(Base):
+    """#127 V2 item 4: refuse before any stop when state/memory/active.json names an Engram newer than the target
+    release's runtime.lock.json pin. The World's releases pin Engram v3.9.0 (release_fixture.VERSIONS)."""
+
+    def set_active(self, version):
+        path = self.world.install / 'state' / 'memory' / 'active.json'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({'generation': 'gen-0123456789abcdef', 'version': version}))
+
+    def test_active_engram_newer_than_the_target_pin_refuses_before_any_stop(self):
+        self.set_active('v3.10.0')
+        with self.assertRaisesRegex(lc.LifecycleError, 'Engram v3.10.0 is active but v1.1.0 pins Engram v3.9.0'):
+            self.update(tag='v1.1.0')
+        self.assertEqual(self.service.verbs, [])
+        self.assertEqual(self.world.tag(), 'v1.0.0')
+        self.assertFalse((self.world.install / 'updates' / 'history.json').exists())
+        self.assertFalse((self.world.install / 'rollback' / 'incoming').exists())
+
+    def test_the_comparison_is_numeric_not_textual(self):
+        # Against the pin v3.9.0 these are textually smaller ('1' sorts before '9') and numerically newer. v3.9.10 is
+        # not usable here: as a string it is larger than v3.9.0, so it would not test the textual-order mistake.
+        for version in ('v3.10.0', 'v3.11.0'):
+            with self.subTest(version=version):
+                self.set_active(version)
+                with self.assertRaisesRegex(lc.LifecycleError, f'Engram {version} is active'):
+                    self.update(tag='v1.1.0')
+                self.assertEqual(self.service.verbs, [])
+
+    def test_active_engram_equal_to_or_older_than_the_pin_is_allowed(self):
+        stage_dir = tempfile.TemporaryDirectory(prefix='engram-gate-')  # the gate reads only the staged lock
+        self.addCleanup(stage_dir.cleanup)
+        stage_src = Path(stage_dir.name)
+        (stage_src / 'runtime.lock.json').write_text(json.dumps({'components': {'engram': {'tag': 'v3.7.2'}}}))
+        for version in ('v3.7.2', 'v3.6.9'):
+            with self.subTest(version=version):
+                self.set_active(version)
+                lc.engram_pin_gate(self.world.install, stage_src, 'v1.1.0')  # no raise: allowed
+        self.assertIn('v1.0.0 -> v1.1.0', self.update(tag='v1.1.0'))  # and the real update path too
+
+    def test_active_v3_8_0_and_v3_9_0_are_accepted_by_the_real_runtime_lock(self):
+        # The reason for the v3.9.0 pin: V1.1.1 always installs the latest Engram, so real hosts run v3.8.0 or v3.9.0.
+        # This reads the checkout's own runtime.lock.json (not a fixture), so it fails if the pin goes back to v3.7.2.
+        # Not a tag equality check: it must keep passing on later pin bumps, as long as the pin is at least v3.9.0.
+        for version in ('v3.8.0', 'v3.9.0'):
+            with self.subTest(version=version):
+                self.set_active(version)
+                try:
+                    lc.engram_pin_gate(self.world.install, ROOT, 'v2.0.0')
+                except lc.LifecycleError as exc:
+                    self.fail(f'the real runtime.lock.json refuses active {version}: {exc}')
+
+    def test_unreadable_active_json_refuses_before_any_stop(self):
+        path = self.world.install / 'state' / 'memory' / 'active.json'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('{not json')
+        with self.assertRaisesRegex(lc.LifecycleError, 'names no readable Engram version'):
+            self.update(tag='v1.1.0')
+        self.assertEqual(self.service.verbs, [])
+        self.assertEqual(self.world.tag(), 'v1.0.0')
+
+    def test_no_active_json_is_not_a_conflict(self):
+        self.assertIn('v1.0.0 -> v1.1.0', self.update(tag='v1.1.0'))
+
+
+class RollbackEngramGateTest(Base):
+    """#127 R9: rollback without --restore-state keeps the state, so the kept release's runtime.lock.json must pin an
+    Engram at least the active one. Refused before any stop. With --restore-state the state copy decides instead."""
+
+    def setUp(self):
+        super().setUp()
+        # A real update v1.0.0 -> v1.1.0 leaves the v1.0.0 tree in rollback/previous, the kept release a rollback reads.
+        self.update(tag='v1.1.0')
+        self.previous = self.world.install / 'rollback' / 'previous'
+        self.assertEqual(self.world.tag(), 'v1.1.0')
+        self.service.verbs.clear()  # only the refusals under test are asserted below
+
+    def set_active(self, version):
+        path = self.world.install / 'state' / 'memory' / 'active.json'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({'generation': 'gen-0123456789abcdef', 'version': version}))
+
+    def set_kept_lock(self, text):
+        (self.previous / 'runtime.lock.json').write_text(text)
+
+    def set_state_copy_flag(self, flag):
+        # Keep the real SNAPSHOT.json (program and absent lists, which rollback reads) and change only its copy flag.
+        path = self.previous / 'SNAPSHOT.json'
+        doc = json.loads(path.read_text(encoding='utf-8'))
+        doc['state_copy'] = flag
+        path.write_text(json.dumps(doc))
+
+    def test_active_engram_newer_than_the_kept_pin_refuses_rollback_before_any_stop(self):
+        self.set_active('v3.8.0')
+        self.set_kept_lock(json.dumps({'components': {'engram': {'tag': 'v3.7.2'}}}))
+        with self.assertRaisesRegex(lc.LifecycleError, 'rollback refused: Engram v3.8.0 is active but the kept release'):
+            self.rollback()
+        self.assertEqual(self.service.verbs, [], 'refused before any stop')
+        self.assertEqual(self.world.tag(), 'v1.1.0')
+
+    def test_refusal_suggests_restore_state_only_when_the_kept_release_has_a_copy(self):
+        self.set_active('v3.8.0')
+        self.set_kept_lock(json.dumps({'components': {'engram': {'tag': 'v3.7.2'}}}))
+        self.set_state_copy_flag(False)
+        with self.assertRaises(lc.LifecycleError) as no_copy:
+            self.rollback()
+        self.assertNotIn('--restore-state', str(no_copy.exception))
+        self.assertIn('rollback refused', str(no_copy.exception))
+        self.assertNotIn('update refused', str(no_copy.exception))
+        self.assertEqual(self.world.tag(), 'v1.1.0')
+
+    def test_a_kept_release_with_a_copy_is_named_for_restore_state(self):
+        self.set_active('v3.8.0')
+        self.set_kept_lock(json.dumps({'components': {'engram': {'tag': 'v3.7.2'}}}))
+        self.set_state_copy_flag(True)
+        # The flag claims a copy that is not on disk, so the rollback refuses on the Engram gate first (a flagged copy
+        # is named for --restore-state only when the gate itself refuses).
+        with self.assertRaisesRegex(lc.LifecycleError, '--restore-state'):
+            self.rollback()
+        self.assertEqual(self.world.tag(), 'v1.1.0')
+
+    def test_equal_or_older_active_engram_allows_rollback(self):
+        self.set_active('v3.7.2')
+        self.set_kept_lock(json.dumps({'components': {'engram': {'tag': 'v3.7.2'}}}))
+        self.assertIn('v1.1.0 -> v1.0.0', self.rollback())
+
+    def test_kept_release_without_a_lock_is_not_a_conflict(self):
+        # A kept release with no runtime.lock.json (a v1-style tree) is skipped by the gate, not refused. The gate reads
+        # the kept tree only, so it is called on a directory with no lock; the real rollback path is covered above.
+        self.set_active('v3.8.0')
+        no_lock = Path(tempfile.mkdtemp(prefix='kept-nolock-'))
+        self.addCleanup(shutil.rmtree, no_lock, True)
+        lc._rollback_engram_gate(self.world.install, no_lock, 'v1.0.0')  # no raise: allowed
+
+    def test_unreadable_kept_lock_refuses_before_any_stop(self):
+        self.set_active('v3.7.2')
+        self.set_kept_lock('{not json')
+        with self.assertRaisesRegex(lc.LifecycleError, 'rollback refused: the kept release.*unreadable runtime.lock.json'):
+            self.rollback()
+        self.assertEqual(self.service.verbs, [])
+        self.assertEqual(self.world.tag(), 'v1.1.0')
+
+    def test_restore_state_path_is_not_gated_by_the_engram_pin(self):
+        # With --restore-state the kept release's state copy is what comes back, so this gate does not run: the rollback
+        # with the copy proceeds even though the active Engram is newer than the kept pin.
+        self.set_active('v3.8.0')
+        self.set_kept_lock(json.dumps({'components': {'engram': {'tag': 'v3.7.2'}}}))
+        self.assertIn('v1.1.0 -> v1.0.0', self.rollback(restore_state=True))
+        self.assertEqual(self.world.tag(), 'v1.0.0')
+
+
 class DowngradeTest(Base):
     def setUp(self):
         super().setUp()
@@ -731,8 +1017,8 @@ class HealthAndRollbackTest(Base):
                 self.service.show_override = unreadable
         original_stop = lc.stop_service
 
-        def stop_and_clear():
-            original_stop()
+        def stop_and_clear(units=None):
+            original_stop(units)
             self.service.show_override = None  # the rollback's stop ends the scripted failure
         lc.stop_service = stop_and_clear
         self.addCleanup(setattr, lc, 'stop_service', original_stop)
@@ -755,14 +1041,14 @@ class HealthAndRollbackTest(Base):
         def unreadable(_service):
             raise lc.LifecycleError('systemctl show returned unreadable output')
 
-        def start_then_garbage():
-            started = original_start()
+        def start_then_garbage(units=None):
+            started = original_start(units)
             if self.service.installed_tag() == 'v1.1.0':
                 self.service.show_override = unreadable
             return started
 
-        def stop_and_clear():
-            original_stop()
+        def stop_and_clear(units=None):
+            original_stop(units)
             self.service.show_override = None
         lc.start_service, lc.stop_service = start_then_garbage, stop_and_clear
         with self.assertRaisesRegex(lc.LifecycleError, 'failed its health check'):
@@ -795,8 +1081,8 @@ class HealthAndRollbackTest(Base):
         self.world.on_sleep = crash_once
         original_stop = lc.stop_service
 
-        def stop_and_clear():
-            original_stop()
+        def stop_and_clear(units=None):
+            original_stop(units)
             self.service.show_override = None  # the rollback's stop ends the scripted crash
         lc.stop_service = stop_and_clear
         self.addCleanup(setattr, lc, 'stop_service', original_stop)
@@ -928,6 +1214,71 @@ class HistoryTest(Base):
         self.assertEqual([h['action'] for h in self.history()], ['update', 'rollback'])
 
 
+class ActionRecordTest(Base):
+    """#127 slice 3: the progress record of a recorded update or rollback never changes the outcome it describes."""
+
+    def record(self):
+        return lc.read_action_record(self.world.install)
+
+    def test_a_recorded_update_ends_completed_with_the_result_line(self):
+        out = self.update(record=True)
+        doc = self.record()
+        self.assertEqual((doc['action'], doc['status'], doc['to']), ('update', 'completed', 'v1.1.0'))
+        self.assertEqual(doc['message'], out)
+        self.assertIsNotNone(doc['finished'])
+
+    def test_a_failed_update_is_recorded_as_failed_and_its_error_is_raised_unchanged(self):
+        self.service.fail_start_for = {'v1.1.0'}
+        with self.assertRaisesRegex(lc.LifecycleError, 'restored and running'):
+            self.update(record=True)
+        self.assertEqual(self.record()['status'], 'failed')
+
+    def test_a_failing_completed_write_keeps_the_successful_update_and_adds_a_warning(self):
+        real_write = lc.write_action_record
+
+        def fail_completed(target, action, status, **kw):
+            if status == 'completed':
+                raise OSError('disk full')
+            return real_write(target, action, status, **kw)
+
+        with mock.patch.object(lc, 'write_action_record', side_effect=fail_completed):
+            out = self.update(record=True)
+        self.assertTrue(out.startswith('updated v1.0.0 -> v1.1.0'))
+        self.assertIn('warning: the progress record could not be updated', out)
+        self.assertEqual(self.world.tag(), 'v1.1.0')
+        self.assertEqual(self.record()['status'], 'running')  # the stale state is visible, never a fake completion
+
+    def test_a_failing_failed_write_reraises_the_original_error_not_the_write_error(self):
+        self.service.fail_start_for = {'v1.1.0'}
+        real_write = lc.write_action_record
+
+        def fail_failed(target, action, status, **kw):
+            if status == 'failed':
+                raise lc.LifecycleError('record write refused')
+            return real_write(target, action, status, **kw)
+
+        with mock.patch.object(lc, 'write_action_record', side_effect=fail_failed):
+            with self.assertRaisesRegex(lc.LifecycleError, 'restored and running'):
+                self.update(record=True)
+
+    def test_an_unwritable_running_record_refuses_before_anything_is_stopped(self):
+        with mock.patch.object(lc, 'write_action_record', side_effect=OSError('read-only')):
+            with self.assertRaises(OSError):
+                self.update(record=True)
+        self.assertEqual(self.service.verbs, [])
+        self.assertEqual(self.world.tag(), 'v1.0.0')
+
+    def test_a_lock_refusal_leaves_the_older_record_untouched(self):
+        # An earlier finished run's record: a refused second run must not overwrite it (the operation lock is taken
+        # before _recorded writes `running`).
+        lc.write_action_record(self.world.install, 'update', 'completed', from_tag='v1.0.0', to_tag='v1.1.0',
+                               message='older result', started=1.0, finished=2.0)
+        with mock.patch.object(lc, 'locked', side_effect=lc.LifecycleError('lifecycle.lock is held by another operation')):
+            with self.assertRaisesRegex(lc.LifecycleError, 'held'):
+                self.update(record=True)
+        self.assertEqual(self.record()['message'], 'older result')
+
+
 class RefusalTest(Base):
     def test_agent_markers_refuse_update_and_rollback_before_any_work(self):
         for marker in ('AUTONOMY_PROJECT_ROOT', 'AUTONOMY_OPENCODE', 'AUTOCONTROLLER_LEARNING_INSTRUCTIONS'):
@@ -979,6 +1330,757 @@ class DrainCleanupTest(Base):
                 raise RuntimeError('boom')
         self.assertFalse((self.world.state_dir / lc.DRAIN_REQUEST).exists())
         self.assertFalse((self.world.state_dir / lc.DRAIN_READY).exists())
+
+
+class LegacyRequestStepTest(unittest.TestCase):
+    """#127 V2 2d step 1: the legacy-retire request (identity per project) and its read-only detection."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix='legacy-request-')
+        self.addCleanup(temp.cleanup)
+        self.target = Path(temp.name) / 'install'
+        (self.target / 'state').mkdir(mode=0o700, parents=True)
+        self.db = self.target / 'state' / 'controller.db'
+
+    def seed(self, name, *, session='ses_legacy1', started=1000.0):
+        import controller_db as cdb
+        cdb.register_project(self.target / 'state', name, f'example-owner/{name}', Path(temp_checkout(self, name)))
+        cdb.seed_marker(self.target / 'state', name, {'title': f'{name} cycle', 'session_id': session, 'status': 'running',
+                                                       'started': started, 'pid': 99999999})
+
+    def test_no_database_or_no_pending_marker_means_no_candidates(self):
+        self.assertEqual(lc.legacy_marker_candidates(self.target), [])
+        import controller_db as cdb
+        cdb.register_project(self.target / 'state', 'alpha', 'example-owner/alpha', Path(temp_checkout(self, 'alpha')))
+        self.assertEqual(lc.legacy_marker_candidates(self.target), [])
+
+    def test_detection_names_each_pending_marker_with_its_identity_enabled_or_not(self):
+        self.seed('alpha', session='ses_a', started=1000.0)
+        self.seed('beta', session='ses_b', started=2000.0)
+        found = {c['name']: c for c in lc.legacy_marker_candidates(self.target)}
+        self.assertEqual(set(found), {'alpha', 'beta'})
+        self.assertEqual(found['alpha']['session_id'], 'ses_a')
+        self.assertEqual(found['beta']['started_at'], 2000.0)
+        self.assertIsInstance(found['alpha']['execution_id'], int)
+
+    def test_unreadable_database_refuses_instead_of_guessing(self):
+        self.db.write_bytes(b'not a sqlite database at all')
+        with self.assertRaisesRegex(lc.LifecycleError, 'cannot tell whether a V1.1 session is pending'):
+            lc.legacy_marker_candidates(self.target)
+
+    def test_request_round_trips_and_is_private(self):
+        candidates = [{'name': 'alpha', 'execution_id': 7, 'session_id': 'ses_a', 'started_at': 1000.0}]
+        lc.write_legacy_request(self.target, 'a1b2c3d4e5f60718', candidates)
+        path = lc.legacy_request_path(self.target)
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        request, reason = lc.read_legacy_request(self.target)
+        self.assertIsNone(reason)
+        self.assertEqual(request['transition_id'], 'a1b2c3d4e5f60718')
+        self.assertEqual(request['projects'], candidates)
+
+    def test_request_is_never_overwritten_and_a_symlink_is_refused(self):
+        candidates = [{'name': 'alpha', 'execution_id': 7, 'session_id': 'ses_a', 'started_at': 1000.0}]
+        lc.write_legacy_request(self.target, 'a1b2c3d4e5f60718', candidates)
+        with self.assertRaises(FileExistsError):
+            lc.write_legacy_request(self.target, 'a1b2c3d4e5f60718', candidates)
+        path = lc.legacy_request_path(self.target)
+        path.unlink()
+        path.symlink_to(Path(temp_checkout(self, 'elsewhere')) / 'x')
+        with self.assertRaisesRegex(lc.LifecycleError, 'not a regular file'):
+            lc.write_legacy_request(self.target, 'a1b2c3d4e5f60718', candidates)
+        request, reason = lc.read_legacy_request(self.target)
+        self.assertIsNone(request)
+        self.assertEqual(reason, 'request is not a regular file')
+
+    def test_status_and_doctor_show_a_pending_request_and_nothing_without_one(self):
+        self.assertEqual(lc.legacy_request_lines(self.target), [])
+        (self.target / 'state' / lc.LEGACY_RETIRE_REQUEST).write_text('{not a request')
+        unusable = lc.legacy_request_lines(self.target)
+        self.assertEqual(len(unusable), 1)
+        self.assertIn('request unusable', unusable[0])
+        self.assertIn('rollback --restore-state', unusable[0])  # E2: status names the working remedy
+        (self.target / 'state' / lc.LEGACY_RETIRE_REQUEST).unlink()
+        identity = {'name': 'alpha', 'execution_id': 7, 'session_id': 'ses_a', 'started_at': 1000.0}
+        lc.write_legacy_request(self.target, 'a1b2c3d4e5f60718', [identity])
+        lines = lc.legacy_request_lines(self.target)
+        self.assertEqual(len(lines), 1)
+        self.assertIn('pending for alpha', lines[0])
+        self.assertIn('a1b2c3d4e5f60718', lines[0])
+        # G3: the pending line points to where the kept reason is logged, and to the operator steps.
+        self.assertIn('legacy retire kept for <project>', lines[0])
+        self.assertIn('"Ordered steps"', lines[0])
+        status = lc.status_lines(self.target, active=False)
+        self.assertTrue(any('pending for alpha' in line for line in status))
+        failures, warnings = lc.diagnose(self.target, unit_dir=self.target / 'units', bin_dir=self.target / 'bin')
+        self.assertTrue(any('pending for alpha' in w for w in warnings))
+        self.assertFalse(any('pending for alpha' in f for f in failures))  # pending is normal state, never a failure
+
+    def test_malformed_request_is_reported_not_trusted(self):
+        lc.legacy_request_path(self.target).write_text('{"schema": 1, "transition_id": "x", "projects": []}')
+        request, reason = lc.read_legacy_request(self.target)
+        self.assertIsNone(request)
+        self.assertIsNotNone(reason)
+
+    def test_a_request_names_only_projects_the_controller_accepts(self):
+        # #127 V2 2d item 9: the lifecycle uses the controller's project-name rule, so a dotted name is refused.
+        identity = {'execution_id': 1, 'session_id': 'ses_a', 'started_at': 1000.0}
+        doc = {'schema': 1, 'transition_id': 'a1b2c3d4e5f60718', 'projects': [{'name': 'alpha.beta', **identity}]}
+        with self.assertRaisesRegex(lc.LifecycleError, r'^legacy retire request project name is unsafe$'):
+            lc.validate_legacy_request(json.dumps(doc).encode('utf-8'))  # the controller's name rule, by its message
+        doc['projects'][0]['name'] = 'alpha-beta'
+        self.assertEqual(lc.validate_legacy_request(json.dumps(doc).encode('utf-8'))['projects'][0]['name'], 'alpha-beta')
+
+
+class LegacyUpdateTest(Base):
+    """#127 V2 2d step 2: a V1.1 install's pending marker refuses the update before any stop, unless the flag is set.
+
+    The World installs v1.0.0 (below V2), so every test here is a real pre-V2 migration. The marker is a pending
+    execution row in the install's controller.db, as a v1.1.x controller leaves it.
+    """
+
+    def seed_marker(self, name='alpha'):
+        import controller_db as cdb
+        state = self.world.state_dir
+        cdb.register_project(state, name, f'example-owner/{name}', Path(temp_checkout(self, name)))
+        cdb.seed_marker(state, name, {'title': f'{name} cycle', 'session_id': f'ses_{name}', 'status': 'running',
+                                      'started': 1000.0, 'pid': 99999999})
+        store = storage.Store(state / storage.DB_NAME)
+        try:
+            row = store.load_execution(name)
+        finally:
+            store.close()
+        return {'name': name, 'execution_id': row['id'], 'session_id': row['session_id'], 'started_at': row['started_at']}
+
+    def test_pending_v1_1_marker_refuses_before_any_stop_and_names_the_flag(self):
+        self.seed_marker('alpha')
+        self.seed_marker('beta')
+        with self.assertRaisesRegex(lc.LifecycleError, r'alpha \(session ses_alpha\), beta \(session ses_beta\)') as ctx:
+            self.update()
+        message = str(ctx.exception)
+        self.assertIn('stop it there before you rerun with --retire-legacy-sessions', message)  # E1: stop, then flag
+        self.assertIn('which confirms that those sessions are stopped', message)  # E1: the flag is the statement
+        self.assertIn('may still be running in the personal OpenCode service', message)
+        self.assertIn('Nothing was changed.', message)
+        self.assertEqual(self.service.verbs, [])
+        self.assertEqual(self.world.tag(), 'v1.0.0')
+        self.assertFalse((self.world.state_dir / lc.LEGACY_RETIRE_REQUEST).exists())
+        self.assertFalse((self.world.install / 'updates' / 'transition.json').exists())
+
+    def test_flag_writes_the_request_inside_the_transition_and_a_failed_install_removes_it(self):
+        self.seed_marker('alpha')
+        real_install = lc.install_program_files
+        seen = {}
+
+        def failing_install(*args, **kwargs):
+            # The request exists after the snapshot and before the first install, and names the identity seen at detection.
+            # The restore after a failed install calls install again: only the first call is the transition's own.
+            if 'request' not in seen:
+                seen['request'], seen['reason'] = lc.read_legacy_request(self.world.install)
+            raise lc.LifecycleError('simulated install failure')
+        lc.install_program_files = failing_install
+        self.addCleanup(setattr, lc, 'install_program_files', real_install)
+        with self.assertRaisesRegex(lc.LifecycleError, 'simulated install failure'):
+            self.update(retire_legacy_sessions=True)
+        self.assertIsNone(seen['reason'])
+        self.assertEqual([p['name'] for p in seen['request']['projects']], ['alpha'])
+        self.assertEqual(seen['request']['projects'][0]['session_id'], 'ses_alpha')
+        self.assertIsInstance(seen['request']['transition_id'], str)
+        self.assertFalse((self.world.state_dir / lc.LEGACY_RETIRE_REQUEST).exists())  # the abort removed it
+        self.assertEqual(self.world.tag(), 'v1.0.0')
+
+    def test_failed_qualification_removes_the_request_and_leaves_the_marker_untouched(self):
+        identity = self.seed_marker('alpha')
+        # The candidate never activates on a failed qualification: the health check fails after the install, so the
+        # transition restores the previous release, its state copy (controller.db with the row), and removes the request.
+        with self.assertRaisesRegex(lc.LifecycleError, 'failed update|health'):
+            self.update(retire_legacy_sessions=True, check=lambda: False)
+        self.assertEqual(self.world.tag(), 'v1.0.0')
+        self.assertFalse((self.world.state_dir / lc.LEGACY_RETIRE_REQUEST).exists())
+        store = storage.Store(self.world.state_dir / storage.DB_NAME)
+        try:
+            row = store.load_execution('alpha')
+        finally:
+            store.close()
+        self.assertIsNotNone(row)  # still unreleased
+        self.assertEqual((row['id'], row['session_id'], row['started_at']),
+                         (identity['execution_id'], identity['session_id'], identity['started_at']))
+
+    def test_rollback_removes_a_leftover_request_so_a_later_update_can_write_one(self):
+        self.update()  # v1.0.0 -> v1.1.0, no marker
+        identity = self.seed_marker('alpha')
+        lc.write_legacy_request(self.world.install, 'a1b2c3d4e5f60718', [identity])  # a request left behind
+        self.rollback()
+        self.assertFalse((self.world.state_dir / lc.LEGACY_RETIRE_REQUEST).exists())
+        self.assertEqual(self.world.tag(), 'v1.0.0')
+        lc.write_legacy_request(self.world.install, 'b2c3d4e5f6071829', [identity])  # a fresh request is not blocked
+
+    def test_a_disabled_projects_marker_is_detected_before_any_stop(self):
+        # #127 V2 2d (fix B): a disabled config project is not synced, but its unreleased V1.1 row is still a pending
+        # legacy session. Detection reads the row, so the refusal names the project even though it is disabled.
+        import controller_db as cdb
+        state = self.world.state_dir
+        cdb.register_project(state, 'omega', 'example-owner/omega', Path(temp_checkout(self, 'omega')))
+        cdb.seed_marker(state, 'omega', {'title': 'omega cycle', 'session_id': 'ses_omega', 'status': 'running',
+                                         'started': 1000.0, 'pid': 99999999})
+        disabled_config = {'projects': [{'name': 'omega', 'repo': 'example-owner/omega', 'enabled': False}]}
+        store = storage.Store(state / storage.DB_NAME)
+        try:
+            with store.write() as tx:
+                storage.sync_projects(tx, disabled_config)  # a disabled entry is skipped; the row is not touched
+        finally:
+            store.close()
+        candidates = lc.legacy_marker_candidates(self.world.install)
+        self.assertEqual([c['name'] for c in candidates], ['omega'])
+        with self.assertRaisesRegex(lc.LifecycleError, 'omega'):
+            self.update()
+        self.assertEqual(self.world.tag(), 'v1.0.0')
+
+    def test_a_session_less_marker_is_named_by_its_title_and_the_request_keeps_only_identity(self):
+        # E1: the refusal names the title when no session id is recorded. The request schema is strict, so the title
+        # is a label for the refusal only and is never written into the request.
+        import controller_db as cdb
+        state = self.world.state_dir
+        cdb.register_project(state, 'gamma', 'example-owner/gamma', Path(temp_checkout(self, 'gamma')))
+        cdb.seed_marker(state, 'gamma', {'title': 'gamma cycle', 'status': 'running', 'started': 1000.0, 'pid': 99999999})
+        with self.assertRaisesRegex(lc.LifecycleError, r'gamma \(session title gamma cycle\)'):
+            self.update()
+        self.assertEqual(self.world.tag(), 'v1.0.0')
+        candidate = lc.legacy_marker_candidates(self.world.install)[0]
+        self.assertEqual(candidate['title'], 'gamma cycle')
+        lc.write_legacy_request(self.world.install, 'c3d4e5f607182930', [candidate])
+        request, problem = lc.read_legacy_request(self.world.install)
+        self.assertIsNone(problem)
+        self.assertEqual(set(request['projects'][0]), set(lc.LEGACY_RETIRE_PROJECT_KEYS))
+
+    def test_a_committed_update_keeps_the_request_for_the_v2_controller(self):
+        # #127 V2 2d: the request is removed only on failure or rollback. A committed update leaves it for the V2
+        # controller's first start, which retires the named markers under lifecycle.lock.
+        self.seed_marker('alpha')
+        self.update(retire_legacy_sessions=True, yes=True)
+        self.assertEqual(self.world.tag(), 'v1.1.0')
+        request, problem = lc.read_legacy_request(self.world.install)
+        self.assertIsNone(problem, 'a committed update leaves a readable request')
+        self.assertIsNotNone(request, 'a committed update keeps the request for the V2 controller')
+        self.assertEqual([p['name'] for p in request['projects']], ['alpha'])
+
+    def test_the_documented_remedy_restores_the_marker_past_an_unusable_request_and_rewrites_it(self):
+        # #127 V2 2d (E2): the remedy for an unusable request is `rollback --restore-state` to the V1.1 release, then a
+        # flagged update again. A plain rerun while V2 is installed returns `already at`, so it cannot be the remedy.
+        self.world.install_version('v1.1.0', self.world.commits['v1.1.0'])
+        self.world.gh.publish('v2.0.0', self.world.commits['v1.1.0'])
+        identity = self.seed_marker('alpha')
+        self.update(tag='v2.0.0', retire_legacy_sessions=True, yes=True)
+        self.assertEqual(self.world.tag(), 'v2.0.0')
+        # PRECONDITION: the operator has run `autocontroller stop` first, so the V2 unit is inactive. Without that step
+        # the rollback starts the restored V1.1 controller (see the next test). This test checks the documented order.
+        self.service.stop()
+        (self.world.state_dir / lc.LEGACY_RETIRE_REQUEST).write_text('{not a request')
+        request, problem = lc.read_legacy_request(self.world.install)
+        self.assertIsNone(request)
+        self.assertIsNotNone(problem)
+        verbs_before = len(self.service.verbs)
+        self.rollback(restore_state=True)
+        self.assertEqual(self.world.tag(), 'v1.1.0')
+        self.assertNotIn('start', self.service.verbs[verbs_before:], 'stopped first: the restored V1.1 controller stays down')
+        self.assertFalse(self.service.is_active())
+        self.assertFalse((self.world.state_dir / lc.LEGACY_RETIRE_REQUEST).exists())  # rollback removed the bad file
+        store = storage.Store(self.world.state_dir / storage.DB_NAME)
+        try:
+            row = store.load_execution('alpha')
+        finally:
+            store.close()
+        self.assertIsNotNone(row, 'the restored state holds the unreleased marker again')
+        self.assertEqual((row['id'], row['session_id'], row['started_at']),
+                         (identity['execution_id'], identity['session_id'], identity['started_at']))
+        self.update(tag='v2.0.0', retire_legacy_sessions=True, yes=True)
+        self.assertEqual(self.world.tag(), 'v2.0.0')
+        request, problem = lc.read_legacy_request(self.world.install)
+        self.assertIsNone(problem, 'a second flagged update writes a valid request')
+        self.assertEqual([p['name'] for p in request['projects']], ['alpha'])
+
+    def test_a_rollback_without_stopping_first_starts_the_restored_v1_1_controller(self):
+        # #127 V2 2d (F1): a V2 unit in its auto-restart wait (`activating`) after an unusable request is not a stopped
+        # unit, so the rollback starts the restored V1.1 controller. Hence the documented first step: `stop`.
+        self.world.install_version('v1.1.0', self.world.commits['v1.1.0'])
+        self.world.gh.publish('v2.0.0', self.world.commits['v1.1.0'])
+        self.seed_marker('alpha')
+        self.update(tag='v2.0.0', retire_legacy_sessions=True, yes=True)
+        (self.world.state_dir / lc.LEGACY_RETIRE_REQUEST).write_text('{not a request')
+        # Only the first read (the pre-stop state) reports activating; later reads follow the fake, so the start is
+        # verified as a normal start.
+        reads = {'n': 0}
+
+        def activating_once(svc):
+            reads['n'] += 1
+            if reads['n'] == 1:
+                return {'ActiveState': 'activating', 'SubState': 'auto-restart', 'MainPID': 0, 'NRestarts': svc.restarts}
+            svc.show_override = None
+            return svc.unit_state()
+        self.service.show_override = activating_once
+        verbs_before = len(self.service.verbs)  # the update above already recorded a start: assert only on the rollback
+        self.rollback(restore_state=True)
+        self.assertEqual(self.world.tag(), 'v1.1.0')
+        self.assertIn('start', self.service.verbs[verbs_before:],
+                      'an activating V2 unit is stopped and the restored V1.1 controller is started by the rollback')
+        self.assertTrue(self.service.is_active(), 'the restored V1.1 controller is running after the rollback')
+
+    def test_the_migration_section_shows_with_the_retire_flag_and_does_not_repeat_its_note(self):
+        self.world.install_version('v1.1.0', self.world.commits['v1.1.0'])
+        self.world.gh.publish('v2.0.0', self.world.commits['v1.1.0'])
+        self.seed_marker('alpha')
+        result = self.update(tag='v2.0.0', retire_legacy_sessions=True, yes=True)
+        self.assertIn('migration to V2 (see docs/MIGRATION.md)', result)
+        self.assertEqual(result.count('NOT migrated'), 2, 'the retired-sessions note and the migration section, once each')
+
+    def test_a_successful_flagged_update_result_states_that_history_is_not_migrated(self):
+        # #127 V2 2d item 3: with --yes there is no confirmation to read, so the result itself must say it.
+        self.seed_marker('alpha')
+        result = self.update(retire_legacy_sessions=True, yes=True)
+        self.assertIn('updated v1.0.0', result)
+        self.assertIn('alpha', result)
+        self.assertIn('NOT migrated', result)
+        self.assertIn('restarts', result)
+        self.assertIn('confirmed those sessions are stopped', result)  # E1: --yes skips the prompt, so the result says it
+
+    def test_an_update_that_retires_nothing_does_not_claim_a_retirement(self):
+        result = self.update(yes=True)
+        self.assertIn('updated v1.0.0', result)
+        self.assertNotIn('NOT migrated', result)
+
+    def test_flag_confirmation_states_that_personal_history_is_not_migrated(self):
+        self.seed_marker('alpha')
+        prompts = []
+
+        def answer(prompt):
+            prompts.append(prompt)
+            return 'n'  # cancel at the prompt: nothing else is needed to see the text
+        with self.assertRaisesRegex(lc.LifecycleError, 'cancelled'):
+            self.update(retire_legacy_sessions=True, yes=False, ask=answer)
+        self.assertIn('NOT migrated', prompts[0])
+        self.assertIn('confirms that those sessions are stopped', prompts[0])  # E1
+        self.assertEqual(self.world.tag(), 'v1.0.0')
+
+    def held_request_on_v2(self) -> bytes:
+        """v1.1.0 -> v2.0.0 with a pending marker. V2 has not settled the request yet; v2.0.1 is published."""
+        self.world.install_version('v1.1.0', self.world.commits['v1.1.0'])
+        for tag in ('v2.0.0', 'v2.0.1'):
+            self.world.gh.publish(tag, self.world.commits['v1.1.0'])
+        self.seed_marker('alpha')
+        self.update(tag='v2.0.0', retire_legacy_sessions=True)
+        return lc.legacy_request_path(self.world.install).read_bytes()
+
+    def assert_held(self, tag, request):
+        self.assertEqual(self.world.tag(), tag)
+        self.assertEqual([c['name'] for c in lc.legacy_marker_candidates(self.world.install)], ['alpha'])
+        path = lc.legacy_request_path(self.world.install)
+        self.assertTrue(path.is_file(), 'the pending marker lost its retirement request')
+        self.assertEqual(path.read_bytes(), request)
+        self.assertFalse((self.world.install / storage.TRANSITION_RECORD).exists())
+
+    def crash_in(self, name, run):
+        class Crash(BaseException):
+            pass
+        with mock.patch.object(lc, name, side_effect=Crash), self.assertRaises(Crash):
+            run()
+
+    def recover(self):
+        lc.recover(self.world.install, environ={}, yes=True, drain_timeout=60, sleep=self.world.answering_sleep,
+                   clock=self.world.clock, check=lambda: True)
+
+    def test_a_failed_rollback_from_v2_keeps_the_request_with_its_marker(self):
+        request = self.held_request_on_v2()
+        for restore_state in (False, True):
+            with self.subTest(restore_state=restore_state):
+                health = iter([False])
+                with self.assertRaisesRegex(lc.LifecycleError, 'health'):
+                    self.rollback(restore_state=restore_state, check=lambda h=health: next(h, True))
+                self.assert_held('v2.0.0', request)
+
+    def test_a_failed_or_interrupted_update_between_v2_releases_keeps_the_request(self):
+        request = self.held_request_on_v2()
+        health = iter([False])
+        with self.assertRaisesRegex(lc.LifecycleError, 'health'):
+            self.update(tag='v2.0.1', check=lambda: next(health, True))
+        self.assert_held('v2.0.0', request)
+        with mock.patch.object(lc, '_prune', side_effect=[lc.LifecycleError('simulated'), None]):
+            with self.assertRaisesRegex(lc.LifecycleError, 'simulated'):
+                self.update(tag='v2.0.1')
+        self.assert_held('v2.0.0', request)
+        self.crash_in('verified', lambda: self.update(tag='v2.0.1'))
+        self.recover()
+        self.assert_held('v2.0.0', request)
+
+    def test_a_rollback_between_v2_releases_keeps_the_request(self):
+        request = self.held_request_on_v2()
+        self.update(tag='v2.0.1')
+        self.assert_held('v2.0.1', request)
+        self.rollback()
+        self.assert_held('v2.0.0', request)
+
+    def test_a_state_restore_brings_a_settled_request_back_with_its_marker(self):
+        request = self.held_request_on_v2()
+        self.update(tag='v2.0.1')
+        with mock.patch.object(lc, 'guard_liveness', return_value='not running'), \
+             mock.patch.object(lc, '_legacy_child_evidence', return_value=('not running', None)):
+            lc.process_legacy_request(self.world.state_dir)
+        self.assertEqual(lc.legacy_marker_candidates(self.world.install), [])
+        self.assertFalse(lc.legacy_request_path(self.world.install).exists())
+        self.rollback(restore_state=True)
+        self.assert_held('v2.0.0', request)
+
+    def test_a_rollback_to_v1_1_interrupted_while_committing_still_removes_the_request(self):
+        self.held_request_on_v2()
+        self.crash_in('commit_swap', lambda: self.rollback(restore_state=True))
+        self.assertTrue(lc.legacy_request_path(self.world.install).exists())
+        self.recover()
+        self.assertEqual(self.world.tag(), 'v1.1.0')
+        self.assertFalse(lc.legacy_request_path(self.world.install).exists())
+
+    def test_a_request_that_is_not_a_regular_file_does_not_block_its_documented_remedy(self):
+        self.held_request_on_v2()
+        path = lc.legacy_request_path(self.world.install)
+        path.unlink()
+        path.symlink_to(self.world.install / 'config.json')
+        self.rollback(restore_state=True)
+        self.assertEqual(self.world.tag(), 'v1.1.0')
+        self.assertFalse(path.is_symlink())
+        self.assertTrue((self.world.install / 'config.json').is_file())
+
+    def update_with_a_marker_during_the_drain(self, name, **kw):
+        """Run an update in which `name` gets a pending V1.1 marker after the pre-stop check and before the stop."""
+        real_stop = lc.stop_service
+        seeded = []
+
+        def stop(*args, **kwargs):
+            if not seeded:
+                seeded.append(self.seed_marker(name))
+            return real_stop(*args, **kwargs)
+        self.world.service.verbs.clear()
+        with mock.patch.object(lc, 'stop_service', stop):
+            with self.assertRaisesRegex(lc.LifecycleError, 'became pending while the controller drained') as ctx:
+                self.update(**kw)
+        self.assertEqual(len(seeded), 1)
+        self.assertEqual(self.world.tag(), 'v1.0.0')
+        self.assertEqual(self.world.service.verbs, ['stop', 'start'], 'the old release runs again')
+        self.assertFalse((self.world.state_dir / lc.LEGACY_RETIRE_REQUEST).exists())
+        self.assertFalse((self.world.install / 'updates' / 'transition.json').exists())
+        self.assertIn(name, [c['name'] for c in lc.legacy_marker_candidates(self.world.install)])
+        return str(ctx.exception)
+
+    def test_a_marker_that_appears_during_the_drain_refuses_after_the_stop(self):
+        message = self.update_with_a_marker_during_the_drain('alpha')
+        self.assertIn('alpha (session ses_alpha)', message)
+        self.assertIn('--retire-legacy-sessions', message)
+
+    def test_the_flag_never_covers_a_session_that_appeared_after_the_confirmation(self):
+        self.seed_marker('alpha')
+        message = self.update_with_a_marker_during_the_drain('beta', retire_legacy_sessions=True)
+        self.assertIn('beta (session ses_beta)', message)
+        self.assertNotIn('ses_alpha', message)  # confirmed before the stop
+
+    def test_no_pending_marker_needs_no_flag_and_writes_no_request(self):
+        self.assertIn('v1.0.0 -> v1.1.0', self.update())
+        self.assertFalse((self.world.state_dir / lc.LEGACY_RETIRE_REQUEST).exists())
+
+
+class LegacyProcessTest(unittest.TestCase):
+    """#127 V2 2d step 3: the V2 controller retires the markers a request names, under lifecycle.lock, before workers.
+
+    No OpenCode is involved: the marker's guard is the only process that could be live, and it is a fake pid here.
+    """
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix='legacy-process-')
+        self.addCleanup(temp.cleanup)
+        self.target = Path(temp.name) / 'install'
+        self.state = self.target / 'state'
+        self.state.mkdir(mode=0o700, parents=True)
+        self.db = self.state / 'controller.db'
+        self.proc = self.fake_proc({})  # the child scan reads this fake tree, never the host /proc
+
+    def seed(self, name='alpha', *, pid=99999999, status='running'):
+        import controller_db as cdb
+        cdb.register_project(self.state, name, f'example-owner/{name}', Path(temp_checkout(self, name)))
+        cdb.seed_marker(self.state, name, {'title': f'{name} cycle', 'session_id': f'ses_{name}', 'status': status,
+                                           'started': 1000.0, 'pid': pid})
+        return self.identity(name)
+
+    def identity(self, name):
+        store = storage.Store(self.db)
+        try:
+            row = store.load_execution(name)
+            return {'name': name, 'execution_id': row['id'], 'session_id': row['session_id'],
+                    'started_at': row['started_at']}
+        finally:
+            store.close()
+
+    def request(self, *entries):
+        lc.write_legacy_request(self.target, 'a1b2c3d4e5f60718', list(entries))
+
+    def marker(self, name):
+        store = storage.Store(self.db)
+        try:
+            return store.load_execution(name)
+        finally:
+            store.close()
+
+    def test_request_retires_the_identity_matched_marker_and_keeps_the_checkpoint(self):
+        identity = self.seed('alpha')
+        store = storage.Store(self.db)
+        with store.write() as tx:
+            tx.save_checkpoint('alpha', {'kind': 'issue', 'number': 7, 'url': '', 'phase': 'code'})
+        store.close()
+        self.request(identity)
+        lines = lc.process_legacy_request(self.state, self.proc)
+        self.assertEqual(self.marker('alpha'), None)  # released: no unreleased execution remains
+        store = storage.Store(self.db)
+        self.assertEqual(store.load_checkpoint('alpha')['number'], 7)  # the checkpoint is kept
+        retry = store.load_retries('alpha')['issue:7']
+        store.close()
+        self.assertEqual(retry['reason'], lc.LEGACY_RETIRE_REASON)
+        self.assertFalse(lc.legacy_request_path(self.target).exists())
+        self.assertTrue(any('retired for alpha' in line for line in lines))
+
+    def test_a_project_renamed_after_detection_is_still_released(self):
+        # Activation syncs projects before it processes the request, and sync_projects renames a row by its repo.
+        identity = self.seed('alpha')
+        self.request(identity)
+        store = storage.Store(self.db)
+        try:
+            with store.write() as tx:
+                tx.conn.execute("UPDATE projects SET name = 'alpha-renamed' WHERE name = 'alpha'")
+        finally:
+            store.close()
+        lines = lc.process_legacy_request(self.state, self.proc)
+        self.assertIsNone(self.marker('alpha-renamed'))  # released under the new name
+        self.assertFalse(lc.legacy_request_path(self.target).exists())
+        self.assertTrue(any('retired for alpha' in line for line in lines))
+
+    def test_a_new_execution_on_the_same_project_is_never_matched_by_an_old_request(self):
+        import controller_db as cdb
+        old = self.seed('alpha')
+        self.request(old)
+        store = storage.Store(self.db)
+        try:
+            with store.write() as tx:
+                tx.release_marker('alpha')  # the named execution ends; a new one starts on the same project
+        finally:
+            store.close()
+        cdb.seed_marker(self.state, 'alpha', {'title': 'alpha next', 'session_id': 'ses_next', 'status': 'running',
+                                              'started': 2000.0, 'pid': 99999999})
+        lines = lc.process_legacy_request(self.state, self.proc)
+        self.assertEqual(self.marker('alpha')['session_id'], 'ses_next')  # the new marker is untouched
+        self.assertTrue(any('no longer matches' in line for line in lines))
+
+    def test_identity_mismatch_skips_and_never_releases(self):
+        identity = self.seed('alpha')
+        self.request(dict(identity, session_id='ses_someone_else'))
+        lines = lc.process_legacy_request(self.state, self.proc)
+        self.assertIsNotNone(self.marker('alpha'))  # still unreleased, same identity
+        self.assertEqual(self.identity('alpha'), identity)
+        self.assertTrue(any('no longer matches' in line for line in lines))
+        self.assertFalse(lc.legacy_request_path(self.target).exists())  # a stale request is consumed, harmlessly
+
+    def test_the_rewrite_never_writes_through_a_symlink_at_the_tmp_path(self):
+        # #127 V2 2d item 10: a kept entry rewrites the request through a tmp file; a link planted there must not be
+        # followed, so the file it names keeps its content.
+        identity = self.seed('alpha')
+        self.request(identity)
+        victim = self.target / 'victim.txt'
+        victim.write_text('untouched')
+        tmp = lc.legacy_request_path(self.target).with_name(f'.{lc.LEGACY_RETIRE_REQUEST}.tmp')
+        tmp.symlink_to(victim)
+        with mock.patch.object(lc, 'guard_liveness', return_value='unknown'):
+            lc.process_legacy_request(self.state, self.proc)
+        self.assertEqual(victim.read_text(), 'untouched')  # the link was never followed
+        request, problem = lc.read_legacy_request(self.target)
+        self.assertIsNone(problem)
+        self.assertEqual(request['projects'][0]['name'], 'alpha')  # the rewrite itself landed on the real request
+        self.assertFalse(tmp.is_symlink())  # the stale link was replaced, not kept
+
+    def fake_proc(self, entries):
+        """A fake /proc: {pid: {'cmdline': [argv...], 'uid': N}}. Returns its Path. Host processes are never read."""
+        proc = Path(tempfile.mkdtemp(prefix='fake-proc-'))
+        self.addCleanup(shutil.rmtree, proc, True)
+        for pid, spec in entries.items():
+            d = proc / str(pid)
+            d.mkdir()
+            (d / 'cmdline').write_bytes(b''.join(a.encode() + b'\0' for a in spec['cmdline']))
+        return proc
+
+    def test_a_sigkilled_guard_whose_opencode_child_still_runs_is_kept(self):
+        # #127 V2 2d item 5: the v1.1.x guard is SIGKILLed but its OpenCode child survives. guard_liveness alone says
+        # 'not running'; the child scan must keep the entry. The /proc here is a fake, so no host process matters.
+        identity = self.seed('alpha')  # the session id is ses_alpha
+        self.request(identity)
+        proc = self.fake_proc({4242: {'cmdline': ['/usr/bin/opencode', 'run', '--session', 'ses_alpha',
+                                                  '--title', 'alpha cycle [guard:1-9]']}})
+        lines = lc.process_legacy_request(self.state, proc)
+        self.assertIsNotNone(self.marker('alpha'), 'a live OpenCode child keeps the marker')
+        request, problem = lc.read_legacy_request(self.target)
+        self.assertIsNone(problem)
+        self.assertEqual([p['name'] for p in request['projects']], ['alpha'])
+        # G3: the line names the cause: the local child's pid and the session id it carries.
+        self.assertTrue(any('legacy retire kept for alpha: a local process (pid 4242) names its session id' in line
+                            for line in lines), lines)
+
+    def test_a_guard_and_child_that_are_both_gone_release_the_marker(self):
+        # The counterpart: with no process naming the session, the same not-running guard releases the marker.
+        identity = self.seed('alpha')
+        self.request(identity)
+        # The caller scans the real /proc unless told otherwise: the scan is pointed at a fake tree, so no host process
+        # (and no host pid that happens to carry these ids) can keep the marker.
+        proc = self.fake_proc({4242: {'cmdline': ['/usr/bin/unrelated', 'ses_other']}})
+        lc.process_legacy_request(self.state, proc)
+        self.assertIsNone(self.marker('alpha'))
+
+    def test_an_id_inside_a_longer_argument_is_not_a_live_child(self):
+        # G2: a substring of one argv element is not the session. A `bash -c` script that mentions the id is not it.
+        proc = self.fake_proc({4242: {'cmdline': ['bash', '-c', 'echo ses_alpha; sleep 60']}})
+        self.assertEqual(lc._legacy_child_evidence({'session_id': 'ses_alpha', 'title': 'alpha cycle'}, proc),
+                         ('not running', None))
+
+    def test_an_exact_argv_element_is_live_and_so_is_the_title_of_a_fresh_start(self):
+        proc = self.fake_proc({4242: {'cmdline': ['opencode', 'run', '--session', 'ses_alpha']},
+                               4243: {'cmdline': ['opencode', 'run', '--title', 'alpha cycle [guard:1-9]']}})
+        marker = {'session_id': 'ses_alpha', 'title': 'alpha cycle [guard:1-9]'}
+        self.assertEqual(lc._legacy_child_evidence(marker, proc), ('live', 4242))
+        only_title = {'session_id': None, 'title': 'alpha cycle [guard:1-9]'}
+        self.assertEqual(lc._legacy_child_evidence(only_title, proc), ('live', 4243))
+
+    def test_the_lowest_matching_pid_is_reported_whatever_the_listing_order(self):
+        # os.listdir order is not guaranteed. The scan reads /proc in ascending pid order, so with the listing forced to
+        # descending, the reported pid is still the lowest matching one, on every filesystem.
+        match = {'cmdline': ['opencode', 'run', '--session', 'ses_alpha']}
+        proc = self.fake_proc({4242: match, 4243: match, 4244: match})
+        real_listdir = os.listdir
+
+        def descending(path):
+            return ['4244', '4243', '4242'] if Path(path) == proc else real_listdir(path)
+        with mock.patch.object(lc.os, 'listdir', descending):
+            self.assertEqual(lc._legacy_child_evidence({'session_id': 'ses_alpha'}, proc), ('live', 4242))
+
+    def test_the_lowest_pid_decides_between_live_and_unknown_whatever_the_listing_order(self):
+        # Pid 4242 is ours and unreadable (unknown); pid 4243 is a live match. Ascending order decides on 4242.
+        proc = self.fake_proc({4242: {'cmdline': []}, 4243: {'cmdline': ['opencode', 'run', '--session', 'ses_alpha']}})
+        real_read = Path.read_bytes
+        real_listdir = os.listdir
+
+        def read(path):
+            if path.parent.name == '4242':
+                raise PermissionError(13, 'Permission denied')
+            return real_read(path)
+
+        def descending(path):
+            return ['4243', '4242'] if Path(path) == proc else real_listdir(path)
+        with mock.patch.object(Path, 'read_bytes', read), \
+             mock.patch.object(lc, '_proc_owner', lambda entry: os.getuid()), \
+             mock.patch.object(lc.os, 'listdir', descending):
+            self.assertEqual(lc._legacy_child_evidence({'session_id': 'ses_alpha'}, proc), ('unknown', 4242))
+
+    def test_a_scan_that_cannot_run_names_that_in_the_kept_line(self):
+        # G3: with no pid to name (the /proc root is missing), the kept line says the scan could not run, not 'pid None'.
+        marker = {'pid': 4242, 'session_id': 'ses_alpha', 'title': 'alpha cycle'}
+        missing = self.proc / 'absent'
+        self.assertEqual(lc._legacy_child_evidence(marker, missing), ('unknown', None))
+        cause = lc._child_cause(marker, 'unknown', None, missing)
+        self.assertIn('the local process scan could not run', cause)
+        self.assertNotIn('None', cause)
+        self.assertIn('its guard pid 4242 is not running', cause)
+
+    def test_a_process_that_exited_during_the_scan_is_skipped(self):
+        # ESRCH: the entry is listed, then the process exits before its cmdline is read.
+        proc = self.fake_proc({4242: {'cmdline': ['sleep', '1']}})
+        real_read = Path.read_bytes
+
+        def read(path):
+            if path.parent.name == '4242':
+                raise ProcessLookupError(3, 'No such process')
+            return real_read(path)
+        with mock.patch.object(Path, 'read_bytes', read):
+            self.assertEqual(lc._legacy_child_evidence({'session_id': 'ses_alpha'}, proc), ('not running', None))
+
+    def test_an_unreadable_process_of_another_uid_is_skipped(self):
+        # hidepid=1: /proc/<pid>/cmdline is unreadable, and the entry belongs to another uid. It is not our child.
+        proc = self.fake_proc({4242: {'cmdline': []}})
+        real_read = Path.read_bytes
+        other = os.getuid() + 1
+
+        def read(path):
+            if path.parent.name == '4242':
+                raise PermissionError(13, 'Permission denied')
+            return real_read(path)
+        with mock.patch.object(Path, 'read_bytes', read), \
+             mock.patch.object(lc, '_proc_owner', lambda entry: other):
+            self.assertEqual(lc._legacy_child_evidence({'session_id': 'ses_alpha'}, proc), ('not running', None))
+
+    def test_an_unreadable_process_of_our_own_uid_stays_unknown(self):
+        proc = self.fake_proc({4242: {'cmdline': []}})
+        real_read = Path.read_bytes
+
+        def read(path):
+            if path.parent.name == '4242':
+                raise PermissionError(13, 'Permission denied')
+            return real_read(path)
+        with mock.patch.object(Path, 'read_bytes', read), \
+             mock.patch.object(lc, '_proc_owner', lambda entry: os.getuid()):
+            self.assertEqual(lc._legacy_child_evidence({'session_id': 'ses_alpha'}, proc), ('unknown', 4242))
+
+    def test_a_marker_with_no_guard_pid_says_so_in_the_kept_line(self):
+        # N4: a marker with no recorded guard pid is 'unknown' (kept), but the line must name the cause, not 'pid None'.
+        for marker in ({'session_id': 'ses_alpha', 'title': 'alpha cycle'},
+                       {'session_id': 'ses_alpha', 'title': 'alpha cycle', 'pid': None},
+                       {'session_id': 'ses_alpha', 'title': 'alpha cycle', 'pid': True}):
+            with self.subTest(marker=marker):
+                verdict = lc.guard_liveness(marker)
+                self.assertEqual(verdict, 'unknown')  # the verdict is unchanged: the entry is kept
+                cause = lc._guard_cause(marker, verdict)
+                self.assertIn('records no guard pid', cause)
+                self.assertNotIn('None', cause)
+                self.assertNotIn('True', cause)
+
+    def test_an_owner_that_cannot_be_read_stays_unknown(self):
+        proc = self.fake_proc({4242: {'cmdline': []}})
+        real_read = Path.read_bytes
+
+        def read(path):
+            if path.parent.name == '4242':
+                raise PermissionError(13, 'Permission denied')
+            return real_read(path)
+        with mock.patch.object(Path, 'read_bytes', read), \
+             mock.patch.object(lc, '_proc_owner', lambda entry: None):
+            self.assertEqual(lc._legacy_child_evidence({'session_id': 'ses_alpha'}, proc), ('unknown', 4242))
+
+    def test_live_or_unknown_guard_keeps_the_marker_and_the_entry(self):
+        identity = self.seed('alpha')
+        self.request(identity)
+        with mock.patch.object(lc, 'guard_liveness', return_value='unknown'):
+            lines = lc.process_legacy_request(self.state, self.proc)
+        self.assertIsNotNone(self.marker('alpha'))
+        request, problem = lc.read_legacy_request(self.target)
+        self.assertIsNone(problem)
+        self.assertEqual([p['name'] for p in request['projects']], ['alpha'])  # kept for a later start
+        # G3: an unknown guard names its guard pid (the marker's pid), so the operator can find it.
+        self.assertTrue(any('legacy retire kept for alpha: its guard pid 99999999 cannot be checked' in line
+                            for line in lines), lines)
+
+    def test_processing_is_idempotent(self):
+        identity = self.seed('alpha')
+        self.request(identity)
+        lc.process_legacy_request(self.state, self.proc)
+        self.assertEqual(lc.process_legacy_request(self.state, self.proc), [])  # no request left: nothing happens again
+        self.assertIsNone(self.marker('alpha'))
+
+    def test_no_request_is_a_no_op(self):
+        self.seed('alpha')
+        self.assertEqual(lc.process_legacy_request(self.state, self.proc), [])
+        self.assertIsNotNone(self.marker('alpha'))
+
+
+def temp_checkout(test, name):
+    path = Path(tempfile.mkdtemp(prefix=f'checkout-{name}-'))
+    test.addCleanup(shutil.rmtree, path, True)
+    return path
 
 
 if __name__ == '__main__':

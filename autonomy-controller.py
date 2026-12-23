@@ -33,6 +33,7 @@ from typing import Any
 # Lives alongside the controller, never inside a repository checkout.
 import ai_quota
 import lifecycle
+import managed_runtime
 import management
 import native_agents
 import release_policy as releases
@@ -193,13 +194,56 @@ def quota_coordinator(state_home: Path, lock: threading.Lock,
                                      release_model_resolver=release_model_resolver)
 
 
-def _configured_release_model(config: dict) -> tuple[str,str,str] | None:
-    """The configured provider/model as an explicit (provider, model, default variant), or None when unset or malformed."""
-    value=config.get("release_decision_model")
-    if not isinstance(value,str) or value.count("/")!=1:
+def _split_model_ref(value) -> tuple[str,str] | None:
+    """provider/model as (provider, model) split at the first slash, or None when either part is empty."""
+    if not isinstance(value,str):
         return None
-    provider_id,model_id=value.split("/",1)
-    return (provider_id,model_id,ai_quota.DEFAULT_VARIANT) if provider_id and model_id else None
+    provider_id,_,model_id=value.partition("/")
+    return (provider_id,model_id) if provider_id and model_id else None
+
+
+def release_decision_ref(state_home: Path, config: dict) -> str | None:
+    """The provider/model every release AI call runs on, or None when no usable model exists (#127).
+
+    release_decision_model when the operator set it; otherwise the orchestrator role's model in controller.db;
+    otherwise the managed config's default model. Read at call time. Fails closed: an unreadable database or
+    managed config gives None, never a guess. ProjectWorker.decision_model_ref and the release quota resolvers
+    both use this one rule, so the model a release call passes is the model its quota block clears through.
+    """
+    configured = config.get("release_decision_model")
+    if configured:
+        return str(configured) if _split_model_ref(str(configured)) else None
+    try:
+        # The checked reader: None when the database is missing, unreadable or still schema 1. Those stay blocked
+        # even when a managed default exists, because the orchestrator row cannot be known.
+        rows = storage.read_role_models_checked(Path(state_home) / storage.DB_NAME)
+        if rows is None:
+            return None
+        role = rows.get("orchestrator") or {}
+        if _split_model_ref(role.get("model")):
+            return str(role["model"])
+        _raw, managed = managed_runtime.read_managed_config(Path(state_home).parent)
+    except (managed_runtime.ManagedRuntimeError, storage.StorageError, OSError, ValueError, TypeError):
+        return None
+    default = managed.get("model")
+    return str(default) if _split_model_ref(default) else None
+
+
+def _release_model_identity(state_home: Path, config: dict) -> tuple[str,str,str] | None:
+    """The effective release model as the quota identity (provider, model, variant), or None to stay blocked.
+
+    The variant is the default: a release call never names one (release_decision_model forbids variants).
+    """
+    ref = release_decision_ref(state_home, config)
+    parts = _split_model_ref(ref)
+    return (parts[0], parts[1], ai_quota.DEFAULT_VARIANT) if parts else None
+
+
+def _release_model_resolver(state_home: Path, config: dict):
+    """A release-only resolver read at resolution time (not captured at startup). Never resolves a paid agent."""
+    def resolve():
+        return _release_model_identity(state_home, config)
+    return resolve
 
 
 def quota_gate(state_home: Path, config: dict, workers: list, lock: threading.Lock):
@@ -218,12 +262,11 @@ def quota_gate(state_home: Path, config: dict, workers: list, lock: threading.Lo
                                project_sources=project_sources)
     paid_agent=config.get("agent","orchestrator")
     paid_directories=[Path(p["directory"]).expanduser() for p in workers if p.get("directory")]
-    # Release-decision identities resolve only from the configured decision model, never the paid agent.
-    release_model=_configured_release_model(config)
+    # Release-decision identities resolve only from the effective release model (release_decision_ref), never the paid agent.
     quota=quota_coordinator(state_home,lock,
                             legacy_model_resolver=lambda: probe_adapter.paid_agent_model(
                                 paid_agent,paid_directories),
-                            release_model_resolver=(lambda: release_model) if release_model else None)
+                            release_model_resolver=_release_model_resolver(state_home,config))
     probe_adapter.route_scope=quota.evidence_sources
     return quota,probe_adapter
 
@@ -1605,9 +1648,8 @@ class ProjectWorker:
         self.global_cfg=global_cfg
         self.stop=stop
         self.state_home=Path(global_cfg["state_dir"]).expanduser().resolve()
-        release_model=_configured_release_model(global_cfg)
         self.quota=quota_coordinator(self.state_home,quota_lock,
-                                     release_model_resolver=(lambda: release_model) if release_model else None)
+                                     release_model_resolver=_release_model_resolver(self.state_home,global_cfg))
         # The install's lifecycle.lock; tests point it at a temp lock they hold.
         self.lock_path=INSTALL_ROOT_LOCK
         self.park_poll=PARK_POLL_SECONDS
@@ -2058,8 +2100,14 @@ class ProjectWorker:
     def wrapper_failed(self) -> bool:
         """Return whether failure handling must defer to the already-owned execution."""
         try:
+            if self.legacy_hold_reason():
+                return True  # defer to the held V1.1 session: never observed here, and not a clean failure
+            if self.roles_unassigned_reason():
+                # #127 F/D1: run_wrapper refuses with 76 (PAUSE_EXIT) before it starts anything, held marker or not. The refusal is a
+                # pause, so it is deferred whatever a held marker would observe (a stopped root is not a failure here).
+                return True
             if not self.has_marker():
-                return self.quota_blocked() or drain_requested(self.state_home,self.lock_path)
+                return bool(self.quota_blocked() or drain_requested(self.state_home,self.lock_path))
             observation=self.observe_pending()
         except (ControllerError,storage.StorageError,sqlite3.Error):
             self.notice("pending-observation","OpenCode pending execution could not be verified; checkpoint retained")
@@ -2156,6 +2204,10 @@ class ProjectWorker:
             tx.set_runtime(self.name,{"memory_interrupt_pending":1 if pending else 0})
 
     def interrupt_memory_session(self):
+        # #127 V2 2d (G1): a V1.1 marker the pending retirement request names is never interrupted here, on any path
+        # (failed boot, a running cycle's stop, or one_iteration). The hold check runs before any flag or wrapper call.
+        if self.legacy_hold_reason():
+            return
         if not self.has_marker():
             self.set_memory_interrupt(False)
             return
@@ -2338,6 +2390,10 @@ class ProjectWorker:
         if rejection:
             self.write_recovery_result(nonce,"rejected",f"request rejected: {rejection}; nothing was interrupted or changed")
             return
+        if self.legacy_hold_reason():
+            self.write_recovery_result(nonce,"rejected","request rejected: the project's V1.1 session is named by the "
+                                       "pending retirement request; nothing was interrupted or changed")
+            return
         marker=self.marker()
         if marker is not None:
             observed=self.observe_pending()
@@ -2417,6 +2473,9 @@ class ProjectWorker:
         """One process group per cycle. Preserve wrapper checkpoint on termination."""
         if self.quota_blocked() or self.stop.is_set() or drain_requested(self.state_home,self.lock_path):
             return 75,"paid project dispatch deferred"
+        if self.roles_unassigned_reason():
+            # #127 slice 2 B1: no paid run while a native role has no model. Nothing is started, so nothing is retried.
+            return managed_runtime.PAUSE_EXIT,"paid project dispatch deferred: native roles without a model"
         if self.recovery_request_pending():
             # No new run while an operator request waits: nothing was started, so no retry or handoff applies.
             raise RecoveryInterrupted("operator recovery request pending; no new run started")
@@ -2613,12 +2672,17 @@ class ProjectWorker:
                 if previous:
                     prompt += ("\nPrevious selection attempt could not be applied: "
                                + previous[:250] + "\nRecheck live state and choose a valid alternative or NO_ACTION.\n")
+                # F/D2: a paused selection stores no selection_head, so the stored checkpoint is unchanged on a pause.
+                if self.roles_unassigned_reason():
+                    return
                 if not self.has_marker():
                     checkpoint["selection_head"]=self.checkout_head()
                     self.save_checkpoint(checkpoint)
                 rc,tail=self.run_wrapper(prompt,"selection",0,phase="selection",
                                          timeout_seconds=int(self.global_cfg.get("selection_timeout_seconds",900)))
                 if rc:
+                    if rc==managed_runtime.PAUSE_EXIT:
+                        return  # #127 F3: a role or model pause is never a failure, backoff or budget
                     if not self.stop.is_set() and not self.wrapper_failed():
                         self.retry(key,f"orchestrator selection exited {rc}",min_seconds=900)
                     return
@@ -2966,12 +3030,14 @@ class ProjectWorker:
     LEGACY_RELEASE_PHASES = ("release-approval", "release-publish", "release-verify")
 
     def migrate_legacy_release(self, checkpoint: dict | None) -> dict | None:
-        """Drop pre-upgrade manual release checkpoints; fail closed when a tag may exist.
+        """Drop pre-upgrade release checkpoints that never pushed a tag; refuse one that may have.
 
-        A `maintenance` checkpoint, or a manual issue checkpoint in a release phase, never
-        pushed a tag unless it reached `release-verify`. Those before verify are dropped with
-        a notice and their retry key cleared. `release-verify` may have pushed a tag, so it
-        stops the worker until someone inspects GitHub manually.
+        A `maintenance` checkpoint, or a manual issue checkpoint in `release-approval` or `release-publish`, never
+        pushed a tag. The activation import (storage.import_legacy) already drops these before the worker sees them,
+        and reports each drop in the import summary's notes. This method is the worker's backstop for a checkpoint
+        that reaches it anyway: it drops it with a worker notice and clears its retry key. A `release-verify`
+        checkpoint may have pushed a tag, so the import holds it (legacy_hold_reason) and this method refuses it:
+        the worker stops until someone inspects GitHub manually.
         """
         if not checkpoint:
             return checkpoint
@@ -2985,8 +3051,8 @@ class ProjectWorker:
             raise ControllerError(
                 f"{self.name}: legacy release checkpoint in release-verify for {kind} "
                 f"{checkpoint.get('number')}; a tag may already exist. Inspect the repository and "
-                "release manually. The unfinished task is recorded in controller.db; run `autocontroller status` "
-                "to see it (slice 4 makes status read the database).")
+                "release manually. The unfinished task is recorded in controller.db; `autocontroller status` shows "
+                "its phase from the database.")
         self.notice(f"legacy-release:{kind}:{checkpoint.get('number')}",
                     f"dropping legacy release checkpoint {kind}:{checkpoint.get('number')} in phase {phase}; no tag was pushed")
         self.finish_checkpoint("legacy-release-dropped",retry_key=f"{kind}:{checkpoint.get('number')}")
@@ -3490,7 +3556,7 @@ class ProjectWorker:
         if isinstance(cached, dict) and cached.get("key") == key and cached.get("outcome") in releases.RELEASE_TYPES:
             return cached["outcome"]
         backoff = float(self.retry_map().get("release:0", {}).get("until", 0))
-        if not ai_allowed or self.quota_blocked() or backoff > time.time():
+        if not ai_allowed or self.quota_blocked() or backoff > time.time() or self.release_ai_pause():
             return None
         try:
             outcome = self.release_decision(facts)
@@ -3821,7 +3887,7 @@ class ProjectWorker:
         `release:0`; nothing is persisted, so no placeholder or title list is ever published.
         """
         backoff = float(self.retry_map().get("release:0", {}).get("until", 0))
-        if not ai_allowed or self.quota_blocked() or backoff > time.time():
+        if not ai_allowed or self.quota_blocked() or backoff > time.time() or self.release_ai_pause():
             self.save_release_state(state)
             return None
         try:
@@ -4361,7 +4427,8 @@ class ProjectWorker:
         if coord.get("tag") and coord.get("version_scope") == scope:
             return coord["tag"]
         if not ai_allowed or self.quota_blocked() \
-           or float(self.retry_map().get("release:0", {}).get("until", 0)) > time.time():
+           or float(self.retry_map().get("release:0", {}).get("until", 0)) > time.time() \
+           or self.release_ai_pause():
             return None
         titles = [str(p.get("title") or "") for p in prs]
         try:
@@ -4381,19 +4448,46 @@ class ProjectWorker:
     def release_latest(self) -> dict | None:
         return releases.latest_release(self.repo,gh_api_pages)
 
+    def decision_model_ref(self) -> str | None:
+        """The provider/model every release AI call runs on, or None when no usable model exists.
+
+        release_decision_model when the operator set it; otherwise the orchestrator role's model in controller.db;
+        otherwise the managed config's default model. The call never falls back to OpenCode's own default, which
+        the operator did not choose.
+        """
+        return release_decision_ref(self.state_home,self.global_cfg)
+
+    def release_ai_pause(self) -> bool:
+        """#127: release AI calls (decision, version, notes) wait while no paid run may start.
+
+        An unassigned native role pauses them through roles_unassigned_reason (one notice per hour). So does a release
+        model that is not usable. No call is made and no retry or failure is recorded. Deterministic release work
+        (verify) is not affected, because the callers only ask this when AI is allowed.
+        """
+        if self.roles_unassigned_reason() is not None:
+            return True
+        if self.decision_model_ref() is None:
+            self.notice("release-ai-model","release AI calls paused: no usable model (set release_decision_model, "
+                        "assign the orchestrator role, or set a default model in the managed config); "
+                        "work resumes on the next cycle.")
+            return True
+        return False
+
     def ai_text(self, prompt: str, title: str) -> str:
         """Run the tool-less release decision call and consume OpenCode's structured JSONL output.
 
         New paid calls take the same cross-process admission lock as coordinator writes, through Popen only.
         Quota classification requires a typed CLI error and current-session native evidence; prose and stderr
-        are never interpreted as failures.
+        are never interpreted as failures. Callers check release_ai_pause first, so a missing model here is a
+        refusal (a failure counted by the caller), never a call without --model.
         """
         timeout=int(self.global_cfg.get("release_decision_timeout_seconds",300))
         argv=[self.openc,"run","--standalone","--archived","--format","json",
               "--agent",releases.DECISION_AGENT]
-        configured_model=self.global_cfg.get("release_decision_model")
-        if configured_model:
-            argv+=["--model",str(configured_model)]
+        configured_model=self.decision_model_ref()
+        if configured_model is None:
+            raise ControllerError("release AI model is not usable")
+        argv+=["--model",configured_model]
         argv+=["--title",f"{self.name} {title}",prompt]
         with self.decision_scratch() as scratch:
             gh_config=scratch/"gh-config"
@@ -4420,6 +4514,7 @@ class ProjectWorker:
                 if quota_error:
                     session_id=quota_error["session_id"]
                     evidence=self._decision_native_quota(scratch,session_id,quota_error["error_type"],configured_model)
+                    # configured_model is the effective pin (release_decision_model, else the orchestrator or managed model).
                     source_id=f"release-decision:{self.name}"
                     if evidence is _MALFORMED_RELEASE_VARIANT:
                         # A present but malformed native variant is never attributable: fail closed under
@@ -4485,8 +4580,11 @@ class ProjectWorker:
         return errors[-1] if len(identities)==1 and errors else None
 
     def _decision_native_quota(self, scratch: Path, session_id: str, error_type: str,
-                               configured_model: str | None) -> tuple[str,str,str] | None:
-        """Verify exact standalone scratch/session and retrieve the failed turn's native model evidence."""
+                               pinned_model: str | None) -> tuple[str,str,str] | None:
+        """Verify exact standalone scratch/session and retrieve the failed turn's native model evidence.
+
+        `pinned_model` is the provider/model ai_text passed with --model for this call (decision_model_ref).
+        """
         try:
             quoted=urllib.parse.quote(session_id,safe="")
             response=self._decision_api(scratch,f"/api/session/{quoted}")
@@ -4530,11 +4628,10 @@ class ProjectWorker:
                     # A valid non-default session variant is never attributed to the configured default model.
                     return _MALFORMED_RELEASE_VARIANT
                 # Explicit --model pins this run, but only accept it after native session ownership is proven.
-                if not isinstance(configured_model,str) or configured_model.count("/")!=1:
+                pinned=_split_model_ref(pinned_model)
+                if pinned is None:
                     return None
-                provider_id,model_id=configured_model.split("/",1)
-                if not provider_id or not model_id:
-                    return None
+                provider_id,model_id=pinned
                 if (session_model.get("providerID"),session_model.get("id")) != (provider_id,model_id):
                     return None
                 identity=(provider_id,model_id,ai_quota.DEFAULT_VARIANT)
@@ -5478,11 +5575,17 @@ class ProjectWorker:
                                    resume_repair=checkpoint.get("pr_number") if checkpoint.get("repairing") else None)
                 if self.is_bootstrap(kind,number):
                     prompt+=bootstrap.prompt(self.base_branch,self.standard_version)
+                # #127 F/D2: a paused dispatch changes nothing. The roles check runs before the evidence is popped, so a
+                # refused run keeps the stored Oracle evidence; run_wrapper repeats the check as its backstop.
+                if self.roles_unassigned_reason():
+                    return
                 # A new agent pass may invalidate the stored Oracle evidence (B1).
                 if checkpoint.pop("review_evidence",None) is not None:
                     self.save_checkpoint(checkpoint)
                 rc,tail=self.run_wrapper(prompt,kind,number)
                 if self.stop.is_set(): return
+                if rc==managed_runtime.PAUSE_EXIT:
+                    return  # #127 F3: a role or model pause is never a failure, backoff, budget or handoff
                 if rc:
                     defer=self.wrapper_failed()
                     if not defer or (rc==124 and not self.quota_blocked()):
@@ -5786,11 +5889,16 @@ class ProjectWorker:
                                    project_owner=self.project.owner,project_number=self.project.number,
                                    blocker_label=str(self.release_cfg.get("blocker_label",releases.RELEASE_BLOCKER_LABEL)))
                 if self.is_bootstrap(kind,number): prompt+=bootstrap.prompt(self.base_branch,self.standard_version)
-                # Same rule as the code phase (B1): a new agent pass may create newer Oracle sessions.
+                # Same rule as the code phase (B1): a new agent pass may create newer Oracle sessions. F/D2: a paused
+                # dispatch changes nothing first, so the stored evidence survives a refusal (see the code phase).
+                if self.roles_unassigned_reason():
+                    return
                 if checkpoint.pop("review_evidence",None) is not None:
                     self.save_checkpoint(checkpoint)
                 rc,tail=self.run_wrapper(prompt,kind,number,phase="repair")
                 if self.stop.is_set(): return
+                if rc==managed_runtime.PAUSE_EXIT:
+                    return  # #127 F3: a role or model pause is never a failure, backoff, budget or handoff
                 if rc:
                     if not self.wrapper_failed():
                         self.retry(key,f"Main CI repair exited {rc}",min_seconds=900)
@@ -5843,7 +5951,63 @@ class ProjectWorker:
             return max(30,int(self.global_cfg.get("ci_poll_seconds",90)))
         return int(self.global_cfg.get("post_cycle_seconds",15))
 
+    def roles_unassigned_reason(self) -> str | None:
+        """#127 slice 2 B1: a native role has no model, so no paid run may start (a reason string), or None.
+
+        Every native role counts, and a non-empty managed default model covers them all (the same rule the wrapper
+        applies, native_agents.unassigned_roles). Fails closed: an unreadable database or managed config is a reason
+        too. Deterministic work is not paused by this: only paid dispatch checks it. Logs one notice per hour.
+        """
+        try:
+            role_models = storage.read_role_models_checked(self.state_home / storage.DB_NAME)
+            if role_models is None:
+                reason = "controller.db has no role table yet (schema 1 or missing)"
+            else:
+                _raw, managed = managed_runtime.read_managed_config(self.state_home.parent)
+                missing = native_agents.unassigned_roles(role_models, managed)
+                if not missing:
+                    return None
+                reason = "native roles without a model: " + ", ".join(missing)
+        except (storage.StorageError, managed_runtime.ManagedRuntimeError, OSError, ValueError, TypeError) as exc:
+            reason = f"native roles cannot be checked ({exc.__class__.__name__})"
+        self.notice("roles-unassigned",
+                    f"paid work paused until models are assigned: {reason}. "
+                    "Assign each role with `autocontroller roles set ROLE MODEL` (or set a default model in the "
+                    "managed config), then restart the runtime (`systemctl --user restart autocontroller-runtime.service`): "
+                    "the served agents must match the assignment, or paid runs are refused as unverified.")
+        return reason
+
+    def legacy_hold_reason(self) -> str | None:
+        """#127 V2 2d: a V1.1 marker named by the pending retirement request is never observed or interrupted here.
+
+        The request is authoritative until the V2 controller releases the marker at its start. Logs the hold (once per
+        hour, through notice) and returns its reason; None when nothing holds the project. Fails closed: if the
+        request or the database cannot be read, the project waits too.
+        """
+        # No request means nothing to hold, so the database is not opened (a project with no state yet runs as before).
+        # With a request, an unreadable database holds the project. It is logged directly, not through notice, which
+        # opens controller.db for writing and would raise the same failure again from inside the hold.
+        if not lifecycle.legacy_request_pending(self.state_home.parent):
+            return None
+        try:
+            store = storage.Store(self.state_home / storage.DB_NAME, readonly=True)
+        except (storage.StorageError, sqlite3.Error, OSError) as exc:
+            LOG.warning("%s: legacy retirement state unreadable; project waits: %s", self.name, str(exc)[:160])
+            return "store unreadable"
+        try:
+            reason = lifecycle.legacy_hold(self.state_home.parent, store, self.name)
+        except (storage.StorageError, sqlite3.Error, lifecycle.LifecycleError, KeyError, TypeError, ValueError) as exc:
+            LOG.warning("%s: legacy retirement state unreadable; project waits: %s", self.name, str(exc)[:160])
+            return "state unreadable"
+        finally:
+            store.close()
+        if reason:
+            self.notice("legacy-hold:" + self.name, reason)
+        return reason
+
     def one_iteration(self):
+        if self.legacy_hold_reason():
+            return QUOTA_POLL_SECONDS  # a V1.1 marker the request names: no memory gate, no observe, no interrupt
         self.memory_gate()
         if self.db.load_runtime(self.name).get("memory_interrupt_pending"):
             self.interrupt_memory_session()
@@ -6193,13 +6357,22 @@ LEGACY_OPENCODE = DEFAULT_HOME / ".opencode" / "bin" / "opencode"
 OPENCODE_LAUNCHER = "managed_runtime.py"
 
 
+def is_installed_release() -> bool:
+    """True when this controller runs from an installed release: a VERSION file sits beside the code.
+
+    A source checkout has no VERSION file (the same distinction lifecycle.refuse_downgrade uses).
+    """
+    version = Path(__file__).resolve().parent / "VERSION"
+    return version.exists() or version.is_symlink()
+
+
 def resolve_opencode(config: dict) -> str:
     """The OpenCode executable every controller path runs: the managed launcher beside this file (#118).
 
-    Production uses the launcher. A configured `opencode` is honored only as an explicit test/dev override,
-    and never when it is the legacy personal default (`~/.opencode/bin/opencode`, the operator's own OpenCode,
-    which the managed runtime must not run): that value is ignored and logged, so an upgraded install switches
-    to the launcher without editing config.json.
+    An installed release always runs the launcher. A configured `opencode` is honored only in a source checkout,
+    as an explicit test/dev override. In an install any other value is ignored and logged, and the legacy personal
+    default (`~/.opencode/bin/opencode`, the operator's own OpenCode) is ignored the same way. Either way an upgraded
+    install switches to the launcher without editing config.json. An invalid value fails closed in both cases.
     """
     launcher = str(Path(__file__).resolve().parent / OPENCODE_LAUNCHER)
     configured = config.get("opencode")
@@ -6210,6 +6383,12 @@ def resolve_opencode(config: dict) -> str:
     resolved = Path(configured).expanduser()
     if resolved == LEGACY_OPENCODE:
         LOG.warning("ignoring legacy opencode=%s; using the managed runtime launcher %s", configured, launcher)
+        return launcher
+    if is_installed_release():
+        if resolved == Path(launcher):
+            return launcher  # main() stores the launcher back into config; re-resolving it is not a foreign value
+        LOG.warning("ignoring opencode=%s in an installed release; using the managed runtime launcher %s",
+                    configured, launcher)
         return launcher
     return str(resolved)
 
@@ -6308,7 +6487,9 @@ def restart_managed_runtime() -> None:
     before the controller. Restarting it after a role import makes the server serve the imported models. Because the
     controller `Requires=` the runtime, systemd restarts the controller too; that new process finds the roles already
     imported and does not restart the runtime again. A failure is logged: the verifier then refuses guarded runs
-    until the runtime is restarted by hand (fail closed).
+    until the runtime is restarted by hand (fail closed). That controller restart also ends the `systemctl` child, which
+    runs in this service's cgroup, so a child ended by SIGTERM is normally the restart at work and not a failure. A
+    separate stop of this service looks the same, so the outcome is logged as unconfirmed.
     """
     try:
         proc = subprocess.run(["systemctl", "--user", "restart", "--no-block", RUNTIME_UNIT],
@@ -6316,7 +6497,10 @@ def restart_managed_runtime() -> None:
     except (OSError, subprocess.TimeoutExpired) as exc:
         proc = None
         LOG.error("could not restart %s after the role import (%s); restart it by hand", RUNTIME_UNIT, exc)
-    if proc is not None and proc.returncode != 0:
+    if proc is not None and proc.returncode == -signal.SIGTERM:
+        LOG.warning("this service is being stopped while it restarts %s after the role import; this is expected when the "
+                    "restart has begun. If imported models are not used, restart that unit by hand", RUNTIME_UNIT)
+    elif proc is not None and proc.returncode != 0:
         LOG.error("could not restart %s after the role import; restart it by hand", RUNTIME_UNIT)
     elif proc is not None:
         LOG.info("restarted %s so it serves the imported native role models", RUNTIME_UNIT)
@@ -6338,6 +6522,9 @@ def activate_in_process(state_dir: Path, config: dict, lock_path: Path | None = 
         import_roles = built is not None
         if built is not None:
             LOG.info("controller.db built from legacy state: %s project(s) imported", built.get("projects", 0))
+            # #127: an import drop is reported, not silent (e.g. a legacy release checkpoint dropped).
+            for note in built.get("notes", []):
+                LOG.warning("controller.db import: %s", note)
         else:
             # An existing database from an earlier release: upgrade its schema in place, under the same lock.
             # The one-time OMO import belongs to the schema 1 -> 2 upgrade only; later upgrades keep operator role choices.
@@ -6356,6 +6543,9 @@ def activate_in_process(state_dir: Path, config: dict, lock_path: Path | None = 
                 restart_managed_runtime()
             retired = storage.retire_legacy(state_dir)
             LOG.info("retired %d legacy state file(s)", len(retired))
+            # #127 V2 2d: release the V1.1 markers an update named, under the same lock, before any worker starts.
+            for line in lifecycle.process_legacy_request(state_dir):
+                LOG.info("%s", line)
         except BaseException:
             store.close()
             raise

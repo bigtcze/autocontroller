@@ -42,7 +42,7 @@ class RuntimeBase(Base):
                                              'process_start_ticks')}
         self.addCleanup(lambda: [setattr(lc, n, v) for n, v in saved.items()])
         lc.service_active = self.service.is_active
-        lc.unit_state = self.service.unit_state
+        lc.unit_state = self.world.transient_aware_unit_state  # the transient apply/onboarding units read inactive
         lc.stop_service = self.service.stop
         lc.start_service = self.service.start
         lc.process_start_ticks = fake_start_ticks
@@ -84,7 +84,7 @@ class InstallOnUpdateTest(RuntimeBase):
         self.assertEqual(self.world.tag(), 'v1.1.0')
         names = self.package_names()
         self.assertTrue(any(n.startswith('opencode-2.5.1-') for n in names), names)
-        self.assertTrue(any(n.startswith('engram-3.7.2-') for n in names), names)
+        self.assertTrue(any(n.startswith('engram-3.9.0-') for n in names), names)
         for prefix in ('opencode-', 'engram-', 'ast-grep-'):
             pkg = next(self.world.install / 'runtime' / n for n in names if n.startswith(prefix))
             self.assertTrue((pkg / prefix.rstrip('-')).is_file())

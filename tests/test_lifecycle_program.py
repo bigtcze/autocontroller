@@ -6,6 +6,7 @@ fake service and virtual clock). Nothing touches systemctl, gh, the network or r
 from __future__ import annotations
 
 import json
+import shutil
 import sys
 import unittest
 from pathlib import Path
@@ -177,7 +178,26 @@ class ProgramSetTest(Base):
         self.update()
         previous = self.world.install / 'rollback' / 'previous'
         self.assertEqual((previous / 'PROGRAM.json').read_bytes(), original, 'the snapshot keeps the release file as-is')
-        self.assertEqual(set(json.loads((previous / 'SNAPSHOT.json').read_text())), {'absent', 'program'})
+        # #127 2c-5: an update snapshot holds a state copy, so the record carries the state fields (exact key set).
+        self.assertEqual(set(json.loads((previous / 'SNAPSHOT.json').read_text())),
+                         {'absent', 'program', 'state_copy', 'state_created_at', 'state_db_schema'})
+        self.assertTrue(json.loads((previous / 'SNAPSHOT.json').read_text())['state_copy'])
+        self.assertTrue((previous / 'STATE' / 'COMPLETE').is_file())
+
+    def test_snapshot_record_without_state_fields_reads_as_no_state_copy(self):
+        # The old {'absent', 'program'} form (a snapshot from before state copies) is accepted and means no state copy.
+        previous = self.world.install / 'rollback' / 'previous'
+        self.update()
+        doc = json.loads((previous / 'SNAPSHOT.json').read_text())
+        for key in ('state_copy', 'state_created_at', 'state_db_schema'):
+            doc.pop(key, None)
+        shutil.rmtree(previous / 'STATE')
+        (previous / 'SNAPSHOT.json').write_text(json.dumps(doc))
+        self.assertFalse((previous / 'STATE').exists())
+        self.assertFalse(lc.snapshot_state(previous)['state_copy'])
+        program, _absent = lc.snapshot_program(previous)  # the old form still reads as a program set
+        self.assertEqual(set(program), {'executable', 'data', 'dirs'})
+        self.assertIn('lifecycle.py', program['executable'])
 
     def test_release_without_literal_lists_is_refused_at_build_so_no_release_exists(self):
         # N6: PROGRAM.json is built from the committed lists, so a commit whose release_artifacts.py does

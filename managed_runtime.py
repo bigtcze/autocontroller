@@ -60,6 +60,10 @@ DEFAULT_MCP_SERVERS = {
 SHELL_NAME = 'managed-runtime-shell'
 PASSTHROUGH_REFUSED = frozenset({'serve', 'web', 'service', 'upgrade', 'uninstall'})
 EXIT_UNAVAILABLE = 69
+# #127 slice 2 F3: the wrapper's pause exit. A native role has no usable model, so the run was refused before any
+# marker, session or model request. The controller treats it as a pause (no failure, backoff, budget, handoff or
+# GitHub write) and rechecks on its normal poll. Defined here, once, for both the wrapper and the controller.
+PAUSE_EXIT = 76
 # The first listening line printed by `opencode serve`; the URL is the loopback address it reports.
 LISTEN_RE = re.compile(r'server listening on (http://127\.0\.0\.1:\d+)')
 LOOPBACK_URL = re.compile(r'http://127\.0\.0\.1:\d+')
@@ -497,6 +501,28 @@ def _strip_jsonc(text: str) -> str:
     return ''.join(out)
 
 
+def read_managed_config(root: Path = ROOT) -> tuple[bytes | None, dict]:
+    """(raw bytes or None, document) of the managed opencode.json under `root`'s runtime state (#127 slice 2 B1).
+
+    The one reader for the managed config: the wrapper's native-role gate and the controller's management API both
+    use it. A missing file is the fresh-install default (None raw). A symlink, a non-file, an unreadable or invalid
+    file, or a document that is not a JSON object raises ManagedRuntimeError.
+    """
+    path = runtime_base(root) / 'config' / 'opencode.json'
+    if not path.exists() and not path.is_symlink():
+        return None, default_config_doc()
+    if path.is_symlink() or not path.is_file():
+        raise ManagedRuntimeError('managed config is not a regular file')
+    try:
+        raw = path.read_bytes()
+        doc = json.loads(_strip_jsonc(raw.decode('utf-8')))
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
+        raise ManagedRuntimeError(f'managed config cannot be read: {exc.__class__.__name__}') from exc
+    if not isinstance(doc, dict):
+        raise ManagedRuntimeError('managed config must be a JSON object')
+    return raw, doc
+
+
 def default_config_doc() -> dict:
     """The managed config a fresh install starts with (also what the management API reads when the file is absent)."""
     return {'$schema': 'https://opencode.ai/config.json', 'mcp': {'servers': json.loads(json.dumps(DEFAULT_MCP_SERVERS))}}
@@ -919,12 +945,59 @@ def _refuse_project_plugins(cwd: Path) -> None:
             + '; '.join(refusals))
 
 
+# #127 R4 (G4): the passthrough subcommands that write the runtime's credential store or its config, both inside the
+# state copy (state/runtime/data/opencode and state/runtime/config). A write made while a version transition is pending
+# would be reverted by recover, so these refuse before the exec. Reads (auth list, auth export) and every other head are
+# not gated. `machine` is not listed: it is disabled on the pinned build unless its experimental flag is set, and its
+# records were not located in the state copy (unverified beyond that; see the G4 report).
+TRANSITION_GATED_SUBCOMMANDS = {
+    'auth': frozenset({'login', 'logout', 'import', 'switch'}),
+    'mcp': frozenset({'add', 'auth', 'logout'}),
+    'plugin': frozenset({'add', 'remove', 'update'}),
+}
+
+
+def _gated_command(argv: list[str]) -> str | None:
+    """The gated 'head subcommand' that argv names, or None. #127 H: when argv[0] is a global flag (starts with '-') or
+    a gated head, a gated head found anywhere in argv with one of its gated subcommands after it is gated (so
+    `--print-logs auth login` and `auth --print-logs login` refuse). Any other argv[0] (such as `run auth login`) is
+    not examined. Accepted trade-off: a harmless read whose arguments contain such a word (for example
+    `--print-logs auth login` used to read) is refused while a transition is pending."""
+    if not argv:
+        return None
+    if not (argv[0].startswith('-') or argv[0] in TRANSITION_GATED_SUBCOMMANDS):
+        head = argv[0]
+        sub = argv[1] if len(argv) > 1 else ''
+        return f'{head} {sub}' if sub in TRANSITION_GATED_SUBCOMMANDS.get(head, frozenset()) else None
+    for index, arg in enumerate(argv):
+        if arg not in TRANSITION_GATED_SUBCOMMANDS:
+            continue
+        for later in argv[index + 1:]:
+            if later in TRANSITION_GATED_SUBCOMMANDS[arg]:
+                return f'{arg} {later}'
+    return None
+
+
+def _refuse_while_transition_pending(argv: list[str], root: Path) -> None:
+    """#127 R4 (G4): refuse a credential or config write through the passthrough while a version transition is pending.
+    Imports the lifecycle lazily (lifecycle does not import this module at load, so there is no cycle)."""
+    gated = _gated_command(argv)
+    if gated is None:
+        return
+    import lifecycle  # lazy: lifecycle does not import managed_runtime at load
+    try:
+        lifecycle.refuse_while_transition_pending(root, gated)
+    except lifecycle.LifecycleError as exc:
+        raise ManagedRuntimeError(str(exc)) from exc
+
+
 def _passthrough(argv: list[str], root: Path) -> int:
     """Exec the pinned OpenCode binary; this returns only for refusals (exec never returns on success)."""
     head = argv[0] if argv else ''
     if head in PASSTHROUGH_REFUSED:
         print(f'managed runtime: `{head}` is not available through the managed launcher', file=sys.stderr)
         return 2
+    _refuse_while_transition_pending(argv, root)
     opencode = str(binary('opencode', root))
     if head == 'run':
         # Every `run` (managed server or --standalone) loads the project's own plugins: refuse before exec.

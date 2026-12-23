@@ -128,6 +128,9 @@ class ControllerCase(unittest.TestCase):
                                   'wrapper': '/tmp/guard', 'opencode': '/tmp/opencode'},
                                  threading.Event(), threading.Lock())
         cdb.register_project(self.root / 'state', self.w.name, REPO, self.root / 'checkout')  # production activates first
+        # #127 F/D1: the default world is a configured install, so every native role has a model (the unassigned pause
+        # is tested on its own, in NativeRolePauseKeepsEvidence, which removes the rows again).
+        cdb.assign_roles(self.root / 'state' / 'controller.db')
         self.addCleanup(self.w.close)
         self.stack = ExitStack()
         self.addCleanup(self.stack.close)
@@ -274,6 +277,109 @@ class BootstrapBlocksOrdinaryWork(ControllerCase):
         cycle.assert_not_called()
         self.renovate.assert_not_called()
         self.agent.assert_not_called()
+
+
+class WrapperPauseIsNotAFailure(ControllerCase):
+    """#127 slice 2 F3: a wrapper exit 76 (role unassigned or model unavailable) is a pause at every dispatch.
+
+    The wrapper is replaced by a fake that exits 76 and starts no model work. The real _cycle and its rc handling run.
+    Nothing is counted: no retry, no backoff, no handoff, no GitHub write.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.handoffs = self.p(self.w, 'retry', side_effect=AssertionError('a pause was counted as a failure'))
+        self.items.return_value = [board_item(OTHER)]
+        self.p(self.w, 'related_pr', return_value=None)
+        self.p(self.w, 'review_evidence', return_value=(None, 'no trusted evidence', None))
+
+    def test_a_code_pause_with_exit_76_counts_nothing_and_writes_nothing_to_github(self):
+        self.w.save_checkpoint({'kind': 'issue', 'number': OTHER, 'url': issue_url(OTHER), 'phase': 'code',
+                                'started': time.time()})
+        self.agent.side_effect = None
+        self.agent.return_value = (76, 'native role has no usable model')
+        self.w._cycle('issue', OTHER, issue_url(OTHER), board_item(OTHER))
+        self.handoffs.assert_not_called()
+        self.assertEqual(self.w.retry_map(), {}, 'a pause writes no retry or backoff')
+        self.assertEqual(self.w.db.load_notices(self.w.name).get('retry:issue:%d' % OTHER), None,
+                         'a pause writes no retry notice')
+
+    def test_the_pause_notice_names_the_role_and_the_model_and_is_written_once(self):
+        cdb.clear_roles(self.root / 'state' / 'controller.db')
+        reason = self.w.roles_unassigned_reason()
+        self.assertIn('orchestrator', reason)
+        notices = self.w.db.load_notices(self.w.name)
+        message = notices['roles-unassigned']['message']
+        self.assertIn('orchestrator', message)
+        self.assertIn('roles set', message)
+        before = notices['roles-unassigned']['at']
+        self.w.roles_unassigned_reason()
+        self.assertEqual(self.w.db.load_notices(self.w.name)['roles-unassigned']['at'], before, 'one notice, not one per check')
+
+
+class NativeRolePauseKeepsEvidence(ControllerCase):
+    """#127 slice 2 F3/D2: a paused code cycle (native role without a model) must not touch the stored Oracle evidence.
+
+    Real _cycle; run_wrapper is the one the cycle calls and it is NOT mocked here, so the dispatch-point predicate and
+    the run_wrapper backstop both run. The wrapper is never started and no model request is made.
+    """
+
+    def setUp(self):
+        super().setUp()
+        # Unassigned: no role row and no managed default model (the ControllerCase default assigns none here).
+        cdb.seed_runtime(self.w, {'bootstrap_issue': None, 'bootstrap_version': None, 'bootstrap_commit': None})
+        # Unassigned on purpose: the ControllerCase default assigns every role, so clear them for this world only.
+        cdb.clear_roles(self.root / 'state' / 'controller.db')
+        self.items.return_value = [board_item(OTHER)]
+        self.agent.side_effect = None  # the mock records a call; the wrapper is never really started (see the test)
+
+    def stage(self):
+        evidence = {'sha': SHA, 'tree': '7' * 40, 'outcome': 'approve', 'session': 'ses_oracle', 'root': 'ses_root'}
+        self.w.save_checkpoint({'kind': 'issue', 'number': OTHER, 'url': issue_url(OTHER), 'phase': 'code',
+                                'started': time.time(), 'review_evidence': evidence})
+        return evidence
+
+    def test_a_paused_code_cycle_keeps_the_stored_review_evidence(self):
+        evidence = self.stage()
+        # The code phase's GitHub reads are stubbed (as the bootstrap tests do); the evidence pop and the refusal are real.
+        self.p(self.w, 'related_pr', return_value=None)
+        self.p(self.w, 'review_evidence', return_value=(None, 'no trusted evidence', None))
+        self.w._cycle('issue', OTHER, issue_url(OTHER), board_item(OTHER))
+        self.agent.assert_not_called()  # on the current code the cycle reaches run_wrapper; its backstop refuses
+        self.assertEqual(cdb.read_checkpoint(self.w).get('review_evidence'), evidence,
+                         'a pause keeps the stored Oracle evidence (the next real run decides it)')
+
+class NativeRolePauseOnRepair(NativeRolePauseKeepsEvidence):
+    """#127 slice 2 F3/D2 (repair dispatch): a paused repair changes nothing and keeps the stored evidence."""
+
+    def test_a_paused_repair_cycle_keeps_the_stored_review_evidence_and_starts_nothing(self):
+        # A merged PR whose main CI failed enters the repair phase (BootstrapBlocksOrdinaryWork's postmerge case).
+        evidence = {'sha': SHA, 'tree': '7' * 40, 'outcome': 'approve', 'session': 'ses_oracle', 'root': 'ses_root'}
+        self.w.save_checkpoint({'kind': 'issue', 'number': OTHER, 'url': issue_url(OTHER), 'phase': 'repair',
+                                'pr_number': 21, 'repairing': True, 'started': time.time(),
+                                'review_evidence': evidence})
+        pr = {'number': 21, 'state': 'open', 'merged_at': None, 'draft': False,
+              'head': {'sha': SHA, 'repo': {'full_name': REPO}}, 'base': {'ref': 'main'}, 'merge_commit_sha': None}
+        self.p(self.w, 'related_pr', return_value=pr)
+        self.p(m, 'pr_ci_state', return_value='failed')
+        self.p(self.w, 'review_evidence', return_value=(None, 'no trusted evidence', None))
+        self.w._cycle('issue', OTHER, issue_url(OTHER), board_item(OTHER))
+        self.agent.assert_not_called()
+        self.assertEqual(cdb.read_checkpoint(self.w).get('review_evidence'), evidence,
+                         'a paused repair keeps the stored Oracle evidence')
+
+
+class NativeRolePauseOnSelection(NativeRolePauseKeepsEvidence):
+    """#127 slice 2 F3/D2 (selection dispatch): a paused selection stores no selection_head and starts nothing."""
+
+    def test_a_paused_selection_stores_no_selection_head_and_starts_nothing(self):
+        # Real select_next_issue with one eligible item: the dispatch the idle poll would reach. Roles are unassigned.
+        self.p(self.w, 'checkout_head', return_value='b' * 40)
+        self.gh_json.side_effect = self.activity_only_fixture  # the selector's recent-activity read, nothing else
+        self.w.select_next_issue([board_item(OTHER)])
+        self.agent.assert_not_called()
+        self.assertNotIn('selection_head', cdb.read_checkpoint(self.w) or {},
+                         'a paused selection stores no selection_head')
 
 
 class BootstrapPriority(ControllerCase):

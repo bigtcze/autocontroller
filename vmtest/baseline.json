@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "tag": "v1.1.1",
+  "commit": "772dce666ecf839002f86d4384387e71eeb4aae8",
+  "asset": "autocontroller-v1.1.1.tar.gz",
+  "url": "https://github.com/bigtcze/autocontroller/releases/download/v1.1.1/autocontroller-v1.1.1.tar.gz",
+  "algorithm": "sha256",
+  "digest": "5c605b105ba1eac26f4b47a1ff3271b1331f08cccc2256fe47d3a044f2f9e06a"
+}

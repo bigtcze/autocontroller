@@ -180,6 +180,7 @@ See the [security documentation](docs/SECURITY.md) for details on authorization,
 | [Memory](docs/MEMORY.md) | Project memory and knowledge sharing |
 | [Managed runtime](docs/RUNTIME.md) | Pinned OpenCode, Engram and ast-grep, isolation and version updates |
 | [Operations](docs/OPERATIONS.md) | Updates, lifecycle and recovery |
+| [Migrating to V2](docs/MIGRATION.md) | Upgrading from v1.x: what is kept, converted and not migrated |
 | [Web service](docs/WEB.md) | Optional local web API: install, configuration, security model, apply |
 | [Security](docs/SECURITY.md) | Security model and trust boundaries |
 | [Troubleshooting](docs/TROUBLESHOOTING.md) | Diagnostics and problem resolution |

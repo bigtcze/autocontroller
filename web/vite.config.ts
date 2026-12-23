@@ -10,6 +10,9 @@ export default defineConfig({
     emptyOutDir: true,
     sourcemap: false,
     cssCodeSplit: false,
+    // Third-party licenses of the bundled npm dependencies (fonts included), shipped in the release next to the
+    // app. A visible file name, not Vite's hidden `.vite/license.md`, so the release archive carries it.
+    license: { fileName: 'THIRD_PARTY_LICENSES.md' },
   },
   server: {
     proxy: {

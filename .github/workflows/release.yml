@@ -79,6 +79,18 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5
+        with:
+          install: true
+          # Node comes from mise.toml (pinned); the web build is dev/CI tooling only, never a runtime dependency.
+      - name: Build the compiled GUI once (read-only input for every container)
+        # The same mise-pinned Node and the committed lockfile as `mise run web`. The archive's web/dist is this
+        # output; each container mounts it read-only and the publish job rebuilds it to compare digests.
+        working-directory: web
+        run: |
+          set -euo pipefail
+          npm ci --no-audit --no-fund --ignore-scripts
+          npm run build
       - name: Build archives in each distribution container
         env:
           TAG: ${{ github.ref_name }}
@@ -100,14 +112,17 @@ jobs:
             out="$out_root/${name//[:\/]/-}"
             mkdir -p "$out"
             # Tag and commit arrive through the environment; the container script is a fixed string.
+            # The compiled GUI is mounted read-only at /web-dist; the build never writes to it.
             docker run --rm --env TAG --env COMMIT \
               --volume "$GITHUB_WORKSPACE:/src:ro" \
+              --volume "$GITHUB_WORKSPACE/web/dist:/web-dist:ro" \
               --volume "$out:/out" \
               "$image" bash -euo pipefail -c '
                 export DEBIAN_FRONTEND=noninteractive
                 apt-get update
                 apt-get install -y --no-install-recommends git python3 ca-certificates
-                python3 /src/release_artifacts.py build --repo /src --tag "$TAG" --commit "$COMMIT" --out /out
+                python3 /src/release_artifacts.py build --repo /src --tag "$TAG" --commit "$COMMIT" --out /out \
+                  --web-dist /web-dist
               '
           done
       - name: Verify every build and require byte-identical checksums
@@ -167,6 +182,20 @@ jobs:
             echo "Tagged commit $GITHUB_SHA is not an ancestor of origin/main" >&2
             exit 1
           fi
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5
+        with:
+          install: true
+      - name: Rebuild the compiled GUI
+        # Rebuilt here rather than downloaded: no artifact is trusted across jobs. Two local builds of the same lock
+        # gave identical dist trees; the archive digest comparison below fails closed if a runner's output differs.
+        # This job holds contents: write, so it runs no package install scripts (--ignore-scripts). The lockfile's only
+        # install script is fsevents (darwin-only, optional); the Linux build with --ignore-scripts gave a byte-identical
+        # web/dist to the default install.
+        working-directory: web
+        run: |
+          set -euo pipefail
+          npm ci --no-audit --no-fund --ignore-scripts
+          npm run build
       - name: Rebuild with runner Python and compare with artifacts
         env:
           TAG: ${{ github.ref_name }}
@@ -178,7 +207,8 @@ jobs:
             echo "Missing artifacts digest; refusing publication" >&2
             exit 1
           fi
-          python3 release_artifacts.py build --repo . --tag "$TAG" --commit "$COMMIT" --out "$RUNNER_TEMP/publish"
+          python3 release_artifacts.py build --repo . --tag "$TAG" --commit "$COMMIT" --out "$RUNNER_TEMP/publish" \
+            --web-dist web/dist
           python3 release_artifacts.py verify --dist "$RUNNER_TEMP/publish" --tag "$TAG" --commit "$COMMIT"
           actual="$(sha256sum "$RUNNER_TEMP/publish/autocontroller-$TAG.tar.gz" | cut -d' ' -f1)"
           if [[ "$actual" != "$EXPECTED_SHA256" ]]; then

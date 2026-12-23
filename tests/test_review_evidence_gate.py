@@ -55,7 +55,7 @@ class ReviewGate(unittest.TestCase):
                                   'project_owner': 'org', 'project_number': 2},
                                  {'state_dir': str(root / 'state'), 'opencode': 'oc', 'wrapper': 'wrapper'},
                                  threading.Event(), threading.Lock())
-        cdb.register_project(root / 'state', 'demo', 'org/demo', root / 'repo')
+        cdb.assign_roles(cdb.register_project(root / 'state', 'demo', 'org/demo', root / 'repo'))
         self.addCleanup(lambda: self.w._db and self.w._db.close())
         self.w.pdir.mkdir(parents=True)
         self.pr = {'number': 94, 'state': 'open', 'base': {'ref': 'main'}, 'head': {'sha': SHA},

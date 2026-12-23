@@ -115,6 +115,30 @@ class ActivationLockTest(unittest.TestCase):
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # released after activation: no BlockingIOError
         fcntl.flock(fd, fcntl.LOCK_UN)
 
+    def test_activation_retires_the_marker_a_legacy_request_names_before_workers_start(self):
+        # #127 V2 2d: the request is processed inside activation, under lifecycle.lock, so no worker can see the marker.
+        import controller_db as cdb
+        import lifecycle
+        self.lock.write_text("")
+        config = {"projects": [{"name": "alpha", "repo": "example-owner/alpha", "directory": str(self.root / "checkout"),
+                                "enabled": False}]}
+        cdb.register_project(self.state, "alpha", "example-owner/alpha", self.root / "checkout")
+        cdb.seed_marker(self.state, "alpha", {"title": "alpha cycle", "session_id": "ses_alpha", "status": "running",
+                                              "started": 1000.0, "pid": 99999999})
+        store = storage.Store(self.state / storage.DB_NAME)
+        try:
+            row = store.load_execution("alpha")
+        finally:
+            store.close()
+        lifecycle.write_legacy_request(self.root, "a1b2c3d4e5f60718", [{
+            "name": "alpha", "execution_id": row["id"], "session_id": row["session_id"], "started_at": row["started_at"]}])
+        store = self.ctl.activate_in_process(self.state, config, self.lock)
+        try:
+            self.assertIsNone(store.load_execution("alpha"))
+        finally:
+            store.close()
+        self.assertFalse(lifecycle.legacy_request_path(self.root).exists())
+
     def test_a_database_the_wizard_created_before_the_first_start_activates_and_syncs_its_projects(self):
         # #126 B1: the web/CLI wizard creates controller.db on a fresh install (lifecycle._create_fresh_database). The
         # controller's first start then finds an existing current-schema database: no legacy import, no OMO role import,
@@ -231,6 +255,18 @@ class CandidateTest(unittest.TestCase):
         self.assertEqual(self.db_artifacts(), [], "candidate never creates controller.db, tmp or sidecars")
         self.assertTrue(self.legacy_unchanged(), "legacy files are byte-identical")
 
+    def test_candidate_never_processes_a_legacy_retire_request(self):
+        # #127 V2 2d: processing is an active-activation step under lifecycle.lock. A candidate boot is read-only: it
+        # must not call process_legacy_request, and it must leave the request file byte-identical.
+        import lifecycle
+        request = lifecycle.legacy_request_path(self.state.parent)
+        request.write_text('{"schema": 1, "transition_id": "a1b2c3d4e5f60718", "projects": []}')
+        before = request.read_bytes()
+        with mock.patch.object(lifecycle, "process_legacy_request") as process:
+            self.assertEqual(self.run_main(), 0)
+        process.assert_not_called()
+        self.assertEqual(request.read_bytes(), before, "a candidate boot never rewrites or removes the request")
+
     def test_candidate_engram_startup_writes_no_metrics_and_no_database(self):
         # The real Runtime.startup runs: an upgrade success calls count(), and update_metrics must refuse (slice 3c gate).
         real_runtime = self.real_runtime
@@ -243,7 +279,7 @@ class CandidateTest(unittest.TestCase):
         self.assertTrue(self.legacy_unchanged(), "no counter write reaches metrics.json")
         self.assertFalse((self.state / "memory" / "memory-operations.prom").exists())
 
-    def test_transition_clear_activates_in_loop_then_starts_workers(self):
+    def test_transition_clear_activates_in_loop_imports_all_config_projects_and_starts_only_enabled_workers(self):
         seen = {}
 
         def clear_then_inspect(n):

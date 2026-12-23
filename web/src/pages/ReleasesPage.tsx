@@ -4,7 +4,8 @@ import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router';
 import { errorText } from '../api/errors';
 import { githubUrl } from '../api/githubUrl';
-import { useGithubReleases, useReleases } from '../api/queries';
+import { useGithubReleases, useReleases, useSession } from '../api/queries';
+import { AutoControllerPanel } from '../components/AutoControllerPanel';
 import { ErrorState, LoadingState } from '../components/StateViews';
 import { Notice } from '../components/Notice';
 
@@ -37,6 +38,19 @@ const TYPE_LABEL = {
  */
 export function ReleasesPage() {
   const { t } = useTranslation();
+  const session = useSession();
+  return (
+    <Stack gap="md">
+      <Title order={2}>{t('releases.title')}</Title>
+      <AutoControllerPanel csrfToken={session.data?.csrf_token ?? null} />
+      <ProjectReleases />
+    </Stack>
+  );
+}
+
+/** Each project's pending release proposal. Its own component, so a failed read never hides the AutoController panel. */
+function ProjectReleases() {
+  const { t } = useTranslation();
   const releases = useReleases();
 
   if (releases.isPending) {
@@ -51,7 +65,6 @@ export function ReleasesPage() {
 
   return (
     <Stack gap="md">
-      <Title order={2}>{t('releases.title')}</Title>
       <Text size="sm" c="dimmed">{t('releases.intro')}</Text>
       {!releases.data.available ? <Notice tone="warn">{t('releases.unavailable')}</Notice> : null}
       {pending.length === 0 ? <Text c="dimmed" size="sm">{t('releases.empty')}</Text> : null}

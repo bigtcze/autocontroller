@@ -382,7 +382,10 @@ class RepositoryContractTests(unittest.TestCase):
                 with self.subTest(workflow=path.name, job=job):
                     match = re.search(r'(?m)^    timeout-minutes: (\d+)$', block)
                     self.assertIsNotNone(match, 'job has no timeout-minutes')
-                    self.assertLessEqual(int(match.group(1)), 150)
+                    # The vm job runs two scenarios; its limit is the GitHub-hosted maximum (360). The budget test in
+                    # tests/test_vm_harness.py checks the summed worst case against it. Every other job stays at 150.
+                    limit = 360 if (path.name, job) == ('vm-lifecycle.yml', 'vm') else 150
+                    self.assertLessEqual(int(match.group(1)), limit)
 
     def test_vm_lifecycle_matrix_covers_all_four_distros(self):
         text = workflow_text('vm-lifecycle.yml')
@@ -409,10 +412,40 @@ class RepositoryContractTests(unittest.TestCase):
 
     def test_vm_lifecycle_run_step_passes_matrix_and_paths_through_env(self):
         block = job_block(workflow_text('vm-lifecycle.yml'), 'vm')
-        bodies = [b for b in run_bodies(block) if 'vmtest.harness' in b]
-        self.assertEqual(len(bodies), 1, 'exactly one step runs the lifecycle harness')
-        self.assertNotIn('${{', bodies[0])
+        # `vmtest.harness run` is the lifecycle step; `prepare-packages` is a separate, earlier host step.
+        bodies = [b for b in run_bodies(block) if 'vmtest.harness run' in b]
+        # One harness run per scenario (fresh, then upgrade); the budget test checks each scenario is present once.
+        self.assertEqual(len(bodies), 2, 'one lifecycle harness step per scenario (fresh and upgrade)')
+        for body in bodies:
+            self.assertNotIn('${{', body)
         self.assertIn('DISTRO: ${{ matrix.distro }}', block)  # the matrix value reaches the run step via env
+
+    def _vm_job_steps(self):
+        vm = workflow_text('vm-lifecycle.yml').split('\n  vm:\n', 1)[1]
+        return re.split(r'(?m)^  [A-Za-z0-9_-]+:\n', vm, maxsplit=1)[0]
+
+    def test_vm_job_builds_gui_then_packages_then_runs_lifecycle(self):
+        # Candidate archives embed the compiled GUI, and the lifecycle run consumes the packages: build, prepare, run.
+        block = self._vm_job_steps()
+        gui = block.find('npm run build')
+        prep = block.find('vmtest.harness prepare-packages')
+        run = block.find('vmtest.harness run')
+        for name, index in (('npm run build', gui), ('prepare-packages', prep), ('vmtest.harness run', run)):
+            self.assertGreaterEqual(index, 0, f'{name} missing from the vm job')
+        self.assertLess(gui, prep)
+        self.assertLess(prep, run)
+
+    def test_vm_job_gui_build_uses_the_release_workflow_pin_and_commands(self):
+        pin = 'jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01'
+        self.assertIn(pin, workflow_text('release.yml'))
+        block = self._vm_job_steps()
+        self.assertIn(pin, block)
+        self.assertIn('npm ci --no-audit --no-fund --ignore-scripts', block)
+
+    def test_vm_job_passes_the_packages_directory_to_the_run_step(self):
+        block = self._vm_job_steps()
+        self.assertIn('--packages "$PACKAGES"', block)
+        self.assertIn('PACKAGES: ${{ runner.temp }}/vmtest-packages', block)
 
     def test_every_checkout_step_disables_persisted_credentials(self):
         found = 0
@@ -536,6 +569,7 @@ class SyntaxScriptTests(unittest.TestCase):
             (repo / 'config.example.json').write_text('{}\n', encoding='utf-8')
             (repo / 'vmtest').mkdir()
             (repo / 'vmtest' / 'images.json').write_text('{}\n', encoding='utf-8')
+            (repo / 'vmtest' / 'baseline.json').write_text('{}\n', encoding='utf-8')
             (repo / 'vmtest' / 'guest').mkdir()
             for name in ('gh', 'opencode'):
                 (repo / 'vmtest' / 'guest' / name).write_text('#!/usr/bin/env bash\n', encoding='utf-8')
@@ -567,6 +601,22 @@ class ReleaseFixtureContractTests(unittest.TestCase):
             proc = subprocess.run(['git', '-C', str(ROOT), 'show', f'v1.0.0:{name}'],
                                   capture_output=True, check=True)
             self.assertEqual((fixture / name).read_bytes(), proc.stdout, f'{name} differs from v1.0.0')
+
+
+class V1_1_1FixtureContractTests(unittest.TestCase):
+    """tests/fixtures/release_v1_1_1 must be the v1.1.1 updater, byte for byte (#127 slice 1, old-updater evidence)."""
+    FILES = ('lifecycle.py', 'release_artifacts.py', 'release_policy.py', 'storage.py', 'ai_quota.py', 'github_api.py')
+
+    def test_v1_1_1_updater_fixture_matches_the_tag(self):
+        probe = subprocess.run(['git', '-C', str(ROOT), 'rev-parse', '--verify', '-q', 'v1.1.1^{commit}'],
+                               capture_output=True, text=True)
+        if probe.returncode != 0:
+            self.skipTest('tag v1.1.1 is not available in this clone; the fixture cannot be verified')
+        fixture = ROOT / 'tests' / 'fixtures' / 'release_v1_1_1'
+        for name in self.FILES:
+            proc = subprocess.run(['git', '-C', str(ROOT), 'show', f'v1.1.1:{name}'],
+                                  capture_output=True, check=True)
+            self.assertEqual((fixture / name).read_bytes(), proc.stdout, f'{name} differs from v1.1.1')
 
 
 if __name__ == '__main__':

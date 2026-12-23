@@ -115,11 +115,28 @@ def _fresh_config(target: Path) -> dict:
     return config
 
 
+def refuse_while_transition_pending(target: Path, what: str):
+    """#127 R4: refuse a settings or database write while a version transition is pending (the one shared check).
+
+    storage.transition_pending is the reason source: a rollback/incoming or an updates/transition.json means the
+    install is mid-transition, and a write now would race the state copy or its restore. A leftover incoming.done is
+    not pending. Raises LifecycleError naming the pending reason and the recover command. Reads only."""
+    reason = storage.transition_pending(target)
+    if reason and not reason.startswith('lifecycle.lock'):
+        # The lock case is refused by each caller's own lock check (with its own wording); this check is the transition.
+        raise LifecycleError(f'{what} cannot be changed now: {reason}; ' + RECOVER_HINT)
+
+
 def open_current_store(target: Path, *, what: str = 'roles') -> storage.Store:
     """The one schema gate for controller.db writes made from this checkout (roles, the model catalog). Never upgrades:
     only the controller's locked activation does. A missing database is created here for a fresh install (see
     _create_fresh_database); a schema other than the release's is refused with the user-facing message. The caller owns
-    the returned store and closes it."""
+    the returned store and closes it. Refuses while lifecycle.lock is held (an update, rollback, recover, uninstall or
+    remove is changing the install): a write made then would race the transition's state copy or restore (decision 1)."""
+    if _lifecycle_lock_held(target / LIFECYCLE_LOCK):
+        raise LifecycleError(f'{what} cannot be changed now: lifecycle.lock is held by an update, rollback or '
+                             'uninstall; retry later')
+    refuse_while_transition_pending(target, what)
     db = target / 'state' / storage.DB_NAME
     if not db.exists():
         _create_fresh_database(target)
@@ -202,9 +219,22 @@ def _copy(source: Path, dest: Path, mode: int):
 
 def _remove(path: Path):
     if path.is_dir() and not path.is_symlink():
-        shutil.rmtree(path)
+        storage.remove_tree(path)
     else:
         path.unlink(missing_ok=True)
+
+
+def refuse_checkout(target: Path, action: str):
+    """Refuse update, rollback or uninstall when the target is a git working tree (install.sh run in place).
+
+    A checkout keeps its own web/ sources and node_modules beside the program files. Those operations replace or
+    remove the whole declared program dirs, so on a checkout they would delete or overwrite the source tree.
+    Refused before the confirmation and before any stop; a release install goes to its own install root.
+    """
+    if _present(target / '.git'):
+        raise LifecycleError(f'{action} refused: {target} is a git checkout (.git is present), and {action} replaces '
+                             'the program dirs including web/. Install a release into a separate install root with '
+                             'install.sh, then run it there; nothing was changed')
 
 
 # ---- program sets ------------------------------------------------------------------
@@ -241,10 +271,14 @@ def _safe_program_name(value) -> str:
     return value
 
 
+PROGRAM_JSON_SCHEMAS = (1, 2)  # 1: v1.0.0 to v1.1.1 releases; 2: V2 releases (same three lists)
+
+
 def _program_from_release_json(doc, origin: str) -> dict:
-    """Validate a release's PROGRAM.json document (schema 1, three lists) into a program set."""
-    if not isinstance(doc, dict) or doc.get('schema') != 1 or set(doc) != {'schema', 'executable', 'data', 'dirs'}:
-        raise LifecycleError(f'{origin} PROGRAM.json is not schema 1 with exactly executable/data/dirs')
+    """Validate a release's PROGRAM.json document (schema 1 or 2, three lists) into a program set."""
+    if (not isinstance(doc, dict) or doc.get('schema') not in PROGRAM_JSON_SCHEMAS
+            or set(doc) != {'schema', 'executable', 'data', 'dirs'}):
+        raise LifecycleError(f'{origin} PROGRAM.json is not schema 1 or 2 with exactly executable/data/dirs')
     for kind in ('executable', 'data', 'dirs'):
         if not isinstance(doc[kind], list):
             raise LifecycleError(f'{origin} PROGRAM.json {kind} is not a list')
@@ -570,21 +604,44 @@ def service_active() -> bool:
     return needs_stop(unit_state())
 
 
-def stop_service():
-    """Idempotent: `systemctl stop` on an inactive unit succeeds, so it is always run before a swap.
+def stop_service(units=None):
+    """Stop the controller, then the managed runtime (issue #118). Both are stopped on every transition.
 
-    The controller stops first, then the managed runtime it depends on (issue #118). Both are stopped on every
-    transition, because the program files they run are swapped together.
+    The controller stop is strict: any failure raises. The runtime stop is always issued too, but a failure there is
+    tolerated when the runtime unit reads as inactive, because `systemctl stop` on a unit that does not exist (an
+    interrupted copy stopped before its link was created) fails with nothing running. A runtime unit that is still
+    active or activating, or whose state cannot be read, raises. `units` (see tree_units) limits the runtime stop to
+    a tree that declares that unit; None keeps the V2 default.
     """
     if systemctl('stop') != 0:
         raise LifecycleError('systemctl stop failed; the service state is unknown, nothing replaced')
-    if systemctl('stop', unit=RUNTIME_UNIT) != 0:
+    if units is not None and RUNTIME_UNIT not in units:
+        return  # a v1.1.x tree has no runtime unit, so there is no runtime service to stop
+    if systemctl('stop', unit=RUNTIME_UNIT) == 0:
+        return
+    try:
+        still_running = needs_stop(unit_state(RUNTIME_UNIT))
+    except LifecycleError as exc:
+        raise LifecycleError('systemctl stop of the runtime service failed and its state is unreadable '
+                             f'({exc}); the service state is unknown, nothing replaced') from exc
+    if still_running:
         raise LifecycleError('systemctl stop of the runtime service failed; the service state is unknown, nothing replaced')
 
 
-def start_service() -> bool:
-    """Start the managed runtime first, then the controller. False when either start fails."""
-    return systemctl('start', unit=RUNTIME_UNIT) == 0 and systemctl('start') == 0
+def start_service(units=None) -> bool:
+    """Start the managed runtime first, then the controller. False when either start fails.
+
+    #127 V2 (2b): `units` is the unit set of the tree being started (see tree_units). None keeps the V2 default
+    (runtime, then controller) for callers that have no tree, such as the controller's own remove/start paths.
+    A systemctl that cannot run or times out is a failed start too, never an exception: a caller that is undoing a
+    transition must still finish its cleanup.
+    """
+    try:
+        if units is not None and RUNTIME_UNIT not in units:
+            return systemctl('start') == 0  # a tree without the runtime unit (v1.1.x) starts only the controller
+        return systemctl('start', unit=RUNTIME_UNIT) == 0 and systemctl('start') == 0
+    except LifecycleError:
+        return False
 
 
 # ---- release download, verification and staging ---------------------------------
@@ -803,6 +860,155 @@ def provision_web_venv(target: Path, stage: dict):
         raise LifecycleError(f'web venv build failed: {reason}; nothing changed')
 
 
+MANAGED_UNITS = (UNIT, RUNTIME_UNIT, WEB_UNIT)  # the units a V2 release may declare; UNIT is always declared
+# Transient user units the web service launches (management.py). A loaded one is a running apply or onboarding, which
+# writes state under the install root, so a transition must refuse before it stops anything (decision 1).
+APPLY_UNIT = 'autocontroller-apply'
+ONBOARDING_UNIT = 'autocontroller-onboarding'
+# #127 slice 3: the web-started update or rollback (`onboarding.py update|rollback --yes`). It is deliberately NOT in
+# TRANSIENT_UNITS: the transition's own gate (ensure_no_transient_unit) runs inside this unit and must not refuse itself.
+# Launches of apply and onboarding refuse while it is loaded (management._transient_launch).
+UPDATE_UNIT = 'autocontroller-update'
+TRANSIENT_UNITS = (APPLY_UNIT, ONBOARDING_UNIT)
+LOADED_UNIT_STATES = ('activating', 'active', 'deactivating', 'reloading')
+
+
+def tree_units(program: dict) -> tuple[str, ...]:
+    """The unit files a program set declares, in start order. A v1.1.x program set declares only the controller unit.
+
+    The controller unit is always part of a program set. The runtime and web units are optional: they belong to the
+    set only when it lists them (V2 releases) and are never assumed for an older tree.
+    """
+    declared = set(program_names(program))
+    return tuple(unit for unit in MANAGED_UNITS if unit in declared)
+
+
+class UnitLinkConflict(LifecycleError):
+    """A unit path in the user unit dir is held by a file or link this install does not own (item 3, never replaced)."""
+
+
+def plan_unit_links(unit_dir: Path, target: Path, units) -> list[str]:
+    """Read-only pre-stop check: for each unit the new tree declares, the link path must be free or already ours.
+
+    A foreign file or link at a declared unit's path refuses here, before anything is stopped (item 3). Returns the
+    unit names that still need a link. Never creates or changes anything.
+    """
+    missing = []
+    for unit in units:
+        link = unit_dir / unit
+        if link.is_symlink() or link.exists():
+            if not _owned_link(link, target):
+                raise UnitLinkConflict(f'{link} exists and is not this install; refusing to replace it '
+                                       '(move it aside, then update again)')
+        else:
+            missing.append(unit)
+    return missing
+
+
+def refuse_foreign_controller_unit(unit_dir: Path | None, target: Path):
+    """#127 R8: `update --install-root DIR` (and rollback and recover) read the user unit dir of the running install. The
+    controller unit (autocontroller.service) at unit_dir must be absent or a link into `target`. A file or a link owned
+    by another install refuses before anything is stopped. Reads only; an absent link is allowed."""
+    if unit_dir is None:
+        return
+    link = unit_dir / UNIT
+    if link.is_symlink() or link.exists():
+        if not _owned_link(link, target):
+            raise UnitLinkConflict(f'{link} exists and is not this install ({target}); refusing before any stop; move it '
+                                   'aside or run the update from the install that owns it')
+
+
+def create_unit_links(unit_dir: Path, target: Path, units) -> list[str]:
+    """Create the missing user unit links for `units` (plan_unit_links first). Returns the links this call created.
+
+    Only links that did not exist are created; an existing owned link is left as it is. A failure part way removes
+    what this call created and raises, so the caller never has to undo a half-built set.
+    """
+    created: list[str] = []
+    try:
+        unit_dir.mkdir(parents=True, exist_ok=True)
+        for unit in plan_unit_links(unit_dir, target, units):
+            os.symlink(target / unit, unit_dir / unit)
+            created.append(unit)
+    except OSError as exc:
+        remove_unit_links(unit_dir, target, created)
+        raise LifecycleError(f'could not create the unit link under {unit_dir}: {exc}') from exc
+    return created
+
+
+def remove_unit_links(unit_dir: Path, target: Path, names) -> None:
+    """Remove the named links, but only where they are still a link into this install (never a foreign entry)."""
+    for unit in names:
+        link = unit_dir / unit
+        if _owned_link(link, target):
+            link.unlink()
+
+
+WANTS_DIR = 'default.target.wants'  # where `systemctl --user enable` links a unit for the user's default target
+
+
+def _owned_wants_link(wants: Path, unit_dir: Path, unit: str, target: Path) -> bool:
+    """An enablement link is ours when it resolves into this install. Once its unit link is gone it dangles, and it is
+    still ours when it names this install's own unit path (the path `enable` was given), exactly."""
+    if _owned_link(wants, target):
+        return True
+    if os.path.lexists(unit_dir / unit) or not wants.is_symlink():
+        return False  # a unit link that is present decides for the enablement link through it, never this fallback
+    return os.readlink(wants) in (str(unit_dir / unit), str(target / unit))
+
+
+def _retire_undeclared_units(unit_dir: Path, target: Path) -> list[str]:
+    """#127: after a committed transition, retire the runtime and web units the INSTALLED tree does not declare.
+
+    A rollback to a v1.1.x tree leaves no program file for those units, so their links would dangle and their
+    processes would run deleted code. For each such unit with a link of ours (its unit link, or its enablement link in
+    default.target.wants): stop it, remove the enablement link, then the unit link. The enablement link goes first
+    because it may resolve through the unit link. One daemon-reload runs after any removal. Foreign files and links are
+    never touched. Failures are warnings that name the command to run by hand; they never fail the committed transition.
+    A rerun finishes a half-done retirement, since a unit whose unit link is gone but whose enablement link is ours is
+    still handled.
+    """
+    try:
+        declared = tree_units(installed_program(target))
+    except LifecycleError as exc:
+        return [f'the runtime and web unit links were not checked ({exc}); check them by hand: '
+                f'ls -l {unit_dir} {unit_dir / WANTS_DIR}']
+    warnings: list[str] = []
+    removed = False
+    for unit in (RUNTIME_UNIT, WEB_UNIT):
+        if unit in declared:
+            continue
+        link = unit_dir / unit
+        wants = unit_dir / WANTS_DIR / unit
+        unit_ours = _owned_link(link, target)
+        wants_ours = _owned_wants_link(wants, unit_dir, unit, target)
+        if not unit_ours and not wants_ours:
+            continue
+        try:
+            # The transition already stopped the runtime, and a stopped unit whose file is gone is no longer loaded, so
+            # `stop` fails with nothing running. As in stop_service, only a unit that may still run is reported.
+            stopped = systemctl('stop', unit=unit) == 0 or not needs_stop(unit_state(unit))
+        except LifecycleError:
+            stopped = False
+        if not stopped:
+            warnings.append(f'systemctl --user stop {unit} failed; the unit may still be running the old code; '
+                            f'run it by hand: systemctl --user stop {unit}')
+        for path, ours in ((wants, wants_ours), (link, unit_ours)):
+            if not ours:
+                continue
+            try:
+                path.unlink()
+                removed = True
+            except OSError as exc:
+                warnings.append(f'could not remove {path} ({exc}); remove it by hand: rm {path}')
+    if removed:
+        try:
+            _daemon_reload()
+        except LifecycleError:
+            warnings.append('systemctl --user daemon-reload failed; run it by hand: systemctl --user daemon-reload')
+    return warnings
+
+
 def ensure_web_unit_link(unit_dir: Path, target: Path) -> tuple[str | None, bool]:
     """Link the web unit into the user unit directory when the install lacks it (install.sh's link). Never replaces
     a file or link that is not ours. Returns (warning, created): a warning for the caller or None, and whether this
@@ -913,7 +1119,7 @@ def fresh_staging(target: Path) -> Path:
 SNAPSHOT_RECORD = 'SNAPSHOT.json'
 
 
-def snapshot(target: Path, dest: Path, program: dict | None = None):
+def snapshot(target: Path, dest: Path, program: dict | None = None, state_entries=None):
     """Copy the installed program set into dest, replacing any older snapshot.
 
     `program` is the set the install was built from (default: this code's own). Files the set
@@ -921,34 +1127,83 @@ def snapshot(target: Path, dest: Path, program: dict | None = None):
     instead of refusing. SNAPSHOT.json records the set and the absent names; it is the only
     authority a rollback uses to decide what to restore and what to remove. The release's own
     PROGRAM.json (generated, MANIFEST-covered) is copied unchanged, like VERSION and MANIFEST.sha256.
+
+    `state_entries` (state_copy.plan output, decision 2c-2) adds the controller state copy as STATE/ inside the
+    snapshot. It is written before SNAPSHOT.json, so a snapshot that holds a state copy is never half-written.
     """
     program = program or current_program()
     dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     tmp = dest.with_name(dest.name + '.new')
     _remove(tmp)
     tmp.mkdir(mode=0o700)
-    absent = []
-    for name in program['executable'] + program['data'] + program['dirs']:
-        src = target / name
-        if not (src.exists() or src.is_symlink()):
-            absent.append(name)
-            continue
-        if name in program['dirs']:
-            shutil.copytree(src, tmp / name, symlinks=False)
-        else:
-            _copy(src, tmp / name, 0o700 if name in program['executable'] else 0o600)
-    # The release's own generated files (VERSION, MANIFEST.sha256, PROGRAM.json) are kept unchanged.
-    for name in ra.GENERATED_FILES:
-        if (target / name).is_file():
-            _copy(target / name, tmp / name, 0o600)
-    write_program_record(tmp, program, absent)
+    try:
+        absent = []
+        for name in program['executable'] + program['data'] + program['dirs']:
+            src = target / name
+            if not (src.exists() or src.is_symlink()):
+                absent.append(name)
+                continue
+            if name in program['dirs']:
+                shutil.copytree(src, tmp / name, symlinks=False)
+            else:
+                _copy(src, tmp / name, 0o700 if name in program['executable'] else 0o600)
+        # The release's own generated files (VERSION, MANIFEST.sha256, PROGRAM.json) are kept unchanged.
+        for name in ra.GENERATED_FILES:
+            if (target / name).is_file():
+                _copy(target / name, tmp / name, 0o600)
+        state = None
+        if state_entries is not None:
+            sc = _state_copy_module()
+            try:
+                sc.write_copy(state_entries, tmp / sc.STATE_COPY)
+            except sc.StateCopyError as exc:
+                raise LifecycleError(f'state copy failed: {exc}') from exc
+            state = {'state_copy': True, 'state_created_at': int(time.time()),
+                     'state_db_schema': current_schema_version(target)}
+        write_program_record(tmp, program, absent, state)
+    except BaseException:
+        _remove(tmp)
+        raise
     _remove(dest)
     os.replace(tmp, dest)
 
 
-def write_program_record(snap: Path, program: dict, absent) -> None:
-    """The one writer of SNAPSHOT.json: the set a snapshot holds and the names it recorded as absent."""
-    _write_json(snap / SNAPSHOT_RECORD, {'absent': sorted(absent), 'program': {k: list(v) for k, v in program.items()}})
+def write_program_record(snap: Path, program: dict, absent, state: dict | None = None) -> None:
+    """The one writer of SNAPSHOT.json: the set a snapshot holds, the names it recorded as absent, and whether it
+    holds a state copy (decision 2c-5). A record without the state fields (older snapshots) means no state copy."""
+    doc = {'absent': sorted(absent), 'program': {k: list(v) for k, v in program.items()},
+           'state_copy': False, 'state_created_at': None, 'state_db_schema': None}
+    doc.update(state or {})
+    _write_json(snap / SNAPSHOT_RECORD, doc)
+
+
+def _state_copy_module():
+    """The state_copy module, imported only where a state copy is taken or restored (crash safety, decision 2c-7).
+
+    It is imported lazily on purpose: a tree whose lifecycle.py is new but whose state_copy.py is missing or stale
+    (an interrupted install_program_files) must still run recover's program-file restore. Only a state restore
+    needs it, and when it cannot be imported that restore refuses, before any service is started.
+    """
+    try:
+        import state_copy as module
+    except ImportError as exc:
+        raise LifecycleError('state_copy.py is missing or unreadable in this install, so the controller state copy '
+                             f'cannot be taken or restored ({exc}); program files were not changed by this step') from exc
+    return module
+
+
+def snapshot_state(snap: Path) -> dict:
+    """The state fields of a snapshot's SNAPSHOT.json. Older records have none: state_copy False. Malformed refuses."""
+    doc = _read_json(snap / SNAPSHOT_RECORD)
+    if not isinstance(doc, dict):
+        raise LifecycleError(f'{snap.name} has no readable {SNAPSHOT_RECORD}')
+    flag = doc.get('state_copy', False)
+    schema = doc.get('state_db_schema')
+    if type(flag) is not bool or not (schema is None or type(schema) is int):
+        raise LifecycleError(f'{snap.name} {SNAPSHOT_RECORD} has malformed state fields; refusing to restore it')
+    if flag and not (snap / _state_copy_module().STATE_COPY).is_dir():
+        raise LifecycleError(f'{snap.name} records a state copy but holds none; refusing to restore it')
+    return {'state_copy': flag, 'state_db_schema': schema, 'state_created_at': doc.get('state_created_at')}
 
 
 def snapshot_program(snap: Path) -> tuple[dict, list[str]]:
@@ -984,12 +1239,16 @@ def _prune(target: Path, old: dict, keep: dict):
 # Two-phase swap used by _transition. The pre-swap files go to rollback/incoming; only commit_swap
 # (after health passes) moves them to rollback/previous. abort_swap restores incoming.
 
+RECOVER_HINT = ('recover it with `onboarding.py update --recover --install-root <install>` from the extracted, verified '
+                'release that the interrupted update was installing (for a rollback, the release being left); '
+                'see OPERATIONS.md, "Recovering an interrupted update"')
+
+
 def ensure_no_incoming(target: Path):
     """Refuse before anything is stopped: a leftover incoming snapshot is not ours to restore."""
     incoming = target / 'rollback' / 'incoming'
     if incoming.exists() or incoming.is_symlink():
-        raise LifecycleError('rollback/incoming exists: an earlier transition did not finish; '
-                             'run `autocontroller update --recover` first')
+        raise LifecycleError('rollback/incoming exists: an earlier transition did not finish; ' + RECOVER_HINT)
 
 
 def ensure_no_swap(target: Path):
@@ -1003,7 +1262,7 @@ def ensure_no_swap(target: Path):
 def ensure_no_record(target: Path):
     """An unfinished transition (updates/transition.json) is refused before anything is stopped."""
     if _present(target / storage.TRANSITION_RECORD):
-        raise LifecycleError('an earlier transition did not finish; run `autocontroller update --recover` first')
+        raise LifecycleError('an earlier transition did not finish; ' + RECOVER_HINT)
 
 
 def target_schema_read_write(tree: Path) -> tuple[int, ...] | None:
@@ -1033,6 +1292,12 @@ def current_schema_version(target: Path) -> int | None:
     db = target / 'state' / storage.DB_NAME
     if not db.exists():
         return None
+    return _db_user_version(db)
+
+
+def _db_user_version(db: Path) -> int:
+    """user_version of a SQLite file, read-only. Raw open: storage.connect would refuse a version this code cannot read,
+    and the refusal must name the range instead. Unreadable refuses (LifecycleError)."""
     # Raw read-only open: storage.connect would refuse a version this code cannot read, and the
     # refusal must name the target's range instead.
     try:
@@ -1048,31 +1313,111 @@ def current_schema_version(target: Path) -> int | None:
         conn.close()
 
 
-def ensure_transition_allowed(target: Path, tree: Path, verb: str):
+def ensure_transition_allowed(target: Path, tree: Path, verb: str, *, state_replaced: bool = False):
     """Every refusal that can be decided before the service is stopped (D4, D6 items 9 and 14).
 
     `verb` is 'update' or 'rollback', used in the JSON-only refusal wording. Reads only; never writes.
+    `state_replaced` is rollback --restore-state: the previous release's state copy replaces controller.db (decision 6).
     """
     ensure_no_incoming(target)
     ensure_no_swap(target)
     ensure_no_record(target)
-    ensure_database_compatible(target, tree, verb)
+    ensure_no_transient_unit(verb)
+    ensure_database_compatible(target, tree, verb, state_replaced=state_replaced)
 
 
-def ensure_database_compatible(target: Path, tree: Path, verb: str):
+def ensure_no_transient_unit(verb: str):
+    """Refuse before any stop while an apply or onboarding run is loaded (decision 1).
+
+    Both write under the install root, so stopping the controller under them would leave a half-written state and a
+    copy taken mid-write. An unreadable unit state refuses too (fail closed): it cannot be shown idle.
+    """
+    for unit in TRANSIENT_UNITS:
+        state = unit_state(f'{unit}.service')
+        if state['ActiveState'] in LOADED_UNIT_STATES:
+            raise LifecycleError(f'{verb} refused: {unit}.service is {state["ActiveState"]} (a web-started apply or '
+                                 'onboarding is writing state); wait for it to finish, then retry; nothing was stopped')
+
+
+def ensure_database_compatible(target: Path, tree: Path, verb: str, *, state_replaced: bool = False):
     """The controller.db part of the gate: a JSON-only target or an unreadable schema refuses (D6 items 9, 14).
 
     Run before the stop and again after the drain (the drain can take minutes, and activation can publish a database).
+    With `state_replaced` (rollback --restore-state) the previous copy replaces controller.db, so the live schema is not
+    read; the JSON-only refusal still applies.
     """
     if not (target / 'state' / storage.DB_NAME).exists():
         return  # no SQLite state yet: a JSON-only target is allowed (D6 item 14)
     allowed = target_schema_read_write(tree)
     if allowed is None:
         raise LifecycleError(f'{verb} to a JSON-only release is unsupported once SQLite state is authoritative')
+    if state_replaced:
+        return
     version = current_schema_version(target)
     if version not in allowed:
+        hint = _restore_state_hint(tree) if verb == 'rollback' else ''
         raise LifecycleError(f'{verb} refused: controller.db schema {version} is not readable/writable by the target '
-                             f'(supports {list(allowed)}); nothing was stopped')
+                             f'(supports {list(allowed)}); nothing was stopped{hint}')
+
+
+def _restore_state_hint(previous: Path) -> str:
+    """The refusal's pointer to rollback --restore-state, naming whether the previous release kept a state copy."""
+    doc = _read_json(previous / SNAPSHOT_RECORD)
+    if isinstance(doc, dict) and doc.get('state_copy') is True:
+        return (' (rerun with --restore-state to put the previous release\'s controller state back from its copy; '
+                'local work and data since the update are lost)')
+    return ' (the previous release kept no controller state copy, so --restore-state cannot apply)'
+
+
+def _checked_state_copy(target: Path, snap: Path, refusal: str) -> Path | None:
+    """The one presence check for a snapshot's state copy (#127 R1, G1), shared by recover and rollback --restore-state.
+
+    Returns None when the snapshot took no copy (state_copy false or absent). A flagged snapshot must hold a complete
+    copy whose every listed file is still present, and whose destinations in the install are not behind a symlink:
+    otherwise the restore would refuse only after the service was stopped. A missing or incomplete copy refuses, naming
+    the copy path, before anything is stopped. An unreadable SNAPSHOT.json or malformed state fields refuse too.
+    `refusal` prefixes every message (the command that refused).
+    """
+    doc = _read_json(snap / SNAPSHOT_RECORD)
+    if not isinstance(doc, dict):
+        raise LifecycleError(f'{refusal}: {snap.name} has no readable {SNAPSHOT_RECORD}; nothing was stopped or changed')
+    flag = doc.get('state_copy', False)
+    if type(flag) is not bool:
+        raise LifecycleError(f'{refusal}: {snap.name} {SNAPSHOT_RECORD} has malformed state fields; nothing was stopped '
+                             'or changed')
+    if not flag:
+        return None
+    sc = _state_copy_module()
+    copy = snap / sc.STATE_COPY
+    try:
+        records = sc.read_complete(copy)
+        sc.check_copy_files(copy, records)
+    except (sc.StateCopyError, OSError) as exc:
+        raise LifecycleError(f'{refusal}: {snap.name} records a state copy but the copy at {copy} is not complete '
+                             f'({exc}); nothing was stopped or changed') from exc
+    try:
+        sc.check_destinations(target, records)
+    except (sc.StateCopyError, OSError) as exc:
+        raise LifecycleError(f'{refusal}: {snap.name} records a state copy at {copy} that cannot be restored into the '
+                             f'install ({exc}); nothing was stopped or changed') from exc
+    return copy
+
+
+def _previous_state_copy(target: Path, previous: Path) -> Path:
+    """The previous release's state copy for rollback --restore-state. Refused unless complete; nothing is stopped."""
+    refusal = 'rollback --restore-state refused'
+    copy = _checked_state_copy(target, previous, refusal)
+    if copy is None:
+        raise LifecycleError(f'{refusal}: the previous release kept no controller state copy; nothing was stopped or '
+                             'changed')
+    return copy
+
+
+def _complete_state_copy(target: Path, snap: Path) -> Path | None:
+    """The state copy a snapshot holds when it is complete, else None (no copy was taken). A flagged snapshot whose copy
+    is missing or incomplete refuses (#127 R1): recover must not discard the copy and leave the state alone, so the
+    refusal happens before anything is stopped. Malformed state fields and an unreadable record refuse too."""
+    return _checked_state_copy(target, snap, 'recover refused')
 
 
 def commit_swap(target: Path):
@@ -1081,17 +1426,79 @@ def commit_swap(target: Path):
     os.replace(rollback / 'incoming', rollback / 'previous')
 
 
-def abort_swap(target: Path):
+def _incoming_has_state_copy(target: Path) -> bool:
+    """True when rollback/incoming holds a state copy (a snapshot taken by this code). Older snapshots: False."""
+    incoming = target / 'rollback' / 'incoming'
+    if not (incoming / SNAPSHOT_RECORD).is_file():
+        return False
+    return bool(snapshot_state(incoming)['state_copy'])
+
+
+def restore_state_copy(target: Path, copy: Path, failure: str):
+    """Put a complete state copy back over the install's state (state_copy.restore). A StateCopyError is re-raised as a
+    LifecycleError that starts with `failure`, so the caller's refusal names what failed and what was left."""
+    sc = _state_copy_module()
+    try:
+        sc.restore(target, copy)
+    except (sc.StateCopyError, OSError) as exc:
+        raise LifecycleError(f'{failure} ({exc})') from exc
+
+
+def restore_state_from_incoming(target: Path, reason: str, action: str):
+    """Restore the controller state from the incoming copy, after a failed qualification (decision 2c-4).
+
+    Refuses (raising) without changing anything when the copy is unreadable or incomplete, or when state_copy cannot
+    be imported. The caller then leaves incoming and the record in place for recover, and does not start the service.
+    """
+    restore_state_copy(target, target / 'rollback' / 'incoming' / _state_copy_module().STATE_COPY,
+                       f'failed {action} ({reason}) and its state could not be restored from the copy; the service was '
+                       'left stopped and the transition record kept; after fixing the copy, ' + RECOVER_HINT)
+
+
+def abort_swap(target: Path, attempted: dict):
+    """Restore incoming, then remove what the failed attempt installed that the restored set does not keep.
+
+    `attempted` is the incoming release's program set, never read back from the install: a copy stopped before
+    PROGRAM.json is copied still reports the old set. The names removed are the union of `attempted` and the
+    install's own set, minus the restored set, so a name from either side goes. _prune never removes a kept name.
+    """
     incoming = target / 'rollback' / 'incoming'
     if not incoming.exists():
         return
     old, absent = snapshot_program(incoming)
-    # The set the failed attempt installed is read from the tree as it now stands. If that is
-    # unreadable, refuse: restoring without knowing what to remove could leave new-only files.
-    attempted = installed_program(target)
+    attempted_names = _union_program(attempted, installed_program(target))
     install_program_files(incoming, target, old, absent)
-    _prune(target, attempted, old)
-    _remove(incoming)
+    _prune(target, attempted_names, old)
+    # #127 R2: incoming is renamed before it is deleted. A crash mid-deletion then leaves a whole incoming.done, which
+    # is not a pending transition: _discard_done removes it at the next update, rollback or recover, under the lock.
+    done = target / storage.ROLLBACK_INCOMING_DONE
+    _remove(done)
+    os.replace(incoming, done)
+    _remove(done)
+
+
+def _discard_done(target: Path) -> str:
+    """Remove a leftover rollback/incoming.done (#127 R2). Called under lifecycle.lock, before any free-space check or
+    refusal that reads the rollback area. The live incoming is never touched here. Returns '' when it is gone, or a
+    warning when it could not be deleted: a leftover done directory is not a pending transition, so it never refuses
+    the operation (A). The caller appends the warning to its result."""
+    try:
+        _remove(target / storage.ROLLBACK_INCOMING_DONE)
+    except OSError as exc:
+        return (f'\nwarning: rollback/incoming.done could not be deleted ({exc}); delete it by hand')
+    return ''
+
+
+def _union_program(*programs: dict) -> dict:
+    """The union of program sets, kind by kind, in first-seen order (names only feed deletion, so no duplicates)."""
+    out = {}
+    for kind in ('executable', 'data', 'dirs'):
+        seen: dict[str, None] = {}
+        for program in programs:
+            for name in program[kind]:
+                seen[name] = None
+        out[kind] = tuple(seen)
+    return out
 
 
 def installed_version(tree: Path) -> str | None:
@@ -1120,6 +1527,107 @@ def refuse_downgrade(target: Path, tag: str):
     if wanted < current:
         raise LifecycleError(f'downgrade refused: {tag} is older than installed {installed}; '
                              'use `autocontroller rollback` to return to the previous release')
+
+
+def _engram_version_tuple(tag):
+    """(major, minor, patch) of an Engram tag 'vX.Y.Z', or None when it is not that form."""
+    if not isinstance(tag, str) or not re.fullmatch(r'v\d+\.\d+\.\d+', tag):
+        return None
+    return tuple(map(int, tag[1:].split('.')))
+
+
+def engram_pin_gate(target: Path, stage_src: Path, tag: str):
+    """#127 V2 item 4: refuse before any stop when the active Engram is newer than the target release's pin.
+
+    The active generation is state/memory/active.json (its `version`); the target pin is the STAGED release's
+    runtime.lock.json. Both are read as plain JSON, nothing is imported or run. No active.json (a fresh or
+    never-started install) is not a conflict. An unreadable active.json or lock refuses, fail closed: the
+    installed Engram cannot be compared with the pin it would be replaced by.
+    """
+    active_path = target / 'state' / 'memory' / 'active.json'
+    if not _present(active_path):
+        return
+    active_doc = _read_json(active_path)
+    active_tag = active_doc.get('version') if isinstance(active_doc, dict) else None
+    active = _engram_version_tuple(active_tag)
+    if active is None:
+        raise LifecycleError(f'state/memory/active.json names no readable Engram version ({active_tag!r}); '
+                             'refusing to update until it is inspected')
+    lock = _read_json(stage_src / RUNTIME_LOCK) if _present(stage_src / RUNTIME_LOCK) else None
+    try:
+        pinned_tag = lock['components']['engram']['tag']
+    except (KeyError, TypeError):
+        pinned_tag = None
+    pin = _engram_version_tuple(pinned_tag)
+    if pin is None:
+        raise LifecycleError(f'{tag} runtime.lock.json has no readable Engram pin; refusing to update')
+    if active > pin:
+        raise LifecycleError(f'Engram {active_tag} is active but {tag} pins Engram {pinned_tag}; '
+                             'the update would downgrade Engram, which the state may not read. Update to a '
+                             'release that pins Engram >= ' + active_tag + ' instead')
+
+
+def _rollback_engram_gate(target: Path, previous: Path, tag: str | None):
+    """#127 R9: rollback without --restore-state keeps the active Engram, so the kept release must pin an Engram at least
+    that new. The active generation is state/memory/active.json; the pin is the kept release's runtime.lock.json.
+    No active.json is not a conflict. No runtime.lock.json (a release without a lock) is skipped. A lock that is present
+    but unreadable, or names no Engram pin, refuses. Messages say rollback and suggest --restore-state only when the
+    kept release has a state copy. Reads only, before any stop."""
+    active_path = target / 'state' / 'memory' / 'active.json'
+    if not _present(active_path):
+        return
+    active_doc = _read_json(active_path)
+    active_tag = active_doc.get('version') if isinstance(active_doc, dict) else None
+    active = _engram_version_tuple(active_tag)
+    if active is None:
+        raise LifecycleError(f'rollback refused: state/memory/active.json names no readable Engram version '
+                             f'({active_tag!r}); nothing was stopped or changed')
+    lock_path = previous / RUNTIME_LOCK
+    if not _present(lock_path):
+        return
+    lock = _read_json(lock_path)
+    try:
+        pinned_tag = lock['components']['engram']['tag'] if isinstance(lock, dict) else None
+    except (KeyError, TypeError):
+        pinned_tag = None
+    pin = _engram_version_tuple(pinned_tag)
+    if pin is None:
+        raise LifecycleError(f'rollback refused: the kept release {tag or "unknown"} has an unreadable runtime.lock.json '
+                             f'(no Engram pin); nothing was stopped or changed')
+    if active > pin:
+        snap = _read_json(previous / SNAPSHOT_RECORD)
+        hint = ''
+        if isinstance(snap, dict) and snap.get('state_copy') is True:
+            hint = ('; rerun with --restore-state to put that release\'s controller state back from its copy '
+                    '(local work and data since the update are lost)')
+        raise LifecycleError(f'rollback refused: Engram {active_tag} is active but the kept release {tag or "unknown"} '
+                             f'pins Engram {pinned_tag}; the state may not be readable by that release; nothing was '
+                             f'stopped or changed{hint}')
+
+
+def _is_v2(tag: str | None) -> bool:
+    """True for a V2 release tag (>= v2.0.0). The floor is enforced for every V2 target."""
+    parsed = releases.version(tag)
+    return parsed is not None and parsed >= (2, 0, 0)
+
+
+def _refuse_below_v2_floor(target: Path, tag: str):
+    """#127 V2: an installed release older than V2_FLOOR_TAG cannot take a V2 update; it must go through v1.1.x.
+
+    Fail closed: when the target is V2 and the installed VERSION is missing or unreadable, the installed release cannot
+    be established, so the update is refused (treated as pre-V2). For a v1.x target a missing VERSION is a source
+    checkout that refuse_downgrade already decided, and is not refused here. Runs before any stop.
+    """
+    has_version = (target / 'VERSION').exists() or (target / 'VERSION').is_symlink()
+    if not has_version and not _is_v2(tag):
+        return
+    installed = installed_version(target)
+    current = releases.version(installed) if installed else None
+    if current is None:
+        raise LifecycleError('installed VERSION is unreadable; refusing to update until it is inspected')
+    if current < releases.version(V2_FLOOR_TAG):
+        raise LifecycleError(f'installed {installed} is older than {V2_FLOOR_TAG}; update to v1.1.x first '
+                             f'(then to {tag})')
 
 
 def healthy(*, check, seconds: int, sleep=time.sleep, clock=time.monotonic, ready=None,
@@ -1230,8 +1738,9 @@ def run_check(target: Path) -> bool:
 
 
 def start_and_verify(target: Path, *, seconds: int, check=None, sleep=time.sleep, clock=time.monotonic,
-                     ready_timeout: float = DEFAULT_READY_TIMEOUT, reasons: list | None = None) -> bool:
-    if not start_service():
+                     ready_timeout: float = DEFAULT_READY_TIMEOUT, reasons: list | None = None,
+                     units=None) -> bool:
+    if not start_service(units):
         if reasons is not None:
             reasons.append('service did not start')
         return False
@@ -1242,11 +1751,13 @@ def start_and_verify(target: Path, *, seconds: int, check=None, sleep=time.sleep
 
 def verified(target: Path, *, active: bool, health_seconds: int, check=None, sleep=time.sleep,
              clock=time.monotonic, ready_timeout: float = DEFAULT_READY_TIMEOUT,
-             reasons: list | None = None) -> bool:
-    """Active services must start and stay up; inactive ones are only checked, never started."""
+             reasons: list | None = None, units=None) -> bool:
+    """Active services must start and stay up; inactive ones are only checked, never started.
+
+    `units` is the unit set of the tree being verified (see tree_units): the start follows that set."""
     if active:
         return start_and_verify(target, seconds=health_seconds, check=check, sleep=sleep, clock=clock,
-                                ready_timeout=ready_timeout, reasons=reasons)
+                                ready_timeout=ready_timeout, reasons=reasons, units=units)
     ok = (check or (lambda: run_check(target)))()
     if not ok and reasons is not None:
         reasons.append('--check failed')
@@ -1264,11 +1775,12 @@ def operation(target: Path):
         yield
 
 
-def _stop_after_drain(target: Path, timeout: float, sleep=time.sleep, clock=time.monotonic):
+def _stop_after_drain(target: Path, timeout: float, sleep=time.sleep, clock=time.monotonic, units=None):
     """Drain running workers, then stop the unit. Returns whether it was running (so it is restarted).
 
     S4: `stop` is always issued, even when the unit reads as inactive. A unit that is starting or
     reloading can read as not running yet still hold files open, so the stop is never skipped.
+    `units` is the unit set of the tree that is running now (see tree_units); None keeps the V2 default.
     """
     state = unit_state()
     active = needs_stop(state)
@@ -1276,20 +1788,21 @@ def _stop_after_drain(target: Path, timeout: float, sleep=time.sleep, clock=time
         # N1: only a really running controller is drained. activating (auto-restart wait) or a unit
         # with no MainPID has no workers to park, so waiting for them would only stall for the timeout.
         with drain(target / 'state', timeout=timeout, sleep=sleep, clock=clock):
-            stop_service()
+            stop_service(units)
     else:
-        stop_service()
+        stop_service(units)
     _forget_readiness(target)
     return active
 
 
-def _stop_unhealthy(target: Path):
+def _stop_unhealthy(target: Path, units=None):
     """A failed start may leave the NEW code running. Stop it before old files are restored.
 
     N1: stop is always issued (idempotent), never gated on a state read, so an auto-restarting or
     activating unit is stopped too. No drain: an unhealthy tree has already failed its checks.
+    `units` is the unit set of the tree that was started (see tree_units).
     """
-    stop_service()
+    stop_service(units)
     _forget_readiness(target)
 
 
@@ -1310,63 +1823,165 @@ def _write_transition(target: Path, doc: dict):
 
 def _transition(target: Path, action: str, source_tree: Path, source_program: dict, *, source_absent=(),
                 from_tag: str | None, to_tag: str | None, drain_timeout: float, health_seconds: int, check,
-                sleep, clock, ready_timeout: float):
+                sleep, clock, ready_timeout: float, unit_dir: Path | None = None, state_source: Path | None = None,
+                legacy_retire: list[dict] | None = None):
     """The one version transition used by update and rollback (D4 steps 1-8).
+
+    #127 V2 2d: `legacy_retire` (candidates from _legacy_retirement_plan) is written as the legacy-retire request
+    after the snapshot and before the install, under the transition id. Every abort removes it, so a failed or
+    restored transition never leaves a request for the old release's controller state.
 
     Preconditions, then the record (staged), stop, snapshot into rollback/incoming, install and prune,
     verify. Success: record committing, commit_swap (incoming becomes previous), history, remove record.
     Failure: stop, abort_swap (restore incoming), verify the restore, history, remove record, raise.
+
+    #127 V2 (item 3): `unit_dir` is the user unit directory of this install. With it, the units the NEW tree declares
+    are linked there (a foreign file at a declared unit path refuses before any stop), `daemon-reload` runs after
+    the program swap, and the verified start follows the new tree's unit set. The links this transition creates are
+    recorded in the transition record, so a failure or an interrupted recover removes exactly those. None (the
+    library default) links nothing, as before.
     """
-    ensure_transition_allowed(target, source_tree, action)
+    ensure_transition_allowed(target, source_tree, action, state_replaced=state_source is not None)
     current = installed_program(target)
+    # Decision 2c-3: the copy's size and the free space are checked before anything is stopped. Reads only.
+    sc = _state_copy_module()
+    try:
+        state_plan = sc.plan(target)
+        sc.ensure_space(target, state_plan)
+    except sc.StateCopyError as exc:
+        raise LifecycleError(f'{action} refused before any stop: {exc}') from exc
+    new_units = tree_units(source_program)
+    old_units = tree_units(current)
+    # #127 R8: a controller unit that another install owns refuses before anything is stopped.
+    refuse_foreign_controller_unit(unit_dir, target)
+    # Pre-stop: a foreign file or link at a unit path this tree declares refuses before anything is stopped (item 3).
+    # The controller unit is linked by install.sh and never by a transition, so only the other declared units are linked.
+    link_units = tuple(unit for unit in new_units if unit != UNIT)
+    pending_links = plan_unit_links(unit_dir, target, link_units) if unit_dir is not None else []
+    # The planned links are recorded before anything is stopped or created, so a crash at any later point leaves
+    # recover the names to remove. remove_unit_links only removes an entry that still points into this install.
+    # The incoming program set is recorded too: an interrupted copy can leave PROGRAM.json naming the old set, and
+    # recover prunes from the recorded set, not from the install (#127).
     doc = {'id': secrets.token_hex(8), 'action': action, 'from': from_tag, 'to': to_tag,
-           'service_active': needs_stop(unit_state()), 'phase': 'staged', 'created_at': int(time.time())}
+           'service_active': needs_stop(unit_state()), 'phase': 'staged', 'created_at': int(time.time()),
+           'links': pending_links, 'programs': _record_program(source_program)}
     record = target / storage.TRANSITION_RECORD
     _write_transition(target, doc)
     try:
-        active = _stop_after_drain(target, drain_timeout, sleep, clock)
-    except Exception:
-        # Nothing was stopped or changed: no record may stay, or the controller would sit in candidate mode.
+        active = _stop_after_drain(target, drain_timeout, sleep, clock, units=old_units)
+    except BaseException as exc:
+        # #127 E: the record goes whatever stopped the drain or the stop (KeyboardInterrupt included), so the controller
+        # never sits in candidate mode. A stop that failed part way can leave the service stopped while the install is
+        # unchanged: when the controller is no longer active, it is started again before the record is removed.
+        was_active = bool(doc['service_active'])
+        if was_active:
+            try:
+                still_active = unit_state()['ActiveState'] == 'active'
+            except LifecycleError:
+                still_active = False  # unreadable: the start is issued, as the service may be down
+            if not still_active:
+                started = start_service(old_units)
+                _remove(record)
+                if not started:
+                    reason = str(exc) or exc.__class__.__name__
+                    raise LifecycleError(f'{reason}; service did not restart; run `autocontroller start`') from exc
+                raise
         _remove(record)
         raise
     try:
         # The drain can take minutes: a controller.db or a JSON-only/schema change that appeared meanwhile must
         # refuse now, after the stop, with the service restored as it was. Our own record is not a refusal here.
-        ensure_database_compatible(target, source_tree, action)
+        ensure_database_compatible(target, source_tree, action, state_replaced=state_source is not None)
+        if action == 'update':
+            _refuse_unconfirmed_legacy_markers(target, from_tag, legacy_retire)
     except Exception as exc:
-        if active and not start_service():
+        if active and not start_service(old_units):
             _remove(record)
             raise LifecycleError(f'{exc}; service did not restart; run `autocontroller start`') from exc
         _remove(record)
         raise
+    created_links: list[str] = []
+    state_touched = False  # set once a previous state copy starts to replace the live state (rollback --restore-state)
     try:
-        snapshot(target, target / storage.ROLLBACK_INCOMING, current)
+        # Decision 2c-2: taken after the drain and stop, so the databases are quiescent. A plan that fails now (a
+        # special file, an unknown link) refuses before install, and the service is restored by the except below.
+        try:
+            post_stop = sc.plan(target)
+        except sc.StateCopyError as exc:
+            raise LifecycleError(f'{action} refused after the stop: {exc}') from exc
+        snapshot(target, target / storage.ROLLBACK_INCOMING, current, state_entries=post_stop)
+        if legacy_retire:
+            # After the snapshot: the V1.1 copy never holds this request. Removed again by every abort below.
+            write_legacy_request(target, doc['id'], legacy_retire)
         install_program_files(source_tree, target, source_program, source_absent)
+        if state_source is not None:
+            # Decision 6: the previous release's state comes back with its program files. The current state is already
+            # in incoming, so a failure here is undone from that copy.
+            state_touched = True
+            restore_state_copy(target, state_source, 'rollback --restore-state could not put the previous state back')
         _prune(target, current, source_program)
+        if unit_dir is not None:
+            # The new tree's links, then daemon-reload so systemd sees them before the verified start.
+            created_links = create_unit_links(unit_dir, target, link_units)
+            _daemon_reload()
     except Exception:
-        # Restore incoming first (a no-op when the snapshot never completed), then start a service that ran.
-        # The record goes only after both, so a failed restore leaves it for recover.
-        abort_swap(target)
+        # Restore the state first (only when it was replaced), then incoming (a no-op when the snapshot never
+        # completed), then start a service that ran. A state restore that fails keeps incoming and the record for
+        # recover and does not start the service. The record goes only after both, so a failed restore leaves it.
+        # Links this transition planned go too (only where they still point into this install).
+        if unit_dir is not None:
+            remove_unit_links(unit_dir, target, pending_links)
+        _drop_legacy_request_below_v2(target, from_tag)
+        if state_touched:
+            restore_state_from_incoming(target, 'the transition failed during install', action)
+        abort_swap(target, source_program)
+        if unit_dir is not None:
+            _reload_quietly()
         if active:
-            start_service()
+            start_service(old_units)
         _remove(record)
         raise
     reasons: list[str] = []
     ok = verified(target, active=active, health_seconds=health_seconds, check=check, sleep=sleep, clock=clock,
-                  ready_timeout=ready_timeout, reasons=reasons)
+                  ready_timeout=ready_timeout, reasons=reasons, units=new_units)
     if ok:
-        _write_transition(target, {**doc, 'phase': 'committing'})
+        # #127 F: the phase is committing from here. Units are enabled before history and the record go, so a crash
+        # while enabling leaves the record for recover, which enables them again (recover reads the record's links).
+        _write_transition(target, {**doc, 'phase': 'committing', 'links': created_links})  # links actually created; programs kept
         commit_swap(target)
+        if action == 'rollback':
+            _drop_legacy_request_below_v2(target, to_tag)
+        # #127: units the installed tree no longer declares are retired before the record goes, so a crash here is
+        # finished by recover. Their warnings never fail the committed transition (see _retire_undeclared_units).
+        retired = _retire_undeclared_units(unit_dir, target) if unit_dir is not None else []
+        enabled = _enable_new_units(created_links, service_active=active) if unit_dir is not None else []
         append_history(target, {'action': action, 'from': from_tag, 'to': to_tag, 'result': 'ok'})
         _remove(record)
         prune_runtime_packages(target)
-        return
+        return (retired + enabled) if unit_dir is not None else []
     reason = '; '.join(reasons) or 'health check failed'
-    _stop_unhealthy(target)
-    abort_swap(target)
+    _stop_unhealthy(target, units=new_units)
+    _drop_legacy_request_below_v2(target, from_tag)
+    try:
+        has_copy = _incoming_has_state_copy(target)
+    except LifecycleError as exc:
+        raise LifecycleError(f'failed {action} ({reason}), and its snapshot could not be read ({exc}); the service '
+                             'was left stopped and the transition record kept; after fixing the snapshot, '
+                             + RECOVER_HINT) from exc
+    if has_copy:
+        # Decision 2c-4: the controller state is put back from the copy before the program files are. The copy lives
+        # in rollback/incoming, which abort_swap deletes, so this runs first. A failure keeps incoming and the record
+        # for recover, and the service stays stopped: a migrated database must never run with the old program files.
+        restore_state_from_incoming(target, reason, action)
+    abort_swap(target, source_program)
+    # The units of the restored tree: a v1.1.x tree restored after a failed migration has no runtime unit to start.
+    restored_units = tree_units(installed_program(target))
+    if unit_dir is not None:
+        remove_unit_links(unit_dir, target, pending_links)  # links this transition created go with the new tree
+        _reload_quietly()
     restore_reasons: list[str] = []
     restored = verified(target, active=active, health_seconds=health_seconds, check=check, sleep=sleep,
-                        clock=clock, ready_timeout=ready_timeout, reasons=restore_reasons)
+                        clock=clock, ready_timeout=ready_timeout, reasons=restore_reasons, units=restored_units)
     restore_reason = '; '.join(restore_reasons) or 'restore health check failed'
     entry = {'action': action, 'from': from_tag, 'to': to_tag,
              'result': TRANSITION_RESULTS[action][0 if restored else 1], 'reason': reason}
@@ -1389,83 +2004,304 @@ def _transition(target: Path, action: str, source_tree: Path, source_program: di
     raise LifecycleError(f'rollback to {to_tag} failed its health check ({reason}); {outcome}')
 
 
+V2_FLOOR_TAG = 'v1.1.0'  # #127 V2: the first release that can take a V2 update; v1.0.x must go through v1.1.x first
+
+
+def _legacy_retirement_plan(target: Path, before: str | None, to_tag: str, retire: bool) -> list[dict] | None:
+    """Decide, before any stop, whether a V1.1 session must be retired (#127 V2 2d).
+
+    Only a migration from a release below V2 (`before` is v1.x) can leave a session in the operator's personal
+    OpenCode. None: nothing to retire. Pending markers without the flag refuse, naming every project and the flag,
+    and nothing is changed. With the flag, the candidates are returned for the transition to record.
+    """
+    if not before or not before.startswith('v1.'):
+        return None
+    candidates = legacy_marker_candidates(target)
+    if not candidates:
+        return None
+    if not retire:
+        listed = ', '.join(f"{c['name']} (session {c['session_id'] or 'title ' + str(c.get('title') or 'unknown')})"
+                           for c in candidates)
+        raise LifecycleError(
+            f'pending V1.1 session(s) for {listed} run in your personal OpenCode, which V2 cannot observe or '
+            'interrupt, and their session history is not migrated. A session may still be running in the personal '
+            'OpenCode service even after its controller stops: stop it there before you rerun with '
+            '--retire-legacy-sessions, which confirms that those sessions are stopped. Each task then restarts in a new '
+            'managed session from its checkpoint. Nothing was changed.')
+    return candidates
+
+
+def _refuse_unconfirmed_legacy_markers(target: Path, before: str | None, confirmed: list[dict] | None) -> None:
+    """The check of _legacy_retirement_plan again, after the drain and stop (#127 V2 2d).
+
+    A cycle that started after the plan can leave a pending V1.1 marker behind when the drain stops the controller. V2
+    could never observe or finish that session. The operator did not confirm that it is stopped, so it is refused and
+    not added to the request. The identity is the one the request records: a marker that changed since counts as new.
+    """
+    if not before or not before.startswith('v1.'):
+        return
+    keys = ('execution_id', 'session_id', 'started_at')
+    known = {tuple(c[k] for k in keys) for c in confirmed or ()}
+    new = [c for c in legacy_marker_candidates(target) if tuple(c[k] for k in keys) not in known]
+    if new:
+        listed = ', '.join(f"{c['name']} (session {c['session_id'] or 'title ' + str(c.get('title') or 'unknown')})"
+                           for c in new)
+        raise LifecycleError(
+            f'update refused after the stop: V1.1 session(s) for {listed} became pending while the controller drained. '
+            'The installed release was not changed. Rerun the update when those tasks have finished, or stop those '
+            'sessions in your personal OpenCode and rerun with --retire-legacy-sessions.')
+
+
 def update(target: Path, repo: str, *, gh, tag: str | None = None, yes: bool = False, environ,
            ask=input, drain_timeout: float = DEFAULT_DRAIN_TIMEOUT, health_seconds: int = 30,
            check=None, sleep=time.sleep, clock=time.monotonic, ready_timeout: float = DEFAULT_READY_TIMEOUT,
-           runtime_download=None, web_venv=provision_web_venv, unit_dir: Path | None = None) -> str:
+           runtime_download=None, web_venv=provision_web_venv, unit_dir: Path | None = None,
+           enforce_v2_floor: bool = False, retire_legacy_sessions: bool = False,
+           record: bool = False) -> str:
+    """Update target to a release. `enforce_v2_floor` (the CLI's `update --install-root`) refuses an installed release
+    older than V2_FLOOR_TAG before anything is stopped; the library default keeps the existing behaviour.
+
+    #127 V2 2d: when the installed release predates V2 and a pending marker belongs to a V1.1 session, the update
+    refuses before anything is stopped unless `retire_legacy_sessions` is set. With it, the affected projects are
+    written into the transition (see _transition) and the V2 controller retires those markers at its first start."""
     refuse_agent(environ, 'update')
-    confirm('Update AutoController from the latest release' if tag is None else f'Update AutoController to {tag}',
+    refuse_checkout(target, 'update')
+    confirm(('Update AutoController from the latest release' if tag is None else f'Update AutoController to {tag}')
+            + (f'. {LEGACY_RETIRE_CONFIRMATION}' if retire_legacy_sessions else ''),
             yes=yes, ask=ask)
     with operation(target):
-        check_history(target)
-        ensure_no_incoming(target)
-        ensure_no_swap(target)
-        ensure_no_record(target)
-        staging = fresh_staging(target)
-        stage = stage_release(gh, repo, staging, tag)
-        before = installed_version(target)
+        if not record:
+            return _update_locked(target, repo, gh=gh, tag=tag, drain_timeout=drain_timeout,
+                                  health_seconds=health_seconds, check=check, sleep=sleep, clock=clock,
+                                  ready_timeout=ready_timeout, runtime_download=runtime_download,
+                                  web_venv=web_venv, unit_dir=unit_dir, enforce_v2_floor=enforce_v2_floor,
+                                  retire_legacy_sessions=retire_legacy_sessions)
+        return _recorded(target, 'update', tag, lambda: _update_locked(
+            target, repo, gh=gh, tag=tag, drain_timeout=drain_timeout, health_seconds=health_seconds,
+            check=check, sleep=sleep, clock=clock, ready_timeout=ready_timeout, runtime_download=runtime_download,
+            web_venv=web_venv, unit_dir=unit_dir, enforce_v2_floor=enforce_v2_floor,
+            retire_legacy_sessions=retire_legacy_sessions))
+
+
+def _recorded(target: Path, action: str, to_tag: str | None, run):
+    """Run one update or rollback under lifecycle.lock with its progress record (#127 slice 3).
+
+    The `running` write comes before `run` changes anything: if it cannot be written, the refusal is raised here and
+    nothing is stopped. The final write cannot change the outcome. A successful `run` stays a success: if its
+    `completed` write fails, the result is returned with a warning appended, because the install already changed. A
+    failing run stays a failure: the original exception is re-raised unchanged even when its `failed` write fails.
+    """
+    from_tag = installed_version(target)
+    started = time.time()
+    write_action_record(target, action, 'running', from_tag=from_tag, to_tag=to_tag,
+                        message=f'{action} is running', started=started)
+    try:
+        message = run()
+    except BaseException as exc:
         try:
-            refuse_downgrade(target, stage['tag'])
-        except LifecycleError:
-            _remove(staging)
-            raise
-        if before == stage['tag']:
-            _remove(staging)
-            return f'already at {before}; nothing to do'
-        # The new release's own list decides what is installed; read and validated before any stop.
-        try:
-            new_program = program_set(stage['src'])
-            # Runtime packages and the web venv are provisioned before any stop or program swap: a failure
-            # changes nothing (NB2 gives the web venv the same failure semantics as the runtime packages).
-            install_runtime_packages(target, stage, repo, gh, runtime_download)
-            web_venv(target, stage)
-        except LifecycleError:
-            _remove(staging)
-            raise
-        try:
-            _transition(target, 'update', stage['src'], new_program, from_tag=before, to_tag=stage['tag'],
-                        drain_timeout=drain_timeout, health_seconds=health_seconds, check=check, sleep=sleep,
-                        clock=clock, ready_timeout=ready_timeout)
-        finally:
-            _remove(staging)
-        # After the committed transition: the web unit runs the new code. Its failures are warnings only, because
-        # the controller update is complete and the web service is independent of it.
-        link_notes = ''
-        if unit_dir is not None:
-            link_warning, created = ensure_web_unit_link(unit_dir, target)
-            if link_warning:
-                link_notes += f'\nwarning: {link_warning}'
-            if created:  # a unit this install did not have: load it and enable it, failures are warnings
-                link_notes += ''.join(f'\nwarning: {w}' for w in _enable_new_web_unit())
-        return (f'updated {before or "unknown"} -> {stage["tag"]}{link_notes}'
-                + _web_restart_note(target))
+            write_action_record(target, action, 'failed', from_tag=from_tag, to_tag=to_tag,
+                                message=str(exc) or exc.__class__.__name__, started=started, finished=time.time())
+        except (OSError, LifecycleError):
+            pass  # the original failure is what the caller must see; the 'running' record still shows the run
+        raise
+    try:
+        # The tag on disk after the run is the outcome: a plain update names no tag up front (tag is None).
+        installed = installed_version(target) or to_tag
+        write_action_record(target, action, 'completed', from_tag=from_tag, to_tag=installed, message=message,
+                            started=started, finished=time.time())
+    except (OSError, LifecycleError) as exc:
+        return f'{message}\nwarning: the progress record could not be updated ({exc.__class__.__name__}); the result above is the outcome'
+    return message
+
+
+def _update_locked(target: Path, repo: str, *, gh, tag, drain_timeout, health_seconds, check, sleep, clock,
+                   ready_timeout, runtime_download, web_venv, unit_dir, enforce_v2_floor, retire_legacy_sessions) -> str:
+    """The update under lifecycle.lock (taken by update). Returns the result line."""
+    check_history(target)
+    done_note = _discard_done(target)
+    ensure_no_incoming(target)
+    ensure_no_swap(target)
+    ensure_no_record(target)
+    staging = fresh_staging(target)
+    stage = stage_release(gh, repo, staging, tag)
+    before = installed_version(target)
+    try:
+        refuse_downgrade(target, stage['tag'])
+        # #127 V2 item 4: the floor applies whenever the incoming release is V2, whichever CLI form is used. A
+        # v1.x target keeps the library default, so the v1.0.0 -> v1.1.0 path still works.
+        if enforce_v2_floor or _is_v2(stage['tag']):
+            _refuse_below_v2_floor(target, stage['tag'])
+        if before != stage['tag']:  # an identical release is a no-op below, never a pin conflict
+            engram_pin_gate(target, stage['src'], stage['tag'])  # every update, before any stop (item 4)
+    except LifecycleError:
+        _remove(staging)
+        raise
+    if before == stage['tag']:
+        _remove(staging)
+        return f'already at {before}; nothing to do{done_note}'
+    # The new release's own list decides what is installed; read and validated before any stop.
+    try:
+        new_program = program_set(stage['src'])
+        # Runtime packages and the web venv are provisioned before any stop or program swap: a failure
+        # changes nothing (NB2 gives the web venv the same failure semantics as the runtime packages).
+        install_runtime_packages(target, stage, repo, gh, runtime_download)
+        web_venv(target, stage)
+    except LifecycleError:
+        _remove(staging)
+        raise
+    try:
+        legacy = _legacy_retirement_plan(target, before, stage['tag'], retire_legacy_sessions)
+        warnings = _transition(target, 'update', stage['src'], new_program, from_tag=before, to_tag=stage['tag'],
+                               drain_timeout=drain_timeout, health_seconds=health_seconds, check=check,
+                               sleep=sleep, clock=clock, ready_timeout=ready_timeout, unit_dir=unit_dir,
+                               legacy_retire=legacy)
+    finally:
+        _remove(staging)
+    # After the committed transition: the units this release added are enabled. Their failures are warnings only,
+    # because the controller update is complete.
+    link_notes = ''.join(f'\nwarning: {w}' for w in (warnings or []))
+    # #127 V2 2d item 3: `--yes` skips the confirmation, so the result itself must say what was not migrated.
+    retired_note = (f'\nlegacy V1.1 session(s) retired for {", ".join(c["name"] for c in legacy)}: their personal '
+                    'OpenCode session history is NOT migrated; the flag confirmed those sessions are stopped (one '
+                    'left running could work on the same checkout); each task restarts in a new managed session '
+                    'from its checkpoint' if legacy else '')
+    migration_note = _v2_migration_note() if _is_pre_v2(before) and _is_v2(stage['tag']) else ''
+    return (f'updated {before or "unknown"} -> {stage["tag"]}{link_notes}{retired_note}{migration_note}'
+            + _web_restart_note(target) + done_note)
+
+
+def _is_pre_v2(tag: str | None) -> bool:
+    """True for an installed release older than V2 (a v1.x tag). An unknown installed tag is not a v1.x release."""
+    parsed = releases.version(tag)
+    return parsed is not None and parsed < (2, 0, 0)
+
+
+def _v2_migration_note() -> str:
+    """#127 slice 2 step 3: what a v1.x -> V2 update keeps, converts and does not migrate. Printed on every such
+    update, with or without --retire-legacy-sessions. It never claims the OMO import succeeded: the import runs at
+    the first start and is skipped when its file is unreadable or a role is invalid. Read-only text."""
+    return ('\nmigration to V2 (see docs/MIGRATION.md):'
+            '\n  kept: projects, settings, checkpoints and memory.'
+            '\n  role models and variants are imported from the OMO Slim config at the first start when that file is '
+            'readable; a role whose model is not valid is skipped.'
+            '\n  NOT migrated: provider sign-in, personal MCP servers and OpenCode session history.'
+            '\n  your personal OpenCode and OMO configuration was not changed.'
+            '\n  set up the web service with the one-time token in state/web/setup-token (its path only; the value is '
+            'never printed here).'
+            '\n  check the result with `autocontroller status`; it lists native roles that still have no model.')
+
+
+RESTORE_STATE_CONFIRMATION = ('Roll back to the previous release and put back its controller state: local work and data '
+                              'since the update (controller DB, memory, managed session history, config) is lost; '
+                              'GitHub-side effects are not undone; web login is never restored')
 
 
 def rollback(target: Path, *, yes: bool = False, environ, ask=input, drain_timeout: float = DEFAULT_DRAIN_TIMEOUT,
              health_seconds: int = 30, check=None, sleep=time.sleep, clock=time.monotonic,
-             ready_timeout: float = DEFAULT_READY_TIMEOUT) -> str:
+             ready_timeout: float = DEFAULT_READY_TIMEOUT, unit_dir: Path | None = None,
+             restore_state: bool = False, record: bool = False) -> str:
+    """Roll back to the kept previous release (decision 6).
+
+    A previous release that reads the current controller.db is a program swap only: the current state is kept, and a
+    copy of it is taken into incoming as for an update. A previous release that cannot read it is refused before any
+    stop, unless `restore_state` (rollback --restore-state) puts the previous release's own state copy back with its
+    program files. That copy is the only state a rollback can restore, and it loses everything since the update.
+    """
     refuse_agent(environ, 'rollback')
-    confirm('Roll back AutoController to the previous installed release', yes=yes, ask=ask)
+    refuse_checkout(target, 'rollback')
+    confirm('Roll back AutoController to the previous installed release' if not restore_state
+            else RESTORE_STATE_CONFIRMATION, yes=yes, ask=ask)
     previous = target / 'rollback' / 'previous'
     if not previous.is_dir():
         raise LifecycleError('no previous release is kept; nothing to roll back to')
     with operation(target):
-        check_history(target)
-        ensure_no_swap(target)
-        before = installed_version(target)
-        target_version = _read_json(previous / 'VERSION')
-        target_tag = target_version.get('tag') if isinstance(target_version, dict) else None
-        # Every read that can refuse happens before the service is stopped.
-        prev_program, prev_absent = snapshot_program(previous)
-        _transition(target, 'rollback', previous, prev_program, source_absent=prev_absent,
-                    from_tag=before, to_tag=target_tag, drain_timeout=drain_timeout,
-                    health_seconds=health_seconds, check=check, sleep=sleep, clock=clock,
-                    ready_timeout=ready_timeout)
-        return f'rolled back {before or "unknown"} -> {target_tag or "unknown"}' + _web_restart_note(target)
+        if not record:
+            return _rollback_locked(target, previous, drain_timeout=drain_timeout,
+                                    health_seconds=health_seconds, check=check, sleep=sleep, clock=clock,
+                                    ready_timeout=ready_timeout, unit_dir=unit_dir, restore_state=restore_state)
+        return _recorded(target, 'rollback', installed_version(previous), lambda: _rollback_locked(
+            target, previous, drain_timeout=drain_timeout, health_seconds=health_seconds, check=check,
+            sleep=sleep, clock=clock, ready_timeout=ready_timeout, unit_dir=unit_dir, restore_state=restore_state))
+
+
+def _rollback_locked(target: Path, previous: Path, *, drain_timeout, health_seconds, check, sleep, clock,
+                     ready_timeout, unit_dir, restore_state) -> str:
+    """The rollback under lifecycle.lock (taken by rollback). Returns the result line."""
+    check_history(target)
+    done_note = _discard_done(target)
+    ensure_no_swap(target)
+    before = installed_version(target)
+    target_version = _read_json(previous / 'VERSION')
+    target_tag = target_version.get('tag') if isinstance(target_version, dict) else None
+    # Every read that can refuse happens before the service is stopped.
+    prev_program, prev_absent = snapshot_program(previous)
+    state_source = None
+    if restore_state:
+        state_source = _previous_state_copy(target, previous)
+    else:
+        # #127 R9: without --restore-state the state stays as it is, so the kept release must still read the active
+        # Engram. Refused before any stop.
+        _rollback_engram_gate(target, previous, target_tag)
+    # #127 V2 2d: a leftover request is removed in _transition when a rollback to a release older than V2 commits, so a
+    # refused or failed rollback keeps it (item 6), and so does a rollback to another V2 release.
+    warnings = _transition(target, 'rollback', previous, prev_program, source_absent=prev_absent,
+                           from_tag=before, to_tag=target_tag, drain_timeout=drain_timeout,
+                           health_seconds=health_seconds, check=check, sleep=sleep, clock=clock,
+                           ready_timeout=ready_timeout, unit_dir=unit_dir, state_source=state_source)
+    return (f'rolled back {before or "unknown"} -> {target_tag or "unknown"}'
+            + ''.join(f'\nwarning: {w}' for w in (warnings or [])) + _web_restart_note(target) + done_note)
 
 
 def _present(path: Path) -> bool:
     return path.exists() or path.is_symlink()
+
+
+# #127 slice 3: the progress record of a web-started update or rollback. It lives under updates/, which no state copy,
+# restore, program swap or prune touches, so it survives both. Written by the CLI action only (never by the web).
+ACTION_RECORD = Path('updates') / 'action.json'
+ACTION_RECORD_SCHEMA = 1
+
+
+def write_action_record(target: Path, action: str, status: str, *, from_tag: str | None, to_tag: str | None,
+                        message: str, started: float, finished: float | None = None):
+    """updates/action.json, atomically, 0600: action, tags, status, times and one message line. The message is the
+    result or failure text, which can name install paths and gh stderr, so the web reads it only through
+    management.updates_status, which redacts it (no secret reaches the browser)."""
+    path = target / ACTION_RECORD
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _write_json(path, {'schema': ACTION_RECORD_SCHEMA, 'action': action, 'status': status, 'from': from_tag,
+                       'to': to_tag, 'message': str(message)[:2000], 'started': started, 'finished': finished})
+
+
+def read_action_record(target: Path) -> dict | None:
+    """The progress record, or None when absent or unreadable (a status read never raises for it)."""
+    doc = _read_json(target / ACTION_RECORD)
+    return doc if isinstance(doc, dict) and doc.get('schema') == ACTION_RECORD_SCHEMA else None
+
+
+def _record_program(program: dict) -> dict:
+    """The incoming program set as the transition record stores it: the PROGRAM.json lists, by kind."""
+    return {kind: list(program[kind]) for kind in ('executable', 'data', 'dirs')}
+
+
+def _program_from_record(doc: dict) -> dict | None:
+    """The program set a transition record names, validated with the PROGRAM.json rules (#127).
+
+    None for a record without the field (older records, and a bare v1.0.0 rollback/incoming has no record at all).
+    A present field that is not a valid set refuses. Names drive deletion, so nothing is read past these checks.
+    """
+    if 'programs' not in doc:
+        return None
+    raw = doc['programs']
+    if not isinstance(raw, dict):
+        raise LifecycleError('updates/transition.json programs is not a program set; nothing was stopped')
+    # The same validator as PROGRAM.json: schema, exact keys, list types, safe names, then the duplicate and
+    # release_artifacts.py checks. The record's set is wrapped as a schema-2 document so no second validator exists.
+    doc_like = {'schema': PROGRAM_JSON_SCHEMAS[-1], **raw}
+    try:
+        return _check_program(_program_from_release_json(doc_like, 'transition record'), 'transition record')
+    except LifecycleError as exc:
+        raise LifecycleError(f'updates/transition.json programs is invalid ({exc}); nothing was stopped') from exc
 
 
 def _read_record(target: Path) -> dict | None:
@@ -1483,7 +2319,7 @@ def _read_record(target: Path) -> dict | None:
 
 def recover(target: Path, *, yes: bool = False, environ, ask=input, drain_timeout: float = DEFAULT_DRAIN_TIMEOUT,
             health_seconds: int = 30, check=None, sleep=time.sleep, clock=time.monotonic,
-            ready_timeout: float = DEFAULT_READY_TIMEOUT) -> str:
+            ready_timeout: float = DEFAULT_READY_TIMEOUT, unit_dir: Path | None = None) -> str:
     """Finish or undo an interrupted version transition (`rollback --recover` or `update --recover`).
 
     staged (a record in phase staged, or a bare v1.0.0 rollback/incoming): restore incoming, verify, clear the record.
@@ -1493,11 +2329,13 @@ def recover(target: Path, *, yes: bool = False, environ, ask=input, drain_timeou
     Each step is idempotent: a crash at any point is finished by the next call.
     """
     refuse_agent(environ, 'recover')
+    refuse_checkout(target, 'recover')
     confirm('Recover the interrupted version transition', yes=yes, ask=ask)
     record_path = target / storage.TRANSITION_RECORD
     incoming = target / storage.ROLLBACK_INCOMING
     aside = target / 'rollback' / 'previous.old'
     with operation(target):
+        done_note = _discard_done(target)
         ensure_no_swap(target)
         doc = _read_record(target)
         if doc is None and not _present(incoming):
@@ -1506,47 +2344,111 @@ def recover(target: Path, *, yes: bool = False, environ, ask=input, drain_timeou
             version = installed_version(target)
             _remove(aside)
             append_history(target, {'action': 'rollback', 'from': version, 'to': version, 'result': 'recovered'})
-            return 'removed the leftover previous.old; the transition had already completed'
+            return 'removed the leftover previous.old; the transition had already completed' + done_note
+        # #127 R8: a controller unit that another install owns refuses before anything is changed or stopped, in both the
+        # committing and the staged branch.
+        refuse_foreign_controller_unit(unit_dir, target)
         if doc is not None and doc['phase'] == 'committing':
             # Changes no program file. Verification and any start happen only for a service that was active.
             active = bool(doc.get('service_active'))
             if _present(incoming):
                 commit_swap(target)
+            if doc['action'] == 'rollback':
+                _drop_legacy_request_below_v2(target, installed_version(target))
             if active:
                 reasons: list[str] = []
-                if not verified(target, active=True, health_seconds=health_seconds, check=check, sleep=sleep,
+                if not verified(target, active=True, units=tree_units(installed_program(target)),
+                                health_seconds=health_seconds, check=check, sleep=sleep,
                                 clock=clock, ready_timeout=ready_timeout, reasons=reasons):
-                    _stop_unhealthy(target)
+                    _stop_unhealthy(target, units=tree_units(installed_program(target)))
                     raise LifecycleError('the committed transition is NOT healthy and the service is NOT running '
                                          f'({"; ".join(reasons) or "health check failed"}); '
                                          'transition record kept; inspect before retrying')
+            # A crash after commit may have skipped the enable of the units this transition linked (item 3).
+            # #127: a crash after commit_swap skipped the retirement of the units the installed tree does not declare.
+            enable_notes = ''
+            if unit_dir is not None:
+                enable_notes += ''.join(f'\nwarning: {w}' for w in _retire_undeclared_units(unit_dir, target))
+            if unit_dir is not None and doc.get('links'):
+                enable_notes += ''.join(f'\nwarning: {w}' for w in _enable_new_units(doc['links'],
+                                                                                   service_active=active))
             record_path.unlink(missing_ok=True)
             _remove(aside)
             append_history(target, {'action': doc['action'], 'from': doc.get('from'),
                                     'to': installed_version(target), 'result': 'recovered'})
             return ('finished the committed transition; service left ' + ('running' if active else 'stopped')
-                    + _web_restart_note(target))
+                    + enable_notes + _web_restart_note(target) + done_note)
         # staged: the install may hold a partial set; incoming is the only copy of what it replaced.
         from_tag = doc.get('from') if doc else installed_version(incoming)
+        state_copy = None
+        # #127: the set this transition installed comes from its record. A record without it, or a bare v1.0.0 incoming
+        # with no record, falls back to the install's own set and this release's (validated before anything stops).
+        recorded = _program_from_record(doc) if doc is not None else None
+        attempted = recorded if recorded is not None else _union_program(installed_program(target), current_program())
         if _present(incoming):
             snapshot_program(incoming)  # every read that can refuse happens before the service is stopped
             installed_program(target)
-            # The snapshot is what recover restores: it must still read controller.db before anything stops.
-            ensure_database_compatible(target, incoming, 'recover')
-        was_active = _stop_after_drain(target, drain_timeout, sleep, clock)
+            # Decision 7 (verifier M2): only a transition record makes a state restore possible. A bare incoming (a
+            # v1.0.0 leftover) is program files only. Its state is never restored, so the live DB is gated as before.
+            if doc is not None:
+                # H2: a complete copy is restored with the program files, so the gate is the copy's database (its
+                # schema, read from the snapshot record), not the live one. Without a copy the live database is gated.
+                state_copy = _complete_state_copy(target, incoming)
+            if state_copy is not None:
+                # N2: the gate reads the copy's own controller.db, not the schema the snapshot recorded (which is
+                # only what the live database said when the copy was taken). A disagreement, or a copy database that
+                # cannot be read, refuses before anything is stopped.
+                recorded = snapshot_state(incoming)['state_db_schema']
+                copy_db = state_copy / storage.DB_NAME
+                actual = None  # no controller.db in the copy (a fresh install copied before any database existed)
+                if copy_db.exists():
+                    try:
+                        actual = _db_user_version(copy_db)
+                    except LifecycleError as exc:
+                        raise LifecycleError(f'recover refused: cannot read the state copy\'s controller.db ({exc}); '
+                                             'nothing was stopped') from exc
+                if actual != recorded:
+                    raise LifecycleError(f'recover refused: the state copy\'s controller.db is '
+                                         f'{"absent" if actual is None else f"schema {actual}"} but its snapshot records '
+                                         f'{recorded}; nothing was stopped')
+                if actual is not None:
+                    allowed = target_schema_read_write(incoming)
+                    if allowed is None or actual not in allowed:
+                        raise LifecycleError(f'recover refused: the incoming release cannot read the state copy\'s '
+                                             f'controller.db schema {actual}; nothing was stopped')
+            else:
+                ensure_database_compatible(target, incoming, 'recover')
+        # Decision 1 (verifier M3): recover stops the controller, so a loaded apply or onboarding run refuses first.
+        ensure_no_transient_unit('recover')
+        # The units to stop are the install's own and the recorded set's: a copy may have started either. A unit the
+        # copy has not yet linked reads as inactive, and stop_service tolerates that (see stop_service).
+        held_units = tree_units(_union_program(installed_program(target), attempted))
+        was_active = _stop_after_drain(target, drain_timeout, sleep, clock, units=held_units)
         # The record says whether the service ran before the transition; a crash may have stopped it since.
         active = bool(doc['service_active']) if doc else was_active
-        abort_swap(target)
+        _drop_legacy_request_below_v2(target, from_tag)  # from_tag is the release this restores
+        if state_copy is not None:
+            # Before abort_swap: the copy lives in incoming, which abort_swap removes. A failure keeps incoming and the
+            # record and leaves the service stopped, as for a failed update restore.
+            restore_state_copy(target, state_copy, 'recover could not restore the controller state from the copy; the '
+                                                   'service was left stopped and the transition record kept')
+        abort_swap(target, attempted)
         problems = manifest_problems(target)
         if problems:
             raise LifecycleError('tree fails MANIFEST verification (service left stopped); transition record kept: '
                                  + '; '.join(problems[:3]))
+        # Links the interrupted transition created (named in its record) belong to the tree being removed (item 3).
+        # Only links still pointing into this install are removed. The restored tree's own units start below.
+        restored_units = tree_units(installed_program(target))
+        if unit_dir is not None and doc is not None and doc.get('links'):
+            remove_unit_links(unit_dir, target, [n for n in doc['links'] if n not in restored_units])
+            _reload_quietly()
         reasons = []
         ok = verified(target, active=active, health_seconds=health_seconds, check=check, sleep=sleep, clock=clock,
-                      ready_timeout=ready_timeout, reasons=reasons)
+                      ready_timeout=ready_timeout, reasons=reasons, units=restored_units)
         if not ok:
             reason = '; '.join(reasons) or 'health check failed'
-            _stop_unhealthy(target)
+            _stop_unhealthy(target, units=restored_units)
             raise LifecycleError('recovered files were restored (transition record kept) but the service is NOT '
                                  f'running: the tree failed its health check ({reason}); inspect before retrying')
         record_path.unlink(missing_ok=True)
@@ -1555,7 +2457,7 @@ def recover(target: Path, *, yes: bool = False, environ, ask=input, drain_timeou
         append_history(target, {'action': doc['action'] if doc else 'update', 'from': from_tag,
                                 'to': doc.get('to') if doc else installed_version(target), 'result': 'recovered'})
     return ('recovered the interrupted transition; service left ' + ('running' if active else 'stopped')
-            + _web_restart_note(target))
+            + _web_restart_note(target) + done_note)
 
 
 def check_history(target: Path):
@@ -1606,10 +2508,47 @@ def _daemon_reload():
         raise LifecycleError('systemctl daemon-reload failed; run it manually')
 
 
+def _reload_quietly():
+    """daemon-reload on the restore path: a failure is reported but never hides the error that caused the restore.
+
+    The unit files were restored with the program files, so a reload that fails here leaves systemd with stale
+    unit definitions; the caller's error names the cause and the operator runs `systemctl --user daemon-reload`."""
+    try:
+        _daemon_reload()
+    except LifecycleError:
+        pass
+
+
+def _enable_new_units(names, *, service_active: bool = True) -> list[str]:
+    """After a committed transition: enable each unit this transition linked, so it persists across reboot (item 3).
+
+    #127 R7: `--now` starts the unit, so it is used only when the service was active before the transition. A service
+    the record says was not active is enabled without `--now` (it stays stopped). The warning names the command used.
+    Each failure is a warning naming the manual command, never an error: the controller update is complete. The web
+    unit keeps its own enable step (_enable_new_web_unit, always `enable --now`) and is not enabled twice."""
+    warnings: list[str] = []
+    verb = ['enable', '--now'] if service_active else ['enable']
+    for unit in names:
+        if unit == WEB_UNIT:
+            warnings.extend(_enable_new_web_unit())
+            continue
+        command = ' '.join(['systemctl', '--user', *verb, unit])
+        try:
+            code = subprocess.run(['systemctl', '--user', *verb, unit], capture_output=True,
+                                  timeout=120, check=False).returncode
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            warnings.append(f'{command} failed: {exc}; run it by hand')
+            continue
+        if code != 0:
+            warnings.append(f'{command} failed (exit {code}); run it by hand')
+    return warnings
+
+
 def uninstall(target: Path, *, unit_dir: Path, bin_dir: Path, environ, yes: bool = False, purge: bool = False,
               ask=input, drain_timeout: float = DEFAULT_DRAIN_TIMEOUT, sleep=time.sleep,
               clock=time.monotonic) -> str:
     refuse_agent(environ, 'uninstall')
+    refuse_checkout(target, 'uninstall')
     if purge:
         # --yes never bypasses this: the operator must type the word, or nothing changes.
         try:
@@ -1750,8 +2689,7 @@ def diagnose(target: Path, *, unit_dir: Path, bin_dir: Path) -> tuple[list[str],
         if (target / f'.{name}.new').exists():
             warnings.append(f'interrupted install left .{name}.new; reinstall or remove it')
     if (target / 'rollback' / 'incoming').exists() or (target / 'rollback' / 'incoming').is_symlink():
-        failures.append('rollback/incoming exists: an earlier transition did not finish; '
-                        'run `autocontroller update --recover`')
+        failures.append('rollback/incoming exists: an earlier transition did not finish; ' + RECOVER_HINT)
     if (target / 'rollback' / 'swap').exists() or (target / 'rollback' / 'swap').is_symlink():
         failures.append('rollback/swap exists (v1.0.0 leftover): resolve it with the installed release\'s '
                         '`autocontroller rollback --recover` before updating or rolling back')
@@ -1772,6 +2710,7 @@ def diagnose(target: Path, *, unit_dir: Path, bin_dir: Path) -> tuple[list[str],
                             f'remove it with: rm {request}')
     if (target / 'state' / 'memory' / 'failure').exists():
         warnings.append('memory failure marker recorded (state/memory/failure); memory is blocked')
+    warnings.extend(legacy_request_lines(target))  # #127 V2 2d: pending until the V2 controller's next start
     db_failures, db_warnings = _db_problems(target)
     failures.extend(db_failures)
     warnings.extend(db_warnings)
@@ -2011,6 +2950,28 @@ def project_state(views: dict, *, disabled: bool = False, quota_blocked: bool = 
     return 'RUNNING'
 
 
+def _agents_status_line(target: Path) -> str:
+    """One line for the native roles that have no model, or '' when every role is assigned.
+
+    Read-only, and it never raises: an unreadable managed config or database, or a database still at schema 1
+    (the import has not run), says unknown instead of listing every role as unassigned.
+    """
+    try:
+        import management  # lazy: management imports lifecycle at module level
+        import native_agents  # lazy: a tree without native_agents.py must still load lifecycle (update recovery)
+        rows = storage.read_role_models_checked(target / 'state' / storage.DB_NAME)
+        _raw, doc = management._read_managed(target)
+        if rows is None:
+            return 'native agents: unknown (controller.db is missing, unreadable or not yet upgraded)'
+        missing = native_agents.unassigned_roles(rows, doc)
+    except Exception:  # status reports; it never fails on a source it cannot read
+        return 'native agents: unknown (the managed config or controller.db could not be read)'
+    if not missing:
+        return ''
+    return (f'native agents without a model: {", ".join(missing)} '
+            '(assign with `autocontroller roles set ROLE MODEL`, or set a default "model" in the managed config)')
+
+
 def status_lines(target: Path, *, active: bool | None, unit: dict | None = None) -> list[str]:
     """Human-readable status. Read-only: takes the service state from the caller.
 
@@ -2024,7 +2985,7 @@ def status_lines(target: Path, *, active: bool | None, unit: dict | None = None)
     kept = rollback.get('tag') if isinstance(rollback, dict) else None
     lines.append(f'previous kept for rollback: {kept or "none"}')
     if (target / 'rollback' / 'incoming').exists():
-        lines.append('rollback/incoming: present (an earlier transition did not finish; run `autocontroller update --recover`)')
+        lines.append('rollback/incoming: present (an earlier transition did not finish; ' + RECOVER_HINT + ')')
     reason = storage.transition_pending(target)
     if reason:
         lines.append(f'transition: awaiting commit/recovery ({reason})')
@@ -2032,7 +2993,11 @@ def status_lines(target: Path, *, active: bool | None, unit: dict | None = None)
         if isinstance(doc, dict):
             lines.append(f'transition record: action={doc.get("action")} phase={doc.get("phase")} '
                          f'from={doc.get("from")} to={doc.get("to")}')
+    lines.extend(legacy_request_lines(target))
     lines.extend(_db_status_lines(target, _disabled_projects(target)))
+    agents = _agents_status_line(target)
+    if agents:
+        lines.append(agents)
     drain = [n for n in (DRAIN_REQUEST, DRAIN_READY) if (target / 'state' / n).exists()]
     lines.append(f'drain files: {", ".join(drain) or "none"}')
     failure = target / 'state' / 'memory' / 'failure'
@@ -2445,6 +3410,103 @@ def guard_liveness(marker: dict) -> str:
     return 'live' if GUARD_PROCESS_MARK in cmdline.replace(b'\0', b' ') else 'not running'
 
 
+def _legacy_child_evidence(marker: dict, proc: Path = Path('/proc')) -> tuple[str, int | None]:
+    """(verdict, pid): 'live' when a local process has an argv element equal to the marker's session id or title.
+
+    The pid is the process that decided a 'live' or 'unknown' verdict, or None when the scan itself could not run.
+
+    A v1.1.x guard starts `opencode run --session <id> --title <title>` as an ordinary child (the session id is always
+    its own argv element; `--session=` is refused). A guard killed with SIGKILL leaves that child running, and
+    guard_liveness, which checks only the guard pid, says 'not running'. This read-only /proc scan catches the local
+    child. It matches both the recorded session id and the recorded title, since a fresh start knows only the title.
+    It never signals. It does NOT prove the session stopped: the v1.1.x sessions run in the shared personal OpenCode
+    service (/api/session/active), which may keep working on the checkout with no local process at all, so only the
+    operator's explicit --retire-legacy-sessions confirms that. A process that has exited is skipped. An entry that
+    cannot be read is skipped only when /proc/<pid> belongs to another uid; otherwise it is 'unknown' (fail closed).
+    Personal OpenCode is never contacted.
+    """
+    needles = {str(v) for v in (marker.get('session_id'), marker.get('title')) if v}
+    if not needles:
+        return 'unknown', None  # nothing to match: the child cannot be ruled out
+    me = os.getpid()
+    try:
+        # os.listdir order is not guaranteed: scan in ascending pid order so the reported pid is the same on every filesystem.
+        pids = sorted(int(entry) for entry in os.listdir(proc) if entry.isdigit())
+    except OSError:
+        return 'unknown', None
+    for pid in pids:
+        if pid == me:
+            continue
+        entry = str(pid)
+        try:
+            raw = (proc / entry / 'cmdline').read_bytes()
+        except FileNotFoundError:
+            continue  # exited between the listing and the read
+        except ProcessLookupError:
+            continue  # the process exited (ESRCH) between the listing and the read
+        except PermissionError:
+            owner = _proc_owner(proc / entry)
+            if owner == 'gone':
+                continue  # exited between the read and the owner check
+            if owner is not None and owner != os.getuid():
+                continue  # a process of another user (hidepid): not our child, so not ours to rule out
+            return 'unknown', pid  # our own uid, or an owner that cannot be read: fail closed
+        except OSError:
+            return 'unknown', pid
+        # A complete argv element: the NUL-separated fields of the command line, never a substring of one of them.
+        argv = {field.decode('utf-8', 'surrogateescape') for field in raw.split(b'\0')}
+        if needles & argv:
+            return 'live', pid
+    return 'not running', None
+
+
+def _guard_cause(marker: dict, verdict: str) -> str:
+    """G3: the reason a guard verdict is not 'not running', for the operator's log line."""
+    if verdict == 'not running':
+        return ''
+    pid = marker.get('pid')
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        # N4: the marker records no guard pid, so guard_liveness cannot check one. Say that, not 'pid None'.
+        return 'its marker records no guard pid, so the guard cannot be checked'
+    if verdict == 'live':
+        return f'its guard pid {pid} is running'
+    return f'its guard pid {pid} cannot be checked (boot id or /proc unreadable)'
+
+
+def _child_cause(marker: dict, verdict: str, pid: int | None, proc: Path = Path('/proc')) -> str:
+    """G3: the reason a local child scan is not 'not running', naming the pid and what matched it. Read-only."""
+    if verdict == 'live':
+        argv = _argv_of(pid, proc) if pid is not None else set()
+        kinds = [k for k, v in (('session id', marker.get('session_id')), ('title', marker.get('title')))
+                 if v and str(v) in argv]
+        return (f'a local process (pid {pid}) names its {" and ".join(kinds) or "session"}; '
+                f'its guard pid {marker.get("pid")} is not running')
+    if pid is None:  # the scan itself could not run: /proc unreadable, or no session id or title recorded
+        return (f'the local process scan could not run (/proc unreadable, or no session id or title recorded); '
+                f'its guard pid {marker.get("pid")} is not running')
+    return f'the /proc entry of pid {pid} cannot be read; its guard pid {marker.get("pid")} is not running'
+
+
+def _argv_of(pid: int, proc: Path = Path('/proc')) -> set[str]:
+    """The argv elements of one process, or an empty set when unreadable. Read-only."""
+    try:
+        return {f.decode('utf-8', 'surrogateescape') for f in (proc / str(pid) / 'cmdline').read_bytes().split(b'\0')}
+    except OSError:
+        return set()
+
+
+def _proc_owner(entry: Path):
+    """The uid owning /proc/<pid>; 'gone' when the process has exited; None when the owner cannot be read."""
+    try:
+        return entry.stat().st_uid
+    except FileNotFoundError:
+        return 'gone'
+    except ProcessLookupError:
+        return 'gone'
+    except OSError:
+        return None
+
+
 def _next_step(problems: list[str], task, retry_wait, backoff_wait, quota_blocked: bool, recovery,
                pending_request: bool = False) -> str:
     """One deterministic action line, from the first matching condition."""
@@ -2804,6 +3866,271 @@ def controller_running(target: Path) -> bool:
     return controller_ready(target / 'state', pid)
 
 
+# ---- V1.1 legacy session retirement (#127 V2, sub-slice 2d) ------------------------------------
+# A pending marker written by a V1.1.x controller runs its session in the operator's personal OpenCode. The V2 managed
+# runtime cannot see that session, so it can neither observe nor interrupt it. The update therefore names each such
+# marker in a request file (identity recorded at detection). The V2 controller releases only a marker that still has
+# exactly that identity, and only when its guard process is not live. Nothing contacts the personal OpenCode.
+LEGACY_RETIRE_REQUEST = 'legacy-retire.request'
+LEGACY_RETIRE_MAX_BYTES = 65536
+LEGACY_RETIRE_REASON = 'legacy V1.1 session retired at V2 migration; task restarts in a new session'
+LEGACY_RETIRE_CONFIRMATION = ('pending V1.1 work is retired: its personal OpenCode session history is NOT migrated and '
+                              'V2 never contacts that session. This flag confirms that those sessions are stopped; a '
+                              'session left running could work on the same checkout alongside the new one. Each task '
+                              'restarts in a new managed session from its checkpoint, branch and pull request state')
+LEGACY_RETIRE_KEYS = ('schema', 'transition_id', 'projects')
+LEGACY_RETIRE_PROJECT_KEYS = ('name', 'execution_id', 'session_id', 'started_at')
+
+
+def legacy_marker_candidates(target: Path) -> list[dict]:
+    """Projects whose unreleased execution is a pre-V2 marker, read-only from controller.db. Empty when none.
+
+    Every unreleased row counts, enabled or not: a legacy session is retired whether or not its project runs. An
+    unreadable database is not guessed at: it raises LifecycleError so the caller refuses before any stop.
+    """
+    db = target / 'state' / storage.DB_NAME
+    if not db.is_file():
+        return []
+    store, problem = _open_status_store(db)
+    if store is None:
+        raise LifecycleError('controller.db unreadable (its project state cannot be read); cannot tell whether a V1.1 '
+                             'session is pending; refusing before any stop')
+    try:
+        names = [p['name'] for p in _store_view(store, 'load_projects') if p['removed_at'] is None]
+        found = []
+        for name in names:
+            row = store.load_execution(name)
+            if row is None:
+                continue
+            found.append({'name': name, 'execution_id': row.get('id'), 'session_id': row.get('session_id'),
+                          'started_at': row.get('started_at'), 'title': row.get('title')})  # title: refusal label only
+        return found
+    except (storage.StorageError, sqlite3.Error, ValueError, TypeError, KeyError) as exc:
+        raise LifecycleError(f'controller.db unreadable ({exc}); cannot tell whether a V1.1 session is pending; '
+                             'refusing before any stop') from exc
+    finally:
+        store.close()
+
+
+def legacy_request_path(target: Path) -> Path:
+    return target / 'state' / LEGACY_RETIRE_REQUEST
+
+
+def validate_legacy_request(raw: bytes) -> dict:
+    """Strict shape of a legacy-retire request. LifecycleError with a bounded, secret-free reason otherwise."""
+    if not raw or len(raw) > LEGACY_RETIRE_MAX_BYTES:
+        raise LifecycleError('legacy retire request has an invalid size')
+    try:
+        doc = json.loads(raw.decode('utf-8'))
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+        raise LifecycleError('legacy retire request is not valid JSON') from exc
+    if not isinstance(doc, dict) or set(doc) != set(LEGACY_RETIRE_KEYS) or doc.get('schema') != 1:
+        raise LifecycleError('legacy retire request has an unexpected shape')
+    if not isinstance(doc['transition_id'], str) or not re.fullmatch(r'[0-9a-f]{16}', doc['transition_id']):
+        raise LifecycleError('legacy retire request transition id is malformed')
+    projects = doc['projects']
+    if not isinstance(projects, list) or not projects:
+        raise LifecycleError('legacy retire request names no project')
+    for entry in projects:
+        if not isinstance(entry, dict) or set(entry) != set(LEGACY_RETIRE_PROJECT_KEYS):
+            raise LifecycleError('legacy retire request project entry is malformed')
+        if not isinstance(entry['name'], str) or not PROJECT_NAME.fullmatch(entry['name']):
+            raise LifecycleError('legacy retire request project name is unsafe')
+        if not isinstance(entry['execution_id'], int) or isinstance(entry['execution_id'], bool):
+            raise LifecycleError('legacy retire request execution id is malformed')
+        if not isinstance(entry['session_id'], (str, type(None))):
+            raise LifecycleError('legacy retire request session id is malformed')
+        started = entry['started_at']
+        if not isinstance(started, (int, float)) or isinstance(started, bool):
+            raise LifecycleError('legacy retire request start time is malformed')
+    return doc
+
+
+def write_legacy_request(target: Path, transition_id: str, candidates: list[dict]) -> None:
+    """Create the request file exclusively, mode 0600, refusing a symlink or an existing file (never overwritten)."""
+    if not candidates:
+        return
+    # The request keeps only the identity fields (the strict schema); the title is for the refusal's label alone.
+    projects = [{k: c[k] for k in LEGACY_RETIRE_PROJECT_KEYS} for c in candidates]
+    doc = {'schema': 1, 'transition_id': transition_id, 'projects': projects}
+    validate_legacy_request((json.dumps(doc, sort_keys=True) + '\n').encode('utf-8'))
+    path = legacy_request_path(target)
+    if not _no_symlink_file(path):
+        raise LifecycleError('state/legacy-retire.request is not a regular file; refusing to use it')
+    _write_exclusive(path, doc)
+
+
+def remove_legacy_request(target: Path) -> None:
+    """Remove the request file (only a regular file; a symlink is removed as an entry, never followed)."""
+    path = legacy_request_path(target)
+    if path.is_symlink() or path.is_file():
+        path.unlink(missing_ok=True)
+
+
+def _drop_legacy_request_below_v2(target: Path, tag: str | None) -> None:
+    """Remove the request when `tag`, the release a transition leaves installed, is older than V2.
+
+    Only a V2 controller processes a request. An older release ignores it, and a leftover one would block the exclusive
+    write of a later V2 update. Under V2 the request belongs to the pending markers in controller.db: without it their
+    projects can never continue. So a V2 release that stays, or comes back, keeps it (an unknown tag does too).
+    """
+    if _is_pre_v2(tag):
+        remove_legacy_request(target)
+
+
+def _execution_marker(store: storage.Store, execution_id: int) -> dict:
+    """The marker dict of one unreleased execution row, found by its id (never by project name)."""
+    cursor = store.read().execute("SELECT * FROM executions WHERE id = ?", (int(execution_id),))
+    names = [d[0] for d in cursor.description]
+    row = cursor.fetchone()
+    return storage._marker_view({k: v for k, v in zip(names, row, strict=True) if v is not None and k != 'project_id'})
+
+
+def process_legacy_request(state_dir: Path, proc: Path = Path('/proc')) -> list[str]:
+    """Retire the V1.1 markers the request names. Called by the V2 controller under lifecycle.lock, before any worker.
+
+    Never contacts OpenCode and never reads a session's history. Per entry, in the order the request names them:
+    - the unreleased execution must still have the identity recorded at detection (row id, session id, start), else
+      the entry is skipped and logged: a stale request is harmless;
+    - the recorded guard must not be live (guard_liveness); 'live' or 'unknown' keeps the entry and the request, so a
+      later start retries it (fail closed);
+    - otherwise the row is released and the checkpoint task's retry records LEGACY_RETIRE_REASON, in one transaction.
+    The request file is removed only when every entry is settled (released or skipped). Returns log lines.
+    """
+    target = state_dir.parent
+    request, problem = read_legacy_request(target)
+    if problem is not None:
+        raise LifecycleError(f'legacy retire request is unusable ({problem}); refusing to start with it present')
+    if request is None:
+        return []
+    lines: list[str] = []
+    pending = []
+    store = storage.Store(state_dir / storage.DB_NAME)
+    try:
+        for entry in request['projects']:
+            name = entry['name']  # a log label only: the identity is the row id, so a renamed project still matches
+            row = store.read().execute(
+                "SELECT e.id, e.session_id, e.started_at, e.project_id, p.name FROM executions e "
+                "JOIN projects p ON p.id = e.project_id WHERE e.id = ? AND e.released_at IS NULL "
+                f"AND e.purpose IN {storage.MARKER_PURPOSES}",
+                (entry['execution_id'],)).fetchone()
+            if row is None or (row[1], row[2]) != (entry['session_id'], entry['started_at']):
+                lines.append(f'legacy retire skipped for {name}: the pending execution no longer matches the request')
+                continue
+            project = str(row[4])
+            marker = _execution_marker(store, entry['execution_id'])
+            verdict = guard_liveness(marker)
+            cause = _guard_cause(marker, verdict)
+            if verdict == 'not running':
+                # #127 V2 2d item 5: a SIGKILLed guard leaves its OpenCode child running; that child is live too.
+                verdict, child_pid = _legacy_child_evidence(marker, proc)
+                cause = _child_cause(marker, verdict, child_pid, proc)
+            if verdict != 'not running':
+                # G3: the line names what kept the entry (the guard pid, or a local process or unreadable /proc entry),
+                # so the operator can find the reason in the controller log and on the host.
+                lines.append(f'legacy retire kept for {name}: {cause}; the request is retried at the next start')
+                pending.append(entry)
+                continue
+            checkpoint = store.load_checkpoint(project)
+            with store.write() as tx:
+                released = tx.release_execution_matching(entry['execution_id'], entry['session_id'], entry['started_at'])
+                if released is None:  # changed between the read and this write: treated as a skip, never released
+                    pending.append(entry)
+                    lines.append(f'legacy retire kept for {name}: the execution changed during processing')
+                    continue
+                if checkpoint and checkpoint.get('kind') and checkpoint.get('number') is not None:
+                    tx.set_retry(released, checkpoint['kind'], int(checkpoint['number']), failures=1,
+                                 until=time.time(), reason=LEGACY_RETIRE_REASON)
+            lines.append(f'legacy V1.1 session retired for {name}; the checkpoint is kept and the task restarts')
+    finally:
+        store.close()
+    if pending:
+        # Rewrite only the entries still pending: atomic (tmp then replace), private (0600), and never a symlink target.
+        path = legacy_request_path(target)
+        if not _no_symlink_file(path):
+            raise LifecycleError('state/legacy-retire.request is not a regular file; refusing to rewrite it')
+        # #127 V2 2d item 10: the tmp is created exclusively and without following a link (the existing private-file
+        # helper), then renamed over the request. A leftover tmp from an earlier crash is removed only when it is a file.
+        tmp = path.with_name(f'.{path.name}.tmp')
+        if tmp.is_symlink() or tmp.is_file():
+            tmp.unlink()
+        _write_exclusive(tmp, dict(request, projects=pending))
+        os.replace(tmp, path)
+    else:
+        remove_legacy_request(target)
+    return lines
+
+
+def legacy_request_pending(target: Path) -> bool:
+    """True when a request file exists in any form (readable or not). Only a missing file is not pending.
+
+    A symlink or other unreadable entry counts as pending, so the caller goes on to the fail-closed read in legacy_hold.
+    """
+    path = legacy_request_path(target)
+    return path.exists() or path.is_symlink()
+
+
+def legacy_hold(target: Path, store: storage.Store, project: str) -> str | None:
+    """Why a project's worker must not run the normal pending path (#127 V2 2d), or None.
+
+    A V1.1 marker is held while the request names its identity (row id, session id, start). The match is by identity,
+    never by name, so a renamed project is still held. A request that cannot be read is held too (fail closed): the
+    V2 controller refuses to start with it present, and the managed runtime must not observe a V1.1 root meanwhile.
+    """
+    request, problem = read_legacy_request(target)
+    if problem is not None:
+        return f'legacy retire request unusable ({problem}); project {project} waits'
+    if request is None:
+        return None
+    row = store.read().execute(
+        "SELECT e.id, e.session_id, e.started_at FROM executions e JOIN projects p ON p.id = e.project_id "
+        "WHERE p.name = ? AND p.removed_at IS NULL AND e.released_at IS NULL "
+        f"AND e.purpose IN {storage.MARKER_PURPOSES}", (project,)).fetchone()
+    if row is None:
+        return None
+    for entry in request['projects']:
+        if (entry['execution_id'], entry['session_id'], entry['started_at']) == row:
+            return f'legacy V1.1 session of {project} is named by the pending retirement request; project waits'
+    return None
+
+
+def legacy_request_lines(target: Path) -> list[str]:
+    """Status lines for a pending legacy-retire request: read-only, empty when none. The V2 controller processes it."""
+    request, problem = read_legacy_request(target)
+    if problem is not None:
+        return [f'legacy V1.1 retirement: request unusable ({problem}); the controller refuses to start with it present. '
+                'Remedy: docs/OPERATIONS.md, "Ordered steps" (stop first, then rollback --restore-state and update)']
+    if request is None:
+        return []
+    names = ', '.join(p['name'] for p in request['projects'])
+    return [f'legacy V1.1 retirement: pending for {names} (transition {request["transition_id"]}); the V2 controller '
+            'releases each marker at its next start unless its guard or a local child is still running. The kept reason '
+            'is in the controller log ("legacy retire kept for <project>"); see docs/OPERATIONS.md, "Ordered steps"']
+
+
+def read_legacy_request(target: Path) -> tuple[dict | None, str | None]:
+    """(request, None), (None, None) when absent, or (None, reason) when present but not valid. Never follows a link."""
+    path = legacy_request_path(target)
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None, None
+    except OSError:
+        return None, 'request unreadable'
+    if not stat.S_ISREG(st.st_mode):
+        return None, 'request is not a regular file'
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd, 'rb') as handle:
+            raw = handle.read(LEGACY_RETIRE_MAX_BYTES + 1)
+    except OSError:
+        return None, 'request unreadable'
+    try:
+        return validate_legacy_request(raw), None
+    except LifecycleError as exc:
+        return None, str(exc)
+
+
 def submit_project_recovery(target: Path, project: str, *, now: float | None = None) -> dict:
     """Submit one project-scoped recovery request. The running controller alone executes it.
 
@@ -2868,7 +4195,7 @@ def submit_project_recovery(target: Path, project: str, *, now: float | None = N
 # ~/repositories plus state/projects/<name>. state/memory is never touched.
 
 REMOVE_REPO = re.compile(r'(?:https://github\.com/)?([A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+?)(?:\.git)?/?', re.I)
-PROJECT_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}')
+PROJECT_NAME = storage.PROJECT_NAME_RE  # #127 V2 2d item 9: one rule, the controller's validate_config rule
 LOCAL_GIT_TIMEOUT = 120
 
 
@@ -3018,6 +4345,7 @@ def remove(target: Path, repo_arg: str, *, environ, yes: bool = False, force: bo
     repo = canonical_repo(repo_arg)
     root = repositories if repositories is not None else Path.home() / 'repositories'
     with operation(target):
+        refuse_while_transition_pending(target, 'the project list')  # #127 D: a pending transition blocks any settings write
         doc = _config(target)
         entry = _project(doc, repo)
         name = entry['name']

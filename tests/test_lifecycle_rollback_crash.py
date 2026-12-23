@@ -82,16 +82,37 @@ class TransitionCrashTest(Base):
             self.assertTrue(self.previous.is_dir(), 'a staged recover never consumes the kept previous store')
             self.assertEqual(lc.installed_version(self.previous), 'v1.0.0')
 
-    def test_crash_after_record_written_recovers_to_previous_with_no_snapshot(self):
+    def test_kill_during_the_drain_recovers_to_previous_with_no_snapshot(self):
+        # SIGKILL or power loss: no handler runs, so the staged record stays, with no snapshot and nothing installed.
+        # The handler of the simulated crash removes the record, so the bytes on disk at that moment are put back.
+        killed = {}
+
+        def die(*args, **kwargs):
+            killed['record'] = self.record.read_bytes()
+            raise Boom('killed during the drain')
+
+        with mock.patch.object(lc, '_stop_after_drain', side_effect=die):
+            with self.assertRaises(Boom):
+                self.rollback()
+        self.record.write_bytes(killed['record'])
+        self.assertFalse(self.incoming.exists())
+        self.assertIsNotNone(storage.transition_pending(self.install))
+        self.recover()
+        self.assert_consistent_end('v1.1.0', staged=True)
+
+    def test_interrupt_during_the_drain_removes_the_record(self):
         # Record staged, nothing stopped yet, no snapshot. The tree must still be v1.1.0: nothing was installed.
         with mock.patch.object(lc, '_stop_after_drain', side_effect=Boom('crash after record')):
             with self.assertRaises(Boom):
                 self.rollback()
-        self.assertTrue(self.record.exists())
+        # #127 E: a BaseException during the drain removes the record itself (nothing was stopped or installed), so
+        # the controller is not left in candidate mode and recover has nothing to finish.
+        self.assertFalse(self.record.exists())
         self.assertEqual(self.world.tag(), 'v1.1.0')
         self.assertEqual(self.service.verbs, [])
-        self.recover()
-        self.assert_consistent_end('v1.1.0', staged=True)
+        self.assertIsNone(storage.transition_pending(self.install))
+        self.assertTrue(self.previous.is_dir(), 'the kept previous store is untouched')
+        self.assertEqual(lc.installed_version(self.previous), 'v1.0.0')
 
     def test_crash_after_snapshot_recovers_to_previous_version(self):
         # incoming holds v1.1.0; the install was not yet touched.

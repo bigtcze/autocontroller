@@ -613,8 +613,8 @@ class UpdateReadinessTest(Base):
                 self.service.show_override = lambda s: {'ActiveState': 'active', 'SubState': 'running',
                                                         'MainPID': 9999, 'NRestarts': 0}
 
-        def stop_and_clear():
-            original_stop()
+        def stop_and_clear(units=None):
+            original_stop(units)
             self.service.show_override = None
         lc.stop_service = stop_and_clear
         self.addCleanup(setattr, lc, 'stop_service', original_stop)
@@ -654,9 +654,9 @@ class UpdateReadinessTest(Base):
         seen = {}
         original_start = lc.start_service
 
-        def spy():
+        def spy(units=None):
             seen['marker'] = (self.world.state_dir / lc.CONTROLLER_READY).exists()
-            return original_start()
+            return original_start(units)
         lc.start_service = spy
         self.addCleanup(setattr, lc, 'start_service', original_start)
         self.update()

@@ -16,6 +16,14 @@
 # `gh pr checks --help | grep -- --json` once this stand-in is on PATH; both
 # are answered below, so the installer does not replace the stand-in with the
 # real gh. Only --help is answered for them; every other use is refused.
+#
+# Release fixture: the stand-in also serves a read-only release fixture from
+# ~/.local/share/vmtest-gh-releases (written by the host's vmtest/gh_releases.py):
+#   api repos/R/releases/latest, api repos/R/releases/tags/TAG (release objects),
+#   api repos/R/git/ref/tags/TAG (tag ref), release download TAG --repo R --dir D --pattern NAME.
+# Only the repository named in the fixture's `repo` file is served; anything else is
+# refused. Unknown tags answer `gh: Not Found (HTTP 404)` on stderr with exit 1, the
+# text the product's tag_target() reads as a 404; an unknown asset exits 1 likewise.
 set -euo pipefail
 umask 077
 log_dir="${HOME}/.local/state/vmtest"
@@ -37,6 +45,30 @@ refuse() {
   printf '%s %s REFUSED %s\n' "$seq" "$(now)" "$*" >> "$log_file"
   echo "vmtest gh stand-in: unsupported call: $*" >&2
   exit 4
+}
+
+FIXTURE="${HOME}/.local/share/vmtest-gh-releases"
+
+# Serve the release fixture: only the repository named in its `repo` file, only a
+# well-formed tag, and only a file the fixture holds. Anything else is refused.
+fixture_repo() {
+  [[ -f $FIXTURE/repo && ! -L $FIXTURE/repo ]] || refuse "$@"
+  local repo
+  repo=$(<"$FIXTURE/repo")
+  printf '%s' "$repo"
+}
+
+valid_tag() { [[ $1 =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; }
+valid_name() { [[ $1 =~ ^[A-Za-z0-9._-]+$ && $1 != . && $1 != .. ]]; }
+
+# Print the fixture file for TAG, or the 404 text gh uses when the tag is not in the fixture.
+tag_file() {
+  local tag=$1 name=$2
+  if [[ ! -f $FIXTURE/$tag/$name ]]; then
+    echo 'gh: Not Found (HTTP 404)' >&2
+    exit 1
+  fi
+  cat -- "$FIXTURE/$tag/$name"
 }
 
 if [[ ${1:-} == project && ${2:-} == link && ${3:-} == --help ]]; then
@@ -104,7 +136,51 @@ case "${1:-}" in
         printf '%s\n' '[[]]'; exit 0 ;;
       "repos/${OWNER}/${REPO}/branches/main")
         refuse "$@" ;;
+      repos/*/releases/latest|repos/*/releases/tags/*|repos/*/git/ref/tags/*)
+        # Release fixture reads. tag_file runs here, not in a command substitution, so its exit 1 ends the script.
+        served=$(fixture_repo "$@")
+        if [[ $endpoint =~ ^repos/([^/]+/[^/]+)/releases/latest$ ]]; then
+          [[ ${BASH_REMATCH[1]} == "$served" ]] || refuse "$@"
+          [[ -f $FIXTURE/latest ]] || refuse "$@"
+          tag=$(<"$FIXTURE/latest")
+          valid_tag "$tag" || refuse "$@"
+          tag_file "$tag" release.json; exit 0
+        fi
+        if [[ $endpoint =~ ^repos/([^/]+/[^/]+)/releases/tags/(.+)$ ]]; then
+          [[ ${BASH_REMATCH[1]} == "$served" ]] || refuse "$@"
+          tag=${BASH_REMATCH[2]}
+          valid_tag "$tag" || refuse "$@"
+          tag_file "$tag" release.json; exit 0
+        fi
+        if [[ $endpoint =~ ^repos/([^/]+/[^/]+)/git/ref/tags/(.+)$ ]]; then
+          [[ ${BASH_REMATCH[1]} == "$served" ]] || refuse "$@"
+          tag=${BASH_REMATCH[2]}
+          valid_tag "$tag" || refuse "$@"
+          tag_file "$tag" ref.json; exit 0
+        fi
+        refuse "$@" ;;
     esac
     refuse "$@" ;;
+  release)
+    # Exactly: release download TAG --repo R --dir D --pattern NAME (nothing else, in this order).
+    [[ ${2:-} == download && ${4:-} == --repo && ${6:-} == --dir && ${8:-} == --pattern && $# -eq 9 ]] \
+      || refuse "$@"
+    tag=$3 repo=$5 dir=$7 name=$9
+    served=$(fixture_repo "$@")
+    [[ $repo == "$served" ]] || refuse "$@"
+    valid_tag "$tag" || refuse "$@"
+    valid_name "$name" || refuse "$@"
+    [[ -d $dir && ! -L $dir ]] || { echo "gh: $dir is not a directory" >&2; exit 1; }
+    if [[ ! -f $FIXTURE/$tag/release.json ]]; then
+      echo 'gh: Not Found (HTTP 404)' >&2
+      exit 1
+    fi
+    [[ ! -e $dir/$name ]] || { echo "gh: $dir/$name already exists" >&2; exit 1; }
+    if [[ ! -f $FIXTURE/$tag/assets/$name ]]; then
+      echo 'no assets match the file pattern' >&2
+      exit 1
+    fi
+    cp -- "$FIXTURE/$tag/assets/$name" "$dir/$name"
+    exit 0 ;;
 esac
 refuse "$@"

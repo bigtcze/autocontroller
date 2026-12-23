@@ -27,7 +27,7 @@ ORG = 'example-org'
 USER_ID = 1001
 BOT = {'login': 'renovate[bot]', 'type': 'Bot', 'id': 29139614}
 ROOT_FILES = ('onboarding.py', 'autonomy-controller.py', 'bootstrap_policy.py', 'github_api.py',
-              'release_policy.py', 'release_artifacts.py', 'lifecycle.py', 'memory.py',
+              'release_policy.py', 'release_artifacts.py', 'lifecycle.py', 'state_copy.py', 'memory.py',
               'ai_quota.py', 'opencode_probe.py',
               'config.example.json')
 TIMEOUT = 120
@@ -87,6 +87,10 @@ class World:
             if not (self.install / name).exists():
                 shutil.copy2(ROOT / name, self.install / name)
         for name in ra.DATA_PROGRAM_DIRS:
+            # web/ is never copied from the checkout (sources and node_modules); it is the built dist only,
+            # and this harness has none, so the install has no GUI, as a source checkout does.
+            if name == ra.WEB_PROGRAM_DIR:
+                continue
             if not (self.install / name).exists():
                 shutil.copytree(ROOT / name, self.install / name)
 

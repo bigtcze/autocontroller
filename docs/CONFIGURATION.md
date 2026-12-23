@@ -26,7 +26,7 @@ These apply to the whole installation. A key that is absent uses the default sho
 | `drain_timeout_seconds` | `600` | After an agent session exits, how long the worker waits for remaining processes in its process group before sending SIGTERM, then SIGKILL. This is unrelated to the `--drain-timeout` CLI option (default 3600) of `update`, `rollback`, `remove` and `uninstall`. |
 | `retry_max_seconds` | `14400` | Upper bound on the backoff between retries after a failure. |
 | `update_repository` | `bigtcze/autocontroller` | Release source for `autocontroller update`. Use `OWNER/REPOSITORY` only, never a URL. |
-| `release_decision_model` | unset | Optional `provider/model`, passed as `--model` to the controller-owned tool-less agent `autocontroller-decision` for release decision, version and release-notes calls. |
+| `release_decision_model` | unset | Optional `provider/model`, passed as `--model` to the controller-owned tool-less agent `autocontroller-decision` for release decision, version and release-notes calls. When unset, the controller passes the orchestrator role's model (`roles set orchestrator`), otherwise the managed config's default model, so OpenCode's own default is never used. With no usable model, release AI calls pause: no call, no retry or failure, and a notice at most once per hour. Deterministic release work (verify) continues. |
 | `release_decision_timeout_seconds` | `300` | Time limit for one release decision, version or release-notes call (30–3600). |
 | `projects` | `[]` | List of per-repository objects (below). At least one enabled project is needed to run. |
 | `web` | `{"bind": "0.0.0.0", "port": 8790, "trusted_proxies": []}` | Optional web service (see the `web` keys below and [WEB.md](WEB.md)). Read by the web service only, not by the controller. |
@@ -106,5 +106,5 @@ Onboarding writes `release` with `enabled`, `workflow`, `strategy`, `maintenance
 The installer or the controller writes these. Do not set them by hand.
 
 - `state_dir` and `wrapper` are fixed to the install root. The controller refuses any other value.
-- Onboarding does not write `opencode`. The controller always runs the managed launcher beside it. An `opencode` key is honored only as a test or development override; a legacy `~/.opencode/bin/opencode` value is ignored and logged. Providers and models are not set here (see [RUNTIME.md](RUNTIME.md)).
+- Onboarding does not write `opencode`. The controller runs the managed launcher beside it. An installed release (a `VERSION` file beside the controller) always runs the launcher: any `opencode` value is ignored and logged, including a personal binary elsewhere on `PATH`. In a source checkout (no `VERSION` file) an `opencode` key is honored as a test or development override, except the legacy `~/.opencode/bin/opencode`, which is ignored and logged everywhere. An empty or non-string value is a configuration error in both cases. Providers and models are not set here (see [RUNTIME.md](RUNTIME.md)).
 - Keys starting with `_` (for example `_memory_runtime`) exist only in memory while the controller runs. They are never stored.
