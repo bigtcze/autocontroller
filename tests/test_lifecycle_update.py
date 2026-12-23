@@ -1746,6 +1746,22 @@ class LegacyUpdateTest(Base):
         self.assertFalse(path.is_symlink())
         self.assertTrue((self.world.install / 'config.json').is_file())
 
+    def test_an_update_refuses_an_unusable_request_before_any_stop_and_the_remedy_still_works(self):
+        self.held_request_on_v2()
+        self.service.stop()
+        path = lc.legacy_request_path(self.world.install)
+        path.write_text('{not a request', encoding='utf-8')
+        verbs = len(self.service.verbs)
+        with self.assertRaisesRegex(lc.LifecycleError, 'rollback --restore-state'):
+            self.update(tag='v2.0.1')
+        self.assertEqual(len(self.service.verbs), verbs, 'nothing is stopped or started')
+        self.assertEqual(self.world.tag(), 'v2.0.0')
+        self.assertEqual(path.read_bytes(), b'{not a request')
+        self.assertFalse((self.world.install / storage.TRANSITION_RECORD).exists())
+        self.rollback(restore_state=True)
+        self.assertEqual(self.world.tag(), 'v1.1.0')
+        self.assertFalse(path.exists())
+
     def update_with_a_marker_during_the_drain(self, name, **kw):
         """Run an update in which `name` gets a pending V1.1 marker after the pre-stop check and before the stop."""
         real_stop = lc.stop_service

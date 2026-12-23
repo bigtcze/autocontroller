@@ -2052,6 +2052,22 @@ def _refuse_unconfirmed_legacy_markers(target: Path, before: str | None, confirm
             'sessions in your personal OpenCode and rerun with --retire-legacy-sessions.')
 
 
+def _refuse_unusable_legacy_request(target: Path, before: str | None) -> None:
+    """Refuse an update while V2 is installed and the retire request is unusable (#236).
+
+    The remedy rolls back to the kept V1.1 release. A committed update would replace that release, so the update is
+    refused before anything is stopped. A valid request does not block the update.
+    """
+    if _is_pre_v2(before):
+        return
+    _request, problem = read_legacy_request(target)
+    if problem is not None:
+        raise LifecycleError(
+            f'update refused: the legacy retirement request is unusable ({problem}). The installed release was not '
+            'changed and nothing was stopped. An update would replace the previous release that the remedy needs. '
+            + LEGACY_RETIRE_REMEDY)
+
+
 def update(target: Path, repo: str, *, gh, tag: str | None = None, yes: bool = False, environ,
            ask=input, drain_timeout: float = DEFAULT_DRAIN_TIMEOUT, health_seconds: int = 30,
            check=None, sleep=time.sleep, clock=time.monotonic, ready_timeout: float = DEFAULT_READY_TIMEOUT,
@@ -2132,6 +2148,7 @@ def _update_locked(target: Path, repo: str, *, gh, tag, drain_timeout, health_se
         if enforce_v2_floor or _is_v2(stage['tag']):
             _refuse_below_v2_floor(target, stage['tag'])
         if before != stage['tag']:  # an identical release is a no-op below, never a pin conflict
+            _refuse_unusable_legacy_request(target, before)
             engram_pin_gate(target, stage['src'], stage['tag'])  # every update, before any stop (item 4)
     except LifecycleError:
         _remove(staging)
@@ -3880,6 +3897,8 @@ LEGACY_RETIRE_CONFIRMATION = ('pending V1.1 work is retired: its personal OpenCo
                               'restarts in a new managed session from its checkpoint, branch and pull request state')
 LEGACY_RETIRE_KEYS = ('schema', 'transition_id', 'projects')
 LEGACY_RETIRE_PROJECT_KEYS = ('name', 'execution_id', 'session_id', 'started_at')
+LEGACY_RETIRE_REMEDY = ('Remedy: docs/OPERATIONS.md, "Ordered steps" '
+                        '(stop first, then rollback --restore-state and update)')
 
 
 def legacy_marker_candidates(target: Path) -> list[dict]:
@@ -4099,7 +4118,7 @@ def legacy_request_lines(target: Path) -> list[str]:
     request, problem = read_legacy_request(target)
     if problem is not None:
         return [f'legacy V1.1 retirement: request unusable ({problem}); the controller refuses to start with it present. '
-                'Remedy: docs/OPERATIONS.md, "Ordered steps" (stop first, then rollback --restore-state and update)']
+                + LEGACY_RETIRE_REMEDY]
     if request is None:
         return []
     names = ', '.join(p['name'] for p in request['projects'])
