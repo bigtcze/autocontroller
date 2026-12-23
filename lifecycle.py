@@ -1892,6 +1892,8 @@ def _transition(target: Path, action: str, source_tree: Path, source_program: di
         # The drain can take minutes: a controller.db or a JSON-only/schema change that appeared meanwhile must
         # refuse now, after the stop, with the service restored as it was. Our own record is not a refusal here.
         ensure_database_compatible(target, source_tree, action, state_replaced=state_source is not None)
+        if action == 'update':
+            _refuse_unconfirmed_legacy_markers(target, from_tag, legacy_retire)
     except Exception as exc:
         if active and not start_service(old_units):
             _remove(record)
@@ -2029,6 +2031,27 @@ def _legacy_retirement_plan(target: Path, before: str | None, to_tag: str, retir
             '--retire-legacy-sessions, which confirms that those sessions are stopped. Each task then restarts in a new '
             'managed session from its checkpoint. Nothing was changed.')
     return candidates
+
+
+def _refuse_unconfirmed_legacy_markers(target: Path, before: str | None, confirmed: list[dict] | None) -> None:
+    """The check of _legacy_retirement_plan again, after the drain and stop (#127 V2 2d).
+
+    A cycle that started after the plan can leave a pending V1.1 marker behind when the drain stops the controller. V2
+    could never observe or finish that session. The operator did not confirm that it is stopped, so it is refused and
+    not added to the request. The identity is the one the request records: a marker that changed since counts as new.
+    """
+    if not before or not before.startswith('v1.'):
+        return
+    keys = ('execution_id', 'session_id', 'started_at')
+    known = {tuple(c[k] for k in keys) for c in confirmed or ()}
+    new = [c for c in legacy_marker_candidates(target) if tuple(c[k] for k in keys) not in known]
+    if new:
+        listed = ', '.join(f"{c['name']} (session {c['session_id'] or 'title ' + str(c.get('title') or 'unknown')})"
+                           for c in new)
+        raise LifecycleError(
+            f'update refused after the stop: V1.1 session(s) for {listed} became pending while the controller drained. '
+            'The installed release was not changed. Rerun the update when those tasks have finished, or stop those '
+            'sessions in your personal OpenCode and rerun with --retire-legacy-sessions.')
 
 
 def update(target: Path, repo: str, *, gh, tag: str | None = None, yes: bool = False, environ,

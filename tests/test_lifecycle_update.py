@@ -1660,6 +1660,38 @@ class LegacyUpdateTest(Base):
         self.assertIn('confirms that those sessions are stopped', prompts[0])  # E1
         self.assertEqual(self.world.tag(), 'v1.0.0')
 
+    def update_with_a_marker_during_the_drain(self, name, **kw):
+        """Run an update in which `name` gets a pending V1.1 marker after the pre-stop check and before the stop."""
+        real_stop = lc.stop_service
+        seeded = []
+
+        def stop(*args, **kwargs):
+            if not seeded:
+                seeded.append(self.seed_marker(name))
+            return real_stop(*args, **kwargs)
+        self.world.service.verbs.clear()
+        with mock.patch.object(lc, 'stop_service', stop):
+            with self.assertRaisesRegex(lc.LifecycleError, 'became pending while the controller drained') as ctx:
+                self.update(**kw)
+        self.assertEqual(len(seeded), 1)
+        self.assertEqual(self.world.tag(), 'v1.0.0')
+        self.assertEqual(self.world.service.verbs, ['stop', 'start'], 'the old release runs again')
+        self.assertFalse((self.world.state_dir / lc.LEGACY_RETIRE_REQUEST).exists())
+        self.assertFalse((self.world.install / 'updates' / 'transition.json').exists())
+        self.assertIn(name, [c['name'] for c in lc.legacy_marker_candidates(self.world.install)])
+        return str(ctx.exception)
+
+    def test_a_marker_that_appears_during_the_drain_refuses_after_the_stop(self):
+        message = self.update_with_a_marker_during_the_drain('alpha')
+        self.assertIn('alpha (session ses_alpha)', message)
+        self.assertIn('--retire-legacy-sessions', message)
+
+    def test_the_flag_never_covers_a_session_that_appeared_after_the_confirmation(self):
+        self.seed_marker('alpha')
+        message = self.update_with_a_marker_during_the_drain('beta', retire_legacy_sessions=True)
+        self.assertIn('beta (session ses_beta)', message)
+        self.assertNotIn('ses_alpha', message)  # confirmed before the stop
+
     def test_no_pending_marker_needs_no_flag_and_writes_no_request(self):
         self.assertIn('v1.0.0 -> v1.1.0', self.update())
         self.assertFalse((self.world.state_dir / lc.LEGACY_RETIRE_REQUEST).exists())

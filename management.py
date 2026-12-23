@@ -4395,7 +4395,8 @@ def _update_repo(install_root: Path) -> str | None:
     the configured value is not one. None refuses the live read (fail closed): it never silently checks another repo."""
     doc = _json_file(install_root / 'config.json')
     repo = doc.get('update_repository', _UPDATE_REPO_DEFAULT) if isinstance(doc, dict) else _UPDATE_REPO_DEFAULT
-    if not isinstance(repo, str) or not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repo):
+    if not isinstance(repo, str) or not re.fullmatch(
+            r'[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*', repo):  # the rule of `onboarding.py update`
         return None
     return repo
 

@@ -3814,11 +3814,14 @@ class UpdateAvailableTests(unittest.TestCase):
             self.assertIsNotNone(doc['reason'], fields)
 
     def test_an_invalid_update_repository_refuses_the_live_read_and_never_checks_another_repo(self):
-        (self.root / 'config.json').write_text(json.dumps({'update_repository': 'not a repo; rm -rf'}), encoding='utf-8')
-        with mock.patch.object(mgmt, '_gh_json') as call:
-            doc = mgmt.updates_available(self.root)
-        call.assert_not_called()
-        self.assertIsNone(doc['available'])
+        # The last two are names `onboarding.py update` refuses, so the GUI must not offer an update from them.
+        for repo in ('not a repo; rm -rf', '.owner/controller', 'example-owner/-controller'):
+            with self.subTest(repo=repo):
+                (self.root / 'config.json').write_text(json.dumps({'update_repository': repo}), encoding='utf-8')
+                with mock.patch.object(mgmt, '_gh_json', return_value=self.release()) as call:
+                    doc = mgmt.updates_available(self.root)
+                call.assert_not_called()
+                self.assertIsNone(doc['available'])
 
     def test_the_default_repository_is_the_one_onboarding_checks(self):
         with mock.patch.object(mgmt, '_gh_json', return_value=self.release()) as call:

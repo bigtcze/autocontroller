@@ -2103,7 +2103,7 @@ class ProjectWorker:
             if self.legacy_hold_reason():
                 return True  # defer to the held V1.1 session: never observed here, and not a clean failure
             if self.roles_unassigned_reason():
-                # #127 F/D1: run_wrapper refuses with 75 before it starts anything, held marker or not. The refusal is a
+                # #127 F/D1: run_wrapper refuses with 76 (PAUSE_EXIT) before it starts anything, held marker or not. The refusal is a
                 # pause, so it is deferred whatever a held marker would observe (a stopped root is not a failure here).
                 return True
             if not self.has_marker():
