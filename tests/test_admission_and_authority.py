@@ -398,6 +398,8 @@ class BootstrapPriority(ControllerCase):
     def test_ordinary_work_resumes_only_after_verified_bootstrap_proof(self):
         self.items.return_value = [board_item(OTHER)]
         self.renovate.return_value = [renovate_pr(8)]
+        self.p(m, 'pr_data', return_value=renovate_pr(8))
+        self.p(m, 'gh_api_pages', return_value=[])
         cycle = self.p(self.w, '_cycle')
         self.w.one_iteration()
         self.assertEqual([c.args[:2] for c in cycle.call_args_list], [('renovate', 8)])
@@ -487,7 +489,8 @@ class ForkPullRequests(ControllerCase):
         self.renovate.side_effect = REAL_RENOVATE_PRS
         fork = renovate_pr(77, head_repo='example-fork/repo')
         spoof = renovate_pr(78, head_repo='example-fork/repo', typ='User', bot_id=1)
-        self.p(m, 'gh_api_pages', return_value=[renovate_pr(8), fork, spoof])
+        self.p(m, 'gh_api_pages', side_effect=lambda path: [] if '/commits' in path else [renovate_pr(8), fork, spoof])
+        self.p(m, 'pr_data', return_value=renovate_pr(8))
         cycle = self.p(self.w, '_cycle')
         self.w.one_iteration()
         self.assertEqual([c.args[:2] for c in cycle.call_args_list], [('renovate', 8)])

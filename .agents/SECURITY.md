@@ -29,9 +29,14 @@ repositories. Relevant threats:
   Renovate App user id, **and** head repository equal to the configured
   repository. Branch prefix or login text alone is never sufficient; the live
   PR is re-verified before any agent invocation.
+- Review exception (issue #230): only an original Renovate update may merge
+  without native `oracle` evidence. It needs the identity above, exactly one
+  commit that is the head and that GitHub signed for the Renovate App, no
+  recorded agent task, and green checks, all re-read right before the exact-SHA
+  merge. Anything else, including unreadable evidence, keeps the review gate.
 - Linked and repair PRs are considered only when their
   head is in the same repository; fork PRs are ignored.
-- Merges require the exact reviewed head SHA, green `required` and no admin
+- Merges require the exact reviewed head SHA (for the review exception above, the exact verified head SHA), green `required` and no admin
   bypass. Feature releases require a new, unedited approval comment bound to tag and SHA, posted by the controller's authenticated account (numeric id). GitHub cannot distinguish a human from an agent with the same credentials, so this is a same-account model (see [docs/SECURITY.md](../docs/SECURITY.md#release-approval)).
 - Prompts label GitHub content as untrusted data. A follow-up Issue may carry the release-blocker label only when it is a genuine blocker found during authorized work; the label never authorizes work.
 - Least privilege: workflows default to `contents: read`; only the release

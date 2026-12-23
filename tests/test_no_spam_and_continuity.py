@@ -52,36 +52,38 @@ class Continuity(unittest.TestCase):
             self.make_worker().notice('github','GitHub unavailable')
             self.assertEqual(w.call_count,1)
 
-    def test_durable_quota_block_short_circuits_github_and_agent(self):
+    def test_durable_quota_block_reads_only_the_renovate_list_once_per_poll_interval(self):
+        # Issue #230: AI-free Renovate merges go on during the block, so that list is the one permitted read.
         self.w.quota.report_failures('project:app', [
             {'model': ('provider-x', 'model-y', 'default'), 'terminal_id': 'ses-test/msg-test'}])
-        with patch.object(m,'renovate_prs') as prs, patch.object(self.w,'run_wrapper') as run, \
+        with patch.object(m,'renovate_prs',return_value=[]) as prs, patch.object(self.w,'run_wrapper') as run, \
              patch.object(self.w.project,'active_items',return_value=[]):
             wait=self.w.one_iteration()
+            self.w.one_iteration()
             self.assertGreater(wait,1)
-            prs.assert_not_called();run.assert_not_called()
+            prs.assert_called_once_with('org/app');run.assert_not_called()
 
-    def test_quota_block_without_release_coordinator_makes_zero_github_calls(self):
-        # A durable quota block without an active release coordinator must not touch GitHub at all.
+    def test_quota_block_without_release_coordinator_makes_no_other_github_call(self):
+        # A durable quota block without an active release coordinator must read nothing but the Renovate list (issue #230).
         self.w.quota.report_failures('project:app', [
             {'model': ('provider-x', 'model-y', 'default'), 'terminal_id': 'ses-test/msg-test'}])
         with patch.object(m,'gh_json') as gh, patch.object(m,'gh_api_pages') as pages, \
-             patch.object(m,'renovate_prs') as prs, patch.object(self.w.project,'active_items') as items, \
+             patch.object(m,'renovate_prs',return_value=[]), patch.object(self.w.project,'active_items') as items, \
              patch.object(self.w,'release_step') as step, patch.object(self.w,'run_wrapper') as run:
             wait=self.w.one_iteration()
             self.assertGreater(wait,1)
-            gh.assert_not_called();pages.assert_not_called();prs.assert_not_called()
+            gh.assert_not_called();pages.assert_not_called()
             items.assert_not_called();step.assert_not_called();run.assert_not_called()
 
-    def test_quota_block_with_release_enabled_but_no_coordinator_makes_zero_github_calls(self):
+    def test_quota_block_with_release_enabled_but_no_coordinator_makes_no_other_github_call(self):
         self.w.release_cfg={'enabled':True}
         self.w.quota.report_failures('project:app', [
             {'model': ('provider-x', 'model-y', 'default'), 'terminal_id': 'ses-test/msg-test'}])
         with patch.object(m,'gh_json') as gh, patch.object(m,'gh_api_pages') as pages, \
-             patch.object(m,'renovate_prs') as prs, patch.object(self.w.project,'active_items') as items, \
+             patch.object(m,'renovate_prs',return_value=[]), patch.object(self.w.project,'active_items') as items, \
              patch.object(self.w,'release_step') as step, patch.object(self.w,'run_wrapper') as run:
             self.w.one_iteration()
-            gh.assert_not_called();pages.assert_not_called();prs.assert_not_called()
+            gh.assert_not_called();pages.assert_not_called()
             items.assert_not_called();step.assert_not_called();run.assert_not_called()
 
     def test_neutral_checkpoint_resumes_target_before_renovate(self):

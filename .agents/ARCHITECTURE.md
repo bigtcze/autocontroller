@@ -34,6 +34,7 @@
 3. Each worker: reconcile checkpoint → bootstrap gate → verified Renovate PRs →
    maintenance release check → orchestrator selection among Project Issues → task cycle.
 4. A task cycle invokes the safe wrapper (`opencode run` as `orchestrator`),
+   (an untouched green Renovate PR skips this step, issue #230)
    then polls GitHub for the linked PR, `required` checks on the exact head,
    merges without admin override, verifies push CI on the merge commit, closes
    the Issue and updates the Project.

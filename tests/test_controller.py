@@ -199,7 +199,7 @@ class WorkerTests(unittest.TestCase):
         self.assertNotEqual(self.w.idle_poll_seconds(),self.w.interval)
     def test_renovate_has_priority_over_backlog(self):
         pr={"number":42,"html_url":"https://github.com/example-owner/example-project/pull/42"}
-        with patch.object(self.w,"quota_blocked",return_value=False),patch.object(self.w.project,"active_items",return_value=[]) as items,patch.object(m,"renovate_prs",return_value=[pr]),patch.object(self.w,"_cycle") as cycle:
+        with patch.object(self.w,"quota_blocked",return_value=False),patch.object(self.w.project,"active_items",return_value=[]) as items,patch.object(m,"renovate_prs",return_value=[pr]),patch.object(m,"pr_data",return_value={**pr,"state":"open"}),patch.object(self.w,"_cycle") as cycle:
             self.w.one_iteration()
             cycle.assert_called_once_with("renovate",42,pr["html_url"],None)
             items.assert_not_called()  # an existing Renovate PR does not depend on the board
