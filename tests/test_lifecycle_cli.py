@@ -7,12 +7,15 @@ real systemctl, real gh, or real HOME is touched.
 """
 from __future__ import annotations
 
+import atexit
+import copy
 import hashlib
 import json
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -66,18 +69,50 @@ def git(cwd, *args) -> str:
                           check=True, timeout=120).stdout.strip()
 
 
+_TEMPLATE: dict = {}  # process-wide published source and assets, built on first use (see CliWorld._template)
+
+
+def _remove_template():
+    if 'tmp' in _TEMPLATE:
+        _TEMPLATE.pop('tmp').cleanup()
+
+
+atexit.register(_remove_template)
+
+
 class CliWorld(World):
     """World plus a published update source served through fake gh."""
 
     def __init__(self):
         super().__init__()
+        template = self._template()
         self.src = self.root / 'source'
         self.asset_dir = self.root / 'assets'
-        self.src.mkdir()
-        git(self.src, 'init', '-q', '-b', 'main')
-        self.commits = {}
-        self.runtime_assets: dict[str, dict[str, bytes]] = {}  # tag -> fake runtime archives the release carries
+        shutil.copytree(template['source'], self.src, symlinks=True)  # private copy: no shared git state
+        shutil.copytree(template['assets'], self.asset_dir, symlinks=True)
+        self.commits = dict(template['commits'])
+        self.runtime_assets = copy.deepcopy(template['runtime_assets'])
         _link_pinned_web_venv_into(self.install)
+        self.mutate_gh(self._publish_all)
+
+    @staticmethod
+    def _template() -> dict:
+        """Build the two published releases once per process; every CliWorld copies the source repo and assets.
+
+        The template lives in its own temporary directory, removed at exit. A finished build is marked by its
+        'assets' key, so a failed build is never reused.
+        """
+        if 'assets' in _TEMPLATE:
+            return _TEMPLATE
+        if 'tmp' not in _TEMPLATE:  # registered before building, so the directory is removed at exit even on failure
+            _TEMPLATE['tmp'] = tempfile.TemporaryDirectory(prefix='cli-template-')
+        base = Path(_TEMPLATE['tmp'].name)
+        src = base / 'source'
+        asset_dir = base / 'assets'
+        src.mkdir()
+        git(src, 'init', '-q', '-b', 'main')
+        commits = {}
+        runtime_assets: dict[str, dict[str, bytes]] = {}  # tag -> fake runtime archives the release carries
         # Both releases are REAL copies of the checkout's program set, differing only by a
         # marker line. Stub files would leave the installed CLI unable to run its own commands.
         # JSON files get no marker: appending text makes config.example.json invalid JSON.
@@ -88,29 +123,30 @@ class CliWorld(World):
                 # must stay the one the update verifies (a changed digest would make the update build a venv).
                 if not name.endswith('.json') and name != 'web-requirements.txt':
                     body += f'\n# release marker {text}\n'.encode()
-                (self.src / name).write_bytes(body)
+                (src / name).write_bytes(body)
             # The checkout's runtime.lock.json pins the REAL OpenCode and Engram packages, which an offline suite
             # must never download. Each release carries fake archives instead, and its lock pins those.
             archives, lock = rf.runtime_packages(text)
-            (self.src / 'runtime.lock.json').write_text(json.dumps(lock, sort_keys=True, indent=2) + '\n')
-            self.runtime_assets[tag] = {rf.LOCK_ASSETS[n][0]: data for n, data in archives.items()}
+            (src / 'runtime.lock.json').write_text(json.dumps(lock, sort_keys=True, indent=2) + '\n')
+            runtime_assets[tag] = {rf.LOCK_ASSETS[n][0]: data for n, data in archives.items()}
             for name in ra.DATA_PROGRAM_DIRS:
-                if (self.src / name).exists():
-                    shutil.rmtree(self.src / name)
+                if (src / name).exists():
+                    shutil.rmtree(src / name)
                 if name == ra.WEB_PROGRAM_DIR:
                     continue  # the compiled GUI is supplied to the build below, never copied from the checkout
-                shutil.copytree(ROOT / name, self.src / name)
-                (self.src / name / 'marker.txt').write_text(f'{name} {text}\n')
-            git(self.src, 'add', '-A')
-            git(self.src, 'commit', '-q', '-m', text)
-            commit = git(self.src, 'rev-parse', 'HEAD')
-            self.commits[tag] = commit
-            out = self.asset_dir / tag
+                shutil.copytree(ROOT / name, src / name)
+                (src / name / 'marker.txt').write_text(f'{name} {text}\n')
+            git(src, 'add', '-A')
+            git(src, 'commit', '-q', '-m', text)
+            commit = git(src, 'rev-parse', 'HEAD')
+            commits[tag] = commit
+            out = asset_dir / tag
             out.mkdir(parents=True)
-            for name, data in self.runtime_assets[tag].items():
+            for name, data in runtime_assets[tag].items():
                 (out / name).write_bytes(data)
-            rf.build_release(self.src, tag, commit, out, self.asset_dir / f'web-dist-{tag}', marker=text)
-        self.mutate_gh(self._publish_all)
+            rf.build_release(src, tag, commit, out, asset_dir / f'web-dist-{tag}', marker=text)
+        _TEMPLATE.update(source=src, assets=asset_dir, commits=commits, runtime_assets=runtime_assets)
+        return _TEMPLATE
 
     def _publish_all(self, state: dict):
         state['asset_dir'] = str(self.asset_dir)
