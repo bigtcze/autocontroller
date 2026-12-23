@@ -4577,6 +4577,45 @@ class ReleaseNotesScenario(CoordinatorHarness):
         self.run_release()
         self.assertEqual(len(self.notes_calls()), before + 1, 'a new candidate regenerates the notes once')
 
+    def test_a_feature_pr_indexed_after_the_notes_were_approved_regenerates_them_before_the_tag(self):
+        # The FEATURE scope grows after the notes were generated and approved (search lag, issue #194): the notes must
+        # never be tagged without the late PR, and the regenerated notes are the ones tagged.
+        self._to_prepare()
+        late = self.store.add_merged_pr(REPO, days_ago=0.2, user={'login': 'example-dev', 'type': 'User', 'id': 3003},
+                                        title='feat: late feature')
+        self.store.set_search_lag(REPO, late, True)
+        self.run_release()
+        self.run_release()
+        first = self.coord()['notes']
+        self.assertNotIn(f'(#{late})', first, 'the first notes are generated before the late PR is indexed')
+        self.run_release()
+        self.approve(self.coord()['number'], 'v1.3.0', MAIN_A)
+        self.store.set_search_lag(REPO, late, False)     # the index catches up before the tag
+        for _ in range(3):                               # approval moves to publish; publish sees the grown scope
+            if self.coord()['phase'] == 'prepare':
+                break
+            self.run_release()
+            self.assertIsNone(self.store.tag(REPO, 'v1.3.0'), 'no tag is pushed with the notes of the old scope')
+        self.assertEqual(self.coord()['phase'], 'prepare', 'publish sends the grown scope back to prepare')
+        self.assertEqual(len(self.notes_calls()), 1, 'publish only goes back to prepare; it makes no notes call')
+        # The grown scope asks for a version again (FEATURE rule of choose_tag), then prepare regenerates the notes once.
+        self.ai_replies.append('v1.3.0')
+        versions = sum(1 for _, title in self.ai_calls if title == 'version proposal')
+        self.run_release()                               # prepare: one version proposal, one regeneration, qualify
+        self.assertEqual(sum(1 for _, title in self.ai_calls if title == 'version proposal'), versions + 1,
+                         'the grown scope asks for one version proposal')
+        self.assertEqual(len(self.notes_calls()), 2, 'exactly one regeneration, for the grown scope')
+        self.assertIn(f'"number": {late}', self.notes_calls()[-1], 'the late PR reaches the notes prompt evidence')
+        regenerated = self.coord()['notes']
+        self.assertIn(f'(#{late})', regenerated, 'the stored notes name the late PR')
+        for _ in range(6):                               # qualify, approval and publish, bounded
+            if self.store.tag(REPO, 'v1.3.0') is not None:
+                break
+            self.run_release()
+        self.assertEqual(self._tag_message('v1.3.0'), regenerated, 'the annotated tag carries the regenerated notes')
+        self.assertIn(f'(#{late})', self._tag_message('v1.3.0'), 'the tagged notes name the late PR')
+        self.assertEqual(len(self.notes_calls()), 2, 'no further notes call: the regenerated notes are reused')
+
     def test_notes_saved_before_a_failed_coordinator_patch_are_reused_without_a_second_call(self):
         self._to_prepare()
         self.store.fail_next('--method PATCH', 1)   # the coordinator body PATCH fails once (the create POST is not hit)

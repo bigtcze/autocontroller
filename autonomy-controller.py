@@ -3916,6 +3916,12 @@ class ProjectWorker:
         # A FEATURE kept on its failed tag (issue #193) recovers the next free patch directly: no version call, the same
         # scope rule as choose_tag. Otherwise choose_tag reuses a persisted tag for the same scope or proposes one.
         failed = coord.get("tag")
+        if coord["type"] == "FEATURE":
+            # Notes name only the PRs of the scope they were generated from. A scope that grew (a PR the search index
+            # had not shown yet) makes them stale: drop them so they are regenerated for the whole scope.
+            scope = self.release_version_scope(prs)
+            if coord.get("notes") and coord.get("version_scope") != scope:
+                coord.pop("notes", None)
         recovered = self.recovery_tag(failed, main) if failed and coord["type"] == "FEATURE" else None
         if recovered is not None and recovered[0] != failed:
             # The kept FEATURE tag has a confirmed failed run: take the next free patch without a version call.
@@ -3926,6 +3932,9 @@ class ProjectWorker:
             if tag is None:
                 return
             tag, target = self.recovery_tag(tag, main)
+        if coord["type"] == "FEATURE":
+            # Stored on every path that picks a tag, including a configured target_version, so publish can compare.
+            coord["version_scope"] = self.release_version_scope(prs)
         coord["tag"] = tag
         if target is not None and target != main:
             self.notice("release-tag-collision", f"tag {tag} already exists at {target[:12]}, not {main[:12]}; refusing")
@@ -4195,12 +4204,17 @@ class ProjectWorker:
         if not self.publish_rechecks_pass(state, viewer, baseline, sha):
             return
         notes = coord.get("notes")
-        scope = self.release_prs_for_notes(baseline)
-        if releases.release_notes_errors(notes, tag, baseline["tag_name"] if baseline else None, scope, self.repo):
-            # Missing or stale notes (legacy state, or a scope that moved): regenerate in prepare; no tag is pushed.
+        prs = self.release_prs_for_notes(baseline)
+        # The FEATURE scope is re-read here: a PR merged or indexed since prepare makes the notes stale (issue #194).
+        scope_moved = coord["type"] == "FEATURE" and coord.get("version_scope") != self.release_version_scope(prs)
+        if scope_moved or releases.release_notes_errors(notes, tag, baseline["tag_name"] if baseline else None,
+                                                        prs, self.repo):
+            # Missing or stale notes (legacy state, or a release scope that moved): regenerate in prepare; no tag is
+            # pushed. The approval is bound to this tag and SHA and stays valid.
             self.notice(f"release-notes:{coord['number']}",
-                        f"{coord['type']} coordinator #{coord['number']} has no meaningful release notes; "
-                        f"regenerating them before any tag", warning=False, period=7 * 24 * 3600)
+                        f"{coord['type']} coordinator #{coord['number']} has no meaningful release notes for the "
+                        f"current release scope; regenerating them before any tag", warning=False,
+                        period=7 * 24 * 3600)
             # Not reset_coordinator: the approval is bound to this tag and SHA and stays valid; prepare regenerates notes.
             coord["phase"] = "prepare"
             self.save_release_state(state)

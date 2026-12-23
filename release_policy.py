@@ -745,10 +745,13 @@ Output contract (the controller adds the `# {tag}` title and the compare link; d
   for commands), and no bare list of pull requests.
 - Refer to pull requests only as `(#N)`, with numbers from pull_requests, and only where they help the reader.
   Do not reference Issue numbers.
-- Link only to these exact absolute URLs: the compare link; the pull request URL of this repository for a PR in
-  pull_requests; the `url` of a documentation or screenshots row; or a URL that appears in a documentation
-  `excerpt`. No added fragments. Use inline Markdown links and images only: `[text](url)` and `![text](url)`. No raw
-  HTML tags, no reference-style links or definitions, and no relative links.
+- Link only to these exact absolute URLs: the pull request URL of this repository for a PR in pull_requests; the
+  `url` of a documentation or screenshots row; or a URL that appears in a documentation `excerpt`. Never write the
+  compare link: the controller adds it. No added fragments. Use inline Markdown links and images only:
+  `[text](url)` and `![text](url)`, each with its exact URL as the target.
+- Do not write any other URL, even inside inline code, and do not write `www.` addresses or a link with a different
+  scheme or case. No image wrapped in a link, no `][` sequence (such as `a[0][1]`), no raw HTML tags, no
+  reference-style links or definitions, and no relative links.
 - Embed an image only with `![text](url)`, where url is a `url` field of screenshots.
 - State a check as passed only when checks says it passed. Product qualification, artifact building and
   publication happen after these notes are written, so never claim their results.
@@ -825,10 +828,12 @@ def release_notes_errors(notes: Any, tag: str, base_tag: str | None, prs: list[d
             errors.append(f'line {number}: level-1 headings are not allowed')
     if not notes_content(text):
         errors.append('no release-note content')
-    # The first non-blank line after the title is introductory prose: meaningful content that is not a heading,
-    # list item or image (a bare version line, an HTML comment or an image is not an introduction).
+    # The first non-blank line after the title is introductory prose: meaningful content with at least one letter,
+    # not a heading, list item, image, HTML comment (`<!--`), or a rule or front-matter fence (`---`).
     first = next((line.strip() for line in lines[1:] if line.strip()), '')
-    if not notes_content(first) or re.match(r'(?:#{1,6}(?:\s|$)|[-*+]\s|\d+[.)]\s|!\[)', first):
+    if (not notes_content(first) or not re.search(r'[^\W\d_]', first)
+            or first.startswith('<!--')
+            or re.match(r'(?:#{1,6}(?:\s|$)|[-*+]\s|\d+[.)]\s|!\[)', first)):
         errors.append('the notes must start with a brief introduction, not a heading, list item or image')
     scope = {int(pr['number']) for pr in prs}
     refs = pr_references(text)
@@ -841,19 +846,24 @@ def release_notes_errors(notes: Any, tag: str, base_tag: str | None, prs: list[d
     return errors
 
 
-# A URL ends at whitespace, angle brackets, quotes, brackets, parentheses, a backtick or `|`. `_` and `*` are URL
-# characters (docs/E2E_TESTING.md, a_b), so they are kept inside a URL and stripped only at its end, together with
-# sentence punctuation, when they are emphasis (`_url_`, `**url**`). Code spans and tables around a URL do not change it.
-NOTES_URL = re.compile(r'https?://[^\s<>"\'\\\[\]()`|]+')
+# A URL token is any scheme (case-insensitive) or a bare `www.`, running to whitespace, angle brackets, quotes,
+# brackets, parentheses, a backtick or `|`. A backslash does not end it, so `host\.evil` stays one token and is refused.
+# `_` and `*` are URL characters (docs/E2E_TESTING.md, a_b): they are stripped only at the end, with sentence
+# punctuation, when they are emphasis (`_url_`, `**url**`). Code spans and tables around a URL do not change it.
+NOTES_URL = re.compile(r'(?i)(?:[a-z][a-z0-9+.\-]*://|www\.)[^\s<>"\'`|()\[\]]+')
 NOTES_TRAILING = '.,;:!?*_'
-NOTES_INLINE_TARGET = re.compile(r'\]\(\s*<?([^)\s>]+)>?(?:\s+"[^"]*")?\s*\)')
+# Every `](` must open an inline target: `<target>` or one plain target without spaces, then an optional "title" or
+# 'title', then `)`. The target is the exact URL; nothing else is parsed.
+NOTES_INLINE_TARGET = re.compile(r'\]\(\s*(?:<([^<>\n]*)>|([^\s()<>]+))(?:\s+(?:"[^"\n]*"|\'[^\'\n]*\'))?\s*\)')
+NOTES_LINK_OPEN = re.compile(r'\]\(')
+NOTES_IMAGE_IN_LINK = re.compile(r'\[\s*!\[')
 NOTES_RAW_HTML = re.compile(r'<\s*(?:img|a)\b', re.IGNORECASE)
 NOTES_REFERENCE_DEF = re.compile(r'^\s{0,3}\[[^\]]+\]:', re.MULTILINE)
-NOTES_REFERENCE_USE = re.compile(r'\]\[[^\]]*\]')
+NOTES_REFERENCE_USE = re.compile(r'\]\[')
 
 
 def _urls(text: str) -> set[str]:
-    """Every http(s) URL in `text`, without trailing sentence punctuation; compared as exact strings."""
+    """Every URL token in `text` (any case, bare `www.` included), without trailing sentence punctuation."""
     return {u.rstrip(NOTES_TRAILING) for u in NOTES_URL.findall(text)}
 
 
@@ -873,28 +883,39 @@ def notes_link_errors(notes: Any, repo: str, tag: str, base_tag: str | None, doc
     for doc in docs:
         allowed.add(doc['url'])
         allowed |= _urls(doc.get('excerpt') or '')
+
+    def permitted(url: str) -> bool:
+        return url in allowed or url in shots or bool(re.fullmatch(
+            rf'https://github\.com/{re.escape(repo)}/pull/\d+', url))
+
     errors = []
     if NOTES_RAW_HTML.search(text):
         errors.append('raw HTML <img> or <a> tags are not allowed; use inline Markdown links and images')
     if NOTES_REFERENCE_DEF.search(text) or NOTES_REFERENCE_USE.search(text):
         errors.append('reference-style links and definitions are not allowed; use inline Markdown links and images')
-    unknown = sorted(u for u in _urls(text) - allowed - shots
-                     if not re.fullmatch(rf'https://github\.com/{re.escape(repo)}/pull/\d+', u))
+    # Every URL token, in any case and bare `www.` included, must be a permitted exact URL, even inside code.
+    unknown = sorted(u for u in _urls(text) if not permitted(u))
     if unknown:
         errors.append(f'links to URLs that were not supplied: {unknown[:5]}')
+    # Every `](` must open an inline target that parses; an unparsed one is refused, never skipped.
+    parsed = list(NOTES_INLINE_TARGET.finditer(text))
+    if len(NOTES_LINK_OPEN.findall(text)) != len(parsed):
+        errors.append('every Markdown link or image must be inline [text](url) with its exact URL')
+    if NOTES_IMAGE_IN_LINK.search(text):
+        errors.append('an image wrapped in a link is not allowed')
     images, targets = set(), []
-    for m in NOTES_INLINE_TARGET.finditer(text):
+    for m in parsed:
+        target = m.group(1) if m.group(1) is not None else m.group(2)
+        targets.append(target)
         # `![label](target)`: the `!` sits before the label's `[`, which precedes the `](` this match starts at.
         label_start = text.rfind('[', 0, m.start())
-        is_image = label_start > 0 and text[label_start - 1] == '!'
-        targets.append(m.group(1))
-        if is_image:
-            images.add(m.group(1))
+        if label_start > 0 and text[label_start - 1] == '!':
+            images.add(target)
     if images - shots:
         errors.append(f'embeds images that were not supplied: {sorted(images - shots)[:5]}')
-    relative = sorted(t for t in targets if not t.startswith(('https://', 'http://')))
+    relative = sorted(t for t in targets if not permitted(t))
     if relative:
-        errors.append(f'relative link targets are not allowed: {relative[:5]}')
+        errors.append(f'link targets that are not supplied URLs: {relative[:5]}')
     return errors
 
 
@@ -927,6 +948,7 @@ NOTES_IMAGE_SUFFIXES = ('.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg')
 NOTES_TEST_DIRS = ('test', 'tests', '__tests__', 'spec', 'specs')
 NOTES_DOC_LIMIT = 12
 NOTES_SCREENSHOT_LIMIT = 8
+NOTES_BLOB_BYTES = 1024 * 1024  # a candidate file over 1 MiB (by tree size) is never read as evidence
 NOTES_DOC_CHARS = 2_000
 NOTES_CONTEXT_CHARS = 300
 README_NAME = re.compile(r'readme(?:\.(?:md|rst|adoc|markdown))?', re.IGNORECASE)
@@ -934,7 +956,10 @@ REGULAR_BLOB_MODES = ('100644', '100755')  # no symlinks (120000) or submodules 
 
 
 def _candidate_blobs(repo: str, sha: str, gh_json: Callable) -> dict[str, str]:
-    """Regular file path -> blob sha of the candidate tree. A malformed or truncated tree raises (fail closed)."""
+    """Regular file path -> blob sha of the candidate tree. A malformed or truncated tree raises (fail closed).
+
+    A regular blob whose tree `size` is missing or over NOTES_DOC_BYTES is left out before its blob is ever read, so a
+    huge file is never downloaded for the evidence."""
     tree = gh_json('api', f'repos/{repo}/git/trees/{sha}?recursive=1')
     if not isinstance(tree, dict) or tree.get('truncated') is not False or not isinstance(tree.get('tree'), list):
         raise ValueError('candidate tree is malformed or truncated')
@@ -943,7 +968,9 @@ def _candidate_blobs(repo: str, sha: str, gh_json: Callable) -> dict[str, str]:
         if not isinstance(row, dict) or not isinstance(row.get('path'), str) or not isinstance(row.get('sha'), str):
             raise ValueError('candidate tree row is malformed')
         if row.get('type') == 'blob' and row.get('mode') in REGULAR_BLOB_MODES:
-            blobs[row['path']] = row['sha']
+            size = row.get('size')
+            if isinstance(size, int) and not isinstance(size, bool) and size <= NOTES_BLOB_BYTES:
+                blobs[row['path']] = row['sha']
     return blobs
 
 

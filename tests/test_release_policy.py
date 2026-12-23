@@ -432,6 +432,9 @@ class ReleasePolicyTests(unittest.TestCase):
              'introduction is a bare version line':good.replace('This release adds the thing.','Release v2.0.0'),
              'introduction is an HTML comment':good.replace('This release adds the thing.','<!-- note -->'),
              'introduction is an image':good.replace('This release adds the thing.','![shot](https://github.com/org/repo/raw/x/a.png)'),
+             'introduction is a front-matter fence':good.replace('This release adds the thing.','---'),
+             'introduction is a multi-line HTML comment':good.replace('This release adds the thing.','<!--\nnote\n-->'),
+             'introduction has no letter':good.replace('This release adds the thing.','1.0 -- 2.0 **'),
              'bare title list':'# v2.0.0\n\n- Add the thing (#1)\n- Bump pkg (#2)\n\n'+link+'\n',
              'compare link wrong':good.replace('v1.2.4...v2.0.0','v1.2.3...v2.0.0')}
         for name,text in bad.items():
@@ -496,7 +499,12 @@ class ReleasePolicyTests(unittest.TestCase):
                'docs/logo.png':'PNG','docs/shot.png':'PNG','docs/unused.png':'PNG','.github/x.md':'hidden',
                'tests/t.md':'test doc','src/app.py':'code','docs/link.md':'link',
                'tests/fixtures/changed.png':'PNG','.github/changed.png':'PNG'}
-        tree={'truncated':False,'tree':[{'path':p,'type':'blob','mode':'100644','sha':p} for p in blobs]
+        # Changed documents with a size over 1 MiB, with no size, and exactly 1 MiB: the first two are never read (a
+        # missing size does not crash); the third is at the limit and is read.
+        sizes={'docs/huge.md':rp.NOTES_BLOB_BYTES+1,'docs/nosize.md':None,'docs/exact.md':rp.NOTES_BLOB_BYTES}
+        blobs.update({'docs/huge.md':'x','docs/nosize.md':'x','docs/exact.md':'# exact'})
+        tree={'truncated':False,'tree':[{'path':p,'type':'blob','mode':'100644','sha':p,
+                                         **({} if sizes.get(p, 1) is None else {'size':sizes.get(p, 1)})} for p in blobs]
               +[{'path':'docs/bad','type':'blob','mode':'120000','sha':'0'*40}]}
         by_sha=dict(blobs)  # the blob id is the path; the content is looked up by it
         calls=[]
@@ -508,9 +516,11 @@ class ReleasePolicyTests(unittest.TestCase):
             return {'encoding':'base64','content':base64.b64encode(by_sha[blob].encode()).decode()}
         files=[{'filename':'docs/guide.md','additions':5,'deletions':1},{'filename':'src/app.py','additions':9,'deletions':0},
                {'filename':'tests/fixtures/changed.png','additions':0,'deletions':0},
-               {'filename':'.github/changed.png','additions':0,'deletions':0}]
+               {'filename':'.github/changed.png','additions':0,'deletions':0},
+               {'filename':'docs/huge.md','additions':1,'deletions':0},{'filename':'docs/nosize.md','additions':1,'deletions':0},
+               {'filename':'docs/exact.md','additions':1,'deletions':0}]
         docs,shots=rp.notes_documents(REPO,SHA,files,gh)
-        self.assertEqual([d['path'] for d in docs],['README.md','docs/guide.md'])
+        self.assertEqual([d['path'] for d in docs],['README.md','docs/guide.md','docs/exact.md'])
         self.assertEqual(docs[0]['url'],f'https://github.com/{REPO}/blob/{SHA}/README.md')
         self.assertEqual({s['path'] for s in shots},{'docs/logo.png','docs/shot.png'},
                          'screenshots named by a read document; unused, unlinked images are not sent, and a changed '
@@ -519,6 +529,10 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertEqual(logo['url'],f'https://github.com/{REPO}/raw/{SHA}/docs/logo.png')
         self.assertIn('logo', logo['context'])
         self.assertTrue(all(c[1].startswith(f'repos/{REPO}/git/') for c in calls))
+        read = [c[1].partition('git/blobs/')[2] for c in calls if 'git/blobs/' in c[1]]
+        self.assertNotIn('docs/huge.md', read, 'a file over 1 MiB is never downloaded')
+        self.assertNotIn('docs/nosize.png', read, 'a file without a tree size is never downloaded')
+        self.assertIn('docs/exact.md', read, 'a file of exactly 1 MiB is still within the limit')
 
     def test_malformed_candidate_tree_or_blob_raises_for_the_evidence_backoff(self):
         with self.assertRaises(ValueError):
@@ -527,7 +541,7 @@ class ReleasePolicyTests(unittest.TestCase):
             rp.notes_documents(REPO,SHA,[],lambda *a: None)
         def bad_blob(*args):
             if 'git/trees' in args[1]:
-                return {'truncated':False,'tree':[{'path':'README.md','type':'blob','mode':'100644','sha':'1'*40}]}
+                return {'truncated':False,'tree':[{'path':'README.md','type':'blob','mode':'100644','sha':'1'*40,'size':1}]}
             return {'encoding':'utf-8','content':'x'}
         with self.assertRaises(ValueError):
             rp.notes_documents(REPO,SHA,[],bad_blob)
@@ -552,6 +566,15 @@ class ReleasePolicyTests(unittest.TestCase):
             'raw HTML link': '# v2.0.0\n\nIntro.\n\n<a href="https://evil.example/t">x</a>\n',
             'reference image': '# v2.0.0\n\nIntro.\n\n![x][a]\n\n[a]: https://evil.example/t.png\n',
             'reference link to a relative path': '# v2.0.0\n\nIntro.\n\n[g][a]\n\n[a]: docs/x.md\n',
+            'bare www. host': '# v2.0.0\n\nIntro, see www.evil.example/x.\n',
+            'upper-case scheme': '# v2.0.0\n\nIntro, see HTTPS://evil.example/x.\n',
+            'backslash cannot cut a host short': '# v2.0.0\n\nIntro, see [guide](https://github.com\\.evil.example/x).\n',
+            'entity-encoded scheme in an image target': "# v2.0.0\n\nIntro.\n\n![x](&#x68;ttps://evil.example/t.png 't')\n",
+            'angle-wrapped relative target': '# v2.0.0\n\nIntro, see [a](<docs/my file.md>).\n',
+            'URL inside inline code': '# v2.0.0\n\nIntro, see `https://evil.example/x`.\n',
+            'image wrapped in a link': f'# v2.0.0\n\nIntro.\n\n[![shot]({shot})](https://evil.example/x)\n',
+            'a bracket index pair': '# v2.0.0\n\nIntro, a[0][1] is not a link.\n',
+            'a target with an unbalanced quote': f'# v2.0.0\n\nIntro, see [x]({doc_url} "title).\n',
         }
         for name,text in refused.items():
             with self.subTest(name):
@@ -565,6 +588,11 @@ class ReleasePolicyTests(unittest.TestCase):
             'underscore path, as a Markdown link': f'# v2.0.0\n\nIntro, see [testing](https://github.com/{REPO}/blob/{SHA}/docs/E2E_TESTING.md).\n',
             'underscore URL in an excerpt': '# v2.0.0\n\nIntro, see https://example.org/a_b.\n',
             'underscore URL in emphasis': '# v2.0.0\n\nIntro, see _https://example.org/a_b_.\n',
+            'URL next to a table pipe': f'# v2.0.0\n\nIntro.\n\n| docs | {doc_url}|\n',
+            'URL next to bold and backticks': f'# v2.0.0\n\nIntro, see **`{doc_url}`**.\n',
+            'inline link with a double-quoted title': f'# v2.0.0\n\nIntro, see [the guide]({doc_url} "Guide").\n',
+            'inline link with a single-quoted title': f'# v2.0.0\n\nIntro, see [the guide]({doc_url} \'Guide\').\n',
+            'image with a title': f'# v2.0.0\n\nIntro.\n\n![shot]({shot} "Shot")\n',
         }
         for name,text in accepted.items():
             with self.subTest(name):
