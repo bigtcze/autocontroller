@@ -1,9 +1,10 @@
 # Reusable regression gate. Called by required.yml (PR/main, full: false) and
 # release.yml qualify (full: true). Holds no secrets and needs only read access.
 #
-# Every run: syntax, and `mise run ci` (syntax, lint and the single full hermetic
-# suite on the runner). Each distro container runs a lightweight compatibility
-# smoke (imports, runtime and CLI/config checks), not the full suite.
+# Every run: syntax; the offline suite split into static groups (scripts/test-groups.txt), one hosted runner
+# each, run in parallel; and `mise run lint` plus `mise run web`. The groups together are the full hermetic suite.
+# Each distro container runs a lightweight compatibility smoke (imports, runtime and CLI/config checks), not the
+# full suite.
 # With `full: true` (release qualification only) each distro container runs the
 # full offline suite instead, as an unprivileged user.
 #
@@ -14,7 +15,7 @@
 # dispatch; see .agents/RELEASE_QUALITY.md).
 # Real OpenCode runtime coverage: the exact pinned OpenCode, Engram and ast-grep packages (runtime.lock.json) are
 # fetched from their release URLs, SHA256-verified and installed before the suite runs. The hosted runner
-# does this before `mise run ci`; with `full: true` each distro container does it as the unprivileged user.
+# does this in each test group job before its offline tests; with `full: true` each distro container does it as the unprivileged user.
 # tests/test_real_runtime_e2e.py drives the real OpenCode through the managed launcher against a local
 # fixture: only the model is simulated. It fails when the packages are missing.
 # Live GitHub behaviour, live provider traffic and real OpenCode/OMO sessions are not verified and are not
@@ -107,17 +108,19 @@ jobs:
         if: ${{ !inputs.full }}
         run: runuser -u tester -- bash /src/scripts/compat-smoke.sh
 
-  mise:
-    name: mise ci
+  tests:
+    name: tests (${{ matrix.group }})
     runs-on: ubuntu-26.04
-    timeout-minutes: 45
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      # Groups are defined in scripts/test-groups.txt; the contract test keeps this list equal to that file.
+      matrix:
+        group: [settled, active, real-runtime, onboarding-web, rest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5
-        with:
-          install: true
       - name: Fetch, install and verify the pinned OpenCode runtime
         run: |
           python3 managed_runtime.py runtime fetch --out "$RUNNER_TEMP/runtime-archives"
@@ -127,5 +130,23 @@ jobs:
         run: |
           python3 management.py web-env install
           python3 management.py web-env verify
-      - name: mise run ci
-        run: mise run ci
+      - name: Offline test group
+        env:
+          GROUP: ${{ matrix.group }}
+        run: bash scripts/offline-tests.sh "$GROUP"
+
+  checks:
+    name: lint and web
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5
+        with:
+          install: true
+      - name: Ruff lint
+        run: mise run lint
+      - name: Web GUI checks
+        run: mise run web

@@ -9,11 +9,14 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tomllib
 import unittest
 
 import bootstrap_policy
 import release_policy
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+import test_groups  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 SKIP_DIRS = {'.git', '__pycache__', '.pytest_cache'}
@@ -253,8 +256,8 @@ class RepositoryContractTests(unittest.TestCase):
         self.assertRegex(steps['Compatibility smoke'], r'(?m)^        if: \$\{\{ !inputs\.full \}\}$')
         self.assertIn('scripts/offline-tests.sh', '\n'.join(run_bodies(steps['Full offline regression suite'])))
         self.assertIn('scripts/compat-smoke.sh', '\n'.join(run_bodies(steps['Compatibility smoke'])))
-        # `mise ci` and syntax stay unconditional: the single full hermetic run on every PR and push.
-        for job in ('syntax', 'mise'):
+        # The syntax, lint/web and test-group jobs stay unconditional: the full hermetic suite runs on every PR and push.
+        for job in ('syntax', 'tests', 'checks'):
             with self.subTest(job=job):
                 self.assertNotIn('if:', job_block(text, job))
 
@@ -540,6 +543,24 @@ class RepositoryContractTests(unittest.TestCase):
                 disabled |= set(rule.get('matchUpdateTypes', ['*']))  # no matchUpdateTypes = every type
         self.assertTrue({'major', 'minor'} <= disabled, 'distro tag major/minor updates must be disabled')
         self.assertFalse({'digest', '*'} & disabled, 'distro digest updates must stay enabled')
+
+    def test_test_group_matrix_matches_the_defined_groups(self):
+        # The CI matrix runs exactly the groups scripts/offline-tests.sh accepts, and nothing else.
+        text = workflow_text('regression.yml')
+        tests_block = job_block(text, 'tests')
+        self.assertIsNotNone(tests_block, 'regression.yml has no tests job')
+        self.assertIn('fail-fast: false', tests_block)
+        self.assertIn('bash scripts/offline-tests.sh "$GROUP"', tests_block)
+        matrix = re.search(r'(?m)^        group: \[([^\]]*)\]$', tests_block)
+        self.assertIsNotNone(matrix, 'tests job has no group matrix')
+        listed = [g.strip() for g in matrix.group(1).split(',')]
+        self.assertEqual(sorted(listed), sorted([*test_groups.parse(ROOT), 'rest']))
+
+    def test_test_groups_cover_every_test_module_exactly_once(self):
+        # Every tests/test_*.py is in one group, so none is omitted or run twice (`rest` covers the unlisted).
+        ids = [m for g in ('rest', *test_groups.parse(ROOT)) for m in test_groups.resolve(ROOT, g)]
+        every = sorted(p.stem for p in (ROOT / 'tests').glob('test_*.py'))
+        self.assertEqual(sorted(ids), every)
 
     def test_mise_pins_ruff_exactly_and_ci_runs_lint_syntax_and_test(self):
         mise = tomllib.loads((ROOT / 'mise.toml').read_text(encoding='utf-8'))

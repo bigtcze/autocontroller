@@ -2,9 +2,28 @@
 # Fully offline regression suite with an isolated HOME, no credentials and
 # blocking shims for every tool that could reach GitHub, OpenCode, systemd,
 # privilege escalation, the network or the Engram runtime.
+#
+# No argument: the full suite (python3 -m unittest discover). With one argument, a group name from
+# scripts/test-groups.txt: only that group's modules, in the same hermetic environment, verbose.
+# Usage: scripts/offline-tests.sh [GROUP]
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+
+if [[ $# -gt 1 ]]; then
+  echo "usage: scripts/offline-tests.sh [GROUP]" >&2
+  exit 2
+fi
+
+# Group modules come from the one definition file. Unknown groups, extra arguments and a listed module that
+# does not exist fail here, before anything runs.
+GROUP_MODULES=()
+if [[ $# -eq 1 ]]; then
+  if ! GROUP_TEXT="$(python3 "$ROOT/scripts/test_groups.py" "$ROOT" "$1")"; then
+    exit 2  # the helper has already printed the reason
+  fi
+  mapfile -t GROUP_MODULES <<< "$GROUP_TEXT"
+fi
 
 # The product targets the distribution python3 (>= 3.11). Fail before doing anything else.
 if ! python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)'; then
@@ -52,4 +71,9 @@ done
 export PATH="$TMP/shims:$PATH"
 
 cd -- "$ROOT"
-python3 -m unittest discover -s tests -v
+if [[ $# -eq 0 ]]; then
+  python3 -m unittest discover -s tests -v
+else
+  # Same test ids as discovery (`test_x.Class.test_y`): tests/ is on sys.path, as discovery puts it there.
+  PYTHONPATH="$ROOT/tests" python3 -m unittest -v "${GROUP_MODULES[@]}"
+fi
