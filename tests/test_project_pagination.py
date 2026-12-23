@@ -558,6 +558,7 @@ class WorkerNeitherStartsNorReleases(unittest.TestCase):
         pr = {'number': 77, 'html_url': 'https://github.com/org/repo/pull/77'}
         with patch.object(m.GitHubProject, 'active_items', side_effect=AssertionError('board read before known Renovate')), \
              patch.object(m, 'renovate_prs', return_value=[pr]), \
+             patch.object(m, 'pr_data', return_value={**pr, 'state': 'open'}), \
              patch.object(self.worker, '_cycle') as cycle:
             self.worker.one_iteration()
         cycle.assert_called_once_with('renovate', 77, pr['html_url'], None)

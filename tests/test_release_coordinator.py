@@ -3616,8 +3616,8 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
         self.assertEqual(len(self.store.read()['repos'][REPO]['comments'].get(str(n), [])), 1,
                          'one fixed comment explains the closure')
 
-    def test_quota_blocked_pass_makes_no_github_call_even_with_a_legacy_issue(self):
-        # The step runs after the quota gate, so a blocked pass reads nothing from GitHub, legacy listing included.
+    def test_quota_blocked_pass_reads_only_the_renovate_list_even_with_a_legacy_issue(self):
+        # The step runs after the quota gate. A blocked pass reads only the open PR list (AI-free Renovate merges, #230).
         self._due_feature()
         self._legacy_disabled_issue()
         self.store.set_workflow(REPO, 'release.yml', state='disabled_manually')
@@ -3630,11 +3630,11 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
             return real_command(argv, **kwargs)
         with mock.patch.object(ctl.ProjectWorker, 'quota_blocked', return_value=True), \
                 mock.patch.object(ctl, 'command', side_effect=counting_command), \
-                mock.patch.object(ctl, 'gh_api_pages', side_effect=AssertionError('no listing on a blocked pass')), \
                 mock.patch.object(ctl.ProjectWorker, 'run_wrapper', autospec=True,
                                   side_effect=AssertionError('no agent run on a blocked pass')):
             self.worker.one_iteration()
-        self.assertEqual(calls, [], 'a quota-blocked pass makes zero gh calls, including the legacy listing')
+        self.assertEqual([[a for a in c if a.startswith('repos/')] for c in calls],
+                         [[f'repos/{REPO}/pulls?state=open&per_page=100']], 'no legacy listing and no other call')
         self.assertFalse(cdb.read_runtime(self.worker).get('legacy_workflow_reconciled'),
                          'the step did not run, so no completion flag is written')
 

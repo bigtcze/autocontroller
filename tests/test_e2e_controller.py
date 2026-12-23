@@ -1318,6 +1318,228 @@ class CrashRecoveryTests(E2EBase):
         self.assertEqual(len(self.sessions()), 1, 'restarts never start a second AI session')
 
 
+class RenovateDeterministicMergeTests(E2EBase):
+    """Issue #230: the untouched original Renovate PR merges or waits with no agent; everything else keeps review."""
+
+    GREEN = [{'name': 'required', 'bucket': 'pass'}, {'name': 'renovate/stability-days', 'bucket': 'pass'}]
+    PENDING = [{'name': 'required', 'bucket': 'pass'}, {'name': 'renovate/stability-days', 'bucket': 'pending'}]
+    FAILED = [{'name': 'required', 'bucket': 'fail'}]
+
+    def setUp(self):
+        super().setUp()
+        self.world.add_project('alpha', R, 1)
+
+    def _original(self, rows, *, head=RENOVATE_HEAD, ref='renovate/dep', **kwargs) -> int:
+        kwargs.setdefault('commits', [eg.renovate_commit(head)])
+        kwargs.setdefault('user', eg.RENOVATE_USER)
+        pr = self.gh.add_pr(R, title='Bump dep', body='', head_sha=head, head_ref=ref, **kwargs)
+        if rows is not None:
+            self.gh.set_checks(R, pr, head, rows)
+        return pr
+
+    def _route(self, pr: int) -> str:
+        return self.restart().renovate_route(pr, ew.ctl.gh_json('api', f'repos/{R}/pulls/{pr}'))
+
+    def _blocked(self):
+        return unittest.mock.patch.object(ew.ctl.ProjectWorker, 'quota_blocked', return_value=True)
+
+    def _finish_green_main(self, pr: int):
+        self.gh.set_run(R, self.gh.pr(R, pr)['merge_commit_sha'], 'completed', 'success')
+        self.restart().one_iteration()
+        self.assertIsNone(self.checkpoint())
+
+    def test_green_original_pr_merges_at_the_verified_sha_with_zero_agent_calls(self):
+        pr = self._original(self.GREEN)
+        self.drive('alpha', 1)
+        self.assertEqual(self.checkpoint()['phase'], 'postmerge')
+        self.assertNotIn('review_evidence', self.checkpoint(), 'no Oracle approval is invented')
+        self.drive('alpha', 1)  # main CI still queued: ownership is kept
+        self.assertEqual(self.checkpoint()['phase'], 'postmerge')
+        self._finish_green_main(pr)
+        self.assertEqual([m[-2:] for m in self.merges()], [['--match-head-commit', RENOVATE_HEAD]])
+        self.assertIn('--squash', self.merges()[0])
+        self.assertNotIn('--admin', self.merges()[0])
+        self.assertEqual(self.sessions(), [])
+
+    def test_pending_missing_or_protected_pr_waits_without_agent_merge_or_task_ownership(self):
+        pr = self._original(None)
+        for rows, state in ((None, None), (self.PENDING, None), ([{'name': 'other', 'bucket': 'pass'}], None),
+                            (self.GREEN, 'blocked'), (self.GREEN, 'unknown'), (self.GREEN, ''),
+                            (self.GREEN, 'some-new-state')):
+            with self.subTest(rows=rows, state=state):
+                if rows is not None:
+                    self.gh.set_checks(R, pr, RENOVATE_HEAD, rows)
+                if state is not None:
+                    self.gh.set_mergeable_state(R, pr, state)
+                self.restart().one_iteration()
+                with unittest.mock.patch.object(ew.ctl.time, 'time', return_value=ew.ctl.time.time() + 7200):
+                    self.restart().one_iteration()  # no hourly CI-wait assessment either
+                self.assertIsNone(self.checkpoint())
+                self.assertEqual((self.merges(), self.sessions()), ([], []))
+        self.gh.set_mergeable_state(R, pr, 'clean')
+        self.restart().one_iteration()
+        self.assertEqual(len(self.merges()), 1, 'it merges once GitHub permits it')
+        self.assertEqual(self.sessions(), [])
+
+    def test_waiting_pr_does_not_hold_the_backlog(self):
+        self._original(self.PENDING)
+        issue = self.gh.add_issue(R, title='Feature', body='x', project='example-owner/1', status='Backlog')
+        self.world.script('alpha', [{'output': f'AUTOCONTROLLER_SELECT_ISSUE #{issue}'}])
+        self.drive('alpha', 1)
+        self.assertEqual((self.checkpoint()['kind'], self.checkpoint()['number']), ('issue', issue))
+
+    def test_only_the_proven_original_green_candidate_routes_to_merge(self):
+        self.assertEqual(self._route(self._original(self.GREEN)), 'merge')
+        renovate, human = eg.renovate_commit(RENOVATE_HEAD), eg.pushed_commit(SHA_FIX)
+        web_edit = {**eg.renovate_commit(SHA_FIX), 'author': human['author']}
+        cases = {
+            'failed CI': {'rows': self.FAILED},
+            'draft': {'draft': True},
+            'agent or human commit on top': {'head': SHA_FIX, 'commits': [renovate, human]},
+            'signed web edit on top': {'head': SHA_FIX, 'commits': [renovate, web_edit]},
+            'signed web edit alone': {'head': SHA_FIX, 'commits': [web_edit]},
+            'spoofed author email': {'commits': [eg.pushed_commit(RENOVATE_HEAD, eg.RENOVATE_USER)]},
+            'commit list is not the head': {'commits': [eg.renovate_commit(SHA_FIX)]},
+            'merge commit': {'commits': [{**renovate, 'parents': [{'sha': '1' * 40}, {'sha': '2' * 40}]}]},
+            'unreadable signature': {'commits': [{**renovate, 'commit': {}}]},
+            'human PR author': {'user': {'login': 'renovate[bot]', 'type': 'User', 'id': 3003}},
+            'fork head': {'head_repo': 'example-fork/alpha'},
+            'onboarding PR': {'ref': 'renovate/configure'},
+        }
+        for name, case in cases.items():
+            with self.subTest(name):
+                self.assertEqual(self._route(self._original(case.pop('rows', self.GREEN), **case)), 'agent')
+        with self.subTest('retry entry of an agent task without a finished row'):
+            pr = self._original(self.GREEN)
+            cdb.seed_retry(self.restart(), f'renovate:{pr}', {'failures': 1, 'until': 0, 'reason': 'OpenCode exit 1'})
+            self.assertEqual(self._route(pr), 'agent')
+        for state in ('unstable', 'has_hooks'):
+            with self.subTest(state):
+                pr = self._original(self.GREEN)
+                self.gh.set_mergeable_state(R, pr, state)
+                self.assertEqual(self._route(pr), 'merge')
+        for state in ('dirty', 'behind'):
+            with self.subTest(state):
+                pr = self._original(self.GREEN)
+                self.gh.set_mergeable_state(R, pr, state)
+                self.assertEqual(self._route(pr), 'agent')
+
+    def test_failed_pr_enters_the_agent_workflow_and_turning_green_never_skips_review(self):
+        pr = self._original(self.FAILED)
+        self.world.script('alpha', [{'output': 'looked at CI, no review'}])
+        self.drive('alpha', 1)
+        self.assertEqual(len(self.sessions('code')), 1)
+        self.gh.set_checks(R, pr, RENOVATE_HEAD, self.GREEN)
+        self.drive('alpha', 1)  # ci: green, but no Oracle evidence
+        self.assertEqual(self.checkpoint()['phase'], 'code')
+        self.assertIn('evidence', self.checkpoint()['review_feedback'])
+        # Even after the task is handed off, the PR stays in the normal workflow.
+        self.restart().finish_checkpoint('agent-exit-handoff')
+        self.assertEqual(self._route(pr), 'agent')
+        self.assertEqual(self.merges(), [])
+
+    def test_change_before_the_merge_call_drops_the_stale_decision(self):
+        real_cycle = ew.ctl.ProjectWorker._cycle
+        pr = self._original(self.GREEN)
+
+        def run(change):
+            def cycle(worker, *args, **kwargs):
+                change()  # after selection found it mergeable, before the merge phase reads it
+                return real_cycle(worker, *args, **kwargs)
+            with unittest.mock.patch.object(ew.ctl.ProjectWorker, '_cycle', cycle):
+                self.restart().one_iteration()
+            self.assertIsNone(self.checkpoint())
+            self.assertEqual((self.merges(), self.sessions()), ([], []))
+
+        run(lambda: self.gh.set_mergeable_state(R, pr, 'unknown'))  # the base moved
+        self.gh.set_mergeable_state(R, pr, 'clean')
+        run(lambda: self.gh.set_checks(R, pr, RENOVATE_HEAD, self.PENDING))
+        self.gh.set_checks(R, pr, RENOVATE_HEAD, self.GREEN)
+        run(lambda: self.gh.set_head(R, pr, SHA_RENOVATE, [eg.renovate_commit(SHA_RENOVATE)]))  # Renovate rebased
+        self.restart().one_iteration()
+        self.assertEqual(self.merges(), [], 'the old green result does not count for the new head')
+        self.gh.set_checks(R, pr, SHA_RENOVATE, self.GREEN)
+        run(lambda: self.gh.set_head(R, pr, SHA_FIX, [eg.renovate_commit(SHA_RENOVATE), eg.pushed_commit(SHA_FIX)]))
+        self.gh.set_checks(R, pr, SHA_FIX, self.GREEN)
+        self.assertEqual(self._route(pr), 'agent')
+        self.gh.set_head(R, pr, SHA_RENOVATE, [eg.renovate_commit(SHA_RENOVATE)])
+        self.restart().one_iteration()
+        self.assertEqual([m[-1] for m in self.merges()], [SHA_RENOVATE])
+
+    def test_change_during_the_merge_call_is_refused_by_github_and_starts_over(self):
+        original = self.gh.run_gh
+        self.addCleanup(setattr, self.gh, 'run_gh', original)
+        pr = self._original(self.GREEN)
+        changes = [lambda: self.gh.set_mergeable_state(R, pr, 'blocked'),
+                   lambda: self.gh.set_head(R, pr, SHA_FIX, [eg.renovate_commit(SHA_FIX)])]
+        for change in changes:
+            def racing(argv, actor='controller', change=change):
+                if argv[:3] == ['gh', 'pr', 'merge']:
+                    change()
+                return original(argv, actor=actor)
+            self.gh.run_gh = racing
+            self.restart().one_iteration()
+            self.gh.run_gh = original
+            self.assertEqual(self.gh.pr(R, pr)['state'], 'open')
+            self.assertIsNone(self.checkpoint())
+            self.gh.set_mergeable_state(R, pr, 'clean')
+        self.assertEqual(self.sessions(), [])
+
+    def test_lost_merge_response_is_recovered_without_a_second_merge(self):
+        pr = self._original(self.GREEN)
+        original = self.gh.run_gh
+        self.addCleanup(setattr, self.gh, 'run_gh', original)
+
+        def lossy(argv, actor='controller'):
+            out = original(argv, actor=actor)
+            if argv[:3] == ['gh', 'pr', 'merge']:
+                raise ew.ctl.ControllerError('connection reset after merge')
+            return out
+        self.gh.run_gh = lossy
+        with self.assertRaises(ew.ctl.ControllerError):
+            self.restart().one_iteration()
+        self.assertEqual(self.checkpoint()['phase'], 'merge')
+        self.restart().one_iteration()
+        self.assertEqual(self.checkpoint()['phase'], 'postmerge')
+        self._finish_green_main(pr)
+        self.assertEqual((len(self.merges()), self.sessions()), (1, []))
+
+    def test_quota_block_still_merges_the_original_and_holds_the_failed_pr(self):
+        failed = self._original(self.FAILED, head=SHA_FIX)
+        pr = self._original(self.GREEN)
+        with self._blocked():
+            self.restart().one_iteration()
+            self.assertEqual((self.checkpoint()['number'], self.checkpoint()['phase']), (pr, 'postmerge'))
+            self._finish_green_main(pr)
+            self.restart().one_iteration()
+            self.assertIsNone(self.checkpoint(), 'the failed PR does not take ownership while no agent can run')
+            self.assertEqual(self.sessions(), [])
+        self.world.script('alpha', [{'output': 'fixing'}])
+        self.drive('alpha', 1)
+        self.assertEqual(len(self.sessions('code')), 1)
+        self.assertEqual(self.checkpoint()['number'], failed)
+
+    def test_red_main_after_a_deterministic_merge_uses_the_reviewed_repair_workflow(self):
+        pr = self._original(self.GREEN)
+        self.drive('alpha', 1)
+        self.gh.set_run(R, self.gh.pr(R, pr)['merge_commit_sha'], 'completed', 'failure')
+        self.drive('alpha', 1)
+        self.assertEqual(self.checkpoint()['phase'], 'repair')
+        self.expire_retries('alpha')
+        self.world.script('alpha', [{'actions': [{'gh': ['gh', 'pr', 'create', '--repo', R, '--title', 'Repair main',
+                                                         '--body', f'Autocontroller-Repair-For: #{pr}\nfix main',
+                                                         '--head-sha', REPAIR_SHA]}],
+                                     'output': 'repair PR opened, no review'}])
+        self.drive('alpha', 1)
+        self.assertEqual([s['phase'] for s in self.sessions()], ['repair'])
+        repair = self.checkpoint()['pr_number']
+        self.assertNotEqual(repair, pr)
+        self.gh.set_checks(R, repair, REPAIR_SHA, self.GREEN)
+        self.drive('alpha', 1)
+        self.assertEqual(self.checkpoint()['phase'], 'code', 'a green repair PR still needs Oracle evidence')
+        self.assertEqual(len(self.merges()), 1)
+
+
 class QuotaBlockedReconcileTests(E2EBase):
     """Shared AI quota is blocked. Checkpoints in ci/merge/postmerge still reconcile (no agent session);
     a code checkpoint never starts a paid run. The block is the `quota_blocked` seam: a restart builds a new

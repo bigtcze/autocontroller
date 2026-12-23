@@ -54,6 +54,20 @@ def notes_reply(prompt: str) -> str:
     return '## Fixes\n' + '\n'.join(lines) + '\n'
 
 
+def renovate_commit(sha: str) -> dict:
+    """A PR commit row as GitHub reports one created and signed through the API by the Renovate App."""
+    return {'sha': sha, 'author': dict(RENOVATE_USER), 'parents': [{'sha': '0' * 40}],
+            'committer': {'login': 'web-flow', 'type': 'User', 'id': 19864447},
+            'commit': {'verification': {'verified': True, 'reason': 'valid'}}}
+
+
+def pushed_commit(sha: str, user: dict | None = None) -> dict:
+    """A PR commit row for an ordinary unsigned `git push`; `user` is whatever account the free-text email maps to."""
+    user = user or {'login': 'example-dev', 'type': 'User', 'id': 3003}
+    return {'sha': sha, 'author': dict(user), 'committer': dict(user), 'parents': [{'sha': '0' * 40}],
+            'commit': {'verification': {'verified': False, 'reason': 'unsigned'}}}
+
+
 def _sha(*parts: str) -> str:
     return hashlib.sha1('|'.join(parts).encode()).hexdigest()
 
@@ -247,7 +261,9 @@ class FakeGitHub:
         self._txn(lambda d: d['projects'][project]['items'][str(n)].__setitem__('status', status))
 
     def add_pr(self, repo: str, *, title: str, body: str, head_sha: str, head_repo: str | None = None,
-               head_ref: str = 'feature', user: dict | None = None, draft: bool = False) -> int:
+               head_ref: str = 'feature', user: dict | None = None, draft: bool = False,
+               commits: list[dict] | None = None) -> int:
+        """Without `commits` the head is an ordinary pushed commit, so a Renovate PR is not the original candidate."""
         def change(d):
             r = d['repos'][repo]
             n = max([int(k) for k in r['prs']] + [int(k) for k in r['issues']] + [0]) + 1
@@ -259,8 +275,21 @@ class FakeGitHub:
                                 'base': {'ref': 'main', 'repo': {'full_name': repo}},
                                 'user': user or {'login': 'example-dev', 'type': 'User', 'id': 3003},
                                 'labels': [], 'checks': {}, 'html_url': f'https://github.com/{repo}/pull/{n}'}
+            if commits is not None:
+                r['prs'][str(n)]['commits'] = commits
             return n
         return self._txn(change)
+
+    def set_head(self, repo: str, n: int, sha: str, commits: list[dict]):
+        """A push or force-push to the PR branch: the new head and the PR's commit list after it."""
+        def change(d):
+            pr = d['repos'][repo]['prs'][str(n)]
+            pr['head']['sha'] = sha
+            pr['commits'] = commits
+        self._txn(change)
+
+    def set_mergeable_state(self, repo: str, n: int, state: str):
+        self._txn(lambda d: d['repos'][repo]['prs'][str(n)].__setitem__('mergeable_state', state))
 
     def set_draft(self, repo: str, n: int, draft: bool):
         self._txn(lambda d: d['repos'][repo]['prs'][str(n)].__setitem__('draft', draft))
@@ -592,6 +621,8 @@ class FakeGitHub:
             raise ctl.ControllerError(f'Command rc=1: {argv}: PR not mergeable (closed or draft)')
         if expected != pr['head']['sha']:
             raise ctl.ControllerError(f'Command rc=1: {argv}: head commit changed (expected {expected})')
+        if pr.get('mergeable_state') in ('blocked', 'behind', 'dirty'):
+            raise ctl.ControllerError(f'Command rc=1: {argv}: PR not mergeable ({pr["mergeable_state"]})')
         checks = pr['checks'].get(pr['head']['sha'], [])
         if not any(c.get('name') == 'required' and c.get('bucket') == 'pass' for c in checks):
             raise ctl.ControllerError(f'Command rc=1: {argv}: required status check not passing')
@@ -715,6 +746,12 @@ class FakeGitHub:
             if pr is None:
                 raise _not_found(argv)
             return self._public_pr(pr)
+        if rest[:1] == ['pulls'] and len(rest) == 3 and rest[2] == 'commits':
+            pr = r['prs'].get(rest[1])
+            if pr is None:
+                raise _not_found(argv)
+            rows = pr.get('commits') or [pushed_commit(pr['head']['sha'])]
+            return [rows] if slurp else rows
         if rest == ['labels']:
             rows = [{'name': x} for x in r.get('labels', [])]
             return [rows] if slurp else rows
@@ -1073,8 +1110,9 @@ class FakeGitHub:
 
     @staticmethod
     def _public_pr(p: dict) -> dict:
-        out = {k: v for k, v in p.items() if k != 'checks'}
+        out = {k: v for k, v in p.items() if k not in ('checks', 'commits')}
         out['state'] = p['state']
+        out.setdefault('mergeable_state', 'clean')
         return out
 
 

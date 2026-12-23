@@ -371,6 +371,13 @@ OUTCOME_LINE = re.compile(r"^ORACLE_REVIEW_OUTCOME: (approve|changes) tree=([0-9
 CI_WAIT_ASSESS_SECONDS = 3600
 CI_WAIT_VERDICT = re.compile(r"^AUTOCONTROLLER_CI_WAIT: (legitimate|remediated|blocked)\b(.*)$", re.M)
 CI_WAIT_FINDINGS_CAP = 1500
+# Outcome of an AI-free Renovate merge task given back to selection before any agent ran on it (issue #230).
+RENOVATE_REQUEUED = "renovate-requeued"
+# GitHub's merge states that permit a merge. `unknown`, a missing or a new state is not permission: wait for a real one.
+# `unstable` only says that some check is not green, and pr_ci_state already requires every reported check to pass.
+MERGE_PERMITTED_STATES = ("clean", "unstable", "has_hooks")
+# Renovate's own configuration PRs (onboarding, config migration) are not dependency updates.
+RENOVATE_CONFIG_BRANCHES = ("configure", "migrate-config")
 # Agent-reported external dependency (issue #185): the last line of the final message, `until` UTC ISO-8601 or unknown.
 DEFERRAL_PREFIX = "AUTOCONTROLLER_TASK_DEFERRED:"
 TASK_DEFERRED = re.compile(r"^AUTOCONTROLLER_TASK_DEFERRED: until=(\S+) reason=(.*)$")
@@ -1661,6 +1668,7 @@ class ProjectWorker:
         self.wrapper=str(Path(global_cfg["wrapper"]).expanduser())
         self.openc=resolve_opencode(global_cfg)
         self.interval=int(global_cfg.get("poll_seconds",300))
+        self._renovate_scan_after=0.0  # monotonic; paces the AI-free Renovate scan during a quota block (issue #230)
         self.current=None
         # Issue #162: model-stall monitor (started lazily while a marker exists), its throttle and per-connection
         # provider cache.
@@ -5358,6 +5366,72 @@ class ProjectWorker:
                         "description change is needed. If it is still unresolved, defer again with the controller's contract line.")}
         return {"kind": kind, "number": number, "url": url, "phase": "code", "started": time.time()}
 
+    def renovate_route(self, number: int, pr: dict) -> str:
+        """Where an open Renovate PR goes, decided from GitHub alone (issue #230): "merge", "wait" or "agent".
+
+        Only the original dependency candidate, a ready PR with exactly the one commit the Renovate App created and no
+        earlier agent task, may merge or wait without an agent. Everything else keeps the normal review workflow.
+        """
+        history = self.db.load_latest_finished_checkpoint(self.name, "renovate", number)
+        head = pr.get("head") or {}
+        # A retry entry also proves earlier agent work: tasks handed off by v1.0.0 were imported without a finished row.
+        if (history and history.get("outcome") != RENOVATE_REQUEUED or f"renovate:{number}" in self.retry_map()
+                or pr.get("state") != "open" or pr.get("draft") is not False or not is_renovate(pr, self.repo)
+                or (pr.get("base") or {}).get("ref") != self.base_branch
+                or str(head.get("ref") or "").rpartition("/")[2] in RENOVATE_CONFIG_BRANCHES
+                or branch_divergence(pr) == "dirty"):  # CI does not start on a conflicting PR: never wait for it
+            return "agent"
+        sha = str(head.get("sha") or "")
+        if not re.fullmatch(r"[a-f0-9]{40}", sha) or not releases.original_renovate_commit(
+                gh_api_pages(f"repos/{self.repo}/pulls/{number}/commits?per_page=100"), sha):
+            return "agent"
+        ci = pr_ci_state(self.repo, number, self.cfg.get("required_check", "required"))
+        if ci == "failed" or (ci == "passed" and branch_divergence(pr)):
+            return "agent"
+        state = mergeable_state(pr)
+        if ci == "passed" and state in MERGE_PERMITTED_STATES:
+            return "merge"
+        self.notice(f"renovate-wait:{number}", f"Renovate PR #{number} waits without AI: " + (
+            "checks are pending or the required check is missing" if ci != "passed"
+            else "repository protection does not permit the merge yet" if state == "blocked"
+            else "GitHub has not confirmed that it can be merged"), warning=False)
+        return "wait"
+
+    def run_renovate(self, prs: list[dict], *, ai_allowed: bool = True) -> bool:
+        """Cycle the first due Renovate PR that has work now. A waiting PR never takes task ownership.
+
+        Without `ai_allowed` a PR that needs an agent is skipped, so it cannot hold the project during a quota block.
+        """
+        retries, parked = self.retry_map(), self.parked_keys()
+        for row in prs:
+            number = int(row["number"])
+            key = f"renovate:{number}"
+            if float(retries.get(key, {}).get("until", 0)) > time.time() or key in parked:
+                continue
+            pr = pr_data(self.repo, number)
+            route = self.renovate_route(number, pr)
+            if route == "wait" or (route == "agent" and not ai_allowed):
+                continue
+            if route == "merge":
+                # The merge phase re-reads and re-checks everything; this checkpoint only makes the merge recoverable.
+                with self.db.write() as tx:
+                    tx.clear_recovery(self.name)
+                    tx.save_checkpoint(self.name, {
+                        "kind": "renovate", "number": number, "url": row["html_url"], "phase": "merge",
+                        "started": time.time(), "pr_number": number, "ready_sha": pr["head"]["sha"]})
+            self._cycle("renovate", number, row["html_url"], None)
+            return True
+        return False
+
+    @staticmethod
+    def ai_free_renovate(kind: str, number: int, checkpoint: dict) -> bool:
+        """A merge checkpoint written by `run_renovate`: no agent has worked on this task.
+
+        Every agent pass sets `retry_same_task` (and a red-main repair sets `repairing`) before the task can reach merge.
+        """
+        return (kind == "renovate" and checkpoint.get("phase") == "merge" and checkpoint.get("pr_number") == number
+                and not any(checkpoint.get(k) for k in ("retry_same_task", "repairing", "review_evidence")))
+
     def ci_wait_due(self, checkpoint: dict, key: str, pr: dict) -> bool:
         """Keep the pending-CI clock for this head; True when a wait assessment was routed to the code phase.
 
@@ -5738,57 +5812,65 @@ class ProjectWorker:
             return
 
         if phase == "merge":
-            if pr.get("draft"):
-                checkpoint.update(phase="code",review_feedback="PR was set to draft; resolve blockers with the orchestrator and review again.")
-                checkpoint.pop("ready_sha",None)
-                self.save_checkpoint(checkpoint)
-                return
             sha=(pr.get("head") or {}).get("sha")
             ready=checkpoint.get("ready_sha")
-            if not re.fullmatch(r"[a-fA-F0-9]{40}",str(ready or "")):
-                raise ControllerError("No verified ready-to-merge PR SHA")
-            if sha != ready:
-                self.route_new_head(checkpoint)
-                return
-            # Cheap, no-AI assertion: the merge may only use evidence stored for this exact ready SHA.
-            # Covers legacy checkpoints that reached merge before review evidence existed.
-            stored_review = checkpoint.get("review_evidence") or {}
-            if stored_review.get("sha") != ready or stored_review.get("outcome") != "approve":
-                self.route_missing_review(checkpoint,key,ready,"no stored approve review evidence for the ready SHA")
-                return
-            if self.is_bootstrap(kind,number):
-                candidate_sha=str((pr.get("head") or {}).get("sha") or "")
-                if not re.fullmatch(r"[a-fA-F0-9]{40}",candidate_sha):
-                    raise ControllerError("Bootstrap candidate has no valid SHA")
-                errors=bootstrap.remote_errors(gh_json,self.repo,candidate_sha,self.standard_version)
-                if errors:
-                    checkpoint.update(phase="code",review_feedback="Bootstrap standard incomplete: "+", ".join(errors))
+            ai_free=self.ai_free_renovate(kind,number,checkpoint)
+            if ai_free:
+                # Issue #230: no Oracle evidence exists or is claimed. The untouched candidate is proven again here, on
+                # the head about to merge. Any change gives the task back to selection, which decides from scratch.
+                if sha != ready or self.renovate_route(number,pr) != "merge":
+                    self.finish_checkpoint(RENOVATE_REQUEUED)
+                    return
+            else:
+                if pr.get("draft"):
+                    checkpoint.update(phase="code",review_feedback="PR was set to draft; resolve blockers with the orchestrator and review again.")
                     checkpoint.pop("ready_sha",None)
                     self.save_checkpoint(checkpoint)
-                    self.retry(key,"Bootstrap standard incomplete",min_seconds=600)
                     return
-            if self.route_divergence(checkpoint,pr,key):
-                return
-            if self.is_bootstrap(kind,number):
-                sha_wait=str((pr.get("head") or {}).get("sha") or "")
-                if checkpoint.get("bootstrap_ci_sha")!=sha_wait:
-                    checkpoint.update(bootstrap_ci_sha=sha_wait,bootstrap_ci_since=time.time())
+                if not re.fullmatch(r"[a-fA-F0-9]{40}",str(ready or "")):
+                    raise ControllerError("No verified ready-to-merge PR SHA")
+                if sha != ready:
+                    self.route_new_head(checkpoint)
+                    return
+                # Cheap, no-AI assertion: the merge may only use evidence stored for this exact ready SHA.
+                # Covers legacy checkpoints that reached merge before review evidence existed.
+                stored_review = checkpoint.get("review_evidence") or {}
+                if stored_review.get("sha") != ready or stored_review.get("outcome") != "approve":
+                    self.route_missing_review(checkpoint,key,ready,"no stored approve review evidence for the ready SHA")
+                    return
+                if self.is_bootstrap(kind,number):
+                    candidate_sha=str((pr.get("head") or {}).get("sha") or "")
+                    if not re.fullmatch(r"[a-fA-F0-9]{40}",candidate_sha):
+                        raise ControllerError("Bootstrap candidate has no valid SHA")
+                    errors=bootstrap.remote_errors(gh_json,self.repo,candidate_sha,self.standard_version)
+                    if errors:
+                        checkpoint.update(phase="code",review_feedback="Bootstrap standard incomplete: "+", ".join(errors))
+                        checkpoint.pop("ready_sha",None)
+                        self.save_checkpoint(checkpoint)
+                        self.retry(key,"Bootstrap standard incomplete",min_seconds=600)
+                        return
+                if self.route_divergence(checkpoint,pr,key):
+                    return
+                if self.is_bootstrap(kind,number):
+                    sha_wait=str((pr.get("head") or {}).get("sha") or "")
+                    if checkpoint.get("bootstrap_ci_sha")!=sha_wait:
+                        checkpoint.update(bootstrap_ci_sha=sha_wait,bootstrap_ci_since=time.time())
+                        self.save_checkpoint(checkpoint)
+                    ci=pr_ci_state(self.repo,pr["number"],self.cfg.get("required_check","required"),
+                                   missing_is_failed=time.time()-float(checkpoint["bootstrap_ci_since"])>=1200)
+                else:
+                    ci=pr_ci_state(self.repo,pr["number"],self.cfg.get("required_check","required"))
+                if ci == "pending":
+                    checkpoint["phase"]="ci"
                     self.save_checkpoint(checkpoint)
-                ci=pr_ci_state(self.repo,pr["number"],self.cfg.get("required_check","required"),
-                               missing_is_failed=time.time()-float(checkpoint["bootstrap_ci_since"])>=1200)
-            else:
-                ci=pr_ci_state(self.repo,pr["number"],self.cfg.get("required_check","required"))
-            if ci == "pending":
-                checkpoint["phase"]="ci"
-                self.save_checkpoint(checkpoint)
-                return
-            if ci == "failed":
-                checkpoint.update(phase="code",review_feedback=(
-                    "Required PR CI failed after initial verification. " + CI_FAILED_FEEDBACK))
-                checkpoint.pop("ready_sha",None)
-                self.save_checkpoint(checkpoint)
-                self.retry(key,"Required PR CI failed",min_seconds=600)
-                return
+                    return
+                if ci == "failed":
+                    checkpoint.update(phase="code",review_feedback=(
+                        "Required PR CI failed after initial verification. " + CI_FAILED_FEEDBACK))
+                    checkpoint.pop("ready_sha",None)
+                    self.save_checkpoint(checkpoint)
+                    self.retry(key,"Required PR CI failed",min_seconds=600)
+                    return
             method=self.cfg.get("merge_method", "squash")
             if method not in ("squash","merge","rebase"):
                 raise ControllerError("Unsupported merge method")
@@ -5813,6 +5895,10 @@ class ProjectWorker:
                         f"merge of PR #{pr['number']} failed ({exc}); re-read also failed ({reread})"
                     ) from exc
                 if not live.get("merged_at"):
+                    if ai_free and (str((live.get("head") or {}).get("sha") or "") != sha or branch_divergence(live)
+                                    or mergeable_state(live)=="blocked"):
+                        self.finish_checkpoint(RENOVATE_REQUEUED)
+                        return
                     if str((live.get("head") or {}).get("sha") or "") != sha:
                         self.route_new_head(checkpoint)
                         return
@@ -6046,6 +6132,12 @@ class ProjectWorker:
                 # Reconciled below, through the same retry gate; no agent session can start there.
                 pass
             else:
+                # AI-free Renovate merges go on (issue #230), at the normal poll interval instead of the quota poll.
+                if not checkpoint and time.monotonic()>=self._renovate_scan_after and self.bootstrap_is_complete():
+                    self._renovate_scan_after=time.monotonic()+self.interval
+                    prs=renovate_prs(self.repo)
+                    if prs and self.checkout_neutral() and self.run_renovate(prs,ai_allowed=False):
+                        return QUOTA_POLL_SECONDS
                 # Keep the pre-existing allowance for deterministic release coordination.
                 if not checkpoint and self.release_enabled() and isinstance(self.load_release_state().get("coordinator"),dict):
                     items=self.project.active_items()
@@ -6111,11 +6203,8 @@ class ProjectWorker:
         retries=self.retry_map()
         parked=self.parked_keys()
         prs=renovate_prs(self.repo)
-        for pr in prs:
-            key=f"renovate:{pr['number']}"
-            if float(retries.get(key,{}).get("until",0))<=time.time() and key not in parked:
-                self._cycle("renovate",int(pr["number"]),pr["html_url"],None)
-                return self.next_cycle_delay()
+        if self.run_renovate(prs):
+            return self.next_cycle_delay()
         # Require a complete board for backlog selection and release, not to reconcile an existing task or PR.
         project_items=self.project.active_items()
         # The orchestrator agent owns backlog ordering and dependency reasoning. Python only

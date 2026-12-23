@@ -20,6 +20,7 @@ APPROVAL_RESPONSE = 'APPROVE FEATURE RELEASE'
 # names and labels are attacker-chosen text: none of them is proof on its own.
 RENOVATE_BOT_LOGIN = 'renovate[bot]'
 RENOVATE_BOT_ID = 29139614  # GitHub.com Renovate App bot user (type Bot)
+WEB_FLOW_ID = 19864447  # GitHub.com `web-flow`, the committer of commits GitHub itself creates and signs
 RELEASE_TYPES = ('NO_RELEASE', 'FEATURE', 'HOTFIX', 'MAINTENANCE')
 
 
@@ -224,6 +225,26 @@ def renovate_pr(pr: dict, repo: str) -> bool:
     repository data fails closed (see same_repository_pr).
     """
     return is_renovate_identity(pr.get('user')) and same_repository_pr(pr, repo)
+
+
+def original_renovate_commit(commits: Any, head_sha: str) -> bool:
+    """True only when `commits` (the PR's commit list) is one commit GitHub created and signed for Renovate at `head_sha`.
+
+    An author name or email is free text, so GitHub's own `web-flow` signature is required too. Any further, unsigned,
+    differently signed or unreadable commit is not the original candidate. Limit: GitHub also signs the squash merge of
+    a Renovate PR this way, so someone with write access could push such a commit to another Renovate branch.
+    """
+    if not head_sha or not isinstance(commits, list) or len(commits) != 1 or not isinstance(commits[0], dict):
+        return False
+    row = commits[0]
+    committer = row.get('committer') if isinstance(row.get('committer'), dict) else {}
+    commit = row.get('commit') if isinstance(row.get('commit'), dict) else {}
+    signature = commit.get('verification') if isinstance(commit.get('verification'), dict) else {}
+    parents = row.get('parents')
+    return (row.get('sha') == head_sha and isinstance(parents, list) and len(parents) == 1
+            and is_renovate_identity(row.get('author'))
+            and committer.get('login') == 'web-flow' and committer.get('id') == WEB_FLOW_ID
+            and signature.get('verified') is True and signature.get('reason') == 'valid')
 
 
 def approve_request_body(tag: str, sha: str, issue_notes_ref: str = '', nonce: str = '') -> str:

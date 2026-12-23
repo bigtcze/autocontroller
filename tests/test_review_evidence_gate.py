@@ -825,8 +825,9 @@ class ReviewGate(unittest.TestCase):
                            'the hourly retry applies to a repeated missing repair review')
         self.assertEqual(self.merges, [])
 
-    def test_renovate_pr_without_oracle_evidence_is_never_merged_on_green_ci(self):
-        # Every Renovate candidate still needs the exact-tree native oracle gate: green CI alone must not merge it.
+    def test_agent_handled_renovate_pr_without_oracle_evidence_is_never_merged_on_green_ci(self):
+        # Once an agent worked on a Renovate task it needs the exact-tree native oracle gate: green CI alone must not
+        # merge it, in ci or in merge. Only an untouched original candidate is exempt (issue #230, test_e2e_controller).
         self.candidates = []
         self.repair_setup()
         self.w.save_checkpoint({'kind': 'renovate', 'number': 68, 'url': 'https://github.com/org/demo/pull/68',
@@ -838,6 +839,12 @@ class ReviewGate(unittest.TestCase):
         self.assertNotIn('ready_sha', self.cp())
         self.assertEqual(self.merges, [])
         self.assertEqual(self.prompts, [], 'the detecting cycle makes no agent call')
+        self.w.save_checkpoint({'kind': 'renovate', 'number': 68, 'url': 'https://github.com/org/demo/pull/68',
+                                'phase': 'merge', 'pr_number': 68, 'ready_sha': SHA, 'retry_same_task': True,
+                                'started': m.time.time()})
+        self.cycle_renovate()
+        self.assertEqual(self.cp()['phase'], 'code')
+        self.assertEqual(self.merges, [])
 
     def test_b2_repair_negative_review_returns_to_agent_then_merges_the_fixed_repair_head(self):
         self.candidates = [cand('changes')]
