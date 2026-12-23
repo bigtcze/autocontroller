@@ -51,9 +51,9 @@ def role_db_path(environ, root):
     if not os.path.isabs(override):
         raise ValueError(f"{DB_ENV} must be an absolute path")
     return Path(override)
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 # Read by lifecycle with ``ast`` from a target tree (never imported): keep a plain literal tuple.
-SCHEMA_READ_WRITE = (1, 2, 3, 4)
+SCHEMA_READ_WRITE = (1, 2, 3, 4, 5)
 BUSY_TIMEOUT_MS = 5000
 
 PHASES_TASK = ("selection", "code", "repair", "ci", "merge", "postmerge")
@@ -492,8 +492,16 @@ CREATE TABLE model_aliases (
 );
 """
 
+# Schema 5 (issue #152): consecutive confirmed probe failures, indexing the capped retry backoff. A row that waits to
+# submit without an intent has sent nothing under its turn, but earlier releases kept the previous attempt's session in
+# it: it becomes idle, so the next attempt starts with new identities.
+_SCHEMA_V5 = """
+ALTER TABLE quota_probe ADD COLUMN failures INTEGER NOT NULL DEFAULT 0 CHECK (failures >= 0);
+UPDATE quota_probe SET phase = 'idle', due_at = 0 WHERE phase = 'observe' AND submit_intent = 0;
+"""
+
 # Ordered migrations. Each entry runs in one transaction with its user_version bump.
-MIGRATIONS = [(1, _SCHEMA_V1), (2, _SCHEMA_V2), (3, _SCHEMA_V3), (4, _SCHEMA_V4)]
+MIGRATIONS = [(1, _SCHEMA_V1), (2, _SCHEMA_V2), (3, _SCHEMA_V3), (4, _SCHEMA_V4), (5, _SCHEMA_V5)]
 
 
 def _statements(sql: str):
@@ -924,12 +932,15 @@ def _load_quota(conn: sqlite3.Connection) -> dict:
     for source_id, identity in q("SELECT source_id, identity FROM quota_unresolved ORDER BY source_id, identity"):
         unresolved.setdefault(source_id, []).append(identity)
     probe = None
-    row = q("SELECT provider, model, variant, generation, session_id, turn_id, due_at, phase, submit_intent "
-            "FROM quota_probe WHERE id = 1").fetchone()
+    # Schema 1-4 read-only opens have no ``failures`` column: those rows read as 0 consecutive failures.
+    has_failures = any(column[1] == "failures" for column in q("PRAGMA table_info(quota_probe)"))
+    failures_sql = "failures" if has_failures else "0"
+    row = q("SELECT provider, model, variant, generation, session_id, turn_id, due_at, phase, submit_intent, "
+            f"{failures_sql} FROM quota_probe WHERE id = 1").fetchone()
     if row is not None:
-        p, m, v, gen, session, turn, due, phase, intent = row
+        p, m, v, gen, session, turn, due, phase, intent, failures = row
         probe = {"model": [p, m, v], "generation": gen, "session_id": session, "turn_id": turn,
-                 "due_at": due, "phase": phase, "submit_intent": intent}
+                 "due_at": due, "phase": phase, "submit_intent": intent, "failures": failures}
     state = {"schema": 1, "models": models, "sources": sources, "unresolved": unresolved,
              "probe": probe, "legacy_blocked": False}
     legacy = q("SELECT until, failures, recorded_at FROM quota_legacy WHERE id = 1").fetchone()
@@ -1534,13 +1545,15 @@ class Tx:
                 self.conn.execute("INSERT INTO quota_unresolved VALUES (?, ?)", (source_id, identity))
         probe = state.get("probe")
         if probe is not None:
-            if set(probe) - {"model", "generation", "session_id", "turn_id", "due_at", "phase", "submit_intent"}:
+            if set(probe) - {"model", "generation", "session_id", "turn_id", "due_at", "phase", "submit_intent",
+                             "failures"}:
                 raise ValueError("unknown quota probe fields")
             provider, model, variant = _triple(probe["model"])
-            self.conn.execute("INSERT INTO quota_probe VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            self.conn.execute("INSERT INTO quota_probe (id, provider, model, variant, generation, session_id, turn_id, "
+                              "due_at, phase, submit_intent, failures) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                               (provider, model, variant, probe["generation"], probe["session_id"],
                                probe["turn_id"], probe["due_at"], probe["phase"],
-                               int(probe.get("submit_intent", 0))))
+                               int(probe.get("submit_intent", 0)), int(probe.get("failures", 0))))
         blocked = bool(state.get("legacy_blocked"))
         if blocked != ("legacy" in state):
             raise ValueError("legacy_blocked must match the presence of the legacy record")
@@ -1946,6 +1959,10 @@ def import_globals(state_dir: Path, tx: "Tx", summary: dict) -> None:
             for record in state.get("models", {}).values():
                 if "pending_sources" not in record and ai_quota._pending(record):
                     record["pending_sources"] = [ai_quota.UNKNOWN_PENDING_SOURCE]
+            probe = state.get("probe")
+            if probe is not None and probe.get("phase") == "observe" and not probe.get("submit_intent"):
+                # Same rule as the schema 5 migration: nothing was sent, so the next attempt gets new identities.
+                probe.update(phase="idle", due_at=0.0)
             tx.save_quota(state)
         except ValueError as exc:
             raise ImportRefused(quota_path, f"quota state refused: {exc}") from exc

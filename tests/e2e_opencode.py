@@ -597,11 +597,14 @@ def _finish_native_execution(folder: Path, sid: str, step: dict) -> None:
     if terminal.get('stale'):
         terminal_at_ms = int((now - 3600) * 1000)
     model = terminal.get('model', {'providerID': 'fixture-provider', 'id': 'fixture-model'})
+    # `turn` names this terminal's turn; each real turn has its own message id, so a recovery turn that fails again
+    # is a new identity. Without it the id stays the session's (the legacy fixture, unchanged).
+    turn = terminal.get('turn', sid)
     _execution(folder, sid, 'failed' if terminal.get('outcome') == 'failed' else 'succeeded',
                reason=terminal.get('reason'), error=error)
-    message = {'id': 'msg_native_' + sid, 'type': 'assistant', 'model': model, 'finish': 'error',
+    message = {'id': 'msg_native_' + turn, 'type': 'assistant', 'model': model, 'finish': 'error',
                'time': {'created': now - 0.001, 'completed': now}, 'content': [], 'error': error}
-    idle = {'id': 'msg_idle_' + sid, 'type': 'idle', 'outcome': terminal.get('outcome', 'failed'),
+    idle = {'id': 'msg_idle_' + turn, 'type': 'idle', 'outcome': terminal.get('outcome', 'failed'),
             'error': error, 'time': {'created': terminal_at_ms}}
     def change(doc):
         session = doc['sessions'][sid]
@@ -669,6 +672,10 @@ def run_resume(folder: Path, opts: dict, prompt: str) -> int:
         lifetime = int(plan['root_active_polls'])
         _execution(folder, sid, 'started')
         _locked(folder, lambda doc: doc['sessions'][sid].update(active_polls=lifetime))
+    # Optional: this recovery turn ends with a native terminal on the root (a failed turn, a success or a stop),
+    # written exactly as a real execution ends. Plans without the key behave as before.
+    if plan.get('native_terminal'):
+        _execution(folder, sid, 'started')
     # Descendants spawned during this recovery turn belong to the SAME root session. Specs with a
     # snapshot_tree review the head this turn creates, so they are spawned after its actions.
     early, late = _split_descendants(plan.get('descendants', []))
@@ -677,6 +684,10 @@ def run_resume(folder: Path, opts: dict, prompt: str) -> int:
     pdir = agent.marker_project_dir(project)
     agent.perform_step(folder, pdir, project, {'actions': plan.get('actions', [])}, session['title'], None)
     _spawn(folder, session['location']['directory'], sid, late)
+    if plan.get('native_terminal'):
+        _finish_native_execution(folder, sid, {'native_terminal': plan['native_terminal']})
+    if plan.get('hang'):
+        time.sleep(60)  # the client process outlives its finished turn; the controller's deadline must stop it
     nonces = NONCE.findall(prompt)
     if len(nonces) != 1:
         raise Unmodelled('recovery prompt must carry exactly one completion nonce')

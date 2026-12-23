@@ -816,7 +816,7 @@ def resume_turn(session_id, marker, quota_context=None):
         )
 
     if quota_evidence(session_id, marker):
-        raise RuntimeError("Structured quota failure in owned session tree; pending cycle preserved")
+        raise RuntimeError("Structured AI execution failure in owned session tree; pending cycle preserved")
     log(
         "Recovery turn returned; waiting "
         "for project sessions to settle"
@@ -835,7 +835,7 @@ def finish_recovery(session_id, marker, quota_context=None):
         # past the already-reported failures; new terminal failures still stop it.
         current = quota_evidence(session_id, marker)
         if any(f"{row['session_id']}/{row['turn_id']}" not in observed_ids for row in current):
-            raise RuntimeError("New structured quota failure in owned session tree; pending cycle preserved")
+            raise RuntimeError("New structured AI execution failure in owned session tree; pending cycle preserved")
         saw_descendant = resume_turn(
             session_id,
             marker,
@@ -844,7 +844,7 @@ def finish_recovery(session_id, marker, quota_context=None):
         first_turn = False
         current = quota_evidence(session_id, marker)
         if any(f"{row['session_id']}/{row['turn_id']}" not in observed_ids for row in current):
-            raise RuntimeError("New structured quota failure in owned session tree; pending cycle preserved")
+            raise RuntimeError("New structured AI execution failure in owned session tree; pending cycle preserved")
 
         if not saw_descendant:
             break
@@ -1680,7 +1680,32 @@ def oracle_reviews(kind, number, head_tree):
 
 
 def _structured_quota_error(error):
-    return error.get("type") in QUOTA_ERROR_TYPES if isinstance(error, dict) else False
+    return isinstance(error, dict) and isinstance(error.get("type"), str) and error["type"] in QUOTA_ERROR_TYPES
+
+
+def _terminal_error_type(error):
+    """The native error type of a terminal failure; "unknown" when absent or without a non-empty string type."""
+    error_type = error.get("type") if isinstance(error, dict) else None
+    return error_type if isinstance(error_type, str) and error_type else "unknown"
+
+
+def _native_time(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _descendant_failure_recovers(root_state, child_idle):
+    """Whether a non-quota descendant failure would really lead to recovery.
+
+    ``root_state`` is (outcome, idle) of the settled root, or None while the root is still active or busy (no recovery
+    is due). A failed or interrupted root recovers; a succeeded root recovers only when it finished before the child
+    failed. A succeeded root whose idle time is at or after the child's terminal time handled the subagent itself.
+    """
+    if root_state is None:
+        return False
+    outcome, root_idle = root_state
+    if outcome in {"failed", "interrupted"}:
+        return True
+    return outcome == "succeeded" and root_idle < child_idle
 
 
 def _paid_admission(marker=None, evidence=None, attempt_id=None):
@@ -1930,6 +1955,7 @@ def quota_evidence(session_id, marker=None):
     seen = set()
     active = active_sessions()
     evidence = []
+    root_state = None  # (outcome, idle) of the root once it is settled; the root is visited before any descendant
     threshold = marker.get("last_resume", marker.get("started")) if isinstance(marker, dict) else None
     threshold_ms = threshold * 1000 if isinstance(threshold, (int, float)) and not isinstance(threshold, bool) else None
     while queue:
@@ -1943,6 +1969,12 @@ def quota_evidence(session_id, marker=None):
             raise RuntimeError("Quota evidence session is outside the managed project")
         if current != session_id and session.get("parentID") not in seen:
             raise RuntimeError("Quota evidence descendant has an unexpected parent")
+        if current == session_id:
+            root_times = session.get("time") if isinstance(session.get("time"), dict) else {}
+            root_idle, root_busy = root_times.get("idle"), root_times.get("busy")
+            root_settled = (current not in active and _native_time(root_idle) and root_idle > 0
+                            and (root_busy is None or (_native_time(root_busy) and root_busy <= root_idle)))
+            root_state = (session.get("outcome"), root_idle) if root_settled else None
         children = _paged_sessions(f"parentID={urllib.parse.quote(current, safe='')}&limit=100")
         for child in children:
             child_id = child.get("id")
@@ -2000,7 +2032,10 @@ def quota_evidence(session_id, marker=None):
         turn_rows = flattened[idle_index + 1:prior_idle]
         assistant = next((row for row in turn_rows if row.get("type") == "assistant"), None)
         error = terminal.get("error") or (assistant.get("error") if assistant else None)
-        if not _structured_quota_error(error):
+        error_type = _terminal_error_type(error)
+        # Every positively terminal failure is evidence. A non-quota failure of a descendant counts only when the
+        # settled root did not already handle it (quota types keep the descendant behaviour unchanged).
+        if not _structured_quota_error(error) and current != session_id and not _descendant_failure_recovers(root_state, idle):
             continue
         model = assistant.get("model") if assistant else None
         # An empty/malformed assistant ref must not mask a session-level explicit model.
@@ -2012,7 +2047,7 @@ def quota_evidence(session_id, marker=None):
         malformed_variant = isinstance(model, dict) and bool(model) and variant_of(model) is None
         provider_id, model_id, variant = identity if identity else (None, None, None)
         evidence.append({"session_id": current, "provider_id": provider_id,
-                         "model_id": model_id, "variant": variant, "error_type": error["type"],
+                         "model_id": model_id, "variant": variant, "error_type": error_type,
                          "turn_id": turn_id, "terminal_at": terminal_time,
                          "unresolved": identity is None and not malformed_variant,
                          "malformed_variant": malformed_variant})
@@ -2430,7 +2465,7 @@ def main():
         # A successful CLI exit or root outcome does not erase a failed owned child.
         # Leave the marker available to the controller before any reconciliation turn.
         if quota_evidence(session_id, marker):
-            raise RuntimeError("Structured quota failure in owned session tree; pending cycle preserved")
+            raise RuntimeError("Structured AI execution failure in owned session tree; pending cycle preserved")
 
         message_id = normal_completion(session_id, saw_descendant)
         if message_id:

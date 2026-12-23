@@ -11,6 +11,7 @@ import os
 import shutil
 import socket
 import socketserver
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -437,8 +438,28 @@ class StatusTest(unittest.TestCase):
         self.addCleanup(store.close)
         state = lc.project_state(views, now=5_000.0, quota_blocked=lc._quota_blocked(store))
         self.assertTrue(state.startswith('WAITING'), state)
-        self.assertIn('shared AI quota', state)
+        self.assertEqual(state, 'WAITING for the shared AI availability check (availability probe pending)')
         self.assertLessEqual(len(state), 200, 'the reason stays bounded')
+
+    def test_status_reads_the_shared_block_from_a_schema_four_database_without_upgrading_it(self):
+        """Issue #152: status of an installation whose database predates quota_probe.failures."""
+        self.seed_project('quota', {'kind': 'issue', 'number': 4, 'phase': 'code'})
+        db = self.target / 'state' / storage.DB_NAME
+        seed_quota(db, {
+            'schema': 1, 'models': {json.dumps(['p', 'x', 'default']): {'generation': 2, 'cleared': 1}},
+            'sources': {}, 'unresolved': {}, 'legacy_blocked': False,
+            'probe': {'model': ['p', 'x', 'default'], 'generation': 2, 'session_id': 's', 'turn_id': 't',
+                      'due_at': 9.0, 'phase': 'retry-wait', 'submit_intent': True, 'failures': 0}})
+        conn = sqlite3.connect(db)
+        conn.execute('ALTER TABLE quota_probe DROP COLUMN failures')
+        conn.execute('PRAGMA user_version = 4')
+        conn.commit()
+        conn.close()
+        text = '\n'.join(lc.status_lines(self.target, active=False))
+        self.assertIn('WAITING for the shared AI availability check', text)
+        conn = sqlite3.connect(db)
+        self.addCleanup(conn.close)
+        self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 4, 'status never migrates')
 
     def test_pending_marker_stays_running_and_is_documented_as_admitted_only(self):
         """Finding 7: a present marker is RUNNING. It is not claimed to observe OpenCode."""

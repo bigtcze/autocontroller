@@ -204,6 +204,53 @@ class ProbeAdapterTests(unittest.TestCase):
         got = self.reconcile()
         self.assertEqual((got['state'], got['outcome']), ('terminal', 'quota'))
 
+    def test_failed_execution_with_other_typed_error_is_other_with_typed_diagnostic(self):
+        self.finish('failed', {'type': 'provider.auth', 'message': 'key sk-secret-123 rejected'})
+        got = self.reconcile()
+        self.assertEqual((got['state'], got['outcome']), ('terminal', 'other'))
+        self.assertEqual(self.adapter.diagnostic, 'probe failed: provider.auth')
+        self.assertNotIn('sk-secret', self.adapter.diagnostic)
+
+    def test_failed_execution_with_unrecognized_type_is_other_with_generic_diagnostic(self):
+        self.finish('failed', {'type': 'bad type with spaces and secret-text'})
+        got = self.reconcile()
+        self.assertEqual((got['state'], got['outcome']), ('terminal', 'other'))
+        self.assertEqual(self.adapter.diagnostic, 'probe failed: unrecognized error')
+        self.assertNotIn('secret', self.adapter.diagnostic)
+
+    def test_failed_execution_with_overlong_type_is_other_with_generic_diagnostic(self):
+        self.finish('failed', {'type': 'x' * 65})
+        self.assertEqual(self.reconcile()['outcome'], 'other')
+        self.assertEqual(self.adapter.diagnostic, 'probe failed: unrecognized error')
+
+    def test_failed_execution_with_missing_type_is_other_not_uncertain(self):
+        self.finish('failed', {'status': 500})
+        got = self.reconcile()
+        self.assertEqual((got['state'], got['outcome']), ('terminal', 'other'))
+        self.assertEqual(self.adapter.diagnostic, 'probe failed: unrecognized error')
+
+    def test_failed_execution_with_non_string_type_is_other_not_uncertain(self):
+        self.finish('failed', {'type': 404})
+        got = self.reconcile()
+        self.assertEqual((got['state'], got['outcome']), ('terminal', 'other'))
+        self.assertEqual(self.adapter.diagnostic, 'probe failed: unrecognized error')
+
+    def test_rate_limit_is_quota_and_reports_its_typed_reason(self):
+        self.finish('failed', {'type': 'provider.rate-limit', 'status': 429})
+        self.assertEqual(self.reconcile()['outcome'], 'quota')
+        self.assertEqual(self.adapter.diagnostic, 'probe failed: provider.rate-limit')
+
+    def test_success_clears_the_diagnostic(self):
+        self.finish('failed', {'type': 'provider.auth'})
+        self.reconcile()
+        self.assertEqual(self.adapter.diagnostic, 'probe failed: provider.auth')
+        # A later reconcile of a successful turn clears the earlier failure reason: the success path never
+        # leaves a stale diagnostic behind. The failed log is replaced by a clean successful turn.
+        self.events, self.messages, self.inbox, self.prompts = [], [], [], []
+        self.finish()
+        self.assertEqual(self.reconcile()['state'], 'terminal')
+        self.assertIsNone(self.adapter.diagnostic)
+
     def test_old_quota_message_does_not_classify_current_failure(self):
         self.finish('failed', {'type': 'transport', 'status': 503})
         self.messages.append({'type': 'idle', 'id': 'msg_old', 'outcome': 'failed',

@@ -187,11 +187,38 @@ def json_read(path: Path, default=None):
         raise ControllerError(f"Invalid persistent state {path}: {exc}") from exc
 
 
+# Statuses after which a due submission waits for the normal cadence instead of ticking early. A submission that stays
+# due while the native reconcile is active, uncertain, draining or unavailable would otherwise reconcile every loop pass.
+QUOTA_NO_EARLY_TICK = frozenset({"active","uncertain","draining","terminal-uncertain","stale","state unavailable"})
+
+
+def shared_quota_step(quota, probe_adapter, *, next_check: float, now: float, allow_mutation,
+                      previous_status: str | None) -> tuple[float, str | None]:
+    """One shared AI availability tick of the main loop. Returns (next check time, status), status None when no tick ran.
+
+    The poll cadence always ticks. Between cadence times a tick runs early only when a probe submission is due and the
+    previous tick's status is not in QUOTA_NO_EARLY_TICK, so the first probe is not delayed by the cadence. Any state
+    error is reported as "state unavailable" and never escapes: the gate stays fail-closed in every admission path.
+    """
+    try:
+        cadence_due = now >= next_check
+        if not cadence_due and (previous_status in QUOTA_NO_EARLY_TICK or not quota.submission_due()):
+            return next_check, None
+        return now+QUOTA_POLL_SECONDS, quota.tick(probe_adapter,allow_mutation=allow_mutation)
+    except (OSError,ValueError,ControllerError,storage.StorageError,sqlite3.Error):
+        return now+QUOTA_POLL_SECONDS, "state unavailable"
+
+
 def quota_coordinator(state_home: Path, lock: threading.Lock,
                       legacy_model_resolver=None, release_model_resolver=None) -> ai_quota.QuotaCoordinator:
     return ai_quota.QuotaCoordinator(state_home/storage.DB_NAME,lock,
                                      legacy_model_resolver=legacy_model_resolver,
                                      release_model_resolver=release_model_resolver)
+
+
+def _sanitized_error_type(error_type) -> str:
+    """A native error type that is safe to print (bounded identifier characters), else "unrecognized"."""
+    return error_type if isinstance(error_type,str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}",error_type) else "unrecognized"
 
 
 def _split_model_ref(value) -> tuple[str,str] | None:
@@ -1670,6 +1697,9 @@ class ProjectWorker:
         self.interval=int(global_cfg.get("poll_seconds",300))
         self._renovate_scan_after=0.0  # monotonic; paces the AI-free Renovate scan during a quota block (issue #230)
         self.current=None
+        # Set by run_wrapper when its run's AI failure repeats an already-reported failure of the same root (the
+        # availability check had succeeded in between). Only such a repeat is a project-level failure.
+        self.repeated_ai_failure=False
         # Issue #162: model-stall monitor (started lazily while a marker exists), its throttle and per-connection
         # provider cache.
         self.stall=None
@@ -2002,7 +2032,7 @@ class ProjectWorker:
                 session,turn=row["session_id"],row["turn_id"]
                 identity=f"{session}/{turn}"
                 if (not all(isinstance(part,str) and part for part in (session,turn)) or
-                        row.get("error_type") not in ai_quota.QUOTA_ERROR_TYPES or
+                        not isinstance(row.get("error_type"),str) or not row["error_type"] or
                         type(row.get("malformed_variant", False)) is not bool):
                     raise ValueError("bad native quota evidence")
                 if row.get("malformed_variant"):
@@ -2028,7 +2058,10 @@ class ProjectWorker:
                 checkpoint["retry_same_task"]=True
                 self.save_checkpoint(checkpoint)
         if changed:
-            LOG.warning("%s: owned OpenCode quota failure; new AI work paused",self.name)
+            named=sorted({_sanitized_error_type(row["error_type"]) for row in evidence})
+            detail=f" ({', '.join(named)})" if named else ""
+            LOG.warning("%s: owned OpenCode AI execution failed%s; new AI work is paused until the availability check succeeds",
+                        self.name,detail)
         return observation
 
     def enforce_pending_deadline(self) -> int:
@@ -2120,6 +2153,9 @@ class ProjectWorker:
         except (ControllerError,storage.StorageError,sqlite3.Error):
             self.notice("pending-observation","OpenCode pending execution could not be verified; checkpoint retained")
             return True
+        if self.repeated_ai_failure and observation["state"] not in {"active","settled"}:
+            # A repeated project failure is a real retry: the caller records it once, and the checkpoint, marker and root stay.
+            return False
         return self.quota_blocked() or observation["state"] in {"active","settled","unresolved"}
 
     def prune_logs(self):
@@ -2452,7 +2488,7 @@ class ProjectWorker:
         """Say what is still blocked. Recovery never claims development resumed while a shared gate holds."""
         blockers=[]
         try:
-            if self.quota_blocked(): blockers.append("the shared AI quota is blocked")
+            if self.quota_blocked(): blockers.append("the shared AI availability check is pending")
             if drain_requested(self.state_home,self.lock_path): blockers.append("a live drain is requested")
             runtime=self.db.load_runtime(self.name)
             if runtime.get("unsafe_pgid"): blockers.append("an unsafe process group is pending")
@@ -2479,6 +2515,7 @@ class ProjectWorker:
 
     def run_wrapper(self,prompt:str,kind:str,number:int,phase:str="code",timeout_seconds:int|None=None)->tuple[int,str]:
         """One process group per cycle. Preserve wrapper checkpoint on termination."""
+        self.repeated_ai_failure=False
         if self.quota_blocked() or self.stop.is_set() or drain_requested(self.state_home,self.lock_path):
             return 75,"paid project dispatch deferred"
         if self.roles_unassigned_reason():
@@ -2526,6 +2563,10 @@ class ProjectWorker:
             instructions=learning.instruction(self.pdir,token)
             env["AUTOCONTROLLER_LEARNING_INSTRUCTIONS"]=instructions
             prompt+=instructions
+        # Failure identities already reported for this run's root before the spawn: the basis of the repeat test.
+        marker_before=self.marker() or {}
+        root_id=marker_before.get("session_id") if isinstance(marker_before.get("session_id"),str) else None
+        before=self.quota.project_failures(f"project:{self.name}",root_id) if root_id else frozenset()
         with logfile.open("w",encoding="utf-8") as output:
             os.chmod(logfile,0o600)
             oc_args = [sys.executable,self.wrapper,"run","--auto"]
@@ -2589,10 +2630,24 @@ class ProjectWorker:
                 self.stall_close()  # the owned execution ended: its event stream is no longer needed (issue #162)
             if self.global_cfg.get("_memory_runtime") is not None and not self.has_marker():
                 self.clear_memory_grant()
+            # A failed run reports its evidence before anything is counted. The first failure of a root closes the
+            # gate for its own verification and costs nothing; only a repeat of an already-reported failure is a
+            # project failure (flag). An observation that cannot be verified counts nothing.
+            observation_failed=False
+            if rc and stop_cause in (None,"deadline") and not self.stop.is_set() \
+                    and not drain_requested(self.state_home,self.lock_path) and self.has_marker():
+                try:
+                    self.observe_pending()
+                    new=(self.quota.project_failures(f"project:{self.name}",root_id)-before) if before else frozenset()
+                    self.repeated_ai_failure=bool(before) and bool(new)
+                except (ControllerError,storage.StorageError,sqlite3.Error) as exc:
+                    observation_failed=True
+                    LOG.warning("%s: AI failure observation not verified; nothing counted: %s",self.name,str(exc)[:200])
             # Only a turn the wrapper admitted is an attempt: it increments resume_attempts on the marker. A refusal
             # (quota evidence changed, root not stopped, API outage, live guard) changes nothing and counts nothing.
             if budgeted and self.resume_attempts()>attempts_before and not self.stop.is_set() \
-                    and not self.quota_blocked() and not drain_requested(self.state_home,self.lock_path):
+                    and not drain_requested(self.state_home,self.lock_path) and not observation_failed \
+                    and (not self.quota_blocked() or self.repeated_ai_failure):
                 self.count_recovery_attempt(kind,number,phase)
             if stop_cause=="stall" and (self.stop.is_set() or drain_requested(self.state_home,self.lock_path)):
                 # A stop or drain arrived while the group was being killed: the stall is not recovered here. The
@@ -3024,7 +3079,10 @@ class ProjectWorker:
         Only the deterministic evidence decides (an empty agent tail). The root is retired through the
         existing path; any failure keeps the marker and falls back to ordinary recovery.
         """
-        if not observed or observed["state"] != "stopped" or observed["evidence"]:
+        if not observed or observed["state"] != "stopped":
+            return False
+        # Quota evidence needs the availability check first; a generic AI failure does not keep a complete phase paid.
+        if any(row.get("error_type") in ai_quota.QUOTA_ERROR_TYPES for row in observed["evidence"]):
             return False
         if not self.code_evidence_complete(kind, number, pr):
             return False
@@ -4537,7 +4595,8 @@ class ProjectWorker:
                         self.quota.report_failures(source_id,[{"model":(provider_id,model_id,variant),
                                                                "terminal_id":terminal_id}],
                                                    resolves_legacy=True)
-                    raise ControllerError("release decision call hit structured provider quota")
+                    raise ControllerError("release decision call hit structured AI execution error "
+                                          f"{_sanitized_error_type(quota_error['error_type'])}")
                 raise ControllerError(f"release decision call failed rc={proc.returncode}")
             # stdout is JSONL; reconstruct only native text parts, preserving their exact text.
             text=self._decision_text(records)
@@ -4575,17 +4634,21 @@ class ProjectWorker:
 
     @staticmethod
     def _decision_quota_error(records: list[dict]) -> dict | None:
-        """Return a typed quota error tied to a single native CLI session, never text/stderr matches."""
+        """Return the last typed AI execution error of a single native CLI session, never text/stderr matches.
+
+        Any non-empty native error type counts. Mixed types inside one session are allowed; errors split across
+        sessions are not attributable and return None.
+        """
         errors=[]
         for row in records:
             error=row.get("error")
             session_id=row.get("sessionID")
             error_type=error.get("type") if isinstance(error,dict) else None
             if (row.get("type")=="error" and isinstance(session_id,str) and session_id
-                    and isinstance(error_type,str) and error_type in ai_quota.QUOTA_ERROR_TYPES):
+                    and isinstance(error_type,str) and error_type):
                 errors.append({"session_id":session_id,"error_type":error_type})
-        identities={(row["session_id"],row["error_type"]) for row in errors}
-        return errors[-1] if len(identities)==1 and errors else None
+        sessions={row["session_id"] for row in errors}
+        return errors[-1] if len(sessions)==1 else None
 
     def _decision_native_quota(self, scratch: Path, session_id: str, error_type: str,
                                pinned_model: str | None) -> tuple[str,str,str] | None:
@@ -6830,17 +6893,16 @@ def main():
             if stop.is_set(): break
             if full: next_memory_check=time.monotonic()+30
             # A candidate has no quota coordinator and runs no quota tick until activation.
-            if quota is not None and time.monotonic()>=next_quota_check:
-                next_quota_check=time.monotonic()+QUOTA_POLL_SECONDS
-                try:
-                    quota_status=quota.tick(probe_adapter,allow_mutation=probe_mutation_allowed)
-                except (OSError,ValueError,ControllerError,storage.StorageError,sqlite3.Error):
-                    # The gate is independently fail-closed in every admission path.
-                    quota_status="state unavailable"
-                if quota_status!=previous_quota_status:
-                    # One line per transition; the adapter diagnostic is a fixed, sanitized reason.
-                    reason=getattr(probe_adapter,"diagnostic",None)
-                    LOG.info("shared OpenCode quota: %s%s",quota_status,f" ({reason})" if reason else "")
+            if quota is not None:
+                next_quota_check,quota_status=shared_quota_step(quota,probe_adapter,next_check=next_quota_check,
+                                                                now=time.monotonic(),allow_mutation=probe_mutation_allowed,
+                                                                previous_status=previous_quota_status)
+                if quota_status is not None:
+                    if quota_status!=previous_quota_status:
+                        # One line per transition; the adapter diagnostic is a fixed, sanitized reason.
+                        reason=getattr(probe_adapter,"diagnostic",None)
+                        LOG.info("shared AI availability: %s%s",quota_status,f" ({reason})" if reason else "")
+                    # Every tick updates the status, so the next early-tick decision and the log see the last tick.
                     previous_quota_status=quota_status
             if any(not t.is_alive() for t in threads):
                 raise ControllerError("A worker exited unexpectedly")

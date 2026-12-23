@@ -31,7 +31,9 @@ probe succeeds for that model:
   model_id, variant)`` triple. The controller passes the model its paid agent resolves to; a
   resolver that returns nothing, is malformed or raises leaves the block in place.
 
-Quota errors reattempt the same native session after 60 seconds.
+Quota and technical failures wait a capped, consecutive-failure backoff (see
+:attr:`QuotaCoordinator.RETRY_DELAYS`). Each new attempt after a confirmed wait, after a
+success that moves on, or on leaving idle uses a fresh native session ID and turn ID.
 """
 from __future__ import annotations
 
@@ -204,7 +206,8 @@ def _validate_state(raw: Any, *, legacy_ok: bool = True) -> dict:
     if probe is not None and (not isinstance(probe, dict) or
             not isinstance(probe.get("model"), list) or len(probe["model"]) != 3 or
             not isinstance(probe.get("session_id"), str) or not probe["session_id"] or
-            not isinstance(probe.get("turn_id"), str) or not probe["turn_id"]):
+            not isinstance(probe.get("turn_id"), str) or not probe["turn_id"] or
+            ("failures" in probe and (type(probe["failures"]) is not int or probe["failures"] < 0))):
         raise ValueError("invalid probe state shape")
     return raw
 
@@ -312,7 +315,11 @@ def _parse_model(key: str) -> Model:
 class QuotaCoordinator:
     """Persistent model quota reports plus one serialized native probe turn."""
 
+    # Pacing after a submit/preflight exception (not a confirmed failure; never counted).
     RETRY_SECONDS = 60.0
+    # Capped backoff for confirmed quota/technical failures, indexed by consecutive failures (the
+    # last entry applies to every later failure). Counted once on entry to a wait phase; reset on success.
+    RETRY_DELAYS = (60.0, 120.0, 240.0, 480.0, 600.0)
 
     def __init__(self, db_path, lock: threading.Lock,
                  *, clock: Callable[[], float] = time.time,
@@ -332,6 +339,15 @@ class QuotaCoordinator:
         # Release-decision identities are attributed only from the decision agent's own model,
         # never from the paid orchestrator/project resolver above.
         self.release_model_resolver = release_model_resolver
+
+    @classmethod
+    def _retry_delay(cls, failures: int) -> float:
+        return cls.RETRY_DELAYS[min(max(int(failures), 1), len(cls.RETRY_DELAYS)) - 1]
+
+    def _fresh_identities(self, current: dict) -> None:
+        """Rotate both native identities for a brand-new probe attempt (never for uncertain or active turns)."""
+        current["session_id"] = self.session_id_factory()
+        current["turn_id"] = self.turn_id_factory()
 
     def _db(self) -> storage.Store:
         with self._store_lock:
@@ -521,6 +537,39 @@ class QuotaCoordinator:
         with self.lock, _file_lock(self.path):
             return _blocked_state(self._read())
 
+    def submission_due(self) -> bool:
+        """Read-only: whether the next tick would reach a fresh submit (no adapter call, no mutation).
+
+        True only when a model is pending and the probe is idle/absent or waiting past its due time
+        with no persisted submit intent. Pending-submit with intent, a live wait, or a clear gate is False.
+        """
+        with self.lock, _file_lock(self.path):
+            state = self._read()
+        pending = any(_pending(record) for record in state.get("models", {}).values())
+        if not pending:
+            return False
+        probe = state.get("probe")
+        if probe is None:
+            return True
+        due = float(probe.get("due_at", 0)) <= self.clock()
+        if probe.get("phase") in ("retry-wait", "technical-wait"):
+            # A confirmed failure keeps the persisted intent of the turn that failed; only the wait's due time counts.
+            return due
+        if probe.get("submit_intent"):
+            return False
+        return due
+
+    def project_failures(self, source_id: str, attempt_id: str) -> frozenset[str]:
+        """Identities (including malformed) recorded for this source's current attempt; empty otherwise."""
+        if not isinstance(source_id, str) or not source_id or not isinstance(attempt_id, str) or not attempt_id:
+            return frozenset()
+        with self.lock, _file_lock(self.path):
+            state = self._read()
+        record = state.get("sources", {}).get(source_id)
+        if not isinstance(record, dict) or record.get("attempt") != attempt_id:
+            return frozenset()
+        return frozenset(record.get("identities", {})) | frozenset(record.get("malformed", []))
+
     def models(self) -> list[Model]:
         with self.lock, _file_lock(self.path):
             state = self._read()
@@ -655,7 +704,7 @@ class QuotaCoordinator:
                 probe = {"model": json.loads(key), "generation": int(record["generation"]),
                          "session_id": self.session_id_factory(),
                          "turn_id": self.turn_id_factory(), "due_at": 0.0,
-                         "phase": "observe", "submit_intent": False}
+                         "phase": "observe", "submit_intent": False, "failures": 0}
                 state["probe"] = probe
                 mark()
             elif probe.get("phase") == "idle":
@@ -664,7 +713,8 @@ class QuotaCoordinator:
                 key, record = pending[0]
                 probe["model"] = json.loads(key)
                 probe["generation"] = int(record["generation"])
-                probe["turn_id"] = self.turn_id_factory()
+                # Leaving idle is a new attempt: a persisted idle row from an earlier release rotates both IDs too.
+                self._fresh_identities(probe)
                 probe["phase"] = "observe"
                 probe["submit_intent"] = False
                 probe["due_at"] = 0.0
@@ -696,9 +746,12 @@ class QuotaCoordinator:
             with self.lock, _file_lock(self.path), self._rmw() as (state, mark):
                 current = state.get("probe")
                 if current and current.get("session_id") == session_id and current.get("turn_id") == turn_id:
-                    current["session_id"] = self.session_id_factory()
-                    current["turn_id"] = self.turn_id_factory()
-                    current["due_at"] = 0.0
+                    self._fresh_identities(current)
+                    # A loss during a confirmed-failure wait keeps the wait: the schedule and the failure run
+                    # survive the new identities, so the next submit still waits for the original due_at.
+                    # A loss of a pending-submit turn (no confirmed failure) stays immediately retryable.
+                    if current.get("phase") not in ("retry-wait", "technical-wait"):
+                        current["due_at"] = 0.0
                     current["phase"] = "observe"
                     current["submit_intent"] = False
                     mark()
@@ -724,18 +777,20 @@ class QuotaCoordinator:
                         record["pending_sources"] = []
                     pending = [(key, item) for key, item in state.get("models", {}).items()
                                if int(item.get("generation", 0)) > int(item.get("cleared", 0))]
+                    # A verified success ends the failure run for the backoff schedule.
+                    current["failures"] = 0
                     if pending:
                         next_key, next_record = pending[0]
                         current["model"] = json.loads(next_key)
                         current["generation"] = int(next_record["generation"])
-                        current["turn_id"] = self.turn_id_factory()
+                        self._fresh_identities(current)
                         current["due_at"] = 0.0
                         current["phase"] = "observe"
                         current["submit_intent"] = False
                     else:
                         current["phase"] = "idle"
                         current["generation"] = 0
-                        current["turn_id"] = self.turn_id_factory()
+                        self._fresh_identities(current)
                         current["due_at"] = 0.0
                         current["submit_intent"] = False
                     mark()
@@ -746,16 +801,19 @@ class QuotaCoordinator:
                     if not current or current.get("session_id") != session_id or current.get("turn_id") != turn_id:
                         return "stale"
                     if current.get("phase") == "retry-wait":
+                        # Repeated ticks in the wait neither count nor move due_at.
                         if self.clock() < float(current.get("due_at", 0)):
                             return "retry-wait"
-                        # Same session, next deterministic message/turn identity.
-                        current["turn_id"] = self.turn_id_factory()
+                        # The wait is over: the next attempt is a new session and turn.
+                        self._fresh_identities(current)
                         current["due_at"] = 0.0
                         current["phase"] = "observe"
                         current["submit_intent"] = False
                         mark()
                         return "retry-ready"
-                    current["due_at"] = self.clock() + self.RETRY_SECONDS
+                    # Entry into the wait counts one consecutive confirmed failure.
+                    current["failures"] = int(current.get("failures", 0)) + 1
+                    current["due_at"] = self.clock() + self._retry_delay(current["failures"])
                     current["phase"] = "retry-wait"
                     mark()
                 return "quota-wait"
@@ -769,13 +827,14 @@ class QuotaCoordinator:
                     if current.get("phase") == "technical-wait":
                         if self.clock() < float(current.get("due_at", 0)):
                             return "technical-wait"
-                        current["turn_id"] = self.turn_id_factory()
+                        self._fresh_identities(current)
                         current["due_at"] = 0.0
                         current["phase"] = "observe"
                         current["submit_intent"] = False
                         mark()
                         return "retry-ready"
-                    current["due_at"] = self.clock() + self.RETRY_SECONDS
+                    current["failures"] = int(current.get("failures", 0)) + 1
+                    current["due_at"] = self.clock() + self._retry_delay(current["failures"])
                     current["phase"] = "technical-wait"
                     mark()
                 return "technical-wait"

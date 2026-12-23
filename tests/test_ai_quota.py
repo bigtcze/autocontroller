@@ -313,32 +313,32 @@ class QuotaTests(unittest.TestCase):
         self.assertEqual(self.coordinator.tick(self.adapter), "cleared")
         self.assertTrue(self.coordinator.blocked())
 
-    def test_repeated_quota_reuses_session_with_new_id_after_60_seconds(self):
+    def test_repeated_quota_starts_a_fresh_session_and_turn_after_the_first_backoff(self):
         self.coordinator.report_failures("project:one", [{"model": self.model, "terminal_id": "idle-1"}])
         self.assertEqual(self.coordinator.tick(self.adapter), "submitted")
         original = self.adapter.submissions[-1]
         self.adapter.finish(original, "quota")
         self.assertEqual(self.coordinator.tick(self.adapter), "quota-wait")
         self.assertEqual(self.coordinator.tick(self.adapter), "retry-wait")
-        self.now[0] += 60
+        self.now[0] += 60  # RETRY_DELAYS[0]: the first confirmed quota failure waits 60 s
         self.assertEqual(self.coordinator.tick(self.adapter), "retry-ready")
         self.assertEqual(self.coordinator.tick(self.adapter), "submitted")
         retried = self.adapter.submissions[-1]
-        self.assertEqual(retried[1], original[1])
+        self.assertNotEqual(retried[1], original[1])
         self.assertNotEqual(retried[2], original[2])
 
-    def test_technical_terminal_uses_bounded_delay_same_session(self):
+    def test_technical_terminal_uses_bounded_delay_and_fresh_session(self):
         self.coordinator.report_failures("project:one", [{"model": self.model, "terminal_id": "idle-1"}])
         self.coordinator.tick(self.adapter)
         original = self.adapter.submissions[-1]
         self.adapter.finish(original, "other")
         self.assertEqual(self.coordinator.tick(self.adapter), "technical-wait")
         self.assertEqual(self.coordinator.tick(self.adapter), "technical-wait")
-        self.now[0] += 60
+        self.now[0] += 60  # RETRY_DELAYS[0]: the first confirmed technical failure waits 60 s
         self.assertEqual(self.coordinator.tick(self.adapter), "retry-ready")
         self.assertEqual(self.coordinator.tick(self.adapter), "submitted")
         retry = self.adapter.submissions[-1]
-        self.assertEqual(retry[1], original[1])
+        self.assertNotEqual(retry[1], original[1])
         self.assertNotEqual(retry[2], original[2])
 
     def test_coalesces_same_model_serializes_distinct_models(self):
@@ -912,6 +912,288 @@ class QuotaTests(unittest.TestCase):
     def _admission(self):
         with paid_admission(self.path) as allowed:
             return allowed
+
+
+class RetryBackoffTests(unittest.TestCase):
+    """Issue #152 slice A: capped consecutive-failure backoff and fresh identities per attempt."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / "state" / storage.DB_NAME
+        self.path.parent.mkdir(parents=True)
+        storage.create_database(self.path, origin="fresh")
+        self.store = Store(self.path)
+        self.lock = threading.Lock()
+        self.now = [1000.0]
+        self.ids = iter(range(1, 1000))
+
+        def session_id():
+            return "ses_" + str(next(self.ids))
+
+        def turn_id():
+            return "msg_" + str(next(self.ids))
+
+        self.session_id = session_id
+        self.turn_id = turn_id
+        self.coordinator = QuotaCoordinator(
+            self.path, self.lock, clock=lambda: self.now[0], session_id_factory=session_id,
+            turn_id_factory=turn_id)
+        self.adapter = Adapter()
+        self.model = ("provider", "model-a", "default")
+
+    def _start(self):
+        self.coordinator.report_failures("project:one", [{"model": self.model, "terminal_id": "idle-1"}])
+        self.assertEqual(self.coordinator.tick(self.adapter), "submitted")
+        return self.adapter.submissions[-1]
+
+    def _probe(self):
+        return self.store.read(self.path)["probe"]
+
+    def _wait_out(self, delay):
+        self.now[0] += delay
+        self.assertEqual(self.coordinator.tick(self.adapter), "retry-ready")
+        self.assertEqual(self.coordinator.tick(self.adapter), "submitted")
+        return self.adapter.submissions[-1]
+
+    def test_consecutive_failures_follow_the_capped_backoff_sequence_with_mixed_outcomes(self):
+        # quota, other (provider.auth), interrupted, quota, other, quota: 60,120,240,480,600,600.
+        outcomes = ["quota", "other", "interrupted", "quota", "other", "quota"]
+        expected = [60.0, 120.0, 240.0, 480.0, 600.0, 600.0]
+        submission = self._start()
+        sessions, turns = [submission[1]], [submission[2]]
+        for position, (outcome, delay) in enumerate(zip(outcomes, expected, strict=True), start=1):
+            self.adapter.finish(submission, outcome)
+            wait = "quota-wait" if outcome == "quota" else "technical-wait"
+            self.assertEqual(self.coordinator.tick(self.adapter), wait)
+            self.assertEqual(self._probe()["failures"], position)
+            self.assertEqual(self._probe()["due_at"] - self.now[0], delay)
+            # Repeated ticks inside the wait neither count nor move due_at.
+            self.assertIn(self.coordinator.tick(self.adapter), {"retry-wait", "technical-wait"})
+            self.assertEqual(self._probe()["due_at"] - self.now[0], delay)
+            submission = self._wait_out(delay)
+            sessions.append(submission[1])
+            turns.append(submission[2])
+        self.assertEqual(len(set(sessions)), len(outcomes) + 1, "every attempt has its own session")
+        self.assertEqual(len(set(turns)), len(outcomes) + 1, "every attempt has its own turn")
+
+    def test_no_second_submit_while_the_turn_is_active_or_uncertain(self):
+        submission = self._start()
+        self.assertEqual(self.coordinator.tick(self.adapter), "active")
+        self.adapter.sessions[submission[1]][submission[2]] = {"state": "uncertain"}
+        for _ in range(3):
+            self.assertEqual(self.coordinator.tick(self.adapter), "uncertain")
+        # Time passing does not make an uncertain turn safe to resend: the same identities stay, no new submit.
+        self.now[0] += 10 ** 6
+        self.assertEqual(self.coordinator.tick(self.adapter), "uncertain")
+        self.assertEqual(self.adapter.submissions, [submission])
+
+    def test_restart_mid_wait_keeps_failures_due_at_and_identities(self):
+        submission = self._start()
+        self.adapter.finish(submission, "quota")
+        self.assertEqual(self.coordinator.tick(self.adapter), "quota-wait")
+        before = self._probe()
+        restarted = QuotaCoordinator(self.path, threading.Lock(), clock=lambda: self.now[0],
+                                     session_id_factory=self.session_id, turn_id_factory=self.turn_id)
+        self.assertEqual(restarted.tick(self.adapter), "retry-wait")
+        after = self._probe()
+        for key in ("failures", "due_at", "session_id", "turn_id", "phase"):
+            self.assertEqual(after[key], before[key], key)
+        self.assertEqual(after["failures"], 1)
+
+    def test_restart_after_submit_intent_does_not_resubmit_an_active_turn(self):
+        submission = self._start()
+        restarted = QuotaCoordinator(self.path, threading.Lock(), clock=lambda: self.now[0],
+                                     session_id_factory=self.session_id, turn_id_factory=self.turn_id)
+        self.assertEqual(restarted.tick(self.adapter), "active")
+        self.assertEqual(self.adapter.submissions, [submission])
+
+    def test_restart_after_submit_intent_does_not_resubmit_an_uncertain_turn(self):
+        submission = self._start()
+        self.adapter.sessions[submission[1]][submission[2]] = {"state": "uncertain"}
+        restarted = QuotaCoordinator(self.path, threading.Lock(), clock=lambda: self.now[0],
+                                     session_id_factory=self.session_id, turn_id_factory=self.turn_id)
+        for _ in range(2):
+            self.assertEqual(restarted.tick(self.adapter), "uncertain")
+        self.now[0] += 10 ** 6
+        self.assertEqual(restarted.tick(self.adapter), "uncertain")
+        self.assertEqual(self.adapter.submissions, [submission])
+        self.assertEqual(self._probe()["session_id"], submission[1])
+        self.assertEqual(self._probe()["turn_id"], submission[2])
+
+    def test_wait_phase_loss_keeps_the_original_due_time_and_resumes_the_sequence(self):
+        # A confirmed quota failure (60 s), then its session is deleted during the wait. The rotation must not
+        # bypass the backoff: no submit before the original due_at, exactly one submit with fresh ids after it,
+        # and the next failure continues the sequence at 120 s.
+        submission = self._start()
+        self.adapter.finish(submission, "quota")
+        self.assertEqual(self.coordinator.tick(self.adapter), "quota-wait")
+        original_due = self._probe()["due_at"]
+        self.assertEqual(original_due - self.now[0], 60.0)
+        self.adapter.sessions[submission[1]] = {submission[2]: {"state": "missing"}}
+        self.assertEqual(self.coordinator.tick(self.adapter), "recreated")
+        self.assertEqual(self._probe()["failures"], 1)
+        self.assertEqual(self._probe()["due_at"], original_due)
+        self.assertNotEqual((self._probe()["session_id"], self._probe()["turn_id"]),
+                            (submission[1], submission[2]))
+        self.assertEqual(len(self.adapter.submissions), 1)
+        self.now[0] += 59.0
+        self.assertEqual(self.coordinator.tick(self.adapter), "retry-wait")
+        self.assertEqual(len(self.adapter.submissions), 1)
+        self.now[0] += 1.0
+        # The loss left the probe in observe with the original due_at: the first tick at or after it submits once.
+        self.assertEqual(self.coordinator.tick(self.adapter), "submitted")
+        self.assertEqual(len(self.adapter.submissions), 2)
+        resumed = self.adapter.submissions[-1]
+        self.assertNotEqual(resumed[1], submission[1])
+        self.assertNotEqual(resumed[2], submission[2])
+        self.adapter.finish(resumed, "quota")
+        self.assertEqual(self.coordinator.tick(self.adapter), "quota-wait")
+        self.assertEqual(self._probe()["failures"], 2)
+        self.assertEqual(self._probe()["due_at"] - self.now[0], 120.0)
+
+    def test_pending_submit_loss_without_a_confirmed_failure_stays_immediately_retryable(self):
+        # A real loss of a pending-submit turn (no confirmed failure yet) keeps today's immediate retry.
+        submission = self._start()
+        self.adapter.sessions[submission[1]] = {submission[2]: {"state": "missing"}}
+        self.assertEqual(self.coordinator.tick(self.adapter), "recreated")
+        self.assertEqual(self._probe()["due_at"], 0.0)
+        self.assertEqual(self._probe()["failures"], 0)
+        self.assertEqual(self.coordinator.tick(self.adapter), "submitted")
+        self.assertEqual(len(self.adapter.submissions), 2)
+        self.assertNotEqual(self.adapter.submissions[-1][1], submission[1])
+        self.assertNotEqual(self.adapter.submissions[-1][2], submission[2])
+
+    def test_idle_rotation_uses_a_new_session_after_the_previous_success(self):
+        submission = self._start()
+        self.adapter.finish(submission, "succeeded", response_provider=self.model[0],
+                            response_model=self.model[1], response_variant=self.model[2],
+                            response_turn_id=submission[2])
+        self.assertEqual(self.coordinator.tick(self.adapter), "cleared")
+        self.assertEqual(self._probe()["phase"], "idle")
+        idle_session = self._probe()["session_id"]
+        self.assertNotEqual(idle_session, submission[1])
+        self.assertNotEqual(self._probe()["turn_id"], submission[2])
+        # A new report leaves idle: the new attempt uses a session different from the successful one.
+        self.coordinator.report_failures("project:one", [{"model": self.model, "terminal_id": "idle-2"}])
+        self.assertEqual(self.coordinator.tick(self.adapter), "submitted")
+        after_idle = self.adapter.submissions[-1]
+        self.assertNotEqual(after_idle[1], submission[1])
+        self.assertNotEqual(after_idle[1], idle_session)
+        self.assertNotEqual(after_idle[2], submission[2])
+
+    def test_verified_success_resets_the_backoff_to_the_first_delay(self):
+        submission = self._start()
+        self.adapter.finish(submission, "quota")
+        self.coordinator.tick(self.adapter)
+        self.coordinator.tick(self.adapter)
+        self.assertEqual(self._probe()["failures"], 1)
+        submission = self._wait_out(60.0)
+        self.adapter.finish(submission, "quota")
+        self.assertEqual(self.coordinator.tick(self.adapter), "quota-wait")
+        self.assertEqual(self._probe()["failures"], 2)
+        self.assertEqual(self._probe()["due_at"] - self.now[0], 120.0)
+        submission = self._wait_out(120.0)
+        self.adapter.finish(submission, "succeeded", response_provider=self.model[0],
+                            response_model=self.model[1], response_variant=self.model[2],
+                            response_turn_id=submission[2])
+        self.assertEqual(self.coordinator.tick(self.adapter), "cleared")
+        self.assertEqual(self._probe()["failures"], 0)
+        self.assertEqual(self._probe()["phase"], "idle")
+        # The next failure after the success starts again at the first delay.
+        self.coordinator.report_failures("project:one", [{"model": self.model, "terminal_id": "idle-2"}])
+        submission = self._start_after_idle()
+        self.adapter.finish(submission, "quota")
+        self.coordinator.tick(self.adapter)
+        self.assertEqual(self._probe()["failures"], 1)
+        self.assertEqual(self._probe()["due_at"] - self.now[0], 60.0)
+
+    def _start_after_idle(self):
+        self.assertEqual(self.coordinator.tick(self.adapter), "submitted")
+        return self.adapter.submissions[-1]
+
+    def test_generation_bump_during_wait_does_not_reset_or_shorten_the_schedule(self):
+        submission = self._start()
+        self.adapter.finish(submission, "quota")
+        self.coordinator.tick(self.adapter)
+        before = self._probe()
+        self.coordinator.report_failures("project:two", [{"model": self.model, "terminal_id": "idle-9"}])
+        after = self._probe()
+        self.assertEqual(after["failures"], before["failures"])
+        self.assertEqual(after["due_at"], before["due_at"])
+        self.assertEqual(after["session_id"], before["session_id"])
+        self.assertEqual(self.coordinator.tick(self.adapter), "retry-wait")
+
+    def test_two_pending_models_are_serialized_with_clean_sessions(self):
+        other = ("provider", "model-b", "default")
+        self.coordinator.report_failures("project:one", [
+            {"model": self.model, "terminal_id": "idle-1"},
+            {"model": other, "terminal_id": "idle-2"},
+        ])
+        self.assertEqual(self.coordinator.tick(self.adapter), "submitted")
+        first = self.adapter.submissions[-1]
+        self.adapter.finish(first, "succeeded", response_provider=self.model[0],
+                            response_model=self.model[1], response_variant=self.model[2],
+                            response_turn_id=first[2])
+        self.assertEqual(self.coordinator.tick(self.adapter), "cleared")
+        self.assertEqual(self.coordinator.tick(self.adapter), "submitted")
+        second = self.adapter.submissions[-1]
+        self.assertEqual(second[0], other)
+        self.assertNotEqual(second[1], first[1])
+        self.assertNotEqual(second[2], first[2])
+        self.assertEqual(len(self.adapter.submissions), 2)
+
+    def test_several_projects_reporting_the_same_model_submit_once(self):
+        self.coordinator.report_failures("project:one", [{"model": self.model, "terminal_id": "idle-1"}])
+        self.coordinator.report_failures("project:two", [{"model": self.model, "terminal_id": "idle-2"}])
+        self.coordinator.report_failures("project:three", [{"model": self.model, "terminal_id": "idle-3"}])
+        self.assertEqual(self.coordinator.tick(self.adapter), "submitted")
+        self.assertEqual(self.coordinator.tick(self.adapter), "active")
+        self.assertEqual(len(self.adapter.submissions), 1)
+
+    def test_submission_due_truth_table(self):
+        self.assertFalse(self.coordinator.submission_due())  # no pending model
+        self.coordinator.report_failures("project:one", [{"model": self.model, "terminal_id": "idle-1"}])
+        self.assertTrue(self.coordinator.submission_due())  # pending, probe absent
+        submission = self._start()  # now pending-submit with a persisted submit intent
+        self.assertFalse(self.coordinator.submission_due())  # active turn: intent set, not due
+        self.adapter.finish(submission, "quota")
+        self.coordinator.tick(self.adapter)
+        self.assertFalse(self.coordinator.submission_due())  # retry-wait, due in the future
+        self.now[0] += 60
+        self.assertTrue(self.coordinator.submission_due())  # retry-wait with due_at <= clock
+        self.assertEqual(self.coordinator.tick(self.adapter), "retry-ready")
+        self.assertTrue(self.coordinator.submission_due())  # idle-equivalent observe with no intent
+        self.assertEqual(self.coordinator.tick(self.adapter), "submitted")
+        self.assertFalse(self.coordinator.submission_due())  # intent now persisted
+        self.adapter.finish(self.adapter.submissions[-1], "succeeded", response_provider=self.model[0],
+                            response_model=self.model[1], response_variant=self.model[2],
+                            response_turn_id=self.adapter.submissions[-1][2])
+        self.assertEqual(self.coordinator.tick(self.adapter), "cleared")
+        self.assertFalse(self.coordinator.submission_due())  # clear gate: nothing pending
+
+    def test_submission_due_is_false_for_unresolved_or_legacy_without_a_pending_model(self):
+        self.coordinator.report_unresolved("project:one", "att-1", ["ses_unknown"])
+        self.assertFalse(self.coordinator.submission_due())
+        self.assertEqual(self.coordinator.tick(self.adapter), "blocked")
+
+    def test_project_failures_reports_identities_only_for_the_current_attempt(self):
+        self.assertEqual(self.coordinator.project_failures("project:one", "att-1"), frozenset())
+        self.coordinator.report_project_observation("project:one", "att-1",
+                                                    [{"model": self.model, "terminal_id": "t1"}],
+                                                    ["t-unknown"], malformed=["t-bad"])
+        self.assertEqual(self.coordinator.project_failures("project:one", "att-1"),
+                         frozenset({"t1", "t-unknown", "t-bad"}))
+        self.assertEqual(self.coordinator.project_failures("project:one", "att-2"), frozenset())
+        self.assertEqual(self.coordinator.project_failures("project:two", "att-1"), frozenset())
+
+    def test_failures_validation_rejects_negative_bool_and_non_int(self):
+        self._start()  # a probe row exists to carry the failures field
+        for bad in (-1, True, "1", 1.5):
+            state = self.store.read(self.path)
+            state["probe"] = {**state["probe"], "failures": bad}
+            with self.assertRaises(ValueError):
+                ai_quota.validate_state(state, legacy_ok=False)
 
 
 if __name__ == "__main__":

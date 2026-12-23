@@ -423,6 +423,186 @@ class RealWrapperNativeQuotaTests(RealWrapperBase):
         self.assertEqual(self.gh.project_status('example-owner/1', issue), 'In Progress')
 
 
+class AiFailureCallerTests(RealWrapperBase):
+    """Issue #152 item 4 through the REAL callers: one_iteration (selection and code) and _cycle (repair).
+
+    Only the agent is the fake OpenCode. run_wrapper, the wrapper, the coordinator, the probe and each caller's rc branch
+    run unmodified. A recovery turn that fails again is a native terminal with its own turn id (the fake's `turn` key).
+    """
+
+    AUTH = {'type': 'provider.auth', 'message': 'bad key'}
+    MODEL = ('fixture-provider', 'fixture-model', 'default')
+
+    def _fail_turn(self, turn):
+        return {'outcome': 'failed', 'error': self.AUTH, 'turn': turn}
+
+    def _probe_success(self):
+        """The availability check: a submitted probe is verified successful, so the gate opens for this model."""
+        worker = self.world.worker('alpha')
+        probe = RealWrapperNativeQuotaTests.Probe(self.MODEL, 'turn-probe')
+        self.assertEqual(worker.quota.tick(probe), 'submitted')
+        probe.terminal = True
+        self.assertEqual(worker.quota.tick(probe), 'cleared')
+        self.assertFalse(self.world.worker('alpha').quota_blocked())
+
+    def _retry_entry(self, key='issue:1'):
+        return self.world.worker('alpha').retry_map().get(key)
+
+    def _count(self):
+        return int((self.world.worker('alpha').recovery_record() or {}).get('count', 0))
+
+    def test_code_phase_first_failure_costs_nothing_then_repeat_after_probe_is_one_retry(self):
+        self.world.add_project('alpha', R, 1)
+        issue = self.gh.add_issue(R, title='Feature A', body='a', project='example-owner/1', status='Backlog')
+        self.world.script('alpha', [
+            {'output': f'AUTOCONTROLLER_SELECT_ISSUE #{issue}'},
+            {'output': 'OpenCode failed', 'rc': 78, 'native_terminal': self._fail_turn('msg_first')}])
+        self.drive('alpha', 2)  # selection, then the code run whose root fails with provider.auth
+        root = self.sessions('code')[0]['session_id']
+
+        # First failure: the gate closes, but the failure costs nothing.
+        self.assertTrue(self.world.worker('alpha').quota_blocked())
+        self.assertIsNone(self._retry_entry(), 'the first failure records no retry')
+        self.assertEqual(self._count(), 0, 'the first failure is not counted')
+        self.assertTrue(self.pending_marker().exists(), 'the marker is kept')
+        self.assertEqual(json.loads(self.pending_marker().read_text())['session_id'], root)
+        self.assertTrue(self.checkpoint().get('retry_same_task'), 'the checkpoint is kept for the same root')
+
+        # The availability check succeeds; the same root is resumed and fails again with a new turn.
+        self._probe_success()
+        self.expire_retries('alpha')
+        self.world.script_resume('alpha', 'code', [{'native_terminal': self._fail_turn('msg_second')}])
+        code_sessions_before = len(self.sessions('code'))
+        self.drive('alpha', 1)
+
+        retry = self._retry_entry()
+        self.assertIsNotNone(retry, 'the repeat records exactly one retry')
+        self.assertEqual(retry['failures'], 1)
+        self.assertEqual(self._count(), 1, 'the repeat is one counted recovery attempt')
+        self.assertEqual(json.loads(self.pending_marker().read_text())['session_id'], root, 'same marker and root')
+        self.assertEqual(len(self.sessions('code')), code_sessions_before, 'no handoff: no new session')
+        self.assertEqual(self.checkpoint()['kind'], 'issue')
+        self.assertTrue(self.world.worker('alpha').quota_blocked(), 'the gate is closed again for the new failure')
+
+        # Before the retry's until, one_iteration admits nothing.
+        resumes_before = len(self.rows('resume'))
+        self.world.script_resume('alpha', 'code', [{}])
+        self.drive('alpha', 1)
+        self.assertEqual(len(self.rows('resume')), resumes_before, 'no admission before the retry until')
+
+        # The second availability check succeeds; after the retry's until, the same root resumes.
+        self._probe_success()
+        self.expire_retries('alpha')
+        self.world.script_resume('alpha', 'code', [{}])
+        self.drive('alpha', 1)
+        self.assertEqual(len(self.rows('resume')), resumes_before + 1, 'after expiry the same root resumes once')
+        self.assertEqual(self.rows('resume')[-1]['session_id'], root)
+
+    def test_repeat_that_ends_by_the_cycle_deadline_is_exactly_one_retry(self):
+        self.world.add_project('alpha', R, 1)
+        issue = self.gh.add_issue(R, title='Feature T', body='t', project='example-owner/1', status='Backlog')
+        self.world.script('alpha', [
+            {'output': f'AUTOCONTROLLER_SELECT_ISSUE #{issue}'},
+            {'output': 'OpenCode failed', 'rc': 78, 'native_terminal': self._fail_turn('msg_first')}])
+        self.drive('alpha', 2)
+        root = self.sessions('code')[0]['session_id']
+        self.assertIsNone(self._retry_entry(f'issue:{issue}'))
+
+        self._probe_success()
+        self.expire_retries('alpha')
+        # The resumed turn fails natively, but its client process hangs until the real cycle deadline stops it.
+        self.world.script_resume('alpha', 'code', [{'native_terminal': self._fail_turn('msg_second'), 'hang': True}])
+        self.world.cycle_timeout_seconds = 10
+        self.drive('alpha', 1)
+        self.world.cycle_timeout_seconds = 60
+
+        self.assertEqual([row['session_id'] for row in self.rows('resume') if row['phase'] == 'code'], [root])
+        retry = self._retry_entry(f'issue:{issue}')
+        self.assertIsNotNone(retry, 'the repeat that timed out records a retry')
+        self.assertIn('OpenCode exit 124', retry['reason'])
+        self.assertEqual(retry['failures'], 1)
+        self.assertEqual(self._count(), 1, 'the repeat is one counted recovery attempt')
+        self.assertEqual(json.loads(self.pending_marker().read_text())['session_id'], root, 'the marker is kept')
+        self.assertEqual(self.checkpoint()['number'], issue)
+        self.assertTrue(self.world.worker('alpha').quota_blocked(), 'the new failure closes the gate again')
+
+    def test_selection_first_failure_costs_nothing_and_repeat_is_exactly_one_retry(self):
+        self.world.add_project('alpha', R, 1)
+        issue = self.gh.add_issue(R, title='Feature S', body='s', project='example-owner/1', status='Backlog')
+        self.world.script('alpha', [{'output': 'selection failed', 'rc': 78,
+                                     'native_terminal': self._fail_turn('msg_sel_first')}])
+        self.drive('alpha', 1)
+        self.assertIsNone(self._retry_entry('selection:0'), 'the first selection failure records no retry')
+        self.assertEqual(self._count(), 0)
+        self.assertTrue(self.pending_marker().exists())
+
+        self._probe_success()
+        self.expire_retries('alpha')
+        self.world.script_resume('alpha', 'selection', [{'native_terminal': self._fail_turn('msg_sel_second')}])
+        self.drive('alpha', 1)
+        retry = self._retry_entry('selection:0')
+        self.assertIsNotNone(retry, 'the repeated selection failure records one retry')
+        self.assertEqual(retry['failures'], 1)
+        # Selection is not a budgeted recovery phase (RECOVERY_PHASES is code and repair), so it writes no count.
+        self.assertEqual(self._count(), 0, 'selection is not a counted recovery phase')
+        self.assertEqual(self.gh.project_status('example-owner/1', issue), 'Backlog', 'selection never got a task')
+
+
+class AiFailureRepairCallerTests(RealWrapperBase):
+    """Issue #152 item 4c: the repair caller (_cycle, phase repair) records one retry for a repeat, none for a first failure.
+
+    A seeded `repair` checkpoint reaches the real repair branch with no GitHub reads stubbed; the fake agent answers the
+    repair run, and the caller's own rc rule (`if not self.wrapper_failed(): self.retry(...)`) runs unmodified.
+    """
+
+    AUTH = {'type': 'provider.auth', 'message': 'bad key'}
+    MODEL = ('fixture-provider', 'fixture-model', 'default')
+
+    def _fail_turn(self, turn):
+        return {'outcome': 'failed', 'error': self.AUTH, 'turn': turn}
+
+    def _seed_repair(self, pr_number):
+        worker = self.world.worker('alpha')
+        cdb.seed_checkpoint(worker, {'kind': 'issue', 'number': 5, 'url': 'https://github.com/example-owner/alpha/issues/5',
+                                     'phase': 'repair', 'pr_number': pr_number, 'repairing': True,
+                                     'retry_same_task': True, 'started': 1.0})
+
+    def _probe_success(self):
+        worker = self.world.worker('alpha')
+        probe = RealWrapperNativeQuotaTests.Probe(self.MODEL, 'turn-probe')
+        self.assertEqual(worker.quota.tick(probe), 'submitted')
+        probe.terminal = True
+        self.assertEqual(worker.quota.tick(probe), 'cleared')
+        self.assertFalse(self.world.worker('alpha').quota_blocked())
+
+    def _count(self):
+        return int((self.world.worker('alpha').recovery_record() or {}).get('count', 0))
+
+    def test_repair_first_failure_costs_nothing_and_repeat_is_exactly_one_retry(self):
+        self.world.add_project('alpha', R, 1)
+        pr = self.gh.add_pr(R, title='Repair main', body='Autocontroller-Repair-For: #5', head_sha='a' * 40,
+                            head_ref='autocontroller/repair-5', user='example-owner')
+        self._seed_repair(pr)
+        self.world.script('alpha', [{'output': 'repair failed', 'rc': 78,
+                                     'native_terminal': self._fail_turn('msg_rep_first')}])
+        self.drive('alpha', 1)  # the real _cycle repair branch: the repair run fails with provider.auth
+        self.assertIsNone(self.world.worker('alpha').retry_map().get('issue:5'),
+                          'the first repair failure records no retry')
+        self.assertEqual(self._count(), 0, 'the first repair failure is not counted')
+        self.assertTrue(self.pending_marker().exists(), 'the repair marker is kept')
+        self.assertEqual(self.checkpoint()['phase'], 'repair', 'the repair checkpoint is kept')
+
+        self._probe_success()
+        self.expire_retries('alpha')
+        self.world.script_resume('alpha', 'repair', [{'native_terminal': self._fail_turn('msg_rep_second')}])
+        self.drive('alpha', 1)
+        retry = self.world.worker('alpha').retry_map().get('issue:5')
+        self.assertIsNotNone(retry, 'the repeated repair failure records one retry')
+        self.assertEqual(retry['failures'], 1)
+        self.assertEqual(self._count(), 1, 'the repeat is one counted repair attempt')
+        self.assertEqual(self.checkpoint()['phase'], 'repair', 'the repair checkpoint is kept')
+
+
 class PreAdmissionEvidenceRereadTests(RealWrapperBase):
     """Fresh native rows must name exactly the observed identities before any paid spawn."""
 
