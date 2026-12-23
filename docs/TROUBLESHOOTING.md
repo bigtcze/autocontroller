@@ -149,6 +149,7 @@ A persistent isolation or route-check failure is logged as `shared AI availabili
 - `Provider route differs from a project location`: Compare the project's provider or model-level endpoint, deployment ID and selected connection with the probe's. A matching catalog ID alone is not sufficient.
 - `Model route identity cannot be verified` or `Integration connection identity cannot be verified`: OpenCode did not provide an unambiguous deployment or connection identity.
 - `Provider route scope is unavailable`: A project still has pending evidence but is no longer enabled or configured. Re-enable it until its evidence clears. Cleared reports from disabled projects do not block later probes.
+- `Selected probe model is unavailable`: OpenCode no longer lists the model whose failure was reported. A successful probe of another model does not clear that report, so new AI work stays paused in all projects. Keep the failed model configured until its report clears, or make it available again.
 - `Probe plugin inventory does not match the allowlist` or `Cannot verify probe configuration source`: Check ambient OpenCode configuration for a plugin, MCP server or agent the probe cannot isolate.
 - `managed runtime refuses mcp entries ast_grep` (or `task`): a hand-edited managed config has an MCP server under a reserved name. Rename it in `mcp.servers` (for example to `ast-grep-local`) or remove it, then restart the runtime. See the "Upgrading from a hand-edited mcp.ast_grep entry" note in [RUNTIME.md](RUNTIME.md).
 

@@ -353,6 +353,8 @@ class SameRootRecoveryBudgetTests(unittest.TestCase):
                 cdb.seed_marker(worker.state_home,worker.name,marker)
             return self._Exited(1)
         def fake_run(argv,**kw):
+            if '--observe-pending' in argv:
+                return subprocess.CompletedProcess(argv,0,self.STOPPED,'')
             if '--retire-timed-out-root' in argv:
                 self.retires.append(argv)
                 cdb.release_marker(worker.state_home,worker.name)  # the wrapper removes the marker only after a verified retire
@@ -366,6 +368,8 @@ class SameRootRecoveryBudgetTests(unittest.TestCase):
         return prompts[-1]
 
     retire_refused=False
+    # After a failed run the controller asks the wrapper for the root's state: stopped, without any AI failure evidence.
+    STOPPED=json.dumps({'state':'stopped','evidence':[],'text':''})
 
     def _identity(self):
         """The owned checkpoint without its revision: what the task identity assertions compare."""
@@ -388,6 +392,8 @@ class SameRootRecoveryBudgetTests(unittest.TestCase):
                 cdb.seed_marker(worker.state_home,worker.name,marker)
             return self._Exited(1)
         def fake_run(argv,**kw):
+            if '--observe-pending' in argv:
+                return subprocess.CompletedProcess(argv,0,self.STOPPED,'')
             if '--retire-timed-out-root' in argv:
                 self.retires.append(argv)
                 if self.retire_refused:

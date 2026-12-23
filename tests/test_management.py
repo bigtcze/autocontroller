@@ -2692,7 +2692,7 @@ class ModelCatalogTests(ProviderRuntimeFixture):
         with self.assertRaises(mgmt.LifecycleRefusal) as caught:
             self.refresh()
         self.assertIsInstance(caught.exception, mgmt.ManagementError)
-        self.assertIn('controller.db is at schema 3, not 4', str(caught.exception))
+        self.assertIn(f'controller.db is at schema 3, not {storage.SCHEMA_VERSION}', str(caught.exception))
         self.assertEqual(self.db.read_bytes(), before)
 
     def test_custom_model_writes_the_verified_shape_and_the_provider_stays_configured(self):
