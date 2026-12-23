@@ -7,7 +7,11 @@ mise run ci                       # = syntax + lint (Ruff, pinned) + test
 mise run lint                     # ruff check (config: ruff.toml)
 bash scripts/check-syntax.sh      # py_compile all Python, bash -n, JSON validation
 bash scripts/offline-tests.sh     # full unittest suite, hermetic
+bash scripts/offline-tests.sh settled  # one static group (scripts/test-groups.txt), same environment
 ```
+
+Groups are whole modules, balanced from measured CI module times. Each CI `tests` job runs one group;
+`rest` is every test module not named in a group.
 
 `scripts/offline-tests.sh` requires Python ≥ 3.11, uses a temporary `HOME` and
 Git config, removes GitHub/provider tokens, and puts failing shims for `gh`,
@@ -50,8 +54,9 @@ Git config, removes GitHub/provider tokens, and puts failing shims for `gh`,
   `config.example.json` globals matching the controller's defaults, CI/release
   images digest-pinned with a Renovate docker manager, and `mise.toml` pinning
   ruff with `ci` running lint, and absence of personal paths/tokens.
-- **CI matrix**: `.github/workflows/regression.yml` runs syntax checks and
-  `mise run ci` (the one full hermetic suite on every PR and `main` push). Each
+- **CI matrix**: `.github/workflows/regression.yml` runs syntax checks, one `tests` job per
+  group in `scripts/test-groups.txt` (together the full hermetic suite on every PR and `main` push),
+  and `mise run lint` plus `mise run web`. Each
   of `debian:12`, `debian:13`, `ubuntu:24.04`, `ubuntu:26.04` containers
   (digest-pinned; Renovate maintains the digests) runs the lightweight
   compatibility smoke `scripts/compat-smoke.sh` as an unprivileged user. Release

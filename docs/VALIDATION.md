@@ -12,8 +12,8 @@ Target: Debian 12, Debian 13, Ubuntu 24.04 LTS and Ubuntu 26.04 LTS, amd64 only,
 
 The `required` check (`.github/workflows/required.yml` → `regression.yml`) runs:
 
-- Syntax: byte-compilation of all Python files, `bash -n` of shell scripts, JSON validation; Ruff lint (version pinned in `mise.toml`, config in `ruff.toml`) in the `mise ci` job.
-- One full hermetic run per PR and `main` push: `mise run ci` on the GitHub runner (syntax, lint and `scripts/offline-tests.sh`, the full offline regression suite with an isolated HOME and blocking shims).
+- Syntax: byte-compilation of all Python files, `bash -n` of shell scripts, JSON validation; Ruff lint (version pinned in `mise.toml`, config in `ruff.toml`) in the `lint and web` job.
+- One full hermetic run per PR and `main` push: one `tests` job per static group in `scripts/test-groups.txt` on GitHub runners, which together cover every `tests/test_*.py` module once (`scripts/offline-tests.sh GROUP`, the same isolated HOME and blocking shims as the full `scripts/offline-tests.sh`). Groups are balanced from measured CI module times.
 - A lightweight compatibility smoke (`scripts/compat-smoke.sh`) as an unprivileged user in clean `debian:12`, `debian:13`, `ubuntu:24.04` and `ubuntu:26.04` containers with the distribution `python3` (the containers are pinned to image digests, maintained by Renovate). It checks the Python version, imports the runtime modules, runs `--help` on the controller and onboarding entry points, and validates `config.example.json` as a template. It does not repeat the full suite.
 - Before a release, `release.yml` qualification runs the full offline suite in all four containers (`regression.yml` with `full: true`).
 - Repository contract checks: bootstrap contract files, workflow safety (no `pull_request_target`, no secrets, pinned actions, aggregate gate), `config.example.json` globals matching the controller's defaults, CI/release images digest-pinned with a Renovate docker manager, mise pinning ruff with `ci` running lint, no personal paths or tokens.

@@ -66,9 +66,11 @@ They fail with that command when it is missing.
 `scripts/offline-tests.sh` runs `python3 -m unittest discover -s tests -v`
 with an isolated temporary `HOME`, no GitHub/provider tokens and blocking shims
 for `gh`, `opencode`, `systemctl`, `systemd-run`, `loginctl`, `sudo`, `curl` and `engram`.
+`scripts/offline-tests.sh GROUP` runs one static group from `scripts/test-groups.txt`
+in the same environment (for example `bash scripts/offline-tests.sh settled`).
 CI (`.github/workflows/required.yml` → `regression.yml`) runs the syntax checks,
-`mise run ci` on the hosted runner (the one full hermetic suite on every PR and
-`main` push) and a lightweight compatibility smoke (`scripts/compat-smoke.sh`) in
+one `tests` job per group (together the full hermetic suite on every PR and
+`main` push), `mise run lint` and `mise run web`, and a lightweight compatibility smoke (`scripts/compat-smoke.sh`) in
 clean Debian 12/13 and Ubuntu 24.04/26.04 containers. The containers are pinned
 to image digests that Renovate maintains. The aggregate check `required` must be
 green. Release qualification (`release.yml` → `regression.yml` with `full: true`)

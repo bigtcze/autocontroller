@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Lightweight compatibility smoke for each distribution image (PR and main). Not the full suite:
-# the full hermetic run happens once on the runner (`mise run ci`) and in release qualification.
+# the full hermetic run happens on the runners (one `tests` job per group in scripts/test-groups.txt) and in release qualification.
 # Checks that the distribution python3 is >= 3.11, that the runtime modules import without side
 # effects, that the safe CLI entry points answer --help, and that config.example.json validates.
 # Isolated like offline-tests.sh: temporary HOME, no credentials, blocking shims. Fails nonzero on any problem.

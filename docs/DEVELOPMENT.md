@@ -22,11 +22,12 @@ mise run lint                 # Ruff only (version pinned in mise.toml; config i
 mise run web                  # web GUI: npm ci, npm ls (tree matches manifests), TypeScript check, Vitest, production build (Node pinned in mise.toml; dev/CI only)
 bash scripts/check-syntax.sh  # syntax checks without mise (no Ruff lint)
 bash scripts/offline-tests.sh # offline test suite without mise (needs python3 >= 3.11, bash, git)
+bash scripts/offline-tests.sh settled  # one static test group, same environment (names in scripts/test-groups.txt)
 ```
 
 Without `mise`, you can run the syntax checks and the test suite, but not Ruff. Ruff needs `mise run lint` or a pinned `ruff`. The first `mise` tool install needs network access. The test suite itself runs offline.
 
-`scripts/offline-tests.sh` runs `python3 -m unittest discover -s tests -v` with:
+`scripts/offline-tests.sh` with no argument runs `python3 -m unittest discover -s tests -v`. With a group name (`settled`, `active`, `real-runtime`, `onboarding-web` or `rest`) it runs only that group's modules, verbose, with the same test ids. The groups are whole modules in `scripts/test-groups.txt`; `rest` is every other `tests/test_*.py`. They are balanced from measured CI module times. The script rejects an unknown group or extra arguments before running anything. Each run uses:
 
 - an isolated temporary `HOME`;
 - no GitHub or provider tokens;
@@ -38,7 +39,7 @@ The tests use a simulated GitHub and Engram backend, and mostly a simulated Open
 
 | Suite | Where it runs | What it covers |
 | --- | --- | --- |
-| Regression (`tests/`) | Every PR and `main` push, via `mise run ci` | Controller, lifecycle, release policy, onboarding and repository contracts, against simulated services |
+| Regression (`tests/`) | Every PR and `main` push, as CI test groups (`scripts/test-groups.txt`) | Controller, lifecycle, release policy, onboarding and repository contracts, against simulated services |
 | Real OpenCode E2E (`tests/test_real_runtime_e2e.py`) | Inside the regression suite; CI installs the exact pinned packages first | The real pinned OpenCode through the managed launcher and the real safe wrapper, against a local model fixture. See [RUNTIME.md](RUNTIME.md#test-coverage) |
 | End-to-end (`tests/test_e2e_*.py`) | Inside the regression suite | The real controller against stateful GitHub and agent doubles, through the real safe wrapper and `memory.cli()`. See [E2E_TESTING.md](E2E_TESTING.md) |
 | Onboarding simulation | Inside the regression suite | The real `onboarding.py` against fake `gh`, the stand-in managed launcher and `systemctl`, including fault injection. See [ONBOARDING_TESTING.md](ONBOARDING_TESTING.md) |

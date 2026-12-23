@@ -7,6 +7,8 @@ clock/sleep are virtual. No gh, systemctl, network or real HOME is touched.
 """
 from __future__ import annotations
 
+import atexit
+import copy
 import hashlib
 import json
 import os
@@ -236,30 +238,65 @@ class FakeGitHub:
         return self.tags.get(tag)
 
 
+_TEMPLATE: dict = {}  # process-wide pristine state, stored only after a successful build (see World._template)
+
+
 class World:
     def __init__(self):
-        self._tmp = tempfile.TemporaryDirectory(prefix='lifecycle-world-')
+        template = self._template()
+        self._tmp = tempfile.TemporaryDirectory(prefix='lifecycle-world-')  # after the template: no leak if it fails
         base = Path(self._tmp.name)
+        # Private copies: shutil.copytree copies bytes and modes (copy2), keeps symlinks as links and never hardlinks.
         self.install = base / 'install'
         self.src_repo = base / 'source'
         self.dist = base / 'dist'
-        for path in (self.install, self.src_repo):
-            path.mkdir(mode=0o700)
+        shutil.copytree(template['install'], self.install, symlinks=True)
+        shutil.copytree(template['source'], self.src_repo, symlinks=True)
+        shutil.copytree(template['dist'], self.dist, symlinks=True)
         self.state_dir = self.install / 'state'
-        self.state_dir.mkdir(mode=0o700)
         self.clock = FakeClock()
         self.service = FakeService(self.install)
         self.transient_states: dict[str, str] = {}  # decision 1: per-transient-unit ActiveState (default inactive)
         self.on_sleep = None  # optional test hook, called on every virtual sleep
-        git(self.src_repo, 'init', '-q', '-b', 'main')
-        self.commits = {}
-        self.archives_by_sha: dict[str, bytes] = {}  # every fake runtime archive this World built, by SHA256
-        for tag, text in (('v1.0.0', 'one'), ('v1.1.0', 'two')):
-            self.commits[tag] = self._commit(text)
+        self.commits = copy.deepcopy(template['commits'])
+        self.archives_by_sha: dict[str, bytes] = dict(template['archives_by_sha'])  # bytes are immutable
         self.gh = FakeGitHub(self.src_repo, self.dist, self.archives_by_sha)
-        for tag, commit in self.commits.items():
-            self.gh.publish(tag, commit)
-        self.install_version('v1.0.0', self.commits['v1.0.0'])
+        self.gh.releases = copy.deepcopy(template['releases'])
+        self.gh.tags = dict(template['tags'])
+
+    @staticmethod
+    def _template() -> dict:
+        """Build the pristine v1.0.0 (installed) and v1.1.0 state once per process; every World copies it.
+
+        The template is built the first time any World is created, through the same code the tests use, so a
+        World's state is the same as a fresh build. A failed build leaves nothing in _TEMPLATE, so the next World
+        tries again in a new directory. Each attempt's directory is removed at exit.
+        """
+        if 'install' in _TEMPLATE:
+            return _TEMPLATE
+        tmp = tempfile.TemporaryDirectory(prefix='lifecycle-template-')
+        atexit.register(tmp.cleanup)
+        base = Path(tmp.name)
+        install, src_repo, dist = base / 'install', base / 'source', base / 'dist'
+        for path in (install, src_repo):
+            path.mkdir(mode=0o700)
+        (install / 'state').mkdir(mode=0o700)
+        builder = World.__new__(World)  # the build helpers are methods; this instance is never handed to a test
+        builder.install, builder.src_repo, builder.dist = install, src_repo, dist
+        builder.state_dir = install / 'state'
+        builder.service = FakeService(install)
+        git(src_repo, 'init', '-q', '-b', 'main')
+        builder.commits = {}
+        builder.archives_by_sha = {}
+        for tag, text in (('v1.0.0', 'one'), ('v1.1.0', 'two')):
+            builder.commits[tag] = builder._commit(text)
+        builder.gh = FakeGitHub(src_repo, dist, builder.archives_by_sha)
+        for tag, commit in builder.commits.items():
+            builder.gh.publish(tag, commit)
+        builder.install_version('v1.0.0', builder.commits['v1.0.0'])
+        _TEMPLATE.update(install=install, source=src_repo, dist=dist, commits=builder.commits,
+                         archives_by_sha=builder.archives_by_sha, releases=builder.gh.releases, tags=builder.gh.tags)
+        return _TEMPLATE
 
     def cleanup(self):
         self._tmp.cleanup()
