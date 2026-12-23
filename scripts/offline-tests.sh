@@ -74,6 +74,10 @@ cd -- "$ROOT"
 if [[ $# -eq 0 ]]; then
   python3 -m unittest discover -s tests -v
 else
-  # Same test ids as discovery (`test_x.Class.test_y`): tests/ is on sys.path, as discovery puts it there.
-  PYTHONPATH="$ROOT/tests" python3 -m unittest -v "${GROUP_MODULES[@]}"
+  # Same test ids and verbosity as discovery (`test_x.Class.test_y`). tests/ is put at the front of sys.path inside
+  # this process only, as discovery does; PYTHONPATH is never exported, so child processes see the same environment
+  # as in the full run. unittest.main exits non-zero on failures, import errors and zero tests.
+  python3 -c 'import sys, unittest
+sys.path.insert(0, sys.argv.pop(1))
+unittest.main(module=None, argv=["unittest", "-v", *sys.argv[1:]])' "$ROOT/tests" "${GROUP_MODULES[@]}"
 fi
