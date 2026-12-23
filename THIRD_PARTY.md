@@ -69,7 +69,7 @@ per-package list for the GUI. At the time of writing it covers 28 packages, all 
 - `@fontsource/inter` 5.3.2 and `@fontsource/jetbrains-mono` 5.3.1: SIL Open Font License 1.1
   (Inter: https://github.com/rsms/inter; JetBrains Mono: https://github.com/JetBrains/JetBrainsMono).
   Their OFL texts are in that same file.
-- `lucide-react` 1.94.0: ISC License.
+- `lucide-react` 1.96.0: ISC License.
 - `tslib` 2.9.1: 0BSD.
 
 Fonts are self-hosted; the GUI loads no fonts from a remote origin. No npm license text is duplicated under
