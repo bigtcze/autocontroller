@@ -300,8 +300,18 @@ def bundle_doc(tag: str, commit: str, files: dict[str, bytes]) -> dict:
         'runtime': runtime,
         'web_requirements': {'sha256': hashlib.sha256(files[WEB_REQUIREMENTS]).hexdigest(),
                              'pins': _web_requirement_pins(files[WEB_REQUIREMENTS])},
-        'web_dist': {'files': len(web), 'sha256': hashlib.sha256(_manifest_text(web)).hexdigest()},
+        'web_dist': {'files': len(web), 'sha256': _web_dist_digest(web)},
     }
+
+
+def _web_dist_digest(web: dict[str, bytes]) -> str:
+    """SHA256 of the sorted web/dist/** manifest: the one digest BUNDLE.json and `web-digest` both report."""
+    return hashlib.sha256(_manifest_text(web)).hexdigest()
+
+
+def web_dist_digest(web_dist: str | Path) -> str:
+    """The digest BUNDLE.json records for this compiled GUI, computed from the directory without building an archive."""
+    return _web_dist_digest({name: data for name, (_, data) in web_dist_files(web_dist).items()})
 
 
 def release_files(repo: Path, tag: str, commit: str,
@@ -817,6 +827,8 @@ def main(argv: list[str] | None = None) -> int:
     b.add_argument('--commit', required=True)
     b.add_argument('--out', required=True)
     b.add_argument('--web-dist', help='compiled frontend (web/dist) required when the commit declares the web dir')
+    w = sub.add_parser('web-digest')
+    w.add_argument('--web-dist', required=True)
     v = sub.add_parser('verify')
     v.add_argument('--dist', required=True)
     v.add_argument('--tag', required=True)
@@ -842,6 +854,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == 'build':
             paths = build(args.repo, args.tag, args.commit, args.out, args.web_dist)
             print(paths['sums'].read_text(encoding='utf-8'), end='')
+            return 0
+        if args.command == 'web-digest':
+            print(web_dist_digest(args.web_dist))
             return 0
         if args.command == 'verify':
             verify(args.dist, args.tag, args.commit)

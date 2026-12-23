@@ -5,18 +5,35 @@ gates (`needs:`), least-privilege job scopes, job timeouts, checkout credential 
 and the four distribution images. Job keys are read from the workflow, so a new job is
 covered by the timeout and permission checks without editing this file.
 """
+import os
 import re
+import subprocess
+import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 
+import release_artifacts as ra
+import release_fixture
 from test_repository_contracts import job_block, needs_of, run_bodies, workflow_text
 
 ROOT = Path(__file__).resolve().parents[1]
 IMAGES = ('debian:12', 'debian:13', 'ubuntu:24.04', 'ubuntu:26.04')
+NPM_TOOLING = re.compile(r'\b(npm|npx|node|mise)\b')
 
 
 def job_keys(text):
     return re.findall(r'(?m)^  ([A-Za-z0-9_-]+):$', text.split('\njobs:\n', 1)[1])
+
+
+def steps(block):
+    """The step items of a job block (each without its leading `- `); the first element is the job's header."""
+    return re.split(r'(?m)^      - ', block)
+
+
+def code_lines(block):
+    """A job's YAML minus full-line comments: a comment may name npm, but the job must not run it."""
+    return '\n'.join(line for line in block.splitlines() if not line.strip().startswith('#'))
 
 
 class ReleaseWorkflowTests(unittest.TestCase):
@@ -74,14 +91,15 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertIn('release_artifacts.py verify', scripts)
         self.assertIn('cmp "$first/SHA256SUMS" "$dir/SHA256SUMS"', scripts)  # reproducible rebuild
 
-    def test_artifacts_job_has_no_write_scope_and_exports_only_a_digest(self):
+    def test_artifacts_job_has_no_write_scope_and_exports_only_digests(self):
         block = job_block(self.text, 'artifacts')
         self.assertIn('contents: read', block)
         outputs = re.search(r'(?m)^    outputs:\n((?:      \S.*\n?)+)', block)
         self.assertIsNotNone(outputs, 'artifacts job has no outputs block')
         self.assertEqual([line.split(':', 1)[0].strip() for line in outputs.group(1).splitlines() if line.strip()],
-                         ['sha256'])
+                         ['sha256', 'web_sha256'])
         self.assertIn('steps.digest.outputs.sha256', outputs.group(1))
+        self.assertIn('steps.digest.outputs.web_sha256', outputs.group(1))
 
     def test_publish_waits_for_qualify_and_artifacts(self):
         self.assertEqual(needs_of(job_block(self.text, 'publish')), {'qualify', 'artifacts'})
@@ -92,6 +110,58 @@ class ReleaseWorkflowTests(unittest.TestCase):
         scripts = '\n'.join(run_bodies(block))
         self.assertIn('release_artifacts.py build', scripts)
         self.assertIn('[[ "$actual" != "$EXPECTED_SHA256" ]]', scripts)
+
+    def test_no_job_with_contents_write_runs_npm_node_or_mise(self):
+        # Only publish holds contents: write, and it runs no package manager or Node tooling. Full-line comments may
+        # name them; the job's code, including every `uses:`, may not.
+        writers = [job for job in self.jobs if 'contents: write' in job_block(self.text, job)]
+        self.assertEqual(writers, ['publish'])
+        for job in writers:
+            with self.subTest(job=job):
+                self.assertIsNone(NPM_TOOLING.search(code_lines(job_block(self.text, job))))
+
+    def test_artifacts_builds_and_uploads_the_gui_that_publish_downloads_and_verifies(self):
+        artifacts = job_block(self.text, 'artifacts')
+        scripts = '\n'.join(run_bodies(artifacts))
+        self.assertIn('npm ci --no-audit --no-fund --ignore-scripts', scripts)
+        self.assertIn('npm run build', scripts)
+        self.assertIn('release_artifacts.py web-digest --web-dist web/dist', scripts)
+        upload = steps(artifacts)[-1]
+        self.assertEqual(sum('actions/upload-artifact@' in step for step in steps(artifacts)), 1)
+        self.assertIn('actions/upload-artifact@', upload)
+        self.assertIn('name: web-dist', upload)
+        self.assertIn('path: web/dist', upload)
+        self.assertIn('if-no-files-found: error', upload)
+        self.assertIn('overwrite: true', upload)
+
+        publish = job_block(self.text, 'publish')
+        self.assertIn('actions/download-artifact@', publish)
+        self.assertIn('name: web-dist', publish)
+        self.assertIn('path: ${{ runner.temp }}/web-dist', publish)
+        self.assertIn('EXPECTED_WEB_SHA256: ${{ needs.artifacts.outputs.web_sha256 }}', publish)
+        verify = publish.index('name: Verify the compiled GUI against the artifacts job digest')
+        self.assertLess(publish.index('actions/download-artifact@'), verify)
+        self.assertLess(verify, publish.index('release_artifacts.py build'))
+        self.assertIn('--web-dist "$RUNNER_TEMP/web-dist"', publish)
+
+    def test_publish_gui_verification_refuses_missing_malformed_and_different_digests(self):
+        # Runs the step's own run: body with bash against a real dist, so the digest check is exercised as written.
+        step = next(s for s in steps(job_block(self.text, 'publish'))
+                    if s.startswith('name: Verify the compiled GUI against the artifacts job digest\n'))
+        body = textwrap.dedent(run_bodies(step)[0].split('\n', 1)[1])
+        with tempfile.TemporaryDirectory() as runner_temp:
+            good = ra.web_dist_digest(release_fixture.web_dist(Path(runner_temp) / 'web-dist'))
+            cases = {'matching': (good, 0), 'empty': ('', 1), 'uppercase': (good.upper(), 1),
+                     'short': (good[:-1], 1), 'different': ('0' * 64, 1)}
+            for label, (expected, rc) in cases.items():
+                with self.subTest(case=label):
+                    env = {'PATH': os.environ['PATH'], 'RUNNER_TEMP': runner_temp, 'LC_ALL': 'C.UTF-8',
+                           'PYTHONDONTWRITEBYTECODE': '1', 'EXPECTED_WEB_SHA256': expected}
+                    proc = subprocess.run(['bash', '-c', body], cwd=ROOT, env=env, capture_output=True, text=True,
+                                          timeout=120, check=False)
+                    self.assertEqual(proc.returncode, rc, proc.stderr)
+                    if rc:
+                        self.assertIn('refusing publication', proc.stderr)
 
     def test_publish_fetches_the_pinned_runtime_archives_before_the_draft(self):
         scripts = '\n'.join(run_bodies(job_block(self.text, 'publish')))

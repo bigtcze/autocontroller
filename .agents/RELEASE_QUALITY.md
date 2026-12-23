@@ -66,15 +66,18 @@ This file is the release contract. The implemented flow is described in
     requires a completed, successful `required.yml` push run on the exact tag
     commit and, for feature releases, a successful `vm-lifecycle.yml` run on that
     commit with all four `vm (<distro>)` jobs. It reads no Issues.
-  - `artifacts` first builds the compiled GUI once with the mise-pinned Node (`npm ci --ignore-scripts`, `npm run build`;
-    the lockfile's only install script is the darwin-only `fsevents`, and the Linux build with `--ignore-scripts` gave a
-    byte-identical `web/dist`), then passes
-    it read-only into each container as `--web-dist`. The archive carries `web/dist/` and `BUNDLE.json`; a commit that
-    declares the `web` program dir fails closed without the dist. `artifacts` builds `autocontroller-<tag>.tar.gz` and `SHA256SUMS` in
-    `debian:12`, `debian:13`, `ubuntu:24.04` and `ubuntu:26.04` containers, all
-    digest-pinned. The four builds must be byte-identical.
-  - `publish` rebuilds the GUI on the runner (no artifact is trusted across jobs; the archive digest comparison
-    fails closed if its output differs) and rebuilds the archive, must match the artifact digest, creates a
+  - `artifacts` (`contents: read`) first builds the compiled GUI once with the mise-pinned Node (`npm ci --ignore-scripts`,
+    `npm run build`; the lockfile's only install script is the darwin-only `fsevents`, and the Linux build with
+    `--ignore-scripts` gave a byte-identical `web/dist`), then passes it read-only into each container as `--web-dist`.
+    The archive carries `web/dist/` and `BUNDLE.json`; a commit that declares the `web` program dir fails closed without
+    the dist. `artifacts` builds `autocontroller-<tag>.tar.gz` and `SHA256SUMS` in `debian:12`, `debian:13`,
+    `ubuntu:24.04` and `ubuntu:26.04` containers, all digest-pinned. The four builds must be byte-identical. It exports
+    two digests: the archive `sha256` and `web_sha256`, the `web-digest` of `web/dist` (the value `BUNDLE.json` records).
+    Its last step uploads `web/dist` as the `web-dist` artifact.
+  - `publish` (the only `contents: write` job) runs no npm, npx, Node or mise code, because it is the job that can write
+    releases. It downloads `web-dist` outside the checkout and refuses unless its `web-digest` equals
+    `needs.artifacts.outputs.web_sha256`. The compiled GUI is data bound to that digest. It then rebuilds the archive
+    from the verified `web-dist`, which must match the artifact digest, creates a
     draft with the annotated-tag notes and the source archive, `SHA256SUMS`
     and the lock-pinned runtime archives, checks each asset's GitHub digest
     against the local SHA256 values and only then publishes by release ID. It
