@@ -49,8 +49,10 @@ EXCLUDED_RUNTIME = (('runtime', 'cache'), ('runtime', 'data', 'opencode', 'log')
 # outside the manifest alone). Everywhere else a symlink still refuses. runtime/data/opencode is not third-party.
 THIRD_PARTY_PREFIXES = (('runtime', 'home'), ('runtime', 'data'))
 OWN_RUNTIME_PREFIX = ('runtime', 'data', 'opencode')
-TRANSIENT_NAMES = frozenset({'ready.json', 'drain.request', 'drain.ready',
-                             'legacy-retire.request'})  # #127 V2 2d: a transition's request is never part of a copy
+TRANSIENT_NAMES = frozenset({'ready.json', 'drain.request', 'drain.ready'})
+# #127 V2 2d: the request belongs to the pending markers in controller.db, so it is copied and restored with them. One
+# that is not a regular file is unusable: it is skipped, because the remedy for it is a rollback, which takes a copy.
+LEGACY_REQUEST = ('legacy-retire.request',)
 TRANSIENT_SUFFIXES = ('.lock', '.pid', '.log', '-wal', '-shm', '-journal')
 SIDE_FILES = ('-wal', '-shm', '-journal')
 SQLITE_HEADER = b'SQLite format 3\x00'  # the first 16 bytes of every SQLite 3 database file
@@ -117,6 +119,8 @@ def _collect(base: Path, rel: tuple[str, ...], out: list[Entry]) -> None:
             continue  # #127 R6: vanished between listing and stat (a short-lived third-party file)
         except OSError as exc:
             raise StateCopyError(f'state/{"/".join(parts)} cannot be read ({exc})') from exc
+        if parts == LEGACY_REQUEST and not stat.S_ISREG(st.st_mode):
+            continue
         shown = '/'.join(parts)
         third_party = _third_party(parts)
         if stat.S_ISLNK(st.st_mode):

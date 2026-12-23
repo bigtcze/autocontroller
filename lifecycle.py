@@ -1909,13 +1909,9 @@ def _transition(target: Path, action: str, source_tree: Path, source_program: di
             post_stop = sc.plan(target)
         except sc.StateCopyError as exc:
             raise LifecycleError(f'{action} refused after the stop: {exc}') from exc
-        if action == 'rollback':
-            # #127 V2 2d item 6: the previous controller ignores a request, and a leftover one must not survive into it
-            # (it would block a later V2 update's exclusive write). Removed only once the rollback is past its refusals.
-            remove_legacy_request(target)
         snapshot(target, target / storage.ROLLBACK_INCOMING, current, state_entries=post_stop)
         if legacy_retire:
-            # After the snapshot: the copy never holds the request. Removed again by every abort below.
+            # After the snapshot: the V1.1 copy never holds this request. Removed again by every abort below.
             write_legacy_request(target, doc['id'], legacy_retire)
         install_program_files(source_tree, target, source_program, source_absent)
         if state_source is not None:
@@ -1935,7 +1931,7 @@ def _transition(target: Path, action: str, source_tree: Path, source_program: di
         # Links this transition planned go too (only where they still point into this install).
         if unit_dir is not None:
             remove_unit_links(unit_dir, target, pending_links)
-        remove_legacy_request(target)
+        _drop_legacy_request_below_v2(target, from_tag)
         if state_touched:
             restore_state_from_incoming(target, 'the transition failed during install', action)
         abort_swap(target, source_program)
@@ -1953,6 +1949,8 @@ def _transition(target: Path, action: str, source_tree: Path, source_program: di
         # while enabling leaves the record for recover, which enables them again (recover reads the record's links).
         _write_transition(target, {**doc, 'phase': 'committing', 'links': created_links})  # links actually created; programs kept
         commit_swap(target)
+        if action == 'rollback':
+            _drop_legacy_request_below_v2(target, to_tag)
         # #127: units the installed tree no longer declares are retired before the record goes, so a crash here is
         # finished by recover. Their warnings never fail the committed transition (see _retire_undeclared_units).
         retired = _retire_undeclared_units(unit_dir, target) if unit_dir is not None else []
@@ -1963,7 +1961,7 @@ def _transition(target: Path, action: str, source_tree: Path, source_program: di
         return (retired + enabled) if unit_dir is not None else []
     reason = '; '.join(reasons) or 'health check failed'
     _stop_unhealthy(target, units=new_units)
-    remove_legacy_request(target)  # the restored release's state must not carry a retirement for the failed one
+    _drop_legacy_request_below_v2(target, from_tag)
     try:
         has_copy = _incoming_has_state_copy(target)
     except LifecycleError as exc:
@@ -2244,8 +2242,8 @@ def _rollback_locked(target: Path, previous: Path, *, drain_timeout, health_seco
         # #127 R9: without --restore-state the state stays as it is, so the kept release must still read the active
         # Engram. Refused before any stop.
         _rollback_engram_gate(target, previous, target_tag)
-    # #127 V2 2d: a leftover request is removed in _transition, after the stop and its refusal checks, so a refused
-    # rollback keeps it (item 6). A rollback that proceeds runs the previous controller, which ignores the request.
+    # #127 V2 2d: a leftover request is removed in _transition when a rollback to a release older than V2 commits, so a
+    # refused or failed rollback keeps it (item 6), and so does a rollback to another V2 release.
     warnings = _transition(target, 'rollback', previous, prev_program, source_absent=prev_absent,
                            from_tag=before, to_tag=target_tag, drain_timeout=drain_timeout,
                            health_seconds=health_seconds, check=check, sleep=sleep, clock=clock,
@@ -2355,6 +2353,8 @@ def recover(target: Path, *, yes: bool = False, environ, ask=input, drain_timeou
             active = bool(doc.get('service_active'))
             if _present(incoming):
                 commit_swap(target)
+            if doc['action'] == 'rollback':
+                _drop_legacy_request_below_v2(target, installed_version(target))
             if active:
                 reasons: list[str] = []
                 if not verified(target, active=True, units=tree_units(installed_program(target)),
@@ -2426,7 +2426,7 @@ def recover(target: Path, *, yes: bool = False, environ, ask=input, drain_timeou
         was_active = _stop_after_drain(target, drain_timeout, sleep, clock, units=held_units)
         # The record says whether the service ran before the transition; a crash may have stopped it since.
         active = bool(doc['service_active']) if doc else was_active
-        remove_legacy_request(target)  # the interrupted transition's request never outlives its restore
+        _drop_legacy_request_below_v2(target, from_tag)  # from_tag is the release this restores
         if state_copy is not None:
             # Before abort_swap: the copy lives in incoming, which abort_swap removes. A failure keeps incoming and the
             # record and leaves the service stopped, as for a failed update restore.
@@ -3965,6 +3965,17 @@ def remove_legacy_request(target: Path) -> None:
     path = legacy_request_path(target)
     if path.is_symlink() or path.is_file():
         path.unlink(missing_ok=True)
+
+
+def _drop_legacy_request_below_v2(target: Path, tag: str | None) -> None:
+    """Remove the request when `tag`, the release a transition leaves installed, is older than V2.
+
+    Only a V2 controller processes a request. An older release ignores it, and a leftover one would block the exclusive
+    write of a later V2 update. Under V2 the request belongs to the pending markers in controller.db: without it their
+    projects can never continue. So a V2 release that stays, or comes back, keeps it (an unknown tag does too).
+    """
+    if _is_pre_v2(tag):
+        remove_legacy_request(target)
 
 
 def _execution_marker(store: storage.Store, execution_id: int) -> dict:

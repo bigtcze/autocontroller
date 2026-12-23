@@ -1660,6 +1660,92 @@ class LegacyUpdateTest(Base):
         self.assertIn('confirms that those sessions are stopped', prompts[0])  # E1
         self.assertEqual(self.world.tag(), 'v1.0.0')
 
+    def held_request_on_v2(self) -> bytes:
+        """v1.1.0 -> v2.0.0 with a pending marker. V2 has not settled the request yet; v2.0.1 is published."""
+        self.world.install_version('v1.1.0', self.world.commits['v1.1.0'])
+        for tag in ('v2.0.0', 'v2.0.1'):
+            self.world.gh.publish(tag, self.world.commits['v1.1.0'])
+        self.seed_marker('alpha')
+        self.update(tag='v2.0.0', retire_legacy_sessions=True)
+        return lc.legacy_request_path(self.world.install).read_bytes()
+
+    def assert_held(self, tag, request):
+        self.assertEqual(self.world.tag(), tag)
+        self.assertEqual([c['name'] for c in lc.legacy_marker_candidates(self.world.install)], ['alpha'])
+        path = lc.legacy_request_path(self.world.install)
+        self.assertTrue(path.is_file(), 'the pending marker lost its retirement request')
+        self.assertEqual(path.read_bytes(), request)
+        self.assertFalse((self.world.install / storage.TRANSITION_RECORD).exists())
+
+    def crash_in(self, name, run):
+        class Crash(BaseException):
+            pass
+        with mock.patch.object(lc, name, side_effect=Crash), self.assertRaises(Crash):
+            run()
+
+    def recover(self):
+        lc.recover(self.world.install, environ={}, yes=True, drain_timeout=60, sleep=self.world.answering_sleep,
+                   clock=self.world.clock, check=lambda: True)
+
+    def test_a_failed_rollback_from_v2_keeps_the_request_with_its_marker(self):
+        request = self.held_request_on_v2()
+        for restore_state in (False, True):
+            with self.subTest(restore_state=restore_state):
+                health = iter([False])
+                with self.assertRaisesRegex(lc.LifecycleError, 'health'):
+                    self.rollback(restore_state=restore_state, check=lambda h=health: next(h, True))
+                self.assert_held('v2.0.0', request)
+
+    def test_a_failed_or_interrupted_update_between_v2_releases_keeps_the_request(self):
+        request = self.held_request_on_v2()
+        health = iter([False])
+        with self.assertRaisesRegex(lc.LifecycleError, 'health'):
+            self.update(tag='v2.0.1', check=lambda: next(health, True))
+        self.assert_held('v2.0.0', request)
+        with mock.patch.object(lc, '_prune', side_effect=[lc.LifecycleError('simulated'), None]):
+            with self.assertRaisesRegex(lc.LifecycleError, 'simulated'):
+                self.update(tag='v2.0.1')
+        self.assert_held('v2.0.0', request)
+        self.crash_in('verified', lambda: self.update(tag='v2.0.1'))
+        self.recover()
+        self.assert_held('v2.0.0', request)
+
+    def test_a_rollback_between_v2_releases_keeps_the_request(self):
+        request = self.held_request_on_v2()
+        self.update(tag='v2.0.1')
+        self.assert_held('v2.0.1', request)
+        self.rollback()
+        self.assert_held('v2.0.0', request)
+
+    def test_a_state_restore_brings_a_settled_request_back_with_its_marker(self):
+        request = self.held_request_on_v2()
+        self.update(tag='v2.0.1')
+        with mock.patch.object(lc, 'guard_liveness', return_value='not running'), \
+             mock.patch.object(lc, '_legacy_child_evidence', return_value=('not running', None)):
+            lc.process_legacy_request(self.world.state_dir)
+        self.assertEqual(lc.legacy_marker_candidates(self.world.install), [])
+        self.assertFalse(lc.legacy_request_path(self.world.install).exists())
+        self.rollback(restore_state=True)
+        self.assert_held('v2.0.0', request)
+
+    def test_a_rollback_to_v1_1_interrupted_while_committing_still_removes_the_request(self):
+        self.held_request_on_v2()
+        self.crash_in('commit_swap', lambda: self.rollback(restore_state=True))
+        self.assertTrue(lc.legacy_request_path(self.world.install).exists())
+        self.recover()
+        self.assertEqual(self.world.tag(), 'v1.1.0')
+        self.assertFalse(lc.legacy_request_path(self.world.install).exists())
+
+    def test_a_request_that_is_not_a_regular_file_does_not_block_its_documented_remedy(self):
+        self.held_request_on_v2()
+        path = lc.legacy_request_path(self.world.install)
+        path.unlink()
+        path.symlink_to(self.world.install / 'config.json')
+        self.rollback(restore_state=True)
+        self.assertEqual(self.world.tag(), 'v1.1.0')
+        self.assertFalse(path.is_symlink())
+        self.assertTrue((self.world.install / 'config.json').is_file())
+
     def update_with_a_marker_during_the_drain(self, name, **kw):
         """Run an update in which `name` gets a pending V1.1 marker after the pre-stop check and before the stop."""
         real_stop = lc.stop_service
