@@ -622,14 +622,37 @@ class CommittedRollbackTest(UnitLinkBase):
         self.assertEqual(self.world.tag(), 'v1.0.0')
 
     def test_a_failed_stop_still_removes_the_links_warns_and_the_rollback_stays_committed(self):
-        self.migrate_to_v2()
-        self.stop_codes[RUNTIME] = 5
-        result = self.roll_back()
-        self.assertEqual(self.world.tag(), 'v1.0.0')
+        result = self.roll_back_with_failed_runtime_stop('active')
         self.assertIn(f'warning: systemctl --user stop {RUNTIME} failed', result)
         self.assertIn('run it by hand', result)
+
+    def test_a_failed_stop_of_a_unit_whose_state_is_unreadable_warns(self):
+        self.assertIn(f'warning: systemctl --user stop {RUNTIME} failed',
+                      self.roll_back_with_failed_runtime_stop('unreadable'))
+
+    def test_a_failed_stop_of_a_unit_that_is_not_running_is_no_warning(self):
+        # Real systemd: the transition stopped the runtime and its unit file is gone, so the unit is not loaded any more
+        # and `stop` exits 5 with nothing running (seen in the VM upgrade scenario).
+        self.assertNotIn('warning', self.roll_back_with_failed_runtime_stop('inactive'))
+
+    def roll_back_with_failed_runtime_stop(self, state: str) -> str:
+        self.migrate_to_v2()
+        self.stop_codes[RUNTIME] = 5
+        real_state = lc.unit_state
+
+        def fake_state(unit=lc.UNIT, timeout=120):
+            if unit != RUNTIME:
+                return real_state(unit, timeout)
+            if state == 'unreadable':
+                raise lc.LifecycleError('systemctl show failed')
+            return {'ActiveState': state, 'SubState': 'running' if state == 'active' else 'dead', 'MainPID': 0,
+                    'NRestarts': 0}
+        with mock.patch.object(lc, 'unit_state', fake_state):
+            result = self.roll_back()
+        self.assertEqual(self.world.tag(), 'v1.0.0')
         self.assert_retired()
         self.assertEqual(self.history()[-1]['result'], 'ok')
+        return result
 
     def test_a_failed_daemon_reload_after_the_removal_warns_and_the_rollback_stays_committed(self):
         self.migrate_to_v2()

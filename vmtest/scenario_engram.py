@@ -166,14 +166,14 @@ def _user_bus(ctx, *args: str) -> list[str]:
             'systemctl', '--user', *args]
 
 
-def _collect(ctx, name: str, argv: list[str], *, mandatory: bool, notes: list[str]) -> None:
+def _collect(ctx, name: str, argv: list[str], *, mandatory: bool, notes: list[str], expected_rc: int = 0) -> None:
     """Run one collection command as vmadmin+sudo. Record rc, stderr and empty mandatory output
     in the artifact and in the step notes; never silently accept a failed read."""
     proc = ctx.ssh.run('vmadmin', ['sudo', '-n', *argv], timeout=120, check=False)
     out = proc.stdout.decode('utf-8', 'replace')
     err = proc.stderr.decode('utf-8', 'replace').strip()
     save(ctx, name, out + (f'\n[collector rc={proc.returncode} stderr: {err[-400:]}]\n' if proc.returncode or err else ''))
-    if proc.returncode != 0:
+    if proc.returncode != expected_rc:
         notes.append(f'{name}: rc={proc.returncode}')
     elif mandatory and not out.strip():
         notes.append(f'{name}: empty')
@@ -184,6 +184,8 @@ def step_collect_logs(ctx) -> str:
     the step detail (and the step fails if a mandatory file is missing or empty)."""
     notes: list[str] = []
     t = ctx.data.get('tester_uid', 1000)
+    # A rollback to v1.1.1 removes the runtime unit (the step that proves it sets this): `systemctl status` then exits 4.
+    runtime_rc = 4 if ctx.data.get('runtime_unit_retired') else 0
     plan = [
         # User-manager units log with _SYSTEMD_USER_UNIT, not the system unit name.
         ('journal-user-unit.txt', ['journalctl', f'_SYSTEMD_USER_UNIT={SERVICE}', '--no-pager', '-n', '2000'], True),
@@ -199,7 +201,8 @@ def step_collect_logs(ctx) -> str:
         ('boot.txt', ['sh', '-c', 'cat /proc/sys/kernel/random/boot_id; uptime; systemctl --failed --no-pager'], False),
     ]
     for name, argv, mandatory in plan:
-        _collect(ctx, name, argv, mandatory=mandatory, notes=notes)
+        _collect(ctx, name, argv, mandatory=mandatory, notes=notes,
+                 expected_rc=runtime_rc if name == 'systemctl-runtime-status.txt' else 0)
     if notes:
         raise ScenarioAbort('collection incomplete: ' + '; '.join(notes))
     return 'collected all artifacts; no collection errors'

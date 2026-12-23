@@ -985,7 +985,9 @@ def _retire_undeclared_units(unit_dir: Path, target: Path) -> list[str]:
         if not unit_ours and not wants_ours:
             continue
         try:
-            stopped = systemctl('stop', unit=unit) == 0
+            # The transition already stopped the runtime, and a stopped unit whose file is gone is no longer loaded, so
+            # `stop` fails with nothing running. As in stop_service, only a unit that may still run is reported.
+            stopped = systemctl('stop', unit=unit) == 0 or not needs_stop(unit_state(unit))
         except LifecycleError:
             stopped = False
         if not stopped:

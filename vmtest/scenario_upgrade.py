@@ -604,6 +604,7 @@ def step_rollback_v1_1_1(ctx) -> str:
     save(ctx, 'rollback-v1.1.1.stdout.txt', proc.stdout.decode('utf-8', 'replace'))
     save(ctx, 'rollback-v1.1.1.stderr.txt', proc.stderr.decode('utf-8', 'replace'))
     require(proc.returncode == 0, f'rollback exited {proc.returncode}, expected 0')
+    require(b'warning:' not in proc.stdout + proc.stderr, 'the rollback printed a warning (see rollback-v1.1.1.*.txt)')
     version = installed_version(ctx)
     require(version == {'tag': BASELINE_TAG, 'commit': ctx.data['packages']['baseline']['commit']},
             f'installed VERSION {version} is not the v1.1.1 baseline after the rollback')
@@ -612,6 +613,7 @@ def step_rollback_v1_1_1(ctx) -> str:
             'config.json after the rollback is not byte-identical to the pre-update digest')
     require(memory_readable(ctx, ctx.data['memory_topic_key']), 'seeded record not readable after the rollback')
     _assert_retired_units_gone(ctx)
+    ctx.data['runtime_unit_retired'] = True
     require(_unit_state_strict(ctx, SERVICE) == 'active', f'{SERVICE} not active after the rollback')
     enabled = ssh_out(ctx, 'tester', ['systemctl', '--user', 'is-enabled', SERVICE], timeout=60).strip()
     require(enabled == 'enabled', f'{SERVICE} is-enabled {enabled!r} after the rollback')

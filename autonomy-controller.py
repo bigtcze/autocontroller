@@ -6487,7 +6487,9 @@ def restart_managed_runtime() -> None:
     before the controller. Restarting it after a role import makes the server serve the imported models. Because the
     controller `Requires=` the runtime, systemd restarts the controller too; that new process finds the roles already
     imported and does not restart the runtime again. A failure is logged: the verifier then refuses guarded runs
-    until the runtime is restarted by hand (fail closed).
+    until the runtime is restarted by hand (fail closed). That controller restart also ends the `systemctl` child, which
+    runs in this service's cgroup, so a child ended by SIGTERM is normally the restart at work and not a failure. A
+    separate stop of this service looks the same, so the outcome is logged as unconfirmed.
     """
     try:
         proc = subprocess.run(["systemctl", "--user", "restart", "--no-block", RUNTIME_UNIT],
@@ -6495,7 +6497,10 @@ def restart_managed_runtime() -> None:
     except (OSError, subprocess.TimeoutExpired) as exc:
         proc = None
         LOG.error("could not restart %s after the role import (%s); restart it by hand", RUNTIME_UNIT, exc)
-    if proc is not None and proc.returncode != 0:
+    if proc is not None and proc.returncode == -signal.SIGTERM:
+        LOG.warning("this service is being stopped while it restarts %s after the role import; this is expected when the "
+                    "restart has begun. If imported models are not used, restart that unit by hand", RUNTIME_UNIT)
+    elif proc is not None and proc.returncode != 0:
         LOG.error("could not restart %s after the role import; restart it by hand", RUNTIME_UNIT)
     elif proc is not None:
         LOG.info("restarted %s so it serves the imported native role models", RUNTIME_UNIT)

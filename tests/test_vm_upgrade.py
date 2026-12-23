@@ -676,5 +676,24 @@ class UnitLinkTests(_Base):
             self.assertLess(text.index('test -e'), text.index('readlink -f'))
 
 
+class CollectAfterRollbackTests(_Base):
+    """The rollback removes the runtime unit, so `systemctl status` exits 4 for it. Only then is that the expected read."""
+
+    def _collect(self, runtime_rc, retired):
+        ssh = _Scripted([(f'status {up.RUNTIME_SERVICE}', runtime_rc, b'')], default=(0, b'text\n'))
+        ctx = _ctx(ssh, self.dir)
+        if retired:
+            ctx.data['runtime_unit_retired'] = True
+        return up.step_collect_upgrade_logs(ctx)
+
+    def test_missing_runtime_unit_is_accepted_after_the_proven_retirement(self):
+        self.assertIn('no collection errors', self._collect(4, True))
+
+    def test_missing_runtime_unit_without_the_retirement_and_an_unexpected_answer_after_it_fail(self):
+        for rc, retired in ((4, False), (0, True), (1, True)):
+            with self.subTest(rc=rc, retired=retired), self.assertRaisesRegex(ScenarioAbort, 'systemctl-runtime-status'):
+                self._collect(rc, retired)
+
+
 if __name__ == '__main__':
     unittest.main()
