@@ -678,6 +678,11 @@ class BundleTests(ArchiveFixture):
         self.assertEqual(bundle['web_requirements']['sha256'], hashlib.sha256(files['web-requirements.txt']).hexdigest())
         self.assertEqual(bundle['web_requirements']['pins'], [{'name': 'fastapi', 'version': '0.168.3'}])
         self.assertEqual(bundle['web_dist']['files'], 2)
+        # `web-digest` prints the digest the workflow pins: the same value BUNDLE.json records for this dist.
+        out = io.StringIO()
+        with mock.patch('sys.stdout', out):
+            self.assertEqual(ra.main(['web-digest', '--web-dist', str(self.root / 'b-dist')]), 0)
+        self.assertEqual(out.getvalue(), bundle['web_dist']['sha256'] + '\n')
 
     def test_bundle_is_covered_by_manifest_and_tampering_it_fails_verify(self):
         out = self.built('tamper')
