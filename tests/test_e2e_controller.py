@@ -1541,7 +1541,7 @@ class RenovateDeterministicMergeTests(E2EBase):
 
 
 class QuotaBlockedReconcileTests(E2EBase):
-    """Shared AI quota is blocked. Checkpoints in ci/merge/postmerge still reconcile (no agent session);
+    """The shared AI availability gate is closed. Checkpoints in ci/merge/postmerge still reconcile (no agent session);
     a code checkpoint never starts a paid run. The block is the `quota_blocked` seam: a restart builds a new
     worker, so the patch is class-wide for the duration of each `with` block."""
 

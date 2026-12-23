@@ -470,7 +470,7 @@ class RoundTripTests(unittest.TestCase):
                                        "seen": ["fp1"]}},
                  "unresolved": {"src-a": ["id2"]},
                  "probe": {"model": ["p", "m", "v"], "generation": 2, "session_id": "s1", "turn_id": "t1",
-                           "due_at": 3.0, "phase": "observe", "submit_intent": 0},
+                           "due_at": 3.0, "phase": "observe", "submit_intent": 0, "failures": 2},
                  "legacy_blocked": False}
         with store.write() as tx:
             tx.save_quota(state)
@@ -487,7 +487,7 @@ class RoundTripTests(unittest.TestCase):
                                        "malformed": ["id2"]}},
                  "unresolved": {"src-a": ["id2"]},
                  "probe": {"model": ["p", "m", "v"], "generation": 2, "session_id": "s1", "turn_id": "t1",
-                           "due_at": 3.0, "phase": "observe", "submit_intent": 0},
+                           "due_at": 3.0, "phase": "observe", "submit_intent": 0, "failures": 2},
                  "legacy_blocked": False}
         with store.write() as tx:
             tx.save_quota(state)
@@ -733,6 +733,7 @@ class RoleModelTests(unittest.TestCase):
         conn.execute("DROP TABLE model_aliases")
         conn.execute("DROP TABLE role_models")
         conn.execute("ALTER TABLE retries DROP COLUMN deferred")  # a database created before schema 3
+        conn.execute("ALTER TABLE quota_probe DROP COLUMN failures")  # a database created before schema 5
         conn.execute("PRAGMA user_version = 1")
         conn.commit()
         conn.close()
@@ -809,6 +810,7 @@ class RoleModelTests(unittest.TestCase):
         conn.execute("DROP TABLE model_catalog")
         conn.execute("DROP TABLE model_aliases")
         conn.execute("ALTER TABLE retries DROP COLUMN deferred")
+        conn.execute("ALTER TABLE quota_probe DROP COLUMN failures")  # a database created before schema 5
         conn.execute("PRAGMA user_version = 2")
         conn.commit()
         conn.close()
@@ -829,6 +831,7 @@ class RoleModelTests(unittest.TestCase):
         conn = sqlite3.connect(path)
         conn.execute("DROP TABLE model_catalog")
         conn.execute("DROP TABLE model_aliases")
+        conn.execute("ALTER TABLE quota_probe DROP COLUMN failures")  # a database created before schema 5
         conn.execute("PRAGMA user_version = 3")
         conn.commit()
         conn.close()
@@ -837,7 +840,59 @@ class RoleModelTests(unittest.TestCase):
         self.assertEqual(storage.read_model_catalog(path), {})
         conn = sqlite3.connect(path)
         self.addCleanup(conn.close)
-        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 4)
+        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], storage.SCHEMA_VERSION)
+
+    def test_schema_four_database_upgrades_and_keeps_the_probe_row_with_zero_failures(self):
+        path = new_db(self)
+        store = storage.Store(path)
+        self.addCleanup(store.close)
+        with store.write() as tx:
+            tx.save_quota({"schema": 1, "models": {'["p","m","v"]': {"generation": 2, "cleared": 1,
+                                                                     "pending_sources": ["src-a"]}},
+                           "sources": {}, "unresolved": {},
+                           "probe": {"model": ["p", "m", "v"], "generation": 2, "session_id": "s1",
+                                     "turn_id": "t1", "due_at": 3.0, "phase": "retry-wait",
+                                     "submit_intent": 0, "failures": 2},
+                           "legacy_blocked": False})
+        store.close()
+        conn = sqlite3.connect(path)
+        conn.execute("ALTER TABLE quota_probe DROP COLUMN failures")  # the schema 4 shape
+        conn.execute("PRAGMA user_version = 4")
+        conn.commit()
+        conn.close()
+        # A read-only open of the unmigrated schema 4 database reads the probe with zero failures.
+        readonly = storage.Store(path, readonly=True)
+        self.addCleanup(readonly.close)
+        self.assertEqual(readonly.load_quota()["probe"]["failures"], 0)
+        readonly.close()
+        self.assertEqual(storage.migrate_existing(path), 4)
+        store = storage.Store(path, readonly=True)
+        self.addCleanup(store.close)
+        probe = store.load_quota()["probe"]
+        self.assertEqual((probe["session_id"], probe["turn_id"], probe["due_at"], probe["phase"]),
+                         ("s1", "t1", 3.0, "retry-wait"))
+        self.assertEqual(probe["failures"], 0)
+
+    def test_schema_five_makes_only_an_unsent_observe_probe_idle(self):
+        cases = (("observe", 0, "idle", 0.0), ("pending-submit", 1, "pending-submit", 9.0),
+                 ("retry-wait", 1, "retry-wait", 9.0), ("technical-wait", 1, "technical-wait", 9.0))
+        for phase, intent, expected_phase, expected_due in cases:
+            with self.subTest(phase=phase):
+                path = new_db(self)
+                conn = sqlite3.connect(path)
+                conn.execute("ALTER TABLE quota_probe DROP COLUMN failures")  # the schema 4 shape
+                conn.execute("INSERT INTO quota_probe VALUES (1, 'p', 'm', 'v', 1, 's-old', 't-old', 9.0, ?, ?)",
+                             (phase, intent))
+                conn.execute("PRAGMA user_version = 4")
+                conn.commit()
+                conn.close()
+                self.assertEqual(storage.migrate_existing(path), 4)
+                store = storage.Store(path, readonly=True)
+                self.addCleanup(store.close)
+                probe = store.load_quota()["probe"]
+                self.assertEqual((probe["phase"], probe["due_at"], probe["submit_intent"]),
+                                 (expected_phase, expected_due, intent))
+                self.assertEqual((probe["session_id"], probe["turn_id"], probe["failures"]), ("s-old", "t-old", 0))
 
     def test_model_catalog_replace_keeps_custom_rows_and_put_delete_track_aliases(self):
         path = new_db(self)

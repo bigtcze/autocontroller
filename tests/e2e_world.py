@@ -322,7 +322,8 @@ class World:
 
     def script_resume(self, project: str, phase: str, plans: list[dict]):
         """Recovery-turn plans for one project and phase, consumed in order: each may carry
-        `descendants` (spawned during that turn under the resumed root) and `actions` (GitHub)."""
+        `descendants` (spawned during that turn under the resumed root), `actions` (GitHub), `native_terminal`
+        (how the root's turn ends) and `hang` (the client process stays until it is killed)."""
         def change(doc):
             doc.setdefault('resume', {}).setdefault(project, {})[phase] = list(plans)
         self.opencode_store(change)

@@ -2846,8 +2846,8 @@ def budget_lines(data, now: float | None = None) -> list[str]:
 STATUS_REASON_LIMIT = 120
 VERIFY_PHASES = ('ci', 'merge', 'postmerge')
 RECOVERY_STATUS_PHASES = ('code', 'repair')
-# Fixed, secret-free reason for a checkpoint held only by the shared quota (no quota detail is exposed).
-QUOTA_WAIT_REASON = 'quota probe pending'
+# Fixed, secret-free reason for a checkpoint held only by the shared AI availability gate (no detail is exposed).
+QUOTA_WAIT_REASON = 'availability probe pending'
 
 
 def _disabled_projects(target: Path) -> set[str]:
@@ -2861,7 +2861,7 @@ def _disabled_projects(target: Path) -> set[str]:
 
 
 def _quota_blocked(store: storage.Store) -> bool:
-    """Read-only mirror of the controller's shared AI quota gate: True when controller.db blocks paid work.
+    """Read-only mirror of the controller's shared AI availability gate: True when controller.db blocks paid work.
 
     Reuses ai_quota's own predicate, so the rule is not duplicated. Unreadable state is not a block
     here (status reads never fail the command); the controller itself stays the authority.
@@ -2927,7 +2927,7 @@ def project_state(views: dict, *, disabled: bool = False, quota_blocked: bool = 
 
     Decision order: DISABLED, then RUNNING (a present wrapper marker: an admitted run whose settlement the controller
     has not yet reconciled; the marker is not proof that OpenCode is live), then WAITING (a retry in the future), then
-    VERIFYING (ci/merge/postmerge), then WAITING for the shared AI quota (code/repair only), then RECOVERING
+    VERIFYING (ci/merge/postmerge), then WAITING for the shared AI availability check (code/repair only), then RECOVERING
     (code/repair with recovery evidence), then DUE (code/repair with no retry, block or marker: the next pass
     reconciles it), else IDLE. The retry reason is bounded and secret-free; the quota reason is a fixed string.
     """
@@ -2956,7 +2956,7 @@ def project_state(views: dict, *, disabled: bool = False, quota_blocked: bool = 
         return 'VERIFYING'
     if quota_blocked and phase in RECOVERY_STATUS_PHASES:
         # code/repair never start a paid run while the shared quota is blocked.
-        return f'WAITING for the shared AI quota ({QUOTA_WAIT_REASON})'
+        return f'WAITING for the shared AI availability check ({QUOTA_WAIT_REASON})'
     if phase in RECOVERY_STATUS_PHASES and (entry is not None or views.get('recovery')):
         return 'RECOVERING'
     if phase is None:
@@ -3536,7 +3536,7 @@ def _next_step(problems: list[str], task, retry_wait, backoff_wait, quota_blocke
     if backoff_wait:
         return f'no action: worker backs off until {backoff_wait["until"]}'
     if quota_blocked and task and task.get('phase') in RECOVERY_STATUS_PHASES:
-        return 'no action: waiting for the shared AI quota'
+        return 'no action: waiting for the shared AI availability check'
     if recovery:
         return 'no action: a recovery record exists; the controller resumes it on its next pass'
     if task is None:

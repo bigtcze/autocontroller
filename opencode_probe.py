@@ -9,6 +9,7 @@ import functools
 import hashlib
 import json
 import os
+import re
 import stat
 import subprocess
 import time
@@ -18,6 +19,11 @@ from typing import Any
 
 from ai_quota import DEFAULT_VARIANT, QUOTA_ERROR_TYPES, UNKNOWN_PENDING_SOURCE, ref_identity
 from native_agents import READY_DEADLINE_SECONDS, READY_POLL_SECONDS
+
+# A failed-execution error type is echoed into the diagnostic only when it is a plain token; anything else
+# (including message text) is replaced by a fixed reason.
+_ERROR_TYPE_PATTERN = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+_UNRECOGNIZED_DIAGNOSTIC = "probe failed: unrecognized error"
 
 PROBE_AGENT = "autocontroller-probe"
 PROBE_TITLE = "AutoController availability probe"
@@ -56,13 +62,14 @@ def _recorded(method):
     """
     @functools.wraps(method)
     def wrapper(self, *args, **kwargs):
+        # Cleared before the call; a success keeps any reason the method itself recorded (for example a failed
+        # execution's ``probe failed: <type>``) instead of erasing it.
+        self.diagnostic = None
         try:
-            result = method(self, *args, **kwargs)
+            return method(self, *args, **kwargs)
         except Exception as exc:
             self.diagnostic = str(exc)[:200] if isinstance(exc, RuntimeError) else type(exc).__name__
             raise
-        self.diagnostic = None
-        return result
     return wrapper
 
 
@@ -635,10 +642,16 @@ class ProbeAdapter:
         if any(row.get("type") == "idle" for row in messages[1:user]):
             return observation("uncertain")
         if outcome == "failed":
+            # Identity, ordering and outcome checks have passed, so a failed execution is a confirmed stop.
+            # A missing or non-string error type is still "other" (never ambiguous) and gets a generic reason.
             error = terminal["data"].get("error")
-            if not isinstance(error, dict) or not isinstance(error.get("type"), str):
-                return observation("uncertain")
-            return observation("terminal", "quota" if error["type"] in QUOTA_ERROR_TYPES else "other")
+            kind = error.get("type") if isinstance(error, dict) else None
+            if not isinstance(kind, str):
+                self.diagnostic = _UNRECOGNIZED_DIAGNOSTIC
+                return observation("terminal", "other")
+            self.diagnostic = (f"probe failed: {kind}" if _ERROR_TYPE_PATTERN.fullmatch(kind)
+                               else _UNRECOGNIZED_DIAGNOSTIC)
+            return observation("terminal", "quota" if kind in QUOTA_ERROR_TYPES else "other")
         assistant = next((row for row in messages[1:user] if row.get("type") == "assistant"), None)
         if (not assistant or not self._model_matches(assistant.get("model"), model)
                 or assistant.get("finish") != "stop" or not isinstance(assistant.get("time"), dict)

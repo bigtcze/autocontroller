@@ -712,7 +712,7 @@ def project_lines(d):
     lines.append('opencode: not queried by diagnostics (no session activity is claimed)')
     if wait['task_retry']: lines.append(f"waiting: task retry until {wait['task_retry']['until']} ({wait['task_retry']['remaining_seconds']}s left): {wait['task_retry']['reason']}")
     if wait['worker_backoff']: lines.append(f"waiting: worker backoff until {wait['worker_backoff']['until']} ({wait['worker_backoff']['remaining_seconds']}s left): {wait['worker_backoff']['reason']}")
-    if wait['shared_ai_quota_blocked']: lines.append('waiting: shared AI quota is blocked')
+    if wait['shared_ai_quota_blocked']: lines.append('waiting: shared AI availability check is pending')
     if d['drain']['requested']: lines.append(f"drain: requested (live={d['drain']['live']}, install-wide)")
     if d['unsafe_process_group']: lines.append(f"unsafe process group: {d['unsafe_process_group']['pgid']}")
     if d['memory_interrupt_pending']: lines.append('memory interrupt: pending')

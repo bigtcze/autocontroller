@@ -563,7 +563,7 @@ if argv[:2] == ["api", "GET"]:
     path = argv[2]
     if path.startswith("/api/session/ses_1/message"):
         data = [{"id":"msg_idle", "type":"idle", "outcome":"failed",
-                 "error":{"type":"provider.rate-limit"}},
+                 "error":{"type":os.environ.get("FAKE_IDLE_TYPE", "provider.rate-limit")}},
                 {"id":"msg_assistant", "type":"assistant",
                  "model":{"providerID":"acme", "id":"model-x"}}]
     elif path == "/api/session/ses_1":
@@ -594,6 +594,16 @@ if os.environ.get("FAKE_MODE") == "sleep":
 if os.environ.get("FAKE_MODE") == "quota":
     sys.stdout.write(json.dumps({"type":"error", "sessionID":"ses_1",
                                  "error":{"type":"provider.rate-limit"}}) + "\\n")
+    sys.exit(1)
+if os.environ.get("FAKE_MODE") == "generic":
+    sys.stdout.write(json.dumps({"type":"error", "sessionID":"ses_1",
+                                 "error":{"type":"provider.auth"}}) + "\\n")
+    sys.exit(1)
+if os.environ.get("FAKE_MODE") == "mixed":
+    sys.stdout.write(json.dumps({"type":"error", "sessionID":"ses_1",
+                                 "error":{"type":"provider.rate-limit"}}) + "\\n")
+    sys.stdout.write(json.dumps({"type":"error", "sessionID":"ses_1",
+                                 "error":{"type":"provider.auth"}}) + "\\n")
     sys.exit(1)
 sys.stdout.write(json.dumps({"type":"text", "sessionID":"ses_1",
                             "part":{"type":"text", "text":"NO_RELEASE\\n"}}) + "\\n")
@@ -2514,9 +2524,53 @@ class DecisionQuotaEvidence(DecisionCallIsToolless):
             [{'type': 'text', 'part': {'type': 'text', 'text': 'HTTP 429 rate limit'}}]))
         self.assertFalse(self.worker.quota_blocked())
 
-    def test_non_quota_error_type_does_not_trip_quota(self):
+    def test_generic_typed_error_is_availability_evidence_and_names_its_type(self):
+        # Any non-empty native type is an AI execution failure; a provider.auth error gates the shared AI like a quota.
         records = [{'type': 'error', 'sessionID': 'ses_1', 'error': {'type': 'provider.auth'}}]
-        self.assertIsNone(ctl.ProjectWorker._decision_quota_error(records))
+        self.assertEqual(ctl.ProjectWorker._decision_quota_error(records),
+                         {'session_id': 'ses_1', 'error_type': 'provider.auth'})
+        for error in ({}, {'type': ''}, {'type': 7}, 'provider.auth'):
+            with self.subTest(error=error):
+                self.assertIsNone(ctl.ProjectWorker._decision_quota_error(
+                    [{'type': 'error', 'sessionID': 'ses_1', 'error': error}]))
+
+    def test_mixed_types_in_one_session_use_the_last_error(self):
+        records = [{'type': 'error', 'sessionID': 'ses_1', 'error': {'type': 'provider.rate-limit'}},
+                   {'type': 'error', 'sessionID': 'ses_1', 'error': {'type': 'provider.auth'}}]
+        self.assertEqual(ctl.ProjectWorker._decision_quota_error(records),
+                         {'session_id': 'ses_1', 'error_type': 'provider.auth'})
+        split = records[:1] + [{'type': 'error', 'sessionID': 'ses_2', 'error': {'type': 'provider.auth'}}]
+        self.assertIsNone(ctl.ProjectWorker._decision_quota_error(split), 'errors split across sessions are unattributable')
+
+    def test_generic_release_failure_is_recorded_and_refused_with_its_type(self):
+        source = f'release-decision:{self.cfg["name"]}'
+        with mock.patch.dict(os.environ, {'FAKE_IDLE_TYPE': 'provider.auth'}):
+            with self.assertRaises(ctl.ControllerError) as raised:
+                self._run('generic')
+        self.assertIn('provider.auth', str(raised.exception))
+        self.assertNotIn('quota', str(raised.exception))
+        self.assertIn(source, self._state().get('sources', {}))
+        self.assertTrue(self.worker.quota_blocked())
+
+    def test_mixed_release_types_use_the_last_error_for_native_verification(self):
+        # provider.rate-limit then provider.auth in one session: the native idle row carries the last type.
+        source = f'release-decision:{self.cfg["name"]}'
+        with mock.patch.dict(os.environ, {'FAKE_IDLE_TYPE': 'provider.auth'}):
+            with self.assertRaises(ctl.ControllerError) as raised:
+                self._run('mixed')
+        self.assertIn('provider.auth', str(raised.exception))
+        self.assertIn(source, self._state().get('sources', {}))
+        self.assertTrue(self.worker.quota_blocked())
+
+    def test_native_type_mismatch_with_the_selected_error_is_not_attributed(self):
+        # The native idle row must carry the exact selected type; a different native type is unverified (no model).
+        source = f'release-decision:{self.cfg["name"]}'
+        with mock.patch.dict(os.environ, {'FAKE_IDLE_TYPE': 'provider.rate-limit'}):
+            with self.assertRaises(ctl.ControllerError):
+                self._run('mixed')
+        state = self._state()
+        self.assertEqual(state.get('models', {}), {}, 'no model is attributed for the mismatched native type')
+        self.assertIn(source, state.get('unresolved', {}))
 
     def test_non_default_session_variant_is_malformed_not_attributed_to_configured_default(self):
         source = f'release-decision:{self.cfg["name"]}'
@@ -2969,7 +3023,7 @@ class ReleaseVerifyAndBlockerLabelScenario(CoordinatorHarness):
         self.assertEqual(self.store.project_status(PROJECT, unrelated), 'In Progress', 'unrelated work is untouched')
 
     def test_verify_completes_through_one_iteration_while_quota_is_blocked_and_work_is_open(self):
-        # The shared AI quota is blocked. Verification is AI-free, so the tagged coordinator still closes.
+        # The shared AI availability gate is closed. Verification is AI-free, so the tagged coordinator still closes.
         self._stub_gates()
         self._feature_to_publish()
         number = self.coord()['number']

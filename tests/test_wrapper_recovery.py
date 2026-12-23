@@ -232,12 +232,12 @@ class StructuredQuotaEvidenceTests(unittest.TestCase):
         self.assertEqual(evidence[0]['session_id'],'ses_child')
         self.assertEqual(evidence[0]['model_id'],'child-model')
 
-    def test_stale_success_and_prose_or_transport_are_not_quota(self):
+    def test_stale_success_and_prose_are_not_evidence(self):
         from unittest.mock import patch
         mod=self.load_wrapper()
         cases=[({'outcome':'succeeded','time':{'busy':10,'idle':20}}, 'provider.rate-limit'),
                ({'outcome':'failed','time':{'busy':30,'idle':20}}, 'provider.rate-limit'),
-               ({'outcome':'failed','time':{'busy':10,'idle':20}}, 'provider.transport')]
+               ({'outcome':'failed','time':{'busy':30,'idle':20}}, 'provider.transport')]
         for state,error_type in cases:
             session={'id':'ses_root','location':{'directory':str(self.repo)},'model':{'providerID':'acme','id':'model-x'},**state}
             page={'data':[{'id':'msg_idle','type':'idle','outcome':'failed','error':{'type':error_type,'message':'HTTP 429'}},
@@ -248,6 +248,113 @@ class StructuredQuotaEvidenceTests(unittest.TestCase):
                   patch.object(mod,'_paged_sessions',return_value=[]),
                   patch.object(mod,'opencode_api',return_value=page)):
                 self.assertEqual(mod.quota_evidence('ses_root'),[])
+
+    def root_terminal_page(self, error, model=None):
+        """A settled failed session's bounded page: the terminal idle row (with ``error`` when given) and its assistant."""
+        idle={'id':'msg_idle','type':'idle','outcome':'failed','time':{'created':20000}}
+        if error is not None:
+            idle['error']=error
+        return {'data':[idle,{'id':'msg_assistant','type':'assistant','model':model or {'providerID':'acme','id':'model-x'}},
+                        {'id':'msg_user','type':'user'}]}
+
+    def evidence_for(self, mod, table, page, children=None, active=()):
+        """quota_evidence over a fake tree: ``table`` maps session id to session, ``page`` id to its message page."""
+        from unittest.mock import patch
+        kids=children or {}
+        def paged(query):
+            parent=query.split('parentID=',1)[1].split('&',1)[0]
+            return [{'id':child} for child in kids.get(parent,[])]
+        def api(method,path,**kw):
+            # Sessions without a terminal row of their own answer an empty page (the wrapper reads only failed turns).
+            return page.get(path.split('/api/session/',1)[1].split('/',1)[0],{'data':[]})
+        if not isinstance(table,dict) or 'id' in table:
+            table={'ses_root':table}
+        with (patch.object(mod,'get_session',side_effect=lambda sid: table[sid]),
+              patch.object(mod,'active_sessions',return_value=set(active)),
+              patch.object(mod,'_paged_sessions',side_effect=paged),
+              patch.object(mod,'opencode_api',side_effect=api)):
+            return mod.quota_evidence('ses_root')
+
+    def test_generic_and_missing_types_on_the_root_give_evidence_with_their_type(self):
+        mod=self.load_wrapper()
+        root={'id':'ses_root','location':{'directory':str(self.repo)},'outcome':'failed',
+              'time':{'busy':10,'idle':20},'model':{'providerID':'acme','id':'model-x'}}
+        cases=[({'type':'provider.auth','message':'bad key'},'provider.auth'),
+               ({'type':'provider.transport'},'provider.transport'),
+               ({'type':'provider.rate-limit'},'provider.rate-limit'),
+               ({'type':'vendor-x.Surprise_1'},'vendor-x.Surprise_1'),
+               ({'message':'no type'},'unknown'),
+               ({'type':''},'unknown'),
+               ({'type':3},'unknown')]
+        for error,expected in cases:
+            with self.subTest(error=error):
+                page={'ses_root':self.root_terminal_page(error)}
+                rows=self.evidence_for(mod,root,page)
+                self.assertEqual([(row['session_id'],row['error_type'],row['turn_id']) for row in rows],
+                                 [('ses_root',expected,'msg_idle')])
+
+    def test_interrupted_shutdown_active_and_ambiguous_sessions_give_no_evidence(self):
+        mod=self.load_wrapper()
+        base={'id':'ses_root','location':{'directory':str(self.repo)},'model':{'providerID':'acme','id':'model-x'}}
+        page={'ses_root':self.root_terminal_page({'type':'provider.auth'})}
+        cases=[{'outcome':'interrupted','time':{'busy':10,'idle':20}},
+               {'outcome':'succeeded','time':{'busy':10,'idle':20}},
+               {'outcome':'failed','time':{'busy':30,'idle':20}},
+               {'outcome':'failed','time':{'busy':10}},
+               {'outcome':'failed','time':{'busy':10,'idle':0}}]
+        for state in cases:
+            with self.subTest(state=state):
+                self.assertEqual(self.evidence_for(mod,{**base,**state},page),[])
+        # A session still running is never evidence, even when its terminal row would otherwise qualify.
+        failed={**base,'outcome':'failed','time':{'busy':10,'idle':20}}
+        self.assertEqual(self.evidence_for(mod,failed,page,active=('ses_root',)),[])
+        self.assertEqual(len(self.evidence_for(mod,failed,page)),1)
+
+    def test_descendant_non_quota_failure_follows_the_root_outcome(self):
+        mod=self.load_wrapper()
+        child={'id':'ses_child','parentID':'ses_root','location':{'directory':str(self.repo)},'outcome':'failed',
+               'time':{'busy':10,'idle':30},'model':{'providerID':'acme','id':'child-model'}}
+        page={'ses_child':self.root_terminal_page({'type':'provider.auth'},model={'providerID':'acme','id':'child-model'})}
+        children={'ses_root':['ses_child']}
+        def root(outcome,idle):
+            return {'id':'ses_root','location':{'directory':str(self.repo)},'outcome':outcome,'time':{'busy':10,'idle':idle}}
+        # A root still active (no recovery is due yet): no evidence from the child.
+        self.assertEqual(self.evidence_for(mod,{'ses_root':root('failed',40),'ses_child':child},page,children,
+                                           active=('ses_root',)),[])
+        # The root succeeded at or after the child's terminal time: it handled the failed subagent itself.
+        for idle in (30,40):
+            with self.subTest(root='succeeded',root_idle=idle):
+                table={'ses_root':root('succeeded',idle),'ses_child':child}
+                self.assertEqual(self.evidence_for(mod,table,page,children),[])
+        # The root succeeded before the child failed, or failed or was interrupted: recovery is due.
+        for outcome,idle in (('succeeded',20),('failed',40),('interrupted',40)):
+            with self.subTest(root=outcome,root_idle=idle):
+                table={'ses_root':root(outcome,idle),'ses_child':child}
+                rows=self.evidence_for(mod,table,page,children)
+                self.assertEqual([(row['session_id'],row['error_type']) for row in rows],[('ses_child','provider.auth')])
+
+    def test_descendant_quota_failure_keeps_today_behaviour_whatever_the_root_did(self):
+        mod=self.load_wrapper()
+        child={'id':'ses_child','parentID':'ses_root','location':{'directory':str(self.repo)},'outcome':'failed',
+               'time':{'busy':10,'idle':30},'model':{'providerID':'acme','id':'child-model'}}
+        page={'ses_child':self.root_terminal_page({'type':'provider.quota'},model={'providerID':'acme','id':'child-model'})}
+        for outcome,idle in (('succeeded',40),('failed',40)):
+            with self.subTest(root=outcome):
+                root={'id':'ses_root','location':{'directory':str(self.repo)},'outcome':outcome,'time':{'busy':10,'idle':idle}}
+                rows=self.evidence_for(mod,{'ses_root':root,'ses_child':child},page,{'ses_root':['ses_child']})
+                self.assertEqual([(row['session_id'],row['error_type']) for row in rows],[('ses_child','provider.quota')])
+
+    def test_mixed_types_across_a_tree_each_keep_their_own_type(self):
+        mod=self.load_wrapper()
+        root={'id':'ses_root','location':{'directory':str(self.repo)},'outcome':'failed','time':{'busy':10,'idle':50},
+              'model':{'providerID':'acme','id':'model-x'}}
+        child={'id':'ses_child','parentID':'ses_root','location':{'directory':str(self.repo)},'outcome':'failed',
+               'time':{'busy':10,'idle':30},'model':{'providerID':'acme','id':'child-model'}}
+        page={'ses_root':self.root_terminal_page({'type':'provider.rate-limit'}),
+              'ses_child':self.root_terminal_page({'type':'provider.auth'},model={'providerID':'acme','id':'child-model'})}
+        rows=self.evidence_for(mod,{'ses_root':root,'ses_child':child},page,{'ses_root':['ses_child']})
+        self.assertEqual(sorted((row['session_id'],row['error_type']) for row in rows),
+                         [('ses_child','provider.auth'),('ses_root','provider.rate-limit')])
 
 
 class SelectionPhaseRecoveryPromptTests(unittest.TestCase):

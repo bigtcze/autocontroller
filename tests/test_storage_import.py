@@ -389,6 +389,24 @@ class GlobalsAndActivationTests(unittest.TestCase):
         record = store.load_quota()["models"]['["acme","model-x","default"]']
         self.assertEqual(record["pending_sources"], ["project:app"])
 
+    def test_an_unsent_probe_imports_as_idle_and_a_sent_one_keeps_its_identity(self):
+        for phase, intent, expected in (("observe", False, "idle"), ("pending-submit", True, "pending-submit")):
+            with self.subTest(phase=phase):
+                _write(self.state / "ai-cooldown.json", {"schema": 1, "models": {
+                    '["acme","model-x","default"]': {"generation": 2, "cleared": 1, "pending_sources": ["project:app"]}},
+                    "sources": {}, "unresolved": {}, "legacy_blocked": False,
+                    "probe": {"model": ["acme", "model-x", "default"], "generation": 2, "session_id": "ses_old",
+                              "turn_id": "msg_old", "due_at": 9.0, "phase": phase, "submit_intent": intent}})
+                db = self.state / f"{phase}.db"
+                storage.create_database(db, origin="v1-json", now=1.0)
+                store = storage.Store(db)
+                self.addCleanup(store.close)
+                with store.write() as tx:
+                    storage.import_globals(self.state, tx, {"notes": []})
+                probe = store.load_quota()["probe"]
+                self.assertEqual((probe["phase"], probe["session_id"], probe["turn_id"], probe["failures"]),
+                                 (expected, "ses_old", "msg_old", 0))
+
     def test_legacy_quota_shape_imports(self):
         _write(self.state / "ai-cooldown.json", {"until": 5.0, "failures": 1, "recorded_at": 1.0})
         summary = storage.dry_run_import(self.state, self.config)
