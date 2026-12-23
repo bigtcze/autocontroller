@@ -1,5 +1,8 @@
 """Offline release tests: human gate is only for feature publication."""
+import base64
+import hashlib
 import importlib.util
+import json
 import unittest.mock
 from datetime import datetime, timezone
 from pathlib import Path
@@ -17,6 +20,11 @@ PREV={'tag_name':'v1.2.4','published_at':'2026-11-01T14:00:00Z'}
 
 RENOVATE_BOT={'login':'renovate[bot]','type':'Bot','id':29139614}
 REPO='org/repo'
+
+
+def ctl_blob(path, content):
+    """A stand-in blob id: stable per (path, content), as the tree and blob fakes derive it."""
+    return hashlib.sha1(f'blob|{path}|{content}'.encode()).hexdigest()
 
 def pr(n, user='renovate[bot]', labels=None, merged='2026-11-15T00:00:00Z'):
     """Live-shaped merged PR: genuine Renovate bot user is the only Renovate identity."""
@@ -407,20 +415,26 @@ class ReleasePolicyTests(unittest.TestCase):
             rp.verified_high_severity(['ghsa-abcd-1234-wxyz'],broken)
 
     # ---- release notes ----------------------------------------------------
-    def test_validator_requires_title_compare_link_allowed_sections_and_full_pr_coverage(self):
+    def test_validator_accepts_free_headings_and_selective_references_with_an_introduction(self):
         scope=[{'number':1,'title':'Add the thing','body':''},{'number':2,'title':'Bump pkg','body':''}]
         link=f'Full changelog: https://github.com/{REPO}/compare/v1.2.4...v2.0.0'
-        good=f'# v2.0.0\n\n## Highlights\n- Added the thing (#1)\n\n## Dependencies\n- Bumped pkg (#2)\n\n{link}\n'
+        good=f'# v2.0.0\n\nThis release adds the thing.\n\n### Faster sync (#1)\nSync is faster.\n\n## Maintenance\n{link}\n'
+        self.assertEqual(rp.release_notes_errors(good,'v2.0.0','v1.2.4',scope,REPO),[])
+        self.assertEqual(rp.release_notes_errors('# v2.0.0\n\nIntro.\n\n## Fixes\n- Fixed it (#1)\n','v2.0.0',None,scope,REPO),[])
+
+    def test_validator_refuses_wrong_title_level_one_setext_compare_fabricated_pr_and_missing_introduction(self):
+        scope=[{'number':1,'title':'Add the thing','body':''},{'number':2,'title':'Bump pkg','body':''}]
+        link=f'Full changelog: https://github.com/{REPO}/compare/v1.2.4...v2.0.0'
+        good=f'# v2.0.0\n\nThis release adds the thing.\n\n## Highlights\n- Added the thing (#1)\n\n## Dependencies\n- Bumped pkg (#2)\n\n{link}\n'
         self.assertEqual(rp.release_notes_errors(good,'v2.0.0','v1.2.4',scope,REPO),[])
         bad={'wrong title':good.replace('# v2.0.0','# v2.0.1',1),
-             'bad heading':good.replace('## Highlights','## Overview'),
              'level one':good.replace('## Dependencies','# Dependencies'),
-             'fabricated PR':good.replace('(#2)','(#9)'),
-             'bare title list':good.replace('## Highlights\n- Added the thing (#1)','- Add the thing (#1)'),
              'indented level one':good.replace('## Dependencies','  # Dependencies'),
-             'setext heading':good.replace('## Dependencies\n','Dependencies\n------------\n'),
-             'indented section name':good.replace('## Highlights','   ## Overview'),
-             'uncovered PR':good.replace('\n- Bumped pkg (#2)',''),
+             'setext heading':good.replace('## Dependencies\n','Dependencies\n============\n'),
+             'fabricated PR':good.replace('(#2)','(#9)'),
+             'missing introduction':good.replace('This release adds the thing.\n\n',''),
+             'introduction is a heading':good.replace('This release adds the thing.','## Highlights'),
+             'bare title list':'# v2.0.0\n\n- Add the thing (#1)\n- Bump pkg (#2)\n\n'+link+'\n',
              'compare link wrong':good.replace('v1.2.4...v2.0.0','v1.2.3...v2.0.0')}
         for name,text in bad.items():
             with self.subTest(name):
@@ -428,10 +442,11 @@ class ReleasePolicyTests(unittest.TestCase):
 
     def test_grouped_references_count_for_every_number_and_a_placeholder_is_never_valid(self):
         scope=[{'number':n,'title':f't{n}','body':''} for n in (1,2,12)]
-        grouped='# v2.0.0\n\n## Fixes\n- Fixed the crash and the lock (#1, #2)\n- Added the parser (#12)\n'
+        grouped='# v2.0.0\n\nIntro.\n\n## Fixes\n- Fixed the crash and the lock (#1, #2)\n- Added the parser (#12)\n'
         self.assertEqual(rp.release_notes_errors(grouped,'v2.0.0',None,scope,REPO),[])
         placeholder=rp.release_notes_errors('# v2.0.0\n\nRelease v2.0.0\n','v2.0.0',None,scope,REPO)
-        self.assertTrue(any('no release-note content' in e for e in placeholder))
+        self.assertTrue(any('no release-note content' in e or 'introduction' in e for e in placeholder))
+        self.assertTrue(rp.release_notes_errors('# v2.0.0\n\n## Fixes\n- Fixed (#1)\n','v2.0.0',None,scope,REPO))
 
     def test_fabricated_pr_reference_and_unsupported_cve_are_refused(self):
         scope=[{'number':1,'title':'Bump lib','body':'Fixes GHSA-aaaa-bbbb-cccc'}]
@@ -439,7 +454,7 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertTrue(any('outside the release scope' in e for e in rp.release_notes_errors(fabricated,'v2.0.0',None,scope,REPO)))
         cve='# v2.0.0\n\n## Security\n- Fixed CVE-2026-1234 (#1)\n'
         self.assertTrue(any('advisories' in e for e in rp.release_notes_errors(cve,'v2.0.0',None,scope,REPO)))
-        ghsa='# v2.0.0\n\n## Security\n- Fixed GHSA-aaaa-bbbb-cccc (#1)\n'
+        ghsa='# v2.0.0\n\nThis release fixes a security issue.\n\n## Security\n- Fixed GHSA-aaaa-bbbb-cccc (#1)\n'
         self.assertEqual(rp.release_notes_errors(ghsa,'v2.0.0',None,scope,REPO),[])
 
     def test_compose_adds_title_and_link_and_normalises_untrusted_reply(self):
@@ -460,6 +475,93 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertIn('SKILL TEXT',prompt)
         self.assertIn('title 59',prompt)
         self.assertNotIn('x'*5000,prompt)
+
+    def test_bodies_step_down_instead_of_vanishing_when_the_evidence_is_large(self):
+        # 73 PRs with 1000-char bodies (about 73 KB) fit at 1000 or 500 chars, not as titles only.
+        big=[{'number':n,'title':f'title {n}','body':f'body-{n}-'+'x'*2000,'renovate':False} for n in range(1,74)]
+        prompt=rp.notes_prompt('S','v2.0.0','v1.2.4',{'pull_requests':big,'closed_issues':[]})
+        self.assertLessEqual(len(prompt.encode('utf-8')),rp.NOTES_PROMPT_MAX_BYTES)
+        evidence=json.loads(prompt[prompt.index('Evidence (JSON):')+len('Evidence (JSON):'):])
+        bodies=[p['body'] for p in evidence['pull_requests']]
+        self.assertTrue(all(b.startswith('body-') for b in bodies), 'bodies are kept, shortened')
+        self.assertTrue(all(len(b)<=rp.NOTES_PR_BODY_CHARS for b in bodies))
+        self.assertEqual(len(evidence['pull_requests']),73)
+        self.assertTrue(any(len(b)>0 for b in bodies))
+
+    def test_evidence_fields_reach_the_prompt_and_docs_shrink_with_the_body_limit(self):
+        docs=[{'path':'README.md','url':f'https://github.com/{REPO}/blob/{SHA}/README.md','excerpt':'e'*2000}]
+        shots=[{'path':'docs/a.png','url':f'https://github.com/{REPO}/raw/{SHA}/docs/a.png','context':'![a](a.png)'}]
+        checks={'required_workflow':'required.yml','main_ci':'passed'}
+        prompt=rp.notes_prompt('S','v2.0.0','v1.2.4',{'pull_requests':[],'closed_issues':[],'documentation':docs,
+                                                     'screenshots':shots,'checks':checks,'release_assets':['a.tgz']})
+        evidence=json.loads(prompt[prompt.index('Evidence (JSON):')+len('Evidence (JSON):'):])
+        self.assertEqual(evidence['documentation'][0]['url'],docs[0]['url'])
+        self.assertEqual(evidence['screenshots'][0]['url'],shots[0]['url'])
+        self.assertEqual(evidence['checks'],checks)
+        self.assertEqual(evidence['release_assets'],['a.tgz'])
+        huge=[{'number':1,'title':'t','body':'','renovate':False}]+[
+            {'number':n,'title':f'title {n}','body':'x'*1000,'renovate':False} for n in range(2,80)]
+        big_docs=[{'path':f'd{i}.md','url':f'https://github.com/{REPO}/blob/{SHA}/d{i}.md','excerpt':'e'*2000}
+                  for i in range(12)]
+        prompt=rp.notes_prompt('S','v2.0.0','v1.2.4',{'pull_requests':huge,'closed_issues':[],'documentation':big_docs})
+        self.assertLessEqual(len(prompt.encode('utf-8')),rp.NOTES_PROMPT_MAX_BYTES)
+        evidence=json.loads(prompt[prompt.index('Evidence (JSON):')+len('Evidence (JSON):'):])
+        self.assertEqual([d['path'] for d in evidence['documentation']],[d['path'] for d in big_docs],
+                         'document paths and URLs are never dropped')
+        self.assertTrue(all(len(d['excerpt'])<=2*rp.NOTES_PR_BODY_CHARS for d in evidence['documentation']))
+
+    def test_notes_documents_select_readme_and_changed_docs_and_screenshots_from_the_candidate_tree(self):
+        blobs={'README.md':'Intro\n![logo](docs/logo.png)\n','docs/guide.md':'Guide with docs/shot.png here\n',
+               'docs/logo.png':'PNG','docs/shot.png':'PNG','docs/unused.png':'PNG','.github/x.md':'hidden',
+               'tests/t.md':'test doc','src/app.py':'code','docs/link.md':'link'}
+        tree={'truncated':False,'tree':[{'path':p,'type':'blob','mode':'100644','sha':ctl_blob(p,c)} for p,c in blobs.items()]
+              +[{'path':'docs/bad','type':'blob','mode':'120000','sha':'0'*40}]}
+        by_sha={ctl_blob(p,c):c for p,c in blobs.items()}
+        calls=[]
+        def gh(*args):
+            calls.append(args)
+            if 'git/trees' in args[1]:
+                return tree
+            return {'encoding':'base64','content':base64.b64encode(by_sha[args[1].rsplit('/',1)[-1]].encode()).decode()}
+        files=[{'filename':'docs/guide.md','additions':5,'deletions':1},{'filename':'src/app.py','additions':9,'deletions':0}]
+        docs,shots=rp.notes_documents(REPO,SHA,files,gh)
+        self.assertEqual([d['path'] for d in docs],['README.md','docs/guide.md'])
+        self.assertEqual(docs[0]['url'],f'https://github.com/{REPO}/blob/{SHA}/README.md')
+        self.assertEqual({s['path'] for s in shots},{'docs/logo.png','docs/shot.png'},
+                         'screenshots named by a read document; unused, unlinked images are not sent')
+        logo=next(s for s in shots if s['path']=='docs/logo.png')
+        self.assertEqual(logo['url'],f'https://github.com/{REPO}/raw/{SHA}/docs/logo.png')
+        self.assertIn('logo', logo['context'])
+        self.assertTrue(all(c[1].startswith(f'repos/{REPO}/git/') for c in calls))
+
+    def test_malformed_candidate_tree_or_blob_raises_for_the_evidence_backoff(self):
+        with self.assertRaises(ValueError):
+            rp.notes_documents(REPO,SHA,[],lambda *a: {'truncated':True,'tree':[]})
+        with self.assertRaises(ValueError):
+            rp.notes_documents(REPO,SHA,[],lambda *a: None)
+        def bad_blob(*args):
+            if 'git/trees' in args[1]:
+                return {'truncated':False,'tree':[{'path':'README.md','type':'blob','mode':'100644','sha':'1'*40}]}
+            return {'encoding':'utf-8','content':'x'}
+        with self.assertRaises(ValueError):
+            rp.notes_documents(REPO,SHA,[],bad_blob)
+
+    def test_notes_links_and_images_must_come_from_the_evidence(self):
+        prompt=('SKILL\nEvidence (JSON):\n{"documentation":[{"url":"https://github.com/org/repo/blob/%s/README.md"}],'
+                '"screenshots":[{"url":"https://github.com/org/repo/raw/%s/docs/a.png"}]}' % (SHA,SHA))
+        shot=f'https://github.com/{REPO}/raw/{SHA}/docs/a.png'
+        doc=f'https://github.com/{REPO}/blob/{SHA}/README.md'
+        ok=(f'# v2.0.0\n\nIntro with [the guide]({doc}).\n\n![shot]({shot})\n\n'
+            f'Full changelog: https://github.com/{REPO}/compare/v1.2.4...v2.0.0\n')
+        self.assertEqual(rp.notes_link_errors(ok,REPO,'v2.0.0','v1.2.4',prompt,[shot]),[])
+        fabricated=f'# v2.0.0\n\nSee https://github.com/{REPO}/blob/{SHA}/docs/other.md (#1).\n'
+        self.assertTrue(rp.notes_link_errors(fabricated,REPO,'v2.0.0',None,prompt,[shot]))
+        unsupplied_image=f'# v2.0.0\n\nIntro.\n\n![x](https://github.com/{REPO}/raw/{SHA}/docs/b.png)\n'
+        self.assertTrue(rp.notes_link_errors(unsupplied_image,REPO,'v2.0.0',None,prompt,[shot]))
+        relative='# v2.0.0\n\nIntro, see [the guide](docs/guide.md).\n'
+        self.assertTrue(rp.notes_link_errors(relative,REPO,'v2.0.0',None,prompt,[shot]))
+        pr_link=f'# v2.0.0\n\nIntro, fixed in https://github.com/{REPO}/pull/1.\n'
+        self.assertEqual(rp.notes_link_errors(pr_link,REPO,'v2.0.0',None,prompt,[shot]),[])
 
     def test_closing_keywords_and_changed_files_are_bounded(self):
         self.assertEqual(rp.closing_issue_numbers('Fixes #4 and resolved #5; see #6, owner/repo#7'),{4,5})

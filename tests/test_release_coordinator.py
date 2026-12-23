@@ -4492,6 +4492,51 @@ class ReleaseNotesScenario(CoordinatorHarness):
         self.assertIn('Thing is slow', prompt, 'the admitted Issue closed by the PR is evidence')
         self.assertIn('src/thing.py', prompt, 'the changed filename from the source diff is evidence')
         self.assertIn('+SPEED_FIX = True', prompt, 'the changed file patch from the source diff is evidence')
+        evidence = json.loads(prompt[prompt.index('Evidence (JSON):') + len('Evidence (JSON):'):])
+        self.assertEqual(evidence['checks']['main_ci'], 'passed', 'the required check state reaches the notes')
+        self.assertEqual(evidence['release_assets'], [], 'configured release assets reach the notes')
+        self.assertEqual(evidence['screenshots'], [])
+
+    def test_documentation_and_screenshots_of_the_candidate_reach_the_prompt_and_gate_the_links(self):
+        self._to_prepare()
+        candidate = MAIN_A
+        self.store.set_tree(REPO, candidate, {'README.md': 'Thing guide\n![shot](docs/shot.png)\n', 'docs/shot.png': 'PNG'})
+        self.store.set_compare_files(REPO, [{'filename': 'README.md', 'status': 'modified', 'additions': 2,
+                                             'deletions': 0, 'patch': '+x'}])
+        self.run_release()
+        self.run_release()
+        prompt = self.notes_calls()[0]
+        evidence = json.loads(prompt[prompt.index('Evidence (JSON):') + len('Evidence (JSON):'):])
+        self.assertEqual([d['path'] for d in evidence['documentation']], ['README.md'])
+        self.assertEqual(evidence['documentation'][0]['url'], f'https://github.com/{REPO}/blob/{candidate}/README.md')
+        self.assertEqual([s['path'] for s in evidence['screenshots']], ['docs/shot.png'])
+        self.assertEqual(evidence['screenshots'][0]['url'], f'https://github.com/{REPO}/raw/{candidate}/docs/shot.png')
+
+    def test_notes_with_a_fabricated_document_url_or_an_unsupplied_image_are_refused_and_retried(self):
+        self._to_prepare(feature=False)
+        self.ai_replies.extend(['FEATURE', 'v1.3.0'])
+        self.store.set_tree(REPO, MAIN_A, {'README.md': 'Thing guide\n', 'docs/shot.png': 'PNG'})
+        fabricated = (f'Intro.\n\nSee https://github.com/{REPO}/blob/{MAIN_A}/docs/invented.md for more.\n\n'
+                      f'## Fixes\n- Fixed the thing (#{self.pr})\n')
+        self.notes_replies.append(fabricated)
+        self.run_release()
+        self.assertIsNone(self.store.tag(REPO, 'v1.3.0'), 'a fabricated document URL never reaches a tag')
+        self.assertNotIn('notes', self.coord())
+        self.assertIn('release:0', self.worker.retry_map())
+        self._expire_backoff()
+        image = f'![x](https://github.com/{REPO}/raw/{MAIN_A}/docs/unsupplied.png)'
+        self.notes_replies.append(f'Intro.\n\n{image}\n\n## Fixes\n- Fixed the thing (#{self.pr})\n')
+        self.run_release()
+        self.assertNotIn('notes', self.coord(), 'an image that was not supplied is refused')
+        self.assertIn('release:0', self.worker.retry_map())
+
+    def test_a_malformed_candidate_tree_backs_off_before_any_notes_call(self):
+        self._to_prepare()
+        self.store.set_tree(REPO, MAIN_A, None)  # test hook: a tree answer that is not well formed
+        self.run_release()
+        self.assertEqual(self.notes_calls(), [], 'an unreadable candidate tree makes no notes call')
+        self.assertIn('release:0', self.worker.retry_map())
+        self.assertNotIn('notes', self.coord())
 
     def test_preview_tag_message_and_published_body_are_the_same_ai_notes(self):
         self._to_prepare()
@@ -4530,13 +4575,13 @@ class ReleaseNotesScenario(CoordinatorHarness):
         self.assertNotIn('notes', self.coord(), 'no title list is persisted')
         self.assertIn('release:0', self.worker.retry_map(), 'a bare title list backs off too')
         self._expire_backoff()
-        self.notes_replies.append(f'## Fixes\n- Fixed the thing (#{self.pr})\n')
+        valid = f'Intro for this release.\n\n## Fixes\n- Fixed the thing (#{self.pr})\n'
+        self.notes_replies.append(valid)
         with mock.patch.object(ctl.ProjectWorker, 'quota_blocked', return_value=True):
             self.run_release()                 # backoff expired, but quota is blocked: no notes call
         self.assertEqual(len(self.notes_calls()), 2, 'a quota-blocked pass makes no notes call')
         self.assertNotIn('notes', self.coord(), 'no notes are persisted while quota is blocked')
-        self.assertEqual(self.notes_replies, [f'## Fixes\n- Fixed the thing (#{self.pr})\n'],
-                         'the queued valid reply is not consumed while quota is blocked')
+        self.assertEqual(self.notes_replies, [valid], 'the queued valid reply is not consumed while quota is blocked')
         self.run_release()                     # quota lifted: the next pass generates the notes
         self.assertEqual(len(self.notes_calls()), 3, 'one notes call per attempt, none replayed')
         self.assertIn(f'(#{self.pr})', self.coord()['notes'], 'the next valid reply is persisted')

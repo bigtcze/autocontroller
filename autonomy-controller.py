@@ -3981,6 +3981,8 @@ class ProjectWorker:
             return None
         notes = releases.compose_notes(tag, base_tag, self.repo, reply)
         errors = releases.release_notes_errors(notes, tag, base_tag, prs, self.repo)
+        errors += releases.notes_link_errors(notes, self.repo, tag, base_tag, prompt,
+                                             [s["url"] for s in evidence["screenshots"]])
         if errors:
             self.retry("release:0", "release notes invalid: " + "; ".join(errors))
             self.save_release_state(state)
@@ -4007,13 +4009,20 @@ class ProjectWorker:
                 continue
             if isinstance(issue, dict) and not issue.get("pull_request"):
                 closed_issues.append({"number": number, "title": issue.get("title"), "body": issue.get("body")})
-        changed = []
+        changed, compare_files = [], []
         if base_tag:
             data = gh_json("api", f"repos/{self.repo}/compare/{base_tag}...{state['coordinator']['candidate']}")
-            changed = releases.changed_files(data.get("files") if isinstance(data, dict) else None)
+            compare_files = data.get("files") if isinstance(data, dict) else None
+            changed = releases.changed_files(compare_files)
+        candidate = state["coordinator"]["candidate"]
+        documentation, screenshots = releases.notes_documents(self.repo, candidate, compare_files or [], gh_json)
+        main_state = main_ci_state(self.repo, candidate, self.required_workflow)
         facts = (state.get("decision") or {}).get("facts", {})
         advisories = facts.get("security") if isinstance(facts.get("security"), list) else []
         return {"pull_requests": pull_requests, "closed_issues": closed_issues, "changed_files": changed,
+                "documentation": documentation, "screenshots": screenshots,
+                "checks": {"required_workflow": self.required_workflow, "main_ci": main_state},
+                "release_assets": [a.replace("{tag}", tag) for a in self.release_cfg.get("required_assets", [])],
                 "verified_advisories": [a for a in advisories if isinstance(a, dict)]}
 
     def blocker_label(self) -> str:

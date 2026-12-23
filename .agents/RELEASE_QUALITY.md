@@ -13,11 +13,15 @@ This file is the release contract. The implemented flow is described in
   and bounded, untrusted evidence (merged PRs, closed Issues, source diff,
   verified advisories). The controller validates them before any tag push
   (`release_policy.release_notes_errors`): the `# tag` title, the exact compare
-  link, only the allowed sections, meaningful content, a reference to every
-  release PR and no other PR, and no advisory that no release PR mentions.
+  link, no level-1 heading, a brief introduction, meaningful content, PR
+  references only within the release scope, and no advisory that no release PR
+  mentions. Links and images are checked once at generation
+  (`release_policy.notes_link_errors`): only supplied URLs, and images only from
+  supplied screenshots.
   Invalid or failed output waits under `release:0` backoff. The coordinator
   waits in prepare when no merged PR gives factual notes. Verify
-  completes only when the published body references every PR of the notes
+  completes only when the published body references every PR that the notes
+  reference (not every PR of the release)
   (`#N` or `/pull/N`). An empty or placeholder body is replaced once with the
   notes; a meaningful body missing PR references gets the missing note lines
   appended once. A meaningful body is never overwritten, and a persistent
