@@ -754,7 +754,8 @@ Output contract (the controller adds the `# {tag}` title and the compare link; d
   scheme or case. No image wrapped in a link, no `][` sequence (such as `a[0][1]`), no raw HTML tags, no
   reference-style links or definitions, and no relative links.
 - Do not link to an excerpt URL that contains `@`, or to `#N` or `/pull/N` of another repository. Never write `](`
-  inside inline code: describe such a call in words, such as "the handler lookup", instead.
+  or `]:`, not even inside inline code: describe such a call or key in words, such as "the handler lookup" or
+  "the str key", instead.
 - Keep the whole notes under {max_chars} characters, including the title and compare line that the controller adds.
 - Embed an image only with `![text](url)`, where url is a `url` field of screenshots.
 - State a check as passed only when checks says it passed. Product qualification, artifact building and
@@ -863,8 +864,8 @@ NOTES_LINK_OPEN = re.compile(r'\]\(')
 NOTES_IMAGE_IN_LINK = re.compile(r'\[\s*!\[')
 # Raw HTML that loads or links a URL: `<img>`/`<a>`, or any tag with a URL-bearing attribute (`<video src=...>`).
 # Plain placeholders such as `update <version>` carry no attribute and are not refused.
-NOTES_RAW_HTML = re.compile(r'<\s*(?:img|a)\b|<\s*[a-z][\w-]*\b[^<>]*\s(?:src|srcset|href|poster|data|action|style|'
-                            r'background)\s*=', re.IGNORECASE)
+NOTES_RAW_HTML = re.compile(r'<\s*(?:img|a)\b|<[a-z][\w-]*\b[^<>]*\s(?:[\w-]+:)?(?:src|srcset|href|poster|data|action|'
+                            r'style|background)\s*=', re.IGNORECASE)
 # An angle-bracket URL needs `//` after its scheme: `<https://...>` is accepted, `<http:evil.example/x>` is refused.
 NOTES_ANGLE_SCHEME = re.compile(r'<\s*[a-z][a-z0-9+.\-]*:(?!//)', re.IGNORECASE)
 # A reference definition is refused wherever it sits (quotes, list items, escaped labels): any `]:`.

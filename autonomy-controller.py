@@ -4514,8 +4514,9 @@ class ProjectWorker:
         return item
 
     def release_prs_for_notes(self, baseline: dict | None) -> list[dict]:
-        """Unreleased merged PRs for the notes and the release scope (every type). Same slim, fork-tolerant read as the facts:
-        a merged fork PR is a non-Renovate row, never an exception (the strict reader raised here, a crash loop)."""
+        """Unreleased merged PRs for the notes and the release scope (every type).
+        Same slim, fork-tolerant read as the facts: a merged fork PR is a non-Renovate row, never an exception
+        (the strict reader raised here, a crash loop)."""
         published = baseline.get("published_at") if baseline else None
         _, numbers = releases.merged_pr_numbers(self.repo, self.base_branch, published, gh_json)
         return self.fetch_unreleased_prs(published, numbers)
