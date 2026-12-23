@@ -528,7 +528,8 @@ class ManifestRootTests(_Base):
 
     def _tree(self):
         base = self.dir / 'home' / '.opencode'
-        (base / 'bin').mkdir(parents=True, mode=0o755)
+        (base / 'bin').mkdir(parents=True)
+        base.chmod(0o755)  # explicit: mkdir gives parents the umask default, which is already 0700 under umask 077
         (base / 'bin' / 'opencode').write_bytes(b'stand-in\n')
         (base / 'bin' / 'opencode').chmod(0o755)
         (base / 'link').symlink_to('bin/opencode')
