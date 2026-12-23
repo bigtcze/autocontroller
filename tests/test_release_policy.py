@@ -647,6 +647,7 @@ class ReleasePolicyTests(unittest.TestCase):
             'https angle-bracket URL with its slashes': '# v2.0.0\n\nIntro, see <https://example.org/spec>.\n',
             'a placeholder without an attribute': '# v2.0.0\n\nIntro, run `update <version>` first.\n',
             'a comparison with a word after the less-than sign': '# v2.0.0\n\nIntro: a < b and data = 3 hold.\n',
+            'a comparison with an article after the less-than sign': '# v2.0.0\n\nIntro: when n < a limit, stop.\n',
         }
         for name,text in accepted.items():
             with self.subTest(name):
