@@ -51,9 +51,9 @@ def role_db_path(environ, root):
     if not os.path.isabs(override):
         raise ValueError(f"{DB_ENV} must be an absolute path")
     return Path(override)
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 # Read by lifecycle with ``ast`` from a target tree (never imported): keep a plain literal tuple.
-SCHEMA_READ_WRITE = (1, 2, 3, 4, 5)
+SCHEMA_READ_WRITE = (1, 2, 3, 4, 5, 6)
 BUSY_TIMEOUT_MS = 5000
 
 PHASES_TASK = ("selection", "code", "repair", "ci", "merge", "postmerge")
@@ -500,8 +500,27 @@ ALTER TABLE quota_probe ADD COLUMN failures INTEGER NOT NULL DEFAULT 0 CHECK (fa
 UPDATE quota_probe SET phase = 'idle', due_at = 0 WHERE phase = 'observe' AND submit_intent = 0;
 """
 
+# Schema 6 (issue #150): a selector-reported human-input blocker per Issue. ``awaiting`` 1 means the blocker is waiting;
+# ``published`` is the nonce whose controller comment is recorded in ``comment_ids``; ``cursor`` is the last examined
+# comment ID.
+_SCHEMA_V6 = """
+CREATE TABLE issue_blockers (
+  project_id INTEGER NOT NULL REFERENCES projects(id),
+  number INTEGER NOT NULL CHECK (number > 0),
+  awaiting INTEGER NOT NULL DEFAULT 0 CHECK (awaiting IN (0, 1)),
+  blocker TEXT NOT NULL DEFAULT '' CHECK (length(blocker) <= 600),
+  needed TEXT NOT NULL DEFAULT '' CHECK (length(needed) <= 600),
+  nonce TEXT,
+  published TEXT,
+  facts TEXT,
+  comment_ids TEXT NOT NULL DEFAULT '[]',
+  cursor INTEGER NOT NULL DEFAULT 0 CHECK (cursor >= 0),
+  PRIMARY KEY (project_id, number)
+);
+"""
+
 # Ordered migrations. Each entry runs in one transaction with its user_version bump.
-MIGRATIONS = [(1, _SCHEMA_V1), (2, _SCHEMA_V2), (3, _SCHEMA_V3), (4, _SCHEMA_V4), (5, _SCHEMA_V5)]
+MIGRATIONS = [(1, _SCHEMA_V1), (2, _SCHEMA_V2), (3, _SCHEMA_V3), (4, _SCHEMA_V4), (5, _SCHEMA_V5), (6, _SCHEMA_V6)]
 
 
 def _statements(sql: str):
@@ -694,6 +713,16 @@ class Store:
         return {f"{kind}:{number}": {"failures": failures, "until": until, "reason": reason,
                                      "hold_settled": bool(hold), "deferred": bool(deferred)}
                 for kind, number, failures, until, reason, hold, deferred in rows}
+
+    def load_blockers(self, project: str) -> dict:
+        """Human-input blocker rows keyed by Issue number (issue #150); ``comment_ids`` is a list of ints."""
+        rows = self._conn().execute(
+            "SELECT b.number, b.awaiting, b.blocker, b.needed, b.nonce, b.published, b.facts, b.comment_ids, b.cursor "
+            "FROM issue_blockers b JOIN projects p ON p.id = b.project_id WHERE p.name = ? AND p.removed_at IS NULL",
+            (project,)).fetchall()
+        return {number: {"awaiting": bool(awaiting), "blocker": blocker, "needed": needed, "nonce": nonce,
+                         "published": published, "facts": facts, "comment_ids": json.loads(comment_ids), "cursor": cursor}
+                for number, awaiting, blocker, needed, nonce, published, facts, comment_ids, cursor in rows}
 
     def load_release(self, project: str) -> dict | None:
         """The unfinished release for ``project`` in the controller's coordinator shape, or None."""
@@ -1138,6 +1167,41 @@ class Tx:
         pid = self._project_id(project)
         self.conn.execute("DELETE FROM retries WHERE project_id = ? AND kind = ? AND number = ?",
                           (pid, kind, number))
+
+    def save_blocker(self, project: str, number: int, row: dict) -> None:
+        """Write one blocker row (issue #150). Missing keys keep their stored values; the row is created when absent."""
+        pid = self._project_id(project)
+        current = self.conn.execute("SELECT awaiting, blocker, needed, nonce, published, facts, comment_ids, cursor "
+                                    "FROM issue_blockers WHERE project_id = ? AND number = ?", (pid, number)).fetchone()
+        base = {"awaiting": 0, "blocker": "", "needed": "", "nonce": None, "published": None, "facts": None,
+                "comment_ids": [], "cursor": 0}
+        if current is not None:
+            awaiting, blocker, needed, nonce, published, facts, comment_ids, cursor = current
+            base.update(awaiting=awaiting, blocker=blocker, needed=needed, nonce=nonce, published=published,
+                        facts=facts, comment_ids=json.loads(comment_ids), cursor=cursor)
+        merged = {**base, **row}
+        self.conn.execute(
+            "INSERT INTO issue_blockers (project_id, number, awaiting, blocker, needed, nonce, published, facts, "
+            "comment_ids, cursor) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(project_id, number) DO UPDATE SET "
+            "awaiting = excluded.awaiting, blocker = excluded.blocker, needed = excluded.needed, nonce = excluded.nonce, "
+            "published = excluded.published, facts = excluded.facts, comment_ids = excluded.comment_ids, "
+            "cursor = excluded.cursor",
+            (pid, number, 1 if merged["awaiting"] else 0, str(merged["blocker"])[:600], str(merged["needed"])[:600],
+             merged["nonce"], merged["published"], merged["facts"], json.dumps([int(c) for c in merged["comment_ids"]]),
+             int(merged["cursor"])))
+
+    def clear_blocker(self, project: str, number: int) -> None:
+        pid = self._project_id(project)
+        self.conn.execute("DELETE FROM issue_blockers WHERE project_id = ? AND number = ?", (pid, number))
+
+    def prune_blockers(self, project: str, keep: list[int]) -> None:
+        """Drop blocker rows for Issues outside ``keep`` (no longer on the active board)."""
+        pid = self._project_id(project)
+        if not keep:
+            self.conn.execute("DELETE FROM issue_blockers WHERE project_id = ?", (pid,))
+            return
+        self.conn.execute(f"DELETE FROM issue_blockers WHERE project_id = ? AND number NOT IN "
+                          f"({','.join('?' * len(keep))})", [pid, *keep])
 
     def set_recovery(self, project: str, record: dict | None) -> None:
         """Store the recovery record ``{task, phase, evidence:{head,status}, count}``; None clears it."""

@@ -164,7 +164,7 @@ class NativeRolePrompts(unittest.TestCase):
         self.assertIn('never reasons to reject',p)
         self.assertIn('Skip only genuine blockers',p)
         self.assertIn('unresolved prerequisites',p)
-        self.assertIn('Never skip for missing owner authorization or clarification',p)
+        self.assertIn('Human input is an exceptional last resort, never an approval step',p)
         self.assertIn('AUTOCONTROLLER_NO_ACTION',p)
 
     def test_admission_authorizes_contract_migrations_but_not_protection_bypass(self):

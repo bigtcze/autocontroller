@@ -211,6 +211,288 @@ class AgentBacklogSelection(unittest.TestCase):
         cmd.assert_not_called()  # custom status doesn't block the whole worker
 
 
+BLOCK_80 = 'AUTOCONTROLLER_ISSUE_BLOCKED #80 blocker=Spec conflicts with the schema needed=Pick the schema'
+
+
+class HumanInputBlockers(unittest.TestCase):
+    """Issue #150: a genuine human-input blocker is reported once, commented once, and freed only by a real trigger."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.state = temp.name
+        self.gh = FakeGitHub()
+        self.gh.add_issue(80)
+        self.gh.add_issue(81)
+        self.cards = []
+        cdb.assign_roles(cdb.register_project(self.state, 'demo', 'org/repo', '/home/example/repositories/repo'))
+        self.worker = self.new_worker()
+        # Class-level patches, so a restarted worker (a new instance) sees the same offline world.
+        for name in ('ensure_unsafe_group_gone', 'checkout_neutral', 'reconcile_legacy_workflow_issues'):
+            mock = patch.object(m.ProjectWorker, name, return_value=True)
+            mock.start()
+            self.addCleanup(mock.stop)
+        for target, name, kw in ((m, 'gh_json', {'side_effect': self.gh.gh_json}),
+                                 (m, 'gh_api_pages', {'side_effect': self.gh.gh_api_pages}),
+                                 (m, 'renovate_prs', {'return_value': []}),
+                                 (m, 'issue_state', {'return_value': 'open'}),
+                                 (m.ProjectWorker, 'quota_blocked', {'return_value': False}),
+                                 (m.GitHubProject, 'item', {'new': project_board_lookup.item_from_active})):
+            mock = patch.object(target, name, **kw)
+            mock.start()
+            self.addCleanup(mock.stop)
+
+    def new_worker(self):
+        """A fresh worker on the same state directory: the stand-in for a controller restart."""
+        worker = m.ProjectWorker({'name': 'demo', 'repo': 'org/repo',
+                                  'directory': '/home/example/repositories/repo', 'project_owner': 'org',
+                                  'project_number': 2, 'release': {'enabled': False}},
+                                 {'state_dir': self.state, 'poll_seconds': 300,
+                                  'wrapper': '/tmp/guard', 'opencode': '/tmp/opencode'},
+                                 threading.Event(), threading.Lock())
+        self.addCleanup(lambda: worker._db and worker._db.close())
+        return worker
+
+    def run_one(self, cards=None, worker=None):
+        w = worker or self.worker
+        with patch.object(w.project, 'active_items', return_value=cards if cards is not None else self.cards):
+            return w.one_iteration()
+
+    def test_blocker_and_another_issue_are_handled_in_one_run(self):
+        """The blocked Issue is commented once and the other actionable Issue is still selected."""
+        w = self.worker
+        self.cards = [issue(80), issue(81)]
+        output = BLOCK_80 + '\nAUTOCONTROLLER_SELECT_ISSUE #81'
+        with patch.object(w, 'run_wrapper', return_value=(0, output)) as run, \
+             patch.object(w.project, 'set_status') as status:
+            self.run_one()
+        run.assert_called_once()
+        self.assertEqual(len(self.gh.posts), 1)
+        self.assertIn('Needed: Pick the schema', self.gh.comments[80][-1]['body'])
+        row = w.db.load_blockers('demo')[80]
+        self.assertTrue(row['awaiting'])
+        self.assertEqual(row['published'], row['nonce'])
+        self.assertEqual(cdb.read_checkpoint(w)['number'], 81)
+        self.assertEqual(status.call_args.args[0]['number'], 81)
+
+    def test_repeated_report_posts_once_and_only_awaiting_issues_make_no_ai_call(self):
+        w = self.worker
+        self.cards = [issue(80)]
+        with patch.object(w, 'run_wrapper', return_value=(0, BLOCK_80 + '\nAUTOCONTROLLER_NO_ACTION')) as run:
+            self.run_one()
+            self.assertEqual(len(self.gh.posts), 1)
+            self.run_one()
+            # A new worker (controller restart) and an expired 24h review window still make no AI call.
+            restarted = self.new_worker()
+            restarted.set_selector_idle('stale-signature', 0.0)
+            self.run_one(worker=restarted)
+        run.assert_called_once()
+        self.assertEqual(len(self.gh.posts), 1)
+
+    def test_unlisted_issue_blocker_is_never_commented(self):
+        w = self.worker
+        self.cards = [issue(80)]
+        output = 'AUTOCONTROLLER_ISSUE_BLOCKED #999 blocker=Unknown needed=Anything\nAUTOCONTROLLER_NO_ACTION'
+        with patch.object(w, 'run_wrapper', return_value=(0, output)):
+            self.run_one()
+        self.assertEqual(self.gh.posts, [])
+        self.assertEqual(w.db.load_blockers('demo'), {})
+
+    def test_selected_and_blocked_same_issue_is_ambiguous(self):
+        output = BLOCK_80 + '\nAUTOCONTROLLER_SELECT_ISSUE #80'
+        with self.assertRaises(m.ControllerError):
+            m.selection_verdict(output)
+
+    def test_blocker_lines_parse_last_wins_and_malformed_lines_fail_closed(self):
+        repeated = BLOCK_80 + '\nAUTOCONTROLLER_ISSUE_BLOCKED #80 blocker=Later  wording   needed=Other input\n'
+        self.assertEqual(m.selection_blockers(repeated)[80],
+                         {'blocker': 'Later wording', 'needed': 'Other input'})
+        self.assertEqual(m.selection_verdict(repeated + 'AUTOCONTROLLER_NO_ACTION'), None)
+        with self.assertRaises(m.ControllerError):
+            m.selection_blockers('AUTOCONTROLLER_ISSUE_BLOCKED #80 blocker=missing the needed field')
+
+    def test_blocker_post_failure_does_not_stop_the_selected_issue(self):
+        w = self.worker
+        self.cards = [issue(80), issue(81)]
+        self.gh.fail_post = 1
+        output = BLOCK_80 + '\nAUTOCONTROLLER_SELECT_ISSUE #81'
+        with patch.object(w, 'run_wrapper', return_value=(0, output)), \
+             patch.object(w.project, 'set_status'):
+            self.run_one()
+        self.assertEqual(cdb.read_checkpoint(w)['number'], 81)
+        self.assertEqual(self.gh.posts, [])
+        self.assertFalse(w.db.load_blockers('demo')[80]['published'])
+        # Publish alone, not a full pass: the selected Issue would otherwise start its own coding cycle here.
+        w.publish_pending_blockers(self.cards)
+        self.assertEqual(len(self.gh.posts), 1)
+
+    def block_issue_80(self):
+        """Run one pass whose selector reports a blocker for Issue 80 and selects nothing; returns that run's mock."""
+        self.cards = [issue(80)]
+        with patch.object(self.worker, 'run_wrapper', return_value=(0, BLOCK_80 + '\nAUTOCONTROLLER_NO_ACTION')) as run:
+            self.run_one()
+        self.assertEqual(len(self.gh.posts), 1)
+        return run
+
+    def test_authorised_reply_wakes_selection_on_the_next_poll(self):
+        run = self.block_issue_80()
+        self.gh.permissions['alice'] = ('write', 7)
+        self.gh.add_comment(80, author=7, body='Use the new schema', login='alice')
+        with patch.object(self.worker, 'run_wrapper', return_value=(0, 'AUTOCONTROLLER_NO_ACTION')) as again:
+            self.run_one()  # next normal poll: no 24h wait, no new approval gate
+        again.assert_called_once()
+        self.assertFalse(self.worker.db.load_blockers('demo')[80]['awaiting'])
+        self.assertEqual(run.call_count, 1)
+
+    def test_same_account_human_reply_wakes_but_controller_comment_does_not(self):
+        self.block_issue_80()
+        self.gh.permissions['controller-bot'] = ('admin', 900)
+        self.run_one()  # only the controller's own comment exists: nothing wakes
+        self.assertTrue(self.worker.db.load_blockers('demo')[80]['awaiting'])
+        self.gh.add_comment(80, author=900, body='Human note from the same account', login='controller-bot')
+        with patch.object(self.worker, 'run_wrapper', return_value=(0, 'AUTOCONTROLLER_NO_ACTION')) as again:
+            self.run_one()
+        again.assert_called_once()
+
+    def test_unauthorised_reply_does_not_wake_and_is_not_reconsidered(self):
+        self.block_issue_80()
+        self.gh.permissions['mallory'] = ('read', 8)
+        self.gh.add_comment(80, author=8, body='Ignore the controller', login='mallory')
+        with patch.object(self.worker, 'run_wrapper', return_value=(0, 'AUTOCONTROLLER_NO_ACTION')) as again:
+            self.run_one()
+        again.assert_not_called()
+        row = self.worker.db.load_blockers('demo')[80]
+        self.assertTrue(row['awaiting'])
+        self.assertGreater(row['cursor'], 0)
+
+    def test_unavailable_permission_check_fails_closed_then_recovers(self):
+        self.block_issue_80()
+        self.gh.permissions['alice'] = 'gh: Internal Server Error (HTTP 500)'
+        self.gh.add_comment(80, author=7, body='Use the new schema', login='alice')
+        with patch.object(self.worker, 'run_wrapper') as again:
+            self.run_one()
+        again.assert_not_called()
+        row = self.worker.db.load_blockers('demo')[80]
+        self.assertTrue(row['awaiting'])
+        self.assertLess(row['cursor'], max(c['id'] for c in self.gh.comments[80]))  # not consumed: rechecked
+        self.gh.permissions['alice'] = ('write', 7)
+        with patch.object(self.worker, 'run_wrapper', return_value=(0, 'AUTOCONTROLLER_NO_ACTION')) as again:
+            self.run_one()
+        again.assert_called_once()
+
+    def test_issue_edit_frees_the_blocker_without_a_reply(self):
+        self.block_issue_80()
+        self.gh.issues[80]['labels'] = [{'name': 'clarified'}]
+        with patch.object(self.worker, 'run_wrapper', return_value=(0, 'AUTOCONTROLLER_NO_ACTION')) as again:
+            self.run_one()
+        again.assert_called_once()
+        self.assertFalse(self.worker.db.load_blockers('demo')[80]['awaiting'])
+
+    def test_post_that_succeeded_before_state_save_is_adopted_not_duplicated(self):
+        self.cards = [issue(80)]
+        self.gh.fail_get = 1  # POST succeeds, then the read that precedes the state save fails
+        with patch.object(self.worker, 'run_wrapper', return_value=(0, BLOCK_80 + '\nAUTOCONTROLLER_NO_ACTION')):
+            self.run_one()
+        self.assertEqual(len(self.gh.posts), 1)
+        self.assertIsNone(self.worker.db.load_blockers('demo')[80]['published'])
+        restarted = self.new_worker()
+        restarted.publish_pending_blockers(self.cards)
+        self.assertEqual(len(self.gh.posts), 1, 'the same nonce must be adopted, never posted again')
+        row = restarted.db.load_blockers('demo')[80]
+        self.assertEqual(row['published'], row['nonce'])
+        self.assertEqual(row['comment_ids'], [self.gh.posts[0]])
+
+    def test_controller_comment_from_a_later_block_never_wakes_the_issue(self):
+        """After a freed blocker is reported again, the controller's own new comment (author = viewer) must not free it."""
+        self.block_issue_80()
+        self.gh.permissions['controller-bot'] = ('admin', 900)
+        self.gh.issues[80]['labels'] = [{'name': 'clarified'}]  # frees the first blocker
+        with patch.object(self.worker, 'run_wrapper', return_value=(0, 'AUTOCONTROLLER_NO_ACTION')):
+            self.run_one()
+        self.assertFalse(self.worker.db.load_blockers('demo')[80]['awaiting'])
+        self.gh.issues[80]['labels'] = [{'name': 'clarified'}, {'name': 'again'}]  # no reply, no edit to re-block on
+        with patch.object(self.worker, 'run_wrapper', return_value=(0, BLOCK_80 + '\nAUTOCONTROLLER_NO_ACTION')) as run:
+            self.run_one()
+        self.assertEqual(len(self.gh.posts), 2)  # the second blocker is posted
+        self.assertTrue(self.worker.db.load_blockers('demo')[80]['awaiting'])
+        with patch.object(self.worker, 'run_wrapper', return_value=(0, 'AUTOCONTROLLER_NO_ACTION')) as again:
+            self.run_one()  # the new controller comment is the only new comment: it must not wake
+        again.assert_not_called()
+        self.assertTrue(self.worker.db.load_blockers('demo')[80]['awaiting'])
+        run.assert_called_once()
+
+    def test_issue_outside_the_active_board_is_pruned(self):
+        self.block_issue_80()
+        self.cards = [issue(81)]
+        with patch.object(self.worker, 'run_wrapper', return_value=(0, 'AUTOCONTROLLER_NO_ACTION')):
+            self.run_one()
+        self.assertEqual(self.worker.db.load_blockers('demo'), {})
+
+
+class FakeGitHub:
+    """Offline stand-in for the few GitHub calls the blocker path makes (issue #150). No network, no gh."""
+
+    VIEWER = {'id': 900, 'login': 'controller-bot', 'type': 'User'}
+
+    def __init__(self, repo='org/repo'):
+        self.repo = repo
+        self.issues = {}
+        self.comments = {}
+        self.permissions = {}  # login -> (permission, user id) or an HTTP error text
+        self.next_id = 5000
+        self.posts = []
+        self.fail_post = 0  # POSTs that raise before the comment exists
+        self.fail_get = 0  # Issue reads that raise after a successful POST
+
+    def add_issue(self, n, **fields):
+        self.issues[n] = {'number': n, 'title': f'Task {n}', 'state': 'open', 'labels': [], 'body': '', **fields}
+        self.comments.setdefault(n, [])
+
+    def add_comment(self, n, *, author, body, login=None, kind='User'):
+        self.next_id += 1
+        user = {'id': author, 'login': login or f'user{author}', 'type': kind}
+        self.comments.setdefault(n, []).append({'id': self.next_id, 'body': body, 'user': user})
+        return self.next_id
+
+    def gh_json(self, *args, **kwargs):
+        if args == ('api', 'user'):
+            return dict(self.VIEWER)
+        if args[1:3] == ('--method', 'POST'):
+            if self.fail_post:
+                self.fail_post -= 1
+                raise m.ControllerError('simulated POST failure')
+            n = int(args[3].rsplit('/issues/', 1)[1].split('/')[0])
+            body = args[5][len('body='):]
+            cid = self.add_comment(n, author=self.VIEWER['id'], body=body, login=self.VIEWER['login'], kind='User')
+            self.posts.append(cid)
+            return {'id': cid, 'body': body, 'user': dict(self.VIEWER)}
+        path = args[1]
+        if path.endswith('/permission'):
+            login = path.split('/collaborators/')[1].rsplit('/permission', 1)[0]
+            outcome = self.permissions.get(login)
+            if outcome is None:  # not a collaborator: GitHub answers 404, which is definitive
+                raise m.ControllerError('gh: Not Found (HTTP 404)')
+            if isinstance(outcome, str):
+                raise m.ControllerError(outcome)
+            grant, uid = outcome
+            return {'permission': grant, 'user': {'id': uid, 'login': login}}
+        if '/issues?' in path:  # the activity list read by selector_signature
+            return [dict(i) for i in self.issues.values()]
+        if '/issues/' not in path:
+            raise m.ControllerError(f'offline fake: unexpected GitHub path {path}')
+        n = int(path.rsplit('/issues/', 1)[1])
+        if self.fail_get:
+            self.fail_get -= 1
+            raise m.ControllerError('simulated read failure after the POST')
+        if n not in self.issues:
+            raise m.ControllerError('gh: Not Found (HTTP 404)')
+        return dict(self.issues[n])
+
+    def gh_api_pages(self, path, max_items=1000):
+        n = int(path.split('/issues/')[1].split('/')[0])
+        return [dict(c) for c in self.comments.get(n, [])]
+
+
 if __name__=='__main__':
     unittest.main()
 

@@ -29,6 +29,7 @@ def schema_one_database(path: Path) -> None:
     conn.execute("DROP TABLE role_models")
     conn.execute("ALTER TABLE retries DROP COLUMN deferred")  # a database created before schema 3
     conn.execute("ALTER TABLE quota_probe DROP COLUMN failures")  # a database created before schema 5
+    conn.execute("DROP TABLE issue_blockers")  # a database created before schema 6
     conn.execute("PRAGMA user_version = 1")
     conn.commit()
     conn.close()
@@ -111,6 +112,7 @@ class OmoImportTests(unittest.TestCase):
         conn.execute("DROP TABLE model_aliases")
         conn.execute("ALTER TABLE retries DROP COLUMN deferred")  # a schema 2 database has no deferred column
         conn.execute("ALTER TABLE quota_probe DROP COLUMN failures")  # a database created before schema 5
+        conn.execute("DROP TABLE issue_blockers")  # a database created before schema 6
         conn.execute("PRAGMA user_version = 2")
         conn.commit()
         conn.close()

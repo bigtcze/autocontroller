@@ -2684,6 +2684,7 @@ class ModelCatalogTests(ProviderRuntimeFixture):
         conn = sqlite3.connect(self.db)
         conn.execute('DROP TABLE model_catalog')
         conn.execute('DROP TABLE model_aliases')
+        conn.execute('DROP TABLE issue_blockers')
         conn.execute('PRAGMA user_version = 3')
         conn.commit()
         conn.close()

@@ -452,6 +452,7 @@ class StatusTest(unittest.TestCase):
                       'due_at': 9.0, 'phase': 'retry-wait', 'submit_intent': True, 'failures': 0}})
         conn = sqlite3.connect(db)
         conn.execute('ALTER TABLE quota_probe DROP COLUMN failures')
+        conn.execute('DROP TABLE issue_blockers')
         conn.execute('PRAGMA user_version = 4')
         conn.commit()
         conn.close()

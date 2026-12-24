@@ -78,6 +78,8 @@ Admitted work that does not change `main` does not invalidate a request. A perma
 
 Maintenance releases are proposed automatically when all of these hold: a published baseline release exists, at least `maintenance_days` have passed since it, and at least `maintenance_min_renovate_prs` merged Renovate PRs are unreleased. They need no approval request. Any unreleased change that is not a verified Renovate PR, including a direct commit, blocks them. Only one release runs at a time: while a coordinator exists, no second release is started.
 
+**Human-input blocker comments (issue #150).** When the orchestrator finds an Issue it cannot resolve autonomously, the controller posts one comment on it that names the blocker and the input needed, and the other backlog work continues. To continue, either reply with a new comment as a user with write access, or edit the Issue to resolve the blocker. A reply from a user with `admin` or `write` permission, or a relevant Issue change, makes the Issue eligible again on the next poll. Replies from anyone else, and the controller's own comments, do not. Editing an earlier comment is not a reply.
+
 Failures fail closed. An unreadable GitHub state, a malformed decision, or a failed AI call waits with backoff and never posts a duplicate ticket or replays a paid call. Check the journal and [TROUBLESHOOTING.md](TROUBLESHOOTING.md#release-is-blocked) for the notice that names the wait.
 
 ## Fail-closed bounds
