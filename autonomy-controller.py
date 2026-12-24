@@ -2885,8 +2885,10 @@ class ProjectWorker:
                     return  # the next pass can reconcile the same root
                 # A recovery turn already ran and settled. Go on to the decision check, so a missing decision takes the
                 # retry backoff below instead of buying another recovery turn on every pass.
-            if final_text is None and ISSUE_BLOCKED_PREFIX in tail and self.has_marker():
-                # `tail` is the run log, which also carries tool output (outsider text can echo a blocker line there).
+            # `tail` is the run log, which also carries tool output (outsider text can echo a blocker line there). A blocker
+            # line in the log is never posted: it only decides whether a missing final message needs a retry (issue #249).
+            log_blocker=any(selection_blockers(tail))
+            if final_text is None and log_blocker and self.has_marker():
                 # Blocker lines count only in the agent's final message (issue #150).
                 try:
                     final_text=self.observed_answer(self.observe_pending(),lambda _text: True)
@@ -2896,10 +2898,16 @@ class ProjectWorker:
                     self.notice("selection-final-message",f"selection final message not verified; rechecking on the next pass: {str(exc)[:200]}")
                 if final_text is None:
                     return  # nothing saved: the next pass reconciles the same root
-            if final_text is None and ISSUE_BLOCKED_PREFIX in tail:
+            if final_text is not None and log_blocker and not any(selection_blockers(final_text)):
+                self.notice("selection-blocker-unconfirmed","selection log has a blocker line that its settled final message does not repeat; blocker ignored")
+            if final_text is None and log_blocker:
                 # No marker, so there is no trusted final message to read blockers from.
                 self.notice("selection-no-final-message","selection log has a blocker line but no settled final message; blocker ignored")
             try:
+                if final_text is None and log_blocker and selection_verdict(tail) is None:
+                    # NO_ACTION after an unsettled run: retry with the normal backoff, never the 24-hour idle state (issue #249).
+                    raise ControllerError("the final message could not be verified, so its blocker line is unconfirmed; "
+                                          "repeat any real blocker line in your final message")
                 self.save_selection_decision(checkpoint,tail,board,final_text or "")
             except ControllerError as exc:
                 self.retry(key,str(exc),min_seconds=900)
