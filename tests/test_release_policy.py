@@ -484,7 +484,7 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertIn('`]:`',prompt)
         self.assertIn('Angle brackets only around a bare placeholder inside inline code',prompt)
         self.assertIn('Inline code is always one pair of single backticks on one line, with no backslash before a backtick',prompt)
-        self.assertIn('span that holds a placeholder has no `|`',prompt)
+        self.assertIn('When any placeholder is used, no code span in the notes contains `|`',prompt)
         self.assertIn('No HTML entities',prompt)
         self.assertIn('no title',prompt)
         self.assertIn('no square bracket',prompt)
@@ -671,6 +671,7 @@ class ReleasePolicyTests(unittest.TestCase):
             'a bare tag after a span that holds a double backtick': '# v2.0.0\n\nIntro, `a `` b` <h1> `c`.\n',
             'a bare tag after a span preceded by two literal backslashes': '# v2.0.0\n\nIntro, \\\\`a` <h1> `b`.\n',
             'a bare tag in a table cell after a span with a pipe': '# v2.0.0\n\nIntro.\n\n| x | y |\n|---|---|\n| `<h1> | b` |\n',
+            'a bare tag after a pipe in a span that ends a table cell early': '# v2.0.0\n\nIntro.\n\n| x | y |\n|---|---|\n| `a|b` `x <h1>` |\n',
             'a bare tag after a code span that closes on a second backtick': '# v2.0.0\n\nIntro, `a <h1>``.\n',
             'a link inside a code span followed by a path': f'# v2.0.0\n\nIntro, `[a`]({doc_url})`/../x\n',
             'a link with a label holding brackets and an unsupplied URL': f'# v2.0.0\n\nIntro, [x [y]]({doc_url}).\n',
@@ -706,6 +707,7 @@ class ReleasePolicyTests(unittest.TestCase):
             'two placeholders in two spans on one line': '# v2.0.0\n\nIntro, `a <x>` and `b <y>`.\n',
             'a placeholder in a table cell on its own': '# v2.0.0\n\nIntro.\n\n| a | b |\n|---|---|\n| `x <tag>` | y |\n',
             'a span over a line break with no angle bracket': '# v2.0.0\n\nIntro, `a\nb` text.\n',
+            'a code span with a pipe and no angle bracket': '# v2.0.0\n\nIntro, `a|b`.\n',
             'a less-than-or-equal comparison': '# v2.0.0\n\nIntro: x <= 3 holds.\n',
             'an https autolink without quotes': '# v2.0.0\n\nIntro, see <https://example.org/spec>.\n',
             'a multi-line ordinary link to a supplied URL': f'# v2.0.0\n\nIntro, see [the\nguide]({doc_url}).\n',
