@@ -1168,27 +1168,27 @@ class Tx:
         self.conn.execute("DELETE FROM retries WHERE project_id = ? AND kind = ? AND number = ?",
                           (pid, kind, number))
 
-    def save_blocker(self, project: str, number: int, row: dict) -> None:
-        """Write one blocker row (issue #150). Missing keys keep their stored values; the row is created when absent."""
+    def save_blocker(self, project: str, number: int, fields: dict) -> None:
+        """Write only the given columns of one blocker row (issue #150), creating the row when absent (as set_runtime)."""
+        allowed = {"awaiting", "blocker", "needed", "nonce", "published", "facts", "comment_ids", "cursor"}
+        unknown = set(fields) - allowed
+        if unknown:
+            raise ValueError(f"unknown blocker fields: {sorted(unknown)}")
+        values = {}
+        for key, value in fields.items():
+            if key == "comment_ids":
+                value = json.dumps([int(c) for c in value])
+            elif key == "awaiting":
+                value = 1 if value else 0
+            elif key in ("blocker", "needed"):
+                value = str(value)[:600]
+            values[key] = value
         pid = self._project_id(project)
-        current = self.conn.execute("SELECT awaiting, blocker, needed, nonce, published, facts, comment_ids, cursor "
-                                    "FROM issue_blockers WHERE project_id = ? AND number = ?", (pid, number)).fetchone()
-        base = {"awaiting": 0, "blocker": "", "needed": "", "nonce": None, "published": None, "facts": None,
-                "comment_ids": [], "cursor": 0}
-        if current is not None:
-            awaiting, blocker, needed, nonce, published, facts, comment_ids, cursor = current
-            base.update(awaiting=awaiting, blocker=blocker, needed=needed, nonce=nonce, published=published,
-                        facts=facts, comment_ids=json.loads(comment_ids), cursor=cursor)
-        merged = {**base, **row}
-        self.conn.execute(
-            "INSERT INTO issue_blockers (project_id, number, awaiting, blocker, needed, nonce, published, facts, "
-            "comment_ids, cursor) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(project_id, number) DO UPDATE SET "
-            "awaiting = excluded.awaiting, blocker = excluded.blocker, needed = excluded.needed, nonce = excluded.nonce, "
-            "published = excluded.published, facts = excluded.facts, comment_ids = excluded.comment_ids, "
-            "cursor = excluded.cursor",
-            (pid, number, 1 if merged["awaiting"] else 0, str(merged["blocker"])[:600], str(merged["needed"])[:600],
-             merged["nonce"], merged["published"], merged["facts"], json.dumps([int(c) for c in merged["comment_ids"]]),
-             int(merged["cursor"])))
+        self.conn.execute("INSERT OR IGNORE INTO issue_blockers (project_id, number) VALUES (?, ?)", (pid, number))
+        if values:
+            assignments = ", ".join(f"{c} = ?" for c in values)
+            self.conn.execute(f"UPDATE issue_blockers SET {assignments} WHERE project_id = ? AND number = ?",
+                              [*values.values(), pid, number])
 
     def clear_blocker(self, project: str, number: int) -> None:
         pid = self._project_id(project)
@@ -1197,9 +1197,6 @@ class Tx:
     def prune_blockers(self, project: str, keep: list[int]) -> None:
         """Drop blocker rows for Issues outside ``keep`` (no longer on the active board)."""
         pid = self._project_id(project)
-        if not keep:
-            self.conn.execute("DELETE FROM issue_blockers WHERE project_id = ?", (pid,))
-            return
         self.conn.execute(f"DELETE FROM issue_blockers WHERE project_id = ? AND number NOT IN "
                           f"({','.join('?' * len(keep))})", [pid, *keep])
 

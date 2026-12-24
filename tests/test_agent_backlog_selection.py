@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import controller_db as cdb
 import project_board_lookup
+import storage
 
 ROOT=Path(__file__).resolve().parents[1]
 SPEC=importlib.util.spec_from_file_location('selection_controller',str(ROOT/'autonomy-controller.py'))
@@ -268,7 +269,7 @@ class HumanInputBlockers(unittest.TestCase):
             self.run_one()
         run.assert_called_once()
         self.assertEqual(len(self.gh.posts), 1)
-        self.assertIn('Needed: Pick the schema', self.gh.comments[80][-1]['body'])
+        self.assertIn('Needed: `Pick the schema`', self.gh.comments[80][-1]['body'])
         row = w.db.load_blockers('demo')[80]
         self.assertTrue(row['awaiting'])
         self.assertEqual(row['published'], row['nonce'])
@@ -310,6 +311,10 @@ class HumanInputBlockers(unittest.TestCase):
         self.assertEqual(m.selection_verdict(repeated + 'AUTOCONTROLLER_NO_ACTION'), None)
         with self.assertRaises(m.ControllerError):
             m.selection_blockers('AUTOCONTROLLER_ISSUE_BLOCKED #80 blocker=missing the needed field')
+        # An overlong field is accepted and truncated to 300 characters: it must not cost a paid retry.
+        long_text = 'x' * 450
+        parsed = m.selection_blockers(f'AUTOCONTROLLER_ISSUE_BLOCKED #81 blocker={long_text} needed={long_text}')
+        self.assertEqual(parsed[81], {'blocker': 'x' * 300, 'needed': 'x' * 300})
 
     def test_blocker_post_failure_does_not_stop_the_selected_issue(self):
         w = self.worker
@@ -389,9 +394,17 @@ class HumanInputBlockers(unittest.TestCase):
         self.assertFalse(self.worker.db.load_blockers('demo')[80]['awaiting'])
 
     def test_post_that_succeeded_before_state_save_is_adopted_not_duplicated(self):
+        """The POST lands, then the state save fails: a restarted worker adopts the same nonce, never posts again."""
         self.cards = [issue(80)]
-        self.gh.fail_get = 1  # POST succeeds, then the read that precedes the state save fails
-        with patch.object(self.worker, 'run_wrapper', return_value=(0, BLOCK_80 + '\nAUTOCONTROLLER_NO_ACTION')):
+        real_save = storage.Tx.save_blocker
+
+        def save_failing_publish(tx, project, number, fields):
+            if fields.get('published'):  # the publish's final save: the POST already happened
+                raise m.ControllerError('simulated save failure after the POST')
+            return real_save(tx, project, number, fields)
+
+        with patch.object(self.worker, 'run_wrapper', return_value=(0, BLOCK_80 + '\nAUTOCONTROLLER_NO_ACTION')), \
+             patch.object(storage.Tx, 'save_blocker', save_failing_publish):
             self.run_one()
         self.assertEqual(len(self.gh.posts), 1)
         self.assertIsNone(self.worker.db.load_blockers('demo')[80]['published'])
@@ -401,6 +414,7 @@ class HumanInputBlockers(unittest.TestCase):
         row = restarted.db.load_blockers('demo')[80]
         self.assertEqual(row['published'], row['nonce'])
         self.assertEqual(row['comment_ids'], [self.gh.posts[0]])
+
 
     def test_controller_comment_from_a_later_block_never_wakes_the_issue(self):
         """After a freed blocker is reported again, the controller's own new comment (author = viewer) must not free it."""
@@ -428,6 +442,90 @@ class HumanInputBlockers(unittest.TestCase):
             self.run_one()
         self.assertEqual(self.worker.db.load_blockers('demo'), {})
 
+    def test_reply_during_a_persisted_no_action_is_not_swallowed(self):
+        """Fix 1 (issue #150): a reply that frees a blocker while a persisted NO_ACTION decision is applied must wake
+        the next normal pass. The resume path must not poll first, or the old decision stores a signature that hides it.
+        """
+        self.block_issue_80()
+        cdb.seed_checkpoint(self.worker, {'kind': 'selection', 'number': 0, 'phase': 'selection',
+                                          'url': 'https://github.com/org/repo', 'decision': 'none'})
+        self.gh.permissions['alice'] = ('write', 7)
+        self.gh.add_comment(80, author=7, body='Use the new schema', login='alice')
+        self.run_one()  # resumes the persisted decision: applies it without a poll
+        with patch.object(self.worker, 'run_wrapper', return_value=(0, 'AUTOCONTROLLER_NO_ACTION')) as again:
+            self.run_one()  # the next normal pass polls, frees Issue #80 and selects again
+        again.assert_called_once()
+
+    def test_lingering_selection_with_only_awaiting_issues_releases_the_pass(self):
+        """Fix 2 (issue #150): with no actionable Issue, no marker and no decision, the selection task is finished, so
+        the next pass reaches Renovate, release and blocker polling instead of resuming the same selection forever.
+        """
+        self.block_issue_80()
+        cdb.seed_checkpoint(self.worker, {'kind': 'selection', 'number': 0, 'phase': 'selection',
+                                          'url': 'https://github.com/org/repo'})
+        with patch.object(self.worker, 'run_wrapper') as run:
+            self.run_one()
+        run.assert_not_called()
+        self.assertEqual(cdb.read_checkpoint(self.worker), {})
+        self.assertNotIn('selection:0', self.worker.retry_map())
+        with patch.object(self.worker, 'run_renovate', return_value=False) as renovate, \
+             patch.object(self.worker, 'run_wrapper') as run:
+            self.run_one()
+        renovate.assert_called_once()
+        run.assert_not_called()
+
+    def test_issue_edit_after_an_interrupted_publish_still_frees_the_blocker(self):
+        """Fix 3 (issue #150): the baseline is persisted before the POST. An Issue edit made in response to the comment,
+        after the POST whose state save failed, must still differ from the baseline and free the blocker.
+        """
+        self.cards = [issue(80)]
+        real_save = storage.Tx.save_blocker
+
+        def save_failing_publish(tx, project, number, fields):
+            if fields.get('published'):
+                raise m.ControllerError('simulated save failure after the POST')
+            return real_save(tx, project, number, fields)
+
+        with patch.object(self.worker, 'run_wrapper', return_value=(0, BLOCK_80 + '\nAUTOCONTROLLER_NO_ACTION')), \
+             patch.object(storage.Tx, 'save_blocker', save_failing_publish):
+            self.run_one()
+        self.assertEqual(len(self.gh.posts), 1)
+        self.gh.issues[80]['labels'] = [{'name': 'clarified'}]  # the user edits the Issue in response to the comment
+        restarted = self.new_worker()
+        with patch.object(restarted, 'run_wrapper', return_value=(0, 'AUTOCONTROLLER_NO_ACTION')) as again:
+            self.run_one(worker=restarted)
+        again.assert_called_once()
+        self.assertEqual(len(self.gh.posts), 1, 'the adopted comment is reused, not posted again')
+        self.assertFalse(restarted.db.load_blockers('demo')[80]['awaiting'])
+
+    def test_authorised_reply_after_an_unavailable_check_still_frees_the_blocker(self):
+        """Fix 4 (issue #150): an unavailable permission verdict does not hide a later authorised reply, and the
+        cursor stays before the unavailable comment, so it is checked again.
+        """
+        self.block_issue_80()
+        self.gh.permissions['alice'] = 'gh: Internal Server Error (HTTP 500)'
+        self.gh.permissions['bob'] = ('write', 8)
+        self.gh.add_comment(80, author=7, body='First, unverifiable', login='alice')
+        self.gh.add_comment(80, author=8, body='Use the new schema', login='bob')
+        with patch.object(self.worker, 'run_wrapper', return_value=(0, 'AUTOCONTROLLER_NO_ACTION')) as again:
+            self.run_one()
+        again.assert_called_once()
+        self.assertFalse(self.worker.db.load_blockers('demo')[80]['awaiting'])
+
+    def test_unavailable_then_unauthorised_keeps_the_cursor_before_the_unavailable_comment(self):
+        self.block_issue_80()
+        blocker_comment = self.gh.posts[0]
+        self.gh.permissions['alice'] = 'gh: Internal Server Error (HTTP 500)'
+        self.gh.permissions['mallory'] = ('read', 9)
+        self.gh.add_comment(80, author=7, body='Unverifiable', login='alice')
+        self.gh.add_comment(80, author=9, body='Unauthorised', login='mallory')
+        with patch.object(self.worker, 'run_wrapper') as again:
+            self.run_one()
+        again.assert_not_called()
+        row = self.worker.db.load_blockers('demo')[80]
+        self.assertTrue(row['awaiting'])
+        self.assertEqual(row['cursor'], blocker_comment)
+
 
 class FakeGitHub:
     """Offline stand-in for the few GitHub calls the blocker path makes (issue #150). No network, no gh."""
@@ -442,7 +540,8 @@ class FakeGitHub:
         self.next_id = 5000
         self.posts = []
         self.fail_post = 0  # POSTs that raise before the comment exists
-        self.fail_get = 0  # Issue reads that raise after a successful POST
+        self.fail_get = 0  # Issue reads that raise (count of reads to fail)
+        self.get_after_post = False  # when set, Issue reads fail only once a comment has been posted
 
     def add_issue(self, n, **fields):
         self.issues[n] = {'number': n, 'title': f'Task {n}', 'state': 'open', 'labels': [], 'body': '', **fields}
@@ -481,9 +580,9 @@ class FakeGitHub:
         if '/issues/' not in path:
             raise m.ControllerError(f'offline fake: unexpected GitHub path {path}')
         n = int(path.rsplit('/issues/', 1)[1])
-        if self.fail_get:
+        if self.fail_get and (self.posts or not self.get_after_post):
             self.fail_get -= 1
-            raise m.ControllerError('simulated read failure after the POST')
+            raise m.ControllerError('simulated read failure')
         if n not in self.issues:
             raise m.ControllerError('gh: Not Found (HTTP 404)')
         return dict(self.issues[n])

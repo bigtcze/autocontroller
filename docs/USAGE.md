@@ -56,6 +56,7 @@ autocontroller logs
 - The controller never adds Issues to the Project after onboarding. Membership in the Project, with a nonterminal status, is what authorizes an Issue.
 - Scheduling asks GitHub to exclude Done-like items with a server-side `-status:` filter. That filter was checked against github.com for Done exclusion. Its retention of items with no Status follows GitHub's filter documentation and the offline fake; it is not verified live. If the host rejects the `query` argument, the controller falls back to reading every item with complete pagination and filters locally.
 - Each repository has its own Project, checkout, checkpoint, retry state and local memory.
+- **Human-input blocker comments (issue #150).** When the orchestrator finds an Issue it cannot resolve autonomously, the controller posts one comment on it that names the blocker and the input needed, and the other backlog work continues. To continue, either reply with a new comment as a user with write access, or edit the Issue to resolve the blocker. A reply from a user with `admin` or `write` permission, or a relevant Issue change, makes the Issue eligible again on the next poll. Replies from anyone else, and the controller's own comments, do not. Editing an earlier comment is not a reply.
 
 ## Releases
 
@@ -77,8 +78,6 @@ Admitted work that does not change `main` does not invalidate a request. A perma
 7. **Verification.** The tag starts the native `release.yml` workflow, which qualifies the tag again, builds the archive and publishes the GitHub Release. The controller waits for that release and checks its `required_assets`. It never creates a release itself.
 
 Maintenance releases are proposed automatically when all of these hold: a published baseline release exists, at least `maintenance_days` have passed since it, and at least `maintenance_min_renovate_prs` merged Renovate PRs are unreleased. They need no approval request. Any unreleased change that is not a verified Renovate PR, including a direct commit, blocks them. Only one release runs at a time: while a coordinator exists, no second release is started.
-
-**Human-input blocker comments (issue #150).** When the orchestrator finds an Issue it cannot resolve autonomously, the controller posts one comment on it that names the blocker and the input needed, and the other backlog work continues. To continue, either reply with a new comment as a user with write access, or edit the Issue to resolve the blocker. A reply from a user with `admin` or `write` permission, or a relevant Issue change, makes the Issue eligible again on the next poll. Replies from anyone else, and the controller's own comments, do not. Editing an earlier comment is not a reply.
 
 Failures fail closed. An unreadable GitHub state, a malformed decision, or a failed AI call waits with backoff and never posts a duplicate ticket or replays a paid call. Check the journal and [TROUBLESHOOTING.md](TROUBLESHOOTING.md#release-is-blocked) for the notice that names the wait.
 

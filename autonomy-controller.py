@@ -392,9 +392,10 @@ TERMINAL_PROJECT_STATUSES = {"done", "completed", "closed", "cancelled", "cancel
 DONE_PROJECT_STATUSES = ("done", "completed", "closed")
 SELECT_ISSUE = re.compile(r"^AUTOCONTROLLER_SELECT_ISSUE\s+#?(\d+)\s*$", re.M)
 SELECT_NONE = re.compile(r"^AUTOCONTROLLER_NO_ACTION\s*$", re.M)
-# Selector report of a genuine human-input blocker (issue #150); whitespace-normalised, each field length-bounded.
+# Selector report of a genuine human-input blocker (issue #150); whitespace-normalised, each field truncated to 300.
 ISSUE_BLOCKED_PREFIX = "AUTOCONTROLLER_ISSUE_BLOCKED"
-ISSUE_BLOCKED = re.compile(rf"{ISSUE_BLOCKED_PREFIX} #(\d+) blocker=(\S.{{0,299}}?) needed=(\S.{{0,299}})")
+ISSUE_BLOCKED = re.compile(rf"{ISSUE_BLOCKED_PREFIX} #(\d+) blocker=(\S.*?) needed=(\S.*)")
+ISSUE_BLOCKED_FIELD_MAX = 300
 # First line of every blocker comment; the row's nonce completes it, and adoption matches that exact line.
 BLOCKER_COMMENT_PREFIX = "<!-- autocontroller:issue-blocker nonce="
 # Emitted by the independent oracle itself as the last line of its final message (issue #48 outcome contract).
@@ -455,7 +456,8 @@ def selection_blockers(output: str) -> dict[int, dict]:
         match = ISSUE_BLOCKED.fullmatch(line)
         if match is None:
             raise ControllerError("orchestrator selector returned a malformed blocker line")
-        blocked[int(match.group(1))] = {"blocker": match.group(2), "needed": match.group(3)}
+        blocked[int(match.group(1))] = {"blocker": match.group(2)[:ISSUE_BLOCKED_FIELD_MAX],
+                                        "needed": match.group(3)[:ISSUE_BLOCKED_FIELD_MAX]}
     return blocked
 
 
@@ -553,10 +555,9 @@ def comment_author_id(comment: dict) -> int | None:
     return uid if isinstance(uid, int) and not isinstance(uid, bool) else None
 
 
-def plain_text(text) -> str:
-    """Agent-provided text for a GitHub comment: one line, no code spans, mentions or HTML."""
-    cleaned = str(text).replace("`", "'").replace("@", "@\u200b").replace("<", "&lt;").replace(">", "&gt;")
-    return " ".join(cleaned.split())
+def blocker_code(text) -> str:
+    """Agent-provided blocker text as one code span on the controller's comment (as ``defer_task`` does)."""
+    return f"`{' '.join(str(text).replace('`', '').split())}`"
 
 
 def selector_wake(stored, current) -> tuple[bool, Any]:
@@ -2794,8 +2795,11 @@ class ProjectWorker:
                 # F/D2: a paused selection stores no selection_head, so the stored checkpoint is unchanged on a pause.
                 if self.roles_unassigned_reason():
                     return
-                if not self.actionable_issues(board):
-                    return  # only Issues awaiting human input: no AI call (issue #150)
+                if not self.has_marker() and not self.actionable_issues(board):
+                    # Only Issues awaiting human input and no owned session: no AI call. Finish the lingering selection
+                    # so later passes reach Renovate, release and blocker polling normally (issue #150).
+                    self.finish_checkpoint("selection-no-actionable", retry_key=key)
+                    return
                 if not self.has_marker():
                     checkpoint["selection_head"]=self.checkout_head()
                     self.save_checkpoint(checkpoint)
@@ -2919,6 +2923,16 @@ class ProjectWorker:
         row = self.db.load_blockers(self.name)[number]
         nonce = row["nonce"]
         first = f"{BLOCKER_COMMENT_PREFIX}{nonce} -->"
+        # The baseline is persisted before any comment is listed or posted, so an Issue edit made in response to a
+        # comment whose later save fails still differs from it and frees the blocker (issue #150).
+        facts = row["facts"]
+        if facts is None:
+            issue = gh_json("api", f"repos/{self.repo}/issues/{number}")
+            if not isinstance(issue, dict):
+                raise ControllerError("GitHub Issue response is not an object")
+            facts = blocker_facts(card, issue)
+            with self.db.write() as tx:
+                tx.save_blocker(self.name, number, {"facts": facts})
         comments = gh_api_pages(f"repos/{self.repo}/issues/{number}/comments?per_page=100")
         adopted = next((c for c in comments if comment_author_id(c) == viewer["id"]
                         and str(c.get("body") or "").splitlines()[:1] == [first]), None)
@@ -2928,27 +2942,23 @@ class ProjectWorker:
                 "AutoController paused this Issue: the orchestrator found a blocker that autonomous work cannot resolve, "
                 "so human input is needed. Other backlog work continues.",
                 "",
-                f"Blocker: {plain_text(row['blocker'])}",
-                f"Needed: {plain_text(row['needed'])}",
+                f"Blocker: {blocker_code(row['blocker'])}",
+                f"Needed: {blocker_code(row['needed'])}",
                 "",
                 "To continue, reply with a new comment as a user with write access to this repository, or edit the Issue "
                 "to resolve the blocker.",
             ])
-            posted = gh_json("api", "--method", "POST", f"repos/{self.repo}/issues/{number}/comments", "-f", f"body={body}")
-            adopted = posted if isinstance(posted, dict) else None
-        cid = adopted.get("id") if adopted else None
+            adopted = gh_json("api", "--method", "POST", f"repos/{self.repo}/issues/{number}/comments", "-f", f"body={body}")
+        cid = adopted.get("id") if isinstance(adopted, dict) else None
         if not isinstance(cid, int) or isinstance(cid, bool):
             raise ControllerError("blocker comment response has no comment id")
-        issue = gh_json("api", f"repos/{self.repo}/issues/{number}")
-        if not isinstance(issue, dict):
-            raise ControllerError("GitHub Issue response is not an object")
         with self.db.write() as tx:
             tx.save_blocker(self.name, number, {
                 "published": nonce,
                 "comment_ids": sorted({*row["comment_ids"], cid}),
                 # Only the first publish sets the cursor: older comments on the Issue are never treated as replies.
                 "cursor": int(row["cursor"]) or cid,
-                "facts": row["facts"] or blocker_facts(card, issue)})
+                "facts": facts})
 
     def reply_authorised(self, comment: dict, cache: dict) -> bool | None:
         """True for a user with write or higher; False when definitively not; None when verification is unavailable.
@@ -3007,14 +3017,17 @@ class ProjectWorker:
                       and c["id"] > cursor and c["id"] not in known), key=lambda c: c["id"])
         freed = facts != row["facts"]
         last = cursor
+        unavailable = False
         for comment in new:
             verdict = self.reply_authorised(comment, cache)
             if verdict is None:
-                break  # unavailable: the cursor stays before it, so it is checked again on a later poll
-            last = comment["id"]
+                unavailable = True  # keep examining: a later authorised reply still frees the row
+                continue
             if verdict:
                 freed = True
                 break
+            if not unavailable:
+                last = comment["id"]  # definitively unauthorised, and nothing unavailable before it
         if freed:
             # The cursor moves to the newest comment, so a consumed reply can never count again after a re-block.
             newest = max([cursor, *(c["id"] for c in new)])
@@ -6494,8 +6507,6 @@ class ProjectWorker:
                 return max(5,min(self.interval,until-time.time()))
             parked=self.parked_keys()
             items=self.project.active_items()
-            # A lingering selection must still free awaiting blockers, or it would wait for them forever (issue #150).
-            self.poll_blockers([i for i in items if i["status"].lower() not in TERMINAL_PROJECT_STATUSES])
             eligible=[i for i in items if i["status"].lower() not in TERMINAL_PROJECT_STATUSES
                       and i["number"]!=self.coordinator_number()
                       and float(self.retry_map().get(f"issue:{i['number']}",{}).get("until",0))<=time.time()
