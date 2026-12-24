@@ -150,6 +150,7 @@ class ControllerCase(unittest.TestCase):
         # Offline guard: any GitHub read not explicitly fixture-backed by a test
         # fails loudly instead of reaching the real gh binary.
         self.gh_json = self.p(m, 'gh_json', side_effect=self.unfixtured_gh)
+        self.p(m.ProjectWorker, 'selection_snapshot', return_value={'cursor': 0, 'facts': {}})  # offline (issue #150)
         self.mark_bootstrap_complete()
 
     @staticmethod

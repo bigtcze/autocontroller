@@ -622,6 +622,76 @@ class AgentObstacleRetryE2ETests(SettledBase):
         self.assertNotEqual(self.gh.project_status('example-owner/1', issue), 'Done')
 
 
+class SelectionRecoveryTurn(SettledBase):
+    """Issue #150: a selection whose root needs a recovery turn (a late subagent). The blocker line is read from the
+    settled final message of that turn, and a recovery turn that gives no valid decision is backed off, not repeated.
+    """
+    FINAL = {'outcome': 'succeeded', 'finish': 'stop'}
+
+    def blocked_line(self, issue: int) -> str:
+        return f'AUTOCONTROLLER_ISSUE_BLOCKED #{issue} blocker=Spec conflicts with the schema needed=Pick the schema'
+
+    def late_selection(self, output: str, *later_steps: dict):
+        """The first selector run ends with a late subagent; its recovery turn settles with `output` as the final message."""
+        self.world.script('alpha', [{'root_final': self.FINAL, 'output': output,
+                                     'descendants': [{'title': 'late', 'active_polls': 2, 'outcome': 'succeeded'}]}, *later_steps])
+        self.world.script_resume('alpha', 'selection', [{'root_final': self.FINAL, 'output': output}])
+
+    def comments_on(self, issue: int) -> list:
+        return self.gh.read()['repos'][R]['comments'].get(str(issue), [])
+
+    def test_recovery_turn_blocker_is_posted_once_for_no_action(self):
+        blocked = self.add_backlog('Blocked')
+        self.late_selection(self.blocked_line(blocked) + '\nAUTOCONTROLLER_NO_ACTION')
+        self.drive('alpha', 2)
+        self.assertEqual(len(self.sessions('selection')), 1, 'one paid selection')
+        self.assertEqual(len(self.resumes_into_any()), 1, 'the late subagent forced one recovery turn')
+        self.assertEqual(len(self.comments_on(blocked)), 1, 'the blocker is posted once')
+        self.assertTrue(self.worker_rows('alpha')[blocked]['awaiting'])
+
+    def test_recovery_turn_blocker_is_posted_once_beside_a_selection(self):
+        blocked = self.add_backlog('Blocked')
+        chosen = self.add_backlog('Good')
+        self.late_selection(self.blocked_line(blocked) + f'\nAUTOCONTROLLER_SELECT_ISSUE #{chosen}',
+                            self.finish_pr_code(chosen))
+        self.drive('alpha', 2)
+        self.assertEqual(len(self.sessions('selection')), 1, 'one paid selection')
+        self.assertEqual(len(self.resumes_into_any()), 1, 'the late subagent forced one recovery turn')
+        self.assertEqual(len(self.comments_on(blocked)), 1, 'the blocker is posted once')
+        self.assertTrue(self.worker_rows('alpha')[blocked]['awaiting'])
+        self.assertEqual(len(self.sessions('code')), 1, 'the selected Issue starts')
+
+    def test_blocker_from_a_later_resumed_pass_is_posted_once(self):
+        """The first run settles without a decision; the next pass resumes the same root, which then reports."""
+        blocked = self.add_backlog('Blocked')
+        self.world.script('alpha', [{'root_final': self.FINAL, 'output': 'still thinking'}])
+        self.world.script_resume('alpha', 'selection', [
+            {'root_final': self.FINAL, 'output': self.blocked_line(blocked) + '\nAUTOCONTROLLER_NO_ACTION'}])
+        self.drive('alpha', 3)
+        self.assertEqual(len(self.sessions('selection')), 1, 'one paid selection')
+        self.assertEqual(len(self.resumes_into_any()), 1, 'one recovery turn')
+        self.assertEqual(len(self.comments_on(blocked)), 1, 'the blocker is posted once')
+        self.assertTrue(self.worker_rows('alpha')[blocked]['awaiting'])
+
+    def test_settled_recovery_without_a_decision_backs_off_and_buys_no_more_turns(self):
+        blocked = self.add_backlog('Blocked')
+        self.late_selection('I could not decide')  # settles without any decision line
+        self.drive('alpha', 1)
+        self.assertEqual(len(self.resumes_into_any()), 1, 'one recovery turn')
+        retry = cdb.read_retries(self.world.worker('alpha'))
+        self.assertIn('selection:0', retry, 'a missing decision is retried with backoff')
+        self.assertEqual(self.worker_rows('alpha'), {}, 'nothing is saved without a decision')
+        self.assertFalse(self.pending_marker().exists(), 'the next attempt is a fresh selection')
+        turns = len(self.sessions('selection'))
+        self.drive('alpha', 3)  # passes before the backoff is due
+        self.assertEqual(len(self.sessions('selection')), turns, 'no further model turn before the backoff is due')
+        self.assertEqual(len(self.resumes_into_any()), 1, 'and no further recovery turn')
+        self.assertEqual(self.comments_on(blocked), [])
+
+    def worker_rows(self, name: str) -> dict:
+        return self.world.worker(name).db.load_blockers(name)
+
+
 if __name__ == '__main__':
     import unittest
     unittest.main()

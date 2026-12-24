@@ -734,6 +734,8 @@ class RoleModelTests(unittest.TestCase):
         conn.execute("DROP TABLE role_models")
         conn.execute("ALTER TABLE retries DROP COLUMN deferred")  # a database created before schema 3
         conn.execute("ALTER TABLE quota_probe DROP COLUMN failures")  # a database created before schema 5
+        conn.execute("ALTER TABLE tasks DROP COLUMN selection_snapshot")  # a database created before schema 6
+        conn.execute("DROP TABLE issue_blockers")  # a database created before schema 6
         conn.execute("PRAGMA user_version = 1")
         conn.commit()
         conn.close()
@@ -811,6 +813,8 @@ class RoleModelTests(unittest.TestCase):
         conn.execute("DROP TABLE model_aliases")
         conn.execute("ALTER TABLE retries DROP COLUMN deferred")
         conn.execute("ALTER TABLE quota_probe DROP COLUMN failures")  # a database created before schema 5
+        conn.execute("ALTER TABLE tasks DROP COLUMN selection_snapshot")  # a database created before schema 6
+        conn.execute("DROP TABLE issue_blockers")  # a database created before schema 6
         conn.execute("PRAGMA user_version = 2")
         conn.commit()
         conn.close()
@@ -832,6 +836,8 @@ class RoleModelTests(unittest.TestCase):
         conn.execute("DROP TABLE model_catalog")
         conn.execute("DROP TABLE model_aliases")
         conn.execute("ALTER TABLE quota_probe DROP COLUMN failures")  # a database created before schema 5
+        conn.execute("ALTER TABLE tasks DROP COLUMN selection_snapshot")  # a database created before schema 6
+        conn.execute("DROP TABLE issue_blockers")  # a database created before schema 6
         conn.execute("PRAGMA user_version = 3")
         conn.commit()
         conn.close()
@@ -857,6 +863,8 @@ class RoleModelTests(unittest.TestCase):
         store.close()
         conn = sqlite3.connect(path)
         conn.execute("ALTER TABLE quota_probe DROP COLUMN failures")  # the schema 4 shape
+        conn.execute("ALTER TABLE tasks DROP COLUMN selection_snapshot")  # a database created before schema 6
+        conn.execute("DROP TABLE issue_blockers")  # a database created before schema 6
         conn.execute("PRAGMA user_version = 4")
         conn.commit()
         conn.close()
@@ -881,6 +889,8 @@ class RoleModelTests(unittest.TestCase):
                 path = new_db(self)
                 conn = sqlite3.connect(path)
                 conn.execute("ALTER TABLE quota_probe DROP COLUMN failures")  # the schema 4 shape
+                conn.execute("ALTER TABLE tasks DROP COLUMN selection_snapshot")  # a database created before schema 6
+                conn.execute("DROP TABLE issue_blockers")  # a database created before schema 6
                 conn.execute("INSERT INTO quota_probe VALUES (1, 'p', 'm', 'v', 1, 's-old', 't-old', 9.0, ?, ?)",
                              (phase, intent))
                 conn.execute("PRAGMA user_version = 4")
@@ -934,6 +944,70 @@ class RoleModelTests(unittest.TestCase):
         conn = sqlite3.connect(path)
         self.addCleanup(conn.close)
         self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 99)
+
+
+class BlockerTableTests(unittest.TestCase):
+    """Schema 6 (issue #150): the human-input blocker table round-trips, merges partial writes and prunes."""
+
+    def setUp(self):
+        self.path = new_db(self)
+        store = storage.Store(self.path)
+        self.addCleanup(store.close)
+        with store.write() as tx:
+            tx.upsert_project({"name": "demo", "repo": REPO, "checkout": CHECKOUT})
+        self.store = store
+
+    def test_row_round_trips_and_partial_writes_keep_stored_values(self):
+        with self.store.write() as tx:
+            tx.save_blocker("demo", 80, {"awaiting": 1, "blocker": "conflict", "needed": "input", "nonce": "n1",
+                                         "published": None, "facts": "digest", "comment_ids": [], "cursor": 5})
+        with self.store.write() as tx:
+            tx.save_blocker("demo", 80, {"published": "n1", "comment_ids": [901]})
+        row = self.store.load_blockers("demo")[80]
+        self.assertEqual(row, {"awaiting": True, "blocker": "conflict", "needed": "input", "nonce": "n1",
+                               "published": "n1", "facts": "digest", "comment_ids": [901], "cursor": 5})
+
+    def test_facts_is_never_null_and_the_snapshot_column_exists(self):
+        """facts is NOT NULL (empty when there is no snapshot), and tasks.selection_snapshot is a nullable TEXT column."""
+        with self.store.write() as tx:
+            tx.save_blocker("demo", 81, {"awaiting": 1, "nonce": "n2"})
+        self.assertEqual(self.store.load_blockers("demo")[81]["facts"], "")
+        conn = sqlite3.connect(self.path)
+        self.addCleanup(conn.close)
+        cols = {row[1]: (row[2], row[3]) for row in conn.execute("PRAGMA table_info(issue_blockers)")}
+        self.assertEqual(cols["facts"], ("TEXT", 1))
+        task_cols = {row[1]: (row[2], row[3]) for row in conn.execute("PRAGMA table_info(tasks)")}
+        self.assertEqual(task_cols["selection_snapshot"], ("TEXT", 0))
+        with self.assertRaises(sqlite3.IntegrityError):
+            with self.store.write() as tx:
+                tx.conn.execute("UPDATE issue_blockers SET facts = NULL WHERE number = 81")
+
+    def test_prune_keeps_listed_issues_and_empty_keep_clears_the_project(self):
+        with self.store.write() as tx:
+            tx.save_blocker("demo", 80, {"awaiting": 1, "nonce": "a"})
+            tx.save_blocker("demo", 81, {"awaiting": 1, "nonce": "b"})
+        with self.store.write() as tx:
+            tx.prune_blockers("demo", [81])
+        self.assertEqual(sorted(self.store.load_blockers("demo")), [81])
+        with self.store.write() as tx:
+            tx.prune_blockers("demo", [])
+        self.assertEqual(self.store.load_blockers("demo"), {})
+
+    def test_schema_five_database_migrates_to_six_with_an_empty_table(self):
+        path = new_db(self)
+        conn = sqlite3.connect(path)
+        conn.execute("ALTER TABLE tasks DROP COLUMN selection_snapshot")  # a database created before schema 6
+        conn.execute("DROP TABLE issue_blockers")  # a database created before schema 6
+        conn.execute("PRAGMA user_version = 5")
+        conn.commit()
+        conn.close()
+        self.assertEqual(storage.migrate_existing(path), 5)
+        task_cols = {row[1] for row in sqlite3.connect(path).execute("PRAGMA table_info(tasks)")}
+        self.assertIn("selection_snapshot", task_cols)  # the upgrade adds the snapshot column
+        store = storage.Store(path, readonly=True)
+        self.addCleanup(store.close)
+        self.assertEqual(store.load_blockers("demo"), {})
+        self.assertEqual(storage.user_version(sqlite3.connect(path)), storage.SCHEMA_VERSION)
 
 
 if __name__ == "__main__":

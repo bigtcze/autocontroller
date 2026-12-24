@@ -51,9 +51,9 @@ def role_db_path(environ, root):
     if not os.path.isabs(override):
         raise ValueError(f"{DB_ENV} must be an absolute path")
     return Path(override)
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 # Read by lifecycle with ``ast`` from a target tree (never imported): keep a plain literal tuple.
-SCHEMA_READ_WRITE = (1, 2, 3, 4, 5)
+SCHEMA_READ_WRITE = (1, 2, 3, 4, 5, 6)
 BUSY_TIMEOUT_MS = 5000
 
 PHASES_TASK = ("selection", "code", "repair", "ci", "merge", "postmerge")
@@ -500,8 +500,28 @@ ALTER TABLE quota_probe ADD COLUMN failures INTEGER NOT NULL DEFAULT 0 CHECK (fa
 UPDATE quota_probe SET phase = 'idle', due_at = 0 WHERE phase = 'observe' AND submit_intent = 0;
 """
 
+# Schema 6 (issue #150): a selector-reported human-input blocker per Issue. ``awaiting`` 1 means the blocker is waiting;
+# ``published`` is the nonce whose controller comment is recorded in ``comment_ids``; ``cursor`` is the last comment ID
+# already examined; ``facts`` is the Issue facts at that time. Both come from ``tasks.selection_snapshot``, taken before the selector ran.
+_SCHEMA_V6 = """
+ALTER TABLE tasks ADD COLUMN selection_snapshot TEXT;
+CREATE TABLE issue_blockers (
+  project_id INTEGER NOT NULL REFERENCES projects(id),
+  number INTEGER NOT NULL CHECK (number > 0),
+  awaiting INTEGER NOT NULL DEFAULT 0 CHECK (awaiting IN (0, 1)),
+  blocker TEXT NOT NULL DEFAULT '' CHECK (length(blocker) <= 600),
+  needed TEXT NOT NULL DEFAULT '' CHECK (length(needed) <= 600),
+  nonce TEXT,
+  published TEXT,
+  facts TEXT NOT NULL DEFAULT '',
+  comment_ids TEXT NOT NULL DEFAULT '[]',
+  cursor INTEGER NOT NULL DEFAULT 0 CHECK (cursor >= 0),
+  PRIMARY KEY (project_id, number)
+);
+"""
+
 # Ordered migrations. Each entry runs in one transaction with its user_version bump.
-MIGRATIONS = [(1, _SCHEMA_V1), (2, _SCHEMA_V2), (3, _SCHEMA_V3), (4, _SCHEMA_V4), (5, _SCHEMA_V5)]
+MIGRATIONS = [(1, _SCHEMA_V1), (2, _SCHEMA_V2), (3, _SCHEMA_V3), (4, _SCHEMA_V4), (5, _SCHEMA_V5), (6, _SCHEMA_V6)]
 
 
 def _statements(sql: str):
@@ -694,6 +714,16 @@ class Store:
         return {f"{kind}:{number}": {"failures": failures, "until": until, "reason": reason,
                                      "hold_settled": bool(hold), "deferred": bool(deferred)}
                 for kind, number, failures, until, reason, hold, deferred in rows}
+
+    def load_blockers(self, project: str) -> dict:
+        """Human-input blocker rows keyed by Issue number (issue #150); ``comment_ids`` is a list of ints."""
+        rows = self._conn().execute(
+            "SELECT b.number, b.awaiting, b.blocker, b.needed, b.nonce, b.published, b.facts, b.comment_ids, b.cursor "
+            "FROM issue_blockers b JOIN projects p ON p.id = b.project_id WHERE p.name = ? AND p.removed_at IS NULL",
+            (project,)).fetchall()
+        return {number: {"awaiting": bool(awaiting), "blocker": blocker, "needed": needed, "nonce": nonce,
+                         "published": published, "facts": facts, "comment_ids": json.loads(comment_ids), "cursor": cursor}
+                for number, awaiting, blocker, needed, nonce, published, facts, comment_ids, cursor in rows}
 
     def load_release(self, project: str) -> dict | None:
         """The unfinished release for ``project`` in the controller's coordinator shape, or None."""
@@ -977,7 +1007,8 @@ CHECKPOINT_COLUMNS = {
     "pr_number": "pr_number", "repairing": "repairing", "retry_same_task": "retry_same_task",
     "review_feedback": "review_feedback", "agent_completed_phase": "agent_completed_phase",
     "ready_sha": "ready_sha", "merge_commit": "merge_commit", "decision": "decision",
-    "chosen_issue": "chosen_issue", "selection_head": "selection_head", "diverged_head": "diverged_head",
+    "chosen_issue": "chosen_issue", "selection_head": "selection_head",
+    "selection_snapshot": "selection_snapshot", "diverged_head": "diverged_head",
     "review_missing_head": "review_missing_head", "bootstrap_ci_sha": "bootstrap_ci_sha",
     "bootstrap_ci_since": "bootstrap_ci_since", "bootstrap_main_sha": "bootstrap_main_sha",
     "bootstrap_main_since": "bootstrap_main_since", "ci_wait_sha": "ci_wait_sha",
@@ -1138,6 +1169,38 @@ class Tx:
         pid = self._project_id(project)
         self.conn.execute("DELETE FROM retries WHERE project_id = ? AND kind = ? AND number = ?",
                           (pid, kind, number))
+
+    def save_blocker(self, project: str, number: int, fields: dict) -> None:
+        """Write only the given columns of one blocker row (issue #150), creating the row when absent (as set_runtime)."""
+        allowed = {"awaiting", "blocker", "needed", "nonce", "published", "facts", "comment_ids", "cursor"}
+        unknown = set(fields) - allowed
+        if unknown:
+            raise ValueError(f"unknown blocker fields: {sorted(unknown)}")
+        values = {}
+        for key, value in fields.items():
+            if key == "comment_ids":
+                value = json.dumps([int(c) for c in value])
+            elif key == "awaiting":
+                value = 1 if value else 0
+            elif key in ("blocker", "needed"):
+                value = str(value)[:600]
+            values[key] = value
+        pid = self._project_id(project)
+        self.conn.execute("INSERT OR IGNORE INTO issue_blockers (project_id, number) VALUES (?, ?)", (pid, number))
+        if values:
+            assignments = ", ".join(f"{c} = ?" for c in values)
+            self.conn.execute(f"UPDATE issue_blockers SET {assignments} WHERE project_id = ? AND number = ?",
+                              [*values.values(), pid, number])
+
+    def clear_blocker(self, project: str, number: int) -> None:
+        pid = self._project_id(project)
+        self.conn.execute("DELETE FROM issue_blockers WHERE project_id = ? AND number = ?", (pid, number))
+
+    def prune_blockers(self, project: str, keep: list[int]) -> None:
+        """Drop blocker rows for Issues outside ``keep`` (no longer on the active board)."""
+        pid = self._project_id(project)
+        self.conn.execute(f"DELETE FROM issue_blockers WHERE project_id = ? AND number NOT IN "
+                          f"({','.join('?' * len(keep))})", [pid, *keep])
 
     def set_recovery(self, project: str, record: dict | None) -> None:
         """Store the recovery record ``{task, phase, evidence:{head,status}, count}``; None clears it."""
