@@ -5,6 +5,9 @@
     "enabled": true
   },
   "automerge": false,
+  "prConcurrentLimit": 5,
+  "branchConcurrentLimit": 5,
+  "prHourlyLimit": 0,
   "customManagers": [
     {
       "customType": "regex",
