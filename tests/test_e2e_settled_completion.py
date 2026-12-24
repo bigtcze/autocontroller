@@ -8,6 +8,8 @@ Simulated only: the fake OpenCode store and its message/time fields (tests/e2e_o
 OpenCode V2 completion semantics are not verified here (not verified live).
 """
 import json
+import os
+import subprocess
 import time
 
 import controller_db as cdb
@@ -452,6 +454,196 @@ class RejectionReasonTests(SettledBase):
                 self.drive('alpha', 1)
         self.assertEqual(self.resumes_into(self.sessions('code')[0]['session_id']), [], 'no paid turn for an outage')
         self.assertNotIn('unavailable', self.checkpoint().get('review_feedback') or '')
+
+
+class UnsafeCheckoutRecoveryTests(SettledBase):
+    """Issue #258: a checkout the wrapper finds unsafe in phase ci is repaired by one agent turn, and recovery that
+    leaves it unsafe takes the retry backoff. The controller never switches branches or aborts Git operations."""
+
+    # case -> (argv that breaks the checkout, argv that repairs it, the problem the agent must be told)
+    CASES = {
+        'detached': ([['checkout', '-q', '--detach']], [['switch', '-q', 'main']], 'HEAD is detached'),
+        'operation': ([['update-ref', 'CHERRY_PICK_HEAD', 'HEAD']], [['update-ref', '-d', 'CHERRY_PICK_HEAD']],
+                      'an unfinished Git cherry-pick is in progress'),
+    }
+    FINAL = {'outcome': 'succeeded', 'finish': 'stop'}
+
+    def git(self, *argv: str) -> str:
+        return subprocess.run(['git', '-C', self.checkout, *argv], capture_output=True, text=True, check=True,
+                              timeout=60).stdout.strip()
+
+    def controller_state(self) -> tuple[str, str, bool]:
+        """HEAD, the checked-out branch and whether CHERRY_PICK_HEAD exists: what the controller must never change."""
+        operation = self.git('rev-parse', '--git-path', 'CHERRY_PICK_HEAD')
+        path = operation if os.path.isabs(operation) else os.path.join(self.checkout, operation)
+        return self.git('rev-parse', 'HEAD'), self.git('rev-parse', '--abbrev-ref', 'HEAD'), os.path.exists(path)
+
+    def reach_ci_then_break(self, case: str) -> int:
+        """A PR approved and its marker released, so the task is in ci; then the checkout is broken outside any agent."""
+        issue = self.add_backlog('Feature unsafe ' + case)
+        self.selection_then_code(issue, self.finish_pr_code(issue))
+        self.drive('alpha', 2)  # selection; coding settles and releases its marker; the task reaches ci
+        self.assertEqual(self.checkpoint()['phase'], 'ci')
+        self.assertFalse(self.pending_marker().exists())
+        for argv in self.CASES[case][0]:
+            self.git(*argv)
+        return issue
+
+    def assert_named_and_repaired(self, case: str) -> None:
+        _, repair, problem = self.CASES[case]
+        issue = self.reach_ci_then_break(case)
+        before = self.controller_state()
+        self.drive('alpha', 1)  # ci: the wrapper's finding routes the task to code behind the retry backoff
+        self.assertEqual(self.checkpoint()['phase'], 'code')
+        self.assertEqual(len(self.sessions('code')), 1, 'the backoff holds the paid turn')
+        self.assertEqual(self.controller_state(), before, 'the controller never moved HEAD, the branch or the operation')
+        self.expire_retries('alpha')
+        self.world.script('alpha', [{'git': repair, 'root_final': self.FINAL, 'output': 'repaired the checkout'}])
+        self.drive('alpha', 2)  # one new turn is named and repairs it; the task returns to ci
+        turns = self.sessions('code')[1:]
+        self.assertEqual(len(turns), 1, 'exactly one new agent turn')
+        self.assertIn('Before the task: the checkout has a problem: ' + problem, turns[0]['prompt'])
+        self.assertEqual(self.checkpoint()['phase'], 'ci')
+        pr = self.open_pr()
+        self.gh.set_checks(R, pr['number'], SHA_ISSUE, [{'name': 'required', 'bucket': 'pass'}])
+        self.drive('alpha', 2)
+        self.assertEqual(self.merges()[0][-1], SHA_ISSUE)
+        self.assertEqual(self.gh.issue(R, issue)['state'], 'closed')
+
+    def test_detached_head_in_ci_is_named_repaired_and_merged(self):
+        self.assert_named_and_repaired('detached')
+
+    def test_unfinished_operation_in_ci_is_named_repaired_and_merged(self):
+        self.assert_named_and_repaired('operation')
+
+    def assert_unrepaired_backs_off(self, case: str) -> None:
+        """Every due pass runs one same-root turn that settles with the checkout still broken, so each one records
+        the retry backoff; passes before it is due start nothing. Pass 3 is the budget's refused fresh root."""
+        issue = self.reach_ci_then_break(case)
+        before = self.controller_state()
+        self.drive('alpha', 1)  # ci: named, routed to code behind its backoff
+        self.assertEqual(self.checkpoint()['phase'], 'code')
+        self.expire_retries('alpha')
+        self.world.script('alpha', [{'root_final': self.FINAL, 'output': 'coding left the checkout as it was'}])
+        self.world.script_resume('alpha', 'code', [{}] * 4)  # each later turn settles and leaves the checkout unsafe
+        self.drive('alpha', 1)  # the new coding turn settles unsafe: the marker is kept, the backoff recorded
+        self.assertTrue(self.pending_marker().exists(), 'the unsafe root is kept, not released')
+        root = self.marker_doc()['session_id']
+        self.assertEqual(root, self.sessions('code')[-1]['session_id'], 'the kept marker owns the new coding root')
+        failures, turns, refused = [], [], []
+        for due in range(5):
+            self.expire_retries('alpha')
+            resumes_before = len(self.resumes_into_any())
+            self.drive('alpha', 1)  # this pass is due
+            added = len(self.resumes_into_any()) - resumes_before
+            entry = cdb.read_retries(self.world.worker('alpha'))[f'issue:{issue}']
+            if added:
+                self.assertEqual(added, 1, f'due pass {due}: one same-root recovery turn')
+                self.assertEqual(self.resumes_into_any()[-1]['session_id'], root, f'due pass {due}: the same root')
+                self.assertGreater(entry['until'], time.time(), f'due pass {due}: the backoff is recorded')
+                turns.append(due)
+                failures.append(entry['failures'])
+                after = len(self.resumes_into_any())
+                self.drive('alpha', 3)  # the backoff is in the future: passes before it is due start no turn
+                self.assertEqual(len(self.resumes_into_any()), after, f'due pass {due}: no turn before it is due')
+            else:
+                # The budget's refused fresh-root request (exit 75): no turn and no backoff of its own; the same root is kept.
+                refused.append(due)
+                self.assertEqual(self.marker_doc()['session_id'], root, f'due pass {due}: no new root')
+                self.assertEqual(self.sessions('code')[-1]['session_id'], root, f'due pass {due}: no new root')
+                self.assertEqual(entry['failures'], failures[-1], f'due pass {due}: the refused request adds no failure')
+            self.assertEqual(self.controller_state(), before, 'the controller never moved HEAD, the branch or the operation')
+        self.assertEqual(len(refused), 1, 'exactly one budget-refused pass in five due passes')
+        self.assertEqual(len(turns), 4, 'four admitted same-root turns around that refusal')
+        self.assertEqual(failures, sorted(failures), 'the failure count never falls')
+        self.assertEqual(len(set(failures)), len(failures), 'the failure count grows on every admitted turn')
+        self.assertTrue(self.pending_marker().exists(), 'the unsafe root is kept, not released')
+
+    def test_unrepaired_detached_head_takes_the_backoff_on_every_due_turn(self):
+        self.assert_unrepaired_backs_off('detached')
+
+    def test_unrepaired_unfinished_operation_takes_the_backoff_on_every_due_turn(self):
+        self.assert_unrepaired_backs_off('operation')
+
+    def test_task_without_a_pr_is_refused_on_an_unsafe_checkout(self):
+        # A coding task that never reached ci owns no PR: the controller must not admit a repair run on a detached HEAD.
+        issue = self.add_backlog('Feature no PR unsafe')
+        cdb.seed_checkpoint(self.world.worker('alpha'), {
+            'kind': 'issue', 'number': issue, 'url': f'https://github.com/{R}/issues/{issue}', 'phase': 'code'})
+        self.git('checkout', '-q', '--detach')
+        self.drive('alpha', 1)
+        self.assertEqual(self.sessions('code'), [], 'no session is started for a task without a PR')
+        self.assertIn('Repository is not ready', self.wrapper_log_text())
+        self.assertEqual(self.checkpoint()['phase'], 'code', 'the checkpoint is kept, not finished')
+
+    def test_unreadable_git_state_in_ci_starts_no_agent_and_keeps_phase_ci(self):
+        # Real Git state, not a patched checkout_problem: the checkout's HEAD file is unreadable, so the real wrapper
+        # cannot verify the checkout and must exit 2. The task stays in ci; the controller changes nothing it can read.
+        self.reach_ci_then_break('operation')
+        before_branch = self.git('rev-parse', '--abbrev-ref', 'HEAD')
+        head_path = os.path.join(self.checkout, '.git', 'HEAD')
+        with open(head_path, 'rb') as handle:
+            head_bytes = handle.read()
+        os.remove(head_path)
+        try:
+            rc, out = self.direct('--checkout-problem', quota=True)
+            self.assertEqual(rc, 2, out)
+            self.assertIn('CHECKOUT PROBLEM UNVERIFIED', out)
+            with self.assertRaises(ew.ctl.ControllerError):
+                self.drive('alpha', 1)
+            self.assertEqual(self.checkpoint()['phase'], 'ci')
+            self.assertEqual(len(self.sessions('code')), 1, 'no new agent session started')
+            self.assertFalse(os.path.exists(head_path), 'the controller never recreated the unreadable HEAD')
+        finally:
+            with open(head_path, 'wb') as handle:
+                handle.write(head_bytes)
+        self.assertEqual(self.git('rev-parse', '--abbrev-ref', 'HEAD'), before_branch, 'the branch is unchanged')
+        self.assertTrue(os.path.exists(os.path.join(self.checkout, '.git', 'CHERRY_PICK_HEAD')),
+                        'CHERRY_PICK_HEAD still exists: the controller never aborted the operation')
+
+    def test_crash_before_the_first_turn_on_an_unsafe_checkout_recovers_the_same_task(self):
+        # The guard saved its `starting` marker, then died before the root was allocated. The checkout is still unsafe:
+        # the start rule must admit the next run, not wait forever on the checkout.
+        issue = self.reach_ci_then_break('detached')
+        self.drive('alpha', 1)  # ci names it and routes to code behind the backoff
+        self.expire_retries('alpha')
+        worker = self.world.worker('alpha')
+        self.seed_marker('ses_crashed_start', title=f'alpha code #{issue} [guard:crash-1]', status='starting')
+        marker = self.marker_doc()
+        marker.update(session_allocated=False, requested_title=f'alpha code #{issue}')
+        self.pending_marker().write_text(json.dumps(marker), encoding='utf-8')
+        self.assertEqual(worker.observe_pending()['state'], 'unstarted', 'a never-allocated root is reported unstarted')
+        self.world.script('alpha', [{'git': self.CASES['detached'][1], 'root_final': self.FINAL,
+                                     'output': 'repaired the checkout'}])
+        self.drive('alpha', 2)
+        self.assertEqual(len(self.sessions('code')), 2, 'the crashed start is retried once, with the repair turn')
+        self.assertIn('Before the task: the checkout has a problem: HEAD is detached',
+                      self.sessions('code')[-1]['prompt'])
+        self.assertEqual(self.checkpoint()['phase'], 'ci')
+
+    def test_crash_with_an_allocated_root_on_an_unsafe_checkout_recovers_the_same_root(self):
+        # The root session was created but never executed. Its marker is allocated, so observe_pending must report it
+        # unstarted, and the start rule admits the same root's first turn on the unsafe checkout.
+        issue = self.reach_ci_then_break('detached')
+        self.drive('alpha', 1)  # ci names it and routes to code behind the backoff
+        self.expire_retries('alpha')
+        sid = 'ses_allocated_unstarted'
+        title = f'alpha code #{issue} [guard:alloc-1]'
+        self.seed_root(sid, title=title)  # the exact root exists: the guard created it, then died before any execution
+        self.world.opencode_store(lambda doc: doc['sessions'][sid].update(
+            metadata={'autocontroller': {'project': 'alpha', 'root': True}}))
+        self.seed_marker(sid, title=title, status='starting')
+        marker = self.marker_doc()
+        marker.update(session_allocated=False, requested_title=f'alpha code #{issue}', started=time.time() - 20000)
+        self.pending_marker().write_text(json.dumps(marker), encoding='utf-8')
+        self.assertEqual(self.world.worker('alpha').observe_pending()['state'], 'unstarted')
+        self.world.script('alpha', [{'git': self.CASES['detached'][1], 'root_final': self.FINAL,
+                                     'output': 'repaired the checkout'}])
+        self.drive('alpha', 2)
+        admitted = [r for r in self.log_rows() if r.get('kind') == 'session' and r.get('session_id') == sid]
+        self.assertEqual(len(admitted), 1, 'the allocated root runs once on its exact ID, not waited on')
+        self.assertIn('Before the task: the checkout has a problem: HEAD is detached', admitted[0]['prompt'])
+        self.assertEqual(self.checkpoint()['phase'], 'ci')
 
 
 class RepairFastPathTests(SettledBase):

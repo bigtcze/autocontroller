@@ -138,6 +138,7 @@ class ControllerCase(unittest.TestCase):
         self.p(self.w, 'reconcile_legacy_workflow_issues')
         self.p(self.w, 'checkout_neutral', return_value=True)
         self.p(self.w, 'checkout_state', return_value=('main', False))
+        self.p(self.w, 'checkout_problem', return_value='')
         self.p(self.w, 'quota_blocked', return_value=False)
         self.p(self.w, 'cleanup_checkout')
         self.renovate = self.p(m, 'renovate_prs', return_value=[])

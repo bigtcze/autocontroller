@@ -289,6 +289,10 @@ def run_session(argv: list[str]) -> int:
         listing = oracle_reviews_listing(folder, os.environ['AUTONOMY_PROJECT_NAME'], argv[1], argv[2])
         print(json.dumps(listing, sort_keys=True))
         return 0
+    if argv[:1] == ['--checkout-problem']:
+        # Read-only (issue #258): the scripted checkout is never reported unsafe; the controller's ci check passes.
+        print(json.dumps({'problem': None}, sort_keys=True))
+        return 0
     if argv[:2] != ['run', '--auto']:
         print(f'unscripted wrapper form: {argv[:3]}', file=sys.stderr)
         return 4

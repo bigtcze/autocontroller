@@ -1061,6 +1061,7 @@ class WorkerRateLimitTests(unittest.TestCase):
 
         with mock.patch.object(self.worker, "related_pr", return_value=pr), \
              mock.patch.object(self.worker, "checkout_state", return_value=("main", False)), \
+             mock.patch.object(self.worker, "checkout_problem", return_value=""), \
              mock.patch.object(self.worker, "is_bootstrap", return_value=False), \
              mock.patch.object(self.worker, "route_divergence", return_value=False), \
              mock.patch.object(self.worker, "review_gate", return_value=False), \

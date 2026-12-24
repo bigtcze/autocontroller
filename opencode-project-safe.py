@@ -192,6 +192,10 @@ GIT_OPERATIONS = {
     "sequencer": "cherry-pick or revert sequence",
 }
 GIT_UNREADABLE = "the Git state of the checkout could not be read"
+NOT_TOP_LEVEL = "the project directory is not the top level of its Git checkout"
+# Prepended to a controller-allowed run's prompt (AUTONOMY_REPAIR_CHECKOUT=1) that starts on a repairable checkout.
+REPAIR_FIRST = ("Before the task: the checkout has a problem: {problem}. Repair it first without losing any commit "
+                "or work, then continue the task.\n\n")
 
 
 def repo_problem():
@@ -205,7 +209,7 @@ def repo_problem():
             ).strip()
 
         if git("rev-parse", "--show-toplevel") != str(ROOT.resolve()):
-            return "the project directory is not the top level of its Git checkout"
+            return NOT_TOP_LEVEL
 
         # Before the branch check: a rebase also detaches HEAD, and the operation is the cause to resolve.
         for name, operation in GIT_OPERATIONS.items():
@@ -235,6 +239,20 @@ def repairable_problem():
     """repo_problem() for the agent. An unreadable checkout is an infrastructure failure, not the agent's to resolve."""
     problem = repo_problem()
     return None if problem == GIT_UNREADABLE else problem
+
+
+def start_repair_problem():
+    """The live problem a controller-allowed new run may repair first, or None. Only a detached HEAD or an unfinished
+    Git operation qualifies; unreadable Git state and a project that is not a checkout top level stay refused."""
+    if os.environ.get("AUTONOMY_REPAIR_CHECKOUT") != "1":
+        return None
+    problem = repo_problem()
+    return None if problem in (None, GIT_UNREADABLE, NOT_TOP_LEVEL) else problem
+
+
+def repo_startable():
+    """Admission rule for a pending root's start: a ready checkout, or one the controller allowed to be repaired first."""
+    return repo_ready() or start_repair_problem() is not None
 
 
 def session_directory(session):
@@ -1020,13 +1038,13 @@ def recover_pending_cycle():
             raise RuntimeError("Unallocated marker lacks unique title; marker preserved")
         exact = get_session_optional(session_id)
         if exact is None:
-            if previous_guard_alive(marker) or active_sessions() or not repo_ready():
+            if previous_guard_alive(marker) or active_sessions() or not repo_startable():
                 raise RuntimeError("Unallocated pending root is not safely retryable; marker preserved")
             if find_root_session_by_title(title) is not None:
                 raise RuntimeError("Unallocated root title is ambiguous; marker preserved")
             return "absent"
         _verify_preallocated_session(exact, session_id, title)
-        if previous_guard_alive(marker) or active_sessions() or not repo_ready():
+        if previous_guard_alive(marker) or active_sessions() or not repo_startable():
             raise RuntimeError("Exact allocated root is not safely unstarted; marker preserved")
         if find_root_session_by_title(title) != session_id:
             raise RuntimeError("Exact allocated root title is ambiguous; marker preserved")
@@ -1902,7 +1920,7 @@ def observe_pending():
         # Exact preallocated ID never created: conclusively unstarted only when nothing owns it.
         title = marker.get("title")
         if (get_session_optional(root_id) is None and isinstance(title, str) and title
-                and not previous_guard_alive(marker) and not active_sessions() and repo_ready()
+                and not previous_guard_alive(marker) and not active_sessions() and repo_startable()
                 and find_root_session_by_title(title) is None):
             return {"state": "unstarted", "evidence": [], "text": "", "head_before": marker.get("head_before"),
                     "attempt_id": root_id, "complete": True, "unresolved_identities": []}
@@ -2230,6 +2248,16 @@ def main():
             log("INTERRUPT NOT VERIFIED: " + str(exc))
             sys.exit(2)
 
+    if sys.argv[1:] == ["--checkout-problem"]:
+        # Read-only, no OpenCode call. Unreadable Git state or a project that is not a checkout top level is not the
+        # agent's to repair: it exits non-zero so the controller fails closed.
+        problem = repo_problem()
+        if problem in (GIT_UNREADABLE, NOT_TOP_LEVEL):
+            print("CHECKOUT PROBLEM UNVERIFIED:", problem, file=sys.stderr)
+            sys.exit(2)
+        print(json.dumps({"problem": problem}, sort_keys=True))
+        sys.exit(0)
+
     if sys.argv[1:] == ["--stall-snapshot"]:
         try:
             print(json.dumps(stall_snapshot(), sort_keys=True))
@@ -2284,7 +2312,8 @@ def main():
             reuse_session = (load_marker().get("session_id")
                              if marker_exists() and recovery_result != "absent" else None)
 
-        if not repo_ready():
+        repair_problem = start_repair_problem()
+        if not repo_ready() and repair_problem is None:
             raise RuntimeError(
                 "Repository is not ready"
             )
@@ -2335,6 +2364,11 @@ def main():
             run_args,
             "--title",
         )
+
+        if repair_problem is not None and run_args:
+            # The controller allowed this run to repair a checkout that is not ready (detached HEAD or an unfinished Git
+            # operation). The live problem is named first; the wrapper never changes Git state itself.
+            run_args[-1] = REPAIR_FIRST.format(problem=repair_problem) + run_args[-1]
 
         retry_marker = load_marker() if marker_exists() and os.environ.get("AUTONOMY_QUOTA_STATE") else {}
         retry_preallocation = (retry_marker.get("status") == "starting"
