@@ -260,6 +260,18 @@ class FreshRootFlagTests(unittest.TestCase):
         self.assertTrue((self.w.fresh_root_due() is not None))
         self.assertIn('--retire-timed-out-root',run.call_args.args[0])
 
+    def test_checkout_refused_retire_in_selection_keeps_the_timeout_request(self):
+        """#260: exit 3 (stopped root, unsafe checkout) only drops the request in a recovery phase; selection keeps it."""
+        set_fresh_root(self.w,'timeout')
+        refused=subprocess.CompletedProcess([],m.RETIRE_CHECKOUT_REFUSED,'','checkout needs repair first')
+        with patch.object(m.subprocess,'run',return_value=refused), patch.object(m.subprocess,'Popen') as popen, \
+             patch.object(self.w,'memory_gate'), patch.object(self.w,'env',return_value={}):
+            rc,tail=self.w.run_wrapper('PROMPT','issue',1,phase='selection')
+        self.assertEqual(rc,75)
+        self.assertIn('previous root not verified inactive',tail)
+        self.assertFalse(popen.called, 'no run may start while the timed-out root is kept')
+        self.assertEqual(self.w.fresh_root_due(),'timeout','the selection phase keeps the timeout request')
+
     def test_quota_or_other_exit_during_a_recovery_run_returns_its_rc_and_sets_no_flag(self):
         """A recovery run that exits on its own (quota text in the log) keeps its rc, never the timeout path."""
         class Exited:
