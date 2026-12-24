@@ -859,6 +859,14 @@ def finish_recovery(session_id, marker, quota_context=None):
             "Repository is not ready after recovery"
         )
 
+    if os.environ.get("AUTONOMY_PHASE") == "selection" and os.environ.get("AUTONOMY_QUOTA_STATE"):
+        # The controller reads blocker lines from the settled final message, so keep the marker it reads from.
+        if observe_pending()["state"] == "settled":
+            log(
+                "Selection recovery settled; the controller reads its final message and releases the marker"
+            )
+            return
+
     release_marker()
 
     log(

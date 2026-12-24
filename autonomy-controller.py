@@ -2834,7 +2834,10 @@ class ProjectWorker:
                     return
             if self.has_marker() and (not self.settled_pending() or not self.selection_evidence_complete(
                     tail,checkpoint.get("selection_head"))):
-                return  # the next pass can reconcile the same root
+                if not (self.settled_pending() and self.resume_attempts()):
+                    return  # the next pass can reconcile the same root
+                # A recovery turn already ran and settled. Go on to the decision check, so a missing decision takes the
+                # retry backoff below instead of buying another recovery turn on every pass.
             if final_text is None and ISSUE_BLOCKED_PREFIX in tail and self.has_marker():
                 # `tail` is the run log, which also carries tool output (outsider text can echo a blocker line there).
                 # Blocker lines count only in the agent's final message (issue #150).
@@ -2846,10 +2849,16 @@ class ProjectWorker:
                     self.notice("selection-final-message",f"selection final message not verified; rechecking on the next pass: {str(exc)[:200]}")
                 if final_text is None:
                     return  # nothing saved: the next pass reconciles the same root
+            if final_text is None and ISSUE_BLOCKED_PREFIX in tail:
+                # No marker, so there is no trusted final message to read blockers from.
+                self.notice("selection-no-final-message","selection log has a blocker line but no settled final message; blocker ignored")
             try:
                 self.save_selection_decision(checkpoint,tail,board,final_text or "")
             except ControllerError as exc:
                 self.retry(key,str(exc),min_seconds=900)
+                if self.has_marker():
+                    # A settled session that gave no valid decision is not resumed again: the next attempt is a fresh selection.
+                    self.release_settled(reconciling=False)
                 return
         # Post or adopt the blocker comments once the decision is durable and before it is applied (issue #150).
         self.publish_pending_blockers(board)

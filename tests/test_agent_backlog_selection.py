@@ -258,10 +258,11 @@ class HumanInputBlockers(unittest.TestCase):
 
     @contextmanager
     def selector_run(self, log, final=None, *, side_effect=None):
-        """Patch ``run_wrapper`` the way the real wrapper behaves (issue #150).
+        """Patch ``run_wrapper`` the way the real wrapper behaves when a run settles cleanly (issue #150).
 
         The run returns ``log`` and leaves a settled marker. ``observe_pending`` then reports the agent's final message
         (``final``, default the log) as settled with no evidence. Only that message is read for blockers.
+        Recovery turns are covered through the real wrapper in ``test_e2e_settled_completion.SelectionRecoveryTurn``.
         """
         final = log if final is None else final
 

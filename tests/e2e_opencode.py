@@ -691,6 +691,21 @@ def run_resume(folder: Path, opts: dict, prompt: str) -> int:
     nonces = NONCE.findall(prompt)
     if len(nonces) != 1:
         raise Unmodelled('recovery prompt must carry exactly one completion nonce')
+    if plan.get('root_final'):
+        # The recovery turn settles the root, as a real finished turn does: its subagents are idle, and its final
+        # message (also printed) is the plan's output followed by the completion nonce.
+        text = f"{plan.get('output', '')}\n{nonces[0]}"
+        _execution(folder, sid, 'started')
+
+        def idle_children(doc):
+            for child in doc['sessions'].values():
+                if child.get('parentID') == sid and not child.get('active_polls'):
+                    child['time']['idle'] = child['time'].get('idle') or time.time()
+        _locked(folder, idle_children)
+        _finish_root(folder, sid, {**plan, 'output': text})
+        _execution(folder, sid, 'succeeded')
+        print(text)
+        return 0
     print(nonces[0])
     return 0
 
