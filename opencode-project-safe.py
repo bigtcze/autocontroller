@@ -182,7 +182,20 @@ def active_sessions():
     return sorted(found)
 
 
-def repo_ready():
+# Unfinished Git operations, by the state file or folder Git keeps while one is in progress.
+GIT_OPERATIONS = {
+    "MERGE_HEAD": "merge",
+    "CHERRY_PICK_HEAD": "cherry-pick",
+    "REVERT_HEAD": "revert",
+    "rebase-merge": "rebase",
+    "rebase-apply": "rebase",
+    "sequencer": "cherry-pick or revert sequence",
+}
+GIT_UNREADABLE = "the Git state of the checkout could not be read"
+
+
+def repo_problem():
+    """Why the checkout is not a safe autonomous working state (one line for the agent), or None when it is."""
     try:
         def git(*args):
             return subprocess.check_output(
@@ -192,32 +205,30 @@ def repo_ready():
             ).strip()
 
         if git("rev-parse", "--show-toplevel") != str(ROOT.resolve()):
-            return False
+            return "the project directory is not the top level of its Git checkout"
 
-        # Detached HEAD is not a safe autonomous working state.
-        if not git("branch", "--show-current"):
-            return False
-
-        for name in (
-            "MERGE_HEAD",
-            "CHERRY_PICK_HEAD",
-            "REVERT_HEAD",
-            "rebase-merge",
-            "rebase-apply",
-            "sequencer",
-        ):
+        # Before the branch check: a rebase also detaches HEAD, and the operation is the cause to resolve.
+        for name, operation in GIT_OPERATIONS.items():
             path = Path(git("rev-parse", "--git-path", name))
 
             if not path.is_absolute():
                 path = ROOT / path
 
             if path.exists():
-                return False
+                return f"an unfinished Git {operation} is in progress ({name} exists); finish or abort it without losing work"
 
-        return True
+        # Detached HEAD is not a safe autonomous working state.
+        if not git("branch", "--show-current"):
+            return "HEAD is detached; switch to the task branch without losing commits"
+
+        return None
 
     except (OSError, subprocess.CalledProcessError):
-        return False
+        return GIT_UNREADABLE
+
+
+def repo_ready():
+    return repo_problem() is None
 
 
 def session_directory(session):
@@ -638,11 +649,16 @@ def _capture_process(process):
     )
 
 
-def recovery_prompt(nonce):
+def recovery_prompt(nonce, rejection=""):
+    rejected = (
+        "\n- This phase is NOT accepted yet. Unsatisfied at the last check: " + rejection
+        + "\n  Check the current state and resolve exactly this. Reporting the phase as complete again does not resolve it. "
+          "Keep valid work, test and review evidence; do not repeat it."
+    ) if rejection else ""
     return f"""You are Orchestrator, the native `orchestrator` agent. Resume and reconcile the interrupted autonomous task IN THIS EXISTING SESSION.
 
 Repository: {ROOT} (existing checkout only; no clone or git worktree).
-Controller phase: {os.environ.get("AUTONOMY_PHASE", "code")}.
+Controller phase: {os.environ.get("AUTONOMY_PHASE", "code")}.{rejected}
 - Read AGENTS.md and relevant .agents contracts; ignore legacy autonomous orchestration policies.
 - Do not deliberately saturate shared host CPU, memory or disk I/O for diagnostics or tests. Normal builds and tests are unaffected; simulate faults and delays deterministically instead of creating artificial resource pressure.
 - Create ad-hoc temporary files, directories and scripts with `mktemp`; never reuse globally named temporary helpers across projects.
@@ -732,7 +748,7 @@ def verify_native_agents():
         raise RuntimeError("Native agents do not match the controller database")
 
 
-def resume_turn(session_id, marker, quota_context=None):
+def resume_turn(session_id, marker, quota_context=None, rejection=""):
     if get_session_optional(
         session_id
     ) is None:
@@ -769,7 +785,7 @@ def resume_turn(session_id, marker, quota_context=None):
         ]
 
     command.append(
-        recovery_prompt(nonce)
+        recovery_prompt(nonce, rejection)
     )
 
     log(
@@ -836,10 +852,16 @@ def finish_recovery(session_id, marker, quota_context=None):
         current = quota_evidence(session_id, marker)
         if any(f"{row['session_id']}/{row['turn_id']}" not in observed_ids for row in current):
             raise RuntimeError("New structured AI execution failure in owned session tree; pending cycle preserved")
+        # The controller's rejection was read before this run, so only the first turn may repeat it. Otherwise the
+        # wrapper reports its own live check. Selection is read-only: it is never asked to repair the checkout.
+        rejection = ""
+        if os.environ.get("AUTONOMY_PHASE", "code") != "selection":
+            rejection = (os.environ.get("AUTOCONTROLLER_PHASE_REJECTION") if first_turn else None) or repo_problem() or ""
         saw_descendant = resume_turn(
             session_id,
             marker,
             quota_context if first_turn else None,
+            rejection,
         )
         first_turn = False
         current = quota_evidence(session_id, marker)
@@ -854,9 +876,10 @@ def finish_recovery(session_id, marker, quota_context=None):
             "running another reconciliation turn"
         )
 
-    if not repo_ready():
+    problem = repo_problem()
+    if problem:
         raise RuntimeError(
-            "Repository is not ready after recovery"
+            "Repository is not ready after recovery: " + problem
         )
 
     if os.environ.get("AUTONOMY_PHASE") == "selection" and os.environ.get("AUTONOMY_QUOTA_STATE"):
@@ -1914,10 +1937,13 @@ def observe_pending():
             row["provider_id"], row["model_id"], row["variant"] = attributed[identity]
             row["unresolved"] = False
     unresolved_ids = [identity for identity in native_unresolved if identity not in attributed]
+    problem = repo_problem()
     base = {"evidence": evidence, "text": "", "head_before": marker.get("head_before"),
             "attempt_id": root_id, "complete": True,
             "unresolved_identities": unresolved_ids,
-            "malformed_identities": malformed_ids}
+            "malformed_identities": malformed_ids,
+            # An unreadable checkout is an infrastructure failure, not something to hand to the agent.
+            "repository_problem": None if problem == GIT_UNREADABLE else problem}
     if jobs or inboxes:
         return {"state": "unresolved", **base}
     if active_owned:
@@ -2155,8 +2181,9 @@ def release_settled():
         observation = observe_pending()
         if observation.get("state") != "settled" or observation.get("settled_message", marker.get("settled_message")) != marker.get("settled_message"):
             raise RuntimeError("Durable settlement no longer matches accepted message")
-    if not repo_ready():
-        raise RuntimeError("Checkout not safe to release")
+    problem = repo_problem()
+    if problem:
+        raise RuntimeError("Checkout not safe to release: " + problem)
     release_marker()
     log("Settled cycle released; next cycle permitted")
     return 0

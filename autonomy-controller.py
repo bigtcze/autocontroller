@@ -414,6 +414,8 @@ RENOVATE_CONFIG_BRANCHES = ("configure", "migrate-config")
 # Agent-reported external dependency (issue #185): the last line of the final message, `until` UTC ISO-8601 or unknown.
 DEFERRAL_PREFIX = "AUTOCONTROLLER_TASK_DEFERRED:"
 TASK_DEFERRED = re.compile(r"^AUTOCONTROLLER_TASK_DEFERRED: until=(\S+) reason=(.*)$")
+# First line of a checkpoint's review_feedback while the last phase result stands rejected (issue #256).
+REJECTION_PREFIX = "Phase result rejected at the last controller check: "
 # The recovery completion nonce the wrapper appends to a same-root recovery turn (opencode-project-safe.py).
 RECOVERY_NONCE = re.compile(r"PROJECT_RECOVERY_COMPLETE_[0-9a-f]{24}")
 # Every wrapper status line (opencode-project-safe.py log()) starts with this prefix.
@@ -1747,6 +1749,8 @@ class ProjectWorker:
         # Set by run_wrapper when its run's AI failure repeats an already-reported failure of the same root (the
         # availability check had succeeded in between). Only such a repeat is a project-level failure.
         self.repeated_ai_failure=False
+        # Why the current pass rejected the phase result; set by code_evidence_complete (issue #256).
+        self.phase_rejection=""
         # Issue #162: model-stall monitor (started lazily while a marker exists), its throttle and per-connection
         # provider cache.
         self.stall=None
@@ -2583,6 +2587,9 @@ class ProjectWorker:
         if budgeted:
             self.admit_recovery(kind,number,phase)
         attempts_before=self.resume_attempts()
+        if budgeted and self.phase_rejection:
+            # A same-root recovery prompt is the wrapper's own, so the work prompt's feedback never reaches it.
+            env["AUTOCONTROLLER_PHASE_REJECTION"]=self.phase_rejection
         if self.fresh_root_due():
             # A recovery root timed out or proved ineffective: retire it (interrupt + verify) before any fresh root.
             try:
@@ -3159,22 +3166,66 @@ class ProjectWorker:
             return True
         return count!="0"
 
-    def code_evidence_complete(self, kind: str, number: int, pr: dict | None) -> bool:
+    @staticmethod
+    def checkout_problems(branch: str, dirty: bool, repository_problem: str = "") -> list[str]:
+        """What the agent must repair in the checkout. The wrapper's own finding, when given, is the more specific one."""
+        problems=[]
+        if repository_problem:
+            problems.append(repository_problem)
+        elif not branch:
+            problems.append("HEAD is detached; switch to the task branch without losing commits")
+        if dirty:
+            problems.append("Checkout is dirty; preserve and commit legitimate changes, then push")
+        return problems
+
+    def push_problem(self, branch: str) -> str:
+        """Name why unpushed_work() is true: no usable upstream, or commits ahead of it."""
+        try:
+            command(["git","-C",str(self.directory),"rev-parse","--verify","--quiet","@{upstream}"])
+        except ControllerError:
+            return f"branch {branch} has no usable upstream; push it with its upstream set"
+        return f"branch {branch} has commits that are not pushed to its upstream"
+
+    @staticmethod
+    def record_rejection(checkpoint: dict, reason: str):
+        """Put the current rejection first in review_feedback. It replaces an earlier rejection and keeps other findings."""
+        rest=str(checkpoint.get("review_feedback") or "")
+        if rest.startswith(REJECTION_PREFIX):
+            rest=rest.partition("\n")[2]
+        checkpoint["review_feedback"]=f"{REJECTION_PREFIX}{reason}\n{rest}".strip()
+
+    def code_evidence_complete(self, kind: str, number: int, pr: dict | None, observed: dict | None = None) -> bool:
         """Clean checkout with no unpushed work, plus an approve oracle review of a non-draft open PR.
 
         This only decides whether a paid same-root reconciliation turn is needed. The later `review_gate`
         lookup is deliberate, AI-free and remains authoritative (including B4); a False here only means
         "reconcile", never "merge". An agent's own wording is never evidence of completion.
+
+        A False leaves the reason in `phase_rejection` for the next recovery prompt (issue #256). An unreadable
+        check raises instead: an infrastructure failure is never handed to the agent. `observed` is this pass's
+        wrapper observation, which carries the wrapper's own checkout finding.
         """
+        self.phase_rejection=""
         branch,dirty=self.checkout_state()
-        if dirty or not branch or self.unpushed_work():
-            return False
-        open_ready = bool(pr) and pr.get("state")=="open" and not pr.get("draft")
-        if not open_ready:
-            return False
-        head=str((pr.get("head") or {}).get("sha") or "")
-        evidence,_reason,_clarify=self.review_evidence(kind,number,head)
-        return bool(evidence) and evidence.get("outcome")=="approve"
+        problems=self.checkout_problems(branch,dirty,str((observed or {}).get("repository_problem") or ""))
+        if branch and self.unpushed_work():
+            problems.append(self.push_problem(branch))
+        if not pr or pr.get("state")!="open":
+            problems.append("no open linked PR exists for this phase")
+        elif pr.get("draft"):
+            problems.append(f"PR #{pr.get('number')} is still a draft; complete the required local verification and the "
+                            "independent `oracle` review, then mark it ready")
+        if not problems:
+            head=str((pr.get("head") or {}).get("sha") or "")
+            evidence,reason,_clarify=self.review_evidence(kind,number,head)
+            if evidence and evidence.get("outcome")=="approve":
+                return True
+            if evidence:
+                reason=(f"oracle session {evidence.get('session')} requested changes for PR head {head[:12]}; "
+                        "address its findings, then run a NEW `oracle` review")
+            problems.append(f"independent `oracle` review evidence was not accepted: {reason}")
+        self.phase_rejection=" ".join("; ".join(problems).split())[:1500]
+        return False
 
     def load_checkpoint(self) -> dict:
         """The owned unfinished task's checkpoint dict (empty when none)."""
@@ -3359,7 +3410,7 @@ class ProjectWorker:
         # Quota evidence needs the availability check first; a generic AI failure does not keep a complete phase paid.
         if any(row.get("error_type") in ai_quota.QUOTA_ERROR_TYPES for row in observed["evidence"]):
             return False
-        if not self.code_evidence_complete(kind, number, pr):
+        if not self.code_evidence_complete(kind, number, pr, observed):
             return False
         try:
             self.retire_root()
@@ -5915,6 +5966,7 @@ class ProjectWorker:
 
     def _cycle(self, kind: str, number: int, url: str, item: dict | None, *, observed: dict | None = None):
         self.memory_gate()
+        self.phase_rejection=""
         key=f"{kind}:{number}"
         checkpoint=self.migrate_legacy_review(self.load_checkpoint() or None)
         if checkpoint and (checkpoint.get("kind"),checkpoint.get("number")) != (kind,number):
@@ -6043,7 +6095,9 @@ class ProjectWorker:
                 self.retry(key,"Issue closed without linked PR evidence",min_seconds=900,finish_outcome=finish)
                 return
             resuming_agent = checkpoint.get("agent_completed_phase") == "code"
-            if resuming_agent and observed and observed["state"] in {"stopped", "unstarted"}:
+            # A checkout the wrapper refuses to release needs the agent, not another release attempt (issue #256).
+            if resuming_agent and observed and (observed["state"] in {"stopped", "unstarted"}
+                                                or observed.get("repository_problem")):
                 clear_agent_completion(checkpoint)
                 self.save_checkpoint(checkpoint)
                 resuming_agent = False
@@ -6051,7 +6105,7 @@ class ProjectWorker:
                 # Recover the accepted CI assessment verdict from the same settled root.
                 tail=observed.get("text", "") if observed and observed["state"]=="settled" else ""
             else:
-                tail=self.observed_answer(observed,lambda _text: self.code_evidence_complete(kind,number,pr))
+                tail=self.observed_answer(observed,lambda _text: self.code_evidence_complete(kind,number,pr,observed))
                 if (tail is None and not checkpoint.get("ci_assessing") and observed and observed["state"]=="settled"
                         and not observed["evidence"] and not self.deferral_served(key)
                         and task_deferral(observed.get("text",""))):
@@ -6069,6 +6123,8 @@ class ProjectWorker:
             if tail is None:
                 if self.quota_blocked() or (observed and not self.project_retry_due(key)):
                     return
+                if self.phase_rejection:
+                    self.record_rejection(checkpoint,self.phase_rejection)
                 prompt=work_prompt(self.repo,kind,number,url,checkpoint.get("review_feedback",""),
                                    project_owner=self.project.owner,project_number=self.project.number,
                                    blocker_label=str(self.release_cfg.get("blocker_label",releases.RELEASE_BLOCKER_LABEL)),
@@ -6080,7 +6136,7 @@ class ProjectWorker:
                 if self.roles_unassigned_reason():
                     return
                 # A new agent pass may invalidate the stored Oracle evidence (B1).
-                if checkpoint.pop("review_evidence",None) is not None:
+                if checkpoint.pop("review_evidence",None) is not None or self.phase_rejection:
                     self.save_checkpoint(checkpoint)
                 rc,tail=self.run_wrapper(prompt,kind,number)
                 if self.stop.is_set(): return
@@ -6132,6 +6188,8 @@ class ProjectWorker:
                 # A repair checkpoint carries the main-is-red obligation: never discard it. Otherwise the generic
                 # retry entry alone holds the Issue; selection re-picks it when the backoff ends, as on main.
                 handoff=not checkpoint.get("repairing") and not self.has_marker() and self.checkout_neutral()
+                if not handoff:
+                    self.record_rejection(checkpoint,"no open linked PR exists for this phase")
                 self.retry(key,"No open linked PR ready for verification (closing an Issue alone is insufficient)",
                            min_seconds=600,finish_outcome="no-open-pr" if handoff else None)
                 if not handoff:
@@ -6190,8 +6248,7 @@ class ProjectWorker:
             branch,dirty=self.checkout_state()
             if dirty or not branch:
                 checkpoint.update(phase="code",review_feedback=(
-                    "Checkout is dirty or detached. Preserve and commit legitimate "
-                    "changes, restore a clean branch and push before finishing."))
+                    "; ".join(self.checkout_problems(branch,dirty))+". Restore a clean, pushed branch before finishing."))
                 self.save_checkpoint(checkpoint)
                 self.retry(key,"Dirty checkout before CI verification",min_seconds=600)
                 return
@@ -6379,7 +6436,9 @@ class ProjectWorker:
             # Re-run coding agent for root-cause repair. Never treat the
             # original failed-main merge as done. Track the repair PR explicitly.
             resuming_agent = checkpoint.get("agent_completed_phase") == "repair"
-            if resuming_agent and observed and observed["state"] in {"stopped", "unstarted"}:
+            # A checkout the wrapper refuses to release needs the agent, not another release attempt (issue #256).
+            if resuming_agent and observed and (observed["state"] in {"stopped", "unstarted"}
+                                                or observed.get("repository_problem")):
                 clear_agent_completion(checkpoint)
                 self.save_checkpoint(checkpoint)
                 resuming_agent = False
@@ -6391,12 +6450,14 @@ class ProjectWorker:
             else:
                 if observed and observed["state"] in ("settled","stopped"):
                     repair_candidate=self.open_repair_candidate(checkpoint)
-                tail=self.observed_answer(observed,lambda _text: self.code_evidence_complete(kind,number,repair_candidate))
+                tail=self.observed_answer(observed,lambda _text: self.code_evidence_complete(kind,number,repair_candidate,observed))
                 if tail is None and self.stopped_root_complete(observed,kind,number,repair_candidate):
                     tail=""  # evidence complete without a paid turn; the stopped root is already retired
             if tail is None:
                 if self.quota_blocked() or (observed and not self.project_retry_due(key)):
                     return
+                if self.phase_rejection:
+                    self.record_rejection(checkpoint,self.phase_rejection)
                 prompt=work_prompt(self.repo,kind,number,url,checkpoint.get("review_feedback",""),repair_for=checkpoint.get("pr_number"),
                                    project_owner=self.project.owner,project_number=self.project.number,
                                    blocker_label=str(self.release_cfg.get("blocker_label",releases.RELEASE_BLOCKER_LABEL)))
@@ -6405,7 +6466,7 @@ class ProjectWorker:
                 # dispatch changes nothing first, so the stored evidence survives a refusal (see the code phase).
                 if self.roles_unassigned_reason():
                     return
-                if checkpoint.pop("review_evidence",None) is not None:
+                if checkpoint.pop("review_evidence",None) is not None or self.phase_rejection:
                     self.save_checkpoint(checkpoint)
                 rc,tail=self.run_wrapper(prompt,kind,number,phase="repair")
                 if self.stop.is_set(): return
@@ -6435,6 +6496,7 @@ class ProjectWorker:
             if not repair_candidate:
                 clear_agent_completion(checkpoint)
                 # The repair checkpoint and its main-is-red obligation are kept for the next run.
+                self.record_rejection(checkpoint,"no new open linked repair PR exists for this phase")
                 self.retry(key,"No new linked repair PR was found; continue the same repair and try an alternative authorized approach",min_seconds=900)
                 self.save_checkpoint(checkpoint)
                 return
