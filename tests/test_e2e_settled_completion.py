@@ -526,7 +526,7 @@ class UnsafeCheckoutRecoveryTests(SettledBase):
         self.expire_retries('alpha')
         self.world.script('alpha', [{'root_final': self.FINAL, 'output': 'coding left the checkout as it was'}])
         self.world.script_resume('alpha', 'code', [{}] * 4)  # each later turn settles and leaves the checkout unsafe
-        self.drive('alpha', 1)  # the new coding turn settles unsafe: the marker is kept, the backoff recorded
+        self.drive('alpha', 1)  # the new coding turn settles unsafe: the marker is kept; no backoff yet (recovery turns record it)
         self.assertTrue(self.pending_marker().exists(), 'the unsafe root is kept, not released')
         root = self.marker_doc()['session_id']
         self.assertEqual(root, self.sessions('code')[-1]['session_id'], 'the kept marker owns the new coding root')
@@ -575,6 +575,153 @@ class UnsafeCheckoutRecoveryTests(SettledBase):
         self.assertEqual(self.sessions('code'), [], 'no session is started for a task without a PR')
         self.assertIn('Repository is not ready', self.wrapper_log_text())
         self.assertEqual(self.checkpoint()['phase'], 'code', 'the checkpoint is kept, not finished')
+
+    def assert_timeout_on_unsafe_checkout_continues_the_same_root(self, case: str, *, with_pr: bool) -> None:
+        """Issue #260 gap 1: a recovery timeout that leaves the checkout unsafe keeps the same root and its agent turn.
+
+        The real wrapper refuses to retire the stopped root (exit 3) and keeps the marker. The due pass drops the
+        timeout request and starts nothing; passes before the backoff is due start nothing; the next due pass runs one
+        turn in the same root, which names the problem, and repairing the checkout lets the task advance.
+        """
+        import e2e_opencode as op
+
+        issue = self.add_backlog('Feature timeout unsafe ' + case)
+        worker = self.world.worker('alpha')
+        if with_pr:
+            self.selection_then_code(issue, self.finish_pr_code(issue))
+            self.drive('alpha', 2)  # selection; coding settles and releases its marker; the task reaches ci
+            self.assertEqual(self.checkpoint()['phase'], 'ci')
+            for argv in self.CASES[case][0]:
+                self.git(*argv)
+            checkpoint = {k: v for k, v in self.checkpoint().items() if k != 'revision'}
+            worker.save_checkpoint({**checkpoint, 'phase': 'code'})  # a recovery phase that still owns the PR
+        else:
+            cdb.seed_checkpoint(worker, {
+                'kind': 'issue', 'number': issue, 'url': f'https://github.com/{R}/issues/{issue}', 'phase': 'code'})
+            for argv in self.CASES[case][0]:
+                self.git(*argv)
+        title = f'alpha code #{issue} [guard:timeout-1]'
+        self.seed_root('ses_timed_out_root', title=title)
+        self.world.set_active_polls('ses_timed_out_root', 0)
+        op._execution(self.world.e2e, 'ses_timed_out_root', 'interrupted', reason='user')  # stopped, not active
+        self.seed_marker('ses_timed_out_root', title=title)
+        worker.request_fresh_root('timeout')
+        before = self.controller_state()
+        root = self.marker_doc()['session_id']
+        sessions_before = len(self.sessions('code'))
+        resumes_before = len(self.resumes_into_any())
+        self.expire_retries('alpha')
+        self.drive('alpha', 1)  # due: the refused retire drops the timeout request and starts no turn
+        self.assertFalse(worker.fresh_root_due() is not None, 'the refused timeout request is dropped')
+        self.assertTrue(self.pending_marker().exists(), 'the root is stopped but kept: marker preserved')
+        self.assertEqual(self.marker_doc()['session_id'], root, 'no fresh root replaces it')
+        self.assertEqual(len(self.sessions('code')), sessions_before, 'no new root session')
+        self.assertEqual(self.controller_state(), before, 'the controller never moved HEAD, the branch or the operation')
+        self.assertEqual(len(self.resumes_into_any()), resumes_before, 'the refused pass starts no turn')
+        self.drive('alpha', 3)  # passes before the backoff is due start nothing
+        self.assertEqual(len(self.resumes_into_any()), resumes_before, 'no turn before the backoff is due')
+        self.expire_retries('alpha')
+        self.world.script_resume('alpha', 'code', [{'git': self.CASES[case][1], 'root_final': self.FINAL,
+                                                   'output': 'repaired the checkout'}])
+        self.drive('alpha', 1)  # the next due pass: one turn in the same root, named and repairing
+        turns = self.resumes_into_any()[resumes_before:]
+        self.assertEqual(len(turns), 1, 'exactly one same-root turn')
+        self.assertEqual(turns[0]['session_id'], root, 'the same root')
+        self.assertIn('Unsatisfied at the last check: ' + self.CASES[case][2], turns[0]['prompt'])
+        self.assertEqual(self.controller_state()[0], before[0], 'the repair keeps the same commit')
+        if with_pr:
+            self.drive('alpha', 1)  # the repaired checkout lets the PR-owning task return to ci
+            self.assertEqual(self.checkpoint()['phase'], 'ci', 'the repaired task advances')
+
+    def test_timeout_on_a_detached_head_without_a_pr_continues_the_same_root(self):
+        self.assert_timeout_on_unsafe_checkout_continues_the_same_root('detached', with_pr=False)
+
+    def test_timeout_on_an_unfinished_operation_with_a_pr_continues_the_same_root(self):
+        self.assert_timeout_on_unsafe_checkout_continues_the_same_root('operation', with_pr=True)
+
+    def test_timeout_on_an_unsafe_checkout_with_an_active_root_keeps_the_root_and_request(self):
+        # Negative: the root is not verifiably stopped (its interrupt is ignored), so retirement is refused with exit 2.
+        # The request and the marker stay, and nothing is resumed or replaced.
+        issue = self.add_backlog('Feature timeout active unsafe')
+        worker = self.world.worker('alpha')
+        cdb.seed_checkpoint(worker, {
+            'kind': 'issue', 'number': issue, 'url': f'https://github.com/{R}/issues/{issue}', 'phase': 'code'})
+        self.git('checkout', '-q', '--detach')
+        title = f'alpha code #{issue} [guard:timeout-2]'
+        self.seed_root('ses_active_root', title=title, active_polls=-1, ignore_interrupts=True)
+        self.seed_marker('ses_active_root', title=title)
+        worker.request_fresh_root('timeout')
+        before = self.controller_state()
+        sessions_before = len(self.sessions('code'))
+        rc, out = self.direct('--retire-timed-out-root', quota=True)  # the controller's mode: refuses from the observation
+        self.assertEqual(rc, 2, out)
+        self.assertIn('not positively stopped', out)
+        self.assertTrue(self.pending_marker().exists(), 'the marker is preserved')
+        self.expire_retries('alpha')
+        self.drive('alpha', 1)
+        self.assertEqual(worker.fresh_root_due(), 'timeout', 'the timeout request is kept')
+        self.assertEqual(self.marker_doc()['session_id'], 'ses_active_root', 'the marker and root are kept')
+        self.assertEqual(len(self.sessions('code')), sessions_before, 'no fresh root is started')
+        self.assertEqual(self.resumes_into_any(), [], 'nothing is resumed')
+        self.assertEqual(self.controller_state(), before, 'the controller never moved HEAD, the branch or the operation')
+
+    def test_replaced_root_recovery_turn_that_leaves_the_checkout_unsafe_takes_the_backoff(self):
+        # Issue #260 gap 2: the old root had 2 admitted turns. The fresh root's one recovery turn is compared with its own
+        # count (0 at its start), so it is admitted and the unsafe checkout records the backoff.
+        issue = self.add_backlog('Feature replaced root unsafe')
+        worker = self.world.worker('alpha')
+        # The late subagent forces one recovery turn and is idle after it, so the root then settles with HEAD detached.
+        late = {'title': 'late', 'active_polls': 2, 'outcome': 'succeeded'}
+        fresh = self.finish_pr_code(issue, descendants=[ORACLE_APPROVE, late])
+        fresh['git'] = [['checkout', '-q', '--detach']]  # the fresh root opens the PR, then leaves HEAD detached
+        self.world.script('alpha', [{'output': 'AUTOCONTROLLER_SELECT_ISSUE #%d' % issue},
+                                    self.finish_pr_code(issue, pr=False), fresh])
+        self.drive('alpha', 2)  # selection; coding, rejected because it has no PR
+        old = self.sessions('code')[0]['session_id']
+        self.assertEqual(self.marker_doc()['session_id'], old, 'the rejected coding root keeps its marker')
+        marker = self.marker_doc()
+        marker['resume_attempts'] = 2  # the old root's two admitted turns, as the issue describes
+        self.pending_marker().write_text(json.dumps(marker, sort_keys=True), encoding='utf-8')
+        self.assertEqual(self.marker_doc()['resume_attempts'], 2, 'the old root carries a nonzero count before replacement')
+        worker.request_fresh_root('timeout')
+        self.world.script_resume('alpha', 'code', [{'root_final': self.FINAL}])  # the one recovery turn leaves HEAD detached
+        self.assertEqual(cdb.read_retries(worker), {}, 'no backoff before the replaced root runs')
+        self.drive('alpha', 1)  # retire the old root; the fresh root opens the PR and needs one reconciliation turn
+        new = self.sessions('code')[-1]['session_id']
+        self.assertNotEqual(new, old, 'the fresh root replaces the old one')
+        self.assertEqual(self.resumes_into(old), [])
+        self.assertEqual(len(self.resumes_into(new)), 1, 'the replaced root makes one recovery turn in the same run')
+        entry = cdb.read_retries(worker).get(f'issue:{issue}', {})
+        self.assertGreater(entry.get('until', 0), time.time(), 'the recovery turn that left the checkout unsafe records the backoff')
+        resumes = len(self.resumes_into_any())
+        self.drive('alpha', 3)  # passes before the backoff is due start no turn
+        self.assertEqual(len(self.resumes_into_any()), resumes, 'no turn before the backoff is due')
+
+    def test_invalid_checkout_problem_report_in_ci_starts_no_agent_and_keeps_phase_ci(self):
+        # #258/#260: the controller fails closed on any report it cannot trust. Only the wrapper's --checkout-problem
+        # call is patched; the checkout and the marker stay real, so the cycle must raise before any agent starts.
+        from unittest.mock import patch
+
+        self.reach_ci_then_break('operation')
+        real_command = ew.ctl.command
+        bad_reports = {
+            'nonzero exit': ew.ctl.ControllerError('Command rc=2: --checkout-problem: simulated'),
+            'non-JSON': '{not json',
+            'missing key': '{"other": null}',
+            'wrong type': '{"problem": 7}',
+        }
+        for name, report in bad_reports.items():
+            def fake(argv, *args, _report=report, **kwargs):
+                if argv[-1:] == ['--checkout-problem']:
+                    if isinstance(_report, Exception):
+                        raise _report
+                    return _report
+                return real_command(argv, *args, **kwargs)
+            with self.subTest(report=name), patch.object(ew.ctl, 'command', fake):
+                with self.assertRaises(ew.ctl.ControllerError):
+                    self.drive('alpha', 1)
+                self.assertEqual(self.checkpoint()['phase'], 'ci', 'the phase is kept')
+                self.assertEqual(len(self.sessions('code')), 1, 'no new agent session started')
 
     def test_unreadable_git_state_in_ci_starts_no_agent_and_keeps_phase_ci(self):
         # Real Git state, not a patched checkout_problem: the checkout's HEAD file is unreadable, so the real wrapper

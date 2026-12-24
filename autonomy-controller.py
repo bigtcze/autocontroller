@@ -404,6 +404,9 @@ OUTCOME_LINE = re.compile(r"^ORACLE_REVIEW_OUTCOME: (approve|changes) tree=([0-9
 CI_WAIT_ASSESS_SECONDS = 3600
 CI_WAIT_VERDICT = re.compile(r"^AUTOCONTROLLER_CI_WAIT: (legitimate|remediated|blocked)\b(.*)$", re.M)
 CI_WAIT_FINDINGS_CAP = 1500
+# --retire-timed-out-root exit code (issue #260): the wrapper verified the recovery root stopped but kept its marker
+# because the checkout is detached or mid-operation. Must match opencode-project-safe.py RETIRE_CHECKOUT_REFUSED.
+RETIRE_CHECKOUT_REFUSED = 3
 # Outcome of an AI-free Renovate merge task given back to selection before any agent ran on it (issue #230).
 RENOVATE_REQUEUED = "renovate-requeued"
 # GitHub's merge states that permit a merge. `unknown`, a missing or a new state is not permission: wait for a real one.
@@ -2069,9 +2072,9 @@ class ProjectWorker:
         return self.quota.blocked()
 
     def start_repair_env(self) -> dict:
-        """Issue #258: the wrapper may start a run on a checkout with a detached HEAD or an unfinished Git operation only
-        for a recovery phase of a task that already reached ci. The owned checkpoint decides: its phase is the run's
-        phase (run_wrapper's callers pass code, repair or selection), and only a PR-owning checkpoint owns the state."""
+        """Issue #258: the wrapper may start a run on a detached HEAD or an unfinished Git operation only when the owned
+        checkpoint is in a recovery phase (code or repair) and owns a PR (`pr_number`, which includes Renovate's merge
+        checkpoint once its PR is in repair). Any other checkpoint is refused, with no repair env."""
         owned = self.load_checkpoint()
         if owned.get("phase") in self.RECOVERY_PHASES and owned.get("pr_number"):
             return {"AUTONOMY_REPAIR_CHECKOUT": "1"}
@@ -2616,20 +2619,23 @@ class ProjectWorker:
         budgeted=recovering and phase in self.RECOVERY_PHASES
         if budgeted:
             self.admit_recovery(kind,number,phase)
-        attempts_before=self.resume_attempts()
         if self.fresh_root_due():
             # A recovery root timed out or proved ineffective: retire it (interrupt + verify) before any fresh root.
+            retired=None
             try:
                 retired=subprocess.run([sys.executable,self.wrapper,"--retire-timed-out-root"],cwd=self.directory,
                                        env=self.env(),capture_output=True,text=True,timeout=90)
                 if retired.returncode: raise ControllerError("timed-out root not retired")
                 LOG.info("%s: timed-out project recovery marker retired before fresh admission",self.name)
             except Exception as exc:
-                if self.fresh_flag_is_budget():
-                    # The budget's own request cannot be satisfied yet (e.g. the checkout is mid-rebase). Dropping the
-                    # flag and the count lets the next admission continue the same root, which can repair the checkout.
-                    self.clear_recovery_budget()
-                    LOG.warning("%s: budget fresh-root request refused; budget reset, same-root recovery continues: %s",self.name,exc)
+                # Exit 3 (#260): the root is stopped but the checkout is unsafe. A recovery phase repairs it on the same root.
+                checkout_refused=(retired is not None and retired.returncode==RETIRE_CHECKOUT_REFUSED
+                                  and phase in self.RECOVERY_PHASES)
+                if self.fresh_flag_is_budget() or checkout_refused:
+                    # The request cannot be satisfied yet. Dropping the flag and the count lets the next admission
+                    # continue the same root, which can repair the checkout.
+                    self.set_recovery_record(None)
+                    LOG.warning("%s: fresh-root request refused; budget reset, same-root recovery continues: %s",self.name,exc)
                     return 75,"fresh-root request refused; budget reset, same-root recovery retried"
                 LOG.critical("%s: timed-out recovery root not verified inactive; fresh root deferred, checkpoint retained: %s",self.name,exc)
                 return 75,"previous root not verified inactive; fresh root deferred, checkpoint retained"
@@ -2639,6 +2645,8 @@ class ProjectWorker:
             prompt=self.consume_recovery_context(kind,number)+prompt
         elif not recovering:
             self.set_recovery_record(None)
+        # Read after any retirement, so a replaced root's turns are compared with its own count (the fresh root starts at 0).
+        attempts_before=self.resume_attempts()
         if budgeted and self.phase_rejection:
             # A same-root recovery prompt is the wrapper's own, so the work prompt's feedback never reaches it.
             # A fresh root is not budgeted: it has the reason in its work prompt, and the wrapper checks its own state.

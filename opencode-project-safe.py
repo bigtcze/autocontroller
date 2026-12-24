@@ -193,6 +193,9 @@ GIT_OPERATIONS = {
 }
 GIT_UNREADABLE = "the Git state of the checkout could not be read"
 NOT_TOP_LEVEL = "the project directory is not the top level of its Git checkout"
+# --retire-timed-out-root exit code: the root is stopped and kept, but the checkout is detached or mid-operation.
+# autonomy-controller.py keeps the same value (RETIRE_CHECKOUT_REFUSED); it imports nothing from this file.
+RETIRE_CHECKOUT_REFUSED = 3
 # Prepended to a controller-allowed run's prompt (AUTONOMY_REPAIR_CHECKOUT=1) that starts on a repairable checkout.
 REPAIR_FIRST = ("Before the task: the checkout has a problem: {problem}. Repair it first without losing any commit "
                 "or work, then continue the task.\n\n")
@@ -1405,7 +1408,12 @@ def retire_timed_out_root():
             raise RuntimeError("Pending root is not positively stopped; refusing retirement")
     interrupt_owned()
     if active_sessions(): raise RuntimeError("Project sessions still active after interrupt; marker preserved")
-    if not repo_ready(): raise RuntimeError("Checkout not safe to replace the timed-out root")
+    problem = repo_problem()
+    if problem in (GIT_UNREADABLE, NOT_TOP_LEVEL): raise RuntimeError("Checkout not safe to replace the timed-out root")
+    if problem:
+        # The root is proven stopped, but a detached HEAD or unfinished Git operation needs the same root's agent turn.
+        log("Timed-out recovery root " + str(retired) + " kept; checkout needs repair first: " + problem)
+        return RETIRE_CHECKOUT_REFUSED
     release_marker()
     log("Retired timed-out recovery root " + str(retired) + "; fresh root may start for the same task")
     return 0
