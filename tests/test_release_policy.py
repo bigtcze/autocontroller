@@ -462,6 +462,7 @@ class ReleasePolicyTests(unittest.TestCase):
         composed=rp.compose_notes('v2.0.0','v1.2.4',REPO,'```markdown\n## Fixes\n- Thing @maintainer (#1)\x07\u202e\n```')
         self.assertEqual(composed.splitlines()[0],'# v2.0.0')
         self.assertIn('## Fixes\n- Thing @\u200bmaintainer (#1)\n',composed)
+        self.assertEqual(rp.clean_notes_body('a\u00a0b\u2003c\tg\nh'),'a b c\tg\nh')  # whitespace becomes a space; tab and newline kept
         self.assertNotIn('\x07',composed)
         self.assertNotIn('\u202e',composed)
         self.assertNotIn('```',composed)
@@ -481,8 +482,14 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertLess(rp.NOTES_PROMPT_CHARS,rp.NOTES_MAX_CHARS)
         self.assertIn('`](`',prompt)
         self.assertIn('`]:`',prompt)
-        self.assertIn('angle brackets only around a bare placeholder',prompt)
-        self.assertIn('no HTML entities',prompt)
+        self.assertIn('Angle brackets only around a bare placeholder inside one single-backtick code span',prompt)
+        self.assertIn('No HTML entities',prompt)
+        self.assertIn('no title',prompt)
+        self.assertIn('no square bracket',prompt)
+        self.assertIn('`GH-N` or `owner/repo#N`',prompt)
+        self.assertIn('`---`',prompt)
+        self.assertIn('#112233',prompt)
+        self.assertNotIn('#ff0000',prompt)
         self.assertIn('@',prompt)
 
     def test_excerpts_are_cut_at_a_whitespace_boundary_and_never_split_a_url(self):
@@ -635,6 +642,41 @@ class ReleasePolicyTests(unittest.TestCase):
             'an autolink with a quoted attribute': '# v2.0.0\n\nIntro.\n\n<https://example.org/spec"src="https://example.org/spec">\n',
             'an image in a paragraph whose alt text breaks a line': '# v2.0.0\n\nIntro.\n\n![a\nb](https://img.example/b.svg)\n',
             'a bare html tag with attributes': '# v2.0.0\n\nIntro.\n\n<b class="x">bold</b>\n',
+            'an inline link with a double-quoted title (moved from accepted)': f'# v2.0.0\n\nIntro, see [the guide]({doc_url} "Guide").\n',
+            'an inline link with a single-quoted title (moved from accepted)': f'# v2.0.0\n\nIntro, see [the guide]({doc_url} \'Guide\').\n',
+            'an image with a title (moved from accepted)': f'# v2.0.0\n\nIntro.\n\n![shot]({shot} "Shot")\n',
+            'a link title after a no-break space': f'# v2.0.0\n\nIntro.\n\n![x]({shot}\u00a0"/../../cli/x.png?")\n',
+            'an image nested in another image label': f'# v2.0.0\n\nIntro, ![a ![b]({shot}) c]({doc_url}).\n',
+            'an image whose code-span label holds a link open': f'# v2.0.0\n\nIntro.\n\n![a `]({shot})` c]({doc_url})\n',
+            'a link target with a quote and a path': f'# v2.0.0\n\nIntro, [x]({doc_url}"/../../../../cli/cli)\n',
+            'a link target with a single quote and a path': f"# v2.0.0\n\nIntro, [x]({doc_url}'/../../cli)\n",
+            'a link target with an angle bracket and a path': f'# v2.0.0\n\nIntro, [x]({doc_url}>/../../cli)\n',
+            'a link target with a pipe and a path': f'# v2.0.0\n\nIntro, [x](<{doc_url}|/../../cli>)\n',
+            'a bare URL with a paren glued to its host': '# v2.0.0\n\nIntro, see https://opencode.ai(.evil.example/x\n',
+            'a bare URL with an angle bracket glued to its host': '# v2.0.0\n\nIntro, see https://opencode.ai>.evil.example\n',
+            'a bare URL with a backslash before a dot': '# v2.0.0\n\nIntro, see https://opencode.ai\\.evil.example\n',
+            'an entity that spells a scheme separator': '# v2.0.0\n\nIntro, foo&commat;evil.example.\n',
+            'a bare entity for a handle': '# v2.0.0\n\nIntro, thanks &commat;octocat.\n',
+            'a numeric entity for a pull request': '# v2.0.0\n\nIntro, fixed in &num;244.\n',
+            'a GH-N reference': '# v2.0.0\n\nIntro, fixes GH-243.\n',
+            'an owner/repo#N reference': '# v2.0.0\n\nIntro, see cli/cli#1.\n',
+            'a bare heading tag outside code': '# v2.0.0\n\nIntro, see <h1>.\n',
+            'a details tag outside code': '# v2.0.0\n\nIntro.\n\n<details>\n',
+            'a bare placeholder outside code': '# v2.0.0\n\nIntro, run docker run <version>.\n',
+            'a placeholder in a code span with a backslash before the backtick': '# v2.0.0\n\nIntro, \\`<h1>`.\n',
+            'a placeholder in a double-backtick span': '# v2.0.0\n\nIntro, ``<b>``.\n',
+            'a bare tag after a code span that closes on a second backtick': '# v2.0.0\n\nIntro, `a <h1>``.\n',
+            'a link inside a code span followed by a path': f'# v2.0.0\n\nIntro, `[a`]({doc_url})`/../x\n',
+            'a link with a label holding brackets and an unsupplied URL': f'# v2.0.0\n\nIntro, [x [y]]({doc_url}).\n',
+            'a link label holding brackets': f'# v2.0.0\n\nIntro, [x [y] z]({doc_url}).\n',
+            'a link with a title in parentheses': f'# v2.0.0\n\nIntro, [x]({doc_url} (title)).\n',
+            'a link glued to a word': f'# v2.0.0\n\nIntro, [x]({doc_url})tail.\n',
+            'an image wrapped in a link, with a space': f'# v2.0.0\n\nIntro. [![shot]({shot})]({doc_url})\n',
+            'an upper-case URL in a link label': f'# v2.0.0\n\nIntro, [HTTPS://evil.example/x]({doc_url}).\n',
+            'a tilde-glued URL': '# v2.0.0\n\nIntro, see ~https://evil.example/x~.\n',
+            'a URL after a line-leading bullet': '# v2.0.0\n\nIntro.\n\n- https://evil.example/x\n',
+            'an ftp URL': '# v2.0.0\n\nIntro, see ftp://evil.example/x.\n',
+            'a link target with an escaped backslash and a host': '# v2.0.0\n\nIntro, [x](\\\\evil.example).\n',
         }
         for name,text in refused.items():
             with self.subTest(name):
@@ -650,18 +692,32 @@ class ReleasePolicyTests(unittest.TestCase):
             'underscore URL in emphasis': '# v2.0.0\n\nIntro, see _https://example.org/a_b_.\n',
             'URL next to a table pipe': f'# v2.0.0\n\nIntro.\n\n| docs | {doc_url}|\n',
             'URL next to bold and backticks': f'# v2.0.0\n\nIntro, see **`{doc_url}`**.\n',
-            'inline link with a double-quoted title': f'# v2.0.0\n\nIntro, see [the guide]({doc_url} "Guide").\n',
-            'inline link with a single-quoted title': f'# v2.0.0\n\nIntro, see [the guide]({doc_url} \'Guide\').\n',
-            'image with a title': f'# v2.0.0\n\nIntro.\n\n![shot]({shot} "Shot")\n',
             'https angle-bracket URL with its slashes': '# v2.0.0\n\nIntro, see <https://example.org/spec>.\n',
             'a placeholder without an attribute': '# v2.0.0\n\nIntro, run `update <version>` first.\n',
             'a comparison with a word after the less-than sign': '# v2.0.0\n\nIntro: a < b and data = 3 hold.\n',
             'a comparison with an article after the less-than sign': '# v2.0.0\n\nIntro: when n < a limit, stop.\n',
-            'a bare placeholder with no attribute': '# v2.0.0\n\nIntro, run docker run <image> first.\n',
-            'a closing tag with no attribute': '# v2.0.0\n\nIntro, see the </details> marker.\n',
+            'a placeholder inside inline code': '# v2.0.0\n\nIntro, run `docker run <image> <tag>` first.\n',
             'a less-than-or-equal comparison': '# v2.0.0\n\nIntro: x <= 3 holds.\n',
             'an https autolink without quotes': '# v2.0.0\n\nIntro, see <https://example.org/spec>.\n',
             'a multi-line ordinary link to a supplied URL': f'# v2.0.0\n\nIntro, see [the\nguide]({doc_url}).\n',
+            'a link followed by a full stop': f'# v2.0.0\n\nIntro, [t]({doc_url}).\n',
+            'a bare URL in a code span': f'# v2.0.0\n\nIntro, `{doc_url}`.\n',
+            'a bare URL in emphasis with a full stop': f'# v2.0.0\n\nIntro, **{doc_url}**.\n',
+            'an underscore-emphasised URL': f'# v2.0.0\n\nIntro, _{doc_url}_.\n',
+            'a URL in a table row': f'# v2.0.0\n\nIntro.\n\n| {doc_url} |\n',
+            'a URL in parentheses': f'# v2.0.0\n\nIntro, ({doc_url}).\n',
+            'a link inside parentheses': f'# v2.0.0\n\nIntro, ([t]({doc_url})).\n',
+            'an image with a line break in its alt text, to a supplied screenshot': f'# v2.0.0\n\nIntro.\n\n![a\nb]({shot})\n',
+            'a link with a code-span label': f'# v2.0.0\n\nIntro, [`cfg`]({doc_url}).\n',
+            'a link whose label is the URL': f'# v2.0.0\n\nIntro, [{doc_url}]({doc_url}).\n',
+            'a link and a bold label': f'# v2.0.0\n\nIntro, **[t]({doc_url})**: x.\n',
+            'a PR URL of this repository in a link': f'# v2.0.0\n\nIntro, [pull request](https://github.com/{REPO}/pull/1).\n',
+            'a bare PR URL of this repository': f'# v2.0.0\n\nIntro, https://github.com/{REPO}/pull/1.\n',
+            'an image followed by a link on the next line': f'# v2.0.0\n\nIntro.\n\n![x]({shot})\n[g]({doc_url})\n',
+            'the AT&T entity-like text': '# v2.0.0\n\nIntro, AT&T and R&D.\n',
+            'a bracket list label': '# v2.0.0\n\nIntro, [optional] flag.\n',
+            'a task list item': '# v2.0.0\n\nIntro.\n\n- [x] done\n',
+            'a bare URL before a full stop in an excerpt': '# v2.0.0\n\nIntro, see https://example.org/spec, and https://example.org/a_b.\n',
         }
         for name,text in accepted.items():
             with self.subTest(name):

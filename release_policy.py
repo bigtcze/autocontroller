@@ -751,14 +751,16 @@ Output contract (the controller adds the `# {tag}` title and the compare link; d
   compare link: the controller adds it. No added fragments. Use inline Markdown links and images only:
   `[text](url)` and `![text](url)`, each with its exact URL as the target.
 - Do not write any other URL, even inside inline code, and do not write `www.` addresses or a link with a different
-  scheme or case. No image wrapped in a link, no `][` sequence (such as `a[0][1]`), no raw HTML tags, no
-  reference-style links or definitions, and no relative links.
+  scheme or case. A link has no title, no square bracket in its text, and no space before its closing `)`. Put a
+  space or punctuation after a link. No image wrapped in a link, no `][` sequence (such as `a[0][1]`), no raw HTML
+  tags, no reference-style links or definitions, and no relative links.
 - Do not link to an excerpt URL that contains `@`, or to `#N` or `/pull/N` of another repository. Never write `](`
   or `]:`, not even inside inline code: describe such a call or key in words, such as "the handler lookup" or
   "the str key", instead.
-- Write angle brackets only around a bare placeholder such as `<version>`: no `<host:port>`, `vector<std::string>` or
-  `Map<a, b>`. No `/compare/` in any path or URL, no `#` followed by digits except a `(#N)` reference (no colour codes
-  such as `#ff0000`), and no HTML entities such as `&colon;`. Each of these is refused and costs a new attempt.
+- Angle brackets only around a bare placeholder inside one single-backtick code span, such as `update <version>`,
+  or a `<https://...>` autolink. No HTML entities such as `&colon;`, no `GH-N` or `owner/repo#N`, no `/compare/` in
+  any path, no `#` followed by a digit except a `(#N)` reference (no colour codes such as `#112233`). Never put `---`
+  or `===` directly under a line. A refused reply costs a new attempt.
 - Keep the whole notes under {max_chars} characters, including the title and compare line that the controller adds.
 - Embed an image only with `![text](url)`, where url is a `url` field of screenshots.
 - State a check as passed only when checks says it passed. Product qualification, artifact building and
@@ -803,6 +805,9 @@ def clean_notes_body(text: Any) -> str:
     if fence:
         body = fence.group(1).strip()
     body = re.sub(r'[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029\u200e\u200f\u202a-\u202e\u2066-\u2069]', '', body)
+    # Every other whitespace character (no-break space, em space, zero-width space) becomes a plain space, so the stored
+    # text is the text that was checked and GitHub's tokeniser sees the same boundaries.
+    body = re.sub(r'[^\S\n\t ]', ' ', body)
     return body.replace('@', '@\u200b').strip()
 
 
@@ -863,25 +868,39 @@ def release_notes_errors(notes: Any, tag: str, base_tag: str | None, prs: list[d
 # punctuation, when they are emphasis (`_url_`, `**url**`). Code spans and tables around a URL do not change it.
 NOTES_URL = re.compile(r'(?i)(?:[a-z][a-z0-9+.\-]{0,31}://|www\.)[^\s<>"\'`|()\[\]]+')
 NOTES_TRAILING = '.,;:!?*_'
-# Every `](` must open an inline target: `<target>` or one plain target without spaces, then an optional "title" or
-# 'title', then `)`. The target is the exact URL; nothing else is parsed.
-NOTES_INLINE_TARGET = re.compile(r'\]\(\s*(?:<([^<>\n]*)>|([^\s()<>]+))(?:\s+(?:"[^"\n]*"|\'[^\'\n]*\'))?\s*\)')
-NOTES_LINK_OPEN = re.compile(r'\]\(')
-NOTES_IMAGE_IN_LINK = re.compile(r'\[\s*!\[')
-# Allowlist, not a list of attributes: an angle bracket is refused unless it is a bare tag or placeholder without
-# attributes (`<version>`, `</details>`) or an `<http(s)://...>` autolink, whose URL the URL check verifies. So `<img`,
-# `<a`, `<svg><image`, `<image/src=`, `<http:x>`, `<mailto:x>` and any `<` followed by a letter, `/`, `!` or `?` with an
-# attribute are refused. A `<` followed by a space or a digit (`a < b`, `x <= 3`) is plain text.
-# The autolink body excludes quotes, as the URL check does, so `<https://a"src=...>` is refused.
-NOTES_RAW_HTML = re.compile(r'<(?:img|a)\b|<(?!/?[a-z][\w-]*>|https?://[^\s<>"\']+>)[a-z/!?]', re.IGNORECASE)
-# A reference definition is refused wherever it sits (quotes, list items, escaped labels): any `]:`.
-NOTES_REFERENCE_DEF = re.compile(r'\]\s*:')
-NOTES_REFERENCE_USE = re.compile(r'\]\[')
+# One strict grammar (see notes_link_errors). A link or image is `[label](target)` with no bracket in the label, no
+# title, and a target with no space, parenthesis or angle bracket. Anything else that is left over is refused.
+NOTES_LINK = re.compile(r'(!?)\[([^\[\]]*)\]\(([^\s()<>]+)\)')
+NOTES_AUTOLINK = re.compile(r'<https?://[^\s<>"\'`|]+>', re.IGNORECASE)
+# After a link, image or autolink only closing punctuation may follow, then whitespace or the end of the text.
+NOTES_CLOSING = re.compile(r'[)*_~`|"\'.,;:!?]*(?:\s|$)')
+NOTES_ENTITY = re.compile(r'&(?:#\d+|#x[0-9a-f]+|[a-z][a-z0-9]*);', re.IGNORECASE)
+NOTES_ISSUE_REF = re.compile(r'\bGH-\d|[\w.-]/[\w.-]+#\d', re.IGNORECASE)
+# A bare placeholder such as `<version>` is allowed only inside a single-backtick code span on one line.
+NOTES_CODE_SPAN = re.compile(r'(?<![\\`])`[^`\n]+`(?!`)')
+NOTES_BARE_TAG = re.compile(r'<[a-z][\w-]*>', re.IGNORECASE)
+NOTES_TAG_START = re.compile(r'<[a-z/!?]', re.IGNORECASE)
+# What is left once the links are removed: an image opener, `](`, `][` or a reference definition (`]:`).
+NOTES_BRACKET = re.compile(r'!\[|\]\(|\]\[|\]\s*:')
+# Surrounding punctuation that is not part of a URL token (emphasis, quotes, brackets, sentence punctuation).
+NOTES_URL_LEAD = '`*_("\'|~'
+NOTES_URL_TAIL = '`*_)"\'|~.,;:!?'
 
 
 def _urls(text: str) -> set[str]:
-    """Every URL token in `text` (any case, bare `www.` included), without trailing sentence punctuation."""
+    """Every URL in a documentation excerpt (any case, bare `www.` included), without trailing sentence punctuation.
+    Only collects what the model may link to; the checked text is tokenised by `_url_tokens`."""
     return {u.rstrip(NOTES_TRAILING) for u in NOTES_URL.findall(text)}
+
+
+def _url_tokens(text: str):
+    """Each whitespace-delimited token of `text` that contains `://` or `www.` (backslashes ignored, any case), with
+    surrounding punctuation stripped. An autolink's inner URL is its own token. Must match what GitHub renders."""
+    text = NOTES_AUTOLINK.sub(lambda m: ' ' + m[0][1:-1] + ' ', text)
+    for token in re.split(r'[ \t\n<]', text):
+        folded = token.replace('\\', '').lower()
+        if '://' in folded or 'www.' in folded:
+            yield token.lstrip(NOTES_URL_LEAD).rstrip(NOTES_URL_TAIL)
 
 
 def notes_link_errors(notes: Any, repo: str, tag: str, base_tag: str | None, docs: list[dict],
@@ -890,10 +909,12 @@ def notes_link_errors(notes: Any, repo: str, tag: str, base_tag: str | None, doc
 
     Allowed http(s) URLs are only: the compare link of this range, `https://github.com/{repo}/pull/N`, the `url` of
     each documentation row and every URL inside its excerpt, and the `url` of each screenshot row. Markdown images
-    must target a screenshot URL. Raw HTML and angle brackets are refused except a bare placeholder (`<version>`) and an
-    `<https://...>` autolink (see NOTES_RAW_HTML); reference definitions (any `]:`) and reference-style links are
-    refused, as are relative Markdown link targets (they break on a release page). Runs once at generation: stored
-    notes are bound to their candidate, so publication does not repeat it.
+    must target a screenshot URL. A link or image is only `[label](target)` or `![label](target)`: no square bracket in
+    the label, no title, no reference-style link or definition. After a link, image or `<https://...>` autolink only
+    punctuation may follow before a space. HTML entities and `GH-N`/`owner/repo#N` are refused. Angle brackets are
+    refused outside a supplied autolink and outside inline code, where a bare placeholder such as `<version>` is allowed.
+    Relative targets are refused (they break on a release page). Runs once at generation: stored notes are bound to
+    their candidate, so publication does not repeat it.
     """
     text = str(notes or '')
     allowed = {f'https://github.com/{repo}/compare/{base_tag}...{tag}'} if base_tag else set()
@@ -907,36 +928,41 @@ def notes_link_errors(notes: Any, repo: str, tag: str, base_tag: str | None, doc
             rf'https://github\.com/{re.escape(repo)}/pull/\d+', url))
 
     errors = []
-    if NOTES_RAW_HTML.search(text):
-        errors.append('raw HTML and angle brackets are not allowed, except a bare placeholder such as <version> or an '
-                      '<https://...> autolink; use inline Markdown links and images')
-    if NOTES_REFERENCE_DEF.search(text) or NOTES_REFERENCE_USE.search(text):
-        errors.append('reference-style links and definitions are not allowed; use inline Markdown links and images')
-    # Every URL token, in any case and bare `www.` included, must be a permitted exact URL, even inside code.
-    unknown = sorted(u for u in _urls(text) if not permitted(u))
-    if unknown:
-        errors.append(f'links to URLs that were not supplied: {unknown[:5]}')
-    # Every `](` must open an inline target that parses; an unparsed one is refused, never skipped.
-    parsed = list(NOTES_INLINE_TARGET.finditer(text))
-    if len(NOTES_LINK_OPEN.findall(text)) != len(parsed):
-        errors.append('every Markdown link or image must be inline [text](url) with its exact URL')
-    if NOTES_IMAGE_IN_LINK.search(text):
-        errors.append('an image wrapped in a link is not allowed')
-    images, targets = set(), []
-    for m in parsed:
-        target = m.group(1) if m.group(1) is not None else m.group(2)
-        targets.append(target)
-        # An image is any `![` in the same paragraph (back to the blank line) with no `](` between it and this target, so
-        # a label with its own brackets (`![a [b] c](url)`) or a line break in the alt text is still an image.
-        paragraph = max(text.rfind('\n\n', 0, m.start()), 0)
-        opener = text.rfind('![', paragraph, m.start())
-        if opener != -1 and '](' not in text[opener:m.start()]:
-            images.add(target)
-    if images - shots:
-        errors.append(f'embeds images that were not supplied: {sorted(images - shots)[:5]}')
-    relative = sorted(t for t in targets if not permitted(t))
+    if NOTES_ENTITY.search(text):
+        errors.append('HTML entities are not allowed; write the character itself')
+    if NOTES_ISSUE_REF.search(text):
+        errors.append('GH-N and owner/repo#N references are not allowed; use (#N) for a pull request of this repository')
+    # Angle brackets are allowed only in a supplied <https://...> autolink, or as a bare placeholder inside one
+    # single-backtick code span on one line. Anything else that starts with `<` and a letter, `/`, `!` or `?` is refused.
+    outside = NOTES_CODE_SPAN.sub(lambda m: NOTES_BARE_TAG.sub('', m[0]), NOTES_AUTOLINK.sub('', text))
+    if NOTES_TAG_START.search(outside):
+        errors.append('raw HTML and angle brackets are not allowed outside inline code (a bare placeholder such as '
+                      '`<version>` is allowed only inside inline code); use inline Markdown links and images')
+    # A link, image or autolink may be followed only by closing punctuation, then whitespace or the end of the text.
+    glued = [m for m in [*NOTES_LINK.finditer(text), *NOTES_AUTOLINK.finditer(text)] if not NOTES_CLOSING.match(text, m.end())]
+    if glued:
+        errors.append('a link, image or autolink may be followed only by punctuation or a space')
+    labels, image_targets, link_targets = [], [], []
+
+    def take(m: re.Match) -> str:
+        (image_targets if m[1] else link_targets).append(m[3])
+        labels.append(m[2])
+        return '\0'
+
+    rest = NOTES_LINK.sub(take, text)
+    unsupplied_images = sorted(t for t in image_targets if t not in shots)
+    if unsupplied_images:
+        errors.append(f'embeds images that were not supplied: {unsupplied_images[:5]}')
+    relative = sorted(t for t in link_targets if not permitted(t))
     if relative:
         errors.append(f'link targets that are not supplied URLs: {relative[:5]}')
+    if NOTES_BRACKET.search(rest):
+        errors.append('every Markdown link or image must be [text](url) with its exact URL: no title, no square bracket '
+                      'in the link text, and no reference-style link or definition')
+    # Every URL token of the text and of each link label, in any case, bare `www.` included, must be a permitted URL.
+    unknown = sorted({u for part in [rest, *labels] for u in _url_tokens(part) if not permitted(u)})
+    if unknown:
+        errors.append(f'links to URLs that were not supplied: {unknown[:5]}')
     return errors
 
 

@@ -4550,7 +4550,6 @@ class ReleaseNotesScenario(CoordinatorHarness):
         self.assertIsNone(self.store.tag(REPO, 'v1.3.0'), 'no tag while backing off')
         self._expire_backoff()
         # An oversized reply is refused by the structural check first; the link check must not run on it at all.
-        self._expire_backoff()
         with mock.patch.object(ctl.releases, 'notes_link_errors', side_effect=AssertionError('link check ran')):
             self.notes_replies.append('Intro for this release.\n\n' + 'x' * (ctl.releases.NOTES_MAX_CHARS + 1) + '\n')
             self.run_release()
@@ -4567,7 +4566,7 @@ class ReleaseNotesScenario(CoordinatorHarness):
         self.notes_replies.append(valid)
         with mock.patch.object(ctl.ProjectWorker, 'quota_blocked', return_value=True):
             self.run_release()                 # backoff expired, but quota is blocked: no notes call
-        self.assertEqual(len(self.notes_calls()), 3, 'a quota-blocked pass makes no notes call (the oversized reply was the third)')
+        self.assertEqual(len(self.notes_calls()), 3, 'a quota-blocked pass makes no notes call (calls so far: fabricated, oversized, bare list)')
         self.assertNotIn('notes', self.coord(), 'no notes are persisted while quota is blocked')
         self.assertEqual(self.notes_replies, [valid], 'the queued valid reply is not consumed while quota is blocked')
         self.run_release()                     # quota lifted: the next pass generates the notes
