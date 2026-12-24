@@ -21,8 +21,10 @@ This file is the release contract. The implemented flow is described in
   (`release_policy.notes_link_errors`): only supplied URLs, and images only from
   supplied screenshots; each link is `[text](url)` with no title and no square
   bracket in its text, followed by punctuation or a space; HTML entities,
-  `GH-N` and `owner/repo#N` references, raw HTML and angle brackets outside inline
-  code and an `<https://...>` autolink are refused; setext headings (`===` or
+  `GH-N` and `owner/repo#N` references, and raw HTML or angle brackets are refused
+  except an `<https://...>` autolink and a bare placeholder in a one-line code span
+  with no `|` when the backticks are unambiguous (no double backtick, no backslash
+  before a backtick, an even count on every line); setext headings (`===` or
   `---` underlines) are refused. The link check runs only after the structural
   check passes.
   Invalid or failed output waits under `release:0` backoff. The coordinator
