@@ -30,7 +30,18 @@ Create or reconcile `.github/workflows/release.yml` for native stable SemVer tag
 
 ## Dependencies
 
-Create or reconcile existing Renovate configuration (one authoritative configuration), with `config:recommended` where compatible, `dependencyDashboard: true`, appropriate managers for actual dependencies including GitHub Actions and toolchain where supported. Preserve project-specific settings and schedules. Do not enable blanket automerge that bypasses controller review. The GitHub App must be installed by the repository owner; do not pretend it has been authorized. Include its setup link in delivery notes.
+Create or reconcile existing Renovate configuration (one authoritative configuration), with `config:recommended` where compatible, `dependencyDashboard: true`, appropriate managers for actual dependencies including GitHub Actions and toolchain where supported. For regular (non-security) update proposals, set these repository-level defaults in that configuration:
+
+```json
+{
+  "prConcurrentLimit": 5,
+  "branchConcurrentLimit": 5,
+  "prHourlyLimit": 0,
+  "minimumReleaseAge": "3 days"
+}
+```
+
+Preserve project-specific settings and schedules, including grouping, managers, security and vulnerability rules, stronger or explicitly authorized values, and documented exceptions; the defaults do not override them. Do not enable blanket automerge that bypasses controller review. The GitHub App must be installed by the repository owner; do not pretend it has been authorized. Include its setup link in delivery notes.
 
 ## Delivery
 

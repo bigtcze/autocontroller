@@ -82,7 +82,7 @@ After onboarding, open the displayed GitHub Project and add **real repository Is
 
 ### Authorize Renovate
 
-After the bootstrap PR has added the Renovate configuration, the owner installs the [Renovate GitHub App](https://github.com/apps/renovate) for the repository. Onboarding prints this URL at the end. Only same-repository PRs from the verified `renovate[bot]` identity get priority. The selection order is in [ARCHITECTURE.md](ARCHITECTURE.md#operating-model).
+After the bootstrap PR has added the Renovate configuration, the owner installs the [Renovate GitHub App](https://github.com/apps/renovate) for the repository. Onboarding prints this URL at the end. Only same-repository PRs from the verified `renovate[bot]` identity get priority. The selection order is in [ARCHITECTURE.md](ARCHITECTURE.md#operating-model). The bootstrap applies the default proposal limits and minimum release age from the [Dependencies section of the Golden Standard](../standards/GOLDEN_STANDARD.md#dependencies), and keeps stronger or authorized project settings.
 
 ### Rerunning onboarding
 
