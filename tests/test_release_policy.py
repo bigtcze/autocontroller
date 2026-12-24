@@ -482,7 +482,9 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertLess(rp.NOTES_PROMPT_CHARS,rp.NOTES_MAX_CHARS)
         self.assertIn('`](`',prompt)
         self.assertIn('`]:`',prompt)
-        self.assertIn('Angle brackets only around a bare placeholder inside one single-backtick code span',prompt)
+        self.assertIn('Angle brackets only around a bare placeholder inside inline code',prompt)
+        self.assertIn('Inline code is always one pair of single backticks on one line, with no backslash before a backtick',prompt)
+        self.assertIn('span that holds a placeholder has no `|`',prompt)
         self.assertIn('No HTML entities',prompt)
         self.assertIn('no title',prompt)
         self.assertIn('no square bracket',prompt)
@@ -665,6 +667,10 @@ class ReleasePolicyTests(unittest.TestCase):
             'a bare placeholder outside code': '# v2.0.0\n\nIntro, run docker run <version>.\n',
             'a placeholder in a code span with a backslash before the backtick': '# v2.0.0\n\nIntro, \\`<h1>`.\n',
             'a placeholder in a double-backtick span': '# v2.0.0\n\nIntro, ``<b>``.\n',
+            'a bare tag after a code span over a line break': '# v2.0.0\n\nIntro, `a\nb` <h1> `c`.\n',
+            'a bare tag after a span that holds a double backtick': '# v2.0.0\n\nIntro, `a `` b` <h1> `c`.\n',
+            'a bare tag after a span preceded by two literal backslashes': '# v2.0.0\n\nIntro, \\\\`a` <h1> `b`.\n',
+            'a bare tag in a table cell after a span with a pipe': '# v2.0.0\n\nIntro.\n\n| x | y |\n|---|---|\n| `<h1> | b` |\n',
             'a bare tag after a code span that closes on a second backtick': '# v2.0.0\n\nIntro, `a <h1>``.\n',
             'a link inside a code span followed by a path': f'# v2.0.0\n\nIntro, `[a`]({doc_url})`/../x\n',
             'a link with a label holding brackets and an unsupplied URL': f'# v2.0.0\n\nIntro, [x [y]]({doc_url}).\n',
@@ -697,6 +703,9 @@ class ReleasePolicyTests(unittest.TestCase):
             'a comparison with a word after the less-than sign': '# v2.0.0\n\nIntro: a < b and data = 3 hold.\n',
             'a comparison with an article after the less-than sign': '# v2.0.0\n\nIntro: when n < a limit, stop.\n',
             'a placeholder inside inline code': '# v2.0.0\n\nIntro, run `docker run <image> <tag>` first.\n',
+            'two placeholders in two spans on one line': '# v2.0.0\n\nIntro, `a <x>` and `b <y>`.\n',
+            'a placeholder in a table cell on its own': '# v2.0.0\n\nIntro.\n\n| a | b |\n|---|---|\n| `x <tag>` | y |\n',
+            'a span over a line break with no angle bracket': '# v2.0.0\n\nIntro, `a\nb` text.\n',
             'a less-than-or-equal comparison': '# v2.0.0\n\nIntro: x <= 3 holds.\n',
             'an https autolink without quotes': '# v2.0.0\n\nIntro, see <https://example.org/spec>.\n',
             'a multi-line ordinary link to a supplied URL': f'# v2.0.0\n\nIntro, see [the\nguide]({doc_url}).\n',

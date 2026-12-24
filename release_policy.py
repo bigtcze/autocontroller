@@ -757,8 +757,9 @@ Output contract (the controller adds the `# {tag}` title and the compare link; d
 - Do not link to an excerpt URL that contains `@`, or to `#N` or `/pull/N` of another repository. Never write `](`
   or `]:`, not even inside inline code: describe such a call or key in words, such as "the handler lookup" or
   "the str key", instead.
-- Angle brackets only around a bare placeholder inside one single-backtick code span, such as `update <version>`,
-  or a `<https://...>` autolink. No HTML entities such as `&colon;`, no `GH-N` or `owner/repo#N`, no `/compare/` in
+- Angle brackets only around a bare placeholder inside inline code, such as `update <version>`, or in a `<https://...>`
+  autolink. Inline code is always one pair of single backticks on one line, with no backslash before a backtick; a
+  span that holds a placeholder has no `|`. No HTML entities such as `&colon;`, no `GH-N` or `owner/repo#N`, no `/compare/` in
   any path, no `#` followed by a digit except a `(#N)` reference (no colour codes such as `#112233`). Never put `---`
   or `===` directly under a line. A refused reply costs a new attempt.
 - Keep the whole notes under {max_chars} characters, including the title and compare line that the controller adds.
@@ -805,7 +806,7 @@ def clean_notes_body(text: Any) -> str:
     if fence:
         body = fence.group(1).strip()
     body = re.sub(r'[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029\u200e\u200f\u202a-\u202e\u2066-\u2069]', '', body)
-    # Every other whitespace character (no-break space, em space, zero-width space) becomes a plain space, so the stored
+    # Every other whitespace character (no-break space, em space) becomes a plain space, so the stored
     # text is the text that was checked and GitHub's tokeniser sees the same boundaries.
     body = re.sub(r'[^\S\n\t ]', ' ', body)
     return body.replace('@', '@\u200b').strip()
@@ -876,9 +877,12 @@ NOTES_AUTOLINK = re.compile(r'<https?://[^\s<>"\'`|]+>', re.IGNORECASE)
 NOTES_CLOSING = re.compile(r'[)*_~`|"\'.,;:!?]*(?:\s|$)')
 NOTES_ENTITY = re.compile(r'&(?:#\d+|#x[0-9a-f]+|[a-z][a-z0-9]*);', re.IGNORECASE)
 NOTES_ISSUE_REF = re.compile(r'\bGH-\d|[\w.-]/[\w.-]+#\d', re.IGNORECASE)
-# A bare placeholder such as `<version>` is allowed only inside a single-backtick code span on one line.
-NOTES_CODE_SPAN = re.compile(r'(?<![\\`])`[^`\n]+`(?!`)')
+# A bare placeholder such as `<version>` is exempt only inside a one-line code span `...` that has no `|`, and only when
+# the backticks are unambiguous: see notes_link_errors. Anywhere the pairing could differ from GitHub's, nothing is exempt.
+NOTES_CODE_SPAN = re.compile(r'`[^`\n]+`')
 NOTES_BARE_TAG = re.compile(r'<[a-z][\w-]*>', re.IGNORECASE)
+NOTES_DOUBLE_BACKTICK = '``'
+NOTES_ESCAPED_BACKTICK = '\\`'
 NOTES_TAG_START = re.compile(r'<[a-z/!?]', re.IGNORECASE)
 # What is left once the links are removed: an image opener, `](`, `][` or a reference definition (`]:`).
 NOTES_BRACKET = re.compile(r'!\[|\]\(|\]\[|\]\s*:')
@@ -912,7 +916,9 @@ def notes_link_errors(notes: Any, repo: str, tag: str, base_tag: str | None, doc
     must target a screenshot URL. A link or image is only `[label](target)` or `![label](target)`: no square bracket in
     the label, no title, no reference-style link or definition. After a link, image or `<https://...>` autolink only
     punctuation may follow before a space. HTML entities and `GH-N`/`owner/repo#N` are refused. Angle brackets are
-    refused outside a supplied autolink and outside inline code, where a bare placeholder such as `<version>` is allowed.
+    refused outside a supplied autolink, except a bare placeholder such as `<version>` inside a one-line code span with
+    no `|`, and only when the backticks are unambiguous (no double backtick, no backslash before a backtick, an even
+    count on every line).
     Relative targets are refused (they break on a release page). Runs once at generation: stored notes are bound to
     their candidate, so publication does not repeat it.
     """
@@ -932,10 +938,16 @@ def notes_link_errors(notes: Any, repo: str, tag: str, base_tag: str | None, doc
         errors.append('HTML entities are not allowed; write the character itself')
     if NOTES_ISSUE_REF.search(text):
         errors.append('GH-N and owner/repo#N references are not allowed; use (#N) for a pull request of this repository')
-    # Angle brackets are allowed only in a supplied <https://...> autolink, or as a bare placeholder inside one
-    # single-backtick code span on one line. Anything else that starts with `<` and a letter, `/`, `!` or `?` is refused.
-    outside = NOTES_CODE_SPAN.sub(lambda m: NOTES_BARE_TAG.sub('', m[0]), NOTES_AUTOLINK.sub('', text))
-    if NOTES_TAG_START.search(outside):
+    # Angle brackets are allowed only in a supplied <https://...> autolink, or as a bare placeholder inside a one-line
+    # code span with no `|`. The span is exempt only when GitHub's backtick pairing is unambiguous: no double backtick,
+    # no backslash before a backtick, and an even number of backticks on every line. Otherwise nothing is exempt.
+    # Anything else that starts with `<` and a letter, `/`, `!` or `?` is refused.
+    checked = NOTES_AUTOLINK.sub('', text)
+    unambiguous = (NOTES_DOUBLE_BACKTICK not in checked and NOTES_ESCAPED_BACKTICK not in checked
+                   and all(line.count('`') % 2 == 0 for line in checked.split('\n')))
+    if unambiguous:
+        checked = NOTES_CODE_SPAN.sub(lambda m: m[0] if '|' in m[0] else NOTES_BARE_TAG.sub('', m[0]), checked)
+    if NOTES_TAG_START.search(checked):
         errors.append('raw HTML and angle brackets are not allowed outside inline code (a bare placeholder such as '
                       '`<version>` is allowed only inside inline code); use inline Markdown links and images')
     # A link, image or autolink may be followed only by closing punctuation, then whitespace or the end of the text.
