@@ -78,6 +78,7 @@ class Gates(unittest.TestCase):
             return ''
         stack.enter_context(patch.object(m,'command',side_effect=fake_command))
         stack.enter_context(patch.object(self.w,'checkout_state',return_value=('main',False)))
+        stack.enter_context(patch.object(self.w,'checkout_problem',return_value=''))
         stack.enter_context(patch.object(self.w,'cleanup_checkout'))
         stack.enter_context(patch.object(self.w.project,'set_status'))
         stack.enter_context(patch.object(self.w.project,'active_items',return_value=[self.item]))

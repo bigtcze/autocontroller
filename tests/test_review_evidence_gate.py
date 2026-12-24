@@ -74,6 +74,7 @@ class ReviewGate(unittest.TestCase):
         self.addCleanup(self.stop_related_pr_stub)
         stack.enter_context(patch.object(m, 'pr_data', side_effect=lambda *a: dict(self.pr)))
         stack.enter_context(patch.object(self.w, 'checkout_state', return_value=('main', False)))
+        stack.enter_context(patch.object(self.w, 'checkout_problem', return_value=''))
         stack.enter_context(patch.object(m, 'command', side_effect=self._command))
         stack.enter_context(patch.object(m, 'pr_ci_state', return_value='passed'))
         stack.enter_context(patch.object(m, 'issue_state', return_value='closed'))

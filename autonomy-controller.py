@@ -1749,6 +1749,9 @@ class ProjectWorker:
         # Set by run_wrapper when its run's AI failure repeats an already-reported failure of the same root (the
         # availability check had succeeded in between). Only such a repeat is a project-level failure.
         self.repeated_ai_failure=False
+        # Set by run_wrapper when its run admitted a same-root recovery turn (issue #258): an unrepaired checkout after
+        # that turn takes the retry backoff, not a deferral.
+        self.recovery_turn_admitted=False
         # Why the current pass rejected the phase result; set by code_evidence_complete (issue #256).
         self.phase_rejection=""
         # Issue #162: model-stall monitor (started lazily while a marker exists), its throttle and per-connection
@@ -1921,6 +1924,17 @@ class ProjectWorker:
         dirty=bool(command(["git","-C",str(self.directory),"status","--porcelain=v1"]).strip())
         return branch,dirty
 
+    def checkout_problem(self)->str:
+        """The wrapper's read-only checkout finding ("" when none). Unreadable state raises: the caller fails closed."""
+        raw=command([sys.executable,self.wrapper,"--checkout-problem"],cwd=self.directory,env=self.env(),timeout=60)
+        try:
+            problem=json.loads(raw)["problem"]
+        except (ValueError, KeyError, TypeError) as exc:
+            raise ControllerError(f"{self.name}: invalid checkout problem report") from exc
+        if problem is not None and not isinstance(problem,str):
+            raise ControllerError(f"{self.name}: invalid checkout problem report")
+        return problem or ""
+
     def checkout_neutral(self)->bool:
         branch,dirty=self.checkout_state()
         return bool(branch) and branch==self.base_branch and not dirty
@@ -2054,10 +2068,19 @@ class ProjectWorker:
     def quota_blocked(self) -> bool:
         return self.quota.blocked()
 
+    def start_repair_env(self) -> dict:
+        """Issue #258: the wrapper may start a run on a checkout with a detached HEAD or an unfinished Git operation only
+        for a recovery phase of a task that already reached ci. The owned checkpoint decides: its phase is the run's
+        phase (run_wrapper's callers pass code, repair or selection), and only a PR-owning checkpoint owns the state."""
+        owned = self.load_checkpoint()
+        if owned.get("phase") in self.RECOVERY_PHASES and owned.get("pr_number"):
+            return {"AUTONOMY_REPAIR_CHECKOUT": "1"}
+        return {}
+
     def observe_pending(self) -> dict:
         """Reconcile only wrapper-owned native state, never ordinary agent output."""
         raw=command([sys.executable,self.wrapper,"--observe-pending"],cwd=self.directory,
-                    env=self.env(),timeout=90)
+                    env={**self.env(),**self.start_repair_env()},timeout=90)
         try:
             observation=json.loads(raw)
             if not isinstance(observation,dict) or observation.get("state") not in {
@@ -2206,6 +2229,11 @@ class ProjectWorker:
             return True
         if self.repeated_ai_failure and observation["state"] not in {"active","settled"}:
             # A repeated project failure is a real retry: the caller records it once, and the checkpoint, marker and root stay.
+            return False
+        if (self.recovery_turn_admitted and not self.quota_blocked() and observation["state"]=="settled"
+                and observation.get("repository_problem")):
+            # Issue #258: a recovery turn settled but left the checkout unsafe. Nothing else will change it, so the caller
+            # records the exponential retry backoff (the paid turn waits for it) instead of deferring the same turn again.
             return False
         return self.quota_blocked() or observation["state"] in {"active","settled","unresolved"}
 
@@ -2567,6 +2595,7 @@ class ProjectWorker:
     def run_wrapper(self,prompt:str,kind:str,number:int,phase:str="code",timeout_seconds:int|None=None)->tuple[int,str]:
         """One process group per cycle. Preserve wrapper checkpoint on termination."""
         self.repeated_ai_failure=False
+        self.recovery_turn_admitted=False
         if self.quota_blocked() or self.stop.is_set() or drain_requested(self.state_home,self.lock_path):
             return 75,"paid project dispatch deferred"
         if self.roles_unassigned_reason():
@@ -2581,6 +2610,7 @@ class ProjectWorker:
         logfile=logdir/name
         env=self.env()
         env["AUTONOMY_PHASE"]=phase
+        env.update(self.start_repair_env())
         self.memory_gate()
         recovering=self.has_marker()
         budgeted=recovering and phase in self.RECOVERY_PHASES
@@ -2700,7 +2730,8 @@ class ProjectWorker:
                     LOG.warning("%s: AI failure observation not verified; nothing counted: %s",self.name,str(exc)[:200])
             # Only a turn the wrapper admitted is an attempt: it increments resume_attempts on the marker. A refusal
             # (quota evidence changed, root not stopped, API outage, live guard) changes nothing and counts nothing.
-            if budgeted and self.resume_attempts()>attempts_before and not self.stop.is_set() \
+            self.recovery_turn_admitted=self.resume_attempts()>attempts_before
+            if budgeted and self.recovery_turn_admitted and not self.stop.is_set() \
                     and not drain_requested(self.state_home,self.lock_path) and not observation_failed \
                     and (not self.quota_blocked() or self.repeated_ai_failure):
                 self.count_recovery_attempt(kind,number,phase)
@@ -6253,9 +6284,11 @@ class ProjectWorker:
             if self.route_divergence(checkpoint,pr,key):
                 return
             branch,dirty=self.checkout_state()
-            if dirty or not branch:
+            # Issue #258: an unfinished Git operation on a clean attached branch is not visible to checkout_state.
+            problems=self.checkout_problems(branch,dirty,self.checkout_problem())
+            if problems:
                 checkpoint.update(phase="code",review_feedback=(
-                    "; ".join(self.checkout_problems(branch,dirty))+". Restore a clean, pushed branch before finishing."))
+                    "; ".join(problems)+". Restore a clean, pushed branch before finishing."))
                 self.save_checkpoint(checkpoint)
                 self.retry(key,"Dirty checkout before CI verification",min_seconds=600)
                 return
