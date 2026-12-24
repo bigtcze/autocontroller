@@ -245,7 +245,7 @@ Schema 3 adds `retries.deferred`: a structured flag, not text, that marks a retr
 
 Schema 5 adds `quota_probe.failures`: the number of consecutive unsuccessful availability probes, which selects the next retry delay (issue #152).
 
-Schema 6 adds the `issue_blockers` table and the nullable `tasks.selection_snapshot` column (issue #150). The snapshot holds the reply cursor and Issue facts taken before each selector run.
+Schema 6 adds the `issue_blockers` table and the nullable `tasks.selection_snapshot` column (issue #150). The snapshot holds the reply cursor and a digest of each board Issue's facts, taken before each selector run.
 
 | Table | Contents | Written by |
 | --- | --- | --- |
@@ -258,7 +258,7 @@ Schema 6 adds the `issue_blockers` table and the nullable `tasks.selection_snaps
 | `executions` | Wrapper execution marker per project: title, session, status, resume attempts | wrapper and controller (`create_marker`, `replace_marker`, `release_marker`) |
 | `memory_grants` | Per-project memory grant: token, budgets, returned identities | memory CLI and controller (`set_memory_grant`) |
 | `project_runtime` | Project backoff, unsafe process group, bootstrap and selector fields | controller (`set_runtime`, `set_backoff`) |
-| `issue_blockers` | Human-input blocker per Issue (schema 6): awaiting flag, blocker and needed text, nonce, published nonce, Issue facts and reply cursor (both from the selection snapshot), controller comment IDs | controller (`save_blocker`, `clear_blocker`, `prune_blockers`) |
+| `issue_blockers` | Human-input blocker per Issue (schema 6): awaiting flag, blocker and needed text, nonce, published nonce, Issue facts digest and reply cursor (both initially from the selection snapshot), controller comment IDs | controller (`save_blocker`, `clear_blocker`, `prune_blockers`) |
 | `notices` | Last notice per project and key | controller (`set_notice`) |
 | `releases` | Release coordinator: type, phase, candidate, tag, notes | controller (`save_release`, `finish_release`) |
 | `release_scope`, `release_evidence` | Release PR scope; qualification, approval-request and attribution evidence | controller (`save_release`) |
