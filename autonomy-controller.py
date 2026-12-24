@@ -2587,9 +2587,6 @@ class ProjectWorker:
         if budgeted:
             self.admit_recovery(kind,number,phase)
         attempts_before=self.resume_attempts()
-        if budgeted and self.phase_rejection:
-            # A same-root recovery prompt is the wrapper's own, so the work prompt's feedback never reaches it.
-            env["AUTOCONTROLLER_PHASE_REJECTION"]=self.phase_rejection
         if self.fresh_root_due():
             # A recovery root timed out or proved ineffective: retire it (interrupt + verify) before any fresh root.
             try:
@@ -2612,6 +2609,10 @@ class ProjectWorker:
             prompt=self.consume_recovery_context(kind,number)+prompt
         elif not recovering:
             self.set_recovery_record(None)
+        if budgeted and self.phase_rejection:
+            # A same-root recovery prompt is the wrapper's own, so the work prompt's feedback never reaches it.
+            # A fresh root is not budgeted: it has the reason in its work prompt, and the wrapper checks its own state.
+            env["AUTOCONTROLLER_PHASE_REJECTION"]=self.phase_rejection
         if self.global_cfg.get("_memory_runtime") is not None and phase != "selection":
             token=learning.grant(self.state_home,self.pdir,self.repo,kind,number,self.has_marker())
             instructions=learning.instruction(self.pdir,token)
@@ -3179,12 +3180,17 @@ class ProjectWorker:
         return problems
 
     def push_problem(self, branch: str) -> str:
-        """Name why unpushed_work() is true: no usable upstream, or commits ahead of it."""
-        try:
-            command(["git","-C",str(self.directory),"rev-parse","--verify","--quiet","@{upstream}"])
-        except ControllerError:
+        """Name why unpushed_work() is true: no usable upstream, or commits ahead of it.
+
+        unpushed_work() is also true when Git fails. That is not the agent's to repair, so anything else raises.
+        """
+        upstream,_,track=command(["git","-C",str(self.directory),"for-each-ref",
+                                  "--format=%(upstream)|%(upstream:track)",f"refs/heads/{branch}"]).strip().partition("|")
+        if not upstream or track=="[gone]":
             return f"branch {branch} has no usable upstream; push it with its upstream set"
-        return f"branch {branch} has commits that are not pushed to its upstream"
+        if "ahead" in track:
+            return f"branch {branch} has commits that are not pushed to its upstream"
+        raise ControllerError(f"Cannot compare branch {branch} with its upstream")
 
     @staticmethod
     def record_rejection(checkpoint: dict, reason: str):
@@ -3224,7 +3230,8 @@ class ProjectWorker:
                 reason=(f"oracle session {evidence.get('session')} requested changes for PR head {head[:12]}; "
                         "address its findings, then run a NEW `oracle` review")
             problems.append(f"independent `oracle` review evidence was not accepted: {reason}")
-        self.phase_rejection=" ".join("; ".join(problems).split())[:1500]
+        # One bounded line. A reason may quote a file name that is not valid UTF-8 (a lone surrogate).
+        self.phase_rejection=" ".join("; ".join(problems).split())[:1500].encode("utf-8","replace").decode()
         return False
 
     def load_checkpoint(self) -> dict:
@@ -6502,6 +6509,7 @@ class ProjectWorker:
                 return
             clear_agent_completion(checkpoint)
             checkpoint.update(phase="ci",pr_number=repair_candidate["number"],repairing=True)
+            checkpoint.pop("review_feedback",None)
             checkpoint.pop("ready_sha",None)
             checkpoint.pop("review_evidence",None)
             self.save_checkpoint(checkpoint)

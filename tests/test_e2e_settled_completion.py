@@ -376,6 +376,70 @@ class RejectionReasonTests(SettledBase):
         prompt = self.rejected_once(draft=True)
         self.assertIn('is still a draft; complete the required local verification', prompt)
 
+    def named(self, prompt: str) -> str:
+        return prompt.split(self.REJECTED)[1].splitlines()[0]
+
+    def test_fresh_root_is_told_its_own_problem_not_the_retired_roots(self):
+        issue = self.add_backlog('Feature fresh root')
+        fresh = self.finish_pr_code(issue, descendants=[ORACLE_APPROVE, {'title': 'late', 'active_polls': 2}])
+        fresh['git'] = [['checkout', '-q', '--detach']]
+        self.world.script('alpha', [{'output': 'AUTOCONTROLLER_SELECT_ISSUE #%d' % issue},
+                                    self.finish_pr_code(issue, pr=False), fresh])
+        self.world.script_resume('alpha', 'code', [{'git': [['switch', '-q', 'main']]}])
+        self.drive('alpha', 2)  # selection; coding, rejected because it has no PR
+        self.world.worker('alpha').request_fresh_root('timeout')
+        self.drive('alpha', 1)  # fresh root: opens the PR, detaches HEAD, then needs a reconciliation turn
+        old, new = [s['session_id'] for s in self.sessions('code')]
+        self.assertEqual(self.resumes_into(old), [])
+        self.assertEqual([self.named(r['prompt'])[:16] for r in self.resumes_into(new)], ['HEAD is detached'])
+
+    def test_later_turn_in_one_run_reports_the_live_checkout(self):
+        issue = self.add_backlog('Feature later turn')
+        self.selection_then_code(issue, self.finish_pr_code(issue, pr=False), resume_plans=[
+            {'git': [['checkout', '-q', '--detach']], 'descendants': [{'title': 'late', 'active_polls': 2}]},
+            {'git': [['switch', '-q', 'main']]}])
+        self.drive('alpha', 3)
+        first, second = [r['prompt'] for r in self.resumes_into(self.sessions('code')[0]['session_id'])]
+        self.assertIn('no open linked PR exists', self.named(first))
+        self.assertTrue(self.named(second).startswith('HEAD is detached'), self.named(second))
+
+    def test_push_problem_names_the_cause_and_a_git_failure_is_not_a_rejection(self):
+        from unittest.mock import patch
+
+        worker = self.world.worker('alpha')
+
+        def git(*argv):
+            ew.ctl.command(['git', '-C', str(worker.directory), *argv])
+        real = ew.ctl.command
+        pr = {'number': 1, 'state': 'open', 'draft': False, 'head': {'sha': SHA_ISSUE}}
+
+        def failing(*names):
+            def run(argv, *args, **kwargs):
+                if any(name in argv for name in names):
+                    raise ew.ctl.ControllerError('simulated Git failure')
+                return real(argv, *args, **kwargs)
+            return patch.object(ew.ctl, 'command', run)
+        for names in (('rev-list',), ('rev-list', 'for-each-ref')):  # a synced branch whose check cannot be read
+            with self.subTest(names=names), failing(*names), self.assertRaises(ew.ctl.ControllerError):
+                worker.code_evidence_complete('issue', 1, pr)
+            self.assertEqual(worker.phase_rejection, '')
+        git('commit', '-q', '--allow-empty', '-m', 'local only')
+        self.assertFalse(worker.code_evidence_complete('issue', 1, pr))
+        self.assertIn('commits that are not pushed', worker.phase_rejection)
+        git('update-ref', '-d', 'refs/remotes/origin/main')
+        self.assertFalse(worker.code_evidence_complete('issue', 1, pr))
+        self.assertIn('branch main has no usable upstream', worker.phase_rejection)
+
+    def test_reason_quoting_an_undecodable_file_name_can_be_stored_and_sent(self):
+        from unittest.mock import patch
+
+        worker = self.world.worker('alpha')
+        pr = {'number': 1, 'state': 'open', 'draft': False, 'head': {'sha': SHA_ISSUE}}
+        with patch.object(worker, 'review_evidence', return_value=(None, 'file x\udcff\ndiffers', None)):
+            self.assertFalse(worker.code_evidence_complete('issue', 1, pr))
+        self.assertIn('file x? differs', worker.phase_rejection)
+        worker.phase_rejection.encode('utf-8')
+
     def test_unavailable_review_listing_starts_no_recovery_turn(self):
         from unittest.mock import patch
 
@@ -419,6 +483,26 @@ class RepairFastPathTests(SettledBase):
         self.assertFalse(self.pending_marker().exists(), 'the settled marker is released')
         cp = self.checkpoint()
         self.assertEqual((cp['phase'], cp['pr_number'], cp['repairing']), ('ci', repair_pr['number'], True))
+
+    def test_rejected_repair_names_the_reason_and_advances_without_it(self):
+        original = self.gh.add_pr(R, title='Bump dep', body='', head_sha=SHA_ISSUE, head_ref='renovate/dep',
+                                  user={'login': 'renovate[bot]', 'type': 'Bot', 'id': 1}, draft=False)
+        self.gh.set_pr_merged(R, original)
+        self.seed_repair_checkpoint(original)
+        self.world.script('alpha', [{
+            'actions': [{'gh': ['gh', 'pr', 'create', '--repo', R, '--title', 'Repair main',
+                                '--body', f'Autocontroller-Repair-For: #{original}', '--head-sha', 'a5' * 20]}],
+            'git': [['checkout', '-q', '--detach']],
+            'root_final': {'outcome': 'succeeded', 'finish': 'stop'},
+            'descendants': [ORACLE_APPROVE], 'output': 'repair opened'}])
+        self.world.script_resume('alpha', 'repair', [{'git': [['switch', '-q', 'main']]}])
+        self.drive('alpha', 2)
+        prompts = [r['prompt'] for r in self.resumes_into_any()]
+        self.assertEqual(len(prompts), 1)
+        self.assertIn(RejectionReasonTests.REJECTED + 'HEAD is detached', prompts[0])
+        cp = self.checkpoint()
+        self.assertEqual((cp['phase'], cp['repairing']), ('ci', True))
+        self.assertNotIn('review_feedback', cp, 'a resolved rejection is not kept')
 
     def test_throttled_repair_evidence_resumes_without_a_second_wrapper(self):
         from unittest.mock import patch

@@ -231,6 +231,12 @@ def repo_ready():
     return repo_problem() is None
 
 
+def repairable_problem():
+    """repo_problem() for the agent. An unreadable checkout is an infrastructure failure, not the agent's to resolve."""
+    problem = repo_problem()
+    return None if problem == GIT_UNREADABLE else problem
+
+
 def session_directory(session):
     location = session.get("location")
 
@@ -856,7 +862,7 @@ def finish_recovery(session_id, marker, quota_context=None):
         # wrapper reports its own live check. Selection is read-only: it is never asked to repair the checkout.
         rejection = ""
         if os.environ.get("AUTONOMY_PHASE", "code") != "selection":
-            rejection = (os.environ.get("AUTOCONTROLLER_PHASE_REJECTION") if first_turn else None) or repo_problem() or ""
+            rejection = (os.environ.get("AUTOCONTROLLER_PHASE_REJECTION") if first_turn else None) or repairable_problem() or ""
         saw_descendant = resume_turn(
             session_id,
             marker,
@@ -1937,13 +1943,11 @@ def observe_pending():
             row["provider_id"], row["model_id"], row["variant"] = attributed[identity]
             row["unresolved"] = False
     unresolved_ids = [identity for identity in native_unresolved if identity not in attributed]
-    problem = repo_problem()
     base = {"evidence": evidence, "text": "", "head_before": marker.get("head_before"),
             "attempt_id": root_id, "complete": True,
             "unresolved_identities": unresolved_ids,
             "malformed_identities": malformed_ids,
-            # An unreadable checkout is an infrastructure failure, not something to hand to the agent.
-            "repository_problem": None if problem == GIT_UNREADABLE else problem}
+            "repository_problem": repairable_problem()}
     if jobs or inboxes:
         return {"state": "unresolved", **base}
     if active_owned:

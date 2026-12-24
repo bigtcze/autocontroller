@@ -456,7 +456,7 @@ class PromptContractTests(unittest.TestCase):
         self.assertIn('Never use that line for actionable work', text)
         self.assertIn('never request human action', text)
 
-    def test_recovery_prompt_has_no_blocked_marker(self):
+    def load_wrapper(self):
         spec = importlib.util.spec_from_file_location('unified_recovery_wrapper',
                                                       str(ROOT / 'opencode-project-safe.py'))
         wrapper = importlib.util.module_from_spec(spec)
@@ -464,7 +464,21 @@ class PromptContractTests(unittest.TestCase):
                                        'AUTONOMY_CONTROLLER_DB': '/tmp/unified-recovery-controller.db',
                                        'AUTONOMY_OPENCODE': '/tmp/opencode'}):
             spec.loader.exec_module(wrapper)
-        text = wrapper.recovery_prompt('nonce-1')
+        return wrapper
+
+    def test_unreadable_checkout_is_never_given_to_the_agent_as_a_rejection(self):
+        # Issue #256: a Git read failure still fails the run closed, but it is not the agent's to resolve.
+        wrapper = self.load_wrapper()
+        with patch.dict('os.environ', {'AUTONOMY_PHASE': 'code'}), \
+                patch.object(wrapper.subprocess, 'check_output', side_effect=OSError('simulated')), \
+                patch.object(wrapper, 'quota_evidence', return_value=[]), \
+                patch.object(wrapper, 'resume_turn', return_value=False) as turn:
+            with self.assertRaisesRegex(RuntimeError, 'not ready after recovery'):
+                wrapper.finish_recovery('ses_1', {})
+        self.assertEqual(turn.call_args.args[3], '')
+
+    def test_recovery_prompt_has_no_blocked_marker(self):
+        text = self.load_wrapper().recovery_prompt('nonce-1')
         self.assertNotIn('AUTOCONTROLLER_BLOCKED', text)
         self.assertIn('alternative authorized approach', text)
         self.assertIn('never request human approval', text)
