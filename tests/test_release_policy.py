@@ -437,7 +437,12 @@ class ReleasePolicyTests(unittest.TestCase):
              'introduction is a multi-line HTML comment':good.replace('This release adds the thing.','<!--\nnote\n-->'),
              'introduction has no letter':good.replace('This release adds the thing.','1.0 -- 2.0 **'),
              'bare title list':'# v2.0.0\n\n- Add the thing (#1)\n- Bump pkg (#2)\n\n'+link+'\n',
-             'compare link wrong':good.replace('v1.2.4...v2.0.0','v1.2.3...v2.0.0')}
+             'compare link wrong':good.replace('v1.2.4...v2.0.0','v1.2.3...v2.0.0'),
+             'an unclosed code fence':good.replace('## Dependencies\n','## Dependencies\n```sh\n'),
+             'a tilde fence':good.replace('## Dependencies\n','## Dependencies\n~~~\n'),
+             'a fence after a list marker':good.replace('- Bumped pkg (#2)','- ```\n  Bumped pkg (#2)'),
+             'an unsupported advisory in emphasis':good.replace('(#2)','(#2) _CVE-2024-3094_'),
+             'an unsupported advisory glued to a word':good.replace('(#2)','(#2) xCVE-2024-3094')}
         for name,text in bad.items():
             with self.subTest(name):
                 self.assertTrue(rp.release_notes_errors(text,'v2.0.0','v1.2.4',scope,REPO))
@@ -457,6 +462,13 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertTrue(any('advisories' in e for e in rp.release_notes_errors(cve,'v2.0.0',None,scope,REPO)))
         ghsa='# v2.0.0\n\nThis release fixes a security issue.\n\n## Security\n- Fixed GHSA-aaaa-bbbb-cccc (#1)\n'
         self.assertEqual(rp.release_notes_errors(ghsa,'v2.0.0',None,scope,REPO),[])
+        # A supported advisory in emphasis is accepted; an unsupported one is refused in every form GitHub links.
+        emphasis='# v2.0.0\n\nThis release fixes a security issue.\n\n## Security\n- Fixed _GHSA-aaaa-bbbb-cccc_ (#1)\n'
+        self.assertEqual(rp.release_notes_errors(emphasis,'v2.0.0',None,scope,REPO),[])
+        for form in ('_CVE-2024-3094_','xCVE-2024-3094','CVE\\-2024-3094','**CVE-2024-3094**','CVE-2024-3094'):
+            with self.subTest(form):
+                text=f'# v2.0.0\n\nThis release fixes a security issue.\n\n## Security\n- Fixed {form} (#1)\n'
+                self.assertTrue(any('advisories' in e for e in rp.release_notes_errors(text,'v2.0.0',None,scope,REPO)))
 
     def test_compose_adds_title_and_link_and_normalises_untrusted_reply(self):
         composed=rp.compose_notes('v2.0.0','v1.2.4',REPO,'```markdown\n## Fixes\n- Thing @maintainer (#1)\x07\u202e\n```')
@@ -492,6 +504,11 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertIn('no title',prompt)
         self.assertIn('no square bracket',prompt)
         self.assertIn('`GH-N` or `owner/repo#N`',prompt)
+        self.assertIn('link, write a space, or one of these ASCII characters',prompt)
+        self.assertIn('No em dash, ellipsis character, curly',prompt)
+        self.assertIn('`owner/repo/pull/N`, `/issues/N` or `/commit/SHA`',prompt)
+        self.assertIn('and no commit SHA',prompt)
+        self.assertIn('no fenced code blocks',prompt)
         self.assertIn('`---`',prompt)
         self.assertIn('#112233',prompt)
         self.assertNotIn('#ff0000',prompt)
@@ -667,6 +684,23 @@ class ReleasePolicyTests(unittest.TestCase):
             'an owner/repo#N reference': '# v2.0.0\n\nIntro, see cli/cli#1.\n',
             'a bare heading tag outside code': '# v2.0.0\n\nIntro, see <h1>.\n',
             'a details tag outside code': '# v2.0.0\n\nIntro.\n\n<details>\n',
+            'an emphasised GH reference': '# v2.0.0\n\nIntro, see _GH-243_.\n',
+            'a double-emphasised GH reference': '# v2.0.0\n\nIntro, see __GH-243__.\n',
+            'an escaped GH reference': '# v2.0.0\n\nIntro, see GH\\-243.\n',
+            'an escaped hash after a repository': '# v2.0.0\n\nIntro, see cli/cli\\#1.\n',
+            'an escaped slash in a repository path': '# v2.0.0\n\nIntro, see cli\\/cli#1.\n',
+            'a pull path of a repository': '# v2.0.0\n\nIntro, see cli/cli/pull/1.\n',
+            'an issues path of a repository': '# v2.0.0\n\nIntro, see cli/cli/issues/1.\n',
+            'a discussions path of a repository': '# v2.0.0\n\nIntro, see cli/cli/discussions/1.\n',
+            'an issue URL of this repository': f'# v2.0.0\n\nIntro, see https://github.com/{REPO}/issues/243.\n',
+            'a repository issues path without a scheme': f'# v2.0.0\n\nIntro, see {REPO}/issues/243.\n',
+            'an emphasised repository reference with a hash': '# v2.0.0\n\nIntro, see *cli/cli*#1.\n',
+            'an underscored repository reference with a hash': '# v2.0.0\n\nIntro, see cli/cli_#1_.\n',
+            'a GH token glued to a repository name': '# v2.0.0\n\nIntro, see cli/cligh-1.\n',
+            'a bare issue number': '# v2.0.0\n\nIntro, see cli#1.\n',
+            'a bare commit SHA': '# v2.0.0\n\nIntro, fixed in 5d79a4d3b75a41dc3c47253f42f5123a89069ee9.\n',
+            'an emphasised short commit SHA': '# v2.0.0\n\nIntro, see _5d79a4d_.\n',
+            'a short commit SHA': '# v2.0.0\n\nIntro, see 5d79a4d.\n',
             'a bare placeholder outside code': '# v2.0.0\n\nIntro, run docker run <version>.\n',
             'a placeholder in a code span with a backslash before the backtick': '# v2.0.0\n\nIntro, \\`<h1>`.\n',
             'a placeholder in a double-backtick span': '# v2.0.0\n\nIntro, ``<b>``.\n',
@@ -735,10 +769,36 @@ class ReleasePolicyTests(unittest.TestCase):
             'a bracket list label': '# v2.0.0\n\nIntro, [optional] flag.\n',
             'a task list item': '# v2.0.0\n\nIntro.\n\n- [x] done\n',
             'a bare URL before a full stop in an excerpt': '# v2.0.0\n\nIntro, see https://example.org/spec, and https://example.org/a_b.\n',
+            'the default facade decade': '# v2.0.0\n\nIntro, the default facade decade.\n',
+            'digits and a version with an architecture':
+                '# v2.0.0\n\nIntro, since 20261224 and 1000000, v1.24.0 of x86_64.\n',
+            'a sha256 word': '# v2.0.0\n\nIntro, the sha256 digest.\n',
+            'a PR reference in parentheses': '# v2.0.0\n\nIntro, fixed (#1).\n',
+            'a PR reference pair': '# v2.0.0\n\nIntro, fixed (#1, #1).\n',
+            'a bold PR reference': '# v2.0.0\n\nIntro, **#1**.\n',
+            'an underscored PR reference': '# v2.0.0\n\nIntro, _#1_.\n',
+            'an emphasised PR reference in parentheses': '# v2.0.0\n\nIntro, *(#1)*.\n',
+            'a PR reference in code': '# v2.0.0\n\nIntro, `#1`.\n',
+            'a PR URL in parentheses': f'# v2.0.0\n\nIntro, (https://github.com/{REPO}/pull/1).\n',
+            'a bold link to a PR URL of this repository':
+                f'# v2.0.0\n\nIntro, **[PR 1](https://github.com/{REPO}/pull/1)**.\n',
+            'a hyphenated word with a digit': '# v2.0.0\n\nIntro, high-5 x.\n',
+            'a docs path with issues in it': '# v2.0.0\n\nIntro, see docs/issues/guide.\n',
+            'two code spans': '# v2.0.0\n\nIntro, `a` and `b`.\n',
+            'a slash between two standards': '# v2.0.0\n\nIntro, UTF-8 / ISO-8859-1.\n',
+            'a reference joined by and/or': '# v2.0.0\n\nIntro, and/or (#1).\n',
+            'a strikethrough then a PR reference': '# v2.0.0\n\nIntro, ~~old~~ new (#1).\n',
+            'a path with pull in code': '# v2.0.0\n\nIntro, `src/pull/handler.py`.\n',
+            'a bare URL in a sentence with a full stop': f'# v2.0.0\n\nIntro, see {doc_url}.\n',
         }
         for name,text in accepted.items():
             with self.subTest(name):
                 self.assertEqual(rp.notes_link_errors(text,REPO,'v2.0.0',None,docs,shots),[])
+        # A supplied issue URL is accepted when it appears in a documentation excerpt (the issue URL is not in `docs`).
+        issue_url=f'https://github.com/{REPO}/issues/243'
+        issue_docs=[{'path':'README.md','url':doc_url,'excerpt':f'Tracked at {issue_url}'}]
+        issue_text=f'# v2.0.0\n\nIntro, see {issue_url}.\n'
+        self.assertEqual(rp.notes_link_errors(issue_text,REPO,'v2.0.0',None,issue_docs,shots),[])
 
     def test_closing_keywords_and_changed_files_are_bounded(self):
         self.assertEqual(rp.closing_issue_numbers('Fixes #4 and resolved #5; see #6, owner/repo#7'),{4,5})

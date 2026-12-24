@@ -751,16 +751,18 @@ Output contract (the controller adds the `# {tag}` title and the compare link; d
   compare link: the controller adds it. No added fragments. Use inline Markdown links and images only:
   `[text](url)` and `![text](url)`, each with its exact URL as the target.
 - Do not write any other URL, even inside inline code, and do not write `www.` addresses or a link with a different
-  scheme or case. A link has no title, no square bracket in its text, and no space before its closing `)`. Put a
-  space or punctuation after a link. No image wrapped in a link, no `][` sequence (such as `a[0][1]`), no raw HTML
-  tags, no reference-style links or definitions, and no relative links.
+  scheme or case. A link has no title, no square bracket in its text, and no space before its closing `)`. After a
+  link, write a space, or one of these ASCII characters: `)*_~`|"'.,;:!?`. No em dash, ellipsis character, curly
+  quote, possessive or hyphenated suffix directly after a link. No image wrapped in a link, no `][` sequence (such
+  as `a[0][1]`), no raw HTML tags, no reference-style links or definitions, and no relative links.
 - Do not link to an excerpt URL that contains `@`, or to `#N` or `/pull/N` of another repository. Never write `](`
   or `]:`, not even inside inline code: describe such a call or key in words, such as "the handler lookup" or
   "the str key", instead.
 - No angle brackets except a `<https://...>` autolink, not even inside inline code. Write a placeholder in capitals,
   such as `update VERSION`, also when the evidence writes it in angle brackets. No HTML entities such as `&colon;`,
   no `GH-N` or `owner/repo#N`, no `/compare/` in any path, no `#` followed by a digit except a `(#N)` reference (no
-  colour codes such as `#112233`). Never put `---` or `===` directly under a line. A refused reply costs a new attempt.
+  colour codes such as `#112233`). Never put `---` or `===` directly under a line. Never write a path form such as
+  `owner/repo/pull/N`, `/issues/N` or `/commit/SHA`, and no commit SHA. A refused reply costs a new attempt.
 - Keep the whole notes under {max_chars} characters, including the title and compare line that the controller adds.
 - Embed an image only with `![text](url)`, where url is a `url` field of screenshots.
 - State a check as passed only when checks says it passed. Product qualification, artifact building and
@@ -856,9 +858,17 @@ def release_notes_errors(notes: Any, tag: str, base_tag: str | None, prs: list[d
     if refs - scope:
         errors.append(f'references PRs outside the release scope: {sorted(refs - scope)}')
     scope_text = '\n'.join(f'{pr.get("title") or ""}\n{pr.get("body") or ""}' for pr in prs)
-    unsupported = sorted(set(security_advisory_ids(text)) - set(security_advisory_ids(scope_text)))
+    # Advisories are read in the forms GitHub can link them: raw, as GitHub reads it, without emphasis, and with `_` as
+    # a space (so `_CVE-2024-3094_` and `CVE_2024_3094`-style forms are all caught). Each identifier must be named in a
+    # release PR; security_advisory_ids itself is unchanged (the Renovate severity check uses it too).
+    read = github_reading(text)
+    forms = (text, read, re.sub(r'[*_~`]', '', read), read.replace('_', ' '))
+    named = {ident for form in forms for ident in NOTES_ADVISORY.findall(form.lower())}
+    unsupported = sorted(named - set(security_advisory_ids(scope_text)))
     if unsupported:
         errors.append(f'names advisories that no release PR mentions: {unsupported}')
+    if NOTES_FENCE.search(text):
+        errors.append('code fences are not allowed; use inline code for commands')
     return errors
 
 
@@ -875,9 +885,20 @@ NOTES_AUTOLINK = re.compile(r'<https?://[^\s<>"\'`|]+>', re.IGNORECASE)
 # After a link, image or autolink only closing punctuation may follow, then whitespace or the end of the text.
 NOTES_CLOSING = re.compile(r'[)*_~`|"\'.,;:!?]*(?:\s|$)')
 NOTES_ENTITY = re.compile(r'&(?:#\d+|#x[0-9a-f]+|[a-z][a-z0-9]*);', re.IGNORECASE)
-NOTES_ISSUE_REF = re.compile(r'\bGH-\d|[\w.-]/[\w.-]+#\d', re.IGNORECASE)
-# Any `<` followed by a letter, `/`, `!` or `?`, in code or not, once the supplied autolinks are removed. Placeholders are
-# written in capitals instead (`update VERSION`): GitHub's backtick and table pairing cannot be matched reliably.
+# GitHub links references after it has removed escapes and emphasis, so the text is checked as GitHub reads it (see
+# github_reading): `GH-N`, `#N` glued to a word, `/pull/N`, `/issues/N`, `/discussions/N`, `/commit/SHA`.
+NOTES_REF = re.compile(r'(?<![a-z0-9])gh-\d|/[\w.-]*gh-\d|[a-z0-9./-]_*#\d'
+                       r'|/(?:pull|issues|discussions)/\d|/commit/[0-9a-f]{7}', re.IGNORECASE)
+# A bare commit SHA: 7 to 40 hex digits with at least one letter and one digit, not part of a longer word.
+NOTES_SHA = re.compile(r'(?<![a-z0-9])(?=[a-f]*\d)(?=\d*[a-f])[0-9a-f]{7,40}(?![a-z0-9])', re.IGNORECASE)
+NOTES_PUNCT_ESCAPE = re.compile(r'\\([!-/:-@\[-`{-~])')
+# Advisory identifiers with no word boundary, so `xCVE-2024-3094` and `_CVE-2024-3094_` are still named.
+# The input is lowercased first.
+NOTES_ADVISORY = re.compile(r'ghsa(?:-[a-z0-9]{4}){3}|cve-\d{4}-\d{4,}')
+# A code fence line (after indentation, quote or list markers). Refused in the notes, even when unclosed.
+NOTES_FENCE = re.compile(r'^[ \t>*+\-\d.)]*(?:```|~~~)', re.MULTILINE)
+# Any `<` followed by a letter, `/`, `!` or `?`, in code or not, once the supplied autolinks are removed. Placeholders
+# are written in capitals instead (`update VERSION`): GitHub's backtick and table pairing cannot be matched reliably.
 NOTES_TAG_START = re.compile(r'<[a-z/!?]', re.IGNORECASE)
 # What is left once the links are removed: an image opener, `](`, `][` or a reference definition (`]:`).
 NOTES_BRACKET = re.compile(r'!\[|\]\(|\]\[|\]\s*:')
@@ -900,6 +921,16 @@ def _url_tokens(text: str):
         folded = token.replace('\\', '').lower()
         if '://' in folded or 'www.' in folded:
             yield token.lstrip(NOTES_URL_LEAD).rstrip(NOTES_URL_TAIL)
+
+
+def github_reading(text: str) -> str:
+    """The text as GitHub reads it for references: each Markdown link replaced by its label, autolinks and every
+    whitespace-delimited token that contains `://` or `www.` removed (checked as exact URLs by notes_link_errors), and
+    backslash escapes of ASCII punctuation undone. Linear: split on whitespace, never a quadratic `\\S*` pattern."""
+    x = NOTES_LINK.sub(lambda m: ' ' + m[2] + ' ', text)
+    x = NOTES_AUTOLINK.sub(' ', x)
+    x = ''.join(' ' if '://' in w or 'www.' in w.lower() else w for w in re.split(r'(\s+)', x))
+    return NOTES_PUNCT_ESCAPE.sub(r'\1', x)
 
 
 def notes_link_errors(notes: Any, repo: str, tag: str, base_tag: str | None, docs: list[dict],
@@ -930,15 +961,21 @@ def notes_link_errors(notes: Any, repo: str, tag: str, base_tag: str | None, doc
     errors = []
     if NOTES_ENTITY.search(text):
         errors.append('HTML entities are not allowed; write the character itself')
-    if NOTES_ISSUE_REF.search(text):
-        errors.append('GH-N and owner/repo#N references are not allowed; use (#N) for a pull request of this repository')
+    # References are matched on the text as GitHub reads it, and on that text without emphasis and code characters, so
+    # `_GH-1_`, `GH\-1`, `cli/cli\#1` and `*cli/cli*#1` are caught. A commit SHA is refused the same way.
+    read = github_reading(text)
+    plain = re.sub(r'[*_~`]', '', read)
+    if any(NOTES_REF.search(t) or NOTES_SHA.search(t) for t in (read, plain)):
+        errors.append('GH-N, owner/repo#N, repository path, and commit SHA references are not allowed; use (#N) for a '
+                      'pull request of this repository')
     # Apart from a supplied <https://...> autolink, a `<` followed by a letter, `/`, `!` or `?` is refused, in code or
     # not. No backtick pairing is assumed: GitHub's pairing differs from any simple rule, so nothing is exempted.
     if NOTES_TAG_START.search(NOTES_AUTOLINK.sub('', text)):
-        errors.append('raw HTML and angle brackets are not allowed, even in inline code, except a supplied <https://...> '
-                      'autolink; write a placeholder in capitals instead, such as VERSION, not in angle brackets')
+        errors.append('raw HTML and angle brackets are not allowed, even in inline code, except a supplied '
+                      '<https://...> autolink; write a placeholder in capitals instead, such as VERSION')
     # A link, image or autolink may be followed only by closing punctuation, then whitespace or the end of the text.
-    glued = [m for m in [*NOTES_LINK.finditer(text), *NOTES_AUTOLINK.finditer(text)] if not NOTES_CLOSING.match(text, m.end())]
+    glued = [m for m in [*NOTES_LINK.finditer(text), *NOTES_AUTOLINK.finditer(text)]
+             if not NOTES_CLOSING.match(text, m.end())]
     if glued:
         errors.append('a link, image or autolink may be followed only by punctuation or a space')
     labels, image_targets, link_targets = [], [], []
