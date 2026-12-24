@@ -19,7 +19,9 @@ This file is the release contract. The implemented flow is described in
   references only within the release scope, and no advisory that no release PR
   mentions. Links and images are checked once at generation
   (`release_policy.notes_link_errors`): only supplied URLs, and images only from
-  supplied screenshots.
+  supplied screenshots, with raw HTML and angle brackets refused except a bare
+  placeholder or an `<https://...>` autolink, and setext headings (`===` or `---`
+  underlines) refused. The link check runs only after the structural check passes.
   Invalid or failed output waits under `release:0` backoff. The coordinator
   waits in prepare when no merged PR gives factual notes. Verify
   completes only when the published body references every PR that the notes

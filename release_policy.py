@@ -756,6 +756,9 @@ Output contract (the controller adds the `# {tag}` title and the compare link; d
 - Do not link to an excerpt URL that contains `@`, or to `#N` or `/pull/N` of another repository. Never write `](`
   or `]:`, not even inside inline code: describe such a call or key in words, such as "the handler lookup" or
   "the str key", instead.
+- Write angle brackets only around a bare placeholder such as `<version>`: no `<host:port>`, `vector<std::string>` or
+  `Map<a, b>`. No `/compare/` in any path or URL, no `#` followed by digits except a `(#N)` reference (no colour codes
+  such as `#ff0000`), and no HTML entities such as `&colon;`. Each of these is refused and costs a new attempt.
 - Keep the whole notes under {max_chars} characters, including the title and compare line that the controller adds.
 - Embed an image only with `![text](url)`, where url is a `url` field of screenshots.
 - State a check as passed only when checks says it passed. Product qualification, artifact building and
@@ -827,7 +830,10 @@ def release_notes_errors(notes: Any, tag: str, base_tag: str | None, prs: list[d
     if [line.strip() for line in lines if '/compare/' in line] != expected_compare:
         errors.append('the compare link must be the full changelog link of this range, and absent without a baseline')
     for number, line in enumerate(lines[1:], start=2):
-        if re.fullmatch(r' {0,3}=+\s*', line):
+        # A setext underline (`===` or `---`) directly below a text line makes a heading. A rule after a blank line
+        # and a table separator row (`|---|`) are not underlines of a text line, so they stay accepted.
+        if re.fullmatch(r' {0,3}=+\s*', line) or (re.fullmatch(r' {0,3}-+\s*', line) and lines[number - 2].strip()
+                                                   and not lines[number - 2].lstrip().startswith('|')):
             errors.append(f'line {number}: setext headings are not allowed')
         elif re.match(r' {0,3}#(?:\s|$)', line):
             errors.append(f'line {number}: level-1 headings are not allowed')
@@ -855,19 +861,19 @@ def release_notes_errors(notes: Any, tag: str, base_tag: str | None, prs: list[d
 # brackets, parentheses, a backtick or `|`. A backslash does not end it, so `host\.evil` stays one token and is refused.
 # `_` and `*` are URL characters (docs/E2E_TESTING.md, a_b): they are stripped only at the end, with sentence
 # punctuation, when they are emphasis (`_url_`, `**url**`). Code spans and tables around a URL do not change it.
-NOTES_URL = re.compile(r'(?i)(?:[a-z][a-z0-9+.\-]*://|www\.)[^\s<>"\'`|()\[\]]+')
+NOTES_URL = re.compile(r'(?i)(?:[a-z][a-z0-9+.\-]{0,31}://|www\.)[^\s<>"\'`|()\[\]]+')
 NOTES_TRAILING = '.,;:!?*_'
 # Every `](` must open an inline target: `<target>` or one plain target without spaces, then an optional "title" or
 # 'title', then `)`. The target is the exact URL; nothing else is parsed.
 NOTES_INLINE_TARGET = re.compile(r'\]\(\s*(?:<([^<>\n]*)>|([^\s()<>]+))(?:\s+(?:"[^"\n]*"|\'[^\'\n]*\'))?\s*\)')
 NOTES_LINK_OPEN = re.compile(r'\]\(')
 NOTES_IMAGE_IN_LINK = re.compile(r'\[\s*!\[')
-# Raw HTML that loads or links a URL: `<img>`/`<a>`, or any tag with a URL-bearing attribute (`<video src=...>`).
-# Plain placeholders such as `update <version>` carry no attribute and are not refused.
-NOTES_RAW_HTML = re.compile(r'<(?:img|a)\b|<[a-z][\w-]*\b[^<>]*\s(?:[\w-]+:)?(?:src|srcset|href|poster|data|action|'
-                            r'style|background)\s*=', re.IGNORECASE)
-# An angle-bracket URL needs `//` after its scheme: `<https://...>` is accepted, `<http:evil.example/x>` is refused.
-NOTES_ANGLE_SCHEME = re.compile(r'<\s*[a-z][a-z0-9+.\-]*:(?!//)', re.IGNORECASE)
+# Allowlist, not a list of attributes: an angle bracket is refused unless it is a bare tag or placeholder without
+# attributes (`<version>`, `</details>`) or an `<http(s)://...>` autolink, whose URL the URL check verifies. So `<img`,
+# `<a`, `<svg><image`, `<image/src=`, `<http:x>`, `<mailto:x>` and any `<` followed by a letter, `/`, `!` or `?` with an
+# attribute are refused. A `<` followed by a space or a digit (`a < b`, `x <= 3`) is plain text.
+# The autolink body excludes quotes, as the URL check does, so `<https://a"src=...>` is refused.
+NOTES_RAW_HTML = re.compile(r'<(?:img|a)\b|<(?!/?[a-z][\w-]*>|https?://[^\s<>"\']+>)[a-z/!?]', re.IGNORECASE)
 # A reference definition is refused wherever it sits (quotes, list items, escaped labels): any `]:`.
 NOTES_REFERENCE_DEF = re.compile(r'\]\s*:')
 NOTES_REFERENCE_USE = re.compile(r'\]\[')
@@ -884,8 +890,8 @@ def notes_link_errors(notes: Any, repo: str, tag: str, base_tag: str | None, doc
 
     Allowed http(s) URLs are only: the compare link of this range, `https://github.com/{repo}/pull/N`, the `url` of
     each documentation row and every URL inside its excerpt, and the `url` of each screenshot row. Markdown images
-    must target a screenshot URL. Raw HTML that loads or links a URL (`<img>`, `<a>`, or a tag with a src, href or
-    similar attribute), angle-bracket URLs without `//`, reference definitions (any `]:`) and reference-style links are
+    must target a screenshot URL. Raw HTML and angle brackets are refused except a bare placeholder (`<version>`) and an
+    `<https://...>` autolink (see NOTES_RAW_HTML); reference definitions (any `]:`) and reference-style links are
     refused, as are relative Markdown link targets (they break on a release page). Runs once at generation: stored
     notes are bound to their candidate, so publication does not repeat it.
     """
@@ -902,9 +908,8 @@ def notes_link_errors(notes: Any, repo: str, tag: str, base_tag: str | None, doc
 
     errors = []
     if NOTES_RAW_HTML.search(text):
-        errors.append('raw HTML that loads or links a URL is not allowed; use inline Markdown links and images')
-    if NOTES_ANGLE_SCHEME.search(text):
-        errors.append('angle-bracket URLs must be written with // after the scheme')
+        errors.append('raw HTML and angle brackets are not allowed, except a bare placeholder such as <version> or an '
+                      '<https://...> autolink; use inline Markdown links and images')
     if NOTES_REFERENCE_DEF.search(text) or NOTES_REFERENCE_USE.search(text):
         errors.append('reference-style links and definitions are not allowed; use inline Markdown links and images')
     # Every URL token, in any case and bare `www.` included, must be a permitted exact URL, even inside code.
@@ -921,9 +926,10 @@ def notes_link_errors(notes: Any, repo: str, tag: str, base_tag: str | None, doc
     for m in parsed:
         target = m.group(1) if m.group(1) is not None else m.group(2)
         targets.append(target)
-        # An image is any `![` on the same line with no `](` between it and this target, so a label with its own
-        # brackets (`![a [b] c](url)`) is still an image and its target must be a screenshot.
-        opener = text.rfind('![', text.rfind('\n', 0, m.start()) + 1, m.start())
+        # An image is any `![` in the same paragraph (back to the blank line) with no `](` between it and this target, so
+        # a label with its own brackets (`![a [b] c](url)`) or a line break in the alt text is still an image.
+        paragraph = max(text.rfind('\n\n', 0, m.start()), 0)
+        opener = text.rfind('![', paragraph, m.start())
         if opener != -1 and '](' not in text[opener:m.start()]:
             images.add(target)
     if images - shots:

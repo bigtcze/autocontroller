@@ -426,6 +426,7 @@ class ReleasePolicyTests(unittest.TestCase):
              'level one':good.replace('## Dependencies','# Dependencies'),
              'indented level one':good.replace('## Dependencies','  # Dependencies'),
              'setext heading':good.replace('## Dependencies\n','Dependencies\n============\n'),
+             'setext heading with a dash underline':good.replace('## Dependencies\n','Dependencies\n------------\n'),
              'fabricated PR':good.replace('(#2)','(#9)'),
              'missing introduction':good.replace('This release adds the thing.\n\n',''),
              'introduction is a heading':good.replace('This release adds the thing.','## Highlights'),
@@ -480,6 +481,8 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertLess(rp.NOTES_PROMPT_CHARS,rp.NOTES_MAX_CHARS)
         self.assertIn('`](`',prompt)
         self.assertIn('`]:`',prompt)
+        self.assertIn('angle brackets only around a bare placeholder',prompt)
+        self.assertIn('no HTML entities',prompt)
         self.assertIn('@',prompt)
 
     def test_excerpts_are_cut_at_a_whitespace_boundary_and_never_split_a_url(self):
@@ -626,6 +629,12 @@ class ReleasePolicyTests(unittest.TestCase):
             'an angle-bracket URL without the slashes': '# v2.0.0\n\nIntro, see <http:evil.example/x>.\n',
             'a video tag with a source attribute': '# v2.0.0\n\nIntro.\n\n<video src="//evil.example/x"></video>\n',
             'an SVG image with a namespaced href': '# v2.0.0\n\nIntro.\n\n<svg><image xlink:href="//evil.example/x"/></svg>\n',
+            'an image with a title holding a bracket and an entity src': '# v2.0.0\n\nIntro <image title=">" src="https&colon;//example.com/x.png">\n',
+            'a slash-separated image attribute': '# v2.0.0\n\nIntro.\n\n<image/src="https&colon;//example.com/x.png">\n',
+            'a video with a title holding a bracket and an entity src': '# v2.0.0\n\nIntro <video title=">" src="https&colon;//example.com/x.mp4"></video>\n',
+            'an autolink with a quoted attribute': '# v2.0.0\n\nIntro.\n\n<https://example.org/spec"src="https://example.org/spec">\n',
+            'an image in a paragraph whose alt text breaks a line': '# v2.0.0\n\nIntro.\n\n![a\nb](https://img.example/b.svg)\n',
+            'a bare html tag with attributes': '# v2.0.0\n\nIntro.\n\n<b class="x">bold</b>\n',
         }
         for name,text in refused.items():
             with self.subTest(name):
@@ -648,6 +657,11 @@ class ReleasePolicyTests(unittest.TestCase):
             'a placeholder without an attribute': '# v2.0.0\n\nIntro, run `update <version>` first.\n',
             'a comparison with a word after the less-than sign': '# v2.0.0\n\nIntro: a < b and data = 3 hold.\n',
             'a comparison with an article after the less-than sign': '# v2.0.0\n\nIntro: when n < a limit, stop.\n',
+            'a bare placeholder with no attribute': '# v2.0.0\n\nIntro, run docker run <image> first.\n',
+            'a closing tag with no attribute': '# v2.0.0\n\nIntro, see the </details> marker.\n',
+            'a less-than-or-equal comparison': '# v2.0.0\n\nIntro: x <= 3 holds.\n',
+            'an https autolink without quotes': '# v2.0.0\n\nIntro, see <https://example.org/spec>.\n',
+            'a multi-line ordinary link to a supplied URL': f'# v2.0.0\n\nIntro, see [the\nguide]({doc_url}).\n',
         }
         for name,text in accepted.items():
             with self.subTest(name):
