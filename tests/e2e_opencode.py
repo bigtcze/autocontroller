@@ -619,15 +619,19 @@ def _finish_root(folder: Path, sid: str, step: dict) -> None:
     """Record a clean root finish (`root_final`): outcome, busy/idle times, and the newest messages.
 
     Newest first, as the API serves them: an `idle` marker, then the assistant final answer whose
-    text is the step output. `root_final` = {'outcome', 'finish'}; the message id is derived from the session.
+    text is the step output. `root_final` = {'outcome', 'finish'}. Each finish gets a fresh message id (a turn's
+    own identity, as a real turn has), so a stale `settled_message` from an earlier turn of the same root is caught.
     """
     final = step['root_final']
     now = time.time()
-    message = {'id': 'msg_final_' + sid, 'type': 'assistant', 'finish': final.get('finish', 'stop'),
-               'time': {'completed': now}, 'content': [{'type': 'text', 'text': str(step.get('output', ''))}]}
-    idle = {'id': 'msg_idle_' + sid, 'type': 'idle', 'time': {'created': now + 0.001}}
 
     def change(doc):
+        # A per-session counter in the store keeps every finish's id unique and deterministic.
+        turn = doc.setdefault('finishes', {}).get(sid, 0) + 1
+        doc['finishes'][sid] = turn
+        message = {'id': f'msg_final_{sid}_{turn}', 'type': 'assistant', 'finish': final.get('finish', 'stop'),
+                   'time': {'completed': now}, 'content': [{'type': 'text', 'text': str(step.get('output', ''))}]}
+        idle = {'id': f'msg_idle_{sid}_{turn}', 'type': 'idle', 'time': {'created': now + 0.001}}
         session = doc['sessions'][sid]
         session['outcome'] = final.get('outcome', 'succeeded')
         session['time'] = {'created': now, 'busy': now, 'idle': now + 0.002}

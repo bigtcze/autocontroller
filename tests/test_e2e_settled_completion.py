@@ -910,12 +910,17 @@ class SelectionChangesTests(SettledBase):
         self.world.script('alpha', [{'root_final': {'outcome': 'succeeded', 'finish': 'stop'},
                                      'output': 'AUTOCONTROLLER_SELECT_ISSUE #%d' % issue,
                                      'dirty_file': 'stray.txt'}])
-        self.world.script_resume('alpha', 'selection', [{}])
-        self.drive('alpha', 1)  # selection: the settled marker is kept (evidence incomplete: dirty checkout)
-        # The same-root reconciliation cannot run on the dirty checkout (the pre-selection guard refuses it),
-        # so this test proves only that the marker is kept and no second selection starts.
+        self.world.script_resume('alpha', 'selection', [{'root_final': {'outcome': 'succeeded', 'finish': 'stop'},
+                                                         'output': 'AUTOCONTROLLER_SELECT_ISSUE #%d' % issue}])
+        self.drive('alpha', 1)  # selection: evidence is incomplete on a dirty checkout, so the settled marker is kept
         self.assertEqual(self.marker_doc()['status'], 'settled', 'the settled marker is kept')
         self.assertEqual(len(self.sessions('selection')), 1, 'no second selection session')
+        self.assertEqual(len(self.resumes_into_any()), 0, 'no recovery turn in the pass that made the change')
+        self.drive('alpha', 1)  # next pass: one recovery turn on the same root applies the decision and releases the marker
+        self.assertEqual(len(self.resumes_into_any()), 1, 'one recovery turn, on the same root')
+        self.assertFalse(self.pending_marker().exists(), 'the marker is released once the decision applies')
+        self.assertEqual(len(self.sessions('selection')), 1, 'no second selection session')
+        self.assertEqual(self.gh.project_status('example-owner/1', issue), 'In Progress')
 
 
 class DirtyCheckoutTests(SettledBase):
@@ -1142,11 +1147,14 @@ class SelectionRecoveryTurn(SettledBase):
     def blocked_line(self, issue: int) -> str:
         return f'AUTOCONTROLLER_ISSUE_BLOCKED #{issue} blocker=Spec conflicts with the schema needed=Pick the schema'
 
-    def late_selection(self, output: str, *later_steps: dict):
-        """The first selector run ends with a late subagent; its recovery turn settles with `output` as the final message."""
+    def late_selection(self, output: str, *later_steps: dict, recovery: dict | None = None):
+        """The first selector run ends with a late subagent; its recovery turn settles with `output` as the final message.
+
+        `recovery` overrides the recovery turn's plan (for example its finish reason or its final message).
+        """
         self.world.script('alpha', [{'root_final': self.FINAL, 'output': output,
                                      'descendants': [{'title': 'late', 'active_polls': 2, 'outcome': 'succeeded'}]}, *later_steps])
-        self.world.script_resume('alpha', 'selection', [{'root_final': self.FINAL, 'output': output}])
+        self.world.script_resume('alpha', 'selection', [{'root_final': self.FINAL, 'output': output, **(recovery or {})}])
 
     def comments_on(self, issue: int) -> list:
         return self.gh.read()['repos'][R]['comments'].get(str(issue), [])
@@ -1198,6 +1206,53 @@ class SelectionRecoveryTurn(SettledBase):
         self.assertEqual(len(self.sessions('selection')), turns, 'no further model turn before the backoff is due')
         self.assertEqual(len(self.resumes_into_any()), 1, 'and no further recovery turn')
         self.assertEqual(self.comments_on(blocked), [])
+
+    def test_unsettled_recovery_turn_with_a_blocker_line_retries_no_action_instead_of_idling(self):
+        """Issue #249: a recovery turn cut off by `finish: length` releases its marker. Its run log still has a blocker line,
+        so NO_ACTION is retried with the backoff, and no 24-hour idle state is stored. No blocker is posted from the log.
+        """
+        blocked = self.add_backlog('Blocked')
+        self.late_selection(self.blocked_line(blocked) + '\nAUTOCONTROLLER_NO_ACTION',
+                            recovery={'root_final': {'outcome': 'succeeded', 'finish': 'length'}})
+        self.drive('alpha', 2)
+        self.assertEqual(len(self.sessions('selection')), 1, 'one paid selection')
+        self.assertEqual(len(self.resumes_into_any()), 1, 'one recovery turn')
+        self.assertEqual(self.comments_on(blocked), [], 'a blocker from the log is never posted')
+        self.assertEqual(self.worker_rows('alpha'), {}, 'no blocker row is saved')
+        worker = self.world.worker('alpha')
+        self.assertIn('selection:0', cdb.read_retries(worker), 'the selection is retried with the backoff')
+        self.assertFalse(cdb.read_runtime(worker).get('selector_review_after'), 'no 24-hour idle state')
+        self.assertFalse(self.pending_marker().exists(), 'the unsettled marker was released')
+        turns = len(self.sessions('selection'))
+        self.drive('alpha', 3)  # passes before the backoff is due buy no model turn
+        self.assertEqual(len(self.sessions('selection')), turns)
+        self.assertEqual(len(self.resumes_into_any()), 1)
+        self.expire_retries('alpha')
+        self.world.script('alpha', [{'root_final': self.FINAL,
+                                     'output': self.blocked_line(blocked) + '\nAUTOCONTROLLER_NO_ACTION'}])
+        self.drive('alpha', 1)  # the fresh selection settles and its blocker is posted once
+        self.assertEqual(len(self.sessions('selection')), turns + 1, 'a fresh selection runs once due')
+        self.assertEqual(len(self.comments_on(blocked)), 1, 'the blocker is posted once')
+        self.assertTrue(self.worker_rows('alpha')[blocked]['awaiting'])
+
+    def test_blocker_missing_from_the_settled_recovery_message_is_noticed_and_the_decision_applies(self):
+        """Issue #249: the first message names a blocker, the settled recovery message does not. A notice is recorded,
+        nothing is posted, and the NO_ACTION decision applies as before.
+        """
+        blocked = self.add_backlog('Blocked')
+        self.late_selection(self.blocked_line(blocked) + '\nAUTOCONTROLLER_NO_ACTION',
+                            recovery={'output': 'AUTOCONTROLLER_NO_ACTION'})
+        self.drive('alpha', 2)
+        worker = self.world.worker('alpha')
+        notice = worker.db.load_notices('alpha').get('selection-blocker-unconfirmed')
+        self.assertIsNotNone(notice, 'the unconfirmed blocker is noticed')
+        self.assertIn('blocker', notice['message'])
+        self.assertEqual(len(self.sessions('selection')), 1, 'one paid selection')
+        self.assertEqual(self.comments_on(blocked), [], 'nothing is posted')
+        self.assertEqual(self.worker_rows('alpha'), {}, 'no blocker row is saved')
+        self.assertTrue(cdb.read_runtime(worker).get('selector_review_after'), 'the NO_ACTION decision applies')
+        self.assertNotIn('selection:0', cdb.read_retries(worker))
+        self.assertFalse(self.pending_marker().exists(), 'the settled marker is released')
 
     def worker_rows(self, name: str) -> dict:
         return self.world.worker(name).db.load_blockers(name)
