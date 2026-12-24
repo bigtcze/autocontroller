@@ -4380,6 +4380,7 @@ class ProjectWorker:
             if pending:
                 self.release_wait_on_ci()
                 return
+            self.report_missing_qualification_jobs(coord, viewer, workflow, jobs)
             failed_id, failed_errors = releases.failed_qualification_run(self.repo, workflow, coord["candidate"], gh_json)
             if failed_errors:
                 self.notice("release-qualify-read", "qualification failure state unreadable; waiting: " + "; ".join(failed_errors))
@@ -4413,6 +4414,45 @@ class ProjectWorker:
         q.update(sha=coord["candidate"], run_id=run_id)
         coord["phase"] = "approval" if coord["type"] == "FEATURE" else "publish"
         self.save_release_state(state)
+
+    QUALIFICATION_JOBS_MARKER = "<!-- autocontroller-qualification-jobs digest="
+
+    def report_missing_qualification_jobs(self, coord: dict, viewer: dict, workflow: str, jobs: tuple[str, ...]) -> None:
+        """Comment once on the coordinator Issue when a successful run lacks a configured job name (issue #248).
+
+        Informational only: the qualification gate and the dispatch flow are unchanged. Dedupe is stateless: the hidden
+        first line is a digest of the mismatch, not the run id, so polls, a re-dispatch with the same mismatch, a restart
+        or a lost POST response never post a second comment. A failed read or POST is noticed and retried next pass.
+        """
+        found = releases.missing_qualification_jobs(self.repo, workflow, coord["candidate"], jobs, gh_json)
+        if found is None:
+            return
+        run_id, missing, observed = found
+        number = int(coord["number"])
+        first = f"{self.QUALIFICATION_JOBS_MARKER}{sha256_json([workflow, coord['candidate'], missing, observed])} -->"
+        try:
+            comments = gh_api_pages(f"repos/{self.repo}/issues/{number}/comments?per_page=100")
+            if any(comment_author_id(c) == viewer["id"] and str(c.get("body") or "").splitlines()[:1] == [first]
+                   for c in comments):
+                return
+            plural = len(missing) > 1
+            body = "\n".join([
+                first,
+                f"Release qualification passed, but the configured {'jobs' if plural else 'job'} "
+                f"{', '.join(blocker_code(n) for n in missing)} {'do' if plural else 'does'} not appear in the run.",
+                f"Available jobs: {', '.join(blocker_code(n) for n in observed)}.",
+                f"Workflow: {blocker_code(workflow)}. Run: https://github.com/{self.repo}/actions/runs/{run_id}",
+                "",
+                "To resume, correct `release.qualification_jobs` in the controller configuration, or the job name in the "
+                "workflow. The release resumes automatically once a successful run has every configured job; no reply "
+                "is needed.",
+            ])
+            gh_json("api", "--method", "POST", f"repos/{self.repo}/issues/{number}/comments", "-f", f"body={body}")
+        except GitHubRateLimited:
+            raise
+        except ControllerError as exc:
+            self.notice(f"release-qualify-jobs:{number}",
+                        f"qualification job mismatch comment not posted; retrying: {str(exc)[:200]}")
 
     def release_approval(self, state: dict, viewer: dict, baseline: dict | None, main: str, ai_allowed: bool):
         """Owner approval for FEATURE. Zero AI: polls GitHub comments only; request posted at most once per candidate."""

@@ -127,6 +127,88 @@ class QualificationRunTests(unittest.TestCase):
         self.assertTrue(self.check(self.runs_gh([]), sha='abc')[2])
 
 
+class MissingQualificationJobsTests(unittest.TestCase):
+    """Issue #248: definitive evidence that the newest successful run lacks a configured job name."""
+    CONFIGURED = VM_JOBS + ('upgrade sources', 'a-job')
+
+    def find(self, runs, jobs=None, runs_total=None, sha=SHA, configured=CONFIGURED):
+        """`jobs` maps a run id to its job listing, or to an exception the stand-in raises."""
+        listing = {'workflow_runs': runs, 'total_count': len(runs) if runs_total is None else runs_total}
+        jobs = {4242: jobs_of()} if jobs is None else jobs
+
+        def gh(*args):
+            path = args[-1]
+            if '/runs?' in path:
+                return listing
+            if path.endswith('/jobs?per_page=100'):
+                found = jobs.get(int(path.split('/actions/runs/')[1].split('/')[0]), {'total_count': 0, 'jobs': []})
+                if isinstance(found, BaseException):
+                    raise found
+                return found
+            raise AssertionError(path)
+        return rp.missing_qualification_jobs(REPO, 'vm-lifecycle.yml', sha, configured, gh)
+
+    def test_definitively_missing_configured_jobs_are_reported_in_configured_order(self):
+        # 'a-job' sorts before 'upgrade sources' but follows it in the configuration: missing keeps that order.
+        self.assertEqual(self.find([run(4242)]), (4242, ['upgrade sources', 'a-job'], sorted(VM_JOBS)))
+
+    def test_present_but_failed_skipped_or_duplicated_job_is_not_missing(self):
+        # Every configured name is observed (each run fails, skips or repeats one), so nothing is reported.
+        cases = {
+            'failed': [dict(j, conclusion='failure') if j['name'] == VM_JOBS[1] else j for j in jobs_of()['jobs']],
+            'skipped': [dict(j, conclusion='skipped') if j['name'] == VM_JOBS[1] else j for j in jobs_of()['jobs']],
+            'duplicated': jobs_of()['jobs'] + [{'name': VM_JOBS[1], 'conclusion': 'success'}],
+        }
+        for case, rows in cases.items():
+            with self.subTest(case=case):
+                listing = {'total_count': len(rows), 'jobs': rows}
+                self.assertIsNone(self.find([run(4242)], {4242: listing}, configured=VM_JOBS))
+
+    def test_only_the_newest_successful_run_decides(self):
+        complete = jobs_of(self.CONFIGURED)
+        # Newest (9) lacks the configured jobs, an older run (4) has them all: the newest decides.
+        self.assertEqual(self.find([run(4), run(9)], {4: complete, 9: jobs_of()})[:2], (9, ['upgrade sources', 'a-job']))
+        # Newest (9) is complete, an older run (4) lacks them: nothing is reported.
+        self.assertIsNone(self.find([run(4), run(9)], {4: jobs_of(), 9: complete}))
+
+    def test_definitive_evidence_is_refused_whenever_anything_is_pending_or_unverifiable(self):
+        complete = jobs_of(self.CONFIGURED)
+        rows = jobs_of()['jobs']
+        cases = {
+            'pending run beside the successful one': ([run(4242), run(9, status='in_progress', conclusion=None)], None, None),
+            'queued run beside the successful one': ([run(4242), run(9, status='queued', conclusion=None)], None, None),
+            'truncated run listing': ([run(4242)], None, 150),
+            'truncated job listing': ([run(4242)], {4242: {'total_count': 40, 'jobs': rows}}, None),
+            'job listing without total_count': ([run(4242)], {4242: {'jobs': jobs_of()['jobs']}}, None),
+            'boolean total_count': ([run(4242)], {4242: {'total_count': True, 'jobs': jobs_of()['jobs']}}, None),
+            'total_count differing from the rows': ([run(4242)], {4242: {'total_count': 3, 'jobs': jobs_of()['jobs']}}, None),
+            'empty job list': ([run(4242)], {4242: {'total_count': 0, 'jobs': []}}, None),
+            'non-dict job row': ([run(4242)], {4242: {'total_count': 5, 'jobs': jobs_of()['jobs'] + ['oops']}}, None),
+            'job row without a name': ([run(4242)], {4242: {'total_count': 5, 'jobs': jobs_of()['jobs'] + [{'conclusion': 'success'}]}}, None),
+            'job row with an empty name': ([run(4242)], {4242: {'total_count': 5, 'jobs': jobs_of()['jobs'] + [{'name': ''}]}}, None),
+            'job row with a non-string name': ([run(4242)], {4242: {'total_count': 5, 'jobs': jobs_of()['jobs'] + [{'name': 5}]}}, None),
+            'no successful run at all': ([run(9, conclusion='failure')], None, None),
+            'no run at all': ([], None, None),
+            'unreadable job listing': ([run(4242)], {4242: RuntimeError('HTTP 500')}, None),
+            'complete listing (control)': ([run(4242)], {4242: complete}, None),
+        }
+        for case, (runs, jobs, runs_total) in cases.items():
+            with self.subTest(case=case):
+                self.assertIsNone(self.find(runs, jobs, runs_total))
+
+    def test_unreadable_run_listing_and_bad_sha_are_refused(self):
+        def broken(*args):
+            raise RuntimeError('HTTP 500')
+        self.assertIsNone(rp.missing_qualification_jobs(REPO, 'vm-lifecycle.yml', SHA, self.CONFIGURED, broken))
+        self.assertIsNone(self.find([run(4242)], sha='abc'))
+
+    def test_controller_stop_or_throttle_propagates(self):
+        def stopped(*args):
+            raise github_api.CommandError('spawn failed')
+        with self.assertRaises(github_api.CommandError):
+            rp.missing_qualification_jobs(REPO, 'vm-lifecycle.yml', SHA, self.CONFIGURED, stopped)
+
+
 class ReleaseWorkflowFailureTests(unittest.TestCase):
     """Issue #193: a confirmed failure of the native release workflow for exactly (tag, sha)."""
     TAG = 'v1.3.0'

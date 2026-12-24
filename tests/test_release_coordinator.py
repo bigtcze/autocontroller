@@ -2306,6 +2306,71 @@ class QualificationRepairScenario(CoordinatorHarness):
         self.assertEqual(len(repairs), 1)
 
 
+class QualificationJobMismatchScenario(CoordinatorHarness):
+    """Issue #248: a successful run without a configured job is reported once on the coordinator Issue, then resumes."""
+    CONFIGURED = VM_JOBS + ('upgrade sources',)
+
+    def _to_qualify(self):
+        self.worker.release_cfg.update(qualification_workflow=ctl.releases.VM_LIFECYCLE_WORKFLOW,
+                                       qualification_jobs=list(self.CONFIGURED))
+        self.set_baseline()
+        self.set_main(MAIN_A)
+        self.green_run(MAIN_A)
+        self.merged_pr(title='feat: thing', renovate=False)
+        self.ai_replies.extend(['FEATURE', 'v1.3.0'])
+        self.run_release()
+        self.assertEqual(self.coord()['phase'], 'qualify')
+
+    def _mismatch_comments(self) -> list[dict]:
+        comments = self.store.read()['repos'][REPO]['comments'].get(str(self.coord()['number']), [])
+        return [c for c in comments if c['body'].startswith(ctl.ProjectWorker.QUALIFICATION_JOBS_MARKER)]
+
+    def test_mismatch_is_reported_once_across_polls_restart_and_a_newer_run_then_resumes_after_correction(self):
+        self._to_qualify()
+        self.run_release()  # dispatches the qualification workflow for MAIN_A
+        self.assertEqual(len(self.mutations_to('dispatches')), 1)
+        self.vm_run(MAIN_A, run_id=9101)
+        self.run_release()
+        [comment] = self._mismatch_comments()
+        body = comment['body']
+        self.assertIn('the configured job `upgrade sources` does not appear in the run', body)
+        self.assertIn('Available jobs: ' + ', '.join(f'`{n}`' for n in VM_JOBS) + '.', body)
+        self.assertIn('actions/runs/9101', body)
+        self.assertEqual(self.coord()['phase'], 'qualify')
+
+        self.run_release()
+        self._restart_configured()
+        self.run_release()
+        self.vm_run(MAIN_A, run_id=9102)  # a newer successful run with the same mismatch: a re-dispatch's result
+        self.run_release()
+        self.assertEqual(len(self._mismatch_comments()), 1, 'unchanged evidence never posts a second comment')
+        self.assertEqual(self.coord()['phase'], 'qualify')
+        self.assertEqual(len(self.mutations_to('dispatches')), 1)
+
+        self.worker.release_cfg['qualification_jobs'] = list(VM_JOBS)  # the job name is corrected
+        self.run_release()
+        self.assertEqual(self.coord()['phase'], 'approval')
+        self.assertEqual(self.coord()['qualification']['run_id'], 9102)
+        self.assertEqual(len(self._mismatch_comments()), 1, 'the correction needs no reply and posts nothing')
+        self.assertEqual(len(self.mutations_to('dispatches')), 1, 'the correction causes no re-dispatch')
+
+    def test_the_same_marker_posted_by_another_account_does_not_suppress_the_real_comment(self):
+        self._to_qualify()
+        self.run_release()
+        self.vm_run(MAIN_A, run_id=9101)
+        self.run_release()
+        [own] = self._mismatch_comments()
+
+        def foreign(d):
+            number = str(self.coord()['number'])
+            comment = next(c for c in d['repos'][REPO]['comments'][number] if c['id'] == own['id'])
+            comment['user'] = {'login': OTHER_USER['login'], 'type': 'User', 'id': OTHER_USER['id']}
+        self.store._txn(foreign)
+        self.run_release()
+        authors = sorted(c['user']['id'] for c in self._mismatch_comments())
+        self.assertEqual(authors, sorted([OTHER_USER['id'], VIEWER['id']]))
+
+
 class PublishIdempotency(CoordinatorHarness):
     """A4: publish after a crash is idempotent. A tag on the candidate is verified, never re-pushed."""
 
