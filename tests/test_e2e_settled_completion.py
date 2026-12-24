@@ -302,6 +302,158 @@ class UnpushedWorkTests(SettledBase):
         self.assertEqual(len(self.sessions('code')), 1)
 
 
+class RejectionReasonTests(SettledBase):
+    """Issue #256: the next recovery turn is told which check rejected the phase result."""
+
+    REJECTED = 'This phase is NOT accepted yet. Unsatisfied at the last check: '
+
+    def rejected_once(self, git=(), *, repair=(), **pr_code) -> str:
+        """Settle a coding pass the controller rejects, run one recovery turn, and return that turn's prompt."""
+        issue = self.add_backlog('Feature rejected')
+        step = self.finish_pr_code(issue, **pr_code)
+        step['git'] = list(git)
+        self.selection_then_code(issue, step, resume_plans=[{'git': list(repair)}])
+        self.drive('alpha', 2)  # selection; coding (settled, but its evidence is rejected)
+        self.assertEqual(self.checkpoint()['phase'], 'code')
+        root = self.sessions('code')[0]['session_id']
+        self.assertEqual(self.resumes_into(root), [])
+        self.drive('alpha', 1)  # recovery in the same root
+        resumes = self.resumes_into(root)
+        self.assertEqual(len(resumes), 1)
+        return resumes[0]['prompt']
+
+    def test_detached_head_is_named_repaired_and_the_phase_advances(self):
+        # CallHarbor PR #254: PR ready and approved, checkout at the pushed head, but HEAD detached.
+        prompt = self.rejected_once([['checkout', '-q', '--detach']], repair=[['switch', '-q', 'main']])
+        self.assertIn(self.REJECTED + 'HEAD is detached', prompt)
+        self.assertNotIn('dirty', prompt.split(self.REJECTED)[1].splitlines()[0], 'only the unsatisfied check is named')
+        self.assertFalse(self.pending_marker().exists())
+        self.assertEqual(self.checkpoint()['phase'], 'ci', 'the repaired checkout lets verification advance')
+        self.assertNotIn('review_feedback', self.checkpoint())
+        pr = self.open_pr()
+        self.gh.set_checks(R, pr['number'], SHA_ISSUE, [{'name': 'required', 'bucket': 'pass'}])
+        self.drive('alpha', 2)
+        self.assertEqual(self.merges()[0][-1], SHA_ISSUE)
+
+    def test_unrepaired_detached_head_is_reported_by_the_wrapper_and_named_again(self):
+        self.rejected_once([['checkout', '-q', '--detach']])
+        self.assertIn('Repository is not ready after recovery: HEAD is detached', self.wrapper_log_text())
+        self.assertTrue(self.pending_marker().exists())
+        cp = self.checkpoint()
+        self.assertEqual(cp['phase'], 'code')
+        self.assertIn('HEAD is detached', cp['review_feedback'], 'a fresh root would get the same reason')
+        for key, entry in cdb.read_retries(self.world.worker('alpha')).items():
+            cdb.seed_retry(self.world.worker('alpha'), key, {**entry, 'until': 0})
+        self.drive('alpha', 1)
+        prompts = [r['prompt'] for r in self.resumes_into(self.sessions('code')[0]['session_id'])]
+        self.assertEqual(len(prompts), 2)
+        self.assertIn(self.REJECTED + 'HEAD is detached', prompts[1])
+
+    def test_missing_upstream_is_named(self):
+        prompt = self.rejected_once([['switch', '-q', '-c', 'feature']])
+        self.assertIn(self.REJECTED + 'branch feature has no usable upstream', prompt)
+
+    def test_dirty_checkout_is_named(self):
+        # Every tracked file leaves the index but stays on disk: uncommitted work on a pushed branch.
+        prompt = self.rejected_once([['rm', '-r', '-q', '--cached', '.']], repair=[['reset', '-q']])
+        self.assertIn(self.REJECTED + 'Checkout is dirty', prompt)
+        self.assertEqual(self.checkpoint()['phase'], 'ci')
+
+    def test_unfinished_git_operation_is_named_instead_of_retrying_the_release_forever(self):
+        # Clean tree, pushed branch and an approved PR: only the wrapper's release check refuses.
+        prompt = self.rejected_once([['update-ref', 'CHERRY_PICK_HEAD', 'HEAD']],
+                                    repair=[['update-ref', '-d', 'CHERRY_PICK_HEAD']])
+        self.assertIn(self.REJECTED + 'an unfinished Git cherry-pick is in progress', prompt)
+        self.assertEqual(self.checkpoint()['phase'], 'ci')
+
+    def test_rejected_oracle_evidence_is_named(self):
+        interrupted = {'title': 'review', 'agent': 'oracle', 'outcome': 'interrupted', 'snapshot_tree': 'head'}
+        prompt = self.rejected_once(descendants=[interrupted])
+        self.assertIn(self.REJECTED + 'independent `oracle` review evidence was not accepted', prompt)
+        self.assertIn('has outcome interrupted', prompt)
+
+    def test_missing_verification_on_a_draft_pr_is_named(self):
+        prompt = self.rejected_once(draft=True)
+        self.assertIn('is still a draft; complete the required local verification', prompt)
+
+    def named(self, prompt: str) -> str:
+        return prompt.split(self.REJECTED)[1].splitlines()[0]
+
+    def test_fresh_root_is_told_its_own_problem_not_the_retired_roots(self):
+        issue = self.add_backlog('Feature fresh root')
+        fresh = self.finish_pr_code(issue, descendants=[ORACLE_APPROVE, {'title': 'late', 'active_polls': 2}])
+        fresh['git'] = [['checkout', '-q', '--detach']]
+        self.world.script('alpha', [{'output': 'AUTOCONTROLLER_SELECT_ISSUE #%d' % issue},
+                                    self.finish_pr_code(issue, pr=False), fresh])
+        self.world.script_resume('alpha', 'code', [{'git': [['switch', '-q', 'main']]}])
+        self.drive('alpha', 2)  # selection; coding, rejected because it has no PR
+        self.world.worker('alpha').request_fresh_root('timeout')
+        self.drive('alpha', 1)  # fresh root: opens the PR, detaches HEAD, then needs a reconciliation turn
+        old, new = [s['session_id'] for s in self.sessions('code')]
+        self.assertEqual(self.resumes_into(old), [])
+        self.assertEqual([self.named(r['prompt'])[:16] for r in self.resumes_into(new)], ['HEAD is detached'])
+
+    def test_later_turn_in_one_run_reports_the_live_checkout(self):
+        issue = self.add_backlog('Feature later turn')
+        self.selection_then_code(issue, self.finish_pr_code(issue, pr=False), resume_plans=[
+            {'git': [['checkout', '-q', '--detach']], 'descendants': [{'title': 'late', 'active_polls': 2}]},
+            {'git': [['switch', '-q', 'main']]}])
+        self.drive('alpha', 3)
+        first, second = [r['prompt'] for r in self.resumes_into(self.sessions('code')[0]['session_id'])]
+        self.assertIn('no open linked PR exists', self.named(first))
+        self.assertTrue(self.named(second).startswith('HEAD is detached'), self.named(second))
+
+    def test_push_problem_names_the_cause_and_a_git_failure_is_not_a_rejection(self):
+        from unittest.mock import patch
+
+        worker = self.world.worker('alpha')
+
+        def git(*argv):
+            ew.ctl.command(['git', '-C', str(worker.directory), *argv])
+        real = ew.ctl.command
+        pr = {'number': 1, 'state': 'open', 'draft': False, 'head': {'sha': SHA_ISSUE}}
+
+        def failing(*names):
+            def run(argv, *args, **kwargs):
+                if any(name in argv for name in names):
+                    raise ew.ctl.ControllerError('simulated Git failure')
+                return real(argv, *args, **kwargs)
+            return patch.object(ew.ctl, 'command', run)
+        for names in (('rev-list',), ('rev-list', 'for-each-ref')):  # a synced branch whose check cannot be read
+            with self.subTest(names=names), failing(*names), self.assertRaises(ew.ctl.ControllerError):
+                worker.code_evidence_complete('issue', 1, pr)
+            self.assertEqual(worker.phase_rejection, '')
+        git('commit', '-q', '--allow-empty', '-m', 'local only')
+        self.assertFalse(worker.code_evidence_complete('issue', 1, pr))
+        self.assertIn('commits that are not pushed', worker.phase_rejection)
+        git('update-ref', '-d', 'refs/remotes/origin/main')
+        self.assertFalse(worker.code_evidence_complete('issue', 1, pr))
+        self.assertIn('branch main has no usable upstream', worker.phase_rejection)
+
+    def test_reason_quoting_an_undecodable_file_name_can_be_stored_and_sent(self):
+        from unittest.mock import patch
+
+        worker = self.world.worker('alpha')
+        pr = {'number': 1, 'state': 'open', 'draft': False, 'head': {'sha': SHA_ISSUE}}
+        with patch.object(worker, 'review_evidence', return_value=(None, 'file x\udcff\ndiffers', None)):
+            self.assertFalse(worker.code_evidence_complete('issue', 1, pr))
+        self.assertIn('file x? differs', worker.phase_rejection)
+        worker.phase_rejection.encode('utf-8')
+
+    def test_unavailable_review_listing_starts_no_recovery_turn(self):
+        from unittest.mock import patch
+
+        issue = self.add_backlog('Feature infrastructure')
+        self.selection_then_code(issue, self.finish_pr_code(issue, descendants=[]), resume_plans=[{}])
+        self.drive('alpha', 2)  # selection; coding (settled, no oracle review)
+        with patch.object(ew.ctl.ProjectWorker, 'review_evidence',
+                          side_effect=ew.ctl.ControllerError('OpenCode review listing unavailable')):
+            with self.assertRaises(ew.ctl.ControllerError):
+                self.drive('alpha', 1)
+        self.assertEqual(self.resumes_into(self.sessions('code')[0]['session_id']), [], 'no paid turn for an outage')
+        self.assertNotIn('unavailable', self.checkpoint().get('review_feedback') or '')
+
+
 class RepairFastPathTests(SettledBase):
     """B2: the repair phase's fast path (gate at the repair call site)."""
 
@@ -331,6 +483,26 @@ class RepairFastPathTests(SettledBase):
         self.assertFalse(self.pending_marker().exists(), 'the settled marker is released')
         cp = self.checkpoint()
         self.assertEqual((cp['phase'], cp['pr_number'], cp['repairing']), ('ci', repair_pr['number'], True))
+
+    def test_rejected_repair_names_the_reason_and_advances_without_it(self):
+        original = self.gh.add_pr(R, title='Bump dep', body='', head_sha=SHA_ISSUE, head_ref='renovate/dep',
+                                  user={'login': 'renovate[bot]', 'type': 'Bot', 'id': 1}, draft=False)
+        self.gh.set_pr_merged(R, original)
+        self.seed_repair_checkpoint(original)
+        self.world.script('alpha', [{
+            'actions': [{'gh': ['gh', 'pr', 'create', '--repo', R, '--title', 'Repair main',
+                                '--body', f'Autocontroller-Repair-For: #{original}', '--head-sha', 'a5' * 20]}],
+            'git': [['checkout', '-q', '--detach']],
+            'root_final': {'outcome': 'succeeded', 'finish': 'stop'},
+            'descendants': [ORACLE_APPROVE], 'output': 'repair opened'}])
+        self.world.script_resume('alpha', 'repair', [{'git': [['switch', '-q', 'main']]}])
+        self.drive('alpha', 2)
+        prompts = [r['prompt'] for r in self.resumes_into_any()]
+        self.assertEqual(len(prompts), 1)
+        self.assertIn(RejectionReasonTests.REJECTED + 'HEAD is detached', prompts[0])
+        cp = self.checkpoint()
+        self.assertEqual((cp['phase'], cp['repairing']), ('ci', True))
+        self.assertNotIn('review_feedback', cp, 'a resolved rejection is not kept')
 
     def test_throttled_repair_evidence_resumes_without_a_second_wrapper(self):
         from unittest.mock import patch

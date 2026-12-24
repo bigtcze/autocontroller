@@ -665,7 +665,7 @@ def run_resume(folder: Path, opts: dict, prompt: str) -> int:
     phase = os.environ.get('AUTONOMY_PHASE', 'code')
     agent.log_invocation(folder, {
         'kind': 'resume', 'via': 'real_wrapper', 'session_id': sid, 'agent': opts['agent'],
-        'phase': phase, 'learning_instructions': learning_present(prompt), 'at': time.time(),
+        'phase': phase, 'learning_instructions': learning_present(prompt), 'prompt': prompt, 'at': time.time(),
     })
     plan = _pop_resume_plan(folder, project, phase)
     if 'root_active_polls' in plan:
@@ -682,7 +682,7 @@ def run_resume(folder: Path, opts: dict, prompt: str) -> int:
     _spawn(folder, session['location']['directory'], sid, early)
     # The recovery turn finishes the work: its scripted GitHub actions (e.g. the PR) apply here.
     pdir = agent.marker_project_dir(project)
-    agent.perform_step(folder, pdir, project, {'actions': plan.get('actions', [])}, session['title'], None)
+    agent.perform_step(folder, pdir, project, {'actions': plan.get('actions', []), 'git': plan.get('git', [])}, session['title'], None)
     _spawn(folder, session['location']['directory'], sid, late)
     if plan.get('native_terminal'):
         _finish_native_execution(folder, sid, {'native_terminal': plan['native_terminal']})

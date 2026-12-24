@@ -242,6 +242,9 @@ def perform_step(folder: Path, pdir: Path, project: str, step: dict, title: str,
     if step.get('dirty_file'):
         # Test-only (issue #49): leave an untracked file in the session's checkout.
         (Path.cwd() / str(step['dirty_file'])).write_text('left behind\n', encoding='utf-8')
+    for argv in step.get('git', []):
+        # Test-only (issue #256): the session changes the state of its own checkout (branch, HEAD, Git operation).
+        subprocess.run(['git', *argv], cwd=Path.cwd(), check=True, timeout=60)
     if step.get('local_commit'):
         # Test-only (issue #49, B1): a commit made in the session's checkout after its actions, not pushed.
         subprocess.run(['git', '-c', 'user.email=e2e@example.invalid', '-c', 'user.name=e2e',
