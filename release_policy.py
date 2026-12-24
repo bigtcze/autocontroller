@@ -628,6 +628,29 @@ def _workflow_runs(repo: str, workflow: str, sha: str, gh_json: Callable, extra_
     return [r for r in rows if isinstance(r, dict) and r.get('head_sha') == sha and r.get('path') == path], []
 
 
+def _successful_candidates(rows: list[dict]) -> list[dict]:
+    """Completed successful runs of an event that qualifies, newest first (run ids increase with each run)."""
+    candidates = [r for r in rows if r.get('status') == 'completed' and r.get('conclusion') == 'success'
+                  and r.get('event') in ('workflow_dispatch', 'schedule', 'push')
+                  and isinstance(r.get('id'), int) and not isinstance(r.get('id'), bool)]
+    return sorted(candidates, key=lambda r: r['id'], reverse=True)
+
+
+def _job_listing(repo: str, workflow: str, run_id: int, gh_json: Callable):
+    """The job listing of one run: (listing | None, errors). Unreadable or truncated is an error (fail closed)."""
+    try:
+        listing = gh_json('api', f'repos/{repo}/actions/runs/{run_id}/jobs?per_page=100')
+    except github_api.CommandError:
+        raise
+    except Exception as exc:
+        return None, [f'cannot read jobs of {workflow} run {run_id}: {exc}']
+    job_rows = listing.get('jobs') if isinstance(listing, dict) else None
+    job_total = listing.get('total_count', len(job_rows or [])) if isinstance(listing, dict) else None
+    if not isinstance(job_rows, list) or not isinstance(job_total, int) or job_total > len(job_rows):
+        return None, [f'{workflow} run {run_id} job listing unavailable or truncated']
+    return listing, []
+
+
 def qualification_run(repo: str, workflow: str, sha: str, jobs: tuple[str, ...], gh_json: Callable):
     """Find a successful run of `workflow` on exactly `sha` whose jobs all succeeded once each.
 
@@ -640,21 +663,12 @@ def qualification_run(repo: str, workflow: str, sha: str, jobs: tuple[str, ...],
     if errors:
         return None, False, errors
     pending = any(r.get('status') != 'completed' for r in rows)
-    candidates = [r for r in rows if r.get('status') == 'completed' and r.get('conclusion') == 'success'
-                  and r.get('event') in ('workflow_dispatch', 'schedule', 'push')
-                  and isinstance(r.get('id'), int) and not isinstance(r.get('id'), bool)]
-    for run in sorted(candidates, key=lambda r: r['id'], reverse=True):
+    for run in _successful_candidates(rows):
         run_id = run['id']
-        try:
-            listing = gh_json('api', f'repos/{repo}/actions/runs/{run_id}/jobs?per_page=100')
-        except github_api.CommandError:
-            raise
-        except Exception as exc:
-            return None, pending, [f'cannot read jobs of {workflow} run {run_id}: {exc}']
-        job_rows = listing.get('jobs') if isinstance(listing, dict) else None
-        job_total = listing.get('total_count', len(job_rows or [])) if isinstance(listing, dict) else None
-        if not isinstance(job_rows, list) or not isinstance(job_total, int) or job_total > len(job_rows):
-            return None, pending, [f'{workflow} run {run_id} job listing unavailable or truncated']
+        listing, errors = _job_listing(repo, workflow, run_id, gh_json)
+        if errors:
+            return None, pending, errors
+        job_rows = listing['jobs']
         ok = all(sum(1 for j in job_rows if isinstance(j, dict) and j.get('name') == name) == 1
                  and any(isinstance(j, dict) and j.get('name') == name and j.get('conclusion') == 'success'
                          for j in job_rows)
@@ -662,6 +676,38 @@ def qualification_run(repo: str, workflow: str, sha: str, jobs: tuple[str, ...],
         if ok:
             return run_id, pending, []
     return None, pending, []
+
+
+def missing_qualification_jobs(repo: str, workflow: str, sha: str, jobs: tuple[str, ...], gh_json: Callable):
+    """Configured job names absent from the newest successful run of `workflow` on `sha`.
+
+    Returns (run_id, missing, observed) or None. Only definitive evidence counts, so nothing is reported on a guess:
+    a non-completed run on `sha` (pending), an unreadable, truncated or malformed listing, a job listing whose
+    `total_count` is missing, boolean or differs from its rows, an empty job list, a row without a non-empty name,
+    or no successful run. A configured job that is present but failed, skipped or duplicated is not missing.
+    `missing` keeps the configured order; `observed` is sorted and unique.
+    """
+    if not HEX40.fullmatch(sha or ''):
+        return None
+    rows, errors = _workflow_runs(repo, workflow, sha, gh_json)
+    if errors or any(r.get('status') != 'completed' for r in rows):
+        return None
+    candidates = _successful_candidates(rows)
+    if not candidates:
+        return None
+    run_id = candidates[0]['id']
+    listing, errors = _job_listing(repo, workflow, run_id, gh_json)
+    if errors:
+        return None
+    job_rows = listing['jobs']
+    if (not job_rows or 'total_count' not in listing or isinstance(listing['total_count'], bool)
+            or listing['total_count'] != len(job_rows)):
+        return None
+    if not all(isinstance(j, dict) and isinstance(j.get('name'), str) and j['name'] for j in job_rows):
+        return None
+    observed = sorted({j['name'] for j in job_rows})
+    missing = [name for name in jobs if name not in observed]
+    return (run_id, missing, observed) if missing else None
 
 
 def failed_qualification_run(repo: str, workflow: str, sha: str, gh_json: Callable):
