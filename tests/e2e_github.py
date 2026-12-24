@@ -681,7 +681,8 @@ class FakeGitHub:
             query.update(body)
             return json.dumps(self._get(d, parts, query, argv, '--slurp' in argv))
         if method == 'POST':
-            return json.dumps(self._post(d, parts, body, argv, actor))
+            posted = self._post(d, parts, body, argv, actor)
+            return '' if posted is None else json.dumps(posted)
         if method == 'PATCH':
             return json.dumps(self._patch(d, parts, body, argv))
         raise UnmodelledCall(f'unmodelled method {method}: {argv}')
@@ -940,7 +941,7 @@ class FakeGitHub:
         if rest[:2] == ['actions', 'workflows'] and len(rest) == 4 and rest[3] == 'dispatches':
             # workflow_dispatch: records the request; a completed run is test-seeded, never invented here.
             r.setdefault('dispatches', []).append({'workflow': rest[2], 'ref': body.get('ref')})
-            return {}
+            return None  # GitHub answers 204 with an empty body: no JSON on stdout
         if rest == ['git', 'tags']:
             obj = self._id(d)
             sha = _sha('tagobj', repo, body['tag'], body['object'], str(obj))
