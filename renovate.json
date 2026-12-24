@@ -8,6 +8,7 @@
   "prConcurrentLimit": 5,
   "branchConcurrentLimit": 5,
   "prHourlyLimit": 0,
+  "minimumReleaseAge": "3 days",
   "customManagers": [
     {
       "customType": "regex",
