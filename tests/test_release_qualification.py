@@ -175,6 +175,7 @@ class MissingQualificationJobsTests(unittest.TestCase):
         rows = jobs_of()['jobs']
         cases = {
             'pending run beside the successful one': ([run(4242), run(9, status='in_progress', conclusion=None)], None, None),
+            'queued run beside the successful one': ([run(4242), run(9, status='queued', conclusion=None)], None, None),
             'truncated run listing': ([run(4242)], None, 150),
             'truncated job listing': ([run(4242)], {4242: {'total_count': 40, 'jobs': rows}}, None),
             'job listing without total_count': ([run(4242)], {4242: {'jobs': jobs_of()['jobs']}}, None),

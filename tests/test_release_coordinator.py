@@ -7,6 +7,7 @@ returns scripted enums. No real OpenCode, GitHub, network or systemctl is ever t
 from __future__ import annotations
 
 
+import copy
 import json
 import os
 import shutil
@@ -114,10 +115,14 @@ class CoordinatorHarness(unittest.TestCase):
     def ai_count(self) -> int:
         return len(self.ai_calls)
 
-    def _restart_configured(self):
-        """A new worker over the same GitHub world and state, with the Project configuration setUp gives it."""
+    def _restart_configured(self, cfg=None):
+        """A new worker over the same GitHub world and state, with the Project configuration setUp gives it.
+
+        `cfg` is the configuration the new worker reads; it defaults to the current worker's.
+        """
         _close_worker(self.worker)
-        self.worker = ctl.ProjectWorker(self.worker.cfg, self.worker.global_cfg, threading.Event(), threading.Lock())
+        self.worker = ctl.ProjectWorker(self.worker.cfg if cfg is None else cfg, self.worker.global_cfg,
+                                        threading.Event(), threading.Lock())
         self.addCleanup(_close_worker, self.worker)
         self.worker.project.project_id = 'PVT_7'
         self.worker.project.status_field_id = 'FLD_7'
@@ -2348,9 +2353,11 @@ class QualificationJobMismatchScenario(CoordinatorHarness):
         self.assertEqual(self.coord()['phase'], 'qualify')
         self.assertEqual(len(self.mutations_to('dispatches')), 1)
 
-        # The operator corrects config.json, which the controller reads once at startup: a restarted worker must see it.
-        self.worker.cfg['release']['qualification_jobs'] = list(VM_JOBS)
-        self._restart_configured()
+        # The operator corrects config.json, which the controller reads once at startup. The corrected copy goes
+        # to a new worker only; the live worker keeps the old list until that restart.
+        corrected = copy.deepcopy(self.worker.cfg)
+        corrected['release']['qualification_jobs'] = list(VM_JOBS)
+        self._restart_configured(corrected)
         self.assertEqual(self.worker.qualification_config(), (ctl.releases.VM_LIFECYCLE_WORKFLOW, VM_JOBS))
         self.run_release()
         self.assertEqual(self.coord()['phase'], 'approval')

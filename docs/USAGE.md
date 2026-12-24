@@ -109,4 +109,6 @@ autocontroller stop
 autocontroller start
 ```
 
+`autocontroller apply` also makes the change take effect, at a session boundary (see the commands table above).
+
 `add` and `remove` already restart the service. Keys are documented in [CONFIGURATION.md](CONFIGURATION.md). Onboarding writes `config.json`, so edit it only for the keys listed there.
