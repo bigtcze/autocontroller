@@ -465,7 +465,10 @@ class ReleasePolicyTests(unittest.TestCase):
         # A supported advisory in emphasis is accepted; an unsupported one is refused in every form GitHub links.
         emphasis='# v2.0.0\n\nThis release fixes a security issue.\n\n## Security\n- Fixed _GHSA-aaaa-bbbb-cccc_ (#1)\n'
         self.assertEqual(rp.release_notes_errors(emphasis,'v2.0.0',None,scope,REPO),[])
-        for form in ('_CVE-2024-3094_','xCVE-2024-3094','CVE\\-2024-3094','**CVE-2024-3094**','CVE-2024-3094'):
+        # The advisory forms are refused by release_notes_errors; a supplied URL followed by `<` and an escaped advisory
+        # is one of them (the link check accepts the URL, the advisory check refuses the identifier).
+        for form in ('_CVE-2024-3094_','__CVE-2024-3094__','xCVE-2024-3094','CVE\\-2024-3094','**CVE-2024-3094**',
+                     'CVE-2024-3094','https://github.com/org/repo/blob/'+'a'*40+'/README.md<(CVE\\-2024-3094)'):
             with self.subTest(form):
                 text=f'# v2.0.0\n\nThis release fixes a security issue.\n\n## Security\n- Fixed {form} (#1)\n'
                 self.assertTrue(any('advisories' in e for e in rp.release_notes_errors(text,'v2.0.0',None,scope,REPO)))
@@ -507,7 +510,9 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertIn('link, write a space, or one of these ASCII characters',prompt)
         self.assertIn('No em dash, ellipsis character, curly',prompt)
         self.assertIn('`owner/repo/pull/N`, `/issues/N` or `/commit/SHA`',prompt)
-        self.assertIn('and no commit SHA',prompt)
+        self.assertIn('Avoid commit SHAs; write an image digest only when it helps the',prompt)
+        self.assertIn('Two links are separated by a space, as in',prompt)
+        self.assertIn('`[a](url), [b](url)`',prompt)
         self.assertIn('no fenced code blocks',prompt)
         self.assertIn('`---`',prompt)
         self.assertIn('#112233',prompt)
@@ -698,9 +703,11 @@ class ReleasePolicyTests(unittest.TestCase):
             'an underscored repository reference with a hash': '# v2.0.0\n\nIntro, see cli/cli_#1_.\n',
             'a GH token glued to a repository name': '# v2.0.0\n\nIntro, see cli/cligh-1.\n',
             'a bare issue number': '# v2.0.0\n\nIntro, see cli#1.\n',
-            'a bare commit SHA': '# v2.0.0\n\nIntro, fixed in 5d79a4d3b75a41dc3c47253f42f5123a89069ee9.\n',
-            'an emphasised short commit SHA': '# v2.0.0\n\nIntro, see _5d79a4d_.\n',
-            'a short commit SHA': '# v2.0.0\n\nIntro, see 5d79a4d.\n',
+            'a supplied URL then a less-than sign and a GH reference':
+                f'# v2.0.0\n\nIntro, {doc_url}<(GH-194)\n',
+            'a supplied URL then a less-than sign and an owner/repo reference':
+                f'# v2.0.0\n\nIntro, {doc_url}<(cli/cli#1)\n',
+            'a commit path of this repository': f'# v2.0.0\n\nIntro, see {REPO}/commit/5d79a4d.\n',
             'a bare placeholder outside code': '# v2.0.0\n\nIntro, run docker run <version>.\n',
             'a placeholder in a code span with a backslash before the backtick': '# v2.0.0\n\nIntro, \\`<h1>`.\n',
             'a placeholder in a double-backtick span': '# v2.0.0\n\nIntro, ``<b>``.\n',
@@ -779,6 +786,8 @@ class ReleasePolicyTests(unittest.TestCase):
             'an underscored PR reference': '# v2.0.0\n\nIntro, _#1_.\n',
             'an emphasised PR reference in parentheses': '# v2.0.0\n\nIntro, *(#1)*.\n',
             'a PR reference in code': '# v2.0.0\n\nIntro, `#1`.\n',
+            'an image digest that helps the reader':
+                '# v2.0.0\n\nIntro. The Debian 13 image digest is now db311a2 (#1).\n',
             'a PR URL in parentheses': f'# v2.0.0\n\nIntro, (https://github.com/{REPO}/pull/1).\n',
             'a bold link to a PR URL of this repository':
                 f'# v2.0.0\n\nIntro, **[PR 1](https://github.com/{REPO}/pull/1)**.\n',

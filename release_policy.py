@@ -752,8 +752,9 @@ Output contract (the controller adds the `# {tag}` title and the compare link; d
   `[text](url)` and `![text](url)`, each with its exact URL as the target.
 - Do not write any other URL, even inside inline code, and do not write `www.` addresses or a link with a different
   scheme or case. A link has no title, no square bracket in its text, and no space before its closing `)`. After a
-  link, write a space, or one of these ASCII characters: `)*_~`|"'.,;:!?`. No em dash, ellipsis character, curly
-  quote, possessive or hyphenated suffix directly after a link. No image wrapped in a link, no `][` sequence (such
+  link, write a space, or one of these ASCII characters: `)*_~`|"'.,;:!?`. Two links are separated by a space, as in
+  `[a](url), [b](url)`. No em dash, ellipsis character, curly quote, possessive or hyphenated suffix directly after a
+  link. No image wrapped in a link, no `][` sequence (such
   as `a[0][1]`), no raw HTML tags, no reference-style links or definitions, and no relative links.
 - Do not link to an excerpt URL that contains `@`, or to `#N` or `/pull/N` of another repository. Never write `](`
   or `]:`, not even inside inline code: describe such a call or key in words, such as "the handler lookup" or
@@ -762,7 +763,8 @@ Output contract (the controller adds the `# {tag}` title and the compare link; d
   such as `update VERSION`, also when the evidence writes it in angle brackets. No HTML entities such as `&colon;`,
   no `GH-N` or `owner/repo#N`, no `/compare/` in any path, no `#` followed by a digit except a `(#N)` reference (no
   colour codes such as `#112233`). Never put `---` or `===` directly under a line. Never write a path form such as
-  `owner/repo/pull/N`, `/issues/N` or `/commit/SHA`, and no commit SHA. A refused reply costs a new attempt.
+  `owner/repo/pull/N`, `/issues/N` or `/commit/SHA`. Avoid commit SHAs; write an image digest only when it helps the
+  reader. A refused reply costs a new attempt.
 - Keep the whole notes under {max_chars} characters, including the title and compare line that the controller adds.
 - Embed an image only with `![text](url)`, where url is a `url` field of screenshots.
 - State a check as passed only when checks says it passed. Product qualification, artifact building and
@@ -858,11 +860,11 @@ def release_notes_errors(notes: Any, tag: str, base_tag: str | None, prs: list[d
     if refs - scope:
         errors.append(f'references PRs outside the release scope: {sorted(refs - scope)}')
     scope_text = '\n'.join(f'{pr.get("title") or ""}\n{pr.get("body") or ""}' for pr in prs)
-    # Advisories are read in the forms GitHub can link them: raw, as GitHub reads it, without emphasis, and with `_` as
-    # a space (so `_CVE-2024-3094_` and `CVE_2024_3094`-style forms are all caught). Each identifier must be named in a
-    # release PR; security_advisory_ids itself is unchanged (the Renovate severity check uses it too).
+    # Advisories are read raw, as GitHub reads it, and without emphasis characters, so `_CVE-2024-3094_` and
+    # `**CVE-2024-3094**` are caught. The identifier pattern has no `_`, so a `_`-as-space form adds nothing. Each
+    # identifier must be named in a release PR; security_advisory_ids itself is unchanged (the Renovate check uses it).
     read = github_reading(text)
-    forms = (text, read, re.sub(r'[*_~`]', '', read), read.replace('_', ' '))
+    forms = (text, read, re.sub(r'[*_~`]', '', read))
     named = {ident for form in forms for ident in NOTES_ADVISORY.findall(form.lower())}
     unsupported = sorted(named - set(security_advisory_ids(scope_text)))
     if unsupported:
@@ -889,8 +891,6 @@ NOTES_ENTITY = re.compile(r'&(?:#\d+|#x[0-9a-f]+|[a-z][a-z0-9]*);', re.IGNORECAS
 # github_reading): `GH-N`, `#N` glued to a word, `/pull/N`, `/issues/N`, `/discussions/N`, `/commit/SHA`.
 NOTES_REF = re.compile(r'(?<![a-z0-9])gh-\d|/[\w.-]*gh-\d|[a-z0-9./-]_*#\d'
                        r'|/(?:pull|issues|discussions)/\d|/commit/[0-9a-f]{7}', re.IGNORECASE)
-# A bare commit SHA: 7 to 40 hex digits with at least one letter and one digit, not part of a longer word.
-NOTES_SHA = re.compile(r'(?<![a-z0-9])(?=[a-f]*\d)(?=\d*[a-f])[0-9a-f]{7,40}(?![a-z0-9])', re.IGNORECASE)
 NOTES_PUNCT_ESCAPE = re.compile(r'\\([!-/:-@\[-`{-~])')
 # Advisory identifiers with no word boundary, so `xCVE-2024-3094` and `_CVE-2024-3094_` are still named.
 # The input is lowercased first.
@@ -924,12 +924,14 @@ def _url_tokens(text: str):
 
 
 def github_reading(text: str) -> str:
-    """The text as GitHub reads it for references: each Markdown link replaced by its label, autolinks and every
-    whitespace-delimited token that contains `://` or `www.` removed (checked as exact URLs by notes_link_errors), and
-    backslash escapes of ASCII punctuation undone. Linear: split on whitespace, never a quadratic `\\S*` pattern."""
+    """The text as GitHub reads it for references: each Markdown link replaced by its label, autolinks removed, and
+    every token that contains `://` or `www.` removed (checked as exact URLs by notes_link_errors). A token ends at
+    whitespace or `<`, as GitHub's URL parsing and `_url_tokens` split it, so the text after `<` in
+    `{url}<(GH-1)` is still checked. Then backslash escapes of ASCII punctuation are undone. Linear: a split, with no
+    quadratic whitespace pattern."""
     x = NOTES_LINK.sub(lambda m: ' ' + m[2] + ' ', text)
     x = NOTES_AUTOLINK.sub(' ', x)
-    x = ''.join(' ' if '://' in w or 'www.' in w.lower() else w for w in re.split(r'(\s+)', x))
+    x = ''.join(' ' if '://' in w or 'www.' in w.lower() else w for w in re.split(r'([\s<]+)', x))
     return NOTES_PUNCT_ESCAPE.sub(r'\1', x)
 
 
@@ -962,11 +964,11 @@ def notes_link_errors(notes: Any, repo: str, tag: str, base_tag: str | None, doc
     if NOTES_ENTITY.search(text):
         errors.append('HTML entities are not allowed; write the character itself')
     # References are matched on the text as GitHub reads it, and on that text without emphasis and code characters, so
-    # `_GH-1_`, `GH\-1`, `cli/cli\#1` and `*cli/cli*#1` are caught. A commit SHA is refused the same way.
+    # `_GH-1_`, `GH\-1`, `cli/cli\#1` and `*cli/cli*#1` are caught.
     read = github_reading(text)
     plain = re.sub(r'[*_~`]', '', read)
-    if any(NOTES_REF.search(t) or NOTES_SHA.search(t) for t in (read, plain)):
-        errors.append('GH-N, owner/repo#N, repository path, and commit SHA references are not allowed; use (#N) for a '
+    if any(NOTES_REF.search(t) for t in (read, plain)):
+        errors.append('GH-N, owner/repo#N and repository path references are not allowed; use (#N) for a '
                       'pull request of this repository')
     # Apart from a supplied <https://...> autolink, a `<` followed by a letter, `/`, `!` or `?` is refused, in code or
     # not. No backtick pairing is assumed: GitHub's pairing differs from any simple rule, so nothing is exempted.

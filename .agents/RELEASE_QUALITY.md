@@ -17,15 +17,15 @@ This file is the release contract. The implemented flow is described in
   (`release_policy.release_notes_errors`): the `# tag` title, the exact compare
   link, no level-1 heading, a brief introduction, meaningful content, PR
   references only within the release scope, and no advisory that no release PR
-  mentions. Links and images are checked once at generation
+  mentions, and refuses code fences and setext headings (`===` or `---`
+  underlines). Links and images are checked once at generation
   (`release_policy.notes_link_errors`): only supplied URLs, and images only from
   supplied screenshots; each link is `[text](url)` with no title and no square
   bracket in its text, followed by punctuation or a space; HTML entities,
   references in any form GitHub links (`GH-N`, `owner/repo#N`, `owner/repo/pull/N`,
-  `/issues/N`, a commit SHA), a code fence, and raw HTML or angle brackets (even in
-  inline code, except an `<https://...>` autolink) are refused; setext headings (`===` or
-  `---` underlines) are refused. The link check runs only after the structural
-  check passes.
+  `/issues/N`), and raw HTML or angle brackets (even in inline code, except an
+  `<https://...>` autolink) are refused. The link check runs only after the
+  structural check passes.
   Invalid or failed output waits under `release:0` backoff. The coordinator
   waits in prepare when no merged PR gives factual notes. Verify
   completes only when the published body references every PR that the notes
