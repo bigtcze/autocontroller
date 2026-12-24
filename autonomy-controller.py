@@ -4398,8 +4398,10 @@ class ProjectWorker:
             q.update(sha=coord["candidate"], run_id=None, dispatched_at=time.time())
             self.save_release_state(state)  # persist before the API write
             try:
-                gh_json("api", "--method", "POST",
-                        f"repos/{self.repo}/actions/workflows/{workflow}/dispatches", "-f", f"ref={self.base_branch}")
+                # The dispatch endpoint answers success with an empty body: only the exit status counts, not stdout.
+                command(["gh", "api", "--method", "POST",
+                         f"repos/{self.repo}/actions/workflows/{workflow}/dispatches", "-f", f"ref={self.base_branch}"],
+                        timeout=180)
             except (GitHubRateLimited, github_api.Stopped) as exc:
                 if isinstance(exc, github_api.Stopped) or not exc.dispatched:
                     coord["qualification"] = previous

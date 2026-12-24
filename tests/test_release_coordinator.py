@@ -2202,6 +2202,48 @@ class QualificationRepairScenario(CoordinatorHarness):
         self.assertEqual(self.ai_count(), before_ai)
         self.assertEqual(self.worker.retry_map(), before_retries)
 
+    def _run_one_worker_pass(self):
+        """One real ProjectWorker.run() pass, so its error handling (worker_pause / worker_success) runs."""
+        self.worker._validated = True  # the checkout lies outside DEFAULT_ROOT; validate() is not under test here
+
+        def one_pass():
+            try:
+                self.run_release()
+            finally:
+                self.worker.stop.set()
+            return 0
+
+        with mock.patch.object(self.worker, 'one_iteration', side_effect=one_pass):
+            self.worker.run()
+
+    def test_dispatch_with_empty_body_is_a_success_not_a_worker_failure(self):
+        # GitHub answers the dispatch with an empty body; the call succeeded, so no backoff is recorded.
+        self._to_qualify_on_controller_repo()
+        self._run_one_worker_pass()
+        self.assertEqual(self.worker.db.load_backoff(self.worker.name)['failures'], 0)
+        self.assertEqual(len(self.mutations_to('dispatches')), 1)
+        self.assertEqual(self.coord()['qualification']['sha'], MAIN_A)
+        self.vm_run(MAIN_A, run_id=9101)
+        self.run_release()
+        self.assertEqual(self.coord()['qualification']['run_id'], 9101)
+        self.assertEqual(self.coord()['phase'], 'approval')
+        self.assertEqual(len(self.mutations_to('dispatches')), 1)
+
+    def test_failed_dispatch_is_a_worker_failure_and_its_marker_stops_a_second_dispatch(self):
+        # A generic failure (not a throttle or drain) is not success: backoff is recorded, the marker stays.
+        self._to_qualify_on_controller_repo()
+        self.store.fail_next('/dispatches', 1)  # HTTP 503: the request never applied
+        self._run_one_worker_pass()
+        backoff = self.worker.db.load_backoff(self.worker.name)
+        self.assertEqual(backoff['failures'], 1)
+        self.assertIn('HTTP 503', backoff['reason'])
+        self.assertEqual(self.coord()['phase'], 'qualify')
+        self.assertEqual(self.coord()['qualification']['sha'], MAIN_A)
+        self.assertIsNotNone(self.coord()['qualification']['dispatched_at'])
+        self.run_release()
+        self.assertEqual(len(self.mutations_to('dispatches')), 1, 'the retained marker prevents a second dispatch')
+        self.assertEqual(self.coord()['phase'], 'qualify')
+
     def test_failed_qualification_run_creates_one_repair_issue_and_never_redispatches(self):
         self._to_qualify_on_controller_repo()
         self.vm_run(MAIN_A, run_id=9001, conclusion='failure', jobs_ok=False)
